@@ -36,6 +36,12 @@ class SecuritySettings(BaseSettings):
     # fail-closed）；关闭时不消费该字段，避免给现有部署增加必填项。
     WEBHOOK_ENCRYPTION_KEY: str = ""
 
+    # 企业 SSO client secret 的 Fernet 加密密钥（批次十九）。
+    # **独立**于 JWT SECRET_KEY / WEBHOOK_ENCRYPTION_KEY，绝不混用；仅当
+    # SSO_ENABLED=true 时强制非空且合法（config loader 启动校验，fail-closed）。
+    # 生成：python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    SSO_ENCRYPTION_KEY: str = ""
+
     # CORS
     ALLOWED_ORIGINS: list[str] = [
         "http://localhost:3000",

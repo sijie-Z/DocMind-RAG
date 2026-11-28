@@ -199,6 +199,21 @@ class RedisTools:
             raise
 
     @staticmethod
+    async def getdel(key: str) -> str | None:
+        """原子读取并删除（Redis GETDEL）；失败上抛。
+
+        一次性凭据（SSO state / 前端一次性 code）必须用 GETDEL 消费：先 GET 再
+        DELETE 会让同一个 state 在并发回调下被消费两次。Redis < 6.2 不支持
+        GETDEL 时由客户端抛错，调用方 fail-closed（绝不放行）。
+        """
+        try:
+            client = await get_redis()
+            return await client.getdel(key)
+        except Exception as e:
+            logger.warning(f"Redis getdel failed: {e}")
+            raise
+
+    @staticmethod
     async def increment(key: str, amount: int = 1) -> int:
         try:
             client = await get_redis()

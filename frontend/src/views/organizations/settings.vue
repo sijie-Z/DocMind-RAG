@@ -98,6 +98,9 @@
           <!-- 批次十三：公开知识库只读检索（显式白名单 + token 发布）。 -->
           <PublicKbPanel />
 
+          <!-- 批次十九：企业 SSO（OIDC）配置；secret 写-only。 -->
+          <SsoSettingsPanel />
+
           <n-card :title="t('orgSettings.effectiveTitle')" class="mb-6" :bordered="false">
             <n-table :bordered="false" :single-line="false">
               <thead>
@@ -185,6 +188,7 @@ import type {
 import { providerLabelKey } from '@/utils/providerLabels'
 import { formatDateTime } from '@/utils/format'
 import PublicKbPanel from '@/components/knowledge/PublicKbPanel.vue'
+import SsoSettingsPanel from '@/components/organization/SsoSettingsPanel.vue'
 
 const { t, locale } = useI18n()
 const message = useDedupedMessage()

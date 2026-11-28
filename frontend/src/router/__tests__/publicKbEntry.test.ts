@@ -93,8 +93,8 @@ describe('isBlockedPublicKbEntryTarget', () => {
     ).toBe(true)
   })
 
-  it('拦截登录/注册/营销首页（匿名但 UI 不属于公开知识库）', () => {
-    for (const name of ['Login', 'Register', 'FirstHome']) {
+  it('拦截登录/注册/营销首页/SSO 回调（匿名但 UI 不属于公开知识库）', () => {
+    for (const name of ['Login', 'Register', 'FirstHome', 'SsoCallback']) {
       expect(isBlockedPublicKbEntryTarget(name, NO_FLAGS), name).toBe(true)
     }
   })

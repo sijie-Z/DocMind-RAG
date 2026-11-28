@@ -135,6 +135,42 @@
             </div>
           </n-form>
 
+          <!-- 企业 SSO：输入组织 ID（或从 ?sso=<org> 链接进入）跳转后端 OIDC start。 -->
+          <div
+            v-if="!isRegister"
+            class="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-900/40"
+          >
+            <div class="flex items-center gap-2 text-sm font-medium text-slate-700 dark:text-slate-200">
+              <n-icon class="text-blue-600 dark:text-blue-400"><BusinessOutline /></n-icon>
+              <span>{{ t('sso.loginTitle') }}</span>
+            </div>
+            <div class="flex flex-col gap-2 sm:flex-row">
+              <n-input
+                v-model:value="ssoOrgId"
+                :placeholder="t('sso.orgPlaceholder')"
+                clearable
+                data-testid="sso-org-input"
+                @keyup.enter="startSso"
+              />
+              <n-button
+                secondary
+                :disabled="!ssoOrgId.trim()"
+                data-testid="sso-start"
+                @click="startSso"
+              >
+                {{ t('sso.loginButton') }}
+              </n-button>
+            </div>
+            <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('sso.loginHint') }}</p>
+            <p
+              v-if="ssoError"
+              class="text-xs font-medium text-red-600 dark:text-red-400"
+              data-testid="sso-login-error"
+            >
+              {{ ssoError }}
+            </p>
+          </div>
+
           <div class="text-center text-sm text-slate-500 dark:text-slate-400">
             {{ isRegister ? t('login.hasAccount') : t('login.noAccount') }}
             <button
@@ -209,7 +245,8 @@ import DocMindMark from '@/components/brand/DocMindMark.vue'
 import {
   PersonOutline as UserOutline,
   LockClosedOutline,
-  MailOutline
+  MailOutline,
+  BusinessOutline
 } from '@vicons/ionicons5'
 
 const router = useRouter()
@@ -232,6 +269,7 @@ const TERMS_URL = '/terms'
 const formRef = ref()
 const loading = ref(false)
 const isRegister = ref(route.name === 'Register')
+const ssoOrgId = ref('')
 
 const form = reactive({
   username: '',
@@ -258,6 +296,44 @@ const applyLoginQueryHints = () => {
   }
 }
 onMounted(applyLoginQueryHints)
+
+// 企业 SSO 深链：/login?sso=<orgId> 预填组织 ID（仍需用户点按钮，绝不自动跳转）。
+// 后端 start 失败会 302 回 ?sso_error=<code>，这里映射为四语文案，避免 JSON 错误页。
+const ssoError = ref('')
+const ssoErrorKey = (code: string): string => {
+  if (code === 'sso_disabled') return 'sso.errors.disabled'
+  if (code === 'sso_rate_limited') return 'sso.errors.rateLimited'
+  if (code === 'sso_invalid_request') return 'sso.errors.invalidRequest'
+  if (code === 'sso_not_configured') return 'sso.errors.notConfigured'
+  if (code.startsWith('issuer_') || code === 'sso_misconfigured') return 'sso.errors.config'
+  return 'sso.errors.failed'
+}
+onMounted(() => {
+  const sso = route.query.sso
+  if (typeof sso === 'string' && sso.trim()) {
+    ssoOrgId.value = sso.trim()
+  }
+  const error = route.query.sso_error
+  if (typeof error === 'string' && error) {
+    ssoError.value = t(ssoErrorKey(error))
+  }
+})
+
+// 跳转后端 BFF start：state/nonce/PKCE 全部由服务端生成；前端只传组织与
+// 已按站内规则净化过的 return_to（服务端会再校验一次）。
+const startSso = () => {
+  const org = ssoOrgId.value.trim()
+  if (!org) {
+    message.warning(t('sso.orgRequired'))
+    return
+  }
+  const apiBase = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/+$/, '')
+  const params = new URLSearchParams({
+    org,
+    return_to: resolvePostAuthTarget(route.query.redirect)
+  })
+  window.location.assign(`${apiBase}/auth/sso/start?${params.toString()}`)
+}
 
 watch(() => route.name, (newName) => {
   isRegister.value = newName === 'Register'

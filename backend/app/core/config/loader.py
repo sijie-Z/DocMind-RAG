@@ -268,6 +268,78 @@ def validate_webhook_runtime(settings_obj: Settings) -> None:
         ) from exc
 
 
+def validate_sso_runtime(settings_obj: Settings) -> None:
+    """企业 SSO fail-closed 启动校验（批次十九）。
+
+    ``SSO_ENABLED=true`` 时必须同时具备：
+
+    - 合法且独立的 Fernet key（``SSO_ENCRYPTION_KEY``）：否则 client secret
+      无法加解密，宁可启动失败；
+    - ``PUBLIC_BASE_URL`` / ``FRONTEND_URL``：均为绝对 http(s) URL，且生产
+      环境必须 HTTPS（localhost 开发例外）。前者用于固定 OIDC redirect_uri
+      ——绝不从请求 Host 头拼接；后者是回调成功后唯一允许的跳转目标；
+    - 可选的 ``SSO_ALLOWED_ISSUERS``：逗号分隔的 HTTPS issuer allowlist，
+      任一非法条目直接失败（避免拼写错误让 allowlist 静默失效）。
+
+    关闭时（默认）不消费这些字段，不给既有部署增加必填项。
+    """
+    if not getattr(settings_obj, "SSO_ENABLED", False):
+        return
+
+    from app.core.outbound_url import OutboundUrlError, parse_outbound_url
+
+    key = (getattr(settings_obj, "SSO_ENCRYPTION_KEY", "") or "").strip()
+    if not key:
+        raise ConfigError(
+            "settings.SSO_ENCRYPTION_KEY",
+            "SSO_ENABLED=true 时必须配置 SSO_ENCRYPTION_KEY（独立 Fernet key，fail-closed）",
+        )
+    try:
+        from cryptography.fernet import Fernet
+
+        Fernet(key.encode("utf-8"))
+    except Exception as exc:
+        raise ConfigError(
+            "settings.SSO_ENCRYPTION_KEY",
+            f"不是合法的 Fernet key: {exc}",
+        ) from exc
+
+    # 独立密钥纪律：SSO key 绝不能与 JWT / webhook key 复用（任一泄露会横向扩散）。
+    for other_field in ("JWT_SECRET_KEY", "SECRET_KEY", "WEBHOOK_ENCRYPTION_KEY"):
+        other = (getattr(settings_obj, other_field, "") or "").strip()
+        if other and key == other:
+            raise ConfigError(
+                "settings.SSO_ENCRYPTION_KEY",
+                f"SSO_ENCRYPTION_KEY 不得与 {other_field} 相同（必须独立）",
+            )
+
+    allow_localhost = bool(getattr(settings_obj, "SSO_ALLOW_LOCALHOST", False))
+    for field in ("PUBLIC_BASE_URL", "FRONTEND_URL"):
+        value = (getattr(settings_obj, field, "") or "").strip()
+        if not value:
+            raise ConfigError(
+                f"settings.{field}",
+                f"SSO_ENABLED=true 时必须配置 {field}（绝对 URL）",
+            )
+        try:
+            # 默认严格 HTTPS；只有显式 SSO_ALLOW_LOCALHOST=true 才允许本地 http。
+            parse_outbound_url(value, allow_localhost_http=allow_localhost)
+        except OutboundUrlError as exc:
+            raise ConfigError(f"settings.{field}", f"不是合法的 HTTPS URL: {exc}") from exc
+
+    allowlist = (getattr(settings_obj, "SSO_ALLOWED_ISSUERS", "") or "").strip()
+    for item in (part.strip() for part in allowlist.split(",")):
+        if not item:
+            continue
+        try:
+            parse_outbound_url(item)
+        except OutboundUrlError as exc:
+            raise ConfigError(
+                "settings.SSO_ALLOWED_ISSUERS",
+                f"allowlist 条目 {item!r} 非法: {exc}",
+            ) from exc
+
+
 # ──────────────────────────────────────────────────────────────
 # 打码与 hash
 # ──────────────────────────────────────────────────────────────
@@ -344,6 +416,7 @@ def load_settings(profile: str | None = None, patches: list[str] | None = None) 
     _apply_hardware_tier(settings_obj)
     _apply_es_index_name(settings_obj)
     validate_webhook_runtime(settings_obj)
+    validate_sso_runtime(settings_obj)
 
     _settings = settings_obj
     _active_profile = name

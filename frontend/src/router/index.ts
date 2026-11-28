@@ -82,6 +82,16 @@ export const routes: RouteRecordRaw[] = [
       requiresAuth: false
     }
   },
+  // 企业 SSO 回调：匿名可达（此时尚未登录），由页面用一次性 code 换 token。
+  {
+    path: '/auth/sso/callback',
+    name: 'SsoCallback',
+    component: () => import('@/views/login/SsoCallback.vue'),
+    meta: {
+      title: 'router.ssoCallback',
+      requiresAuth: false
+    }
+  },
   // 法务占位页：登录页 /privacy、/terms 链接的真实落点（匿名可访问）。
   // 正式法务文本上线后，只需替换 views/legal/index.vue 的内容，路由保持稳定。
   {

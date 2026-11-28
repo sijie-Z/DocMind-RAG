@@ -5,10 +5,10 @@
     "sse_event_types": 25,
     "endpoint_modules": 37,
     "endpoint_files": 36,
-    "frontend_routes": 49,
+    "frontend_routes": 50,
     "registered_tools": 32,
     "default_tools": 10,
-    "http_route_decorators": 323,
+    "http_route_decorators": 331,
     "websocket_route_decorators": 3
   },
   "sources": {

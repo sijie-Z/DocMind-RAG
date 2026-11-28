@@ -32,6 +32,7 @@ const authMocks = vi.hoisted(() => ({
 
 vi.mock('@/api/agent', () => ({ agentApi: apiMocks }))
 vi.mock('@/api/auth', () => ({
+  exchangeSsoCode: vi.fn(),
   loginWithJson: authMocks.loginWithJson,
   logout: authMocks.logout,
   register: vi.fn(),

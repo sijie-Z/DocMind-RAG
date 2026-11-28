@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
-import { loginWithJson, register as apiRegister, getUserProfile, logout as apiLogout } from '@/api/auth'
+import { loginWithJson, register as apiRegister, getUserProfile, logout as apiLogout, exchangeSsoCode } from '@/api/auth'
 import { setToken, setRefreshToken, removeToken, getToken, getRefreshToken } from '@/utils/auth'
 import type { UserInfo, LoginForm, RegisterForm } from '@/types/user'
 import type { AxiosError } from 'axios'
@@ -235,6 +235,25 @@ export const useUserStore = defineStore('user', () => {
     return request
   }
   
+  // 密码登录与 SSO exchange 共用：写入 token/refresh/用户身份。
+  // 登录响应双兼容（data 包装或平铺）由调用方解包后传入 payload。
+  const _applyTokenPayload = async (payload: Record<string, unknown>) => {
+    const access_token = payload.access_token as string
+    const refresh_token = payload.refresh_token as string | undefined
+    const expires_in = payload.expires_in as number | undefined
+    const loginUserInfo = payload.user_info as UserInfo | undefined
+
+    setToken(access_token, expires_in ?? 86400)
+    if (refresh_token) setRefreshToken(refresh_token)
+
+    if (loginUserInfo) {
+      _applyValidatedAuth(access_token, loginUserInfo)
+    } else {
+      token.value = access_token
+      await getUserInfo()
+    }
+  }
+
   // 方法
   const login = async (form: LoginForm) => {
     try {
@@ -245,20 +264,7 @@ export const useUserStore = defineStore('user', () => {
         throw new Error((raw?.message as string) || '后端返回数据格式错误')
       }
 
-      const access_token = payload.access_token as string
-      const refresh_token = payload.refresh_token as string | undefined
-      const expires_in = payload.expires_in as number | undefined
-      const loginUserInfo = payload.user_info as UserInfo | undefined
-
-      setToken(access_token, expires_in ?? 86400)
-      if (refresh_token) setRefreshToken(refresh_token)
-
-      if (loginUserInfo) {
-        _applyValidatedAuth(access_token, loginUserInfo)
-      } else {
-        token.value = access_token
-        await getUserInfo()
-      }
+      await _applyTokenPayload(payload)
 
       // 用户设置由登录后的布局挂载统一拉取（fetchSettings 单飞）——登录页
       // 不重复发 GET /user/settings，避免首屏两个同源请求。
@@ -268,6 +274,26 @@ export const useUserStore = defineStore('user', () => {
       return {
         success: false,
         message: _extractErrorMessage(error, '登录失败')
+      }
+    }
+  }
+
+  // 企业 SSO 回调：一次性 code 换 token；失败由回调页展示，不在此弹全局 toast。
+  const completeSsoLogin = async (code: string) => {
+    try {
+      const response = await exchangeSsoCode(code)
+      const raw = response.data as unknown as Record<string, unknown>
+      const payload = (raw?.data as Record<string, unknown>) ?? raw
+      // SSO exchange 必须一次返回完整身份；缺失时不得先落 token（避免半登录态）。
+      if (!payload || !payload.access_token || !payload.user_info) {
+        throw new Error((raw?.message as string) || 'SSO response missing access_token')
+      }
+      await _applyTokenPayload(payload)
+      return { success: true as const }
+    } catch (error: unknown) {
+      return {
+        success: false as const,
+        message: _extractErrorMessage(error, 'SSO login failed')
       }
     }
   }
@@ -500,6 +526,7 @@ export const useUserStore = defineStore('user', () => {
 
     // 方法
     login,
+    completeSsoLogin,
     register,
     getUserInfo,
     logout,
