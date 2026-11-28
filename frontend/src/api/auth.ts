@@ -77,3 +77,26 @@ export function getUserProfile() {
     '/users/me'
   )
 }
+
+/**
+ * 企业 SSO：用回调页拿到的一次性 code 换 TokenResponse。
+ *
+ * token 绝不进 URL；code 只能消费一次。`X-Silent-Error` +
+ * `_skipAuthRefresh`：错误由回调页统一呈现，且此时尚未登录，
+ * 401 不得触发「刷新→自动登出」链。
+ */
+export function exchangeSsoCode(code: string) {
+  const config = {
+    headers: { 'X-Silent-Error': '1' },
+    _skipAuthRefresh: true,
+    // 一次性 code 与回调浏览器 cookie 绑定；同源请求需带上 cookie。
+    withCredentials: true,
+  }
+  return request.post<ApiResponse<{
+    access_token: string
+    token_type: string
+    expires_in: number
+    refresh_token: string
+    user_info: UserInfo
+  }>>('/auth/sso/exchange', { code }, config)
+}

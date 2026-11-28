@@ -19,6 +19,25 @@ vi.mock('@/api/organization', () => ({
   updateOrganizationSettings: vi.fn(),
 }))
 
+// 批次十九：设置页新增 SSO 面板；该用例只关心既有设置卡，SSO 面板返回空配置。
+vi.mock('@/api/sso', () => ({
+  getOrganizationSso: vi.fn().mockResolvedValue({
+    data: {
+      organization_id: 7,
+      available: true,
+      configured: false,
+      issuer: '',
+      client_id: '',
+      client_secret_set: false,
+      enabled: false,
+      domains: [],
+      updated_at: null,
+    },
+  }),
+  updateOrganizationSso: vi.fn(),
+  deleteOrganizationSso: vi.fn(),
+}))
+
 // 页面通过 useDedupedMessage 呈现唯一提示；替身直接记录调用，断言「提示数量/文案」。
 const messageMock = vi.hoisted(() => ({
   success: vi.fn(),

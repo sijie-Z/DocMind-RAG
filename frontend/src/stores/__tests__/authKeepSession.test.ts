@@ -19,6 +19,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 
 vi.mock('@/api/auth', () => ({
+  exchangeSsoCode: vi.fn(),
   loginWithJson: vi.fn(),
   register: vi.fn(),
   getUserProfile: vi.fn(),

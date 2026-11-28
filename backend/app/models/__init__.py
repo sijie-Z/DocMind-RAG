@@ -38,6 +38,11 @@ from app.models.review import (
     ReviewTemplateVersion,
 )
 from app.models.scheduled_task import ScheduledTask, ScheduleRunStatus, ScheduleType
+from app.models.sso import (
+    OrganizationSsoConfig,
+    OrganizationSsoDomain,
+    UserSsoIdentity,
+)
 from app.models.token_usage import TokenUsageRecord
 from app.models.user import User
 from app.models.user_audit import UserActivityLog, UserLoginSession
@@ -67,6 +72,9 @@ __all__ = [
     "OrgSkillVersion",
     "Organization",
     "OrganizationSettings",
+    "OrganizationSsoConfig",
+    "OrganizationSsoDomain",
+    "UserSsoIdentity",
     "user_organization",
     "Document",
     "ChatSession",

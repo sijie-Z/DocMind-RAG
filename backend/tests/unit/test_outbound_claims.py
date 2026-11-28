@@ -308,11 +308,11 @@ def test_readme_module_counts_match_code():
     assert counts == {
         "endpoints": 36,
         "routers": 37,
-        "services": 50,
-        "models": 29,
+        "services": 51,
+        "models": 30,
         "views": 27,
-        "route_records": 49,
-        "route_names": 44,
+        "route_records": 50,
+        "route_names": 45,
     }, f"代码侧计数已漂移: {counts}；请同步 README 与本测试"
 
     def _api_table_data_rows(rel: str, start: str) -> int:
@@ -414,9 +414,13 @@ def test_readme_module_counts_match_code():
             "35 个文件",
             "48 个服务",
             "49 个服务",
+            "50 个服务",
             "28 个模型文件",
+            "29 个模型文件",
             "26 个页面模块，48 条路由记录 / 43 条具名路由",
             "48 条路由记录（43 条具名路由",
+            "27 个页面模块，49 条路由记录 / 44 条具名路由",
+            "49 条路由记录（44 条具名路由",
         ],
     )
     _assert_present(
@@ -425,10 +429,10 @@ def test_readme_module_counts_match_code():
             "37 个端点模块",
             "注册 37 个模块",
             "36 个文件",
-            "50 个服务",
-            "29 个模型文件",
-            "27 个页面模块，49 条路由记录 / 44 条具名路由",
-            "49 条路由记录（44 条具名路由",
+            "51 个服务",
+            "30 个模型文件",
+            "27 个页面模块，50 条路由记录 / 45 条具名路由",
+            "50 条路由记录（45 条具名路由",
         ],
     )
     _assert_absent(
@@ -512,9 +516,13 @@ def test_readme_module_counts_match_code():
             "35 files",
             "48 services",
             "49 services",
+            "50 services",
             "28 model files",
+            "29 model files",
             "26 page modules, 48 route records / 43 named routes",
             "48 route records (43 named routes",
+            "27 page modules, 49 route records / 44 named routes",
+            "49 route records (44 named routes",
         ],
     )
     _assert_present(
@@ -523,10 +531,10 @@ def test_readme_module_counts_match_code():
             "37 endpoint modules",
             "37 modules registered",
             "36 files",
-            "50 services",
-            "29 model files",
-            "27 page modules, 49 route records / 44 named routes",
-            "49 route records (44 named routes",
+            "51 services",
+            "30 model files",
+            "27 page modules, 50 route records / 45 named routes",
+            "50 route records (45 named routes",
         ],
     )
 

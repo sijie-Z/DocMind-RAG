@@ -31,6 +31,7 @@ vi.mock('@/router', () => ({
 }))
 
 vi.mock('@/api/auth', () => ({
+  exchangeSsoCode: vi.fn(),
   loginWithJson: vi.fn(),
   register: vi.fn(),
   getUserProfile: vi.fn(),

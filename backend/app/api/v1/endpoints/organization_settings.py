@@ -14,12 +14,19 @@ import json
 
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy import desc, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.security import get_bound_api_key_org_id, get_current_user, require_org_admin
-from app.exceptions import AuthorizationError, NotFoundError
+from app.exceptions import (
+    AuthorizationError,
+    NotFoundError,
+    ServiceUnavailableError,
+    ValidationError,
+)
 from app.models.organization import Organization, user_organization
+from app.models.sso import OrganizationSsoDomain
 from app.models.user import User
 from app.models.user_audit import UserActivityLog
 from app.schemas.organization_settings import (
@@ -28,6 +35,8 @@ from app.schemas.organization_settings import (
     OrganizationSettingsResponse,
     OrganizationSettingsUpdate,
 )
+from app.schemas.sso import SsoConfigResponse, SsoConfigUpdate, SsoDomainRequest
+from app.services import sso_service
 from app.services.audit_service import audit_service
 from app.services.organization_settings_service import (
     organization_settings_service,
@@ -172,3 +181,284 @@ async def get_organization_settings_audit(
         for log, username in rows
     ]
     return OrganizationSettingsAuditResponse(items=items)
+
+
+# ── 企业 SSO（批次十九）：管理 CRUD + 域名 ────────────────────────────
+# 路径：/api/v1/organizations/{organization_id}/sso[/domains]
+# 鉴权：仅本组织管理员或平台超管；secret 写-only（响应只有 client_secret_set）。
+# 审计：所有写入落 user_activity_logs；detail 绝不包含 secret/密文。
+
+SSO_AUDIT_TARGET = "organization_sso"
+SSO_CONFIG_AUDIT_ACTION = "update_organization_sso"
+SSO_DELETE_AUDIT_ACTION = "delete_organization_sso"
+SSO_DOMAIN_AUDIT_ACTION = "update_organization_sso_domains"
+
+
+def _require_sso_enabled() -> None:
+    """全局关闭时管理面 503（公开面 404），绝不接受 secret 写入。"""
+    if not sso_service.is_enabled():
+        raise ServiceUnavailableError(
+            "企业 SSO 未启用",
+            error_code="SSO_DISABLED",
+        )
+
+
+def _raise_sso_error(exc: sso_service.SsoError) -> None:
+    """把 SSO 领域错误映射为统一错误信封（secret/外部响应不进入 detail）。"""
+    if isinstance(exc, (sso_service.SsoNotFoundError, sso_service.NotFoundDomainError)):
+        raise NotFoundError("SSO 配置不存在") from exc
+    if isinstance(exc, sso_service.SsoValidationError):
+        raise ValidationError("SSO 配置非法", detail=exc.code) from exc
+    if isinstance(exc, sso_service.SsoConfigError):
+        raise ServiceUnavailableError(
+            "企业 SSO 未正确配置",
+            error_code="SSO_MISCONFIGURED",
+            detail=exc.code,
+        ) from exc
+    raise ServiceUnavailableError(
+        "企业 SSO 暂不可用", error_code="SSO_UNAVAILABLE", detail=exc.code
+    ) from exc
+
+
+async def _sso_response(db: AsyncSession, organization_id: int) -> SsoConfigResponse:
+    config = await sso_service.get_config_optional(db, organization_id)
+    if config is None:
+        return SsoConfigResponse(organization_id=organization_id, configured=False)
+    # 重新加载关联，避免同事务内新增域名后 relationship 仍是旧快照。
+    await db.refresh(config, attribute_names=["domains"])
+    return SsoConfigResponse(
+        organization_id=organization_id,
+        configured=True,
+        issuer=config.issuer,
+        client_id=config.client_id,
+        client_secret_set=bool(config.secret_ciphertext),
+        enabled=bool(config.enabled),
+        domains=sorted(domain.domain for domain in config.domains),
+        updated_at=config.updated_at,
+    )
+
+
+async def _replace_domains(db: AsyncSession, config, domains: list[str]) -> list[str]:
+    """全量替换域名；跨配置冲突即 400（全局唯一）。"""
+    desired: list[str] = []
+    for raw in domains:
+        normalized = sso_service.normalize_domain(raw)
+        if normalized not in desired:
+            desired.append(normalized)
+
+    current_rows = (
+        (
+            await db.execute(
+                select(OrganizationSsoDomain).where(OrganizationSsoDomain.config_id == config.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    current = {row.domain: row for row in current_rows}
+    for domain, row in current.items():
+        if domain not in desired:
+            await db.delete(row)
+    for domain in desired:
+        if domain in current:
+            continue
+        elsewhere = (
+            await db.execute(
+                select(OrganizationSsoDomain.id).where(
+                    OrganizationSsoDomain.domain == domain,
+                    OrganizationSsoDomain.config_id != config.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if elsewhere is not None:
+            raise sso_service.SsoValidationError("domain_conflict")
+        db.add(OrganizationSsoDomain(config_id=config.id, domain=domain))
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        # 并发/竞态下的唯一约束冲突：统一映射 400，不冒泡成 500。
+        raise sso_service.SsoValidationError("domain_conflict") from exc
+    return desired
+
+
+@router.get(
+    "/{organization_id}/sso",
+    response_model=SsoConfigResponse,
+    summary="获取组织 SSO 配置（管理员；secret 掩码）",
+)
+async def get_organization_sso(
+    organization_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    # 先做 RBAC/成员/组织存在性校验（全局关闭也不得向非管理员泄露配置态）。
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+    # 全局关闭时读取返回禁用态（200），不回显任何已存配置；写操作仍 503。
+    if not sso_service.is_enabled():
+        return SsoConfigResponse(organization_id=organization_id, available=False, configured=False)
+    return await _sso_response(db, organization_id)
+
+
+@router.put(
+    "/{organization_id}/sso",
+    response_model=SsoConfigResponse,
+    summary="创建/更新组织 SSO 配置（管理员，审计）",
+)
+async def update_organization_sso(
+    organization_id: int,
+    payload: SsoConfigUpdate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sso_enabled()
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+
+    try:
+        config = await sso_service.upsert_config(
+            db,
+            organization_id,
+            issuer=payload.issuer,
+            client_id=payload.client_id,
+            client_secret=payload.client_secret,
+            enabled=payload.enabled,
+        )
+        domains = None
+        if payload.domains is not None:
+            domains = await _replace_domains(db, config, payload.domains)
+    except sso_service.SsoError as exc:
+        await db.rollback()
+        _raise_sso_error(exc)
+
+    # commit 后 ORM 属性会过期（async 下再访问需 await refresh），先固化审计 detail。
+    detail = {
+        "issuer": config.issuer,
+        "client_id": config.client_id,
+        "enabled": bool(config.enabled),
+        "secret_set": bool(config.secret_ciphertext),
+        "domains": domains,
+    }
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SSO_CONFIG_AUDIT_ACTION,
+        target_type=SSO_AUDIT_TARGET,
+        target_id=str(organization_id),
+        detail=json.dumps(detail, ensure_ascii=False),
+        request=request,
+        db=db,
+    )
+    return await _sso_response(db, organization_id)
+
+
+@router.delete(
+    "/{organization_id}/sso",
+    response_model=dict,
+    summary="删除组织 SSO 配置（管理员，审计）",
+)
+async def delete_organization_sso(
+    organization_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sso_enabled()
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+
+    config = await sso_service.get_config_optional(db, organization_id)
+    if config is None:
+        raise NotFoundError("SSO 配置不存在")
+    await db.delete(config)
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SSO_DELETE_AUDIT_ACTION,
+        target_type=SSO_AUDIT_TARGET,
+        target_id=str(organization_id),
+        detail="删除组织 SSO 配置（域名与身份绑定级联清理）",
+        request=request,
+        db=db,
+    )
+    return {"success": True, "message": "SSO 配置已删除"}
+
+
+@router.post(
+    "/{organization_id}/sso/domains",
+    response_model=SsoConfigResponse,
+    summary="新增 JIT 允许域名（管理员，审计）",
+)
+async def add_organization_sso_domain(
+    organization_id: int,
+    payload: SsoDomainRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sso_enabled()
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+
+    try:
+        config = await sso_service.get_config_optional(db, organization_id)
+        if config is None:
+            raise sso_service.SsoNotFoundError()
+        domain = await sso_service.add_domain(db, config, payload.domain)
+    except sso_service.SsoError as exc:
+        await db.rollback()
+        _raise_sso_error(exc)
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SSO_DOMAIN_AUDIT_ACTION,
+        target_type=SSO_AUDIT_TARGET,
+        target_id=str(organization_id),
+        detail=json.dumps({"added": domain}, ensure_ascii=False),
+        request=request,
+        db=db,
+    )
+    return await _sso_response(db, organization_id)
+
+
+@router.delete(
+    "/{organization_id}/sso/domains/{domain}",
+    response_model=SsoConfigResponse,
+    summary="删除 JIT 允许域名（管理员，审计）",
+)
+async def remove_organization_sso_domain(
+    organization_id: int,
+    domain: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sso_enabled()
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+
+    try:
+        config = await sso_service.get_config_optional(db, organization_id)
+        if config is None:
+            raise sso_service.SsoNotFoundError()
+        await sso_service.remove_domain(db, config, domain)
+    except sso_service.SsoError as exc:
+        await db.rollback()
+        _raise_sso_error(exc)
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SSO_DOMAIN_AUDIT_ACTION,
+        target_type=SSO_AUDIT_TARGET,
+        target_id=str(organization_id),
+        detail=json.dumps({"removed": domain}, ensure_ascii=False),
+        request=request,
+        db=db,
+    )
+    return await _sso_response(db, organization_id)

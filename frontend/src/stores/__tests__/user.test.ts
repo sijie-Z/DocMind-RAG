@@ -15,6 +15,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 
 vi.mock('@/api/auth', () => ({
+  exchangeSsoCode: vi.fn(),
   loginWithJson: vi.fn(),
   register: vi.fn(),
   getUserProfile: vi.fn(),
@@ -42,10 +43,10 @@ vi.mock('@/utils/auth', () => ({
 }))
 
 import { useUserStore } from '@/stores/user'
-import { loginWithJson, getUserProfile } from '@/api/auth'
+import { exchangeSsoCode, loginWithJson, getUserProfile } from '@/api/auth'
 import { getUserSettings, switchOrganization as switchOrganizationApi } from '@/api/user'
 import { useNotificationStore } from '@/stores/notification'
-import { getToken } from '@/utils/auth'
+import { getToken, setRefreshToken, setToken } from '@/utils/auth'
 import type { UserInfo } from '@/types/user'
 
 function makeInfo(overrides: Partial<UserInfo> = {}): UserInfo {
@@ -238,5 +239,47 @@ describe('useUserStore · fetchSettings 并发单飞', () => {
     resolveRequest({ data: { data: { theme: 'light' } } })
     await pending
     expect(store.settings.theme).toBe('dark')
+  })
+
+  it('completeSsoLogin：一次性 code 换 token 并应用身份', async () => {
+    vi.mocked(exchangeSsoCode).mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          access_token: 'sso-token',
+          refresh_token: 'sso-refresh',
+          expires_in: 3600,
+          user_info: makeInfo({ id: 8, email: 'sso@example.com' }),
+        },
+      },
+    } as never)
+
+    const store = useUserStore()
+    const result = await store.completeSsoLogin('one-time-code')
+
+    expect(result).toEqual({ success: true })
+    expect(exchangeSsoCode).toHaveBeenCalledWith('one-time-code')
+    expect(setToken).toHaveBeenCalledWith('sso-token', 3600)
+    expect(setRefreshToken).toHaveBeenCalledWith('sso-refresh')
+    expect(store.userInfo?.id).toBe(8)
+  })
+
+  it('completeSsoLogin：exchange 失败不写入身份', async () => {
+    vi.mocked(exchangeSsoCode).mockRejectedValueOnce(new Error('code expired'))
+    const store = useUserStore()
+    const result = await store.completeSsoLogin('used-code')
+    expect(result.success).toBe(false)
+    expect(result.message).toContain('code expired')
+    expect(setToken).not.toHaveBeenCalled()
+  })
+
+  it('completeSsoLogin：响应缺 user_info 时不落 token', async () => {
+    vi.mocked(exchangeSsoCode).mockResolvedValueOnce({
+      data: { success: true, data: { access_token: 'partial' } },
+    } as never)
+    const store = useUserStore()
+    const result = await store.completeSsoLogin('partial-code')
+    expect(result.success).toBe(false)
+    expect(setToken).not.toHaveBeenCalled()
   })
 })

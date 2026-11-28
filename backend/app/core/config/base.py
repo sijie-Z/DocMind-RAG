@@ -237,3 +237,21 @@ class BaseAppSettings(BaseSettings):
     # session_mode=reuse 命中后加载的历史消息条数上限（issue #497）：最近 N 条，
     # 按 agent 聊天格式传入 AgentService.chat(history=...)。
     WEBHOOK_REUSE_HISTORY_LIMIT: int = 20
+
+    # ── 企业 SSO（OIDC BFF MVP，批次十九）────────────────────────────────
+    # 默认全关：关闭时公开 SSO 端点一律 404、管理端点 503，既有密码登录路径
+    # 完全不受影响。开启需同时配置 SecuritySettings.SSO_ENCRYPTION_KEY（独立
+    # Fernet key）以及 PUBLIC_BASE_URL / FRONTEND_URL；缺失或非法由 config
+    # loader fail-closed（启动失败），绝不带着半配置状态运行。
+    SSO_ENABLED: bool = False
+    # 后端固定回调基址（如 https://docmind.example.com）。绝不从请求 Host/
+    # X-Forwarded-* 拼 redirect_uri——Host 头可被伪造，会把授权码送到攻击者域。
+    PUBLIC_BASE_URL: str = ""
+    # 前端站点基址（如 https://docmind.example.com）。回调成功后只跳这里。
+    FRONTEND_URL: str = ""
+    # 可选全局 issuer allowlist，逗号分隔；为空时仅执行 HTTPS + SSRF 防护。
+    SSO_ALLOWED_ISSUERS: str = ""
+    # 显式本地开发/测试例外（默认 false）：仅当它为 true 时，PUBLIC_BASE_URL /
+    # FRONTEND_URL 允许 http://localhost。IdP issuer 与外呼端点始终要求 HTTPS，
+    # 且默认拒绝 localhost/私网/元数据地址——绝不能靠此开关在生产放开。
+    SSO_ALLOW_LOCALHOST: bool = False

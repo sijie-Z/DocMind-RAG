@@ -78,5 +78,7 @@ export function isBlockedPublicKbEntryTarget(
   flags: PublicKbEntryGuardFlags,
 ): boolean {
   if (flags.requiresAuth || flags.requiresAdmin || flags.requiresPlatformAdmin) return true
-  return name === 'Login' || name === 'Register' || name === 'FirstHome'
+  return (
+    name === 'Login' || name === 'Register' || name === 'FirstHome' || name === 'SsoCallback'
+  )
 }
