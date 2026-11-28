@@ -319,6 +319,17 @@ async def scheduled_tasks_loop():
     await scheduler_engine.run_loop()
 
 
+async def connector_sync_loop():
+    """URL/网站连接器同步循环（CONNECTOR_ENABLED 门控，见 lifespan）。
+
+    到期领取使用 ``FOR UPDATE SKIP LOCKED``，因此 web/worker 多入口同时启动
+    也不会重复领取同一数据源；关闭时由 lifespan cancel。
+    """
+    from app.services.connector_service import connector_scheduler
+
+    await connector_scheduler.run_loop()
+
+
 async def terminal_service_startup():
     """持久终端启动接线（issue #477）：注册 worker 心跳 → 清理孤儿 → 回收循环。
 
@@ -426,6 +437,8 @@ class LifespanDeps:
     resolve_backend_port: Callable[[], int]
     metrics_snapshot_task: Callable[[], Any]
     scheduled_tasks_loop: Callable[[], Any]
+    # 批次二十：URL/网站连接器同步循环（CONNECTOR_ENABLED 门控）。
+    connector_sync_loop: Callable[[], Any] = connector_sync_loop
     # issue #477：持久终端生命周期（有默认值，app/main.py 兼容壳无需改动）。
     terminal_service_startup: Callable[[], Any] = terminal_service_startup
     terminal_service_stop: Callable[[], Any] = terminal_service_stop
@@ -449,6 +462,7 @@ DEFAULT_LIFESPAN_DEPS = LifespanDeps(
     resolve_backend_port=resolve_backend_port,
     metrics_snapshot_task=metrics_snapshot_task,
     scheduled_tasks_loop=scheduled_tasks_loop,
+    connector_sync_loop=connector_sync_loop,
     schema_guard=enforce_schema_guard,
 )
 
@@ -622,6 +636,16 @@ def build_lifespan(deps: LifespanDeps):
             else:
                 logger.info("ENABLE_SCHEDULER=false，定时任务调度器不启动")
 
+            # 批次二十：URL/网站连接器同步循环（CONNECTOR_ENABLED 门控）。
+            # web 与 worker 入口都启动；到期领取用 FOR UPDATE SKIP LOCKED 互斥，
+            # 不会重复同步同一数据源。无新 Kafka topic：文档走本机处理。
+            connector_task: asyncio.Task | None = None
+            if settings.CONNECTOR_ENABLED and get_active_entrypoint() in ("web", "worker"):
+                connector_task = asyncio.create_task(deps.connector_sync_loop())
+                logger.info("URL 连接器同步循环已启动（entrypoint=%s）", get_active_entrypoint())
+            else:
+                logger.info("CONNECTOR_ENABLED=false 或入口不适用，URL 连接器同步循环不启动")
+
             # issue #478：Webhook outbox poll 循环。issue #497：``web`` 与
             # ``worker`` 入口都启动（worker 部署也能消费投递；两入口/多实例
             # 并行时靠 ``FOR UPDATE SKIP LOCKED`` 互斥，领取后立即提交租约
@@ -708,6 +732,15 @@ def build_lifespan(deps: LifespanDeps):
                 logger.info("定时任务调度器已取消")
         except Exception as e:
             logger.warning(f"取消定时任务调度器失败: {e}")
+
+        # 取消 URL 连接器同步循环（在途同步随事件循环终止；next_sync_at 已
+        # 在领取时推进，下一轮按间隔重试）
+        try:
+            if connector_task:
+                connector_task.cancel()
+                logger.info("URL 连接器同步循环已取消")
+        except Exception as e:
+            logger.warning(f"取消 URL 连接器同步循环失败: {e}")
 
         # 取消 Webhook outbox poll（在途处理随事件循环终止；processing 行由
         # 10 分钟租约超时后重新领取，不丢事件）

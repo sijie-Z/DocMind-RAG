@@ -1,0 +1,259 @@
+"""URL/网站连接器 API（批次二十 MVP）。
+
+权限/租户：
+- 读：``knowledge:read`` + ``knowledge_base:read``；
+- 写/删除/run-now：``knowledge:write`` + ``knowledge_base:manage`` + 组织管理员；
+- 所有查询按 ``require_organization`` 解析的有效组织过滤，跨组织 id 一律 404；
+- 目标知识库必须属于同一组织（服务层校验）。
+
+功能门控：``CONNECTOR_ENABLED=false``（默认）时本路由一律 404。
+审计：create/update/delete/run-now 与每次同步结果（计数/状态）均落审计；
+不记录 URL 与正文。
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.core.database import get_db
+from app.core.security import (
+    get_current_user,
+    permission_required,
+    require_org_admin,
+    require_organization,
+    require_scope,
+)
+from app.exceptions import NotFoundError
+from app.models.knowledge_source import ITEM_ACTIVE, KnowledgeSource
+from app.models.rbac import PermissionType
+from app.models.user import User
+from app.schemas.knowledge_source import (
+    KnowledgeSourceCreate,
+    KnowledgeSourceItemResponse,
+    KnowledgeSourceListResponse,
+    KnowledgeSourceResponse,
+    KnowledgeSourceRunNowResponse,
+    KnowledgeSourceUpdate,
+)
+from app.services.audit_service import audit_service
+from app.services.connector_service import connector_service
+
+router = APIRouter()
+
+
+async def require_connector_enabled() -> None:
+    if not settings.CONNECTOR_ENABLED:
+        raise NotFoundError("数据源功能未启用")
+
+
+def _to_response(
+    source: KnowledgeSource, *, include_items: bool = False
+) -> KnowledgeSourceResponse:
+    items = list(source.items or [])
+    return KnowledgeSourceResponse(
+        id=source.id,
+        organization_id=source.organization_id,
+        knowledge_base_id=source.knowledge_base_id,
+        name=source.name,
+        urls=list(source.urls or []),
+        interval_minutes=source.interval_minutes,
+        enabled=source.enabled,
+        created_by=source.created_by,
+        next_sync_at=source.next_sync_at,
+        last_synced_at=source.last_synced_at,
+        last_status=source.last_status,
+        last_error=source.last_error,
+        created_at=source.created_at,
+        updated_at=source.updated_at,
+        item_count=len(items),
+        error_count=sum(1 for item in items if item.status != ITEM_ACTIVE),
+        items=(
+            [KnowledgeSourceItemResponse.model_validate(item) for item in items]
+            if include_items
+            else []
+        ),
+    )
+
+
+@router.get(
+    "/",
+    response_model=KnowledgeSourceListResponse,
+    dependencies=[
+        Depends(require_connector_enabled),
+        Depends(require_scope("knowledge:read")),
+        Depends(permission_required([PermissionType.VIEW_KNOWLEDGE_BASE])),
+    ],
+)
+async def list_knowledge_sources(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    search: str | None = Query(None, max_length=200),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    org_id = await require_organization(current_user, db)
+    items, total = await connector_service.list_sources(
+        db, org_id, page=page, page_size=page_size, search=search
+    )
+    return KnowledgeSourceListResponse(
+        data=[_to_response(item, include_items=True) for item in items],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.post(
+    "/",
+    response_model=KnowledgeSourceResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[
+        Depends(require_connector_enabled),
+        Depends(require_scope("knowledge:write")),
+        Depends(permission_required([PermissionType.MANAGE_KNOWLEDGE_BASE])),
+    ],
+)
+async def create_knowledge_source(
+    payload: KnowledgeSourceCreate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    org_id = await require_organization(current_user, db)
+    await require_org_admin(db, current_user, org_id)
+    source = await connector_service.create_source(
+        db,
+        org_id,
+        name=payload.name,
+        knowledge_base_id=payload.knowledge_base_id,
+        urls=payload.urls,
+        interval_minutes=payload.interval_minutes,
+        enabled=payload.enabled,
+        created_by=current_user.id,
+    )
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="create_knowledge_source",
+        target_type="knowledge_source",
+        target_id=source.id,
+        detail=f"创建数据源: {source.name}（{len(source.urls)} 个 URL）",
+        db=db,
+    )
+    return _to_response(source, include_items=True)
+
+
+@router.get(
+    "/{source_id}",
+    response_model=KnowledgeSourceResponse,
+    dependencies=[
+        Depends(require_connector_enabled),
+        Depends(require_scope("knowledge:read")),
+        Depends(permission_required([PermissionType.VIEW_KNOWLEDGE_BASE])),
+    ],
+)
+async def get_knowledge_source(
+    source_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    org_id = await require_organization(current_user, db)
+    source = await connector_service.get_source(db, org_id, source_id)
+    return _to_response(source, include_items=True)
+
+
+@router.put(
+    "/{source_id}",
+    response_model=KnowledgeSourceResponse,
+    dependencies=[
+        Depends(require_connector_enabled),
+        Depends(require_scope("knowledge:write")),
+        Depends(permission_required([PermissionType.MANAGE_KNOWLEDGE_BASE])),
+    ],
+)
+async def update_knowledge_source(
+    source_id: str,
+    payload: KnowledgeSourceUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    org_id = await require_organization(current_user, db)
+    await require_org_admin(db, current_user, org_id)
+    source = await connector_service.update_source(
+        db,
+        org_id,
+        source_id,
+        name=payload.name,
+        knowledge_base_id=payload.knowledge_base_id,
+        urls=payload.urls,
+        interval_minutes=payload.interval_minutes,
+        enabled=payload.enabled,
+    )
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="update_knowledge_source",
+        target_type="knowledge_source",
+        target_id=source.id,
+        detail=f"更新数据源: {source.name}（启用={source.enabled}）",
+        db=db,
+    )
+    return _to_response(source, include_items=True)
+
+
+@router.delete(
+    "/{source_id}",
+    response_model=dict,
+    dependencies=[
+        Depends(require_connector_enabled),
+        Depends(require_scope("knowledge:write")),
+        Depends(permission_required([PermissionType.MANAGE_KNOWLEDGE_BASE])),
+    ],
+)
+async def delete_knowledge_source(
+    source_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    org_id = await require_organization(current_user, db)
+    await require_org_admin(db, current_user, org_id)
+    source = await connector_service.get_source(db, org_id, source_id)
+    name = source.name
+    await connector_service.delete_source(db, org_id, source_id)
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="delete_knowledge_source",
+        target_type="knowledge_source",
+        target_id=source_id,
+        detail=f"删除数据源: {name}（已生成文档保留）",
+        db=db,
+    )
+    return {"success": True, "message": "数据源已删除；已生成的文档保留"}
+
+
+@router.post(
+    "/{source_id}/run-now",
+    response_model=KnowledgeSourceRunNowResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[
+        Depends(require_connector_enabled),
+        Depends(require_scope("knowledge:write")),
+        Depends(permission_required([PermissionType.MANAGE_KNOWLEDGE_BASE])),
+    ],
+)
+async def run_knowledge_source_now(
+    source_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    org_id = await require_organization(current_user, db)
+    await require_org_admin(db, current_user, org_id)
+    source = await connector_service.queue_manual_sync(db, org_id, source_id)
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="run_knowledge_source",
+        target_type="knowledge_source",
+        target_id=source.id,
+        detail=f"手动触发数据源同步: {source.name}",
+        db=db,
+    )
+    return KnowledgeSourceRunNowResponse(accepted=True, source_id=source.id, status="running")

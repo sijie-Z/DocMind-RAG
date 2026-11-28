@@ -28,7 +28,7 @@ from app.core.database import Base
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 HEAD = "050_public_kb_chat"
-CURRENT_HEAD = "051_organization_sso"
+CURRENT_HEAD = "052_knowledge_sources"
 PREVIOUS = "049_public_kb"
 PUBLICATION = "kb_publication"
 DOCUMENT_PUBLICATION = "document_publication"
