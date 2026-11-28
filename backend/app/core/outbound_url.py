@@ -40,6 +40,10 @@ _NAT64_NETWORKS = (
     ipaddress.ip_network("64:ff9b::/96"),
     ipaddress.ip_network("64:ff9b:1::/48"),
 )
+# IPv4-compatible / IPv4-translated IPv6（::7f00:1、::ffff:0:7f00:1 等）：
+# ipaddress 不把它们识别为 ipv4_mapped，但部分栈会等价成对应 IPv4 地址。
+_IPV4_COMPATIBLE_NETWORK = ipaddress.ip_network("::/96")
+_IPV4_TRANSLATED_NETWORK = ipaddress.ip_network("::ffff:0:0/96")
 
 
 class OutboundUrlError(ValueError):
@@ -87,7 +91,17 @@ def is_disallowed_ip(address: str) -> bool:
             return True
         if any(ip in network for network in _NAT64_NETWORKS):
             return True
-    return not ip.is_global or ip.is_loopback or ip.is_link_local or ip.is_multicast
+        if ip in _IPV4_COMPATIBLE_NETWORK or ip in _IPV4_TRANSLATED_NETWORK:
+            return True
+    return (
+        not ip.is_global
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or getattr(ip, "is_site_local", False)
+        or ip.is_unspecified
+    )
 
 
 def is_disallowed_hostname(host: str) -> bool:

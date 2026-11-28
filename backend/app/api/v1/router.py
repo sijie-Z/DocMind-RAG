@@ -32,6 +32,7 @@ from app.api.v1.endpoints import (
     files,
     knowledge,
     knowledge_bases,
+    knowledge_sources,
     llm_config,
     manuals,
     mcp,
@@ -72,6 +73,13 @@ ROUTER_SPECS: dict[str, tuple[APIRouter, str, list[str], str]] = {
         knowledge_bases.router,
         "/knowledge-bases",
         ["知识库管理"],
+        "rag",
+    ),
+    # 批次二十：URL/网站连接器（数据源 CRUD + 手动/定时增量同步）。
+    "knowledge_sources": (
+        knowledge_sources.router,
+        "/knowledge-sources",
+        ["数据源"],
         "rag",
     ),
     # 合同核验案件（Batch 2）：建案/列表/详情/证据选择；证据只读 parser 原文。

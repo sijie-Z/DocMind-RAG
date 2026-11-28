@@ -255,3 +255,27 @@ class BaseAppSettings(BaseSettings):
     # FRONTEND_URL 允许 http://localhost。IdP issuer 与外呼端点始终要求 HTTPS，
     # 且默认拒绝 localhost/私网/元数据地址——绝不能靠此开关在生产放开。
     SSO_ALLOW_LOCALHOST: bool = False
+
+    # ── URL/网站连接器（批次二十）────────────────────────────────────────
+    # 总开关，默认关闭：关闭时 /api/v1/knowledge-sources 一律 404，后台同步
+    # 循环也不启动；既有上传/检索路径完全不受影响。
+    CONNECTOR_ENABLED: bool = False
+    # 单个数据源允许的 URL 数（去重后）。超过在创建/更新时 422。
+    CONNECTOR_MAX_URLS_PER_SOURCE: int = 20
+    # 单次抓取的响应体字节上限（流式读取，超限立即中止）。
+    CONNECTOR_MAX_BYTES: int = 2_000_000
+    # 单次抓取超时（秒）——连接/读取/写入/池等待统一上限。
+    CONNECTOR_TIMEOUT_SECONDS: int = 15
+    # 单次抓取的总时长上限（秒）：包住 DNS 解析、重定向、读取与正文抽取；
+    # 防止慢滴流/多跳用 per-op timeout 无限拖长。必须 >= CONNECTOR_TIMEOUT_SECONDS。
+    CONNECTOR_TOTAL_TIMEOUT_SECONDS: int = 30
+    # 显式本地开发/测试例外（默认 false）：仅当它为 true 时允许
+    # http://localhost / http://127.0.0.1 / http://[::1]（任意端口）。
+    # 其它私网/回环/链路本地/元数据地址始终拒绝，绝不能靠此开关在生产放开。
+    CONNECTOR_ALLOW_LOCALHOST: bool = False
+    # 同步间隔下限（分钟）。创建/更新时小于该值一律 422。
+    CONNECTOR_MIN_INTERVAL_MINUTES: int = 15
+    # 到期数据源扫描间隔（秒）。与文档处理无关，只控制连接器后台循环。
+    CONNECTOR_POLL_SECONDS: int = 60
+    # 每次抓取最多跟随的重定向跳数（逐跳重新做 URL/DNS 校验）。
+    CONNECTOR_MAX_REDIRECTS: int = 5

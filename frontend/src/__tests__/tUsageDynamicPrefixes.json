@@ -11,6 +11,8 @@
     "chat.rerankStatus.",
     "common.weekdays.",
     "evalRuns.trend.metrics.",
+    "knowledgeSources.itemStatus.",
+    "knowledgeSources.statusValues.",
     "orgSkills.reviewStatus.",
     "orgSkills.source.",
     "orgSkills.status.",

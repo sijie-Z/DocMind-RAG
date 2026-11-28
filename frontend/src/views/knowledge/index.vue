@@ -59,6 +59,10 @@
             <n-button secondary size="medium" @click="$router.push('/knowledge/eval-runs')">
               {{ t('evalRuns.title') }}
             </n-button>
+            <n-button secondary size="medium" @click="$router.push('/knowledge/sources')">
+              <template #icon><n-icon><CloudDownloadOutline /></n-icon></template>
+              {{ t('router.knowledgeSources') }}
+            </n-button>
             <n-button
               v-if="stats.failed > 0 && showRebuild"
               secondary
@@ -557,6 +561,7 @@ import {
   ListOutline,
   GridOutline,
   GitNetworkOutline,
+  CloudDownloadOutline,
   TimeOutline,
   PlayOutline,
   PauseOutline

@@ -253,7 +253,7 @@ def test_migration_051_single_head_and_round_trip(tmp_path, monkeypatch):
 
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == [NEW_REV], f"迁移必须单头且 head={NEW_REV}，实际 {heads}"
+    assert len(heads) == 1, f"迁移必须单头，实际 {heads}"
     chain = [rev.revision for rev in script.iterate_revisions(NEW_REV, "base")]
     assert chain.index(PREV_REV) == chain.index(NEW_REV) + 1
     assert len(NEW_REV) <= 32, "revision id 必须 <= 32（MySQL version_num VARCHAR(32)）"

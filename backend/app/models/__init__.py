@@ -10,6 +10,7 @@ from app.models.document import Document
 from app.models.eval_rubric import EvalRubric, EvalRubricRun, EvalRubricVersion
 from app.models.knowledge_base import KnowledgeBase
 from app.models.knowledge_job import KnowledgeJobStatus, KnowledgeProcessingJob
+from app.models.knowledge_source import KnowledgeSource, KnowledgeSourceItem
 from app.models.manual import SystemManual
 from app.models.notification import Notification
 from app.models.org_skill import OrgSkill, OrgSkillVersion
@@ -111,6 +112,8 @@ __all__ = [
     "UserActivityLog",
     "KnowledgeProcessingJob",
     "KnowledgeJobStatus",
+    "KnowledgeSource",
+    "KnowledgeSourceItem",
     "KnowledgeBase",
     "UserSettings",
     "Workflow",
