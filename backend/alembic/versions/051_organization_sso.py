@@ -56,13 +56,13 @@ def upgrade() -> None:
                 "created_at",
                 sa.DateTime(),
                 nullable=False,
-                server_default=sa.text("CURRENT_TIMESTAMP"),
+                server_default=sa.func.now(),
             ),
             sa.Column(
                 "updated_at",
                 sa.DateTime(),
                 nullable=False,
-                server_default=sa.text("CURRENT_TIMESTAMP"),
+                server_default=sa.func.now(),
             ),
             sa.ForeignKeyConstraint(
                 ["organization_id"],
@@ -91,7 +91,7 @@ def upgrade() -> None:
                 "created_at",
                 sa.DateTime(),
                 nullable=False,
-                server_default=sa.text("CURRENT_TIMESTAMP"),
+                server_default=sa.func.now(),
             ),
             sa.ForeignKeyConstraint(
                 ["config_id"],
@@ -122,7 +122,7 @@ def upgrade() -> None:
                 "created_at",
                 sa.DateTime(),
                 nullable=False,
-                server_default=sa.text("CURRENT_TIMESTAMP"),
+                server_default=sa.func.now(),
             ),
             sa.ForeignKeyConstraint(
                 ["config_id"],

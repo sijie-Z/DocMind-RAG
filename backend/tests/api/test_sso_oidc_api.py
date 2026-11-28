@@ -491,7 +491,8 @@ async def test_management_domain_crud_and_cross_config_conflict(api):
         json={"domain": "Sub.Example.com"},
     )
     assert add.status_code == 200
-    assert "sub.example.com" in add.json()["domains"]
+    # 精确等值而非子串包含：避免 CodeQL URL 子串清洗告警。
+    assert add.json()["domains"] == ["example.com", "sub.example.com"]
 
     removed = await api.client.delete(
         _base_url(f"/organizations/{ORG_ID}/sso/domains/sub.example.com")
@@ -550,7 +551,8 @@ async def test_happy_path_start_callback_exchange_and_jit(api):
 
     start_response, location, query = await _start(api, return_to="/dashboard")
     assert location.scheme == "https"
-    assert location.netloc == "idp.example.com"
+    # hostname 精确比较（不含端口/用户信息），避免 URL 子串判定。
+    assert location.hostname == "idp.example.com"
     assert query["response_type"] == ["code"]
     assert query["client_id"] == [CLIENT_ID]
     assert query["code_challenge_method"] == ["S256"]
@@ -565,7 +567,8 @@ async def test_happy_path_start_callback_exchange_and_jit(api):
     state = query["state"][0]
     callback_response = await _callback(api, state=state, code="the-code")
     frontend_location = urlsplit(callback_response.headers["location"])
-    assert frontend_location.netloc == "localhost:5173"
+    assert frontend_location.hostname == "localhost"
+    assert frontend_location.port == 5173
     frontend_query = parse_qs(frontend_location.query)
     code = frontend_query["code"][0]
     assert "access_token" not in callback_response.headers["location"]
