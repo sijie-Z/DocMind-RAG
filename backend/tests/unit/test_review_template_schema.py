@@ -47,7 +47,7 @@ def test_039_revision_chain_and_id_length():
     assert script.get_revision("043_session_tree").down_revision == "042_rubric_eval"
     assert script.get_revision(HEAD).down_revision == "043_session_tree"
     assert script.get_revision("045_artifact_share").down_revision == HEAD
-    assert set(script.get_heads()) == {"052_knowledge_sources"}, "批次十七后唯一 head 是 050"
+    assert len(script.get_heads()) == 1, "迁移必须单头"
 
 
 def test_040_revision_chain(tmp_path, monkeypatch):

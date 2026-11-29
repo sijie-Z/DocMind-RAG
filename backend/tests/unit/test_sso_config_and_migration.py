@@ -192,6 +192,48 @@ def test_return_to_whitelist(monkeypatch):
             sso_service.sanitize_return_to(bad)
 
 
+def test_role_mapping_parse_ignores_unknown_target_roles():
+    """M04：parse 层未知角色值一律忽略；不得被解释成 org_admin。"""
+    from app.models.sso import OrganizationSsoConfig
+
+    raw = (
+        '{"admins":"superuser","owners":"owner","case":"OrgAdmin",'
+        '"staff":"user","lead":"org_admin"}'
+    )
+    assert sso_service.parse_group_role_mapping(raw) == {
+        "staff": "user",
+        "lead": "org_admin",
+    }
+    config = OrganizationSsoConfig(
+        organization_id=1,
+        issuer="https://idp.example.com",
+        client_id="c",
+        secret_ciphertext="cipher",
+        group_role_mapping=raw,
+    )
+    # 命中未知值（或大小写变体）按未命中处理：显式降为 user，绝不是 org_admin。
+    assert sso_service.resolve_mapped_role(config, {"groups": ["admins"]}) == "user"
+    assert sso_service.resolve_mapped_role(config, {"groups": ["owners", "case"]}) == "user"
+    assert sso_service.resolve_mapped_role(config, {"groups": ["lead"]}) == "org_admin"
+
+    # 全部值未知 = 空映射（保持批次十九行为，不写角色）。
+    only_unknown = '{"admins":"superuser","owners":"owner"}'
+    assert sso_service.parse_group_role_mapping(only_unknown) == {}
+    unknown_config = OrganizationSsoConfig(
+        organization_id=1,
+        issuer="https://idp.example.com",
+        client_id="c",
+        secret_ciphertext="cipher",
+        group_role_mapping=only_unknown,
+    )
+    assert sso_service.resolve_mapped_role(unknown_config, {"groups": ["admins"]}) is None
+
+    # 损坏 JSON / 非字符串值按空处理，绝不抛出到登录路径。
+    assert sso_service.parse_group_role_mapping("not-json") == {}
+    assert sso_service.parse_group_role_mapping('{"admins": 1}') == {}
+    assert sso_service.parse_group_role_mapping('["org_admin"]') == {}
+
+
 # ── 迁移 051：单头 / 幂等 / 双向往返 ────────────────────────────────
 
 

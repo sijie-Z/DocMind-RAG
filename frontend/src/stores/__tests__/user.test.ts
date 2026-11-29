@@ -262,6 +262,20 @@ describe('useUserStore · fetchSettings 并发单飞', () => {
     expect(setToken).toHaveBeenCalledWith('sso-token', 3600)
     expect(setRefreshToken).toHaveBeenCalledWith('sso-refresh')
     expect(store.userInfo?.id).toBe(8)
+    // 批次二十一：标记 SSO 会话，登出时才走 RP-initiated logout。
+    expect(localStorage.getItem('docmind_sso_session')).toBe('1')
+  })
+
+  it('密码登录清除遗留的 SSO 会话标记，登出仍走 /auth/logout', async () => {
+    localStorage.setItem('docmind_sso_session', '1')
+    vi.mocked(loginWithJson).mockResolvedValueOnce({
+      data: { data: { access_token: 'pwd-token', user_info: makeInfo({ id: 9 }) } },
+    } as never)
+
+    const store = useUserStore()
+    await store.login({ username: 'pwd', password: 'x' })
+
+    expect(localStorage.getItem('docmind_sso_session')).toBeNull()
   })
 
   it('completeSsoLogin：exchange 失败不写入身份', async () => {

@@ -46,6 +46,9 @@ const configured = {
     secret_ciphertext: 'ciphertext-should-never-render',
     enabled: true,
     domains: ['example.com'],
+    role_claim: 'groups',
+    group_role_mapping: { admins: 'org_admin' },
+    logout_enabled: true,
     updated_at: '2026-11-28T00:00:00',
   },
 }
@@ -86,9 +89,48 @@ describe('SsoSettingsPanel', () => {
       client_id: 'docmind-client',
       enabled: true,
       domains: ['example.com'],
+      role_claim: 'groups',
+      group_role_mapping: { admins: 'org_admin' },
+      logout_enabled: true,
     })
     expect('client_secret' in payload).toBe(false)
     expect(messageMock.success).toHaveBeenCalled()
+  })
+
+  it('角色映射与联合登出开关：编辑后随 PUT 发送，移除行即清空映射', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect((wrapper.get('[data-testid="sso-role-claim"] input').element as HTMLInputElement).value)
+      .toBe('groups')
+    expect(
+      (wrapper.get('[data-testid="sso-mapping-group"] input').element as HTMLInputElement).value
+    ).toBe('admins')
+
+    await wrapper.get('[data-testid="sso-role-claim"] input').setValue('roles')
+    await wrapper.get('[data-testid="sso-mapping-remove"]').trigger('click')
+    await wrapper.get('[data-testid="sso-save"]').trigger('click')
+    await flushPromises()
+
+    const payload = apiMock.updateOrganizationSso.mock.calls[0][1]
+    expect(payload.role_claim).toBe('roles')
+    expect(payload.group_role_mapping).toEqual({})
+    expect(payload.logout_enabled).toBe(true)
+  })
+
+  it('未知角色映射（422）展示可读错误，不误报为成功', async () => {
+    apiMock.updateOrganizationSso.mockRejectedValueOnce({
+      response: { status: 422, data: { detail: [{ loc: ['body', 'group_role_mapping'] }] } },
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="sso-save"]').trigger('click')
+    await flushPromises()
+
+    expect(messageMock.error).toHaveBeenCalled()
+    expect(messageMock.error.mock.calls[0][0]).toContain('角色映射无效')
+    expect(messageMock.success).not.toHaveBeenCalled()
   })
 
   it('输入新 secret 时随 PUT 发送', async () => {

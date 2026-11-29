@@ -580,16 +580,30 @@ async def change_password(
         raise AppError("修改密码失败", detail=str(e) if settings.EXPOSE_EXCEPTION_DETAIL else None)
 
 
-# ── 企业 SSO（OIDC BFF MVP，批次十九）公开端点 ─────────────────────────
+# ── 企业 SSO（OIDC BFF MVP，批次十九 / 二十一）公开端点 ─────────────────
 # /auth/sso/start    —— 302 到 IdP（state/nonce/PKCE；state 绑 cookie）
 # /auth/sso/callback —— IdP 回跳：GETDEL state、换 token、验 ID token、JIT、
-#                       签发一次性前端 code 后 302 到 SPA
+#                       可选角色映射、签发一次性前端 code 后 302 到 SPA
 # /auth/sso/exchange —— SPA 用一次性 code 换 TokenResponse（token 不进 URL）
-# 本批只做本地登出：已有 /auth/logout 吊销本系统 token；不做 RP-initiated logout。
+# /auth/sso/logout   —— 本地 token 撤销后尽力返回 IdP end_session URL（批次二十一）
 
 
 class SsoExchangeRequest(BaseModel):
     code: str = Field(min_length=1, max_length=512)
+
+
+class SsoLogoutRequest(BaseModel):
+    # 与 /auth/logout 同语义：携带 refresh_token 一并吊销，防止登出后继续续期。
+    refresh_token: str | None = Field(default=None, max_length=4096)
+    # 可选组织：仅当用户属于该组织时生效；否则只做本地登出。
+    organization_id: int | None = None
+    # 兼容 start 端点的 `org` 命名（body 别名）。
+    org: int | None = None
+
+
+class SsoLogoutResponse(BaseModel):
+    message: str = "登出成功"
+    logout_url: str | None = None
 
 
 def _sso_client_ip(request: Request) -> str:
@@ -772,6 +786,9 @@ async def sso_callback(
             jwks_uri=str(discovery["jwks_uri"]),
         )
         user = await sso_service.jit_resolve_user(db, config, claims)
+        # 批次二十一：映射非空时按 IdP 角色 claim 调整**本组织**成员角色；
+        # 失败只记录，不阻断登录（函数内部吞异常并返回 None）。
+        role_outcome = await sso_service.apply_role_mapping(db, config, user, claims)
         frontend_code, exchange_binding = await sso_service.store_frontend_code(
             user.id, state_data.return_to
         )
@@ -801,6 +818,25 @@ async def sso_callback(
         request=request,
         db=db,
     )
+    if role_outcome is not None and role_outcome.changed:
+        # 审计只含 old/new/source 与配置 id；不含 token/secret/原始 claims。
+        await audit_service.log_activity(
+            user_id=user.id,
+            action="sso_role_mapping",
+            target_type="auth",
+            target_id=str(user.id),
+            detail=json.dumps(
+                {
+                    "source": "idp",
+                    "old": role_outcome.old_role,
+                    "new": role_outcome.new_role,
+                    "config_id": config.id,
+                },
+                ensure_ascii=False,
+            ),
+            request=request,
+            db=db,
+        )
     response = RedirectResponse(
         sso_service.frontend_callback_url(code=frontend_code, return_to=state_data.return_to),
         status_code=302,
@@ -883,3 +919,54 @@ async def sso_exchange(
         path=sso_service.STATE_COOKIE_PATH,
     )
     return {"success": True, "message": "登录成功", "data": data}
+
+
+@router.post(
+    "/sso/logout",
+    response_model=SsoLogoutResponse,
+    summary="登出并尽力返回 IdP end_session URL（RP-initiated logout）",
+)
+async def sso_logout(
+    body: SsoLogoutRequest | None = None,
+    org: int | None = None,
+    organization_id: int | None = None,
+    token: str = Depends(oauth2_scheme),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """先完成本地 token 撤销，再尽力生成安全的 IdP 登出 URL。
+
+    - 本地吊销与 ``/auth/logout`` 完全同语义：Redis 故障时 503，客户端清本地；
+    - ``logout_enabled=false`` / 未配置 / discovery 无 ``end_session_endpoint``
+      / 端点不安全 / IdP 不可达 → ``logout_url=null``（仍返回 200，登出已完成）；
+    - 显式传入非本人组织 → 只做本地登出，绝不跨租户跳转。
+    """
+    # 1) 本地登出是硬语义：失败如实上报（与 /auth/logout 一致）。
+    await auth_service.blacklist_token(token)
+    if body is not None and body.refresh_token:
+        await auth_service.blacklist_token(body.refresh_token)
+
+    # 2) RP-initiated logout 是尽力而为：任何错误都不得把已完成的本地登出变成失败。
+    logout_url: str | None = None
+    try:
+        if sso_service.is_enabled():
+            requested_org_id = None
+            if body is not None:
+                requested_org_id = (
+                    body.organization_id if body.organization_id is not None else body.org
+                )
+            if requested_org_id is None:
+                requested_org_id = organization_id if organization_id is not None else org
+            org_id = await sso_service.resolve_logout_org_id(
+                db,
+                current_user,
+                requested_org_id,
+            )
+            if org_id is not None:
+                config = await sso_service.get_config_optional(db, org_id)
+                if config is not None:
+                    logout_url = await sso_service.build_end_session_url(config)
+    except Exception as exc:  # noqa: BLE001 - 本地登出已成功，URL 只是增强
+        logger.warning("sso_logout_url_skipped error=%s", type(exc).__name__)
+
+    return {"message": "登出成功", "logout_url": logout_url}

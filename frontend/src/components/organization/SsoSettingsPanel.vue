@@ -61,6 +61,56 @@
                 <p class="mt-1 text-xs text-slate-400">{{ t('sso.domainsHint') }}</p>
               </div>
             </n-form-item>
+            <n-form-item :label="t('sso.fields.roleClaim')">
+              <div class="w-full">
+                <n-input
+                  v-model:value="form.roleClaim"
+                  placeholder="groups"
+                  clearable
+                  data-testid="sso-role-claim"
+                />
+                <p class="mt-1 text-xs text-slate-400">{{ t('sso.roleClaimHint') }}</p>
+              </div>
+            </n-form-item>
+            <n-form-item :label="t('sso.fields.groupRoleMapping')">
+              <div class="w-full">
+                <div
+                  v-for="(row, index) in form.mappingRows"
+                  :key="index"
+                  class="mb-2 flex items-center gap-2"
+                  data-testid="sso-mapping-row"
+                >
+                  <n-input
+                    v-model:value="row.group"
+                    :placeholder="t('sso.mappingGroupPlaceholder')"
+                    data-testid="sso-mapping-group"
+                  />
+                  <n-select
+                    v-model:value="row.role"
+                    :options="roleOptions"
+                    class="w-36 shrink-0"
+                    data-testid="sso-mapping-role"
+                  />
+                  <n-button
+                    quaternary
+                    type="error"
+                    size="small"
+                    data-testid="sso-mapping-remove"
+                    @click="removeMappingRow(index)"
+                  >
+                    {{ t('common.delete') }}
+                  </n-button>
+                </div>
+                <n-button size="small" dashed data-testid="sso-mapping-add" @click="addMappingRow">
+                  {{ t('sso.addMapping') }}
+                </n-button>
+                <p class="mt-1 text-xs text-slate-400">{{ t('sso.mappingHint') }}</p>
+              </div>
+            </n-form-item>
+            <n-form-item :label="t('sso.fields.logoutEnabled')">
+              <n-switch v-model:value="form.logoutEnabled" data-testid="sso-logout-enabled" />
+              <span class="ml-3 text-xs text-slate-400">{{ t('sso.logoutEnabledHint') }}</span>
+            </n-form-item>
           </n-form>
         </div>
       </n-spin>
@@ -94,6 +144,7 @@ import {
   updateOrganizationSso,
   type OrganizationSsoConfig,
   type OrganizationSsoUpdate,
+  type SsoMappedRole,
 } from '@/api/sso'
 import { useDedupedMessage } from '@/utils/message'
 import { useUserStore } from '@/stores/user'
@@ -117,8 +168,16 @@ const config = ref<OrganizationSsoConfig>({
   client_secret_set: false,
   enabled: false,
   domains: [],
+  role_claim: 'groups',
+  group_role_mapping: {},
+  logout_enabled: false,
   updated_at: null,
 })
+
+interface MappingRow {
+  group: string
+  role: SsoMappedRole
+}
 
 const form = reactive({
   issuer: '',
@@ -126,7 +185,23 @@ const form = reactive({
   clientSecret: '',
   enabled: false,
   domains: [] as string[],
+  roleClaim: 'groups',
+  mappingRows: [] as MappingRow[],
+  logoutEnabled: false,
 })
+
+const roleOptions = computed(() => [
+  { label: t('sso.roles.orgAdmin'), value: 'org_admin' },
+  { label: t('sso.roles.user'), value: 'user' },
+])
+
+const addMappingRow = () => {
+  form.mappingRows.push({ group: '', role: 'user' })
+}
+
+const removeMappingRow = (index: number) => {
+  form.mappingRows.splice(index, 1)
+}
 
 const applyConfig = (next: OrganizationSsoConfig) => {
   config.value = next
@@ -135,6 +210,12 @@ const applyConfig = (next: OrganizationSsoConfig) => {
   form.clientSecret = ''
   form.enabled = next.enabled
   form.domains = [...next.domains]
+  form.roleClaim = next.role_claim || 'groups'
+  form.mappingRows = Object.entries(next.group_role_mapping || {}).map(([group, role]) => ({
+    group,
+    role: role === 'org_admin' ? 'org_admin' : 'user',
+  }))
+  form.logoutEnabled = next.logout_enabled === true
   loaded.value = true
 }
 
@@ -143,11 +224,15 @@ const applyConfig = (next: OrganizationSsoConfig) => {
  * 未识别错误回退调用方给定的本地化文案。
  */
 const errorText = (error: unknown, fallback: string): string => {
-  const data = (
-    error as { response?: { data?: { error_code?: string; detail?: string } } }
-  )?.response?.data
+  const response = (
+    error as { response?: { status?: number; data?: { error_code?: string; detail?: string } } }
+  )?.response
+  const data = response?.data
   if (data?.error_code === 'SSO_DISABLED') return t('sso.disabledHint')
   const detail = data?.detail
+  if (detail === 'role_mapping_invalid' || response?.status === 422) {
+    return t('sso.errors.mappingInvalid')
+  }
   if (
     detail === 'issuer_invalid' ||
     detail === 'issuer_not_allowed' ||
@@ -204,6 +289,13 @@ const save = async () => {
       client_id: form.clientId.trim(),
       enabled: form.enabled,
       domains: form.domains.map((domain) => domain.trim()).filter(Boolean),
+      role_claim: form.roleClaim.trim() || 'groups',
+      group_role_mapping: Object.fromEntries(
+        form.mappingRows
+          .map((row) => [row.group.trim(), row.role] as const)
+          .filter(([group]) => Boolean(group))
+      ),
+      logout_enabled: form.logoutEnabled,
     }
     // Write-only secret: only send when the admin typed a new value.
     if (form.clientSecret.trim()) {
@@ -234,6 +326,9 @@ const remove = async () => {
       client_secret_set: false,
       enabled: false,
       domains: [],
+      role_claim: 'groups',
+      group_role_mapping: {},
+      logout_enabled: false,
       updated_at: null,
     })
     loadError.value = ''
