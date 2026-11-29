@@ -80,8 +80,11 @@ def test_migration_052_single_head_and_round_trip(tmp_path, monkeypatch):
     cfg = _cfg()
 
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == [NEW_REV], f"迁移必须单头且 head={NEW_REV}"
-    chain = [rev.revision for rev in script.iterate_revisions(NEW_REV, "base")]
+    # 051/052 之后可能继续叠加迁移；断言仍是单 head，且 052 在 head 的祖先链上。
+    heads = script.get_heads()
+    assert len(heads) == 1, f"迁移必须单头，实际 {heads}"
+    chain = [rev.revision for rev in script.iterate_revisions(heads[0], "base")]
+    assert NEW_REV in chain
     assert chain.index(PREV_REV) == chain.index(NEW_REV) + 1
     assert len(NEW_REV) <= 32, "revision id 必须 <= 32（MySQL version_num VARCHAR(32)）"
 

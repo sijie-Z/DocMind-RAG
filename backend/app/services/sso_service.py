@@ -16,7 +16,15 @@
 - **JIT 最小权限**：仅在 ``email_verified`` 且邮箱域名命中配置域名时开户；
   ``(config_id, sub)`` 已绑定则复用同一用户；邮箱冲突**不自动链接**（拒绝，
   交管理员处理）；新建用户随机密码、``role=user``、``is_superuser=False``、
-  只加入配置组织；IdP 的 role/group/is_superuser claim 一律忽略。
+  只加入配置组织；IdP 的 role/group/is_superuser claim 一律不产生平台权限。
+- **角色映射（批次二十一，可选）**：配置了非空 ``group_role_mapping`` 时，按
+  ID token 的角色 claim（数组或字符串）把用户映射为该组织的 ``org_admin`` 或
+  ``user``；命中多个取最高，未命中显式降为 ``user``；映射为空时保持批次十九
+  行为。任何情况下都不写 ``users.is_superuser``。
+- **RP-initiated logout（批次二十一）**：本地 token 撤销完成后，按配置与
+  discovery 生成安全的 IdP ``end_session_endpoint`` 跳转 URL；端点必须 HTTPS、
+  非私网/元数据且无 userinfo/查询串/fragment，任何错误只返回 null，绝不影响
+  本地登出。
 - **secret 写-only**：Fernet 加密入库；本模块任何异常/日志/repr 都不含明文或
   密文；GET 接口只返回 ``client_secret_set`` 布尔。
 """
@@ -53,9 +61,18 @@ from app.core.outbound_url import (
 from app.core.redis import RedisTools, redis_client
 from app.exceptions import RateLimitError
 from app.models.organization import user_organization
-from app.models.sso import OrganizationSsoConfig, OrganizationSsoDomain, UserSsoIdentity
+from app.models.rbac import ORG_ADMIN_ROLE_NAME, Role, user_organization_role_association
+from app.models.sso import (
+    SSO_ROLE_ORG_ADMIN,
+    SSO_ROLE_USER,
+    SSO_ROLE_VALUES,
+    OrganizationSsoConfig,
+    OrganizationSsoDomain,
+    UserSsoIdentity,
+)
 from app.models.user import User
 from app.services.auth_service import auth_service
+from app.services.permission_service import permission_service
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +97,10 @@ MAX_TOKEN_BYTES = 64 * 1024
 HTTP_TIMEOUT_SECONDS = 10.0
 HTTP_CONNECT_TIMEOUT_SECONDS = 5.0
 RATE_LIMIT_PER_MINUTE = 30
+# 角色映射：写入口由 schema 限制；读入口对历史/损坏数据做同样的上限防御。
+ROLE_MAPPING_MAX_ENTRIES = 100
+ROLE_GROUP_MAX_LENGTH = 128
+DEFAULT_ROLE_CLAIM = "groups"
 
 # 测试注入点：httpx.MockTransport 替换真实网络；None = 真实网络。
 HTTP_TRANSPORT: httpx.AsyncBaseTransport | None = None
@@ -145,6 +166,15 @@ class SsoState:
     nonce: str
     code_verifier: str
     return_to: str | None
+
+
+@dataclass(frozen=True)
+class RoleMappingOutcome:
+    """一次角色映射的结果（只含组织角色，绝不含平台超管）。"""
+
+    old_role: str
+    new_role: str
+    changed: bool
 
 
 # ── 基础开关与加密 ───────────────────────────────────────────────────
@@ -691,8 +721,16 @@ async def upsert_config(
     client_id: str,
     client_secret: str | None,
     enabled: bool,
+    role_claim: str | None = None,
+    group_role_mapping: dict[str, str] | None = None,
+    logout_enabled: bool | None = None,
 ) -> OrganizationSsoConfig:
-    """创建/更新配置；``client_secret=None`` 表示保留现有密文。"""
+    """创建/更新配置；``client_secret=None`` 表示保留现有密文。
+
+    ``role_claim`` / ``group_role_mapping`` / ``logout_enabled`` 为 None 时表示
+    **不修改**（兼容批次十九的调用方）；新配置分别落到 ``groups`` / NULL /
+    False。空映射会清空为 NULL（= 不启用映射）。
+    """
     normalized = await validate_issuer_for_config(issuer)
     client_id = (client_id or "").strip()
     if not client_id or len(client_id) > 255:
@@ -715,6 +753,9 @@ async def upsert_config(
             client_id=client_id,
             secret_ciphertext=encrypt_secret(client_secret),
             enabled=bool(enabled),
+            role_claim=(role_claim or DEFAULT_ROLE_CLAIM),
+            group_role_mapping=serialize_group_role_mapping(group_role_mapping),
+            logout_enabled=bool(logout_enabled),
         )
         db.add(config)
     else:
@@ -723,6 +764,12 @@ async def upsert_config(
         if client_secret:
             config.secret_ciphertext = encrypt_secret(client_secret)
         config.enabled = bool(enabled)
+        if role_claim is not None:
+            config.role_claim = role_claim or DEFAULT_ROLE_CLAIM
+        if group_role_mapping is not None:
+            config.group_role_mapping = serialize_group_role_mapping(group_role_mapping)
+        if logout_enabled is not None:
+            config.logout_enabled = bool(logout_enabled)
     try:
         await db.flush()
     except IntegrityError as exc:
@@ -783,6 +830,166 @@ async def remove_domain(db: AsyncSession, config: OrganizationSsoConfig, domain:
 
 class NotFoundDomainError(SsoError):
     code = "domain_not_found"
+
+
+# ── 角色映射（批次二十一）──────────────────────────────────────────
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def serialize_group_role_mapping(mapping: dict[str, str] | None) -> str | None:
+    """把管理面映射序列化为 JSON；空映射落 NULL（= 不启用映射）。
+
+    写入口已在 schema 校验；服务层再校验一次，避免内部调用绕过约束写入
+    未知角色（例如 ``superuser``）。
+    """
+    if not mapping:
+        return None
+    cleaned: dict[str, str] = {}
+    for raw_group, role in mapping.items():
+        group = (raw_group or "").strip()
+        if (
+            not group
+            or len(group) > ROLE_GROUP_MAX_LENGTH
+            or _has_control_chars(group)
+            or role not in SSO_ROLE_VALUES
+            or len(cleaned) >= ROLE_MAPPING_MAX_ENTRIES
+        ):
+            raise SsoValidationError("role_mapping_invalid")
+        cleaned[group] = role
+    if not cleaned:
+        return None
+    return json.dumps(cleaned, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def parse_group_role_mapping(raw: str | None) -> dict[str, str]:
+    """读取库里的映射；损坏 JSON/未知角色值一律按空处理（fail-closed）。
+
+    空映射 = 保持批次十九行为（不自动改角色）。这里绝不把未知值解释成更高
+    角色，也不抛出到登录路径。
+    """
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict) or len(data) > ROLE_MAPPING_MAX_ENTRIES:
+        return {}
+    mapping: dict[str, str] = {}
+    for raw_group, role in data.items():
+        if not isinstance(raw_group, str) or not isinstance(role, str):
+            continue
+        group = raw_group.strip()
+        if not group or len(group) > ROLE_GROUP_MAX_LENGTH or _has_control_chars(group):
+            continue
+        if role not in SSO_ROLE_VALUES:
+            continue
+        mapping[group] = role
+    return mapping
+
+
+def claim_group_names(claims: dict[str, Any], role_claim: str | None) -> list[str]:
+    """从 ID token 提取角色 claim；数组/字符串都接受，其余按空。"""
+    name = (role_claim or DEFAULT_ROLE_CLAIM).strip() or DEFAULT_ROLE_CLAIM
+    raw = claims.get(name)
+    if isinstance(raw, str):
+        items: list[Any] = [raw]
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return []
+    groups: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        group = item.strip()
+        if not group or len(group) > ROLE_GROUP_MAX_LENGTH or _has_control_chars(group):
+            continue
+        if group not in groups:
+            groups.append(group)
+    return groups
+
+
+def resolve_mapped_role(config: OrganizationSsoConfig, claims: dict[str, Any]) -> str | None:
+    """返回映射后的组织角色；``None`` = 未启用映射（保持既有行为）。
+
+    命中多个 group 时取最高角色（org_admin > user）；映射非空但未命中时
+    显式返回最低角色 ``user``（降权立即生效）。绝不返回平台超管。
+    """
+    mapping = parse_group_role_mapping(config.group_role_mapping)
+    if not mapping:
+        return None
+    target = SSO_ROLE_USER
+    for group in claim_group_names(claims, config.role_claim):
+        mapped = mapping.get(group)
+        if mapped == SSO_ROLE_ORG_ADMIN:
+            target = SSO_ROLE_ORG_ADMIN
+    return target
+
+
+async def _current_org_role(db: AsyncSession, user_id: int, organization_id: int) -> str:
+    """组织成员角色的权威判定：只看 OrgAdmin 关联行。"""
+    stmt = (
+        select(user_organization_role_association.c.user_id)
+        .join(Role, Role.id == user_organization_role_association.c.role_id)
+        .where(
+            user_organization_role_association.c.user_id == user_id,
+            user_organization_role_association.c.organization_id == organization_id,
+            Role.name == ORG_ADMIN_ROLE_NAME,
+        )
+    )
+    return SSO_ROLE_ORG_ADMIN if (await db.execute(stmt)).first() is not None else SSO_ROLE_USER
+
+
+async def apply_role_mapping(
+    db: AsyncSession,
+    config: OrganizationSsoConfig,
+    user: User,
+    claims: dict[str, Any],
+) -> RoleMappingOutcome | None:
+    """登录时应用映射（仅配置组织）；失败不阻断登录，只记录并返回 None。
+
+    角色变更只写 ``user_organization_role_association``；绝不动
+    ``users.is_superuser`` / ``users.role``。调用方在登录提交成功后写审计。
+    """
+    target = resolve_mapped_role(config, claims)
+    if target is None:
+        return None
+    old_role = SSO_ROLE_USER
+    try:
+        # savepoint：角色/成员表写入失败时回滚这一小段，登录事务继续。
+        async with db.begin_nested():
+            old_role = await _current_org_role(db, user.id, config.organization_id)
+            if old_role != target:
+                await permission_service.set_org_admin(
+                    db,
+                    user.id,
+                    config.organization_id,
+                    enabled=(target == SSO_ROLE_ORG_ADMIN),
+                )
+            await db.flush()
+    except Exception as exc:  # noqa: BLE001 - 登录可用性优先，失败只记录
+        logger.exception(
+            "sso_role_mapping_failed user_id=%s org_id=%s config_id=%s error=%s",
+            user.id,
+            config.organization_id,
+            config.id,
+            type(exc).__name__,
+        )
+        return None
+    changed = old_role != target
+    if changed:
+        logger.info(
+            "sso_role_mapping_changed user_id=%s org_id=%s old=%s new=%s",
+            user.id,
+            config.organization_id,
+            old_role,
+            target,
+        )
+    return RoleMappingOutcome(old_role=old_role, new_role=target, changed=changed)
 
 
 # ── JIT 开户 ─────────────────────────────────────────────────────────
@@ -854,6 +1061,41 @@ async def _is_org_member(db: AsyncSession, user_id: int, organization_id: int) -
         )
     ).first()
     return row is not None
+
+
+async def is_org_member(db: AsyncSession, user_id: int, organization_id: int) -> bool:
+    """公开成员判定（登出端点复用；不暴露内部细节）。"""
+    return await _is_org_member(db, user_id, organization_id)
+
+
+async def resolve_logout_org_id(
+    db: AsyncSession, user: User, requested_org_id: int | None
+) -> int | None:
+    """确定 RP-initiated logout 使用的组织：绑定**本次会话的组织**。
+
+    安全边界（批次二十一 M14）：请求体/查询里的 org 不得把用户送到另一个
+    组织的 IdP。可选 org 只在与会话 token 的组织（缺省回退用户主组织）一致时
+    生效；不一致一律返回 None（本地登出照常完成）。仅有成员关系不足以放行：
+    多组织成员用 org1 会话请求 org2 的 end_session 仍是跨租户跳转。
+    """
+    session_org = getattr(user, "token_organization_id", None)
+    if session_org is None:
+        session_org = getattr(user, "organization_id", None)
+    try:
+        session_org_id = int(session_org) if session_org is not None else None
+    except (TypeError, ValueError):
+        session_org_id = None
+    if session_org_id is None or session_org_id <= 0:
+        return None
+    if requested_org_id is None:
+        return session_org_id
+    try:
+        requested = int(requested_org_id)
+    except (TypeError, ValueError):
+        return None
+    if requested != session_org_id:
+        return None
+    return session_org_id
 
 
 async def _unique_username(db: AsyncSession, email: str) -> str:
@@ -1038,6 +1280,57 @@ def build_authorization_url(
 
 def cookie_secure() -> bool:
     return (getattr(settings, "PUBLIC_BASE_URL", "") or "").strip().lower().startswith("https://")
+
+
+# ── RP-initiated logout（批次二十一）────────────────────────────────
+
+
+def frontend_origin() -> str | None:
+    """``FRONTEND_URL`` 的源（去尾斜杠）；缺失/非法返回 None（不阻断登出）。"""
+    raw = (getattr(settings, "FRONTEND_URL", "") or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    if parsed.username or parsed.password:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+async def build_end_session_url(config: OrganizationSsoConfig) -> str | None:
+    """生成 IdP end_session URL；未启用/无端点/端点不安全一律 None。
+
+    端点来自 discovery（IdP 可控输入），因此必须重新过出站安全校验：
+    HTTPS、无 userinfo/查询串/fragment、DNS 解析后非私网/元数据。本函数不
+    抛出 SsoError，调用方据此保证「本地登出永远成功」。
+    """
+    if not config.enabled or not config.logout_enabled:
+        return None
+    try:
+        discovery = await discover(config.issuer)
+    except SsoError as exc:
+        log_failure(exc.code, org_id=config.organization_id, config_id=config.id)
+        return None
+    endpoint = discovery.get("end_session_endpoint")
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        return None
+    endpoint = endpoint.strip()
+    try:
+        await validate_outbound_url(endpoint)
+    except SsoError as exc:
+        log_failure(exc.code, org_id=config.organization_id, config_id=config.id)
+        return None
+
+    params: dict[str, str] = {"client_id": config.client_id}
+    origin = frontend_origin()
+    if origin:
+        params["post_logout_redirect_uri"] = origin
+    separator = "&" if urlsplit(endpoint).query else "?"
+    return f"{endpoint}{separator}{urlencode(params)}"
 
 
 # ── 限流（Redis 固定窗口；不可用时优雅降级为进程内计数）──────────────

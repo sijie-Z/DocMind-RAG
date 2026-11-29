@@ -31,6 +31,11 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
 
+# 批次二十一：mapping 只允许落到组织成员角色，绝不产生平台超管。
+SSO_ROLE_USER = "user"
+SSO_ROLE_ORG_ADMIN = "org_admin"
+SSO_ROLE_VALUES = frozenset({SSO_ROLE_USER, SSO_ROLE_ORG_ADMIN})
+
 
 class OrganizationSsoConfig(Base):
     """组织级 OIDC 配置（secret 仅密文）。"""
@@ -55,6 +60,25 @@ class OrganizationSsoConfig(Base):
     )
     enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("0"), comment="组织 SSO 开关"
+    )
+    role_claim: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="groups",
+        server_default="groups",
+        comment="ID token 中承载 IdP group/role 的 claim 名",
+    )
+    group_role_mapping: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="JSON object：IdP group -> org_admin/user（NULL=不启用映射）",
+    )
+    logout_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("0"),
+        comment="本地登出后是否跳转 IdP RP-initiated logout",
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now()

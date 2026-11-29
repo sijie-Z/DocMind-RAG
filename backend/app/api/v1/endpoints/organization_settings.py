@@ -234,6 +234,9 @@ async def _sso_response(db: AsyncSession, organization_id: int) -> SsoConfigResp
         client_secret_set=bool(config.secret_ciphertext),
         enabled=bool(config.enabled),
         domains=sorted(domain.domain for domain in config.domains),
+        role_claim=config.role_claim or "groups",
+        group_role_mapping=sso_service.parse_group_role_mapping(config.group_role_mapping),
+        logout_enabled=bool(config.logout_enabled),
         updated_at=config.updated_at,
     )
 
@@ -326,6 +329,9 @@ async def update_organization_sso(
             client_id=payload.client_id,
             client_secret=payload.client_secret,
             enabled=payload.enabled,
+            role_claim=payload.role_claim,
+            group_role_mapping=payload.group_role_mapping,
+            logout_enabled=payload.logout_enabled,
         )
         domains = None
         if payload.domains is not None:
@@ -341,6 +347,9 @@ async def update_organization_sso(
         "enabled": bool(config.enabled),
         "secret_set": bool(config.secret_ciphertext),
         "domains": domains,
+        "role_claim": config.role_claim or "groups",
+        "group_role_mapping": sso_service.parse_group_role_mapping(config.group_role_mapping),
+        "logout_enabled": bool(config.logout_enabled),
     }
     await db.commit()
     await audit_service.log_activity(

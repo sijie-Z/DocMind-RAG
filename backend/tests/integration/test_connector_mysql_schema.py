@@ -102,7 +102,7 @@ async def test_mysql_052_unique_key_is_source_id_url_hash():
                 await session.execute(text("SELECT version_num FROM alembic_version"))
             ).fetchall()
         }
-        assert heads == {"052_knowledge_sources"}
+        assert len(heads) == 1, f"测试库必须单头，实际 {heads}"
 
         unique_columns: dict[str, list[str]] = {}
         for row in (

@@ -19,6 +19,7 @@ monkeypatch；SQLite 内存库 + ``dependency_overrides``。
 from __future__ import annotations
 
 import base64
+import gc
 import hashlib
 import json
 import time
@@ -120,6 +121,8 @@ class MockIdP:
         self.jwks_requests = 0
         self.token_requests: list[dict[str, str]] = []
         self.id_token_override: str | None = None
+        # 批次二十一：RP-initiated logout 端点（None = provider 未声明支持）。
+        self.end_session_endpoint: str | None = None
 
     @property
     def authorization_endpoint(self) -> str:
@@ -134,7 +137,7 @@ class MockIdP:
         return f"{self.issuer}/jwks"
 
     def discovery(self) -> dict:
-        return {
+        data = {
             "issuer": self.issuer,
             "authorization_endpoint": self.authorization_endpoint,
             "token_endpoint": self.token_endpoint,
@@ -142,6 +145,9 @@ class MockIdP:
             "response_types_supported": ["code"],
             "code_challenge_methods_supported": ["S256"],
         }
+        if self.end_session_endpoint:
+            data["end_session_endpoint"] = self.end_session_endpoint
+        return data
 
     def make_id_token(self) -> str:
         now = int(time.time())
@@ -202,10 +208,24 @@ def _isolate_sso_process_state():
     这些缓存是**进程级**单例（生产正确：一个进程一份）。测试进程若不在用例
     边界清理，前一个用例的 MockIdP/JWKS/限流桶会泄漏给下一个用例，表现为
     「单跑绿、合并跑红」的顺序依赖。用例内另用全新 SQLite/FakeRedis/client。
+
+    同时清掉可能由其它测试文件遗留的 FastAPI dependency override 与传输桩：
+    本文件的 ``api`` fixture 自己会重新安装，全部用例（含角色映射）因此不
+    依赖文件/参数顺序。
     """
+    from app.main import app
+
     sso_service.reset_caches()
+    sso_service.HTTP_TRANSPORT = None
+    app.dependency_overrides.clear()
+    gc.collect()
     yield
     sso_service.reset_caches()
+    sso_service.HTTP_TRANSPORT = None
+    app.dependency_overrides.clear()
+    # 每个用例都会新建 RSA/EC 密钥与 async engine；显式回收避免长套件在
+    # 内存紧张的 CI/本机上累积（顺序差异会放大这种累积，表现为随机崩溃）。
+    gc.collect()
 
 
 @pytest.fixture
@@ -307,7 +327,7 @@ async def api(monkeypatch, idp):
     fake_redis.clear()
 
 
-async def _configure(api, **overrides) -> httpx.Response:
+async def _configure(api, *, org_id: int = ORG_ID, **overrides) -> httpx.Response:
     payload = {
         "issuer": ISSUER,
         "client_id": CLIENT_ID,
@@ -316,7 +336,7 @@ async def _configure(api, **overrides) -> httpx.Response:
         "domains": ["example.com"],
     }
     payload.update(overrides)
-    return await api.client.put(_base_url(f"/organizations/{ORG_ID}/sso"), json=payload)
+    return await api.client.put(_base_url(f"/organizations/{org_id}/sso"), json=payload)
 
 
 async def _start(api, *, return_to: str | None = None):
@@ -1212,3 +1232,418 @@ def test_b_process_caches_are_cleared_between_tests():
     assert "https://polluted.example" not in sso_service._JWKS_FORCED_AT
     assert "sso:rl:start:polluted:1" not in sso_service._RATE_BUCKETS
     assert "polluted-key" not in sso_service._fernet_cache
+
+
+# ── 批次二十一：角色映射 ─────────────────────────────────────────────
+
+
+async def _has_org_admin(api, user_id: int, org_id: int = ORG_ID) -> bool:
+    async with api.factory() as session:
+        row = (
+            await session.execute(
+                select(user_organization_role_association.c.role_id)
+                .join(Role, Role.id == user_organization_role_association.c.role_id)
+                .where(
+                    user_organization_role_association.c.user_id == user_id,
+                    user_organization_role_association.c.organization_id == org_id,
+                    Role.name == "OrgAdmin",
+                )
+            )
+        ).first()
+    return row is not None
+
+
+def _role_audits(api) -> list[dict]:
+    return [call for call in api.audit_calls if call["action"] == "sso_role_mapping"]
+
+
+async def test_role_mapping_admin_user_downgrade_stability_and_audit(api):
+    response = await _configure(
+        api,
+        role_claim="groups",
+        group_role_mapping={"admins": "org_admin", "staff": "user"},
+        logout_enabled=False,
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["role_claim"] == "groups"
+    assert body["group_role_mapping"] == {"admins": "org_admin", "staff": "user"}
+    assert body["logout_enabled"] is False
+
+    # 命中多个：取最高角色（与数组顺序无关）。
+    api.idp.extra_claims = {"groups": ["staff", "admins"]}
+    first = await _login_once(api)
+    user_id = first["user_info"]["id"]
+    assert first["user_info"]["is_org_admin"] is True
+    assert await _has_org_admin(api, user_id) is True
+
+    # 重复登录：角色稳定，不重复写审计。
+    second = await _login_once(api)
+    assert second["user_info"]["id"] == user_id
+    assert second["user_info"]["is_org_admin"] is True
+    role_audits = _role_audits(api)
+    assert len(role_audits) == 1
+    detail = json.loads(role_audits[0]["detail"])
+    assert detail["source"] == "idp"
+    assert detail["old"] == "user" and detail["new"] == "org_admin"
+    assert "super-secret-value" not in json.dumps(api.audit_calls, default=str)
+    assert "at" not in detail  # 不含 token 字段
+
+    # 降权立即生效：只剩 staff -> user，并写 old/new 审计。
+    api.idp.extra_claims = {"groups": ["staff"]}
+    third = await _login_once(api)
+    assert third["user_info"]["is_org_admin"] is False
+    assert await _has_org_admin(api, user_id) is False
+    role_audits = _role_audits(api)
+    assert len(role_audits) == 2
+    downgrade = json.loads(role_audits[-1]["detail"])
+    assert downgrade["old"] == "org_admin" and downgrade["new"] == "user"
+
+
+async def test_role_mapping_unmatched_defaults_user_and_empty_mapping_preserves(api):
+    assert (await _configure(api, group_role_mapping={"admins": "org_admin"})).status_code == 200
+    api.idp.extra_claims = {"groups": ["admins"]}
+    first = await _login_once(api)
+    user_id = first["user_info"]["id"]
+    assert first["user_info"]["is_org_admin"] is True
+
+    # 清空映射（{}）→ 回到批次十九行为：已有组织角色不被自动改写。
+    cleared = await _configure(api, group_role_mapping={}, client_secret=None)
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["group_role_mapping"] == {}
+    api.idp.extra_claims = {"groups": []}
+    second = await _login_once(api)
+    assert second["user_info"]["id"] == user_id
+    assert second["user_info"]["is_org_admin"] is True
+    assert await _has_org_admin(api, user_id) is True
+
+    # 重新启用映射且 claim 未命中 → 显式降为 user。
+    await _configure(api, group_role_mapping={"admins": "org_admin"}, client_secret=None)
+    third = await _login_once(api)
+    assert third["user_info"]["is_org_admin"] is False
+    assert await _has_org_admin(api, user_id) is False
+
+
+async def test_role_mapping_claim_shapes_and_superuser_claims_ignored(api):
+    assert (await _configure(api, group_role_mapping={"admins": "org_admin"})).status_code == 200
+
+    # claim 为字符串 + IdP 声称平台超管/管理员：只映射组织角色，绝不动超管位。
+    api.idp.extra_claims = {
+        "groups": "admins",
+        "is_superuser": True,
+        "role": "admin",
+        "superuser": True,
+    }
+    first = await _login_once(api)
+    user_id = first["user_info"]["id"]
+    assert first["user_info"]["is_org_admin"] is True
+    assert first["user_info"]["is_superuser"] is False
+    async with api.factory() as session:
+        user = await session.get(User, user_id)
+        assert user is not None
+        assert user.is_superuser is False
+        assert user.role == "user"
+
+    # 数组里的非字符串元素忽略，字符串仍命中。
+    api.idp.extra_claims = {"groups": [123, {"x": 1}, None, "admins"]}
+    second = await _login_once(api)
+    assert second["user_info"]["is_org_admin"] is True
+
+    # claim 是对象（坏值）→ 按空 → 未命中 → 降为 user。
+    api.idp.extra_claims = {"groups": {"admins": True}}
+    third = await _login_once(api)
+    assert third["user_info"]["is_org_admin"] is False
+    assert third["user_info"]["is_superuser"] is False
+
+
+async def test_cross_org_role_mapping_writes_only_config_org(api):
+    """M13：org1 SSO 登录只为 org1 写角色；org2 主组织与既有角色不变。"""
+    assert (await _configure(api, group_role_mapping={})).status_code == 200
+    api.idp.extra_claims = {"groups": []}
+    first = await _login_once(api)
+    user_id = first["user_info"]["id"]
+
+    # 把用户改成 org2 主组织，并保留 org1 成员关系；org2 预置 OrgAdmin。
+    async with api.factory() as session:
+        session.add(Organization(id=2, name="Beta", owner_id=1))
+        user = await session.get(User, user_id)
+        assert user is not None
+        user.organization_id = 2
+        await session.execute(user_organization.insert().values(user_id=user_id, organization_id=2))
+        role = (
+            await session.execute(select(Role).where(Role.name == "OrgAdmin"))
+        ).scalar_one_or_none()
+        if role is None:
+            role = Role(name="OrgAdmin", is_system_role=False)
+            session.add(role)
+            await session.flush()
+        await session.execute(
+            user_organization_role_association.insert().values(
+                user_id=user_id, organization_id=2, role_id=role.id
+            )
+        )
+        await session.commit()
+
+    # 经 org1 SSO 登录并命中 admin 映射。
+    await _configure(api, group_role_mapping={"admins": "org_admin"}, client_secret=None)
+    api.idp.extra_claims = {"groups": ["admins"]}
+    second = await _login_once(api)
+    assert second["user_info"]["id"] == user_id
+    assert second["user_info"]["organization_id"] == 2
+
+    assert await _has_org_admin(api, user_id, 1) is True
+    assert await _has_org_admin(api, user_id, 2) is True
+    async with api.factory() as session:
+        user = await session.get(User, user_id)
+        assert user is not None
+        assert user.organization_id == 2  # 主组织不被 SSO 配置组织改写
+        assert user.role == "user"
+        assert user.is_superuser is False
+        admin_org_ids = set(
+            (
+                await session.execute(
+                    select(user_organization_role_association.c.organization_id)
+                    .join(Role, Role.id == user_organization_role_association.c.role_id)
+                    .where(
+                        user_organization_role_association.c.user_id == user_id,
+                        Role.name == "OrgAdmin",
+                    )
+                )
+            ).scalars()
+        )
+        assert admin_org_ids == {1, 2}, "只应新增 org1 关联，org2 既有角色不得被改写"
+        member_org_ids = set(
+            (
+                await session.execute(
+                    select(user_organization.c.organization_id).where(
+                        user_organization.c.user_id == user_id
+                    )
+                )
+            ).scalars()
+        )
+        assert member_org_ids == {1, 2}
+
+    role_audits = _role_audits(api)
+    assert role_audits
+    assert all(json.loads(call["detail"])["config_id"] == 1 for call in role_audits)
+    assert "super-secret-value" not in json.dumps(api.audit_calls, default=str)
+
+
+async def test_management_rejects_unknown_roles_and_mapping_limits(api):
+    for mapping in (
+        {"admins": "superuser"},
+        {"admins": "admin"},
+        {"admins": "OrgAdmin"},
+        {"admins": ""},
+        {"a": 1},
+    ):
+        response = await _configure(api, group_role_mapping=mapping)
+        assert response.status_code == 422, (mapping, response.text)
+
+    too_many = {f"group-{index}": "user" for index in range(101)}
+    assert (await _configure(api, group_role_mapping=too_many)).status_code == 422
+    assert (await _configure(api, group_role_mapping={"x" * 129: "user"})).status_code == 422
+    assert (await _configure(api, role_claim="x" * 65)).status_code == 422
+
+    valid = await _configure(api, role_claim="roles", group_role_mapping={"admins": "org_admin"})
+    assert valid.status_code == 200, valid.text
+    assert valid.json()["role_claim"] == "roles"
+    assert valid.json()["group_role_mapping"] == {"admins": "org_admin"}
+
+
+# ── 批次二十一：RP-initiated logout ─────────────────────────────────
+
+
+def _logout_tokens(user_id: int = 1) -> tuple[str, str]:
+    access = auth_service.create_access_token(
+        data={"sub": "admin", "user_id": user_id, "role": "user", "organization_id": ORG_ID}
+    )
+    refresh = auth_service.create_refresh_token(data={"sub": "admin", "user_id": user_id})
+    return access, refresh
+
+
+def _blacklist_keys(api) -> list[str]:
+    return [key for key in api.redis.store if key.startswith("blacklist:jti:")]
+
+
+async def _sso_logout(
+    api,
+    access: str,
+    refresh: str | None = None,
+    organization_id: int | None = None,
+    query_org: int | None = None,
+) -> httpx.Response:
+    payload: dict[str, object] = {}
+    if refresh is not None:
+        payload["refresh_token"] = refresh
+    if organization_id is not None:
+        payload["organization_id"] = organization_id
+    params = {"org": query_org} if query_org is not None else None
+    return await api.client.post(
+        _base_url("/auth/sso/logout"),
+        json=payload,
+        params=params,
+        headers={"Authorization": f"Bearer {access}"},
+    )
+
+
+async def test_sso_logout_returns_safe_end_session_url_and_revokes_tokens(api):
+    api.idp.end_session_endpoint = f"{ISSUER}/logout"
+    response = await _configure(api, logout_enabled=True)
+    assert response.status_code == 200, response.text
+    assert response.json()["logout_enabled"] is True
+
+    access, refresh = _logout_tokens()
+    logout_response = await _sso_logout(api, access, refresh, ORG_ID)
+    assert logout_response.status_code == 200, logout_response.text
+    body = logout_response.json()
+    assert body["message"] == "登出成功"
+    url = body["logout_url"]
+    assert url, body
+    parsed = urlsplit(url)
+    assert parsed.scheme == "https"
+    assert parsed.hostname == "idp.example.com"
+    assert parsed.path == "/logout"
+    query = parse_qs(parsed.query)
+    assert query["client_id"] == [CLIENT_ID]
+    assert query["post_logout_redirect_uri"] == [FRONTEND]
+    assert "super-secret-value" not in url
+
+    # 本地登出是硬语义：access + refresh 的 jti 都进了吊销名单。
+    assert len(_blacklist_keys(api)) == 2
+
+    # 可选组织兼容 query（`?org=`）与 body（`org`）两种写法。
+    access, refresh = _logout_tokens()
+    query_response = await _sso_logout(api, access, refresh, query_org=ORG_ID)
+    assert query_response.status_code == 200, query_response.text
+    assert query_response.json()["logout_url"], query_response.text
+
+
+async def test_sso_logout_url_null_for_disabled_missing_or_unsafe_endpoint(api):
+    api.idp.end_session_endpoint = f"{ISSUER}/logout"
+    await _configure(api, logout_enabled=False)
+
+    access, refresh = _logout_tokens()
+    response = await _sso_logout(api, access, refresh)
+    assert response.status_code == 200, response.text
+    assert response.json()["logout_url"] is None
+    assert len(_blacklist_keys(api)) == 2
+
+    # logout_enabled=true 但 discovery 未声明 end_session_endpoint。
+    sso_service.reset_caches()
+    api.idp.end_session_endpoint = None
+    await _configure(api, logout_enabled=True, client_secret=None)
+    access, refresh = _logout_tokens()
+    response = await _sso_logout(api, access, refresh)
+    assert response.status_code == 200
+    assert response.json()["logout_url"] is None
+    assert len(_blacklist_keys(api)) >= 3
+
+    # 不安全的 endpoint（HTTP/私网/元数据/userinfo/查询串/fragment）一律拒绝，
+    # 但本地登出仍然成功。
+    for bad in (
+        "http://idp.example.com/logout",
+        "https://127.0.0.1/logout",
+        "https://10.0.0.5/logout",
+        "https://169.254.169.254/logout",
+        "https://user:pass@idp.example.com/logout",
+        "https://idp.example.com/logout?next=https://evil.example",
+        "https://idp.example.com/logout#fragment",
+    ):
+        sso_service.reset_caches()
+        api.idp.end_session_endpoint = bad
+        await _configure(api, logout_enabled=True, client_secret=None)
+        access, refresh = _logout_tokens()
+        response = await _sso_logout(api, access, refresh)
+        assert response.status_code == 200, (bad, response.text)
+        assert response.json()["logout_url"] is None, bad
+        assert len(_blacklist_keys(api)) >= 5, bad
+
+
+async def test_sso_logout_local_revoke_survives_discovery_failure_and_foreign_org(api):
+    api.idp.end_session_endpoint = f"{ISSUER}/logout"
+    await _configure(api, logout_enabled=True)
+
+    # IdP discovery 重定向 → SSRF 硬拒绝；本地登出仍 200 且已完成。
+    api.idp.discovery_redirect = True
+    access, refresh = _logout_tokens()
+    response = await _sso_logout(api, access, refresh)
+    assert response.status_code == 200, response.text
+    assert response.json()["logout_url"] is None
+    assert len(_blacklist_keys(api)) == 2
+
+    # 显式传非本人组织：不跨租户跳转，但本地登出照常。
+    api.idp.discovery_redirect = False
+    access, refresh = _logout_tokens()
+    response = await _sso_logout(api, access, refresh, organization_id=999)
+    assert response.status_code == 200, response.text
+    assert response.json()["logout_url"] is None
+    assert len(_blacklist_keys(api)) == 4
+
+
+async def test_sso_logout_org_must_match_session_org(api):
+    """M14：多组织成员用 org1 会话请求 org2 时，不得返回 org2 的 end_session URL。"""
+    api.idp.end_session_endpoint = f"{ISSUER}/logout"
+    assert (await _configure(api, logout_enabled=True)).status_code == 200
+
+    idp2 = MockIdP()
+    idp2.issuer = "https://idp2.example.com"
+    idp2.end_session_endpoint = f"{idp2.issuer}/logout"
+    api.add_idp(idp2)
+
+    # org2 存在、用户是 org2 成员、org2 也有自己的 SSO + logout 配置。
+    async with api.factory() as session:
+        session.add(Organization(id=2, name="Beta", owner_id=1))
+        await session.flush()
+        await session.execute(user_organization.insert().values(user_id=1, organization_id=2))
+        await session.commit()
+    org2_config = await _configure(
+        api,
+        org_id=2,
+        issuer=idp2.issuer,
+        domains=["example.org"],
+        logout_enabled=True,
+    )
+    assert org2_config.status_code == 200, org2_config.text
+
+    # 先证明 org2 配置本身是有效的：org2 会话请求 org2 会拿到 idp2 URL。
+    org2_user = SimpleNamespace(
+        id=1,
+        username="admin",
+        organization_id=2,
+        token_organization_id=2,
+        is_superuser=True,
+        is_active=True,
+        role="user",
+    )
+    api.app.dependency_overrides[get_current_user] = lambda: org2_user
+    access, refresh = _logout_tokens()
+    org2_response = await _sso_logout(api, access, refresh, organization_id=2)
+    assert org2_response.status_code == 200, org2_response.text
+    org2_url = org2_response.json()["logout_url"]
+    assert org2_url and urlsplit(org2_url).hostname == "idp2.example.com"
+
+    # org1 会话即使仍是 org2 成员，传 org2 也只能本地登出。
+    org1_user = SimpleNamespace(
+        id=1,
+        username="admin",
+        organization_id=ORG_ID,
+        token_organization_id=ORG_ID,
+        is_superuser=True,
+        is_active=True,
+        role="user",
+    )
+    api.app.dependency_overrides[get_current_user] = lambda: org1_user
+    access, refresh = _logout_tokens()
+    cross = await _sso_logout(api, access, refresh, organization_id=2)
+    assert cross.status_code == 200, cross.text
+    cross_url = cross.json()["logout_url"]
+    assert cross_url is None, cross_url
+    assert "idp2.example.com" not in cross.text
+
+    # 同一会话传自己的 org1 仍正常返回 org1 的 end_session URL（不误伤）。
+    access, refresh = _logout_tokens()
+    own = await _sso_logout(api, access, refresh, organization_id=ORG_ID)
+    assert own.status_code == 200, own.text
+    own_url = own.json()["logout_url"]
+    assert own_url and urlsplit(own_url).hostname == "idp.example.com"

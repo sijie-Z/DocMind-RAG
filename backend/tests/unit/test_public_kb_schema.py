@@ -28,7 +28,6 @@ from app.core.database import Base
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 HEAD = "050_public_kb_chat"
-CURRENT_HEAD = "052_knowledge_sources"
 PREVIOUS = "049_public_kb"
 PUBLICATION = "kb_publication"
 DOCUMENT_PUBLICATION = "document_publication"
@@ -83,7 +82,7 @@ def test_050_revision_chain():
     rev = script.get_revision(HEAD)
     assert rev.down_revision == PREVIOUS
     assert len(HEAD) <= 32, "MySQL alembic_version.version_num 是 VARCHAR(32)"
-    assert set(script.get_heads()) == {CURRENT_HEAD}, "批次十九后唯一 head 是 051"
+    assert len(script.get_heads()) == 1, "迁移必须单头"
 
 
 def test_050_downgrade_drops_only_new_columns():

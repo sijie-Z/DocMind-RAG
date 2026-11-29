@@ -26,6 +26,10 @@ function _createAuthScopeChangedError() {
   })
 }
 
+// 标记「本次会话由企业 SSO 建立」：只有这类会话在登出时才请求
+// /auth/sso/logout 并可能跳转 IdP；密码登录会话保持既有 /auth/logout 路径。
+const SSO_SESSION_STORAGE_KEY = 'docmind_sso_session'
+
 export const useUserStore = defineStore('user', () => {
   // 状态
   function _loadUserInfo(): UserInfo | null {
@@ -73,6 +77,7 @@ export const useUserStore = defineStore('user', () => {
     localStorage.removeItem('user_info')
     localStorage.removeItem('activeSystemPrompt')
     localStorage.removeItem('activeSystemPromptName')
+    localStorage.removeItem(SSO_SESSION_STORAGE_KEY)
   }
 
   // User settings state
@@ -237,7 +242,11 @@ export const useUserStore = defineStore('user', () => {
   
   // 密码登录与 SSO exchange 共用：写入 token/refresh/用户身份。
   // 登录响应双兼容（data 包装或平铺）由调用方解包后传入 payload。
-  const _applyTokenPayload = async (payload: Record<string, unknown>) => {
+  // `sso` 只由 SSO exchange 传 true：决定登出时是否走 RP-initiated logout。
+  const _applyTokenPayload = async (
+    payload: Record<string, unknown>,
+    options?: { sso?: boolean }
+  ) => {
     const access_token = payload.access_token as string
     const refresh_token = payload.refresh_token as string | undefined
     const expires_in = payload.expires_in as number | undefined
@@ -245,6 +254,11 @@ export const useUserStore = defineStore('user', () => {
 
     setToken(access_token, expires_in ?? 86400)
     if (refresh_token) setRefreshToken(refresh_token)
+    if (options?.sso) {
+      localStorage.setItem(SSO_SESSION_STORAGE_KEY, '1')
+    } else {
+      localStorage.removeItem(SSO_SESSION_STORAGE_KEY)
+    }
 
     if (loginUserInfo) {
       _applyValidatedAuth(access_token, loginUserInfo)
@@ -288,7 +302,7 @@ export const useUserStore = defineStore('user', () => {
       if (!payload || !payload.access_token || !payload.user_info) {
         throw new Error((raw?.message as string) || 'SSO response missing access_token')
       }
-      await _applyTokenPayload(payload)
+      await _applyTokenPayload(payload, { sso: true })
       return { success: true as const }
     } catch (error: unknown) {
       return {
@@ -318,6 +332,8 @@ export const useUserStore = defineStore('user', () => {
         setToken(accessToken, expiresIn)
         const refreshToken = (wrapped?.refresh_token ?? root?.refresh_token) as string | undefined
         if (refreshToken) setRefreshToken(refreshToken)
+        // 注册后的会话是密码会话：清掉可能残留的 SSO 登出标记。
+        localStorage.removeItem(SSO_SESSION_STORAGE_KEY)
         _applyValidatedAuth(accessToken, (wrapped?.user_info ?? root?.user_info) as UserInfo | undefined)
       }
       // tokenIssued 供调用方分流：拿到 token → 按认证后落点跳转；
@@ -406,6 +422,9 @@ export const useUserStore = defineStore('user', () => {
   const logout = async (options?: { navigate?: boolean }) => {
     const accessToken = getToken()
     const refreshToken = getRefreshToken()
+    // SSO 会话标记与组织 id 必须在 clearAuthState 之前读取。
+    const isSsoSession = localStorage.getItem(SSO_SESSION_STORAGE_KEY) === '1'
+    const ssoOrganizationId = userInfo.value?.organization_id ?? currentOrganizationId.value ?? null
     // 先同步收口本地登录态：导航链路（如守卫）在 await 之前即可观察到已登出
     clearAuthState()
     // 安全加固：清除 axios 默认 Authorization 头，防止登出后旧 token 残留
@@ -424,7 +443,27 @@ export const useUserStore = defineStore('user', () => {
         }
       } catch { /* router 未就绪时忽略 */ }
     }
-    // 服务端吊销：本地已清空，显式携带此前捕获的 access token
+    // 服务端吊销：本地已清空，显式携带此前捕获的 access token。
+    // SSO 会话优先走 /auth/sso/logout：该端点先完成同样的本地吊销，再返回
+    // IdP end_session URL；失败/未配置时回退到既有 /auth/logout。
+    if (accessToken && isSsoSession) {
+      try {
+        const { logoutSso } = await import('@/api/sso')
+        const response = await logoutSso(refreshToken, accessToken, ssoOrganizationId)
+        const idpLogoutUrl = response?.data?.logout_url
+        if (idpLogoutUrl) {
+          try {
+            window.location.assign(idpLogoutUrl)
+            return
+          } catch (error) {
+            console.warn('[logout] IdP redirect unavailable; local logout complete', error)
+          }
+        }
+        return
+      } catch (error) {
+        console.warn('[logout] SSO RP-initiated logout failed; falling back', error)
+      }
+    }
     if (accessToken) {
       try {
         await apiLogout(refreshToken, accessToken)
