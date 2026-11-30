@@ -287,10 +287,12 @@ fake sitemap 响应与 SQLite/MySQL 行验证同步链路；CI 不提供 MinIO/K
 
 **Sitemap 连接器已知边界**：仅支持 `urlset` / `sitemapindex`（命名空间不敏感；
 index 嵌套深度 ≤2、单次文件数 ≤`CONNECTOR_SITEMAP_MAX_FILES`、页面数
-≤`CONNECTOR_SITEMAP_MAX_PAGES`）；**不支持 `.xml.gz`**（压缩 sitemap 需先解压，
-不在本批范围）。发现失败（抓取/解析/为空/超上限）一律不改动既有条目；只有完全
-成功的发现才会把不在发现集中的条目标记为 `not_found` + `not_in_sitemap`，且
-**保留已生成的文档与增量游标**（文档删除需用户显式操作，URL 回归后可继续增量）。
+≤`CONNECTOR_SITEMAP_MAX_PAGES`、单文件 XML 元素数
+≤`CONNECTOR_SITEMAP_MAX_ELEMENTS`（默认 50000，按字节预扫描，元素放大在建树前
+拒绝）；**不支持 `.xml.gz`**（压缩 sitemap 需先解压，不在本批范围）。发现失败
+（抓取/解析/为空/超上限）一律不改动既有条目；只有完全成功的发现才会把不在发现
+集中的条目标记为 `not_found` + `not_in_sitemap`，且**保留已生成的文档与增量游标**
+（文档删除需用户显式操作，URL 回归后可继续增量）。
 
 **OpenAI 兼容入口**：`POST /api/v1/chat/completions`。OpenAI Python / JS SDK 把
 `base_url` 设为 `http://localhost:8000/api/v1` 即可接入；认证使用

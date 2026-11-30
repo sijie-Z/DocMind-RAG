@@ -298,3 +298,7 @@ class BaseAppSettings(BaseSettings):
     # sitemap 原始响应体字节上限（仅 sitemap 抓取使用；页面抓取仍用
     # CONNECTOR_MAX_BYTES）。大型企业 sitemap 可达数 MB，2MB 页面上限会误拒。
     CONNECTOR_SITEMAP_MAX_BYTES: int = 10_000_000
+    # sitemap 单个文件的 XML 元素数上限（按原始字节 ``b"<"`` 计数，O(n) 预扫描）。
+    # 元素放大攻击可把小响应变成数百万节点/数百 MB 内存，必须在 defusedxml
+    # 建树前失败。超过即整次发现失败（sitemap_too_many_elements），不裁剪。
+    CONNECTOR_SITEMAP_MAX_ELEMENTS: int = 50_000

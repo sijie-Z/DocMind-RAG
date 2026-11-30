@@ -8,10 +8,13 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 
 import httpx
 import pytest
 
+from app.services import connector_sitemap as sitemap_module
 from app.services.connector_fetch import (
     ConnectorFetcher,
     ConnectorFetchError,
@@ -170,8 +173,31 @@ async def test_index_file_limit_fails_not_truncates():
     with pytest.raises(ConnectorFetchError) as exc:
         await discover_sitemap(ENTRY, fetcher=fetcher, max_files=2)
     assert exc.value.code == "sitemap_too_many_files"
-    # 超限即失败，绝不静默截断成前 2 个文件的结果。
-    assert len(fetcher.calls) <= 2
+    # 超限在入队前失败：只抓了入口，不会先抓/排队超限的子文件。
+    assert fetcher.calls == [ENTRY]
+
+
+@pytest.mark.asyncio
+async def test_index_child_amplification_rejected_before_enqueue():
+    """index 列举 1000 个子文件：入队前按文件上限失败，不做 1000 次抓取。"""
+    children = [f"https://example.com/s{i}.xml" for i in range(1000)]
+    fetcher = FakeRawFetcher({ENTRY: _index(*children)})
+    with pytest.raises(ConnectorFetchError) as exc:
+        await discover_sitemap(ENTRY, fetcher=fetcher)
+    assert exc.value.code == "sitemap_too_many_files"
+    assert fetcher.calls == [ENTRY]
+
+
+@pytest.mark.asyncio
+async def test_index_duplicate_children_deduped_before_limit_check():
+    """重复子 loc 只计一次，不应因为重复枚举把文件数撑爆。"""
+    child = "https://example.com/child.xml"
+    fetcher = FakeRawFetcher(
+        {ENTRY: _index(child, child, child), child: _urlset("https://example.com/page")}
+    )
+    result = await discover_sitemap(ENTRY, fetcher=fetcher)
+    assert result.sitemap_files == [ENTRY, child]
+    assert fetcher.calls == [ENTRY, child]
 
 
 # ── 页面数上限 / 空 sitemap ─────────────────────────────────────────
@@ -243,6 +269,56 @@ def test_entity_declaration_without_doctype_rejected():
     """孤立的 <!ENTITY（畸形但常见攻击载荷）也在解析前被拒绝，不触发崩溃。"""
     with pytest.raises(ConnectorFetchError) as exc:
         parse_sitemap_bytes(b"<!ENTITY xxe SYSTEM 'file:///etc/passwd'><urlset></urlset>")
+    assert exc.value.code == "sitemap_doctype"
+
+
+@pytest.mark.asyncio
+async def test_element_bomb_rejected_before_tree_build():
+    """小字节数、海量节点：必须在 defusedxml 建树前按元素上限失败且足够快。"""
+    bomb = (
+        b"<urlset>"
+        + b"<url><loc>https://example.com/x</loc></url>" * 60_000
+        + b"</urlset>"
+    )
+    assert len(bomb) < 10_000_000  # 低于 CONNECTOR_SITEMAP_MAX_BYTES 默认上限
+    started = time.monotonic()
+    with pytest.raises(ConnectorFetchError) as exc:
+        await discover_sitemap(
+            ENTRY, fetcher=FakeRawFetcher({ENTRY: bomb}), max_elements=50_000
+        )
+    elapsed = time.monotonic() - started
+    assert exc.value.code == "sitemap_too_many_elements"
+    assert elapsed < 5.0, f"元素上限未在建树前生效（{elapsed:.1f}s）"
+
+
+@pytest.mark.asyncio
+async def test_parse_runs_off_the_event_loop_thread(monkeypatch):
+    """解析必须 through asyncio.to_thread，不得同步阻塞事件循环线程。"""
+    loop_thread = threading.current_thread()
+    seen: list[threading.Thread] = []
+    real_parse = sitemap_module.parse_sitemap_bytes
+
+    def recording_parse(raw, **kwargs):
+        seen.append(threading.current_thread())
+        return real_parse(raw, **kwargs)
+
+    monkeypatch.setattr(sitemap_module, "parse_sitemap_bytes", recording_parse)
+    result = await discover_sitemap(
+        ENTRY, fetcher=FakeRawFetcher({ENTRY: _urlset("https://example.com/x")})
+    )
+    assert result.urls == ["https://example.com/x"]
+    assert seen and seen[0] is not loop_thread
+
+
+def test_utf16_doctype_rejected_by_defusedxml():
+    """UTF-16 编码可绕过字节级正则；defusedxml forbid_dtd 必须兜底为同一错误码。"""
+    payload = (
+        '<?xml version="1.0" encoding="utf-16"?>'
+        '<!DOCTYPE urlset [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+        "<urlset><url><loc>https://example.com/x</loc></url></urlset>"
+    ).encode("utf-16")
+    with pytest.raises(ConnectorFetchError) as exc:
+        parse_sitemap_bytes(payload)
     assert exc.value.code == "sitemap_doctype"
 
 
@@ -440,3 +516,4 @@ def test_sitemap_defaults_match_plan():
     assert settings.CONNECTOR_SITEMAP_MAX_PAGES == 200
     assert settings.CONNECTOR_SITEMAP_MAX_FILES == 5
     assert settings.CONNECTOR_SITEMAP_MAX_BYTES == 10_000_000
+    assert settings.CONNECTOR_SITEMAP_MAX_ELEMENTS == 50_000
