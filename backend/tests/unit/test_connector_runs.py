@@ -297,6 +297,20 @@ async def test_skipped_disabled_records_terminal_skipped_run(env):
 
 
 @pytest.mark.asyncio
+async def test_creator_inactive_records_skipped_run(env):
+    source = await _create_source(env)
+    async with env.maker() as db:
+        user = await db.get(User, USER1)
+        user.is_active = False
+        await db.commit()
+    outcome = await _sync(env, source, FakeFetcher({URL: _ok("body")}))
+    assert outcome.status == "skipped" and outcome.skipped_reason == "creator_inactive"
+    run = (await _runs(env, source.id))[0]
+    assert run.status == "skipped"
+    assert run.error_code == "creator_inactive"
+
+
+@pytest.mark.asyncio
 async def test_sitemap_source_changed_records_skipped_run(env):
     source = await _create_source(
         env, urls=[], source_type="sitemap", sitemap_url=SITEMAP_URL
