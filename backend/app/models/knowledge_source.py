@@ -1,7 +1,9 @@
-"""URL/网站连接器模型（批次二十 MVP）。
+"""URL/网站连接器模型（批次二十 MVP；批次二十四运行历史）。
 
 - ``knowledge_sources``：组织内的一个定时抓取配置（URL 列表 + 间隔 + 启停）；
-- ``knowledge_source_items``：每个 URL 的同步状态/增量游标/最近文档。
+- ``knowledge_source_items``：每个 URL 的同步状态/增量游标/最近文档；
+- ``knowledge_source_sync_runs``：每次同步运行一行（批次二十四，含跳过/中断
+  终态），供组织内只读历史排障；不替代审计日志。
 
 租户边界：source 同时携带 ``organization_id`` 与 ``knowledge_base_id``，二者
 在 API 层必须同属调用者组织；items 只经 source 关联，不跨组织独立暴露。
@@ -48,6 +50,22 @@ SOURCE_TYPES = (SOURCE_TYPE_URL, SOURCE_TYPE_SITEMAP)
 ITEM_ACTIVE = "active"
 ITEM_NOT_FOUND = "not_found"
 ITEM_ERROR = "error"
+
+# 同步运行记录状态闭集（批次二十四）：source 级没有 skipped，仅运行记录有。
+RUN_RUNNING = "running"
+RUN_SUCCESS = "success"
+RUN_PARTIAL = "partial"
+RUN_FAILED = "failed"
+RUN_SKIPPED = "skipped"
+RUN_STATUSES = (RUN_RUNNING, RUN_SUCCESS, RUN_PARTIAL, RUN_FAILED, RUN_SKIPPED)
+
+# 运行触发方式闭集（批次二十四）。
+RUN_TRIGGER_SCHEDULED = "scheduled"
+RUN_TRIGGER_MANUAL = "manual"
+RUN_TRIGGERS = (RUN_TRIGGER_SCHEDULED, RUN_TRIGGER_MANUAL)
+
+# 崩溃/抢占遗留 running 行收尾时的稳定错误码。
+RUN_ERROR_INTERRUPTED = "interrupted"
 
 MAX_NORMALIZED_URL_LENGTH = 2048
 
@@ -223,3 +241,77 @@ class KnowledgeSourceItem(Base):
     )
 
     source: Mapped[KnowledgeSource] = relationship("KnowledgeSource", back_populates="items")
+
+
+class KnowledgeSourceSyncRun(Base):
+    """一次连接器同步运行（含跳过/异常中断的终态；组织内只读历史）。
+
+    运行记录是排障快照，不是审计替代品：``error_summary`` 只放有界的错误码
+    集合（不含 URL/正文/原始异常文本）。``trigger`` 是 MySQL 保留字，SQLAlchemy
+    按方言自动引用；列名与计划口径保持一致。
+    """
+
+    __tablename__ = "knowledge_source_sync_runs"
+    __table_args__ = (
+        # 单源历史倒序分页（started_at DESC, id DESC）与组织级查询/清理。
+        Index("ix_knowledge_source_sync_runs_source_started", "source_id", "started_at"),
+        Index("ix_knowledge_source_sync_runs_org_started", "organization_id", "started_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("knowledge_sources.id", ondelete="CASCADE"),
+        nullable=False,
+        comment="所属数据源（数据源删除级联清理）",
+    )
+    organization_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        comment="所属组织（租户冗余键；组织删除级联清理）",
+    )
+    trigger: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=RUN_TRIGGER_SCHEDULED,
+        server_default=RUN_TRIGGER_SCHEDULED,
+        comment="触发方式：scheduled/manual",
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=RUN_RUNNING,
+        server_default=RUN_RUNNING,
+        comment="运行状态：running/success/partial/failed/skipped",
+    )
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, comment="开始时间（naive UTC）"
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, comment="结束时间（naive UTC）"
+    )
+    ok: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0", comment="成功计数"
+    )
+    unchanged: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0", comment="未变化计数"
+    )
+    failed: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0", comment="失败计数"
+    )
+    pruned: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0", comment="下线（裁剪）计数"
+    )
+    error_code: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, comment="首个错误码或 skip 原因"
+    )
+    error_summary: Mapped[str | None] = mapped_column(
+        String(500), nullable=True, comment="错误码汇总（不含 URL/正文）"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        default=_utcnow_model_default,
+        comment="创建时间",
+    )

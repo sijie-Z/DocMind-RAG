@@ -38,7 +38,9 @@ from app.schemas.knowledge_source import (
     KnowledgeSourceItemResponse,
     KnowledgeSourceListResponse,
     KnowledgeSourceResponse,
+    KnowledgeSourceRunListResponse,
     KnowledgeSourceRunNowResponse,
+    KnowledgeSourceRunResponse,
     KnowledgeSourceUpdate,
 )
 from app.services.audit_service import audit_service
@@ -178,6 +180,38 @@ async def get_knowledge_source(
     org_id = await require_organization(current_user, db)
     source = await connector_service.get_source(db, org_id, source_id)
     return _to_response(source, include_items=True)
+
+
+@router.get(
+    "/{source_id}/runs",
+    response_model=KnowledgeSourceRunListResponse,
+    description=(
+        "数据源同步运行历史（批次二十四）：按 started_at DESC, id DESC 分页。"
+        "先按组织校验数据源，跨组织/不存在统一 404；只读，不含 URL/正文。"
+    ),
+    dependencies=[
+        Depends(require_connector_enabled),
+        Depends(require_scope("knowledge:read")),
+        Depends(permission_required([PermissionType.VIEW_KNOWLEDGE_BASE])),
+    ],
+)
+async def list_knowledge_source_runs(
+    source_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    org_id = await require_organization(current_user, db)
+    runs, total = await connector_service.list_runs(
+        db, org_id, source_id, page=page, page_size=page_size
+    )
+    return KnowledgeSourceRunListResponse(
+        data=[KnowledgeSourceRunResponse.model_validate(run) for run in runs],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
 
 
 @router.put(

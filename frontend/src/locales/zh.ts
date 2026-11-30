@@ -1197,7 +1197,28 @@ export default {
     runAccepted: '已触发同步',
     runFailed: '触发失败',
     paused: '已暂停自动同步',
-    resumed: '已恢复自动同步'
+    resumed: '已恢复自动同步',
+    history: '同步历史',
+    historyTitle: '同步历史：{name}',
+    historyEmpty: '暂无同步记录',
+    historyEmptyDesc: '每次同步（含跳过与中断）都会在这里留一条记录。',
+    historyLoadFailed: '加载同步历史失败',
+    historyRetry: '重试',
+    historyStartedAt: '开始时间',
+    historyFinishedAt: '结束时间',
+    historyTrigger: '触发方式',
+    historyStatus: '状态',
+    historyCounts: '成功 / 未变化 / 失败 / 下线',
+    historyErrorCode: '错误码',
+    historyTotal: '共 {total} 条',
+    triggerValues: { scheduled: '定时', manual: '手动' },
+    runStatusValues: {
+      running: '进行中',
+      success: '成功',
+      partial: '部分失败',
+      failed: '失败',
+      skipped: '已跳过'
+    }
   },
   menu: {
     groupWorkspace: '工作台',

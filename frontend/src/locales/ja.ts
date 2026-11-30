@@ -1196,7 +1196,28 @@ export default {
     runAccepted: '同期を開始しました',
     runFailed: '同期の開始に失敗しました',
     paused: '自動同期を一時停止しました',
-    resumed: '自動同期を再開しました'
+    resumed: '自動同期を再開しました',
+    history: '同期履歴',
+    historyTitle: '同期履歴：{name}',
+    historyEmpty: '同期履歴はまだありません',
+    historyEmptyDesc: '同期（スキップ・中断を含む）ごとに 1 件記録されます。',
+    historyLoadFailed: '同期履歴の読み込みに失敗しました',
+    historyRetry: '再試行',
+    historyStartedAt: '開始時刻',
+    historyFinishedAt: '終了時刻',
+    historyTrigger: 'トリガー',
+    historyStatus: 'ステータス',
+    historyCounts: '成功 / 未変更 / 失敗 / 削除',
+    historyErrorCode: 'エラーコード',
+    historyTotal: '全 {total} 件',
+    triggerValues: { scheduled: '定期', manual: '手動' },
+    runStatusValues: {
+      running: '実行中',
+      success: '成功',
+      partial: '一部失敗',
+      failed: '失敗',
+      skipped: 'スキップ'
+    }
   },
   menu: {
     groupWorkspace: 'ワークスペース',

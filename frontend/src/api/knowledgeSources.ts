@@ -12,6 +12,9 @@ export type KnowledgeSourceStatus = 'running' | 'success' | 'partial' | 'failed'
 export type KnowledgeSourceItemStatus = 'active' | 'not_found' | 'error'
 /** 批次二十三：url（手工 URL 列表）/ sitemap（发现全站页面）。创建后不可变。 */
 export type KnowledgeSourceType = 'url' | 'sitemap'
+/** 批次二十四：同步运行历史（只读；含跳过/中断终态）。 */
+export type KnowledgeSourceRunStatus = 'running' | 'success' | 'partial' | 'failed' | 'skipped'
+export type KnowledgeSourceRunTrigger = 'scheduled' | 'manual'
 
 export interface KnowledgeSourceItem {
   id: number
@@ -70,6 +73,27 @@ export interface KnowledgeSourceRunNowResult {
   status: string
 }
 
+export interface KnowledgeSourceRun {
+  id: number
+  trigger: KnowledgeSourceRunTrigger
+  status: KnowledgeSourceRunStatus
+  started_at: string
+  finished_at: string | null
+  ok: number
+  unchanged: number
+  failed: number
+  pruned: number
+  error_code: string | null
+  error_summary: string | null
+}
+
+export interface KnowledgeSourceRunList {
+  data: KnowledgeSourceRun[]
+  total: number
+  page: number
+  page_size: number
+}
+
 export const listKnowledgeSources = async (params: {
   page?: number
   pageSize?: number
@@ -121,4 +145,27 @@ export const runKnowledgeSourceNow = async (
     `/knowledge-sources/${encodeURIComponent(sourceId)}/run-now`
   )
   return apiUnwrap<KnowledgeSourceRunNowResult>(response)
+}
+
+/** 同步运行历史（批次二十四）：服务端分页，started_at DESC, id DESC。 */
+export const listKnowledgeSourceRuns = async (
+  sourceId: string,
+  params: { page?: number; pageSize?: number } = {}
+): Promise<KnowledgeSourceRunList> => {
+  const response: AxiosResponse<unknown> = await request.get(
+    `/knowledge-sources/${encodeURIComponent(sourceId)}/runs`,
+    {
+      params: {
+        page: params.page ?? 1,
+        page_size: params.pageSize ?? 20
+      }
+    }
+  )
+  const payload = apiUnwrap<KnowledgeSourceRunList>(response)
+  return {
+    data: payload?.data ?? [],
+    total: payload?.total ?? 0,
+    page: payload?.page ?? 1,
+    page_size: payload?.page_size ?? 20
+  }
 }
