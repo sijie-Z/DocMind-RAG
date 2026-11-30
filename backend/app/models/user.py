@@ -5,7 +5,7 @@ DocMind 文档问答与合同核验平台 - 用户模型
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
@@ -36,6 +36,11 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(20), default="user")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_superuser: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 批次二十五：由 SCIM 创建/接管的账号标记。仅作口径与后续 Groups 使用，
+    # 本批不参与任何本地鉴权判定（禁用仍走 is_active）。
+    scim_managed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
 
     # 时间戳
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())

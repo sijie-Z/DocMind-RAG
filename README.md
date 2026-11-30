@@ -81,11 +81,14 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 | Agent | PER 三阶段循环、DAG 并行调度、超时/重试/回退、对抗式 Reviewer、RunReport、执行回放、经验记忆 | **32 个内置工具**（默认注入 10 个工具，终端/飞书/委派按门控开放） |
 | 合同核验 | 文档角色/版本族/版本序/内容哈希、readiness、核验案件、原文证据快照、确定性抽取与对齐 | 只输出文本事实与差异类型（modified/renumbered/…），不输出任何法律结论；未识别不猜值 |
 | 平台化 | 多租户组织隔离、RBAC + API Key scope、审计日志、Prometheus/Grafana、OpenTelemetry、25 种 SSE 事件 | 组织隔离贯穿检索/会话/文档/缓存/WS；失败语义可判定（4xx + error_code） |
+| 企业身份 | 企业 SSO（OIDC BFF，JIT 开户、IdP 角色映射、RP-initiated logout）；SCIM 2.0 Users 供应（组织 Bearer 令牌、创建/更新/软禁用） | SCIM 令牌库中只存 sha256 + 展示前缀，明文仅创建时返回一次；`/scim/v2` 与令牌管理 API 由 `SCIM_ENABLED` 门控；Groups 留待下一批 |
 
 <details>
 <summary><b>32 个内置工具一览</b>（点击展开）</summary>
 
 `core_tools.py` 11 个 + `tools/` 21 个，默认注入 10 个；口径见 `docs/METRICS.md`。兼容口径：`disabled_tools` 中的旧工具名按**能力粒度**生效（如 `calculate` 只禁用 `utility` 的 calculate operation），写规范名则禁用整个工具。
+
+**企业身份（SSO / SCIM）**：SSO 走 `/api/v1/auth/sso/*`（OIDC BFF，JIT 只接受显式域名白名单）。SCIM 2.0 在应用根提供 `/scim/v2/ServiceProviderConfig` 与 `/scim/v2/Users`（`GET` 列表/单个、`POST`、`PUT`、`PATCH`、`DELETE`；`DELETE` 是**软禁用**，不删除用户/文档/会话），令牌由组织管理员在 `/api/v1/organizations/{id}/scim/tokens` 生成/列表/撤销，明文只展示一次。令牌即组织边界：跨组织 id/userName/externalId 一律 404/409；owner、平台超管与最后一名 active 组织管理员不可被禁用；禁用后登录与刷新由既有 `is_active` 校验立即拒绝。SCIM **Groups 尚未实现**（下一批）。
 
 | 类别 | 工具 | 说明 |
 |------|------|------|
@@ -221,8 +224,8 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 38 个模块）
 │   │   │   └── endpoints/           # 端点实现（37 个文件）
-│   │   ├── services/                # 业务服务层（54 个服务）
-│   │   ├── models/                  # ORM 模型（31 个模型文件）
+│   │   ├── services/                # 业务服务层（55 个服务）
+│   │   ├── models/                  # ORM 模型（32 个模型文件）
 │   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）

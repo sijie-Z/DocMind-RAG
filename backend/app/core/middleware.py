@@ -490,3 +490,51 @@ class PublicKbSecurityHeadersMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_wrapper)
+
+
+class ScimGateMiddleware:
+    """``SCIM_ENABLED=false`` 时在路由/请求体校验之前统一 404（批次二十五）。
+
+    路由级依赖只能挡住「请求体可解析」的请求：FastAPI 会先做 body/query 校验，
+    非法 JSON 会在依赖之前变成 422，从而暴露端点形状。本中间件只匹配 SCIM
+    协议面与组织 SCIM 令牌 API；关闭时直接返回 404，其它路径零影响。
+    """
+
+    SCIM_ROOT = "/scim/v2"
+    ORG_PREFIX = "/api/v1/organizations/"
+
+    def __init__(self, app):
+        self.app = app
+
+    @classmethod
+    def matches(cls, path: str) -> bool:
+        if path == cls.SCIM_ROOT or path.startswith(f"{cls.SCIM_ROOT}/"):
+            return True
+        if not path.startswith(cls.ORG_PREFIX):
+            return False
+        parts = path[len(cls.ORG_PREFIX) :].split("/")
+        return len(parts) >= 2 and parts[0].isdigit() and parts[1] == "scim"
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope.get("type") != "http"
+            or bool(getattr(settings, "SCIM_ENABLED", False))
+            or not self.matches(scope.get("path", ""))
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if path == self.SCIM_ROOT or path.startswith(f"{self.SCIM_ROOT}/"):
+            response = JSONResponse(
+                status_code=404,
+                content={
+                    "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
+                    "detail": "SCIM 未启用",
+                    "status": "404",
+                },
+                media_type="application/scim+json",
+            )
+        else:
+            response = JSONResponse(status_code=404, content={"detail": "SCIM 未启用"})
+        await response(scope, receive, send)

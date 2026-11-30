@@ -219,7 +219,7 @@ async def test_guarded_database_at_head_is_not_rebuilt_or_remigrated(sqlite_db, 
 async def test_guarded_legacy_database_still_requires_explicit_adoption(
     sqlite_db, monkeypatch, auto_migrate
 ):
-    """65 表 create_all/legacy 库在两种策略下都不得被自动收养或改写。
+    """67 表 create_all/legacy 库在两种策略下都不得被自动收养或改写。
 
     P2 新增 knowledge_bases 与 retrieval_eval_case；批次四再加
     document_chunk_overrides（迁移 036），批次五加 review_template /
@@ -232,14 +232,16 @@ async def test_guarded_legacy_database_still_requires_explicit_adoption(
     （organization_sso_configs / organization_sso_domains /
     user_sso_identities，迁移 051）；批次二十加 URL 连接器两表
     （knowledge_sources / knowledge_source_items，迁移 052）；批次二十四加
-    同步运行历史一表（knowledge_source_sync_runs，迁移 056）。这些表均来自 ORM 模型。
+    同步运行历史一表（knowledge_source_sync_runs，迁移 056）；批次二十五加
+    SCIM 令牌与用户链接两表（organization_scim_tokens / user_scim_links，
+    迁移 057）。这些表均来自 ORM 模型。
     该用例断言的是“create_all 产出的表数”必须随模型数同步，不是固定历史值。
     """
     db_path, engine = sqlite_db
     async with engine.begin() as conn:
         await conn.run_sync(database_module.Base.metadata.create_all)
     tables_before = _table_names(db_path)
-    assert len(tables_before) == 65
+    assert len(tables_before) == 67
     assert _revision_rows(db_path) is None
 
     create_all = _spy_create_all(monkeypatch)

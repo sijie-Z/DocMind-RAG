@@ -15,6 +15,217 @@ import pytest
 _API_DIR = Path(__file__).resolve().parent
 
 
+@pytest.fixture
+async def scim_api(monkeypatch):
+    """批次二十五：SCIM 全链测试基座（SQLite + dependency_overrides）。
+
+    种子：三组织、owner/超管/组织管理员/普通成员、OrgAdmin 角色与
+    organization:update 权限、每组织一把 SCIM 令牌（明文仅测试内保存）。
+    所有授权判定仍走真实 ``get_user_permissions``/``is_org_admin``。
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import StaticPool
+
+    import app.models  # noqa: F401
+    from app.core.config import settings
+    from app.core.database import Base, get_db
+    from app.core.security import get_current_user
+    from app.main import app
+    from app.models.organization import Organization, user_organization
+    from app.models.rbac import (
+        ORG_ADMIN_ROLE_NAME,
+        Permission,
+        PermissionType,
+        Role,
+        user_organization_role_association,
+    )
+    from app.models.scim import UserScimLink
+    from app.models.user import User
+    from app.services.audit_service import audit_service
+    from app.services.scim_service import scim_token_service
+
+    monkeypatch.setattr(settings, "SCIM_ENABLED", True)
+    audit_mock = AsyncMock()
+    monkeypatch.setattr(audit_service, "log_activity", audit_mock)
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        session.add_all(
+            [
+                User(
+                    id=1,
+                    username="owner1",
+                    email="owner1@example.com",
+                    hashed_password="h",
+                    organization_id=1,
+                ),
+                User(
+                    id=2,
+                    username="owner2",
+                    email="owner2@example.com",
+                    hashed_password="h",
+                    organization_id=2,
+                ),
+                User(
+                    id=10,
+                    username="admin1",
+                    email="admin1@example.com",
+                    hashed_password="h",
+                    organization_id=1,
+                ),
+                User(
+                    id=11,
+                    username="member1",
+                    email="member1@example.com",
+                    hashed_password="h",
+                    organization_id=1,
+                ),
+                User(
+                    id=12,
+                    username="admin1b",
+                    email="admin1b@example.com",
+                    hashed_password="h",
+                    organization_id=1,
+                ),
+                User(
+                    id=20,
+                    username="admin2",
+                    email="admin2@example.com",
+                    hashed_password="h",
+                    organization_id=2,
+                ),
+                User(
+                    id=30,
+                    username="admin3",
+                    email="admin3@example.com",
+                    hashed_password="h",
+                    organization_id=3,
+                ),
+                User(
+                    id=31,
+                    username="member3",
+                    email="member3@example.com",
+                    hashed_password="h",
+                    organization_id=3,
+                ),
+                User(
+                    id=40,
+                    username="bob2",
+                    email="bob2@example.com",
+                    hashed_password="h",
+                    organization_id=2,
+                ),
+                User(
+                    id=99,
+                    username="root",
+                    email="root@example.com",
+                    hashed_password="h",
+                    is_superuser=True,
+                    organization_id=1,
+                ),
+            ]
+        )
+        await session.flush()
+        session.add_all(
+            [
+                Organization(id=1, name="org-a", owner_id=1),
+                Organization(id=2, name="org-b", owner_id=2),
+                Organization(id=3, name="org-c", owner_id=31),
+            ]
+        )
+        await session.flush()
+        await session.execute(
+            user_organization.insert(),
+            [
+                {"user_id": 10, "organization_id": 1},
+                {"user_id": 11, "organization_id": 1},
+                {"user_id": 12, "organization_id": 1},
+                {"user_id": 20, "organization_id": 2},
+                {"user_id": 30, "organization_id": 3},
+                {"user_id": 31, "organization_id": 3},
+                {"user_id": 40, "organization_id": 2},
+                {"user_id": 99, "organization_id": 1},
+            ],
+        )
+        perm = Permission(name=PermissionType.UPDATE_ORGANIZATION.value, description="update org")
+        session.add(perm)
+        await session.flush()
+        admin_role = Role(
+            name=ORG_ADMIN_ROLE_NAME,
+            description="组织管理员",
+            is_system_role=False,
+            permissions=[perm],
+        )
+        session.add(admin_role)
+        await session.flush()
+        await session.execute(
+            user_organization_role_association.insert(),
+            [
+                {"user_id": 10, "organization_id": 1, "role_id": admin_role.id},
+                {"user_id": 12, "organization_id": 1, "role_id": admin_role.id},
+                {"user_id": 20, "organization_id": 2, "role_id": admin_role.id},
+                {"user_id": 30, "organization_id": 3, "role_id": admin_role.id},
+            ],
+        )
+        session.add(UserScimLink(organization_id=2, user_id=40, external_id="ext-bob"))
+        await session.commit()
+
+        tokens: dict[int, dict[str, object]] = {}
+        for org_id, creator in ((1, 10), (2, 20), (3, 30)):
+            token, plaintext = await scim_token_service.create_token(
+                session, org_id, creator, f"idp-{org_id}"
+            )
+            tokens[org_id] = {"plaintext": plaintext, "id": token.id}
+        await session.commit()
+
+    state = SimpleNamespace(user=_scim_user(10, 1))
+
+    async def _override_db():
+        async with factory() as session:
+            yield session
+
+    def _override_user():
+        return state.user
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_current_user] = _override_user
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield SimpleNamespace(
+            client=client,
+            state=state,
+            factory=factory,
+            tokens=tokens,
+            audit=audit_mock,
+        )
+    app.dependency_overrides.clear()
+    await engine.dispose()
+
+
+def _scim_user(uid: int, org: int | None, *, superuser: bool = False):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=uid,
+        username=f"user{uid}",
+        organization_id=org,
+        is_superuser=superuser,
+        is_active=True,
+        role="user",
+    )
+
+
 def pytest_collection_modifyitems(config, items):
     """给 `tests/api/` 下收集到的每个用例补上 `api` marker。
 

@@ -30,6 +30,14 @@ const apiMock = vi.hoisted(() => ({
 }))
 vi.mock('@/api/sso', () => apiMock)
 
+// 批次二十五：面板同时加载 SCIM 令牌列表；本文件只关心 SSO 语义。
+const scimApiMock = vi.hoisted(() => ({
+  listScimTokens: vi.fn(),
+  createScimToken: vi.fn(),
+  revokeScimToken: vi.fn(),
+}))
+vi.mock('@/api/scim', () => scimApiMock)
+
 import SsoSettingsPanel from '../SsoSettingsPanel.vue'
 
 const i18n = createI18n({ legacy: false, locale: 'zh', fallbackLocale: 'zh', messages: { zh } })
@@ -62,6 +70,7 @@ describe('SsoSettingsPanel', () => {
     vi.clearAllMocks()
     apiMock.getOrganizationSso.mockResolvedValue(configured)
     apiMock.updateOrganizationSso.mockResolvedValue(configured)
+    scimApiMock.listScimTokens.mockResolvedValue({ data: { items: [] } })
   })
 
   it('secret 只写不读：页面不回显密文，占位提示保留现有 secret', async () => {
