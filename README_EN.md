@@ -299,6 +299,20 @@ sync result remains independent. `error_summary` only holds a bounded set of err
 codes, never URLs, query strings or page bodies; a `running` row left by a crash
 or lock takeover is marked `failed/interrupted` when the next run starts.
 
+**Sync failure alerts (batch 27)**: when a sync run ends in `failed` (sitemap
+discovery failure, all pages failed, or an unexpected exception), and the
+source's `alert_on_failure` is true (default), DocMind sends an in-app
+notification to the organization owner and currently active `OrgAdmin` users
+(deduplicated, inactive users excluded, sorted by user id, capped at
+`CONNECTOR_ALERT_MAX_RECIPIENTS`, default 20). `success` / `partial` / `skipped`
+runs never alert. Two alerts for the same source are at least
+`CONNECTOR_ALERT_COOLDOWN_MINUTES` (default 60) apart: a conditional UPDATE
+claims `last_alert_at` before sending, so concurrent or duplicate finalizes
+alert at most once. Notifications and the `connector_alert` audit entry contain
+only the bounded source type, error code and recipient count — never URLs, page
+bodies, emails or tokens; alert failures never change the sync outcome or run
+record. The switch can be turned off per source in the data source form.
+
 **OpenAI-compatible entry**: `POST /api/v1/chat/completions`. Point the OpenAI
 Python / JS SDK `base_url` at `http://localhost:8000/api/v1`; authenticate with
 `Authorization: Bearer dm_...` (requires the `chat:write` scope). `model` accepts

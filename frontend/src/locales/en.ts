@@ -1191,6 +1191,9 @@ export default {
     intervalMinutes: 'Sync interval (minutes)',
     intervalHint: 'Between {min} and {max} minutes (default 60)',
     enabled: 'Enable automatic sync',
+    alertOnFailure: 'Notify org admins on sync failure',
+    alertOnFailureHint:
+      'When a sync ends in failure, send an in-app notification to the organization owner and admins. Success, partial failure and skipped runs do not alert.',
     status: 'Latest status',
     statusNever: 'Never synced',
     statusValues: { running: 'Syncing', success: 'Success', partial: 'Partial failure', failed: 'Failed' },

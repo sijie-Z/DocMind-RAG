@@ -78,6 +78,7 @@ from app.models.knowledge_source import (
 from app.models.organization import Organization
 from app.models.user import User
 from app.services.audit_service import audit_service
+from app.services.connector_alert_service import notify_sync_failure
 from app.services.connector_fetch import (
     ConnectorFetcher,
     ConnectorFetchError,
@@ -508,6 +509,7 @@ class ConnectorService:
         created_by: int,
         source_type: str = SOURCE_TYPE_URL,
         sitemap_url: str | None = None,
+        alert_on_failure: bool = True,
     ) -> KnowledgeSource:
         await self._validate_knowledge_base(db, org_id, knowledge_base_id)
         # 配额是 check-then-insert：MySQL 下必须用组织行锁把同一组织的并发创建
@@ -561,6 +563,7 @@ class ConnectorService:
             urls=normalized,
             interval_minutes=int(interval_minutes),
             enabled=bool(enabled),
+            alert_on_failure=bool(alert_on_failure),
             created_by=created_by,
             next_sync_at=now + timedelta(minutes=interval_minutes) if enabled else None,
         )
@@ -593,6 +596,7 @@ class ConnectorService:
         enabled: bool | None = None,
         source_type: str | None = None,
         sitemap_url: str | None | object = _UNSET,
+        alert_on_failure: bool | None = None,
     ) -> KnowledgeSource:
         source = await self.get_source(db, org_id, source_id)
         current_type = source.source_type or SOURCE_TYPE_URL
@@ -617,6 +621,8 @@ class ConnectorService:
         if interval_minutes is not None:
             _validate_interval(interval_minutes)
             source.interval_minutes = int(interval_minutes)
+        if alert_on_failure is not None:
+            source.alert_on_failure = bool(alert_on_failure)
         if name is not None:
             clean_name = name.strip() if isinstance(name, str) else ""
             if not clean_name:
@@ -858,7 +864,12 @@ class ConnectorService:
         - 未预期异常：调用方传 ``outcome=None``，记 failed + 稳定错误码；
         - ``WHERE status='running'``：已被新持有者标为 interrupted/收尾的行
           不会被本轮（失锁的旧运行）覆盖。
+        - 只有真正把 running 行收尾为 failed 的那一次（rowcount==1）才旁路
+          触发失败告警；告警异常只记日志，绝不改变运行记录/同步结果。
         """
+        terminal_failed = False
+        alert_error_code: str | None = None
+        alert_error_summary: str | None = None
         try:
             values: dict[str, object] = {
                 "finished_at": finished or utcnow(),
@@ -877,7 +888,7 @@ class ConnectorService:
                 values["error_code"] = str(code)[:64] if code else None
                 values["error_summary"] = _bounded_error_summary(outcome.errors)
             async with AsyncSessionLocal() as db:
-                await db.execute(
+                result = await db.execute(
                     update(KnowledgeSourceSyncRun)
                     .where(
                         KnowledgeSourceSyncRun.id == run_id,
@@ -887,10 +898,28 @@ class ConnectorService:
                     .execution_options(synchronize_session=False)
                 )
                 await db.commit()
+            # 重复 finalize（行已非 running）rowcount=0：不告警，天然去重。
+            terminal_failed = result.rowcount == 1 and values.get("status") == RUN_FAILED
+            if terminal_failed:
+                raw_code = values.get("error_code")
+                raw_summary = values.get("error_summary")
+                alert_error_code = str(raw_code) if raw_code else None
+                alert_error_summary = str(raw_summary) if raw_summary else None
         except Exception:
             logger.exception("[CONNECTOR] 写同步运行记录失败（结束） source=%s", source_id)
             return
         await self._prune_sync_runs(source_id, keep_run_id=run_id)
+        if terminal_failed:
+            # 告警是旁路事务：任何失败只记日志，绝不改变同步结果/运行记录。
+            try:
+                await notify_sync_failure(
+                    source_id,
+                    error_code=alert_error_code,
+                    error_summary=alert_error_summary,
+                    session_factory=AsyncSessionLocal,
+                )
+            except Exception:
+                logger.exception("[CONNECTOR] 同步失败告警异常 source=%s", source_id)
 
     async def _prune_sync_runs(self, source_id: str, *, keep_run_id: int | None) -> None:
         """只保留该源最近 N 条运行记录（按 id 列表删除，SQLite/MySQL 通用）。

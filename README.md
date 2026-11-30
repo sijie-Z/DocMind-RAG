@@ -305,6 +305,16 @@ create/update/delete/run-now 与每次同步结果。`error_summary` 只包含�
 集合，不含 URL、查询串或正文；崩溃/被抢占遗留的 `running` 行会在下一次运行
 开始时标记为 `failed/interrupted`。
 
+**同步失败告警（批次二十七）**：一次同步运行终态为 `failed`（含 sitemap 发现
+失败、全部页面失败与未预期异常收尾）时，若该数据源 `alert_on_failure=true`
+（默认开），系统向组织 owner 与当前 active 的 `OrgAdmin` 发站内通知（去重、
+排除 inactive、按用户 id 排序取前 `CONNECTOR_ALERT_MAX_RECIPIENTS`，默认 20）。
+`success` / `partial` / `skipped` 不告警。同一数据源两次告警至少间隔
+`CONNECTOR_ALERT_COOLDOWN_MINUTES`（默认 60）：发送前用条件 UPDATE 抢占
+`last_alert_at`，并发/重复 finalize 只告警一次。通知与审计
+（`connector_alert`）只含有界的源类型、错误码与收件人数，不含 URL、正文、
+邮箱或令牌；告警失败绝不影响同步结果与运行记录。开关可在数据源表单中按源关闭。
+
 **OpenAI 兼容入口**：`POST /api/v1/chat/completions`。OpenAI Python / JS SDK 把
 `base_url` 设为 `http://localhost:8000/api/v1` 即可接入；认证使用
 `Authorization: Bearer dm_...`（需 `chat:write` scope）。`model` 仅支持
