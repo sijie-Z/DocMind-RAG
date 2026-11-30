@@ -344,14 +344,10 @@ def normalize_sitemap_url(raw: str | None) -> str:
     if len(raw.strip()) > max_length:
         raise UnprocessableEntityError(f"sitemap URL 不能超过 {max_length} 个字符")
     try:
-        parsed = parse_connector_url(
-            raw, allow_localhost=bool(settings.CONNECTOR_ALLOW_LOCALHOST)
-        )
+        parsed = parse_connector_url(raw, allow_localhost=bool(settings.CONNECTOR_ALLOW_LOCALHOST))
     except ConnectorFetchError as exc:
         # 不回显原始 URL（可能含敏感 query）；只带稳定错误码与有界文案。
-        raise UnprocessableEntityError(
-            f"sitemap URL 不合法：{exc.code}（{exc.message}）"
-        ) from exc
+        raise UnprocessableEntityError(f"sitemap URL 不合法：{exc.code}（{exc.message}）") from exc
     if len(parsed.normalized) > max_length:
         raise UnprocessableEntityError(f"sitemap URL 不能超过 {max_length} 个字符")
     return parsed.normalized
@@ -1177,9 +1173,7 @@ class ConnectorService:
             finished = utcnow()
             source.last_synced_at = finished
             source.last_status = SOURCE_FAILED
-            source.last_error = (
-                f"sitemap_discovery_failed: {error_code}: {error_text}"
-            )[:2000]
+            source.last_error = (f"sitemap_discovery_failed: {error_code}: {error_text}")[:2000]
             if advance_schedule:
                 source.next_sync_at = finished + timedelta(minutes=source.interval_minutes)
             await db.commit()
@@ -1233,9 +1227,7 @@ class ConnectorService:
                         await db.commit()
                         return _ReconcileResult(skipped_reason="disabled")
                     creator_active = (
-                        await db.execute(
-                            select(User.is_active).where(User.id == source.created_by)
-                        )
+                        await db.execute(select(User.is_active).where(User.id == source.created_by))
                     ).scalar_one_or_none()
                     if creator_active is not True:
                         source.enabled = False
@@ -1245,9 +1237,8 @@ class ConnectorService:
                         await db.commit()
                         return _ReconcileResult(skipped_reason="creator_inactive")
                     if (
-                        (source.source_type or SOURCE_TYPE_URL) != SOURCE_TYPE_SITEMAP
-                        or source.sitemap_url != expected_sitemap_url
-                    ):
+                        source.source_type or SOURCE_TYPE_URL
+                    ) != SOURCE_TYPE_SITEMAP or source.sitemap_url != expected_sitemap_url:
                         # 发现期间入口被并发修改：旧发现集不可用于裁剪。
                         # 必须落一个可观测的失败终态，不能把 source 留在 running。
                         source.last_status = SOURCE_FAILED
@@ -1319,6 +1310,10 @@ class ConnectorService:
                     if attempt == 1:
                         continue
                     return _ReconcileResult(error_code="sitemap_reconcile_conflict")
+
+        # 循环两轮内必然 return/continue（类型上不可达）；显式兜底满足
+        # ruff RET503，语义与次轮冲突一致。
+        return _ReconcileResult(error_code="sitemap_reconcile_conflict")
 
     @staticmethod
     async def _prepare_document(

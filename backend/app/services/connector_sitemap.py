@@ -103,14 +103,10 @@ def parse_sitemap_bytes(raw: bytes, *, max_elements: int | None = None) -> Sitem
             "sitemap_too_many_elements", f"sitemap XML 元素数超过上限 {limit}"
         )
     if _UNSAFE_XML.search(raw):
-        raise ConnectorFetchError(
-            "sitemap_doctype", "sitemap 包含 DOCTYPE/ENTITY，拒绝解析"
-        )
+        raise ConnectorFetchError("sitemap_doctype", "sitemap 包含 DOCTYPE/ENTITY，拒绝解析")
     try:
         # forbid_dtd=True 同时封死字节级正则漏掉的编码变体（如 UTF-16 DTD）。
-        root = fromstring(
-            raw, forbid_dtd=True, forbid_entities=True, forbid_external=True
-        )
+        root = fromstring(raw, forbid_dtd=True, forbid_entities=True, forbid_external=True)
     except DefusedXmlException as exc:
         raise ConnectorFetchError(
             "sitemap_doctype", "sitemap 包含被禁止的 DTD/实体/外部引用"
@@ -185,11 +181,7 @@ async def discover_sitemap(
     )
     element_limit = max(
         1,
-        int(
-            settings.CONNECTOR_SITEMAP_MAX_ELEMENTS
-            if max_elements is None
-            else max_elements
-        ),
+        int(settings.CONNECTOR_SITEMAP_MAX_ELEMENTS if max_elements is None else max_elements),
     )
     url_limit = max(
         1,
@@ -229,9 +221,7 @@ async def discover_sitemap(
         )
         if document.kind == _URLSET:
             for loc in document.locs:
-                normalized = _normalize_loc(
-                    loc, allow_localhost=dev, max_url_length=url_limit
-                )
+                normalized = _normalize_loc(loc, allow_localhost=dev, max_url_length=url_limit)
                 if normalized is None:
                     ignored_invalid += 1
                     continue
@@ -252,9 +242,7 @@ async def discover_sitemap(
             )
         children: list[str] = []
         for loc in document.locs:
-            normalized = _normalize_loc(
-                loc, allow_localhost=dev, max_url_length=url_limit
-            )
+            normalized = _normalize_loc(loc, allow_localhost=dev, max_url_length=url_limit)
             if normalized is None:
                 ignored_invalid += 1
                 continue

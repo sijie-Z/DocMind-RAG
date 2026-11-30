@@ -265,7 +265,11 @@ async def test_update_url_source_cannot_gain_sitemap_url(api):
 
 @pytest.mark.asyncio
 async def test_error_count_excludes_not_found_items(api):
-    """error_count 只统计 error；not_found/not_in_sitemap 下线不是错误。"""
+    """error_count 只统计 error；not_found/not_in_sitemap 下线不是错误。
+
+    2 个 not_found + 1 个 error：旧实现（status != active）会得 2，
+    只有「仅统计 ITEM_ERROR」的实现才会得 1——该组合能区分两种实现。
+    """
     created = (await _create(api)).json()
     source_id = created["id"]
     async with api.factory() as db:
@@ -273,8 +277,16 @@ async def test_error_count_excludes_not_found_items(api):
             [
                 KnowledgeSourceItem(
                     source_id=source_id,
-                    normalized_url="https://example.com/gone",
+                    normalized_url="https://example.com/gone-a",
                     url_hash="a" * 64,
+                    status="not_found",
+                    error="not_in_sitemap",
+                    retry_count=0,
+                ),
+                KnowledgeSourceItem(
+                    source_id=source_id,
+                    normalized_url="https://example.com/gone-b",
+                    url_hash="c" * 64,
                     status="not_found",
                     error="not_in_sitemap",
                     retry_count=0,
@@ -294,7 +306,7 @@ async def test_error_count_excludes_not_found_items(api):
     detail = await api.client.get(f"/api/v1/knowledge-sources/{source_id}")
     assert detail.status_code == 200
     body = detail.json()
-    assert body["item_count"] == 2
+    assert body["item_count"] == 3
     assert body["error_count"] == 1
 
 

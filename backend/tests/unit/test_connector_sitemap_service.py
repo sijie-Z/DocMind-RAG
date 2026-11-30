@@ -7,7 +7,7 @@ from datetime import timedelta
 import pytest
 import pytest_asyncio
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401  # 注册全部表供 create_all
@@ -20,10 +20,10 @@ from app.models.knowledge_source import KnowledgeSource, KnowledgeSourceItem
 from app.models.organization import Organization
 from app.models.user import User
 from app.services.connector_fetch import (
+    SITEMAP_CONTENT_TYPES,
     ConnectorFetchError,
     FetchResult,
     RawFetchResult,
-    SITEMAP_CONTENT_TYPES,
 )
 from app.services.connector_service import connector_service
 
@@ -53,7 +53,9 @@ class FakeRawFetcher:
         self.bodies = bodies
         self.calls: list[str] = []
 
-    async def fetch_raw(self, url, *, allowed_content_types=SITEMAP_CONTENT_TYPES, max_bytes=None, accept=""):
+    async def fetch_raw(
+        self, url, *, allowed_content_types=SITEMAP_CONTENT_TYPES, max_bytes=None, accept=""
+    ):
         self.calls.append(url)
         body = self.bodies[url]
         if isinstance(body, Exception):
@@ -74,7 +76,9 @@ class FakeFetcher:
         self.results = results
         self.calls: list[tuple[str, str | None, str | None]] = []
 
-    async def fetch(self, url: str, *, etag: str | None = None, last_modified: str | None = None) -> FetchResult:
+    async def fetch(
+        self, url: str, *, etag: str | None = None, last_modified: str | None = None
+    ) -> FetchResult:
         self.calls.append((url, etag, last_modified))
         result = self.results[url]
         if isinstance(result, Exception):
@@ -193,7 +197,9 @@ async def audits(monkeypatch):
     return calls
 
 
-async def _create_sitemap_source(factory, *, sitemap_url: str = SITEMAP_URL, **kwargs) -> KnowledgeSource:
+async def _create_sitemap_source(
+    factory, *, sitemap_url: str = SITEMAP_URL, **kwargs
+) -> KnowledgeSource:
     async with factory() as db:
         return await connector_service.create_source(
             db,
@@ -329,9 +335,7 @@ async def test_update_is_type_immutable_and_mutex(factory):
 
     async with factory() as db:
         with pytest.raises(UnprocessableEntityError):
-            await connector_service.update_source(
-                db, ORG1, sitemap_source.id, source_type="url"
-            )
+            await connector_service.update_source(db, ORG1, sitemap_source.id, source_type="url")
         with pytest.raises(UnprocessableEntityError):
             await connector_service.update_source(db, ORG1, url_source.id, source_type="sitemap")
         with pytest.raises(UnprocessableEntityError):
@@ -339,9 +343,7 @@ async def test_update_is_type_immutable_and_mutex(factory):
                 db, ORG1, sitemap_source.id, urls=["https://example.com/x"]
             )
         with pytest.raises(UnprocessableEntityError):
-            await connector_service.update_source(
-                db, ORG1, url_source.id, sitemap_url=SITEMAP_URL
-            )
+            await connector_service.update_source(db, ORG1, url_source.id, sitemap_url=SITEMAP_URL)
         with pytest.raises(UnprocessableEntityError):
             # 显式 null 也不合法：sitemap 源必须有入口。
             await connector_service.update_source(db, ORG1, sitemap_source.id, sitemap_url=None)
@@ -525,9 +527,7 @@ async def test_too_many_pages_failure_does_not_prune(factory, audits, monkeypatc
     from app.core.config import settings
 
     source, _pages, _sitemap = await _seed_two_pages(factory)
-    before = {
-        url: item.status for url, item in (await _items(factory, source.id)).items()
-    }
+    before = {url: item.status for url, item in (await _items(factory, source.id)).items()}
     monkeypatch.setattr(settings, "CONNECTOR_SITEMAP_MAX_PAGES", 2)
     sitemap = FakeRawFetcher({SITEMAP_URL: _urlset(P1, P2, P3)})
     never = FakeFetcher({})

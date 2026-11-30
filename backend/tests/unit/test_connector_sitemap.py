@@ -16,10 +16,10 @@ import pytest
 
 from app.services import connector_sitemap as sitemap_module
 from app.services.connector_fetch import (
+    SITEMAP_CONTENT_TYPES,
     ConnectorFetcher,
     ConnectorFetchError,
     RawFetchResult,
-    SITEMAP_CONTENT_TYPES,
     build_default_fetcher,
     build_default_sitemap_fetcher,
 )
@@ -40,7 +40,9 @@ class FakeRawFetcher:
         self.files = files
         self.calls: list[str] = []
 
-    async def fetch_raw(self, url, *, allowed_content_types=SITEMAP_CONTENT_TYPES, max_bytes=None, accept=""):
+    async def fetch_raw(
+        self, url, *, allowed_content_types=SITEMAP_CONTENT_TYPES, max_bytes=None, accept=""
+    ):
         self.calls.append(url)
         result = self.files[url]
         if isinstance(result, Exception):
@@ -80,13 +82,13 @@ def _index(*locs: str) -> bytes:
 @pytest.mark.asyncio
 async def test_urlset_namespaced_normalizes_and_dedupes_in_order():
     raw = (
-        '<?xml version="1.0"?>'
-        '<sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">'
-        "<sm:url><sm:loc>https://example.com/b</sm:loc></sm:url>"
-        "<sm:url><sm:loc>https://example.com/a#frag</sm:loc></sm:url>"
-        "<sm:url><sm:loc>HTTPS://EXAMPLE.COM:443/b</sm:loc></sm:url>"
-        "</sm:urlset>"
-    ).encode()
+        b'<?xml version="1.0"?>'
+        b'<sm:urlset xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">'
+        b"<sm:url><sm:loc>https://example.com/b</sm:loc></sm:url>"
+        b"<sm:url><sm:loc>https://example.com/a#frag</sm:loc></sm:url>"
+        b"<sm:url><sm:loc>HTTPS://EXAMPLE.COM:443/b</sm:loc></sm:url>"
+        b"</sm:urlset>"
+    )
     fetcher = FakeRawFetcher({ENTRY: raw})
     result = await discover_sitemap(ENTRY, fetcher=fetcher)
     assert result.urls == ["https://example.com/b", "https://example.com/a"]
@@ -97,10 +99,8 @@ async def test_urlset_namespaced_normalizes_and_dedupes_in_order():
 @pytest.mark.asyncio
 async def test_namespaced_root_without_prefix():
     raw = (
-        '<urlset xmlns="urn:custom-namespace">'
-        "<url><loc>https://example.com/x</loc></url>"
-        "</urlset>"
-    ).encode()
+        b'<urlset xmlns="urn:custom-namespace"><url><loc>https://example.com/x</loc></url></urlset>'
+    )
     result = await discover_sitemap(ENTRY, fetcher=FakeRawFetcher({ENTRY: raw}))
     assert result.urls == ["https://example.com/x"]
 
@@ -214,9 +214,7 @@ async def test_page_limit_fails():
 @pytest.mark.asyncio
 async def test_page_limit_exact_boundary_accepted():
     raw = _urlset(*(f"https://example.com/p{i}" for i in range(2)))
-    result = await discover_sitemap(
-        ENTRY, fetcher=FakeRawFetcher({ENTRY: raw}), max_pages=2
-    )
+    result = await discover_sitemap(ENTRY, fetcher=FakeRawFetcher({ENTRY: raw}), max_pages=2)
     assert len(result.urls) == 2
 
 
@@ -275,17 +273,11 @@ def test_entity_declaration_without_doctype_rejected():
 @pytest.mark.asyncio
 async def test_element_bomb_rejected_before_tree_build():
     """小字节数、海量节点：必须在 defusedxml 建树前按元素上限失败且足够快。"""
-    bomb = (
-        b"<urlset>"
-        + b"<url><loc>https://example.com/x</loc></url>" * 60_000
-        + b"</urlset>"
-    )
+    bomb = b"<urlset>" + b"<url><loc>https://example.com/x</loc></url>" * 60_000 + b"</urlset>"
     assert len(bomb) < 10_000_000  # 低于 CONNECTOR_SITEMAP_MAX_BYTES 默认上限
     started = time.monotonic()
     with pytest.raises(ConnectorFetchError) as exc:
-        await discover_sitemap(
-            ENTRY, fetcher=FakeRawFetcher({ENTRY: bomb}), max_elements=50_000
-        )
+        await discover_sitemap(ENTRY, fetcher=FakeRawFetcher({ENTRY: bomb}), max_elements=50_000)
     elapsed = time.monotonic() - started
     assert exc.value.code == "sitemap_too_many_elements"
     assert elapsed < 5.0, f"元素上限未在建树前生效（{elapsed:.1f}s）"
@@ -315,6 +307,18 @@ def test_utf16_doctype_rejected_by_defusedxml():
     payload = (
         '<?xml version="1.0" encoding="utf-16"?>'
         '<!DOCTYPE urlset [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+        "<urlset><url><loc>https://example.com/x</loc></url></urlset>"
+    ).encode("utf-16")
+    with pytest.raises(ConnectorFetchError) as exc:
+        parse_sitemap_bytes(payload)
+    assert exc.value.code == "sitemap_doctype"
+
+
+def test_utf16_doctype_without_entity_rejected_by_defusedxml():
+    """DOCTYPE-only（无 ENTITY）：只有 forbid_dtd=True 才能拦住，钉住该参数。"""
+    payload = (
+        '<?xml version="1.0" encoding="utf-16"?>'
+        "<!DOCTYPE urlset>"
         "<urlset><url><loc>https://example.com/x</loc></url></urlset>"
     ).encode("utf-16")
     with pytest.raises(ConnectorFetchError) as exc:
@@ -391,7 +395,9 @@ async def test_fetch_raw_returns_bytes_for_xml():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("content_type", ["text/html", "application/octet-stream", "application/pdf"])
+@pytest.mark.parametrize(
+    "content_type", ["text/html", "application/octet-stream", "application/pdf"]
+)
 async def test_fetch_raw_rejects_html_and_non_whitelisted(content_type):
     fetcher = _raw_fetcher(
         lambda request: httpx.Response(

@@ -88,7 +88,9 @@ class KnowledgeSource(Base):
         comment="数据源类型：url/sitemap（创建后不可变）",
     )
     sitemap_url: Mapped[str | None] = mapped_column(
-        String(MAX_NORMALIZED_URL_LENGTH), nullable=True, comment="sitemap 入口 URL（仅 sitemap 源）"
+        String(MAX_NORMALIZED_URL_LENGTH),
+        nullable=True,
+        comment="sitemap 入口 URL（仅 sitemap 源）",
     )
     urls: Mapped[list[str]] = mapped_column(JSON, nullable=False, comment="原始 URL 列表")
     interval_minutes: Mapped[int] = mapped_column(

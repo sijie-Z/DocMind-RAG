@@ -471,8 +471,7 @@ class ConnectorFetcher:
                 allowed_content_types=allowed_content_types,
                 max_bytes=limit,
                 content_type_error=(
-                    "Content-Type 不在 sitemap 白名单"
-                    "（application/xml、text/xml、text/plain）"
+                    "Content-Type 不在 sitemap 白名单（application/xml、text/xml、text/plain）"
                 ),
             )
         )
