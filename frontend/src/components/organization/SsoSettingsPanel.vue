@@ -123,6 +123,9 @@
         <h3 class="text-base font-medium">{{ t('scim.title') }}</h3>
         <span class="text-xs text-slate-400">{{ t('scim.subtitle') }}</span>
       </div>
+      <p class="mb-3 text-xs text-slate-400" data-testid="scim-groups-hint">
+        {{ t('scim.groupsMappingHint') }}
+      </p>
 
       <n-alert v-if="scimDisabled" type="info" :show-icon="true" data-testid="scim-disabled-alert">
         {{ t('scim.disabledHint') }}

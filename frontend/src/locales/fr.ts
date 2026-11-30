@@ -1014,6 +1014,8 @@ export default {
   scim: {
     title: 'Provisionnement des utilisateurs SCIM 2.0',
     subtitle: 'Les IdP synchronisent les utilisateurs avec un jeton Bearer',
+    groupsMappingHint:
+      'Les groupes utilisent le mappage groupe → rôle des paramètres SSO ; sans mappage, seule l’appartenance est synchronisée et les rôles restent inchangés.',
     disabledHint:
       "SCIM est désactivé. Demandez à un administrateur de plateforme d'activer SCIM_ENABLED.",
     namePlaceholder: 'Nom du jeton (ex. Okta)',
