@@ -25,7 +25,7 @@ import ipaddress
 import re
 import socket
 from dataclasses import dataclass
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Protocol, TypeVar
 from urllib.parse import urljoin, urlsplit
 
 import httpcore
@@ -57,9 +57,16 @@ IPV4_COMPATIBLE_NETWORK = ipaddress.ip_network("::/96")
 IPV4_TRANSLATED_NETWORK = ipaddress.ip_network("::ffff:0:0/96")
 
 ALLOWED_CONTENT_TYPES = frozenset({"text/html", "text/plain", "application/xhtml+xml"})
+# sitemap 原始响应白名单（批次二十三）：明确不含 text/html——普通网页即使
+# 伪装成 XML 也不得被当成 sitemap 解析。text/plain 覆盖部分服务器用纯文本
+# 提供 sitemap 的情况。
+SITEMAP_CONTENT_TYPES = frozenset({"application/xml", "text/xml", "text/plain"})
+SITEMAP_ACCEPT = "application/xml,text/xml,text/plain;q=0.9"
+PAGE_ACCEPT = "text/html,application/xhtml+xml,text/plain;q=0.9"
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 Resolver = Callable[[str, int], Awaitable[list[str]]]
+T = TypeVar("T")
 
 
 class ConnectorFetchError(Exception):
@@ -107,6 +114,32 @@ class FetchResult:
     title: str | None
     sha256: str | None
     not_modified: bool = False
+
+
+@dataclass(frozen=True)
+class RawFetchResult:
+    """原始字节抓取结果（批次二十三）：与 ``FetchResult`` 共用同一条请求循环。"""
+
+    final_url: str
+    status_code: int
+    etag: str | None
+    last_modified: str | None
+    content_type: str | None
+    body: bytes
+    not_modified: bool = False
+
+
+class RawFetcher(Protocol):
+    """只依赖原始字节抓取的最小协议（测试可注入任意实现）。"""
+
+    async def fetch_raw(
+        self,
+        raw_url: str,
+        *,
+        allowed_content_types: frozenset[str] = SITEMAP_CONTENT_TYPES,
+        max_bytes: int | None = None,
+        accept: str = SITEMAP_ACCEPT,
+    ) -> RawFetchResult: ...
 
 
 def _host_display(host: str) -> str:
@@ -386,18 +419,15 @@ class ConnectorFetcher:
                 raise ConnectorFetchError("blocked_host", "目标域名解析到私网/保留地址，拒绝出站")
         return _preferred_address([str(address) for address in addresses])
 
-    async def fetch(
-        self,
-        raw_url: str,
-        *,
-        etag: str | None = None,
-        last_modified: str | None = None,
-    ) -> FetchResult:
+    async def _guarded(self, operation: Callable[[], Awaitable[T]]) -> T:
+        """统一超时/网络异常映射（页面抓取与原始字节抓取共用）。
+
+        总时长上限包住 DNS/重定向/读取/抽取；慢滴流不能靠 per-op timeout 逃逸。
+        """
         try:
             async with asyncio.timeout(self._total_timeout):
-                return await self._fetch_impl(raw_url, etag=etag, last_modified=last_modified)
+                return await operation()
         except TimeoutError as exc:
-            # 总时长包住 DNS/重定向/读取/抽取；慢滴流不能靠 per-op timeout 逃逸。
             raise ConnectorFetchError("timeout", "抓取总时长超限") from exc
         except ConnectorFetchError:
             raise
@@ -407,17 +437,115 @@ class ConnectorFetcher:
             # 连接失败/证书校验失败/协议错误统一为有界失败；不泄露底层细节。
             raise ConnectorFetchError("network_error", "网络或 TLS 连接失败") from exc
 
-    async def _fetch_impl(
+    async def fetch(
         self,
         raw_url: str,
         *,
         etag: str | None = None,
         last_modified: str | None = None,
     ) -> FetchResult:
+        return await self._guarded(
+            lambda: self._fetch_page_impl(raw_url, etag=etag, last_modified=last_modified)
+        )
+
+    async def fetch_raw(
+        self,
+        raw_url: str,
+        *,
+        allowed_content_types: frozenset[str] = SITEMAP_CONTENT_TYPES,
+        max_bytes: int | None = None,
+        accept: str = SITEMAP_ACCEPT,
+    ) -> RawFetchResult:
+        """抓取原始响应字节（批次二十三 sitemap 用）。
+
+        与 ``fetch`` 共享同一条请求循环（DNS 全解析校验、IP 固定、逐跳重定向、
+        总超时、流式大小上限），仅 Content-Type 白名单与字节上限不同。
+        """
+        limit = self._max_bytes if max_bytes is None else max(1, int(max_bytes))
+        result = await self._guarded(
+            lambda: self._request_bytes_impl(
+                raw_url,
+                etag=None,
+                last_modified=None,
+                accept=accept,
+                allowed_content_types=allowed_content_types,
+                max_bytes=limit,
+                content_type_error=(
+                    "Content-Type 不在 sitemap 白名单"
+                    "（application/xml、text/xml、text/plain）"
+                ),
+            )
+        )
+        if result.not_modified:
+            # sitemap 发现从不发条件请求；304 说明目标行为异常，按有界失败处理。
+            raise ConnectorFetchError("unexpected_304", "sitemap 请求在无条件 GET 下返回 304")
+        return result
+
+    async def _fetch_page_impl(
+        self,
+        raw_url: str,
+        *,
+        etag: str | None = None,
+        last_modified: str | None = None,
+    ) -> FetchResult:
+        result = await self._request_bytes_impl(
+            raw_url,
+            etag=etag,
+            last_modified=last_modified,
+            accept=PAGE_ACCEPT,
+            allowed_content_types=ALLOWED_CONTENT_TYPES,
+            max_bytes=self._max_bytes,
+            content_type_error=(
+                "Content-Type 不在白名单（text/html、text/plain、application/xhtml+xml）"
+            ),
+        )
+        if result.not_modified:
+            return FetchResult(
+                final_url=result.final_url,
+                status_code=304,
+                etag=result.etag,
+                last_modified=result.last_modified,
+                content_type=result.content_type,
+                text=None,
+                title=None,
+                sha256=None,
+                not_modified=True,
+            )
+
+        text, title = await asyncio.to_thread(
+            extract_text, result.body, content_type=result.content_type or ""
+        )
+        if not text.strip():
+            raise ConnectorFetchError("empty_content", "未抽取到有效正文")
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        return FetchResult(
+            final_url=result.final_url,
+            status_code=200,
+            etag=result.etag,
+            last_modified=result.last_modified,
+            content_type=result.content_type,
+            text=text,
+            title=title,
+            sha256=digest,
+            not_modified=False,
+        )
+
+    async def _request_bytes_impl(
+        self,
+        raw_url: str,
+        *,
+        etag: str | None,
+        last_modified: str | None,
+        accept: str,
+        allowed_content_types: frozenset[str],
+        max_bytes: int,
+        content_type_error: str,
+    ) -> RawFetchResult:
+        """唯一的请求循环：所有 SSRF/重定向/超时/大小上限逻辑都在这里。"""
         target = self.parse(raw_url)
         headers = {
             "User-Agent": self._user_agent,
-            "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9",
+            "Accept": accept,
         }
         if etag:
             headers["If-None-Match"] = etag
@@ -455,15 +583,13 @@ class ConnectorFetcher:
                         continue
 
                     if response.status_code == 304:
-                        return FetchResult(
+                        return RawFetchResult(
                             final_url=target.normalized,
                             status_code=304,
                             etag=response.headers.get("etag") or etag,
                             last_modified=response.headers.get("last-modified") or last_modified,
                             content_type=response.headers.get("content-type"),
-                            text=None,
-                            title=None,
-                            sha256=None,
+                            body=b"",
                             not_modified=True,
                         )
 
@@ -483,40 +609,30 @@ class ConnectorFetcher:
 
                     content_type_header = response.headers.get("content-type")
                     media_type = (content_type_header or "").split(";")[0].strip().lower()
-                    if media_type not in ALLOWED_CONTENT_TYPES:
+                    if media_type not in allowed_content_types:
                         raise ConnectorFetchError(
                             "content_type",
-                            "Content-Type 不在白名单（text/html、text/plain、application/xhtml+xml）",
+                            content_type_error,
                             status_code=200,
                         )
 
                     body = bytearray()
                     async for chunk in response.aiter_bytes():
                         body.extend(chunk)
-                        if len(body) > self._max_bytes:
+                        if len(body) > max_bytes:
                             raise ConnectorFetchError(
                                 "too_large",
-                                f"响应超过大小上限 {self._max_bytes} 字节",
+                                f"响应超过大小上限 {max_bytes} 字节",
                                 status_code=200,
                             )
 
-                raw = bytes(body)
-                text, title = await asyncio.to_thread(
-                    extract_text, raw, content_type=content_type_header or ""
-                )
-                if not text.strip():
-                    raise ConnectorFetchError("empty_content", "未抽取到有效正文")
-                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-                return FetchResult(
+                return RawFetchResult(
                     final_url=target.normalized,
                     status_code=200,
                     etag=response.headers.get("etag"),
                     last_modified=response.headers.get("last-modified"),
                     content_type=content_type_header,
-                    text=text,
-                    title=title,
-                    sha256=digest,
-                    not_modified=False,
+                    body=bytes(body),
                 )
 
         raise ConnectorFetchError(
@@ -526,7 +642,7 @@ class ConnectorFetcher:
         )
 
 
-def build_default_fetcher() -> ConnectorFetcher:
+def build_default_fetcher(*, max_bytes: int | None = None) -> ConnectorFetcher:
     """按当前配置构造生产抓取器（调用时读取配置，便于测试 monkeypatch）。"""
     from app.core.config import settings
 
@@ -535,10 +651,21 @@ def build_default_fetcher() -> ConnectorFetcher:
         timeout_seconds=per_op,
         # 总时长必须不小于单操作超时，否则配置会把每次请求都过早掐断。
         total_timeout_seconds=max(per_op, float(settings.CONNECTOR_TOTAL_TIMEOUT_SECONDS)),
-        max_bytes=int(settings.CONNECTOR_MAX_BYTES),
+        max_bytes=int(settings.CONNECTOR_MAX_BYTES) if max_bytes is None else int(max_bytes),
         allow_localhost=bool(settings.CONNECTOR_ALLOW_LOCALHOST),
         max_redirects=int(settings.CONNECTOR_MAX_REDIRECTS),
     )
+
+
+def build_default_sitemap_fetcher() -> ConnectorFetcher:
+    """sitemap 专用抓取器：SSRF/超时/重定向实现与 ``fetch`` 完全相同。
+
+    唯一差异是响应体上限使用 ``CONNECTOR_SITEMAP_MAX_BYTES``（默认 10MB），
+    避免大型 sitemap 被页面级 2MB 上限误拒。
+    """
+    from app.core.config import settings
+
+    return build_default_fetcher(max_bytes=int(settings.CONNECTOR_SITEMAP_MAX_BYTES))
 
 
 __all__ = [
@@ -547,7 +674,11 @@ __all__ = [
     "ConnectorFetchError",
     "FetchResult",
     "ParsedConnectorUrl",
+    "RawFetchResult",
+    "RawFetcher",
+    "SITEMAP_CONTENT_TYPES",
     "build_default_fetcher",
+    "build_default_sitemap_fetcher",
     "extract_text",
     "parse_connector_url",
 ]
