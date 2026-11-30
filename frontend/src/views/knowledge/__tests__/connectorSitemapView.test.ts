@@ -67,6 +67,25 @@ const URL_SOURCE = {
   item_count: 1
 }
 
+const PRUNED_ITEM_SOURCE = {
+  ...SITEMAP_SOURCE,
+  id: 'src-pruned',
+  name: 'Pruned site',
+  item_count: 1,
+  error_count: 0,
+  items: [
+    {
+      id: 9,
+      normalized_url: 'https://example.com/gone',
+      status: 'not_found' as const,
+      error: 'not_in_sitemap',
+      retry_count: 0,
+      document_id: null,
+      last_fetched_at: null
+    }
+  ]
+}
+
 const i18n = createI18n({ legacy: false, locale: 'zh', messages: { zh } })
 
 const Host = defineComponent({
@@ -129,6 +148,31 @@ describe('ConnectorView · sitemap 列表展示', () => {
     expect(text).toContain('已发现 3 个页面')
     // URL 源仍显示 URL 数量，不显示 sitemap 地址。
     expect(text).toContain('1 个 URL')
+    wrapper.unmount()
+  })
+
+  it('not_found/not_in_sitemap 的错误文案用中性色，不用红色', async () => {
+    mockedList.mockResolvedValue({
+      data: [PRUNED_ITEM_SOURCE],
+      total: 1,
+      page: 1,
+      page_size: 100
+    } as never)
+    const wrapper = mountView()
+    await flushPromises()
+    const expandTrigger = document.body.querySelector(
+      '.n-data-table-expand-trigger'
+    ) as HTMLElement | null
+    expect(expandTrigger).toBeTruthy()
+    expandTrigger!.click()
+    await flushPromises()
+    await nextTick()
+    const node = Array.from(document.body.querySelectorAll('p')).find(
+      (element) => element.textContent === 'not_in_sitemap'
+    )
+    expect(node).toBeTruthy()
+    expect(node!.className).toContain('text-slate-500')
+    expect(node!.className).not.toContain('text-red-600')
     wrapper.unmount()
   })
 })

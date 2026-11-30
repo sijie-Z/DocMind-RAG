@@ -400,7 +400,18 @@ const renderItems = (source: KnowledgeSource) => {
             : null
         ]),
         item.error
-          ? h('p', { class: 'mt-1 text-red-600 dark:text-red-400' }, item.error)
+          ? h(
+              'p',
+              {
+                // 只有真正的 error 才用红色；not_found（含 not_in_sitemap 下线）
+                // 是中性状态，避免把裁剪展示成故障。
+                class:
+                  item.status === 'error'
+                    ? 'mt-1 text-red-600 dark:text-red-400'
+                    : 'mt-1 text-xs text-slate-500 dark:text-slate-400'
+              },
+              item.error
+            )
           : null
       ])
     )

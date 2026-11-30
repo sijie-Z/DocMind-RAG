@@ -17,6 +17,7 @@ from app.core.config import settings
 from app.core.database import Base, get_db
 from app.core.security import get_current_user
 from app.models.knowledge_base import KnowledgeBase
+from app.models.knowledge_source import KnowledgeSourceItem
 from app.models.organization import Organization
 from app.models.user import User
 from app.services.audit_service import audit_service
@@ -260,6 +261,41 @@ async def test_update_url_source_cannot_gain_sitemap_url(api):
         f"/api/v1/knowledge-sources/{created['id']}", json={"sitemap_url": SITEMAP_URL}
     )
     assert response.status_code == 422, response.text
+
+
+@pytest.mark.asyncio
+async def test_error_count_excludes_not_found_items(api):
+    """error_count 只统计 error；not_found/not_in_sitemap 下线不是错误。"""
+    created = (await _create(api)).json()
+    source_id = created["id"]
+    async with api.factory() as db:
+        db.add_all(
+            [
+                KnowledgeSourceItem(
+                    source_id=source_id,
+                    normalized_url="https://example.com/gone",
+                    url_hash="a" * 64,
+                    status="not_found",
+                    error="not_in_sitemap",
+                    retry_count=0,
+                ),
+                KnowledgeSourceItem(
+                    source_id=source_id,
+                    normalized_url="https://example.com/broken",
+                    url_hash="b" * 64,
+                    status="error",
+                    error="fetch_error: timeout",
+                    retry_count=1,
+                ),
+            ]
+        )
+        await db.commit()
+
+    detail = await api.client.get(f"/api/v1/knowledge-sources/{source_id}")
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["item_count"] == 2
+    assert body["error_count"] == 1
 
 
 @pytest.mark.asyncio

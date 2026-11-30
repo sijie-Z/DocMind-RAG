@@ -30,7 +30,7 @@ from app.core.security import (
     require_scope,
 )
 from app.exceptions import NotFoundError
-from app.models.knowledge_source import ITEM_ACTIVE, KnowledgeSource
+from app.models.knowledge_source import ITEM_ERROR, KnowledgeSource
 from app.models.rbac import PermissionType
 from app.models.user import User
 from app.schemas.knowledge_source import (
@@ -74,7 +74,9 @@ def _to_response(
         created_at=source.created_at,
         updated_at=source.updated_at,
         item_count=len(items),
-        error_count=sum(1 for item in items if item.status != ITEM_ACTIVE),
+        # 只有 error 才算异常；not_found（含 not_in_sitemap 下线）不是错误，
+        # 否则 sitemap 裁剪会让列表长期显示「N 个异常」。
+        error_count=sum(1 for item in items if item.status == ITEM_ERROR),
         items=(
             [KnowledgeSourceItemResponse.model_validate(item) for item in items]
             if include_items

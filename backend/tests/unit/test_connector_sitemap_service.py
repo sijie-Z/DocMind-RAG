@@ -689,6 +689,42 @@ async def test_reconcile_rejects_stale_sitemap_url(factory):
     )
     assert result.skipped_reason == "source_changed"
     assert (await _items(factory, source.id)) == {}
+    # 并发修改导致本轮不应用时必须落可观测失败终态，不能停在 running。
+    stored = await _source(factory, source.id)
+    assert stored.last_status == "failed"
+    assert stored.last_status != "running"
+    assert "发现期间被修改" in (stored.last_error or "")
+
+
+@pytest.mark.asyncio
+async def test_removed_item_already_not_found_via_404_not_counted_as_pruned(factory, audits):
+    """active → 404(not_found/http_404) → 从 sitemap 移除：不算新增裁剪。"""
+    source = await _create_sitemap_source(factory)
+    pages = FakeFetcher({P1: _ok("page one"), P2: _ok("page two")})
+    sitemap_two = FakeRawFetcher({SITEMAP_URL: _urlset(P1, P2)})
+    await _sync(source, pages=pages, sitemap=sitemap_two)
+
+    not_found = ConnectorFetchError("http_404", "目标返回 404", status_code=404, not_found=True)
+    second = await _sync(
+        source,
+        pages=FakeFetcher({P1: _ok("page one"), P2: not_found}),
+        sitemap=FakeRawFetcher({SITEMAP_URL: _urlset(P1, P2)}),
+    )
+    assert second.failed == 1
+    p2 = (await _items(factory, source.id))[P2]
+    assert p2.status == "not_found" and "http_404" in (p2.error or "")
+
+    pages_third = FakeFetcher({P1: _ok("page one")})
+    third = await _sync(
+        source,
+        pages=pages_third,
+        sitemap=FakeRawFetcher({SITEMAP_URL: _urlset(P1)}),
+    )
+    assert third.pruned == 0
+    assert [call[0] for call in pages_third.calls] == [P1]
+    p2 = (await _items(factory, source.id))[P2]
+    assert p2.status == "not_found"
+    assert p2.error == "not_in_sitemap"
 
 
 @pytest.mark.asyncio

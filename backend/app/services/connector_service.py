@@ -1249,6 +1249,10 @@ class ConnectorService:
                         or source.sitemap_url != expected_sitemap_url
                     ):
                         # 发现期间入口被并发修改：旧发现集不可用于裁剪。
+                        # 必须落一个可观测的失败终态，不能把 source 留在 running。
+                        source.last_status = SOURCE_FAILED
+                        source.last_error = "数据源在发现期间被修改，本轮未应用"
+                        await db.commit()
                         return _ReconcileResult(skipped_reason="source_changed")
 
                     existing = list(
@@ -1270,10 +1274,9 @@ class ConnectorService:
                     for item in existing:
                         if item.url_hash in desired_hashes:
                             continue
-                        if not (
-                            item.status == ITEM_NOT_FOUND
-                            and item.error == ITEM_ERROR_NOT_IN_SITEMAP
-                        ):
+                        # 只有「active/error → 不在发现集」才算本轮新下线；
+                        # 已因 404 处于 not_found 的条目再被移除不是新增裁剪。
+                        if item.status != ITEM_NOT_FOUND:
                             pruned += 1
                         item.status = ITEM_NOT_FOUND
                         item.error = ITEM_ERROR_NOT_IN_SITEMAP
