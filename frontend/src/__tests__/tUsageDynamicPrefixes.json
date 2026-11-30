@@ -13,6 +13,7 @@
     "evalRuns.trend.metrics.",
     "knowledgeSources.itemStatus.",
     "knowledgeSources.statusValues.",
+    "knowledgeSources.typeValues.",
     "orgSkills.reviewStatus.",
     "orgSkills.source.",
     "orgSkills.status.",

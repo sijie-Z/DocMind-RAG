@@ -288,3 +288,17 @@ class BaseAppSettings(BaseSettings):
     CONNECTOR_POLL_SECONDS: int = 60
     # 每次抓取最多跟随的重定向跳数（逐跳重新做 URL/DNS 校验）。
     CONNECTOR_MAX_REDIRECTS: int = 5
+    # ── Sitemap 发现（批次二十三）────────────────────────────────────────
+    # 单个 sitemap 源一次发现允许的页面数（归一化去重后）。超过即整次发现失败
+    # （sitemap_too_many_pages），**不裁剪**既有条目——每个页面都会变成一个
+    # Document + 向量化任务，宁可不跑也不能静默截断/下线。
+    CONNECTOR_SITEMAP_MAX_PAGES: int = 200
+    # sitemap index 展开的文件数上限（含入口文件；深度上限固定为 2 跳）。
+    CONNECTOR_SITEMAP_MAX_FILES: int = 5
+    # sitemap 原始响应体字节上限（仅 sitemap 抓取使用；页面抓取仍用
+    # CONNECTOR_MAX_BYTES）。大型企业 sitemap 可达数 MB，2MB 页面上限会误拒。
+    CONNECTOR_SITEMAP_MAX_BYTES: int = 10_000_000
+    # sitemap 单个文件的 XML 元素数上限（按原始字节 ``b"<"`` 计数，O(n) 预扫描）。
+    # 元素放大攻击可把小响应变成数百万节点/数百 MB 内存，必须在 defusedxml
+    # 建树前失败。超过即整次发现失败（sitemap_too_many_elements），不裁剪。
+    CONNECTOR_SITEMAP_MAX_ELEMENTS: int = 50_000
