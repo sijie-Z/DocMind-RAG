@@ -115,6 +115,10 @@ async def list_knowledge_sources(
     "/",
     response_model=KnowledgeSourceResponse,
     status_code=status.HTTP_201_CREATED,
+    description=(
+        "创建数据源。source_type=url 时使用 urls 列表；source_type=sitemap 时 "
+        "urls 必须为空并提供 sitemap_url（同步时自动发现全站页面）。"
+    ),
     dependencies=[
         Depends(require_connector_enabled),
         Depends(require_scope("knowledge:write")),
@@ -177,6 +181,10 @@ async def get_knowledge_source(
 @router.put(
     "/{source_id}",
     response_model=KnowledgeSourceResponse,
+    description=(
+        "更新数据源。source_type 创建后不可变（传不同类型返回 422）；"
+        "sitemap 源可修改 sitemap_url，但不接受非空 urls；url 源不接受 sitemap_url。"
+    ),
     dependencies=[
         Depends(require_connector_enabled),
         Depends(require_scope("knowledge:write")),

@@ -359,6 +359,10 @@ async def test_update_is_type_immutable_and_mutex(factory):
         assert same.source_type == "sitemap" and same.name == "Renamed"
         # 未提供 sitemap_url 时保持原值。
         assert same.sitemap_url == "https://example.com/new-sitemap.xml"
+        # 前端编辑表单会显式携带 urls: []：对 sitemap 源是合法 no-op。
+        empty = await connector_service.update_source(db, ORG1, sitemap_source.id, urls=[])
+        assert empty.urls == []
+        assert empty.sitemap_url == "https://example.com/new-sitemap.xml"
 
 
 @pytest.mark.asyncio
@@ -685,6 +689,31 @@ async def test_reconcile_rejects_stale_sitemap_url(factory):
     )
     assert result.skipped_reason == "source_changed"
     assert (await _items(factory, source.id)) == {}
+
+
+@pytest.mark.asyncio
+async def test_pruned_items_not_counted_in_ok_unchanged_failed(factory, audits):
+    """一次同步里同时出现「未变化 / 失败 / 下线」：三种计数互不串味。"""
+    source = await _create_sitemap_source(factory)
+    pages = FakeFetcher({P1: _ok("page one"), P2: _ok("page two")})
+    sitemap_two = FakeRawFetcher({SITEMAP_URL: _urlset(P1, P2)})
+    await _sync(source, pages=pages, sitemap=sitemap_two)
+
+    not_found = ConnectorFetchError("http_404", "目标返回 404", status_code=404, not_found=True)
+    pages_mixed = FakeFetcher({P1: _ok("page one"), P3: not_found})
+    sitemap_mixed = FakeRawFetcher({SITEMAP_URL: _urlset(P1, P3)})
+    outcome = await _sync(source, pages=pages_mixed, sitemap=sitemap_mixed)
+
+    assert outcome.pruned == 1  # P2 下线，不进入 ok/unchanged/failed
+    assert outcome.ok == 1 and outcome.unchanged == 1  # P1 未变化
+    assert outcome.failed == 1  # P3 抓取失败
+    assert outcome.status == "partial"
+    assert [call[0] for call in pages_mixed.calls] == [P1, P3]  # P2 本轮不抓取
+
+    items = await _items(factory, source.id)
+    assert items[P2].status == "not_found" and items[P2].error == "not_in_sitemap"
+    assert items[P3].status == "not_found" and items[P3].error == "http_404: 目标返回 404"
+    assert items[P1].status == "active"
 
 
 @pytest.mark.asyncio

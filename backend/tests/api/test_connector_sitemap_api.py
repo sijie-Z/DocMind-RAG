@@ -228,6 +228,14 @@ async def test_update_type_immutable_and_mutex_via_api(api):
     assert renamed.status_code == 200
     assert renamed.json()["sitemap_url"] == SITEMAP_URL
 
+    # 前端 sitemap 编辑表单会带 urls: []（显式空数组），必须视为合法 no-op。
+    empty_urls = await api.client.put(
+        f"/api/v1/knowledge-sources/{source_id}", json={"name": "Renamed2", "urls": []}
+    )
+    assert empty_urls.status_code == 200, empty_urls.text
+    assert empty_urls.json()["urls"] == []
+    assert empty_urls.json()["sitemap_url"] == SITEMAP_URL
+
     changed = await api.client.put(
         f"/api/v1/knowledge-sources/{source_id}",
         json={"sitemap_url": "https://example.com/new-sitemap.xml"},

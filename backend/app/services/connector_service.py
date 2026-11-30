@@ -530,8 +530,9 @@ class ConnectorService:
             raise UnprocessableEntityError("数据源类型创建后不可修改")
         is_sitemap = current_type == SOURCE_TYPE_SITEMAP
         if is_sitemap:
-            if urls is not None:
-                # sitemap 源的条目全部来自发现：禁止手工 URL 列表（含空列表写入）。
+            if urls:
+                # sitemap 源的条目全部来自发现：非空 URL 列表一律拒绝；
+                # 显式空数组（前端表单会带 urls: []）视为 no-op。
                 raise UnprocessableEntityError("sitemap 数据源不支持 URL 列表")
             if sitemap_url is not _UNSET:
                 if sitemap_url is None:
@@ -552,7 +553,7 @@ class ConnectorService:
                 raise ValidationError("数据源名称不能为空")
             source.name = clean_name
         deleted_item_ids: set[int] = set()
-        if urls is not None:
+        if urls is not None and not is_sitemap:
             normalized = normalize_source_urls(urls)
             existing = {item.url_hash: item for item in source.items}
             keep = {url_hash(url) for url in normalized}
