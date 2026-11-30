@@ -116,6 +116,135 @@
       </n-spin>
     </template>
 
+    <n-divider />
+
+    <section data-testid="scim-token-section">
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h3 class="text-base font-medium">{{ t('scim.title') }}</h3>
+        <span class="text-xs text-slate-400">{{ t('scim.subtitle') }}</span>
+      </div>
+
+      <n-alert v-if="scimDisabled" type="info" :show-icon="true" data-testid="scim-disabled-alert">
+        {{ t('scim.disabledHint') }}
+      </n-alert>
+      <template v-else>
+        <n-alert v-if="scimLoadError" type="error" :show-icon="true" data-testid="scim-load-error">
+          <div class="flex items-center justify-between gap-4">
+            <span>{{ scimLoadError }}</span>
+            <n-button size="small" data-testid="scim-retry" @click="loadScimTokens">
+              {{ t('common.retry') }}
+            </n-button>
+          </div>
+        </n-alert>
+        <n-spin :show="scimLoading">
+          <div v-if="scimLoaded && !scimLoadError" class="min-h-16">
+            <div class="mb-3 flex flex-wrap items-center gap-2">
+              <n-input
+                v-model:value="scimName"
+                :placeholder="t('scim.namePlaceholder')"
+                clearable
+                class="max-w-72"
+                data-testid="scim-token-name"
+              />
+              <n-button
+                type="primary"
+                :loading="scimCreating"
+                :disabled="!scimName.trim()"
+                data-testid="scim-token-create"
+                @click="generateScimToken"
+              >
+                {{ t('scim.generate') }}
+              </n-button>
+            </div>
+            <n-alert
+              v-if="scimPlaintext"
+              type="warning"
+              :show-icon="true"
+              class="mb-3"
+              data-testid="scim-token-plaintext"
+            >
+              <p class="mb-2 text-xs">{{ t('scim.plaintextWarning') }}</p>
+              <div class="flex flex-wrap items-center gap-2">
+                <code
+                  class="break-all rounded bg-slate-100 px-2 py-1 text-xs dark:bg-slate-800"
+                  data-testid="scim-token-value"
+                >
+                  {{ scimPlaintext }}
+                </code>
+                <n-button size="small" data-testid="scim-token-copy" @click="copyScimPlaintext">
+                  {{ t('scim.copy') }}
+                </n-button>
+              </div>
+            </n-alert>
+            <n-empty
+              v-if="scimTokens.length === 0"
+              :description="t('scim.empty')"
+              data-testid="scim-token-empty"
+            />
+            <n-table v-else :bordered="false" :single-line="false" data-testid="scim-token-table">
+              <thead>
+                <tr>
+                  <th>{{ t('scim.columns.name') }}</th>
+                  <th>{{ t('scim.columns.prefix') }}</th>
+                  <th>{{ t('scim.columns.createdAt') }}</th>
+                  <th>{{ t('scim.columns.lastUsedAt') }}</th>
+                  <th>{{ t('scim.columns.status') }}</th>
+                  <th>{{ t('scim.columns.actions') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="token in scimTokens" :key="token.id" data-testid="scim-token-row">
+                  <td>{{ token.name }}</td>
+                  <td>
+                    <code class="text-xs">{{ token.token_prefix }}…</code>
+                  </td>
+                  <td class="whitespace-nowrap">
+                    {{ formatDateTime(token.created_at, locale) }}
+                  </td>
+                  <td class="whitespace-nowrap">
+                    {{
+                      token.last_used_at
+                        ? formatDateTime(token.last_used_at, locale)
+                        : t('scim.neverUsed')
+                    }}
+                  </td>
+                  <td>
+                    <n-tag
+                      size="small"
+                      :bordered="false"
+                      :type="token.revoked_at ? 'default' : 'success'"
+                      data-testid="scim-token-status"
+                    >
+                      {{ token.revoked_at ? t('scim.statusRevoked') : t('scim.statusActive') }}
+                    </n-tag>
+                  </td>
+                  <td>
+                    <n-popconfirm
+                      v-if="!token.revoked_at"
+                      @positive-click="revokeScimTokenRow(token)"
+                    >
+                      <template #trigger>
+                        <n-button
+                          quaternary
+                          type="error"
+                          size="small"
+                          data-testid="scim-token-revoke"
+                        >
+                          {{ t('scim.revoke') }}
+                        </n-button>
+                      </template>
+                      {{ t('scim.revokeConfirm') }}
+                    </n-popconfirm>
+                    <span v-else class="text-xs text-slate-400">-</span>
+                  </td>
+                </tr>
+              </tbody>
+            </n-table>
+          </div>
+        </n-spin>
+      </template>
+    </section>
+
     <template v-if="!disabled && loaded && !loadError" #action>
       <div class="flex flex-wrap justify-end gap-2">
         <n-popconfirm v-if="config.configured" @positive-click="remove">
@@ -146,10 +275,17 @@ import {
   type OrganizationSsoUpdate,
   type SsoMappedRole,
 } from '@/api/sso'
+import {
+  createScimToken as createScimTokenApi,
+  listScimTokens,
+  revokeScimToken as revokeScimTokenApi,
+  type ScimToken,
+} from '@/api/scim'
+import { copyToClipboard, formatDateTime } from '@/utils/format'
 import { useDedupedMessage } from '@/utils/message'
 import { useUserStore } from '@/stores/user'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const message = useDedupedMessage()
 const userStore = useUserStore()
 
@@ -340,5 +476,106 @@ const remove = async () => {
   }
 }
 
+// ── SCIM 2.0 组织令牌（批次二十五）────────────────────────────────────
+// 明文只来自创建响应，页面只保留到离开本组件；列表永远只有前缀。
+const scimLoading = ref(false)
+const scimLoaded = ref(false)
+const scimDisabled = ref(false)
+const scimLoadError = ref('')
+const scimCreating = ref(false)
+const scimName = ref('')
+const scimTokens = ref<ScimToken[]>([])
+const scimPlaintext = ref('')
+
+let scimLoadSeq = 0
+
+const scimErrorStatus = (error: unknown): number | undefined =>
+  (error as { response?: { status?: number } })?.response?.status
+
+/** 只保留协议字段：即便响应意外夹带 token/hash，也不进入组件状态。 */
+const pickScimToken = (data: ScimToken): ScimToken => ({
+  id: data.id,
+  name: data.name,
+  token_prefix: data.token_prefix,
+  created_at: data.created_at,
+  last_used_at: data.last_used_at,
+  revoked_at: data.revoked_at,
+  created_by: data.created_by,
+})
+
+const loadScimTokens = async () => {
+  if (!organizationId.value) return
+  const id = organizationId.value
+  const seq = ++scimLoadSeq
+  scimLoading.value = true
+  scimLoaded.value = false
+  scimDisabled.value = false
+  scimLoadError.value = ''
+  scimTokens.value = []
+  scimPlaintext.value = ''
+  try {
+    const response = await listScimTokens(id)
+    if (seq !== scimLoadSeq) return
+    scimTokens.value = response.data.items.map(pickScimToken)
+    scimLoaded.value = true
+  } catch (error: unknown) {
+    if (seq !== scimLoadSeq) return
+    // 后端门控关闭时令牌 API 一律 404；展示未启用提示而不是红色错误。
+    if (scimErrorStatus(error) === 404) {
+      scimDisabled.value = true
+      return
+    }
+    scimLoadError.value = t('scim.loadFailed')
+  } finally {
+    if (seq === scimLoadSeq) scimLoading.value = false
+  }
+}
+
+const generateScimToken = async () => {
+  if (!organizationId.value || !scimLoaded.value || scimLoadError.value) return
+  const name = scimName.value.trim()
+  if (!name) return
+  scimCreating.value = true
+  try {
+    const response = await createScimTokenApi(organizationId.value, name)
+    const { token } = response.data
+    scimPlaintext.value = token
+    scimTokens.value = [pickScimToken(response.data), ...scimTokens.value]
+    scimName.value = ''
+    message.success(t('scim.createSuccess'))
+  } catch (error: unknown) {
+    if (scimErrorStatus(error) === 404) {
+      scimDisabled.value = true
+      return
+    }
+    message.error(t('scim.createFailed'))
+  } finally {
+    scimCreating.value = false
+  }
+}
+
+const copyScimPlaintext = async () => {
+  if (!scimPlaintext.value) return
+  const copied = await copyToClipboard(scimPlaintext.value)
+  if (copied) message.success(t('scim.copied'))
+  else message.error(t('scim.copyFailed'))
+}
+
+const revokeScimTokenRow = async (token: ScimToken) => {
+  if (!organizationId.value) return
+  try {
+    await revokeScimTokenApi(organizationId.value, token.id)
+    token.revoked_at = new Date().toISOString()
+    message.success(t('scim.revokeSuccess'))
+  } catch (error: unknown) {
+    if (scimErrorStatus(error) === 404) {
+      scimDisabled.value = true
+      return
+    }
+    message.error(t('scim.revokeFailed'))
+  }
+}
+
 watch(organizationId, load, { immediate: true })
+watch(organizationId, loadScimTokens, { immediate: true })
 </script>

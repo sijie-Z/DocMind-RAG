@@ -8,6 +8,8 @@
   跨组织 403（不泄露存在性之外的信息）；
 - 所有写入都通过 ``audit_service`` 落 ``user_activity_logs``（action =
   update_organization_settings，target_type = organization_settings）。
+- 批次二十五：``/{organization_id}/scim/tokens`` 组织管理员令牌管理；
+  ``SCIM_ENABLED=false`` 时整个子路由 404，列表/创建/撤销绝不返回明文或哈希。
 """
 
 import json
@@ -17,8 +19,15 @@ from sqlalchemy import desc, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import get_bound_api_key_org_id, get_current_user, require_org_admin
+from app.core.security import (
+    get_bound_api_key_org_id,
+    get_current_user,
+    is_org_admin,
+    is_platform_admin,
+    require_org_admin,
+)
 from app.exceptions import (
     AuthorizationError,
     NotFoundError,
@@ -26,6 +35,7 @@ from app.exceptions import (
     ValidationError,
 )
 from app.models.organization import Organization, user_organization
+from app.models.rbac import PermissionType
 from app.models.sso import OrganizationSsoDomain
 from app.models.user import User
 from app.models.user_audit import UserActivityLog
@@ -35,12 +45,20 @@ from app.schemas.organization_settings import (
     OrganizationSettingsResponse,
     OrganizationSettingsUpdate,
 )
+from app.schemas.scim import (
+    ScimTokenCreate,
+    ScimTokenCreated,
+    ScimTokenItem,
+    ScimTokenList,
+    ScimTokenRevoked,
+)
 from app.schemas.sso import SsoConfigResponse, SsoConfigUpdate, SsoDomainRequest
-from app.services import sso_service
+from app.services import scim_service, sso_service
 from app.services.audit_service import audit_service
 from app.services.organization_settings_service import (
     organization_settings_service,
 )
+from app.services.permission_service import permission_service
 
 router = APIRouter()
 
@@ -471,3 +489,163 @@ async def remove_organization_sso_domain(
         db=db,
     )
     return await _sso_response(db, organization_id)
+
+
+# ── SCIM 2.0 组织令牌管理（批次二十五）────────────────────────────────
+# 路径：/api/v1/organizations/{organization_id}/scim/tokens[/{token_id}]
+# 门控：SCIM_ENABLED=false → 整个子路由 404（含请求体非法时也先 404）。
+# 鉴权：本组织管理员 + UPDATE_ORGANIZATION；非成员跨组织一律 404（不泄露组织
+# 存在性）。响应/审计不含明文令牌、哈希或 Authorization。
+
+SCIM_TOKEN_AUDIT_TARGET = "scim_token"
+SCIM_TOKEN_CREATE_ACTION = "scim_token_create"
+SCIM_TOKEN_REVOKE_ACTION = "scim_token_revoke"
+
+
+def _scim_enabled() -> bool:
+    return bool(getattr(settings, "SCIM_ENABLED", False))
+
+
+def _require_scim_enabled() -> None:
+    """全局关闭时 SCIM 令牌管理按 404 处理（与 /scim/v2/* 同口径）。"""
+    if not _scim_enabled():
+        raise NotFoundError("SCIM 未启用")
+
+
+async def _require_scim_enabled_dep() -> None:
+    _require_scim_enabled()
+
+
+async def _ensure_scim_admin(db: AsyncSession, current_user: User, organization_id: int) -> None:
+    """组织管理员 + UPDATE_ORGANIZATION；跨组织非成员 404，成员非管理员 403。"""
+    _require_scim_enabled()
+    org = await db.get(Organization, organization_id)
+    if org is None:
+        raise NotFoundError("组织不存在")
+    if is_platform_admin(current_user):
+        return
+    bound_key_org_id = get_bound_api_key_org_id(current_user)
+    if bound_key_org_id is not None and organization_id != bound_key_org_id:
+        raise NotFoundError("组织不存在")
+    is_member = current_user.organization_id == organization_id
+    if not is_member:
+        membership = await db.execute(
+            select(user_organization.c.user_id).where(
+                user_organization.c.user_id == current_user.id,
+                user_organization.c.organization_id == organization_id,
+            )
+        )
+        is_member = membership.scalar_one_or_none() is not None
+    if not is_member:
+        # 跨组织：按「组织不存在」处理，避免成为组织枚举 oracle。
+        raise NotFoundError("组织不存在")
+    if not await is_org_admin(db, current_user, organization_id):
+        raise AuthorizationError("需要组织管理员权限")
+    permissions = await permission_service.get_user_permissions(db, current_user, organization_id)
+    if PermissionType.UPDATE_ORGANIZATION.value not in permissions:
+        raise AuthorizationError("缺少更新组织权限")
+
+
+def _scim_token_item(token) -> ScimTokenItem:
+    """令牌行 → 列表/创建响应项（永不含 token_hash / 明文）。"""
+    return ScimTokenItem(
+        id=token.id,
+        name=token.name,
+        token_prefix=token.token_prefix,
+        created_at=token.created_at,
+        last_used_at=token.last_used_at,
+        revoked_at=token.revoked_at,
+        created_by=token.created_by,
+    )
+
+
+scim_tokens_router = APIRouter(dependencies=[Depends(_require_scim_enabled_dep)])
+
+
+@scim_tokens_router.get(
+    "/tokens",
+    response_model=ScimTokenList,
+    summary="列出组织 SCIM 令牌（管理员；不含明文/哈希）",
+)
+async def list_scim_tokens(
+    organization_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_scim_admin(db, current_user, organization_id)
+    tokens = await scim_service.scim_token_service.list_tokens(db, organization_id)
+    return ScimTokenList(items=[_scim_token_item(token) for token in tokens])
+
+
+@scim_tokens_router.post(
+    "/tokens",
+    response_model=ScimTokenCreated,
+    status_code=201,
+    summary="创建组织 SCIM 令牌（管理员；明文只返回一次）",
+)
+async def create_scim_token(
+    organization_id: int,
+    payload: ScimTokenCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_scim_admin(db, current_user, organization_id)
+    try:
+        token, plaintext = await scim_service.scim_token_service.create_token(
+            db,
+            organization_id=organization_id,
+            created_by=current_user.id,
+            name=payload.name,
+        )
+    except scim_service.ScimTokenValidationError as exc:
+        await db.rollback()
+        raise ValidationError(str(exc)) from exc
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SCIM_TOKEN_CREATE_ACTION,
+        target_type=SCIM_TOKEN_AUDIT_TARGET,
+        target_id=str(token.id),
+        detail=json.dumps(
+            {"name": token.name, "organization_id": organization_id}, ensure_ascii=False
+        ),
+        request=request,
+        db=db,
+    )
+    return ScimTokenCreated(token=plaintext, **_scim_token_item(token).model_dump())
+
+
+@scim_tokens_router.delete(
+    "/tokens/{token_id}",
+    response_model=ScimTokenRevoked,
+    summary="撤销组织 SCIM 令牌（管理员；立即失效）",
+)
+async def revoke_scim_token(
+    organization_id: int,
+    token_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_scim_admin(db, current_user, organization_id)
+    token = await scim_service.scim_token_service.revoke_token(db, organization_id, token_id)
+    if token is None:
+        raise NotFoundError("SCIM 令牌不存在")
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SCIM_TOKEN_REVOKE_ACTION,
+        target_type=SCIM_TOKEN_AUDIT_TARGET,
+        target_id=str(token.id),
+        detail=json.dumps(
+            {"name": token.name, "organization_id": organization_id}, ensure_ascii=False
+        ),
+        request=request,
+        db=db,
+    )
+    return ScimTokenRevoked(success=True, message="令牌已撤销")
+
+
+organization_settings_router = router
+organization_settings_router.include_router(scim_tokens_router, prefix="/{organization_id}/scim")

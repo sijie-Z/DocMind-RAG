@@ -256,6 +256,12 @@ class BaseAppSettings(BaseSettings):
     # 且默认拒绝 localhost/私网/元数据地址——绝不能靠此开关在生产放开。
     SSO_ALLOW_LOCALHOST: bool = False
 
+    # ── SCIM 2.0 用户供应（批次二十五）────────────────────────────────────
+    # 默认关闭：关闭时 ``/scim/v2/*`` 与组织 SCIM 令牌管理 API 一律 404，
+    # 既有 SSO / 本地登录 / 用户管理路径完全不受影响。开启后仍只允许携带
+    # ``dm_scim_`` Bearer 令牌访问 SCIM 协议面；令牌管理需要组织管理员。
+    SCIM_ENABLED: bool = False
+
     # ── URL/网站连接器（批次二十）────────────────────────────────────────
     # 总开关，默认关闭：关闭时 /api/v1/knowledge-sources 一律 404，后台同步
     # 循环也不启动；既有上传/检索路径完全不受影响。

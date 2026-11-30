@@ -45,6 +45,7 @@ from app.core.middleware import (
     PerformanceASGIMiddleware,
     PublicKbSecurityHeadersMiddleware,
     RateLimitASGIMiddleware,
+    ScimGateMiddleware,
     metrics_collector,
 )
 from app.core.minio_client import minio_client
@@ -56,6 +57,8 @@ from app.core.system_metrics import system_metrics_sampler
 from app.core.tracing import setup_opentelemetry
 from app.exceptions import AppError
 from app.models.user import User
+from app.scim.errors import ScimAPIError, scim_error_handler
+from app.scim.router import router as scim_router
 
 # 日志 logger 名保持 "app.main"：本模块承接原 app/main.py 的启动/健康检查/文件代理
 # 日志，改名会让既有日志管道与 caplog 断言（例如 test_issue301_misc_api）失配。
@@ -1460,11 +1463,18 @@ def build_app(
     #    覆盖 Pydantic 422 / 限流 429 / 404 等不经端点体的响应。
     app.add_middleware(PublicKbSecurityHeadersMiddleware)
 
+    # 6. SCIM 门控（批次二十五，纯 ASGI）：关闭时必须在 FastAPI 请求体校验
+    #    之前对 SCIM 路径返回 404，避免非法 JSON 先得到 422 暴露端点形状。
+    #    只匹配 /scim/v2 与 /api/v1/organizations/{id}/scim/*。
+    app.add_middleware(ScimGateMiddleware)
+
     # 异常处理（handler 定义在模块级：app.main 兼容导出，且可被单测直接调用）
     app.add_exception_handler(AppError, app_error_handler)
     app.add_exception_handler(HTTPException, http_exception_handler)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     app.add_exception_handler(Exception, general_exception_handler)
+    # 批次二十五：SCIM 错误体（application/scim+json）独立于统一错误信封。
+    app.add_exception_handler(ScimAPIError, scim_error_handler)
 
     # 健康检查端点 — enhanced with per-service dependency checks
     @app.get("/health")
@@ -1595,6 +1605,8 @@ def build_app(
 
     # 注册API路由
     app.include_router(build_router(bundles), prefix="/api/v1")
+    # 批次二十五：SCIM 2.0 挂载在应用根（RFC 7644 惯例），门控在路由依赖里。
+    app.include_router(scim_router, prefix="/scim/v2")
 
     # 静态文件服务
     static_dir = "static"

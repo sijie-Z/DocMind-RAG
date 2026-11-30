@@ -82,11 +82,14 @@ register document identity → readiness gate → create case (blocked/ready + r
 | Agent | PER loop, DAG-based parallel scheduling, timeout/retry/fallback, adversarial reviewer, RunReport, replay, experience memory | **32 Built-In Tools** (10 tools are injected by default; terminal/Feishu/delegation are gated) |
 | Contract review | document role/family/version/content hash, readiness, review cases, evidence snapshots, deterministic extraction and alignment | text facts and change types only (modified/renumbered/…); no legal conclusions; ambiguous facts are never guessed |
 | Platform | multi-tenant org isolation, RBAC + API-Key scopes, audit logs, Prometheus/Grafana, OpenTelemetry, 25 SSE event types | org isolation spans retrieval/chat/documents/cache/WS; failure semantics are decidable (4xx + error_code) |
+| Enterprise identity | Enterprise SSO (OIDC BFF, JIT provisioning, IdP role mapping, RP-initiated logout); SCIM 2.0 Users provisioning (org Bearer tokens, create/update/soft-deactivate) | SCIM tokens store only sha256 + a display prefix; plaintext is returned once on create. `/scim/v2` and the token API are gated by `SCIM_ENABLED`; Groups is deferred to the next batch |
 
 <details>
 <summary><b>32 Built-In Tools</b> (click to expand)</summary>
 
 11 in `core_tools.py` + 21 under `tools/` (32 built-in tools total), with 10 tools are injected by default; see `docs/METRICS.md` for the derivation. Legacy names in `disabled_tools` act at capability granularity (e.g. `calculate` disables only the calculate operation of `utility`); canonical names disable the whole tool.
+
+**Enterprise identity (SSO / SCIM)**: SSO lives at `/api/v1/auth/sso/*` (OIDC BFF; JIT only for explicitly allow-listed domains). SCIM 2.0 is exposed at the application root: `/scim/v2/ServiceProviderConfig` and `/scim/v2/Users` (`GET` list/one, `POST`, `PUT`, `PATCH`, `DELETE`; `DELETE` is a **soft deactivation** and never deletes users, documents or sessions). Org admins manage tokens at `/api/v1/organizations/{id}/scim/tokens`; plaintext is shown once. A token is the tenant boundary: cross-org id/userName/externalId is 404/409; owners, platform superusers and the last active org admin cannot be deactivated; after deactivation, login and refresh are rejected by the existing `is_active` checks. SCIM **Groups is not implemented yet** (next batch).
 
 | Category | Tools | Notes |
 |----------|-------|-------|
@@ -222,8 +225,8 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # main router (38 modules registered)
 │   │   │   └── endpoints/           # Endpoint implementations (37 files)
-│   │   ├── services/                # business services (54 services)
-│   │   ├── models/                  # ORM models (31 model files)
+│   │   ├── services/                # business services (55 services)
+│   │   ├── models/                  # ORM models (32 model files)
 │   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
 │   ├── tests/                       # backend tests (unit + API + integration)
