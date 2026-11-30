@@ -225,7 +225,7 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # main router (38 modules registered)
 │   │   │   └── endpoints/           # Endpoint implementations (37 files)
-│   │   ├── services/                # business services (55 services)
+│   │   ├── services/                # business services (56 services)
 │   │   ├── models/                  # ORM models (32 model files)
 │   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
