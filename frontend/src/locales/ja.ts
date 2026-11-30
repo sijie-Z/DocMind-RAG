@@ -1013,6 +1013,8 @@ export default {
   scim: {
     title: 'SCIM 2.0 ユーザープロビジョニング',
     subtitle: 'IdP は Bearer トークンでユーザーを同期します',
+    groupsMappingHint:
+      'グループは SSO 設定の「グループ → ロール」マッピングを使用します。マッピングがない場合はメンバーシップのみを同期し、ロールは変更しません。',
     disabledHint:
       'SCIM は無効です。プラットフォーム管理者に SCIM_ENABLED の有効化を依頼してください。',
     namePlaceholder: 'トークン名（例: Okta）',

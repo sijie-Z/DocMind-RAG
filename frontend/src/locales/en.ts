@@ -1006,6 +1006,8 @@ export default {
   scim: {
     title: 'SCIM 2.0 user provisioning',
     subtitle: 'IdPs sync users with a Bearer token',
+    groupsMappingHint:
+      'Groups use the Group → role mapping in the SSO settings; without a mapping, only membership is synced and roles stay unchanged.',
     disabledHint: 'SCIM is disabled. Ask a platform admin to enable SCIM_ENABLED.',
     namePlaceholder: 'Token name (e.g. Okta)',
     generate: 'Generate token',

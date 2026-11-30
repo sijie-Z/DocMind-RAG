@@ -56,9 +56,7 @@ class RoleSyncResult:
         return self.skipped_owner + self.skipped_last_admin + self.skipped_superuser
 
 
-async def load_group_role_mapping(
-    db: AsyncSession, organization_id: int
-) -> dict[str, str]:
+async def load_group_role_mapping(db: AsyncSession, organization_id: int) -> dict[str, str]:
     """读取组织 SSO 映射；无配置/空/损坏一律空映射（= 不改角色）。"""
     raw = (
         await db.execute(
@@ -92,9 +90,7 @@ async def _current_org_role(db: AsyncSession, user_id: int, organization_id: int
     return SSO_ROLE_ORG_ADMIN if (await db.execute(stmt)).first() is not None else SSO_ROLE_USER
 
 
-async def _other_active_admin_count(
-    db: AsyncSession, organization_id: int, user_id: int
-) -> int:
+async def _other_active_admin_count(db: AsyncSession, organization_id: int, user_id: int) -> int:
     """除该用户外，组织内仍有多少名 active OrgAdmin。"""
     stmt = (
         select(func.count())
@@ -154,9 +150,7 @@ async def sync_roles_for_users(
         return result
     result.mapping_enabled = True
 
-    users = (
-        await db.execute(select(User).where(User.id.in_(ids)))
-    ).scalars().all()
+    users = (await db.execute(select(User).where(User.id.in_(ids)))).scalars().all()
     groups_by_user = await _group_names_by_user(db, organization.id, ids)
 
     for user in users:
@@ -165,9 +159,7 @@ async def sync_roles_for_users(
             continue
         result.affected += 1
         current_role = await _current_org_role(db, user.id, organization.id)
-        target_role = target_role_for_groups(
-            groups_by_user.get(user.id, []), mapping
-        )
+        target_role = target_role_for_groups(groups_by_user.get(user.id, []), mapping)
         if target_role == current_role:
             continue
         if bool(getattr(user, "is_superuser", False)):

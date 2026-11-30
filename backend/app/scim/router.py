@@ -418,18 +418,14 @@ async def list_groups(
     db: AsyncSession = Depends(get_db),
 ):
     # RFC 7644：startIndex 是 1-based；0/负数按最左页处理（clamp 到 1）。
-    start_index = _query_int(
-        request, "startIndex", 1, minimum=1, maximum=2**31 - 1, clamp_min=True
-    )
+    start_index = _query_int(request, "startIndex", 1, minimum=1, maximum=2**31 - 1, clamp_min=True)
     count = _query_int(request, "count", 100, minimum=1, maximum=500)
     scim_filter = parse_group_filter(request.query_params.get("filter"))
     rows, total = await scim_groups.list_groups(
         db, identity.organization_id, start_index, count, scim_filter
     )
     base = str(request.base_url)
-    resources = [
-        scim_groups.group_resource(group, members, base) for group, members in rows
-    ]
+    resources = [scim_groups.group_resource(group, members, base) for group, members in rows]
     return scim_json_response(
         {
             "schemas": [scim_groups.SCIM_LIST_SCHEMA],
@@ -455,9 +451,7 @@ async def create_group(
         members = await scim_groups.get_member_users(db, group_id)
         resource = scim_groups.group_resource(group, members, str(request.base_url))
         mapping = await scim_group_roles.load_group_role_mapping(db, organization.id)
-        sync = await scim_group_roles.sync_roles_for_users(
-            db, organization, member_ids, mapping
-        )
+        sync = await scim_group_roles.sync_roles_for_users(db, organization, member_ids, mapping)
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
@@ -466,9 +460,7 @@ async def create_group(
         await db.rollback()
         raise
 
-    await _audit_group(
-        identity, "scim_group_create", group_id, {"member_count": len(member_ids)}
-    )
+    await _audit_group(identity, "scim_group_create", group_id, {"member_count": len(member_ids)})
     await _audit_role_sync(identity, group_id, sync)
     return scim_json_response(resource, status_code=201)
 
@@ -486,9 +478,7 @@ async def get_group(
     if group is None:
         raise ScimAPIError(404, "Group 不存在")
     members = await scim_groups.get_member_users(db, group.id)
-    return scim_json_response(
-        scim_groups.group_resource(group, members, str(request.base_url))
-    )
+    return scim_json_response(scim_groups.group_resource(group, members, str(request.base_url)))
 
 
 @router.put("/Groups/{group_id}")
@@ -518,9 +508,7 @@ async def put_group(
         external_changed = group.external_id != before_external
         affected = sorted(set(old_member_ids) | set(new_member_ids))
         mapping = await scim_group_roles.load_group_role_mapping(db, organization.id)
-        sync = await scim_group_roles.sync_roles_for_users(
-            db, organization, affected, mapping
-        )
+        sync = await scim_group_roles.sync_roles_for_users(db, organization, affected, mapping)
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
@@ -570,9 +558,7 @@ async def patch_group(
         external_changed = group.external_id != before_external
         affected = sorted(set(old_member_ids) | set(new_member_ids))
         mapping = await scim_group_roles.load_group_role_mapping(db, organization.id)
-        sync = await scim_group_roles.sync_roles_for_users(
-            db, organization, affected, mapping
-        )
+        sync = await scim_group_roles.sync_roles_for_users(db, organization, affected, mapping)
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
@@ -611,9 +597,7 @@ async def delete_group(
     try:
         member_ids = await scim_groups.delete_group(db, group)
         mapping = await scim_group_roles.load_group_role_mapping(db, organization.id)
-        sync = await scim_group_roles.sync_roles_for_users(
-            db, organization, member_ids, mapping
-        )
+        sync = await scim_group_roles.sync_roles_for_users(db, organization, member_ids, mapping)
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()

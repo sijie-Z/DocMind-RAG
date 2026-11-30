@@ -1014,6 +1014,8 @@ export default {
   scim: {
     title: 'SCIM 2.0 用户供应',
     subtitle: 'IdP 通过 Bearer 令牌同步用户',
+    groupsMappingHint:
+      'Groups 使用 SSO 设置中的 Group → 角色映射；未配置映射时仅同步成员关系，不改变角色。',
     disabledHint: 'SCIM 当前未启用；请联系平台管理员开启 SCIM_ENABLED。',
     namePlaceholder: '令牌名称（如 Okta）',
     generate: '生成令牌',

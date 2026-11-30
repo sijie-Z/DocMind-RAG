@@ -217,7 +217,9 @@ async def test_cross_org_group_id_is_404_for_all_methods(scim_api):
     foreign = await _create(scim_api, "Org2-Group", org=2, members=[{"value": "40"}])
     foreign_id = foreign["id"]
 
-    assert (await scim_api.client.get(f"{GROUPS}/{foreign_id}", headers=_auth(scim_api))).status_code == 404
+    assert (
+        await scim_api.client.get(f"{GROUPS}/{foreign_id}", headers=_auth(scim_api))
+    ).status_code == 404
     assert (
         await scim_api.client.put(
             f"{GROUPS}/{foreign_id}",
@@ -232,7 +234,9 @@ async def test_cross_org_group_id_is_404_for_all_methods(scim_api):
             headers=_auth(scim_api),
         )
     ).status_code == 404
-    assert (await scim_api.client.delete(f"{GROUPS}/{foreign_id}", headers=_auth(scim_api))).status_code == 404
+    assert (
+        await scim_api.client.delete(f"{GROUPS}/{foreign_id}", headers=_auth(scim_api))
+    ).status_code == 404
     assert (await scim_api.client.get(f"{GROUPS}/abc", headers=_auth(scim_api))).status_code == 404
 
     # 外组织组的成员关系未被影响。
@@ -280,7 +284,11 @@ async def test_patch_scalars_and_member_operations(scim_api):
 
     added = await scim_api.client.patch(
         f"{GROUPS}/{group_id}",
-        json={"Operations": [{"op": "add", "path": "members", "value": [{"value": "11"}, {"value": "12"}]}]},
+        json={
+            "Operations": [
+                {"op": "add", "path": "members", "value": [{"value": "11"}, {"value": "12"}]}
+            ]
+        },
         headers=_auth(scim_api),
     )
     assert added.status_code == 200
@@ -402,16 +410,22 @@ async def test_delete_group_is_real_delete_but_keeps_users(scim_api):
     assert deleted.status_code == 204
     assert deleted.content == b""
 
-    assert (await scim_api.client.get(f"{GROUPS}/{group_id}", headers=_auth(scim_api))).status_code == 404
+    assert (
+        await scim_api.client.get(f"{GROUPS}/{group_id}", headers=_auth(scim_api))
+    ).status_code == 404
     async with scim_api.factory() as session:
         group = await session.get(OrganizationScimGroup, group_id)
         members = (
-            await session.execute(
-                select(OrganizationScimGroupMember).where(
-                    OrganizationScimGroupMember.group_id == group_id
+            (
+                await session.execute(
+                    select(OrganizationScimGroupMember).where(
+                        OrganizationScimGroupMember.group_id == group_id
+                    )
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
     assert group is None
     assert members == []
     # 用户数据不删除。
@@ -441,4 +455,6 @@ async def test_put_and_patch_duplicate_names_are_409(scim_api):
 
     fetched = await scim_api.client.get(f"{GROUPS}/{second['id']}", headers=_auth(scim_api))
     assert fetched.json()["displayName"] == "Two"
-    assert (await scim_api.client.get(f"{GROUPS}/{first['id']}", headers=_auth(scim_api))).status_code == 200
+    assert (
+        await scim_api.client.get(f"{GROUPS}/{first['id']}", headers=_auth(scim_api))
+    ).status_code == 200

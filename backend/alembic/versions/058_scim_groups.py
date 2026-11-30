@@ -32,9 +32,7 @@ depends_on = None
 GROUPS = "organization_scim_groups"
 MEMBERS = "organization_scim_group_members"
 
-_GROUP_INDEXES = (
-    ("ix_organization_scim_groups_org_updated", ("organization_id", "updated_at")),
-)
+_GROUP_INDEXES = (("ix_organization_scim_groups_org_updated", ("organization_id", "updated_at")),)
 _MEMBER_INDEXES = (("ix_organization_scim_group_members_user", ("user_id",)),)
 
 

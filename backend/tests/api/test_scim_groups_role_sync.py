@@ -31,9 +31,7 @@ async def _set_mapping(api, org_id: int, mapping: dict[str, str]) -> None:
     async with api.factory() as session:
         config = (
             await session.execute(
-                select(OrganizationSsoConfig).where(
-                    OrganizationSsoConfig.organization_id == org_id
-                )
+                select(OrganizationSsoConfig).where(OrganizationSsoConfig.organization_id == org_id)
             )
         ).scalar_one_or_none()
         if config is None:
@@ -161,9 +159,7 @@ async def test_mapping_absent_or_empty_only_syncs_membership(scim_api):
     assert await _is_admin(scim_api, 10, 1) is True
     assert await _is_admin(scim_api, 11, 1) is False
 
-    deleted = await scim_api.client.delete(
-        f"{GROUPS}/{created['id']}", headers=_auth(scim_api)
-    )
+    deleted = await scim_api.client.delete(f"{GROUPS}/{created['id']}", headers=_auth(scim_api))
     assert deleted.status_code == 204
     assert await _is_admin(scim_api, 10, 1) is True
     assert await _is_admin(scim_api, 12, 1) is True
@@ -218,16 +214,19 @@ async def test_delete_group_recomputes_affected_members(scim_api):
     created = await _create_group(scim_api, "Admins", members=[11])
     assert await _is_admin(scim_api, 11, 1) is True
 
-    deleted = await scim_api.client.delete(
-        f"{GROUPS}/{created['id']}", headers=_auth(scim_api)
-    )
+    deleted = await scim_api.client.delete(f"{GROUPS}/{created['id']}", headers=_auth(scim_api))
     assert deleted.status_code == 204
     # 组删除后 11 的组集合为空 → 显式降为 user。
     assert await _is_admin(scim_api, 11, 1) is False
     assert (await _get_user(scim_api, 11)).role == "user"
 
     actions = [call.kwargs["action"] for call in scim_api.audit.await_args_list]
-    assert actions == ["scim_group_create", "scim_group_role_sync", "scim_group_delete", "scim_group_role_sync"]
+    assert actions == [
+        "scim_group_create",
+        "scim_group_role_sync",
+        "scim_group_delete",
+        "scim_group_role_sync",
+    ]
 
 
 async def test_rename_recomputes_roles_for_all_members(scim_api):
@@ -284,7 +283,11 @@ async def test_role_sync_audit_is_actor_scoped_and_secret_free(scim_api):
         json.loads(detail)
 
     sync_detail = json.loads(
-        [call for call in scim_api.audit.await_args_list if call.kwargs["action"] == "scim_group_role_sync"][0].kwargs["detail"]
+        [
+            call
+            for call in scim_api.audit.await_args_list
+            if call.kwargs["action"] == "scim_group_role_sync"
+        ][0].kwargs["detail"]
     )
     assert sync_detail["affected"] == 1
     assert sync_detail["changed"] == 1

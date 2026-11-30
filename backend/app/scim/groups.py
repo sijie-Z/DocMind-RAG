@@ -190,9 +190,7 @@ async def get_member_users(db: AsyncSession, group_id: int) -> list[User]:
 
 async def _set_members(db: AsyncSession, group_id: int, member_ids: list[int]) -> None:
     await db.execute(
-        delete(OrganizationScimGroupMember).where(
-            OrganizationScimGroupMember.group_id == group_id
-        )
+        delete(OrganizationScimGroupMember).where(OrganizationScimGroupMember.group_id == group_id)
     )
     if member_ids:
         db.add_all(
@@ -359,9 +357,7 @@ def parse_group_patch(body: Any) -> GroupPatchChanges:
                 changes.external_id_set = True
                 changes.external_id = _normalize_external_id_value(value)
         else:  # members
-            if op == _MEMBER_ADD:
-                member_ids = _validate_member_value(value, required=True)
-            elif op == _MEMBER_REPLACE:
+            if op in {_MEMBER_ADD, _MEMBER_REPLACE}:
                 member_ids = _validate_member_value(value, required=True)
             else:  # remove
                 member_ids = _validate_member_value(value, required=False)
@@ -415,9 +411,7 @@ async def delete_group(db: AsyncSession, group: OrganizationScimGroup) -> list[i
     """真实删除组与成员行（不删除用户）；返回被移除成员的 ids。"""
     member_ids = await get_member_ids(db, group.id)
     await db.execute(
-        delete(OrganizationScimGroupMember).where(
-            OrganizationScimGroupMember.group_id == group.id
-        )
+        delete(OrganizationScimGroupMember).where(OrganizationScimGroupMember.group_id == group.id)
     )
     await db.delete(group)
     await db.flush()
@@ -465,16 +459,13 @@ async def list_groups(
     if scim_filter is not None:
         if scim_filter.attribute == "displayName":
             conditions.append(
-                func.lower(OrganizationScimGroup.display_name)
-                == str(scim_filter.value).lower()
+                func.lower(OrganizationScimGroup.display_name) == str(scim_filter.value).lower()
             )
         elif scim_filter.attribute == "externalId":
             conditions.append(OrganizationScimGroup.external_id == scim_filter.value)
 
     total = (
-        await db.execute(
-            select(func.count()).select_from(OrganizationScimGroup).where(*conditions)
-        )
+        await db.execute(select(func.count()).select_from(OrganizationScimGroup).where(*conditions))
     ).scalar() or 0
     result = await db.execute(
         select(OrganizationScimGroup)

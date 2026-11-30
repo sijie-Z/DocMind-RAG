@@ -251,9 +251,7 @@ def test_orm_metadata_matches_migration_shape():
         "group_id",
         "user_id",
     }
-    group_constraints = {
-        constraint.name for constraint in Base.metadata.tables[GROUPS].constraints
-    }
+    group_constraints = {constraint.name for constraint in Base.metadata.tables[GROUPS].constraints}
     assert "uq_organization_scim_groups_org_display" in group_constraints
     assert "uq_organization_scim_groups_org_external" in group_constraints
     member_constraints = {
