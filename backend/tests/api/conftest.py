@@ -206,6 +206,7 @@ async def scim_api(monkeypatch):
             client=client,
             state=state,
             factory=factory,
+            engine=engine,
             tokens=tokens,
             audit=audit_mock,
         )

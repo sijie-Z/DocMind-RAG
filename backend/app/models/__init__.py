@@ -39,7 +39,12 @@ from app.models.review import (
     ReviewTemplateVersion,
 )
 from app.models.scheduled_task import ScheduledTask, ScheduleRunStatus, ScheduleType
-from app.models.scim import OrganizationScimToken, UserScimLink
+from app.models.scim import (
+    OrganizationScimGroup,
+    OrganizationScimGroupMember,
+    OrganizationScimToken,
+    UserScimLink,
+)
 from app.models.sso import (
     OrganizationSsoConfig,
     OrganizationSsoDomain,
@@ -79,6 +84,8 @@ __all__ = [
     "UserSsoIdentity",
     "OrganizationScimToken",
     "UserScimLink",
+    "OrganizationScimGroup",
+    "OrganizationScimGroupMember",
     "user_organization",
     "Document",
     "ChatSession",

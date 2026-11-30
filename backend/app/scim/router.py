@@ -21,9 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.scim import group_roles as scim_group_roles
+from app.scim import groups as scim_groups
 from app.scim import service as scim_users
 from app.scim.errors import ScimAPIError, scim_json_response
-from app.scim.filters import parse_filter
+from app.scim.filters import parse_filter, parse_group_filter
 from app.scim.patch_ops import parse_patch
 from app.services.audit_service import audit_service
 from app.services.notification_service import create_notification
@@ -112,6 +114,13 @@ def _user_id_or_404(raw: str) -> int:
         raise ScimAPIError(404, "User 不存在") from exc
 
 
+def _group_id_or_404(raw: str) -> int:
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ScimAPIError(404, "Group 不存在") from exc
+
+
 async def _organization_or_401(db: AsyncSession, identity: ScimIdentity):
     organization = await scim_users.get_organization(db, identity.organization_id)
     if organization is None:
@@ -135,6 +144,41 @@ async def _audit(identity: ScimIdentity, action: str, user_id: int, detail: dict
 
 def _transition_action(was_active: bool, user) -> str:
     return TRANSITION_ACTION.get((was_active, bool(user.is_active)), "scim_user_update")
+
+
+async def _audit_group(
+    identity: ScimIdentity, action: str, group_id: int, detail: dict[str, Any]
+) -> None:
+    """组审计 actor = 令牌创建者；detail 只含计数/布尔，绝不含组名/邮箱/令牌。"""
+    try:
+        await audit_service.log_activity(
+            user_id=identity.actor_id,
+            action=action,
+            target_type="scim_group",
+            target_id=str(group_id),
+            detail=json.dumps(detail, ensure_ascii=False),
+        )
+    except Exception as exc:  # noqa: BLE001 - 审计失败不改变已提交的供应结果
+        logger.warning("scim_audit_failed action=%s error=%s", action, type(exc).__name__)
+
+
+def _sync_audit_detail(sync: scim_group_roles.RoleSyncResult) -> dict[str, int]:
+    return {
+        "affected": sync.affected,
+        "changed": sync.changed,
+        "skipped": sync.skipped,
+        "skipped_owner": sync.skipped_owner,
+        "skipped_last_admin": sync.skipped_last_admin,
+        "skipped_superuser": sync.skipped_superuser,
+    }
+
+
+async def _audit_role_sync(
+    identity: ScimIdentity, group_id: int, sync: scim_group_roles.RoleSyncResult
+) -> None:
+    # 映射未启用/无受影响用户时不产生噪声审计。
+    if sync.mapping_enabled and sync.affected:
+        await _audit_group(identity, "scim_group_role_sync", group_id, _sync_audit_detail(sync))
 
 
 @router.get("/ServiceProviderConfig")
@@ -361,4 +405,215 @@ async def delete_user(
             user.id,
             {"active": False, "via": "delete"},
         )
+    return Response(status_code=204, media_type="application/scim+json")
+
+
+# ── SCIM 2.0 Groups（批次二十六）─────────────────────────────────────
+
+
+@router.get("/Groups")
+async def list_groups(
+    request: Request,
+    identity: ScimIdentity = Depends(scim_identity),
+    db: AsyncSession = Depends(get_db),
+):
+    # RFC 7644：startIndex 是 1-based；0/负数按最左页处理（clamp 到 1）。
+    start_index = _query_int(request, "startIndex", 1, minimum=1, maximum=2**31 - 1, clamp_min=True)
+    # count=0 与 Users 口径一致：合法但返回空页（totalResults 仍为过滤后总数）。
+    count = _query_int(request, "count", 100, minimum=0, maximum=500)
+    scim_filter = parse_group_filter(request.query_params.get("filter"))
+    rows, total = await scim_groups.list_groups(
+        db, identity.organization_id, start_index, count, scim_filter
+    )
+    base = str(request.base_url)
+    resources = [scim_groups.group_resource(group, members, base) for group, members in rows]
+    return scim_json_response(
+        {
+            "schemas": [scim_groups.SCIM_LIST_SCHEMA],
+            "totalResults": total,
+            "itemsPerPage": len(resources),
+            "startIndex": start_index,
+            "Resources": resources,
+        }
+    )
+
+
+@router.post("/Groups")
+async def create_group(
+    request: Request,
+    identity: ScimIdentity = Depends(scim_identity),
+    db: AsyncSession = Depends(get_db),
+):
+    organization = await _organization_or_401(db, identity)
+    # 固定锁序：组织行最先（组/角色同步与组织成员转移路径共用此顺序）。
+    await scim_group_roles.lock_organization_for_group_sync(db, organization.id)
+    payload = await _body(request)
+    try:
+        group, member_ids = await scim_groups.create_group(db, organization, payload)
+        group_id = group.id
+        members = await scim_groups.get_member_users(db, group_id)
+        resource = scim_groups.group_resource(group, members, str(request.base_url))
+        mapping = await scim_group_roles.load_group_role_mapping(db, organization.id)
+        sync = await scim_group_roles.sync_roles_for_users(db, organization, member_ids, mapping)
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise scim_groups.uniqueness() from exc
+    except ScimAPIError:
+        await db.rollback()
+        raise
+
+    await _audit_group(identity, "scim_group_create", group_id, {"member_count": len(member_ids)})
+    await _audit_role_sync(identity, group_id, sync)
+    return scim_json_response(resource, status_code=201)
+
+
+@router.get("/Groups/{group_id}")
+async def get_group(
+    group_id: str,
+    request: Request,
+    identity: ScimIdentity = Depends(scim_identity),
+    db: AsyncSession = Depends(get_db),
+):
+    group = await scim_groups.get_group_in_org(
+        db, identity.organization_id, _group_id_or_404(group_id)
+    )
+    if group is None:
+        raise ScimAPIError(404, "Group 不存在")
+    members = await scim_groups.get_member_users(db, group.id)
+    return scim_json_response(scim_groups.group_resource(group, members, str(request.base_url)))
+
+
+@router.put("/Groups/{group_id}")
+async def put_group(
+    group_id: str,
+    request: Request,
+    identity: ScimIdentity = Depends(scim_identity),
+    db: AsyncSession = Depends(get_db),
+):
+    await scim_group_roles.lock_organization_for_group_sync(db, identity.organization_id)
+    group = await scim_groups.get_group_in_org(
+        db, identity.organization_id, _group_id_or_404(group_id)
+    )
+    if group is None:
+        raise ScimAPIError(404, "Group 不存在")
+    organization = await _organization_or_401(db, identity)
+    payload = await _body(request)
+    before_display = group.display_name
+    before_external = group.external_id
+    try:
+        group, old_member_ids, new_member_ids = await scim_groups.replace_group(
+            db, organization, group, payload
+        )
+        group_id_value = group.id
+        members = await scim_groups.get_member_users(db, group_id_value)
+        resource = scim_groups.group_resource(group, members, str(request.base_url))
+        display_changed = group.display_name != before_display
+        external_changed = group.external_id != before_external
+        affected = sorted(set(old_member_ids) | set(new_member_ids))
+        mapping = await scim_group_roles.load_group_role_mapping(db, organization.id)
+        sync = await scim_group_roles.sync_roles_for_users(db, organization, affected, mapping)
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise scim_groups.uniqueness() from exc
+    except ScimAPIError:
+        await db.rollback()
+        raise
+
+    await _audit_group(
+        identity,
+        "scim_group_update",
+        group_id_value,
+        {
+            "member_count": len(new_member_ids),
+            "display_name_changed": display_changed,
+            "external_id_changed": external_changed,
+        },
+    )
+    await _audit_role_sync(identity, group_id_value, sync)
+    return scim_json_response(resource)
+
+
+@router.patch("/Groups/{group_id}")
+async def patch_group(
+    group_id: str,
+    request: Request,
+    identity: ScimIdentity = Depends(scim_identity),
+    db: AsyncSession = Depends(get_db),
+):
+    await scim_group_roles.lock_organization_for_group_sync(db, identity.organization_id)
+    group = await scim_groups.get_group_in_org(
+        db, identity.organization_id, _group_id_or_404(group_id)
+    )
+    if group is None:
+        raise ScimAPIError(404, "Group 不存在")
+    organization = await _organization_or_401(db, identity)
+    changes = scim_groups.parse_group_patch(await _body(request))
+    before_display = group.display_name
+    before_external = group.external_id
+    try:
+        group, old_member_ids, new_member_ids = await scim_groups.apply_group_patch(
+            db, organization, group, changes
+        )
+        group_id_value = group.id
+        members = await scim_groups.get_member_users(db, group_id_value)
+        resource = scim_groups.group_resource(group, members, str(request.base_url))
+        display_changed = group.display_name != before_display
+        external_changed = group.external_id != before_external
+        affected = sorted(set(old_member_ids) | set(new_member_ids))
+        mapping = await scim_group_roles.load_group_role_mapping(db, organization.id)
+        sync = await scim_group_roles.sync_roles_for_users(db, organization, affected, mapping)
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise scim_groups.uniqueness() from exc
+    except ScimAPIError:
+        await db.rollback()
+        raise
+
+    await _audit_group(
+        identity,
+        "scim_group_update",
+        group_id_value,
+        {
+            "member_count": len(new_member_ids),
+            "display_name_changed": display_changed,
+            "external_id_changed": external_changed,
+        },
+    )
+    await _audit_role_sync(identity, group_id_value, sync)
+    return scim_json_response(resource)
+
+
+@router.delete("/Groups/{group_id}", status_code=204)
+async def delete_group(
+    group_id: str,
+    identity: ScimIdentity = Depends(scim_identity),
+    db: AsyncSession = Depends(get_db),
+):
+    await scim_group_roles.lock_organization_for_group_sync(db, identity.organization_id)
+    group = await scim_groups.get_group_in_org(
+        db, identity.organization_id, _group_id_or_404(group_id)
+    )
+    if group is None:
+        raise ScimAPIError(404, "Group 不存在")
+    organization = await _organization_or_401(db, identity)
+    group_id_value = group.id
+    try:
+        member_ids = await scim_groups.delete_group(db, group)
+        mapping = await scim_group_roles.load_group_role_mapping(db, organization.id)
+        sync = await scim_group_roles.sync_roles_for_users(db, organization, member_ids, mapping)
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise scim_groups.uniqueness() from exc
+    except ScimAPIError:
+        await db.rollback()
+        raise
+
+    await _audit_group(
+        identity, "scim_group_delete", group_id_value, {"member_count": len(member_ids)}
+    )
+    await _audit_role_sync(identity, group_id_value, sync)
     return Response(status_code=204, media_type="application/scim+json")
