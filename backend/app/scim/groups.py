@@ -167,25 +167,62 @@ async def get_group_in_org(
 
 
 async def get_member_ids(db: AsyncSession, group_id: int) -> list[int]:
+    """组成员 ids；只返回当前仍属于组所在组织的用户（隐藏迁移遗留的陈旧行）。"""
     result = await db.execute(
         select(OrganizationScimGroupMember.user_id)
-        .where(OrganizationScimGroupMember.group_id == group_id)
+        .join(
+            OrganizationScimGroup,
+            OrganizationScimGroup.id == OrganizationScimGroupMember.group_id,
+        )
+        .join(User, User.id == OrganizationScimGroupMember.user_id)
+        .where(
+            OrganizationScimGroupMember.group_id == group_id,
+            User.organization_id == OrganizationScimGroup.organization_id,
+        )
         .order_by(OrganizationScimGroupMember.user_id)
     )
     return [int(user_id) for user_id in result.scalars().all()]
 
 
 async def get_member_users(db: AsyncSession, group_id: int) -> list[User]:
+    """组成员资源；用户主组织必须等于组所属组织（陈旧行不可见）。"""
     result = await db.execute(
         select(User)
         .join(
             OrganizationScimGroupMember,
             OrganizationScimGroupMember.user_id == User.id,
         )
-        .where(OrganizationScimGroupMember.group_id == group_id)
+        .join(
+            OrganizationScimGroup,
+            OrganizationScimGroup.id == OrganizationScimGroupMember.group_id,
+        )
+        .where(
+            OrganizationScimGroupMember.group_id == group_id,
+            User.organization_id == OrganizationScimGroup.organization_id,
+        )
         .order_by(User.id)
     )
     return list(result.scalars().all())
+
+
+async def remove_user_from_org_groups(db: AsyncSession, organization_id: int, user_id: int) -> int:
+    """用户离开组织（移除或转移到其它组织）时清理其在本组织组内的成员行。
+
+    只删本组织组的成员行，不删除用户或其它组织的组关系；调用方负责提交。
+    返回删除行数（审计/测试可读）。
+    """
+    result = await db.execute(
+        delete(OrganizationScimGroupMember).where(
+            OrganizationScimGroupMember.user_id == user_id,
+            OrganizationScimGroupMember.group_id.in_(
+                select(OrganizationScimGroup.id).where(
+                    OrganizationScimGroup.organization_id == organization_id
+                )
+            ),
+        )
+    )
+    await db.flush()
+    return int(getattr(result, "rowcount", 0) or 0)
 
 
 async def _set_members(db: AsyncSession, group_id: int, member_ids: list[int]) -> None:
@@ -486,7 +523,14 @@ async def list_groups(
     member_result = await db.execute(
         select(OrganizationScimGroupMember.group_id, User)
         .join(User, User.id == OrganizationScimGroupMember.user_id)
-        .where(OrganizationScimGroupMember.group_id.in_([group.id for group in groups]))
+        .join(
+            OrganizationScimGroup,
+            OrganizationScimGroup.id == OrganizationScimGroupMember.group_id,
+        )
+        .where(
+            OrganizationScimGroupMember.group_id.in_([group.id for group in groups]),
+            User.organization_id == OrganizationScimGroup.organization_id,
+        )
         .order_by(User.id)
     )
     for group_id, user in member_result.all():
