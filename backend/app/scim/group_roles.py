@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.time_utils import utcnow
@@ -77,42 +77,29 @@ def target_role_for_groups(group_names: list[str], mapping: dict[str, str]) -> s
     return target
 
 
-async def _current_org_role(db: AsyncSession, user_id: int, organization_id: int) -> str:
-    stmt = (
-        select(user_organization_role_association.c.user_id)
-        .join(Role, Role.id == user_organization_role_association.c.role_id)
-        .where(
-            user_organization_role_association.c.user_id == user_id,
-            user_organization_role_association.c.organization_id == organization_id,
-            Role.name == ORG_ADMIN_ROLE_NAME,
-        )
+def _org_lock_stmt(organization_id: int):
+    """组织行锁（必须第一个取）：同时带出当前 owner_id。"""
+    return (
+        select(Organization.id, Organization.owner_id)
+        .where(Organization.id == organization_id)
+        .with_for_update()
     )
-    return SSO_ROLE_ORG_ADMIN if (await db.execute(stmt)).first() is not None else SSO_ROLE_USER
 
 
-async def _other_active_admin_count(db: AsyncSession, organization_id: int, user_id: int) -> int:
-    """除该用户外，组织内仍有多少名 active OrgAdmin。"""
-    stmt = (
-        select(func.count())
-        .select_from(user_organization_role_association)
-        .join(User, User.id == user_organization_role_association.c.user_id)
-        .join(Role, Role.id == user_organization_role_association.c.role_id)
-        .where(
-            user_organization_role_association.c.organization_id == organization_id,
-            Role.name == ORG_ADMIN_ROLE_NAME,
-            User.is_active.is_(True),
-            User.id != user_id,
-        )
-    )
-    return int((await db.execute(stmt)).scalar() or 0)
+async def lock_organization_for_group_sync(db: AsyncSession, organization_id: int) -> None:
+    """在写组/成员之前先取组织行锁（Groups 写端点的固定第一把锁）。
+
+    组→角色同步必须在同一事务里先锁组织、再读成员/关联/用户；如果等成员行
+    写完才在 sync 内取组织锁，会与组织成员转移路径（成员→关联→用户）形成
+    反向锁序。所有 Groups 写端点统一在入口调用本函数；sync 内再次取同一行锁
+    是同事务重入，不额外阻塞。
+    """
+    await db.execute(_org_lock_stmt(organization_id))
 
 
-async def _group_names_by_user(
-    db: AsyncSession, organization_id: int, user_ids: list[int]
-) -> dict[int, list[str]]:
-    if not user_ids:
-        return {}
-    result = await db.execute(
+def _group_names_stmt(organization_id: int, user_ids: list[int]):
+    """受影响用户的组成员读（锁定读，MySQL RR 下读到最新已提交版本）。"""
+    return (
         select(
             OrganizationScimGroupMember.user_id,
             OrganizationScimGroup.display_name,
@@ -125,7 +112,44 @@ async def _group_names_by_user(
             OrganizationScimGroupMember.user_id.in_(user_ids),
             OrganizationScimGroup.organization_id == organization_id,
         )
+        .with_for_update()
     )
+
+
+def _org_admin_rows_stmt(organization_id: int, role_id: int):
+    """组织内全部 OrgAdmin 关联行（锁定读；不 JOIN User/Role 以免扩大锁范围）。"""
+    return (
+        select(user_organization_role_association.c.user_id)
+        .where(
+            user_organization_role_association.c.organization_id == organization_id,
+            user_organization_role_association.c.role_id == role_id,
+        )
+        .with_for_update()
+    )
+
+
+def _users_for_sync_stmt(user_ids: list[int]):
+    """角色决策所需的用户行（锁定读；is_active / primary org 必须是最新值）。"""
+    return select(User).where(User.id.in_(user_ids)).with_for_update()
+
+
+async def _locked_org_admin_ids(db: AsyncSession, organization_id: int) -> set[int]:
+    """锁定并返回组织内 OrgAdmin 关联的 user id 集合（current read）。"""
+    role_id = (
+        await db.execute(select(Role.id).where(Role.name == ORG_ADMIN_ROLE_NAME))
+    ).scalar_one_or_none()
+    if role_id is None:
+        return set()
+    rows = await db.execute(_org_admin_rows_stmt(organization_id, int(role_id)))
+    return {int(user_id) for user_id in rows.scalars().all()}
+
+
+async def _group_names_by_user(
+    db: AsyncSession, organization_id: int, user_ids: list[int]
+) -> dict[int, list[str]]:
+    if not user_ids:
+        return {}
+    result = await db.execute(_group_names_stmt(organization_id, user_ids))
     grouped: dict[int, list[str]] = {}
     for user_id, display_name in result.all():
         grouped.setdefault(int(user_id), []).append(display_name)
@@ -150,23 +174,38 @@ async def sync_roles_for_users(
         return result
     result.mapping_enabled = True
 
-    # 并发组变更按组织串行化：锁住 organizations 行直到本请求事务提交，
-    # 把「检查是否最后管理员 → 降权」串行化，避免两个并发请求各自看到
-    # 对方仍是管理员而双双降权。SQLite 会忽略 FOR UPDATE（测试仍走顺序语义）。
-    await db.execute(
-        select(Organization.id).where(Organization.id == organization.id).with_for_update()
+    # 并发组变更按组织串行化。注意 MySQL 默认 REPEATABLE READ：拿到组织行锁后
+    # 普通 SELECT 仍会复用事务快照，不能看到前一个提交者刚改的成员/角色。因此
+    # 下面所有角色决策读取都必须用锁定读（current read），并保持固定顺序：
+    # 组织行 → 组成员行 → 角色关联行 → 用户行，避免与组织成员转移路径的
+    # 成员清理（成员 → 关联 → 用户）形成反向锁序而死锁。
+    # SQLite 忽略 FOR UPDATE，单测只能覆盖顺序语义；RR 并发语义由 MySQL 集成
+    # 环境验证（见 connector_service 先例）。
+    org_row = (await db.execute(_org_lock_stmt(organization.id))).first()
+    locked_owner_id = (
+        int(org_row.owner_id)
+        if org_row is not None and org_row.owner_id is not None
+        else organization.owner_id
     )
-
-    users = (await db.execute(select(User).where(User.id.in_(ids)))).scalars().all()
     groups_by_user = await _group_names_by_user(db, organization.id, ids)
+    admin_ids = await _locked_org_admin_ids(db, organization.id)
+    lookup_ids = sorted(set(ids) | admin_ids)
+    users = (await db.execute(_users_for_sync_stmt(lookup_ids))).scalars().all()
+    users_by_id = {int(user.id): user for user in users}
+    active_admin_ids = {
+        user_id
+        for user_id in admin_ids
+        if user_id in users_by_id and bool(users_by_id[user_id].is_active)
+    }
 
-    for user in users:
-        if user.organization_id != organization.id:
+    for user_id in ids:
+        user = users_by_id.get(user_id)
+        if user is None or user.organization_id != organization.id:
             # 已调离组织的用户不由本组织组同步改写角色。
             continue
         result.affected += 1
-        current_role = await _current_org_role(db, user.id, organization.id)
-        target_role = target_role_for_groups(groups_by_user.get(user.id, []), mapping)
+        current_role = SSO_ROLE_ORG_ADMIN if user_id in admin_ids else SSO_ROLE_USER
+        target_role = target_role_for_groups(groups_by_user.get(user_id, []), mapping)
         if target_role == current_role:
             continue
         if bool(getattr(user, "is_superuser", False)):
@@ -174,11 +213,11 @@ async def sync_roles_for_users(
             result.skipped_superuser += 1
             continue
         if target_role == SSO_ROLE_USER:
-            if organization.owner_id == user.id:
+            if locked_owner_id == user.id:
                 result.skipped_owner += 1
                 continue
             if current_role == SSO_ROLE_ORG_ADMIN and bool(user.is_active):
-                if await _other_active_admin_count(db, organization.id, user.id) == 0:
+                if not (active_admin_ids - {user_id}):
                     result.skipped_last_admin += 1
                     continue
 
@@ -192,6 +231,11 @@ async def sync_roles_for_users(
         user.role = "admin" if target_role == SSO_ROLE_ORG_ADMIN else "user"
         user.updated_at = utcnow()
         result.changed += 1
+        if target_role == SSO_ROLE_ORG_ADMIN:
+            if bool(user.is_active):
+                active_admin_ids.add(user_id)
+        else:
+            active_admin_ids.discard(user_id)
 
     await db.flush()
     return result

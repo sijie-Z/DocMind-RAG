@@ -445,6 +445,8 @@ async def create_group(
     db: AsyncSession = Depends(get_db),
 ):
     organization = await _organization_or_401(db, identity)
+    # 固定锁序：组织行最先（组/角色同步与组织成员转移路径共用此顺序）。
+    await scim_group_roles.lock_organization_for_group_sync(db, organization.id)
     payload = await _body(request)
     try:
         group, member_ids = await scim_groups.create_group(db, organization, payload)
@@ -489,6 +491,7 @@ async def put_group(
     identity: ScimIdentity = Depends(scim_identity),
     db: AsyncSession = Depends(get_db),
 ):
+    await scim_group_roles.lock_organization_for_group_sync(db, identity.organization_id)
     group = await scim_groups.get_group_in_org(
         db, identity.organization_id, _group_id_or_404(group_id)
     )
@@ -539,6 +542,7 @@ async def patch_group(
     identity: ScimIdentity = Depends(scim_identity),
     db: AsyncSession = Depends(get_db),
 ):
+    await scim_group_roles.lock_organization_for_group_sync(db, identity.organization_id)
     group = await scim_groups.get_group_in_org(
         db, identity.organization_id, _group_id_or_404(group_id)
     )
@@ -588,6 +592,7 @@ async def delete_group(
     identity: ScimIdentity = Depends(scim_identity),
     db: AsyncSession = Depends(get_db),
 ):
+    await scim_group_roles.lock_organization_for_group_sync(db, identity.organization_id)
     group = await scim_groups.get_group_in_org(
         db, identity.organization_id, _group_id_or_404(group_id)
     )

@@ -10,8 +10,11 @@ from types import SimpleNamespace
 
 from sqlalchemy import select
 
+from app.main import app
+from app.models.organization import user_organization
 from app.models.scim import OrganizationScimGroupMember
 from app.models.user import User
+from app.services.auth_service import auth_service
 
 SCIM = "/scim/v2"
 GROUPS = f"{SCIM}/Groups"
@@ -162,3 +165,50 @@ async def test_stale_member_rows_are_hidden_even_without_cleanup(scim_api):
     added = await _patch_members(scim_api, group_id, "add", [12])
     assert added.status_code == 200, added.text
     assert await _member_values(scim_api, group_id) == ["12"]
+
+
+async def test_user_admin_put_primary_org_change_purges_group_membership(scim_api):
+    created = await _create(scim_api, "User-Put-Group", [11])
+    group_id = int(created["id"])
+
+    _set_superuser(scim_api)
+    moved = await scim_api.client.put("/api/v1/users/11", json={"organization_ids": [2]})
+    assert moved.status_code == 200, moved.text
+
+    async with scim_api.factory() as session:
+        user = (await session.execute(select(User).where(User.id == 11))).scalar_one()
+    assert user.organization_id == 2
+    # 不依赖隐藏：原始成员行必须已被删除。
+    assert await _raw_member_rows(scim_api, group_id) == []
+    assert await _member_values(scim_api, group_id) == []
+
+
+async def test_personal_org_switch_purges_group_membership(scim_api):
+    created = await _create(scim_api, "Switch-Group", [11])
+    group_id = int(created["id"])
+
+    # 11 是 org2 的成员（非超管，切换需真实成员关系）。
+    async with scim_api.factory() as session:
+        await session.execute(user_organization.insert().values(user_id=11, organization_id=2))
+        await session.commit()
+
+    async def _current_user_11():
+        return SimpleNamespace(
+            id=11,
+            username="member1",
+            organization_id=1,
+            is_superuser=False,
+            is_active=True,
+            role="user",
+        )
+
+    # switch 端点直接依赖 auth_service.get_current_user，需单独覆盖。
+    app.dependency_overrides[auth_service.get_current_user] = _current_user_11
+    switched = await scim_api.client.post("/api/v1/users/me/organizations/2/switch")
+    assert switched.status_code == 200, switched.text
+
+    async with scim_api.factory() as session:
+        user = (await session.execute(select(User).where(User.id == 11))).scalar_one()
+    assert user.organization_id == 2
+    assert await _raw_member_rows(scim_api, group_id) == []
+    assert await _member_values(scim_api, group_id) == []

@@ -50,6 +50,7 @@ from app.schemas.user import (
     UserUpdatePassword,
     UserUpdateProfile,
 )
+from app.scim import groups as scim_groups
 from app.services.auth_service import auth_service
 from app.services.organization_service import organization_service
 from app.services.permission_service import permission_service
@@ -256,6 +257,9 @@ async def update_user_admin(
                 current_user, db
             ):
                 raise AuthorizationError("无权将用户移动到该组织")
+            # 批次二十六锁序：先清旧组织 SCIM 组成员行，再改角色关联/用户行。
+            if old_org_id is not None and old_org_id != org_id:
+                await scim_groups.remove_user_from_org_groups(db, old_org_id, user_id)
             user.organization_id = org_id
             # W0-1：调离组织时撤销旧组织的 OrgAdmin 关联，避免遗留跨组织管理权。
             if old_org_id is not None and old_org_id != org_id:
@@ -701,6 +705,9 @@ async def switch_my_organization(
 
         previous_org_id = user.organization_id
         organization_payload = _organization_public_dict(organization)
+        # 批次二十六：个人切换主组织同样要清理旧组织的 SCIM 组成员行（先成员后用户行）。
+        if previous_org_id is not None and previous_org_id != organization_id:
+            await scim_groups.remove_user_from_org_groups(db, previous_org_id, user.id)
         user.organization_id = organization_id
         # W0-1：切换后前端需要立即知道目标组织的 per-org 管理身份，
         # 否则组织管理菜单要等下一次 /users/me 才刷新。

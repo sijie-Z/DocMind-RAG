@@ -440,12 +440,14 @@ async def add_organization_member(
             raise AuthorizationError("无权将其他组织的用户加入本组织")
 
     old_org_id = user_obj.organization_id
+    # 批次二十六锁序：先清 SCIM 组成员行（成员），再改角色关联，最后改用户行，
+    # 与组→角色同步的 组织→成员→关联→用户 固定顺序一致，避免交叉死锁。
+    if old_org_id is not None and old_org_id != org_id:
+        await scim_groups.remove_user_from_org_groups(db, old_org_id, user_id)
     user_obj.organization_id = org_id
     # W0-1：调离组织时撤销旧组织的 OrgAdmin 关联，避免遗留跨组织管理权。
     if old_org_id is not None and old_org_id != org_id:
         await permission_service.set_org_admin(db, user_id, old_org_id, False)
-        # 批次二十六：调离组织时清理旧组织的 SCIM 组成员行，避免陈旧成员。
-        await scim_groups.remove_user_from_org_groups(db, old_org_id, user_id)
         user_obj.role = "user"
     # A2 P0：成员表是 token 组织回退的权威依据——加入组织必须同步写入
     # user_organization 成员关系，否则成员被移出后旧 token 仍会被成员校验放行。
@@ -559,16 +561,10 @@ async def remove_organization_member(
         raise AuthorizationError("无权操作平台管理员账号")
     # W0-1：移除成员即失去该组织的管理身份；users.role 展示标签同步降级
     # （权限判定只认角色关联，标签不参与鉴权）。
-    user_obj.role = "user"
-    # 批次二十六：移出组织时清理该用户在本组织 SCIM 组中的成员行，避免陈旧成员。
+    # 批次二十六锁序：SCIM 成员行 → 角色关联 → 用户行，避免与组同步反向锁序。
     await scim_groups.remove_user_from_org_groups(db, org_id, user_id)
-    # A2（评审 m-4）：仅当用户的主组织正是被移除的组织时才清空主组织字段；
-    # 用户若同时属于其他组织（主组织指向别处），不得被这次移除连带清空。
-    if user_obj.organization_id == org_id:
-        user_obj.organization_id = None
-    # A2 P0：删除成员关系，使被移出成员的旧 token 组织回退立即失效（403），
-    # 不等待 token 过期。同时清理该用户在本组织的角色关联（重新加入不继承旧角色，
-    # 也避免组织删除时因角色关联外键触发 1451）。
+    # A2 P0：清理该用户在本组织的角色关联（重新加入不继承旧角色，也避免
+    # 组织删除时因角色关联外键触发 1451）；关联行必须在用户行之前处理。
     await db.execute(
         delete(user_organization_role_association).where(
             and_(
@@ -577,6 +573,13 @@ async def remove_organization_member(
             )
         )
     )
+    # A2（评审 m-4）：仅当用户的主组织正是被移除的组织时才清空主组织字段；
+    # 用户若同时属于其他组织（主组织指向别处），不得被这次移除连带清空。
+    if user_obj.organization_id == org_id:
+        user_obj.organization_id = None
+    user_obj.role = "user"
+    # A2 P0：删除成员关系，使被移出成员的旧 token 组织回退立即失效（403），
+    # 不等待 token 过期。
     await db.execute(
         delete(user_organization).where(
             and_(
