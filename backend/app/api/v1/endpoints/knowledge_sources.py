@@ -1,4 +1,8 @@
-"""URL/网站连接器 API（批次二十 MVP）。
+"""URL/Sitemap 网站连接器 API（批次二十 MVP；批次二十三 sitemap 发现）。
+
+数据源类型：
+- ``url``：用户配置 URL 列表，逐条增量抓取；
+- ``sitemap``：只有一个 sitemap 入口，同步时先发现再增量抓取全站页面。
 
 权限/租户：
 - 读：``knowledge:read`` + ``knowledge_base:read``；
@@ -26,7 +30,7 @@ from app.core.security import (
     require_scope,
 )
 from app.exceptions import NotFoundError
-from app.models.knowledge_source import ITEM_ACTIVE, KnowledgeSource
+from app.models.knowledge_source import ITEM_ERROR, KnowledgeSource
 from app.models.rbac import PermissionType
 from app.models.user import User
 from app.schemas.knowledge_source import (
@@ -57,6 +61,8 @@ def _to_response(
         organization_id=source.organization_id,
         knowledge_base_id=source.knowledge_base_id,
         name=source.name,
+        source_type=source.source_type or "url",
+        sitemap_url=source.sitemap_url,
         urls=list(source.urls or []),
         interval_minutes=source.interval_minutes,
         enabled=source.enabled,
@@ -68,7 +74,9 @@ def _to_response(
         created_at=source.created_at,
         updated_at=source.updated_at,
         item_count=len(items),
-        error_count=sum(1 for item in items if item.status != ITEM_ACTIVE),
+        # 只有 error 才算异常；not_found（含 not_in_sitemap 下线）不是错误，
+        # 否则 sitemap 裁剪会让列表长期显示「N 个异常」。
+        error_count=sum(1 for item in items if item.status == ITEM_ERROR),
         items=(
             [KnowledgeSourceItemResponse.model_validate(item) for item in items]
             if include_items
@@ -109,6 +117,10 @@ async def list_knowledge_sources(
     "/",
     response_model=KnowledgeSourceResponse,
     status_code=status.HTTP_201_CREATED,
+    description=(
+        "创建数据源。source_type=url 时使用 urls 列表；source_type=sitemap 时 "
+        "urls 必须为空并提供 sitemap_url（同步时自动发现全站页面）。"
+    ),
     dependencies=[
         Depends(require_connector_enabled),
         Depends(require_scope("knowledge:write")),
@@ -131,13 +143,19 @@ async def create_knowledge_source(
         interval_minutes=payload.interval_minutes,
         enabled=payload.enabled,
         created_by=current_user.id,
+        source_type=payload.source_type,
+        sitemap_url=payload.sitemap_url,
     )
     await audit_service.log_activity(
         user_id=current_user.id,
         action="create_knowledge_source",
         target_type="knowledge_source",
         target_id=source.id,
-        detail=f"创建数据源: {source.name}（{len(source.urls)} 个 URL）",
+        detail=(
+            f"创建数据源: {source.name}（sitemap）"
+            if source.source_type == "sitemap"
+            else f"创建数据源: {source.name}（{len(source.urls)} 个 URL）"
+        ),
         db=db,
     )
     return _to_response(source, include_items=True)
@@ -165,6 +183,10 @@ async def get_knowledge_source(
 @router.put(
     "/{source_id}",
     response_model=KnowledgeSourceResponse,
+    description=(
+        "更新数据源。source_type 创建后不可变（传不同类型返回 422）；"
+        "sitemap 源可修改 sitemap_url，但不接受非空 urls；url 源不接受 sitemap_url。"
+    ),
     dependencies=[
         Depends(require_connector_enabled),
         Depends(require_scope("knowledge:write")),
@@ -179,15 +201,22 @@ async def update_knowledge_source(
 ):
     org_id = await require_organization(current_user, db)
     await require_org_admin(db, current_user, org_id)
+    update_kwargs = {
+        "name": payload.name,
+        "knowledge_base_id": payload.knowledge_base_id,
+        "urls": payload.urls,
+        "interval_minutes": payload.interval_minutes,
+        "enabled": payload.enabled,
+        "source_type": payload.source_type,
+    }
+    if "sitemap_url" in payload.model_fields_set:
+        # 显式给出（含 null）才交给服务层判定；未提供时保持原入口不变。
+        update_kwargs["sitemap_url"] = payload.sitemap_url
     source = await connector_service.update_source(
         db,
         org_id,
         source_id,
-        name=payload.name,
-        knowledge_base_id=payload.knowledge_base_id,
-        urls=payload.urls,
-        interval_minutes=payload.interval_minutes,
-        enabled=payload.enabled,
+        **update_kwargs,
     )
     await audit_service.log_activity(
         user_id=current_user.id,

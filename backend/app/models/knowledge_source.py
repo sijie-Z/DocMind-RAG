@@ -39,6 +39,11 @@ SOURCE_SUCCESS = "success"
 SOURCE_PARTIAL = "partial"
 SOURCE_FAILED = "failed"
 
+# source_type 闭集（source 级，批次二十三）
+SOURCE_TYPE_URL = "url"
+SOURCE_TYPE_SITEMAP = "sitemap"
+SOURCE_TYPES = (SOURCE_TYPE_URL, SOURCE_TYPE_SITEMAP)
+
 # status 闭集（item 级）
 ITEM_ACTIVE = "active"
 ITEM_NOT_FOUND = "not_found"
@@ -73,6 +78,20 @@ class KnowledgeSource(Base):
         comment="目标知识库（必须与组织同属）",
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False, comment="数据源名称")
+    # 批次二十三：url（用户配置 URL 列表）/ sitemap（从 sitemap.xml 发现页面）。
+    # 创建后不可变；sitemap 源的 urls 固定为空数组，条目全部来自发现。
+    source_type: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=SOURCE_TYPE_URL,
+        server_default=SOURCE_TYPE_URL,
+        comment="数据源类型：url/sitemap（创建后不可变）",
+    )
+    sitemap_url: Mapped[str | None] = mapped_column(
+        String(MAX_NORMALIZED_URL_LENGTH),
+        nullable=True,
+        comment="sitemap 入口 URL（仅 sitemap 源）",
+    )
     urls: Mapped[list[str]] = mapped_column(JSON, nullable=False, comment="原始 URL 列表")
     interval_minutes: Mapped[int] = mapped_column(
         Integer, nullable=False, default=60, server_default="60", comment="同步间隔（分钟）"
