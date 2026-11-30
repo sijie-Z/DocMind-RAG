@@ -150,6 +150,61 @@
         </div>
       </template>
     </n-modal>
+    <n-drawer
+      v-model:show="historyVisible"
+      :width="760"
+      placement="right"
+      @update:show="onHistoryShowChange"
+    >
+      <n-drawer-content :title="historyTitle" closable>
+        <div
+          v-if="historyError"
+          class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300"
+          role="alert"
+        >
+          <p class="font-medium">{{ t('knowledgeSources.historyLoadFailed') }}</p>
+          <p class="mt-1">{{ historyError }}</p>
+          <n-button size="small" secondary class="mt-3" @click="loadHistory">
+            {{ t('knowledgeSources.historyRetry') }}
+          </n-button>
+        </div>
+        <template v-else>
+          <div v-if="!historyLoading && historyRuns.length === 0" class="py-10 text-center">
+            <p class="text-sm font-medium text-slate-700 dark:text-slate-200">
+              {{ t('knowledgeSources.historyEmpty') }}
+            </p>
+            <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {{ t('knowledgeSources.historyEmptyDesc') }}
+            </p>
+          </div>
+          <n-data-table
+            v-else
+            :columns="historyColumns"
+            :data="historyRuns"
+            :loading="historyLoading"
+            :row-key="(row: KnowledgeSourceRun) => row.id"
+            :bordered="false"
+            size="small"
+            data-test="knowledge-source-run-history"
+          />
+          <div
+            v-if="historyTotal > historyPageSize"
+            class="mt-3 flex items-center justify-between"
+          >
+            <span class="text-xs text-slate-500 dark:text-slate-400">
+              {{ t('knowledgeSources.historyTotal', { total: historyTotal }) }}
+            </span>
+            <n-pagination
+              v-model:page="historyPage"
+              :page-count="historyPageCount"
+              :page-size="historyPageSize"
+              data-test="run-history-pagination"
+              @update:page="onHistoryPageChange"
+            />
+          </div>
+        </template>
+      </n-drawer-content>
+    </n-drawer>
   </div>
 </template>
 
@@ -159,11 +214,14 @@ import { useI18n } from 'vue-i18n'
 import {
   NButton,
   NDataTable,
+  NDrawer,
+  NDrawerContent,
   NForm,
   NFormItem,
   NInput,
   NInputNumber,
   NModal,
+  NPagination,
   NPopconfirm,
   NSelect,
   NSwitch,
@@ -174,11 +232,14 @@ import {
 import {
   createKnowledgeSource,
   deleteKnowledgeSource,
+  listKnowledgeSourceRuns,
   listKnowledgeSources,
   runKnowledgeSourceNow,
   updateKnowledgeSource,
   type KnowledgeSource,
   type KnowledgeSourceItem,
+  type KnowledgeSourceRun,
+  type KnowledgeSourceRunStatus,
   type KnowledgeSourceStatus,
   type KnowledgeSourceType
 } from '@/api/knowledgeSources'
@@ -243,6 +304,156 @@ const itemStatusType = (status: KnowledgeSourceItem['status']) => {
 }
 
 const formatTime = (value: string | null) => formatConnectorTime(value)
+
+// ── 同步历史（批次二十四）──────────────────────────────────────────
+const historyVisible = ref(false)
+const historySource = ref<KnowledgeSource | null>(null)
+const historyRuns = ref<KnowledgeSourceRun[]>([])
+const historyTotal = ref(0)
+const historyPage = ref(1)
+const historyPageSize = 20
+const historyLoading = ref(false)
+const historyError = ref<string | null>(null)
+
+const historyTitle = computed(() =>
+  historySource.value
+    ? t('knowledgeSources.historyTitle', { name: historySource.value.name })
+    : t('knowledgeSources.history')
+)
+
+const historyPageCount = computed(() =>
+  Math.max(1, Math.ceil(historyTotal.value / historyPageSize))
+)
+
+const historyStatusType = (
+  status: KnowledgeSourceRunStatus
+): 'success' | 'warning' | 'error' | 'info' | 'default' => {
+  if (status === 'success') return 'success'
+  if (status === 'partial') return 'warning'
+  if (status === 'failed') return 'error'
+  if (status === 'running') return 'info'
+  return 'default'
+}
+
+const historyStatusLabel = (status: KnowledgeSourceRunStatus) =>
+  t(`knowledgeSources.runStatusValues.${status}`)
+
+const historyTriggerLabel = (trigger: KnowledgeSourceRun['trigger']) =>
+  t(`knowledgeSources.triggerValues.${trigger}`)
+
+const resetHistory = () => {
+  historySource.value = null
+  historyRuns.value = []
+  historyTotal.value = 0
+  historyPage.value = 1
+  historyError.value = null
+  historyLoading.value = false
+}
+
+const loadHistory = async () => {
+  const source = historySource.value
+  if (!source) return
+  historyLoading.value = true
+  historyError.value = null
+  try {
+    const list = await listKnowledgeSourceRuns(source.id, {
+      page: historyPage.value,
+      pageSize: historyPageSize
+    })
+    // 打开/切换到另一个数据源后，旧请求的迟到响应一律丢弃。
+    if (historySource.value?.id !== source.id) return
+    historyRuns.value = list.data
+    historyTotal.value = list.total
+  } catch (e) {
+    if (historySource.value?.id !== source.id) return
+    historyError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    if (historySource.value?.id === source.id) historyLoading.value = false
+  }
+}
+
+const openHistory = async (source: KnowledgeSource) => {
+  resetHistory()
+  historySource.value = source
+  historyVisible.value = true
+  await loadHistory()
+}
+
+const onHistoryPageChange = (page: number) => {
+  historyPage.value = page
+  void loadHistory()
+}
+
+const onHistoryShowChange = (show: boolean) => {
+  if (!show) resetHistory()
+}
+
+const historyColumns = computed<DataTableColumns<KnowledgeSourceRun>>(() => [
+  {
+    title: t('knowledgeSources.historyStartedAt'),
+    key: 'started_at',
+    width: 190,
+    render: (run) =>
+      h('div', { class: 'space-y-0.5 text-xs tabular-nums' }, [
+        h('div', formatTime(run.started_at)),
+        run.finished_at
+          ? h(
+              'div',
+              { class: 'text-slate-500 dark:text-slate-400' },
+              `${t('knowledgeSources.historyFinishedAt')}: ${formatTime(run.finished_at)}`
+            )
+          : null
+      ])
+  },
+  {
+    title: t('knowledgeSources.historyTrigger'),
+    key: 'trigger',
+    width: 100,
+    render: (run) => h('span', { class: 'text-xs' }, historyTriggerLabel(run.trigger))
+  },
+  {
+    title: t('knowledgeSources.historyStatus'),
+    key: 'status',
+    width: 120,
+    render: (run) =>
+      h(
+        NTag,
+        { size: 'small', type: historyStatusType(run.status) },
+        { default: () => historyStatusLabel(run.status) }
+      )
+  },
+  {
+    title: t('knowledgeSources.historyCounts'),
+    key: 'counts',
+    width: 180,
+    render: (run) =>
+      h(
+        'span',
+        { class: 'text-xs tabular-nums' },
+        `${run.ok} / ${run.unchanged} / ${run.failed} / ${run.pruned}`
+      )
+  },
+  {
+    title: t('knowledgeSources.historyErrorCode'),
+    key: 'error_code',
+    minWidth: 140,
+    render: (run) =>
+      run.error_code
+        ? h(
+            'span',
+            {
+              // 只有 failed/partial 的错误码用红色；skipped（如 disabled）是中性原因。
+              class:
+                run.status === 'failed' || run.status === 'partial'
+                  ? 'break-all font-mono text-xs text-red-600 dark:text-red-400'
+                  : 'break-all font-mono text-xs text-slate-600 dark:text-slate-300',
+              title: run.error_summary ?? run.error_code
+            },
+            run.error_code
+          )
+        : h('span', { class: 'text-xs text-slate-400' }, '—')
+  }
+])
 
 const loadAll = async () => {
   loading.value = true
@@ -498,9 +709,14 @@ const columns = computed<DataTableColumns<KnowledgeSource>>(() => [
   {
     title: t('knowledgeSources.actions'),
     key: 'actions',
-    width: 260,
+    width: 330,
     render: (source) =>
       h('div', { class: 'flex flex-wrap gap-1' }, [
+        h(
+          NButton,
+          { size: 'tiny', secondary: true, onClick: () => openHistory(source) },
+          { default: () => t('knowledgeSources.history') }
+        ),
         h(
           NButton,
           {

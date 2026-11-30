@@ -1197,7 +1197,29 @@ export default {
     runAccepted: 'Synchronisation déclenchée',
     runFailed: 'Échec du déclenchement de la synchronisation',
     paused: 'Synchronisation automatique suspendue',
-    resumed: 'Synchronisation automatique reprise'
+    resumed: 'Synchronisation automatique reprise',
+    history: 'Historique des synchronisations',
+    historyTitle: 'Historique : {name}',
+    historyEmpty: 'Aucune synchronisation',
+    historyEmptyDesc:
+      'Chaque synchronisation (y compris ignorée ou interrompue) est enregistrée ici.',
+    historyLoadFailed: "Échec du chargement de l'historique",
+    historyRetry: 'Réessayer',
+    historyStartedAt: 'Début',
+    historyFinishedAt: 'Fin',
+    historyTrigger: 'Déclencheur',
+    historyStatus: 'Statut',
+    historyCounts: 'OK / inchangés / échecs / retirés',
+    historyErrorCode: "Code d'erreur",
+    historyTotal: '{total} enregistrement(s)',
+    triggerValues: { scheduled: 'Planifiée', manual: 'Manuelle' },
+    runStatusValues: {
+      running: 'En cours',
+      success: 'Succès',
+      partial: 'Échec partiel',
+      failed: 'Échec',
+      skipped: 'Ignorée'
+    }
   },
   menu: {
     groupWorkspace: 'Espace de travail',
