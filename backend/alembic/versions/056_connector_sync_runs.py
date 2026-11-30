@@ -22,8 +22,10 @@
 
 幂等 / MySQL 安全 downgrade（与 052/055 先例一致）：
 
-- MySQL DDL 非事务：upgrade 按表实际存在性探测，表已存在则跳过，半应用可重复执行；
-  索引随 ``create_table`` 内联创建，避免「表已建、索引未建」的不可重入窗口；
+- MySQL DDL 非事务：upgrade 按表实际存在性探测，表已存在则跳过建表；但 Alembic
+  会把 ``create_table`` 内联索引拆成独立的 ``CREATE INDEX`` 语句——若进程在
+  CREATE TABLE 与 CREATE INDEX 之间崩溃，表会永久缺索引。因此 upgrade 在建表
+  （或表已存在）后都会检查两个索引，缺哪个补哪个（幂等；列不全时跳过以免误建）；
 - downgrade 只在表存在时 ``drop_table``（索引随表删除；MySQL 不逐条 drop_index，
   避免 1553），不存在则跳过；绝不触碰其它表/列/索引。
 """
@@ -43,14 +45,37 @@ RUNS = "knowledge_source_sync_runs"
 SOURCES = "knowledge_sources"
 ORGANIZATIONS = "organizations"
 
+# 索引名 -> 列（与 create_table 内联定义保持一致）。
+_RUN_INDEXES = (
+    ("ix_knowledge_source_sync_runs_source_started", ("source_id", "started_at")),
+    ("ix_knowledge_source_sync_runs_org_started", ("organization_id", "started_at")),
+)
+
 
 def _tables() -> set[str]:
     return set(sa.inspect(op.get_bind()).get_table_names())
 
 
+def _ensure_indexes() -> None:
+    """补齐缺失索引（幂等）：Alembic 会把 create_table 内联索引拆成独立 DDL。
+
+    - 表已存在但缺索引（CREATE TABLE 与 CREATE INDEX 之间崩溃）时重建；
+    - 列不全的半应用表跳过对应索引，避免 create_index 因缺列失败。
+    """
+    inspector = sa.inspect(op.get_bind())
+    existing = {index["name"] for index in inspector.get_indexes(RUNS)}
+    columns = {column["name"] for column in inspector.get_columns(RUNS)}
+    for name, index_columns in _RUN_INDEXES:
+        if name in existing:
+            continue
+        if all(column in columns for column in index_columns):
+            op.create_index(name, RUNS, list(index_columns))
+
+
 def upgrade() -> None:
     if RUNS in _tables():
-        # 半应用/重复执行：表已存在（含索引随表内联创建）即视为完成。
+        # 半应用/重复执行：表已存在，但仍需补齐可能缺失的索引。
+        _ensure_indexes()
         return
     op.create_table(
         RUNS,
@@ -133,6 +158,7 @@ def upgrade() -> None:
         sa.Index("ix_knowledge_source_sync_runs_org_started", "organization_id", "started_at"),
         comment="连接器数据源同步运行历史（每次运行一行）",
     )
+    _ensure_indexes()
 
 
 def downgrade() -> None:

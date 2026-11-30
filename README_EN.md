@@ -251,7 +251,7 @@ DocMind/
 | Chat | `/chat` | Session CRUD, SSE streaming Q&A, strict mode, debug endpoints, OpenAI-compatible `/chat/completions` |
 | Knowledge | `/knowledge` | Knowledge retrieval, statistics, settings, retrieval eval cases and run history (bad case capture) |
 | Knowledge Bases | `/knowledge-bases` | Multi-knowledge-base entity CRUD (organization-scoped) |
-| Data Sources | `/knowledge-sources` | URL/site connector: source CRUD, sync-now, scheduled incremental fetch; every sync (including skipped/interrupted runs) leaves a read-only run-history row at `/runs` (batches 20/23/24, gated by `CONNECTOR_ENABLED`) |
+| Data Sources | `/knowledge-sources` | URL/site connector: source CRUD, sync-now, scheduled incremental fetch; every run that actually holds the sync lock (including skipped/interrupted) leaves a read-only run-history row at `/runs`; pre-claim locked/in_progress attempts are not recorded (batches 20/23/24, gated by `CONNECTOR_ENABLED`) |
 | Rubric Eval | `/eval` | Answer-level rubric specs (weighted yes/no with NEUTRAL/STRICT/LENIENT remapping), immutable versions and read-only diff, judge/fake runs with judge-vs-human-gold calibration (agreement + confusion matrix); scores **answers**, distinct from retrieval recall@k under `/knowledge/eval` |
 | Answer Quality Eval | `/eval/answer-quality` | Immutable run snapshots and trends from fixed-dimension judge scoring; distinct from rubric (user specs) and retrieval recall@k |
 | Contract Review | `/reviews` | Review cases / items / evidence snapshots + deterministic extraction and V1/V2 alignment + per-item decisions and report export (parser-original quotes + version hashes); org template library (immutable versions + read-only diff); inbound counterparty redline fact ledger (DOCX revisions/comments parsed, explicit unparsed rows, append-only, optimistic-locking disposition) |
@@ -288,7 +288,8 @@ services, so **no real MinIO/Kafka E2E is executed** (storage/queue failure path
 are covered by test doubles).
 
 **Sync run history boundary**: each source keeps only the newest
-`CONNECTOR_SYNC_RUN_RETENTION` (default 50) runs, deleting the oldest by id. Run
+`CONNECTOR_SYNC_RUN_RETENTION` (default 50) runs; older rows are deleted by id
+after ordering by `(started_at, id)`. Run
 rows are troubleshooting snapshots (status/counts/first error code), **not an
 audit replacement** — audit logging for create/update/delete/run-now and each
 sync result remains independent. `error_summary` only holds a bounded set of error

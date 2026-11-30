@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -378,6 +379,24 @@ async def test_no_run_row_for_in_progress_early_return(env):
     assert await _runs(env, source.id) == []
 
 
+@pytest.mark.asyncio
+async def test_cancellation_during_run_start_releases_lock_and_active(env, monkeypatch):
+    """CancelledError 发生在写运行记录期间：finally 必须释放 _active_sources 与 DB 锁。"""
+    source = await _create_source(env)
+
+    async def cancelled_start(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(connector_service, "_record_run_start", cancelled_start)
+    task = asyncio.create_task(_sync(env, source, FakeFetcher({URL: _ok("body")})))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert source.id not in cs_mod._active_sources
+    stored = await _get_source(env, source.id)
+    assert stored.sync_lock_token is None and stored.sync_lock_until is None
+    assert await _runs(env, source.id) == []
+
+
 # ── 异常 / 中断 / 抢占 ─────────────────────────────────────────────
 
 
@@ -486,6 +505,22 @@ async def test_retention_never_deletes_current_run(env, monkeypatch):
     assert len(runs) == 1
     assert runs[0].status == "success"
     assert runs[0].finished_at is not None
+
+
+@pytest.mark.asyncio
+async def test_start_only_runs_are_capped_by_retention(env, monkeypatch):
+    """崩溃循环只写 running 行、从不收尾时，start 时也必须按 N 清理。"""
+    monkeypatch.setattr(cs_mod.settings, "CONNECTOR_SYNC_RUN_RETENTION", 3)
+    source = await _create_source(env)
+    run_ids: list[int] = []
+    for _ in range(10):
+        run_id = await connector_service._start_sync_run(source.id, trigger="scheduled")
+        assert run_id is not None
+        run_ids.append(run_id)
+    runs = await _runs(env, source.id)
+    assert len(runs) == 3
+    assert [run.id for run in runs] == run_ids[-3:]
+    assert runs[-1].status == "running"
 
 
 # ── trigger 闭集 ───────────────────────────────────────────────────

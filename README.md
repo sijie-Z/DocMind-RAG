@@ -250,7 +250,7 @@ DocMind/
 | 聊天 | `/chat` | 会话 CRUD、SSE 流式问答、严格模式、调试端点、OpenAI 兼容 `/chat/completions` |
 | 知识库 | `/knowledge` | 知识库文档检索、统计、设置、检索评测用例/运行历史（bad case 捕获） |
 | 知识库管理 | `/knowledge-bases` | 多知识库实体 CRUD（组织隔离） |
-| 数据源 | `/knowledge-sources` | URL/Sitemap 网站连接器：数据源 CRUD、立即同步、定时增量抓取；`url` 源逐条抓取，`sitemap` 源每次同步先发现全站页面再增量抓取；每次同步（含跳过/中断）留一条只读运行历史 `/runs`（批次二十/二十三/二十四，`CONNECTOR_ENABLED` 门控） |
+| 数据源 | `/knowledge-sources` | URL/Sitemap 网站连接器：数据源 CRUD、立即同步、定时增量抓取；`url` 源逐条抓取，`sitemap` 源每次同步先发现全站页面再增量抓取；每次**实际持有同步锁**的运行（含跳过/中断）留一条只读运行历史 `/runs`，claim 前即返回的 locked/in_progress 不记录（批次二十/二十三/二十四，`CONNECTOR_ENABLED` 门控） |
 | Rubric 评测 | `/eval` | 回答级 rubric 评分表（加权 yes/no + NEUTRAL/STRICT/LENIENT 重映射）、不可变版本与只读 diff、judge/fake 运行与 judge 人工金标校准（一致率 + 混淆矩阵）；评的是**答案**，与 `/knowledge/eval` 的检索 recall@k 不同口径 |
 | 答案质量评测 | `/eval/answer-quality` | 固定维度连续分评委运行的不可变历史快照与趋势；与 rubric（用户评分表）和检索 recall@k 是三套判定对象 |
 | 合同核验 | `/reviews` | 核验案件/核验项/证据快照 + 确定性抽取与 V1/V2 对齐 + 逐项决策与核验单导出（原文证据 + 版本哈希）；组织级模板库（不可变版本 + 只读 diff）；对方红线事实台账（DOCX 修订/批注解析、显式 unparsed、append-only、乐观锁 disposition） |
@@ -295,7 +295,8 @@ index 嵌套深度 ≤2、单次文件数 ≤`CONNECTOR_SITEMAP_MAX_FILES`、页
 （文档删除需用户显式操作，URL 回归后可继续增量）。
 
 **同步运行历史已知边界**：每源只保留最近
-`CONNECTOR_SYNC_RUN_RETENTION`（默认 50）条运行记录，超出按最旧删除；运行记录
+`CONNECTOR_SYNC_RUN_RETENTION`（默认 50）条运行记录；超出部分按
+`(started_at, id)` 排序后删除最旧行；运行记录
 是排障快照（状态/计数/首个错误码），**不是审计替代品**——审计日志仍独立记录
 create/update/delete/run-now 与每次同步结果。`error_summary` 只包含有界的错误码
 集合，不含 URL、查询串或正文；崩溃/被抢占遗留的 `running` 行会在下一次运行

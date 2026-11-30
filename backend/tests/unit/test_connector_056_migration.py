@@ -242,6 +242,27 @@ def test_migration_056_upgrade_skips_table_that_already_exists(tmp_path, monkeyp
     assert _scalar(db_path, "SELECT COUNT(*) FROM alembic_version") == 1
     # 不重复建表（否则 create_table 会抛 OperationalError）。
     assert len([t for t in _tables(db_path) if t == RUNS]) == 1
+    # 半应用表也补索引（索引列在该手工表里都存在）。
+    assert _indexes(db_path, RUNS) >= EXPECTED_INDEXES
+
+
+def test_migration_056_upgrade_recreates_missing_indexes(tmp_path, monkeypatch):
+    """CREATE TABLE 与 CREATE INDEX 之间崩溃：upgrade 必须补齐两个索引。"""
+    from app.core.config import settings
+
+    db_path = tmp_path / "mig_056_missing_indexes.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    cfg = _cfg()
+    command.upgrade(cfg, NEW_REV)
+    for index_name in EXPECTED_INDEXES:
+        _exec(db_path, f"DROP INDEX {index_name}")
+    # 版本退回 055，模拟「表已建、索引未建」的半应用状态。
+    _exec(db_path, "UPDATE alembic_version SET version_num = ?", (PREV_REV,))
+    assert not (EXPECTED_INDEXES & _indexes(db_path, RUNS))
+
+    command.upgrade(cfg, NEW_REV)
+    assert _indexes(db_path, RUNS) >= EXPECTED_INDEXES
+    assert _scalar(db_path, "SELECT version_num FROM alembic_version") == NEW_REV
 
 
 def test_migration_056_downgrade_skips_missing_table(tmp_path, monkeypatch):

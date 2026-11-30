@@ -837,7 +837,10 @@ class ConnectorService:
                 await db.flush()
                 run_id = int(run.id)
                 await db.commit()
-                return run_id
+            # 开始即清理一次：崩溃循环只写 running 行、从不收尾时，历史也不能
+            # 无限增长（每次 start 都插入一行）。终态收尾后还会再清理一次。
+            await self._prune_sync_runs(source_id, keep_run_id=run_id)
+            return run_id
         except Exception:
             logger.exception("[CONNECTOR] 写同步运行记录失败（开始） source=%s", source_id)
             return None
@@ -970,13 +973,17 @@ class ConnectorService:
                     skipped_reason="locked",
                 )
         _active_sources.add(source_id)
-        # 锁已成功持有才记运行历史；claim 之前/失败就返回的路径不产生行。
-        run_id = await self._record_run_start(
-            source_id,
-            trigger=trigger,
-            started=as_naive_utc(now) if now is not None else None,
-        )
+        run_id: int | None = None
         try:
+            # 锁已成功持有才记运行历史；claim 之前/失败就返回的路径不产生行。
+            # 必须在 try 内 await：CancelledError（BaseException）发生在写入
+            # 运行记录期间时也要走 finally，避免泄漏 _active_sources 与 DB
+            # 同步锁直到 TTL 过期。
+            run_id = await self._record_run_start(
+                source_id,
+                trigger=trigger,
+                started=as_naive_utc(now) if now is not None else None,
+            )
             outcome = await self._sync_source_locked(
                 source_id,
                 fetcher=fetcher,
