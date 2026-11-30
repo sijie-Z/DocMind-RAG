@@ -243,6 +243,45 @@ async def test_cross_org_group_id_is_404_for_all_methods(scim_api):
     assert await _member_ids(scim_api, int(foreign_id)) == [40]
 
 
+async def test_group_list_and_filters_are_tenant_scoped(scim_api):
+    """列表与过滤器都必须带组织边界，不能泄露外组织组（变异 M9 回归）。"""
+    foreign = await _create(
+        scim_api,
+        "Org2-Listed",
+        org=2,
+        externalId="ext-org2-listed",
+        members=[{"value": "40"}],
+    )
+    own = await _create(scim_api, "Org1-Own", externalId="ext-org1-own")
+
+    listing = await scim_api.client.get(GROUPS, headers=_auth(scim_api))
+    assert listing.status_code == 200
+    body = listing.json()
+    assert body["totalResults"] == 1
+    assert [item["id"] for item in body["Resources"]] == [own["id"]]
+    assert foreign["id"] not in {item["id"] for item in body["Resources"]}
+    assert "Org2-Listed" not in listing.text
+    assert "ext-org2-listed" not in listing.text
+
+    by_name = await scim_api.client.get(
+        GROUPS,
+        params={"filter": 'displayName eq "Org2-Listed"'},
+        headers=_auth(scim_api),
+    )
+    assert by_name.status_code == 200
+    assert by_name.json()["totalResults"] == 0
+    assert by_name.json()["Resources"] == []
+
+    by_external = await scim_api.client.get(
+        GROUPS,
+        params={"filter": 'externalId eq "ext-org2-listed"'},
+        headers=_auth(scim_api),
+    )
+    assert by_external.status_code == 200
+    assert by_external.json()["totalResults"] == 0
+    assert by_external.json()["Resources"] == []
+
+
 async def test_put_replaces_all_fields(scim_api):
     created = await _create(
         scim_api,
