@@ -263,6 +263,25 @@ async def test_membership_patch_add_and_remove_recomputes_roles(scim_api):
     assert (await _get_user(scim_api, 11)).role == "user"
 
 
+async def test_two_admin_same_request_demotion_leaves_exactly_one_admin(scim_api):
+    """同一次组变更试图降权两名管理员：保护逻辑必须留下恰好一名。"""
+    await _set_mapping(scim_api, 1, {"Staff": "user"})
+    await _create_group(scim_api, "Staff", members=[10, 12])
+
+    admins = [user_id for user_id in (10, 12) if await _is_admin(scim_api, user_id, 1)]
+    assert len(admins) == 1
+
+    sync_calls = [
+        call
+        for call in scim_api.audit.await_args_list
+        if call.kwargs["action"] == "scim_group_role_sync"
+    ]
+    detail = json.loads(sync_calls[-1].kwargs["detail"])
+    assert detail["affected"] == 2
+    assert detail["changed"] == 1
+    assert detail["skipped_last_admin"] == 1
+
+
 async def test_role_sync_audit_is_actor_scoped_and_secret_free(scim_api):
     await _set_mapping(scim_api, 1, {"Admins": "org_admin"})
     created = await _create_group(scim_api, "Admins", members=[11])

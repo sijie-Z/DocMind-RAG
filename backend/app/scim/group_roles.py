@@ -150,6 +150,13 @@ async def sync_roles_for_users(
         return result
     result.mapping_enabled = True
 
+    # 并发组变更按组织串行化：锁住 organizations 行直到本请求事务提交，
+    # 把「检查是否最后管理员 → 降权」串行化，避免两个并发请求各自看到
+    # 对方仍是管理员而双双降权。SQLite 会忽略 FOR UPDATE（测试仍走顺序语义）。
+    await db.execute(
+        select(Organization.id).where(Organization.id == organization.id).with_for_update()
+    )
+
     users = (await db.execute(select(User).where(User.id.in_(ids)))).scalars().all()
     groups_by_user = await _group_names_by_user(db, organization.id, ids)
 
