@@ -452,6 +452,44 @@ class ConnectorService:
             raise NotFoundError("数据源不存在")
         return source
 
+    async def list_runs(
+        self,
+        db: AsyncSession,
+        org_id: int,
+        source_id: str,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[list[KnowledgeSourceSyncRun], int]:
+        """组织内单数据源的同步运行历史（started_at DESC, id DESC 分页）。
+
+        先 ``get_source(org_id, source_id)``：跨组织/不存在统一 404，绝不因
+        source_id 猜中而泄露其它组织的运行记录。
+        """
+        await self.get_source(db, org_id, source_id)
+        page = max(1, int(page))
+        page_size = min(100, max(1, int(page_size)))
+        conditions = (
+            KnowledgeSourceSyncRun.source_id == source_id,
+            KnowledgeSourceSyncRun.organization_id == org_id,
+        )
+        total = (
+            await db.execute(select(func.count(KnowledgeSourceSyncRun.id)).where(*conditions))
+        ).scalar() or 0
+        rows = (
+            await db.execute(
+                select(KnowledgeSourceSyncRun)
+                .where(*conditions)
+                .order_by(
+                    KnowledgeSourceSyncRun.started_at.desc(),
+                    KnowledgeSourceSyncRun.id.desc(),
+                )
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        ).scalars()
+        return list(rows), int(total)
+
     async def _validate_knowledge_base(
         self, db: AsyncSession, org_id: int, knowledge_base_id: str
     ) -> None:
