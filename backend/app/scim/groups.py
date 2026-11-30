@@ -359,9 +359,13 @@ def parse_group_patch(body: Any) -> GroupPatchChanges:
         else:  # members
             if op in {_MEMBER_ADD, _MEMBER_REPLACE}:
                 member_ids = _validate_member_value(value, required=True)
-            else:  # remove
+                changes.member_ops.append((op, member_ids))
+            elif value is None:
+                # RFC 7644 §3.5.2.2：multivalued 属性 remove 未带值时移除全部值。
+                changes.member_ops.append((_MEMBER_REPLACE, []))
+            else:
                 member_ids = _validate_member_value(value, required=False)
-            changes.member_ops.append((op, member_ids))
+                changes.member_ops.append((_MEMBER_REMOVE, member_ids))
 
     return changes
 
