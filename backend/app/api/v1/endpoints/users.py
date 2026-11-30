@@ -233,23 +233,22 @@ async def update_user_admin(
         if user.is_superuser and not current_user.is_superuser:
             raise AuthorizationError("无权修改该用户")
 
+        # 批次二十六锁序：角色关联写入必须先于任何用户行赋值；否则 SQLAlchemy
+        # autoflush 会在 set_org_admin 的查询前先发 UPDATE users，与组同步/
+        # 组织转移的 成员→关联→用户 顺序相反。先做只读校验与关联变更，
+        # 所有 users 列赋值统一放到关联变更之后。
         if body.email is not None and body.email != user.email:
             duplicate = await db.execute(
                 select(User).where(User.email == body.email, User.id != user_id)
             )
             if duplicate.scalar_one_or_none():
                 raise ConflictError("邮箱已存在")
-            user.email = body.email
-        if body.nickname is not None:
-            user.full_name = body.nickname
-        if body.phone is not None:
-            user.phone = body.phone
-        if body.status is not None:
-            user.is_active = body.status != "inactive"
         if body.organization_ids and len(body.organization_ids) > 1:
             # T8：同创建路径——多值显式 400，不再静默取首。
             raise ValidationError("仅支持分配单一组织")
         old_org_id = user.organization_id
+        target_org_id = old_org_id
+        org_changed = False
         if body.organization_ids:
             org_id = body.organization_ids[0]
             # S3 安全加固：无组织用户不再兜底到 1 号组织，直接 403
@@ -257,22 +256,37 @@ async def update_user_admin(
                 current_user, db
             ):
                 raise AuthorizationError("无权将用户移动到该组织")
-            # 批次二十六锁序：先清旧组织 SCIM 组成员行，再改角色关联/用户行。
-            if old_org_id is not None and old_org_id != org_id:
+            target_org_id = org_id
+            org_changed = old_org_id is not None and old_org_id != org_id
+            if org_changed:
+                # SCIM 成员行 → 旧组织角色关联，均先于用户行。
                 await scim_groups.remove_user_from_org_groups(db, old_org_id, user_id)
-            user.organization_id = org_id
-            # W0-1：调离组织时撤销旧组织的 OrgAdmin 关联，避免遗留跨组织管理权。
-            if old_org_id is not None and old_org_id != org_id:
                 await permission_service.set_org_admin(db, user_id, old_org_id, False)
-                user.role = "user"
+        new_role: str | None = None
         if body.role is not None:
             new_role = "admin" if body.role == "admin" else "user"
             # W0-1：组织管理员权限落到 per-org 角色关联（唯一权威）；
             # users.role 仅作为展示标签保留。
-            if user.organization_id is not None:
+            if target_org_id is not None:
                 await permission_service.set_org_admin(
-                    db, user_id, user.organization_id, new_role == "admin"
+                    db, user_id, target_org_id, new_role == "admin"
                 )
+
+        # 关联变更完成后才写 users 行（autoflush 只会落在关联之后）。
+        if body.email is not None and body.email != user.email:
+            user.email = body.email
+        if body.nickname is not None:
+            user.full_name = body.nickname
+        if body.phone is not None:
+            user.phone = body.phone
+        if body.status is not None:
+            user.is_active = body.status != "inactive"
+        if body.organization_ids:
+            user.organization_id = target_org_id
+            # W0-1：调离组织时 users.role 展示标签同步降级。
+            if org_changed:
+                user.role = "user"
+        if new_role is not None:
             user.role = new_role
         if body.remark is not None:
             try:

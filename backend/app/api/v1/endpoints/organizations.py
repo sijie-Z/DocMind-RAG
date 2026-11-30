@@ -440,14 +440,14 @@ async def add_organization_member(
             raise AuthorizationError("无权将其他组织的用户加入本组织")
 
     old_org_id = user_obj.organization_id
-    # 批次二十六锁序：先清 SCIM 组成员行（成员），再改角色关联，最后改用户行，
-    # 与组→角色同步的 组织→成员→关联→用户 固定顺序一致，避免交叉死锁。
+    # 批次二十六锁序：SCIM 成员行 → 角色关联 → 用户行。必须在任何用户行赋值
+    # 之前完成 set_org_admin，否则 autoflush 会先发 UPDATE users，形成反向锁序。
     if old_org_id is not None and old_org_id != org_id:
         await scim_groups.remove_user_from_org_groups(db, old_org_id, user_id)
-    user_obj.organization_id = org_id
-    # W0-1：调离组织时撤销旧组织的 OrgAdmin 关联，避免遗留跨组织管理权。
-    if old_org_id is not None and old_org_id != org_id:
+        # W0-1：调离组织时撤销旧组织的 OrgAdmin 关联，避免遗留跨组织管理权。
         await permission_service.set_org_admin(db, user_id, old_org_id, False)
+    user_obj.organization_id = org_id
+    if old_org_id is not None and old_org_id != org_id:
         user_obj.role = "user"
     # A2 P0：成员表是 token 组织回退的权威依据——加入组织必须同步写入
     # user_organization 成员关系，否则成员被移出后旧 token 仍会被成员校验放行。
