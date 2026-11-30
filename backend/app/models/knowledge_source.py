@@ -44,7 +44,7 @@ ITEM_ACTIVE = "active"
 ITEM_NOT_FOUND = "not_found"
 ITEM_ERROR = "error"
 
-MAX_NORMALIZED_URL_LENGTH = 700
+MAX_NORMALIZED_URL_LENGTH = 2048
 
 
 class KnowledgeSource(Base):
@@ -101,6 +101,19 @@ class KnowledgeSource(Base):
         String(20), nullable=True, comment="最近同步状态：running/success/partial/failed"
     )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True, comment="最近错误摘要")
+    # 批次二十二：跨进程同步互斥。claim 用原子 UPDATE 写入 token/until；
+    # 进程崩溃来不及释放时，锁在 ``sync_lock_until`` 到期后可被重新领取。
+    sync_lock_token: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, comment="同步锁令牌（NULL=未锁定；原子 claim 写入）"
+    )
+    sync_lock_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="同步锁到期时间（naive UTC；过期可重新领取）",
+    )
+    last_sync_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, comment="最近一次同步开始时间（naive UTC）"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -169,6 +182,13 @@ class KnowledgeSourceItem(Base):
     )
     error: Mapped[str | None] = mapped_column(
         String(500), nullable=True, comment="最近错误（脱敏/有界）"
+    )
+    retry_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+        comment="连续失败次数（成功归零）",
     )
     last_fetched_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, comment="最近抓取时间"

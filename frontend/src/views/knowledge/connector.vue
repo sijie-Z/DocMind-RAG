@@ -89,17 +89,24 @@
             :autosize="{ minRows: 4, maxRows: 10 }"
             :placeholder="t('knowledgeSources.urlsPlaceholder')"
           />
-          <template #feedback>{{ t('knowledgeSources.urlsHint') }}</template>
+          <template #feedback>{{ t('knowledgeSources.urlsHint', { max: CONNECTOR_MAX_URL_LENGTH }) }}</template>
         </n-form-item>
         <div class="grid gap-4 md:grid-cols-2">
           <n-form-item :label="t('knowledgeSources.intervalMinutes')">
             <n-input-number
               v-model:value="form.intervalMinutes"
-              :min="15"
-              :max="10080"
+              :min="CONNECTOR_MIN_INTERVAL_MINUTES"
+              :max="CONNECTOR_MAX_INTERVAL_MINUTES"
               class="w-full"
             />
-            <template #feedback>{{ t('knowledgeSources.intervalHint') }}</template>
+            <template #feedback>
+              {{
+                t('knowledgeSources.intervalHint', {
+                  min: CONNECTOR_MIN_INTERVAL_MINUTES,
+                  max: CONNECTOR_MAX_INTERVAL_MINUTES
+                })
+              }}
+            </template>
           </n-form-item>
           <n-form-item :label="t('knowledgeSources.enabled')">
             <n-switch v-model:value="form.enabled" />
@@ -149,6 +156,14 @@ import {
   type KnowledgeSourceStatus
 } from '@/api/knowledgeSources'
 import { listKnowledgeBases, type KnowledgeBaseEntity } from '@/api/knowledgeBases'
+import {
+  CONNECTOR_MAX_INTERVAL_MINUTES,
+  CONNECTOR_MAX_URL_LENGTH,
+  CONNECTOR_MIN_INTERVAL_MINUTES,
+  findOverlongUrl,
+  formatConnectorTime,
+  parseUrlLines
+} from '@/utils/connectorForm'
 
 const { t } = useI18n()
 const message = useMessage()
@@ -190,7 +205,7 @@ const itemStatusType = (status: KnowledgeSourceItem['status']) => {
   return 'error'
 }
 
-const formatTime = (value: string | null) => (value ? new Date(value).toLocaleString() : '—')
+const formatTime = (value: string | null) => formatConnectorTime(value)
 
 const loadAll = async () => {
   loading.value = true
@@ -229,15 +244,16 @@ const openEdit = (source: KnowledgeSource) => {
   showForm.value = true
 }
 
-const parsedUrls = () =>
-  form.urlsText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
+const parsedUrls = () => parseUrlLines(form.urlsText)
 
 const save = async () => {
-  if (!form.name.trim() || !form.knowledgeBaseId || parsedUrls().length === 0) {
+  const urls = parsedUrls()
+  if (!form.name.trim() || !form.knowledgeBaseId || urls.length === 0) {
     message.warning(t('knowledgeSources.requiredHint'))
+    return
+  }
+  if (findOverlongUrl(urls)) {
+    message.warning(t('knowledgeSources.urlTooLong', { max: CONNECTOR_MAX_URL_LENGTH }))
     return
   }
   saving.value = true
@@ -245,7 +261,7 @@ const save = async () => {
     const payload = {
       name: form.name.trim(),
       knowledge_base_id: form.knowledgeBaseId,
-      urls: parsedUrls(),
+      urls,
       interval_minutes: form.intervalMinutes,
       enabled: form.enabled
     }
@@ -313,7 +329,14 @@ const renderItems = (source: KnowledgeSource) => {
             { default: () => t(`knowledgeSources.itemStatus.${item.status}`) }
           ),
           h('span', { class: 'break-all font-mono text-slate-700 dark:text-slate-200' }, item.normalized_url),
-          h('span', { class: 'text-slate-500 dark:text-slate-400' }, formatTime(item.last_fetched_at))
+          h('span', { class: 'text-slate-500 dark:text-slate-400' }, formatTime(item.last_fetched_at)),
+          item.retry_count > 0
+            ? h(
+                'span',
+                { class: 'text-amber-600 dark:text-amber-400' },
+                t('knowledgeSources.retryCount', { count: item.retry_count })
+              )
+            : null
         ]),
         item.error
           ? h('p', { class: 'mt-1 text-red-600 dark:text-red-400' }, item.error)
