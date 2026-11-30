@@ -82,7 +82,18 @@
             filterable
           />
         </n-form-item>
-        <n-form-item :label="t('knowledgeSources.urls')" required>
+        <n-form-item :label="t('knowledgeSources.type')" required>
+          <n-select
+            v-model:value="form.sourceType"
+            :options="sourceTypeOptions"
+            :disabled="!!editingId"
+            data-test="connector-source-type"
+          />
+          <template #feedback>
+            {{ editingId ? t('knowledgeSources.typeImmutableHint') : t('knowledgeSources.typeHint') }}
+          </template>
+        </n-form-item>
+        <n-form-item v-if="form.sourceType === 'url'" :label="t('knowledgeSources.urls')" required>
           <n-input
             v-model:value="form.urlsText"
             type="textarea"
@@ -90,6 +101,21 @@
             :placeholder="t('knowledgeSources.urlsPlaceholder')"
           />
           <template #feedback>{{ t('knowledgeSources.urlsHint', { max: CONNECTOR_MAX_URL_LENGTH }) }}</template>
+        </n-form-item>
+        <n-form-item v-else :label="t('knowledgeSources.sitemapUrl')" required>
+          <n-input
+            v-model:value="form.sitemapUrl"
+            :placeholder="t('knowledgeSources.sitemapUrlPlaceholder')"
+            data-test="connector-sitemap-url"
+          />
+          <template #feedback>
+            {{
+              t('knowledgeSources.sitemapHint', {
+                pages: CONNECTOR_SITEMAP_MAX_PAGES,
+                files: CONNECTOR_SITEMAP_MAX_FILES
+              })
+            }}
+          </template>
         </n-form-item>
         <div class="grid gap-4 md:grid-cols-2">
           <n-form-item :label="t('knowledgeSources.intervalMinutes')">
@@ -153,16 +179,20 @@ import {
   updateKnowledgeSource,
   type KnowledgeSource,
   type KnowledgeSourceItem,
-  type KnowledgeSourceStatus
+  type KnowledgeSourceStatus,
+  type KnowledgeSourceType
 } from '@/api/knowledgeSources'
 import { listKnowledgeBases, type KnowledgeBaseEntity } from '@/api/knowledgeBases'
 import {
   CONNECTOR_MAX_INTERVAL_MINUTES,
   CONNECTOR_MAX_URL_LENGTH,
   CONNECTOR_MIN_INTERVAL_MINUTES,
-  findOverlongUrl,
+  CONNECTOR_SITEMAP_MAX_FILES,
+  CONNECTOR_SITEMAP_MAX_PAGES,
   formatConnectorTime,
-  parseUrlLines
+  parseUrlLines,
+  validateConnectorForm,
+  type ConnectorFormError
 } from '@/utils/connectorForm'
 
 const { t } = useI18n()
@@ -179,7 +209,9 @@ const editingId = ref<string | null>(null)
 const form = reactive({
   name: '',
   knowledgeBaseId: null as string | null,
+  sourceType: 'url' as KnowledgeSourceType,
   urlsText: '',
+  sitemapUrl: '',
   intervalMinutes: 60,
   enabled: true
 })
@@ -187,6 +219,11 @@ const form = reactive({
 const knowledgeBaseOptions = computed(() =>
   knowledgeBases.value.map((kb) => ({ label: kb.name, value: kb.id }))
 )
+
+const sourceTypeOptions = computed(() => [
+  { label: t('knowledgeSources.typeValues.url'), value: 'url' },
+  { label: t('knowledgeSources.typeValues.sitemap'), value: 'sitemap' }
+])
 
 const statusType = (status: KnowledgeSourceStatus | null) => {
   if (status === 'success') return 'success'
@@ -228,7 +265,9 @@ const openCreate = () => {
   editingId.value = null
   form.name = ''
   form.knowledgeBaseId = knowledgeBases.value[0]?.id ?? null
+  form.sourceType = 'url'
   form.urlsText = ''
+  form.sitemapUrl = ''
   form.intervalMinutes = 60
   form.enabled = true
   showForm.value = true
@@ -238,7 +277,9 @@ const openEdit = (source: KnowledgeSource) => {
   editingId.value = source.id
   form.name = source.name
   form.knowledgeBaseId = source.knowledge_base_id
+  form.sourceType = source.source_type
   form.urlsText = source.urls.join('\n')
+  form.sitemapUrl = source.sitemap_url ?? ''
   form.intervalMinutes = source.interval_minutes
   form.enabled = source.enabled
   showForm.value = true
@@ -246,25 +287,45 @@ const openEdit = (source: KnowledgeSource) => {
 
 const parsedUrls = () => parseUrlLines(form.urlsText)
 
+const formErrorKey = (error: ConnectorFormError): string => {
+  if (error === 'urlTooLong') return 'knowledgeSources.urlTooLong'
+  if (error === 'sitemapInvalid') return 'knowledgeSources.sitemapInvalid'
+  return 'knowledgeSources.requiredHint'
+}
+
 const save = async () => {
   const urls = parsedUrls()
-  if (!form.name.trim() || !form.knowledgeBaseId || urls.length === 0) {
-    message.warning(t('knowledgeSources.requiredHint'))
-    return
-  }
-  if (findOverlongUrl(urls)) {
-    message.warning(t('knowledgeSources.urlTooLong', { max: CONNECTOR_MAX_URL_LENGTH }))
+  const validationError = validateConnectorForm({
+    name: form.name,
+    knowledgeBaseId: form.knowledgeBaseId,
+    sourceType: form.sourceType,
+    urls,
+    sitemapUrl: form.sitemapUrl
+  })
+  if (validationError) {
+    const key = formErrorKey(validationError)
+    message.warning(
+      validationError === 'urlTooLong' ? t(key, { max: CONNECTOR_MAX_URL_LENGTH }) : t(key)
+    )
     return
   }
   saving.value = true
   try {
-    const payload = {
+    const base = {
       name: form.name.trim(),
-      knowledge_base_id: form.knowledgeBaseId,
-      urls,
+      knowledge_base_id: form.knowledgeBaseId as string,
       interval_minutes: form.intervalMinutes,
       enabled: form.enabled
     }
+    const payload =
+      form.sourceType === 'sitemap'
+        ? {
+            ...base,
+            source_type: 'sitemap' as const,
+            sitemap_url: form.sitemapUrl.trim(),
+            urls: []
+          }
+        : { ...base, source_type: 'url' as const, urls }
     if (editingId.value) {
       await updateKnowledgeSource(editingId.value, payload)
       message.success(t('knowledgeSources.updateSuccess'))
@@ -354,15 +415,33 @@ const columns = computed<DataTableColumns<KnowledgeSource>>(() => [
   {
     title: t('knowledgeSources.name'),
     key: 'name',
-    minWidth: 160,
+    minWidth: 200,
     render: (source) =>
       h('div', [
-        h('p', { class: 'font-medium text-slate-900 dark:text-slate-100' }, source.name),
-        h(
-          'p',
-          { class: 'text-xs text-slate-500 dark:text-slate-400' },
-          t('knowledgeSources.urlCount', { count: source.urls.length })
-        )
+        h('div', { class: 'flex flex-wrap items-center gap-2' }, [
+          h(
+            NTag,
+            { size: 'small', type: source.source_type === 'sitemap' ? 'info' : 'default' },
+            { default: () => t(`knowledgeSources.typeValues.${source.source_type}`) }
+          ),
+          h('p', { class: 'font-medium text-slate-900 dark:text-slate-100' }, source.name)
+        ]),
+        source.source_type === 'sitemap'
+          ? h(
+              'p',
+              {
+                class: 'max-w-64 truncate text-xs text-slate-500 dark:text-slate-400',
+                title: source.sitemap_url ?? ''
+              },
+              `${source.sitemap_url ?? ''} · ${t('knowledgeSources.discoveredCount', {
+                count: source.item_count
+              })}`
+            )
+          : h(
+              'p',
+              { class: 'text-xs text-slate-500 dark:text-slate-400' },
+              t('knowledgeSources.urlCount', { count: source.urls.length })
+            )
       ])
   },
   {

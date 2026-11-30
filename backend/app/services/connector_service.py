@@ -499,6 +499,9 @@ class ConnectorService:
                 KnowledgeSourceItem(normalized_url=url, url_hash=url_hash(url), status=ITEM_ACTIVE)
                 for url in normalized
             ]
+        else:
+            # 显式置空：避免响应投影在新对象上触发异步懒加载（MissingGreenlet）。
+            source.items = []
         db.add(source)
         try:
             await db.commit()

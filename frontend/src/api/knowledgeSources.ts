@@ -10,6 +10,8 @@ import { apiUnwrap } from '@/utils/apiUnwrap'
  */
 export type KnowledgeSourceStatus = 'running' | 'success' | 'partial' | 'failed'
 export type KnowledgeSourceItemStatus = 'active' | 'not_found' | 'error'
+/** 批次二十三：url（手工 URL 列表）/ sitemap（发现全站页面）。创建后不可变。 */
+export type KnowledgeSourceType = 'url' | 'sitemap'
 
 export interface KnowledgeSourceItem {
   id: number
@@ -26,6 +28,8 @@ export interface KnowledgeSource {
   organization_id: number
   knowledge_base_id: string
   name: string
+  source_type: KnowledgeSourceType
+  sitemap_url: string | null
   urls: string[]
   interval_minutes: number
   enabled: boolean
@@ -51,6 +55,8 @@ export interface KnowledgeSourceList {
 export interface KnowledgeSourceCreatePayload {
   name: string
   knowledge_base_id: string
+  source_type?: KnowledgeSourceType
+  sitemap_url?: string | null
   urls: string[]
   interval_minutes: number
   enabled: boolean

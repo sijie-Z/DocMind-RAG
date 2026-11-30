@@ -3,9 +3,13 @@ import {
   CONNECTOR_MAX_INTERVAL_MINUTES,
   CONNECTOR_MAX_URL_LENGTH,
   CONNECTOR_MIN_INTERVAL_MINUTES,
+  CONNECTOR_SITEMAP_MAX_FILES,
+  CONNECTOR_SITEMAP_MAX_PAGES,
   findOverlongUrl,
   formatConnectorTime,
-  parseUrlLines
+  isValidConnectorUrl,
+  parseUrlLines,
+  validateConnectorForm
 } from '@/utils/connectorForm'
 
 describe('连接器表单常量（与后端默认值一致）', () => {
@@ -13,6 +17,11 @@ describe('连接器表单常量（与后端默认值一致）', () => {
     expect(CONNECTOR_MAX_URL_LENGTH).toBe(2048)
     expect(CONNECTOR_MIN_INTERVAL_MINUTES).toBe(15)
     expect(CONNECTOR_MAX_INTERVAL_MINUTES).toBe(10080)
+  })
+
+  it('sitemap 页面/文件上限与后端默认值一致', () => {
+    expect(CONNECTOR_SITEMAP_MAX_PAGES).toBe(200)
+    expect(CONNECTOR_SITEMAP_MAX_FILES).toBe(5)
   })
 })
 
@@ -37,6 +46,92 @@ describe('findOverlongUrl', () => {
     expect(findOverlongUrl([atLimit])).toBeNull()
     const over = `${atLimit}a`
     expect(findOverlongUrl(['https://ok.example.com/', over])).toBe(over)
+  })
+})
+
+describe('isValidConnectorUrl', () => {
+  it('只接受 http/https 绝对 URL', () => {
+    expect(isValidConnectorUrl('https://example.com/sitemap.xml')).toBe(true)
+    expect(isValidConnectorUrl('http://example.com/')).toBe(true)
+    expect(isValidConnectorUrl('ftp://example.com/')).toBe(false)
+    expect(isValidConnectorUrl('javascript:alert(1)')).toBe(false)
+    expect(isValidConnectorUrl('not-a-url')).toBe(false)
+    expect(isValidConnectorUrl('')).toBe(false)
+  })
+})
+
+describe('validateConnectorForm', () => {
+  const base = { name: 'Site', knowledgeBaseId: 'kb-1', urls: [], sitemapUrl: '' }
+
+  it('sitemap 模式要求入口必填且合法', () => {
+    expect(validateConnectorForm({ ...base, sourceType: 'sitemap' })).toBe('required')
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'sitemap',
+        sitemapUrl: '   '
+      })
+    ).toBe('required')
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'sitemap',
+        sitemapUrl: 'ftp://example.com/sitemap.xml'
+      })
+    ).toBe('sitemapInvalid')
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'sitemap',
+        sitemapUrl: 'https://example.com/sitemap.xml'
+      })
+    ).toBeNull()
+  })
+
+  it('sitemap 入口同样受 2048 长度上限约束', () => {
+    const over = `https://example.com/${'a'.repeat(CONNECTOR_MAX_URL_LENGTH)}`
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'sitemap',
+        sitemapUrl: over
+      })
+    ).toBe('urlTooLong')
+  })
+
+  it('url 模式忽略 sitemap 输入，要求至少一条 URL', () => {
+    expect(validateConnectorForm({ ...base, sourceType: 'url' })).toBe('required')
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'url',
+        sitemapUrl: 'https://example.com/sitemap.xml',
+        urls: ['https://example.com/page']
+      })
+    ).toBeNull()
+  })
+
+  it('名称/知识库缺失一律 required（两种类型）', () => {
+    for (const sourceType of ['url', 'sitemap'] as const) {
+      expect(
+        validateConnectorForm({
+          ...base,
+          name: ' ',
+          sourceType,
+          sitemapUrl: 'https://example.com/sitemap.xml',
+          urls: ['https://example.com/page']
+        })
+      ).toBe('required')
+      expect(
+        validateConnectorForm({
+          ...base,
+          knowledgeBaseId: null,
+          sourceType,
+          sitemapUrl: 'https://example.com/sitemap.xml',
+          urls: ['https://example.com/page']
+        })
+      ).toBe('required')
+    }
   })
 })
 
