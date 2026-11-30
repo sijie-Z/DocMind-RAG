@@ -271,6 +271,9 @@ class BaseAppSettings(BaseSettings):
     CONNECTOR_MAX_INTERVAL_MINUTES: int = 10080
     # 同步锁 TTL（秒）：一次 claim 的租约；进程崩溃后到达该时间即可被重新领取。
     CONNECTOR_SYNC_LOCK_SECONDS: int = 300
+    # 每源保留的同步运行历史条数（批次二十四）：终态写入后删除超出该值的
+    # 最旧行（产品内数据清理，不是文件删除）。<=0 由服务层按 1 兜底。
+    CONNECTOR_SYNC_RUN_RETENTION: int = 50
     # 单次抓取的响应体字节上限（流式读取，超限立即中止）。
     CONNECTOR_MAX_BYTES: int = 2_000_000
     # 单次抓取超时（秒）——连接/读取/写入/池等待统一上限。

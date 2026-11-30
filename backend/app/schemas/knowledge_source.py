@@ -98,3 +98,28 @@ class KnowledgeSourceRunNowResponse(BaseModel):
     accepted: bool
     source_id: str
     status: str
+
+
+class KnowledgeSourceRunResponse(BaseModel):
+    """一次同步运行的历史快照（批次二十四；只读、不含 URL/正文）。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    trigger: str
+    status: str
+    started_at: datetime
+    finished_at: datetime | None = None
+    ok: int = 0
+    unchanged: int = 0
+    failed: int = 0
+    pruned: int = 0
+    error_code: str | None = None
+    error_summary: str | None = None
+
+
+class KnowledgeSourceRunListResponse(BaseModel):
+    data: list[KnowledgeSourceRunResponse]
+    total: int
+    page: int
+    page_size: int

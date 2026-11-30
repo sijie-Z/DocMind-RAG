@@ -1189,7 +1189,28 @@ export default {
     runAccepted: 'Sync triggered',
     runFailed: 'Failed to trigger sync',
     paused: 'Automatic sync paused',
-    resumed: 'Automatic sync resumed'
+    resumed: 'Automatic sync resumed',
+    history: 'Sync history',
+    historyTitle: 'Sync history: {name}',
+    historyEmpty: 'No sync runs yet',
+    historyEmptyDesc: 'Every sync (including skipped and interrupted runs) is recorded here.',
+    historyLoadFailed: 'Failed to load sync history',
+    historyRetry: 'Retry',
+    historyStartedAt: 'Started',
+    historyFinishedAt: 'Finished',
+    historyTrigger: 'Trigger',
+    historyStatus: 'Status',
+    historyCounts: 'OK / unchanged / failed / pruned',
+    historyErrorCode: 'Error code',
+    historyTotal: '{total} record(s)',
+    triggerValues: { scheduled: 'Scheduled', manual: 'Manual' },
+    runStatusValues: {
+      running: 'Running',
+      success: 'Success',
+      partial: 'Partial failure',
+      failed: 'Failed',
+      skipped: 'Skipped'
+    }
   },
   menu: {
     groupWorkspace: 'Workspace',
