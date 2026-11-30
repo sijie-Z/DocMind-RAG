@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.scim import group_roles as scim_group_roles
 from app.scim import groups as scim_groups
 from app.scim import service as scim_users
 from app.scim.errors import ScimAPIError, scim_json_response
@@ -159,6 +160,25 @@ async def _audit_group(
         )
     except Exception as exc:  # noqa: BLE001 - 审计失败不改变已提交的供应结果
         logger.warning("scim_audit_failed action=%s error=%s", action, type(exc).__name__)
+
+
+def _sync_audit_detail(sync: scim_group_roles.RoleSyncResult) -> dict[str, int]:
+    return {
+        "affected": sync.affected,
+        "changed": sync.changed,
+        "skipped": sync.skipped,
+        "skipped_owner": sync.skipped_owner,
+        "skipped_last_admin": sync.skipped_last_admin,
+        "skipped_superuser": sync.skipped_superuser,
+    }
+
+
+async def _audit_role_sync(
+    identity: ScimIdentity, group_id: int, sync: scim_group_roles.RoleSyncResult
+) -> None:
+    # 映射未启用/无受影响用户时不产生噪声审计。
+    if sync.mapping_enabled and sync.affected:
+        await _audit_group(identity, "scim_group_role_sync", group_id, _sync_audit_detail(sync))
 
 
 @router.get("/ServiceProviderConfig")
@@ -434,6 +454,10 @@ async def create_group(
         group_id = group.id
         members = await scim_groups.get_member_users(db, group_id)
         resource = scim_groups.group_resource(group, members, str(request.base_url))
+        mapping = await scim_group_roles.load_group_role_mapping(db, organization.id)
+        sync = await scim_group_roles.sync_roles_for_users(
+            db, organization, member_ids, mapping
+        )
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
@@ -445,6 +469,7 @@ async def create_group(
     await _audit_group(
         identity, "scim_group_create", group_id, {"member_count": len(member_ids)}
     )
+    await _audit_role_sync(identity, group_id, sync)
     return scim_json_response(resource, status_code=201)
 
 
@@ -483,7 +508,7 @@ async def put_group(
     before_display = group.display_name
     before_external = group.external_id
     try:
-        group, _old_member_ids, new_member_ids = await scim_groups.replace_group(
+        group, old_member_ids, new_member_ids = await scim_groups.replace_group(
             db, organization, group, payload
         )
         group_id_value = group.id
@@ -491,6 +516,11 @@ async def put_group(
         resource = scim_groups.group_resource(group, members, str(request.base_url))
         display_changed = group.display_name != before_display
         external_changed = group.external_id != before_external
+        affected = sorted(set(old_member_ids) | set(new_member_ids))
+        mapping = await scim_group_roles.load_group_role_mapping(db, organization.id)
+        sync = await scim_group_roles.sync_roles_for_users(
+            db, organization, affected, mapping
+        )
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
@@ -509,6 +539,7 @@ async def put_group(
             "external_id_changed": external_changed,
         },
     )
+    await _audit_role_sync(identity, group_id_value, sync)
     return scim_json_response(resource)
 
 
@@ -529,7 +560,7 @@ async def patch_group(
     before_display = group.display_name
     before_external = group.external_id
     try:
-        group, _old_member_ids, new_member_ids = await scim_groups.apply_group_patch(
+        group, old_member_ids, new_member_ids = await scim_groups.apply_group_patch(
             db, organization, group, changes
         )
         group_id_value = group.id
@@ -537,6 +568,11 @@ async def patch_group(
         resource = scim_groups.group_resource(group, members, str(request.base_url))
         display_changed = group.display_name != before_display
         external_changed = group.external_id != before_external
+        affected = sorted(set(old_member_ids) | set(new_member_ids))
+        mapping = await scim_group_roles.load_group_role_mapping(db, organization.id)
+        sync = await scim_group_roles.sync_roles_for_users(
+            db, organization, affected, mapping
+        )
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
@@ -555,6 +591,7 @@ async def patch_group(
             "external_id_changed": external_changed,
         },
     )
+    await _audit_role_sync(identity, group_id_value, sync)
     return scim_json_response(resource)
 
 
@@ -569,10 +606,14 @@ async def delete_group(
     )
     if group is None:
         raise ScimAPIError(404, "Group 不存在")
-    await _organization_or_401(db, identity)
+    organization = await _organization_or_401(db, identity)
     group_id_value = group.id
     try:
         member_ids = await scim_groups.delete_group(db, group)
+        mapping = await scim_group_roles.load_group_role_mapping(db, organization.id)
+        sync = await scim_group_roles.sync_roles_for_users(
+            db, organization, member_ids, mapping
+        )
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
@@ -584,4 +625,5 @@ async def delete_group(
     await _audit_group(
         identity, "scim_group_delete", group_id_value, {"member_count": len(member_ids)}
     )
+    await _audit_role_sync(identity, group_id_value, sync)
     return Response(status_code=204, media_type="application/scim+json")
