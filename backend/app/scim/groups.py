@@ -59,8 +59,10 @@ def normalize_display_name(raw: Any) -> str:
     display_name = raw.strip()
     if not display_name:
         raise invalid_value("displayName 必须是非空字符串")
-    if len(display_name) > 255:
-        raise invalid_value("displayName 不能超过 255 字符")
+    # 与 SSO group_role_mapping 的键上限（sso_service.ROLE_GROUP_MAX_LENGTH=128）
+    # 对齐：更长的组名永远无法命中映射，必须在协议层拒绝。
+    if len(display_name) > 128:
+        raise invalid_value("displayName 不能超过 128 字符")
     return display_name
 
 

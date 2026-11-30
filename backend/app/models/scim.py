@@ -150,7 +150,9 @@ class OrganizationScimGroup(Base):
         comment="所属组织（SCIM 的租户边界）",
     )
     display_name: Mapped[str] = mapped_column(
-        String(255), nullable=False, comment="组名（SSO group_role_mapping 的键）"
+        String(255),
+        nullable=False,
+        comment="组名（SSO group_role_mapping 的键；SCIM 校验上限 128）",
     )
     external_id: Mapped[str | None] = mapped_column(
         String(255), nullable=True, comment="IdP 侧稳定标识（组织内唯一）"

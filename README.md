@@ -88,7 +88,7 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 
 `core_tools.py` 11 个 + `tools/` 21 个，默认注入 10 个；口径见 `docs/METRICS.md`。兼容口径：`disabled_tools` 中的旧工具名按**能力粒度**生效（如 `calculate` 只禁用 `utility` 的 calculate operation），写规范名则禁用整个工具。
 
-**企业身份（SSO / SCIM）**：SSO 走 `/api/v1/auth/sso/*`（OIDC BFF，JIT 只接受显式域名白名单）。SCIM 2.0 在应用根提供 `/scim/v2/ServiceProviderConfig`、`/scim/v2/Users` 与 `/scim/v2/Groups`（`GET` 列表/单个、`POST`、`PUT`、`PATCH`、`DELETE`；Users 的 `DELETE` 是**软禁用**，不删除用户/文档/会话），令牌由组织管理员在 `/api/v1/organizations/{id}/scim/tokens` 生成/列表/撤销，明文只展示一次。令牌即组织边界：跨组织 id/userName/displayName/externalId 一律 404/409，组成员只能是令牌组织内的用户；owner、平台超管与最后一名 active 组织管理员不可被禁用或降权；禁用后登录与刷新由既有 `is_active` 校验立即拒绝。Groups 复用 SSO 的 `group_role_mapping`：映射存在时按用户所有 SCIM 组中的最高角色同步、未命中降为 `user`，映射不存在/为空时**只同步成员关系、不改角色**；组改名/成员变化/删除后重算受影响用户。角色写入只走 `permission_service.set_org_admin`，`users.role` 仅作展示标签，绝不写 `is_superuser`。
+**企业身份（SSO / SCIM）**：SSO 走 `/api/v1/auth/sso/*`（OIDC BFF，JIT 只接受显式域名白名单）。SCIM 2.0 在应用根提供 `/scim/v2/ServiceProviderConfig`、`/scim/v2/Users` 与 `/scim/v2/Groups`（`GET` 列表/单个、`POST`、`PUT`、`PATCH`、`DELETE`；Users 的 `DELETE` 是**软禁用**，不删除用户/文档/会话），令牌由组织管理员在 `/api/v1/organizations/{id}/scim/tokens` 生成/列表/撤销，明文只展示一次。令牌即组织边界：跨组织 id/userName/displayName/externalId 一律 404/409，组成员只能是令牌组织内的用户；owner、平台超管与最后一名 active 组织管理员不可被禁用或降权；禁用后登录与刷新由既有 `is_active` 校验立即拒绝。Groups 组名 `displayName` 上限 128 字符（与 SSO 映射键上限一致）。Groups 复用 SSO 的 `group_role_mapping`：映射存在时按用户所有 SCIM 组中的最高角色同步、未命中降为 `user`，映射不存在/为空时**只同步成员关系、不改角色**；组改名/成员变化/删除后重算受影响用户。角色写入只走 `permission_service.set_org_admin`，`users.role` 仅作展示标签，绝不写 `is_superuser`。
 
 | 类别 | 工具 | 说明 |
 |------|------|------|

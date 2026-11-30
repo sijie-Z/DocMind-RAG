@@ -44,6 +44,7 @@ async def test_create_requires_non_blank_bounded_display_name(scim_api):
         {},
         {"displayName": ""},
         {"displayName": "   "},
+        {"displayName": "x" * 129},
         {"displayName": "x" * 256},
         {"displayName": 123},
         {"displayName": None},
@@ -51,6 +52,27 @@ async def test_create_requires_non_blank_bounded_display_name(scim_api):
         response = await scim_api.client.post(GROUPS, json=payload, headers=_auth(scim_api))
         assert response.status_code == 400, (payload, response.text)
         assert response.json()["scimType"] == "invalidValue"
+
+
+async def test_display_name_boundary_matches_sso_mapping_key(scim_api):
+    """128 = sso_service 映射键上限，必须可用；129 永远无法映射，必须拒绝。"""
+    boundary = "x" * 128
+    created = await _create(scim_api, boundary)
+    assert created["displayName"] == boundary
+
+    too_long = await scim_api.client.post(
+        GROUPS, json={"displayName": "x" * 129}, headers=_auth(scim_api)
+    )
+    assert too_long.status_code == 400
+    assert too_long.json()["scimType"] == "invalidValue"
+
+    patched = await scim_api.client.patch(
+        f"{GROUPS}/{created['id']}",
+        json={"Operations": [{"op": "replace", "path": "displayName", "value": "x" * 129}]},
+        headers=_auth(scim_api),
+    )
+    assert patched.status_code == 400
+    assert patched.json()["scimType"] == "invalidValue"
 
 
 async def test_patch_cross_org_member_is_rejected_without_partial_write(scim_api):
