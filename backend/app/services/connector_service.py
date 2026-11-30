@@ -56,6 +56,9 @@ from app.models.knowledge_source import (
     SOURCE_PARTIAL,
     SOURCE_RUNNING,
     SOURCE_SUCCESS,
+    SOURCE_TYPE_SITEMAP,
+    SOURCE_TYPE_URL,
+    SOURCE_TYPES,
     KnowledgeSource,
     KnowledgeSourceItem,
 )
@@ -66,9 +69,12 @@ from app.services.connector_fetch import (
     ConnectorFetcher,
     ConnectorFetchError,
     FetchResult,
+    RawFetcher,
     build_default_fetcher,
+    build_default_sitemap_fetcher,
     parse_connector_url,
 )
+from app.services.connector_sitemap import discover_sitemap
 from app.services.knowledge_base_service import knowledge_base_service
 from app.services.scheduler.schedule import as_naive_utc
 
@@ -222,6 +228,7 @@ class SyncOutcome:
     ok: int = 0
     unchanged: int = 0
     failed: int = 0
+    pruned: int = 0
     skipped_reason: str | None = None
     errors: list[str] = field(default_factory=list)
 
@@ -236,6 +243,8 @@ class _SourceSnapshot:
     created_by: int
     interval_minutes: int
     enabled: bool
+    source_type: str = SOURCE_TYPE_URL
+    sitemap_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -276,6 +285,22 @@ class _ItemOutcome:
     clear_cursor: bool = False
 
 
+@dataclass(frozen=True)
+class _ReconcileResult:
+    """sitemap 发现成功后的对账结果（短事务产物）。"""
+
+    snapshots: list[_ItemSnapshot] = field(default_factory=list)
+    pruned: int = 0
+    skipped_reason: str | None = None
+    error_code: str | None = None
+
+
+# item.error 的稳定值：条目不在最近一次成功的 sitemap 发现集中（下线但保留游标）。
+ITEM_ERROR_NOT_IN_SITEMAP = "not_in_sitemap"
+# update_source 的「未提供」哨兵：None 是显式 null（sitemap 源不合法），二者必须区分。
+_UNSET = object()
+
+
 def _validate_interval(interval_minutes: int) -> None:
     minimum = max(1, int(settings.CONNECTOR_MIN_INTERVAL_MINUTES))
     if interval_minutes < minimum:
@@ -309,6 +334,27 @@ def normalize_source_urls(raw_urls: list[str]) -> list[str]:
     if len(normalized) > maximum:
         raise ValidationError(f"URL 数量超过上限 {maximum}")
     return normalized
+
+
+def normalize_sitemap_url(raw: str | None) -> str:
+    """校验并归一化 sitemap 入口 URL；任何失败都 422 且不回显原始 URL。"""
+    max_length = _max_url_length()
+    if not isinstance(raw, str) or not raw.strip():
+        raise UnprocessableEntityError("sitemap 数据源必须提供 sitemap URL")
+    if len(raw.strip()) > max_length:
+        raise UnprocessableEntityError(f"sitemap URL 不能超过 {max_length} 个字符")
+    try:
+        parsed = parse_connector_url(
+            raw, allow_localhost=bool(settings.CONNECTOR_ALLOW_LOCALHOST)
+        )
+    except ConnectorFetchError as exc:
+        # 不回显原始 URL（可能含敏感 query）；只带稳定错误码与有界文案。
+        raise UnprocessableEntityError(
+            f"sitemap URL 不合法：{exc.code}（{exc.message}）"
+        ) from exc
+    if len(parsed.normalized) > max_length:
+        raise UnprocessableEntityError(f"sitemap URL 不能超过 {max_length} 个字符")
+    return parsed.normalized
 
 
 def _filename_from_url(url: str, *, fallback: str) -> str:
@@ -390,6 +436,8 @@ class ConnectorService:
         interval_minutes: int,
         enabled: bool,
         created_by: int,
+        source_type: str = SOURCE_TYPE_URL,
+        sitemap_url: str | None = None,
     ) -> KnowledgeSource:
         await self._validate_knowledge_base(db, org_id, knowledge_base_id)
         # 配额是 check-then-insert：MySQL 下必须用组织行锁把同一组织的并发创建
@@ -419,23 +467,38 @@ class ConnectorService:
         clean_name = name.strip() if isinstance(name, str) else ""
         if not clean_name:
             raise ValidationError("数据源名称不能为空")
-        normalized = normalize_source_urls(urls)
+        if source_type not in SOURCE_TYPES:
+            raise UnprocessableEntityError("数据源类型不合法")
+        normalized: list[str] = []
+        normalized_sitemap: str | None = None
+        if source_type == SOURCE_TYPE_SITEMAP:
+            # 互斥：sitemap 源的条目全部来自发现，urls 必须为空数组。
+            if urls:
+                raise UnprocessableEntityError("sitemap 数据源不能配置 URL 列表")
+            normalized_sitemap = normalize_sitemap_url(sitemap_url)
+        else:
+            if sitemap_url is not None:
+                raise UnprocessableEntityError("URL 数据源不支持 sitemap_url")
+            normalized = normalize_source_urls(urls)
         now = utcnow()
         source = KnowledgeSource(
             id=str(uuid.uuid4()),
             organization_id=org_id,
             knowledge_base_id=knowledge_base_id,
             name=clean_name,
+            source_type=source_type,
+            sitemap_url=normalized_sitemap,
             urls=normalized,
             interval_minutes=int(interval_minutes),
             enabled=bool(enabled),
             created_by=created_by,
             next_sync_at=now + timedelta(minutes=interval_minutes) if enabled else None,
         )
-        source.items = [
-            KnowledgeSourceItem(normalized_url=url, url_hash=url_hash(url), status=ITEM_ACTIVE)
-            for url in normalized
-        ]
+        if source_type == SOURCE_TYPE_URL:
+            source.items = [
+                KnowledgeSourceItem(normalized_url=url, url_hash=url_hash(url), status=ITEM_ACTIVE)
+                for url in normalized
+            ]
         db.add(source)
         try:
             await db.commit()
@@ -455,8 +518,24 @@ class ConnectorService:
         urls: list[str] | None = None,
         interval_minutes: int | None = None,
         enabled: bool | None = None,
+        source_type: str | None = None,
+        sitemap_url: str | None | object = _UNSET,
     ) -> KnowledgeSource:
         source = await self.get_source(db, org_id, source_id)
+        current_type = source.source_type or SOURCE_TYPE_URL
+        if source_type is not None and source_type != current_type:
+            raise UnprocessableEntityError("数据源类型创建后不可修改")
+        is_sitemap = current_type == SOURCE_TYPE_SITEMAP
+        if is_sitemap:
+            if urls is not None:
+                # sitemap 源的条目全部来自发现：禁止手工 URL 列表（含空列表写入）。
+                raise UnprocessableEntityError("sitemap 数据源不支持 URL 列表")
+            if sitemap_url is not _UNSET:
+                if sitemap_url is None:
+                    raise UnprocessableEntityError("sitemap URL 不能为空")
+                source.sitemap_url = normalize_sitemap_url(str(sitemap_url))
+        elif sitemap_url is not _UNSET:
+            raise UnprocessableEntityError("URL 数据源不支持 sitemap_url")
         kb_changed = knowledge_base_id is not None and knowledge_base_id != source.knowledge_base_id
         if knowledge_base_id is not None:
             await self._validate_knowledge_base(db, org_id, knowledge_base_id)
@@ -603,6 +682,7 @@ class ConnectorService:
         source_id: str,
         *,
         fetcher: ConnectorFetcher | None = None,
+        sitemap_fetcher: RawFetcher | None = None,
         uploader: Uploader | None = None,
         processor: Processor | None = None,
         now: datetime | None = None,
@@ -636,6 +716,7 @@ class ConnectorService:
             return await self._sync_source_locked(
                 source_id,
                 fetcher=fetcher,
+                sitemap_fetcher=sitemap_fetcher,
                 uploader=uploader,
                 processor=processor,
                 now=now,
@@ -682,6 +763,7 @@ class ConnectorService:
         source_id: str,
         *,
         fetcher: ConnectorFetcher | None,
+        sitemap_fetcher: RawFetcher | None,
         uploader: Uploader | None,
         processor: Processor | None,
         now: datetime | None,
@@ -757,6 +839,8 @@ class ConnectorService:
                 created_by=source.created_by,
                 interval_minutes=source.interval_minutes,
                 enabled=source.enabled,
+                source_type=source.source_type or SOURCE_TYPE_URL,
+                sitemap_url=source.sitemap_url,
             )
             if not status_already_running:
                 source.last_status = SOURCE_RUNNING
@@ -764,12 +848,72 @@ class ConnectorService:
             await db.commit()
         # 连接已归还：下面的 DNS/网络/抽取/对象上传期间不持有 DB 会话。
 
+        # 阶段 1.5：sitemap 源发现与对账（发现/解析期间同样不持有 DB 会话）。
+        # 只有**完全成功**的发现才会插入/裁剪 item；任何失败都不动 item。
+        effective_snapshots = snapshots
+        pruned = 0
+        if source_snapshot.source_type == SOURCE_TYPE_SITEMAP:
+            raw_fetcher = sitemap_fetcher or build_default_sitemap_fetcher()
+            try:
+                discovery = await discover_sitemap(
+                    source_snapshot.sitemap_url or "", fetcher=raw_fetcher
+                )
+            except ConnectorFetchError as exc:
+                return await self._finish_sitemap_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code=exc.code,
+                    error_text=exc.message,
+                )
+            except Exception as exc:  # 未预期异常同样按发现失败处理（不裁剪）
+                logger.warning(
+                    "[CONNECTOR] sitemap 发现异常 source=%s: %s",
+                    source_id,
+                    type(exc).__name__,
+                )
+                return await self._finish_sitemap_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code="sitemap_error",
+                    error_text="sitemap 发现异常中止",
+                )
+            reconcile = await self._reconcile_sitemap_items(
+                source_id,
+                lock_token,
+                discovery.urls,
+                expected_sitemap_url=source_snapshot.sitemap_url,
+            )
+            if reconcile.skipped_reason is not None:
+                return SyncOutcome(
+                    source_id=source_id,
+                    status="skipped",
+                    skipped_reason=reconcile.skipped_reason,
+                )
+            if reconcile.error_code is not None:
+                return await self._finish_sitemap_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code=reconcile.error_code,
+                    error_text="sitemap 对账冲突（并发更新），本轮未应用",
+                )
+            effective_snapshots = reconcile.snapshots
+            pruned = reconcile.pruned
+
         # 阶段 2：逐 URL 抓取与预处理（无 DB 会话）；按 TTL/3 续租避免长跑丢锁。
         outcomes: dict[int, _ItemOutcome] = {}
         ttl_seconds = _lock_ttl_seconds()
         renew_every_seconds = max(1.0, ttl_seconds / 3)
         last_renewed_at = as_naive_utc(started) or utcnow()
-        for snapshot in snapshots:
+        for snapshot in effective_snapshots:
             if (utcnow() - last_renewed_at).total_seconds() >= renew_every_seconds:
                 renewed = await renew_source_lock(source_id, lock_token, ttl_seconds=ttl_seconds)
                 if not renewed:
@@ -896,7 +1040,7 @@ class ConnectorService:
                     .all()
                 )
             }
-            for snapshot in snapshots:
+            for snapshot in effective_snapshots:
                 item = current_items.get(snapshot.id)
                 outcome = outcomes.get(snapshot.id)
                 if item is None or outcome is None:
@@ -966,6 +1110,7 @@ class ConnectorService:
             ok=ok,
             unchanged=unchanged,
             failed=failed,
+            pruned=pruned,
             errors=errors,
         )
         # 审计只记计数/状态，不含 URL/正文。
@@ -975,10 +1120,198 @@ class ConnectorService:
             target_type="knowledge_source",
             target_id=source_id,
             detail=(
-                f"连接器同步 {outcome_summary.status}: 成功 {ok}（未变化 {unchanged}），失败 {failed}"
+                f"连接器同步 {outcome_summary.status}: 成功 {ok}（未变化 {unchanged}），"
+                f"失败 {failed}，下线 {pruned}"
             ),
         )
         return outcome_summary
+
+    async def _finish_sitemap_discovery_failure(
+        self,
+        source_id: str,
+        lock_token: str,
+        *,
+        started: datetime,
+        advance_schedule: bool,
+        creator_id: int,
+        error_code: str,
+        error_text: str,
+    ) -> SyncOutcome:
+        """发现失败：只写 source 的失败终态，绝不插入/裁剪任何 item。"""
+        skipped_reason = "discovery_failed"
+        async with AsyncSessionLocal() as db:
+            source = (
+                await db.execute(
+                    select(KnowledgeSource).where(KnowledgeSource.id == source_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if source is None:
+                return SyncOutcome(
+                    source_id=source_id, status="skipped", skipped_reason="not_found"
+                )
+            if source.sync_lock_token != lock_token:
+                return SyncOutcome(
+                    source_id=source_id, status="skipped", skipped_reason="lock_lost"
+                )
+            creator_active = (
+                await db.execute(select(User.is_active).where(User.id == source.created_by))
+            ).scalar_one_or_none()
+            if creator_active is not True:
+                source.enabled = False
+                source.next_sync_at = None
+                source.last_status = SOURCE_FAILED
+                source.last_error = "创建者已停用，自动同步已停止"
+                await db.commit()
+                return SyncOutcome(
+                    source_id=source_id, status="skipped", skipped_reason="creator_inactive"
+                )
+            if not source.enabled:
+                source.last_status = SOURCE_FAILED
+                source.last_error = "数据源已暂停，本次同步跳过"
+                await db.commit()
+                return SyncOutcome(source_id=source_id, status="skipped", skipped_reason="disabled")
+            finished = utcnow()
+            source.last_synced_at = finished
+            source.last_status = SOURCE_FAILED
+            source.last_error = (
+                f"sitemap_discovery_failed: {error_code}: {error_text}"
+            )[:2000]
+            if advance_schedule:
+                source.next_sync_at = finished + timedelta(minutes=source.interval_minutes)
+            await db.commit()
+
+        await audit_service.log_activity(
+            user_id=creator_id,
+            action="connector_sync",
+            target_type="knowledge_source",
+            target_id=source_id,
+            detail=f"连接器同步 failed: sitemap 发现失败（{error_code}），条目未变更",
+        )
+        return SyncOutcome(
+            source_id=source_id,
+            status=SOURCE_FAILED,
+            skipped_reason=skipped_reason,
+            errors=[error_code],
+        )
+
+    async def _reconcile_sitemap_items(
+        self,
+        source_id: str,
+        lock_token: str,
+        urls: list[str],
+        *,
+        expected_sitemap_url: str | None,
+    ) -> _ReconcileResult:
+        """发现成功后用短事务对账 item。
+
+        - 行锁内重查 ``sync_lock_token``（以及类型/sitemap URL 未被并发改写）；
+        - 不在发现集中的条目 → ``not_found`` + ``not_in_sitemap`` + retry_count=0，
+          **保留** document_id / etag / last_modified / content_sha256；
+        - 新 URL 插入 item；唯一键冲突（并发更新）回滚后整套重试一次。
+        """
+        for attempt in (1, 2):
+            async with AsyncSessionLocal() as db:
+                try:
+                    source = (
+                        await db.execute(
+                            select(KnowledgeSource)
+                            .where(KnowledgeSource.id == source_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if source is None:
+                        return _ReconcileResult(skipped_reason="not_found")
+                    if source.sync_lock_token != lock_token:
+                        return _ReconcileResult(skipped_reason="lock_lost")
+                    if not source.enabled:
+                        source.last_status = SOURCE_FAILED
+                        source.last_error = "数据源已暂停，本次同步跳过"
+                        await db.commit()
+                        return _ReconcileResult(skipped_reason="disabled")
+                    creator_active = (
+                        await db.execute(
+                            select(User.is_active).where(User.id == source.created_by)
+                        )
+                    ).scalar_one_or_none()
+                    if creator_active is not True:
+                        source.enabled = False
+                        source.next_sync_at = None
+                        source.last_status = SOURCE_FAILED
+                        source.last_error = "创建者已停用，自动同步已停止"
+                        await db.commit()
+                        return _ReconcileResult(skipped_reason="creator_inactive")
+                    if (
+                        (source.source_type or SOURCE_TYPE_URL) != SOURCE_TYPE_SITEMAP
+                        or source.sitemap_url != expected_sitemap_url
+                    ):
+                        # 发现期间入口被并发修改：旧发现集不可用于裁剪。
+                        return _ReconcileResult(skipped_reason="source_changed")
+
+                    existing = list(
+                        (
+                            await db.execute(
+                                select(KnowledgeSourceItem).where(
+                                    KnowledgeSourceItem.source_id == source_id
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    by_hash = {item.url_hash: item for item in existing}
+                    desired = [(url_hash(url), url) for url in urls]
+                    desired_hashes = {digest for digest, _url in desired}
+
+                    pruned = 0
+                    for item in existing:
+                        if item.url_hash in desired_hashes:
+                            continue
+                        if not (
+                            item.status == ITEM_NOT_FOUND
+                            and item.error == ITEM_ERROR_NOT_IN_SITEMAP
+                        ):
+                            pruned += 1
+                        item.status = ITEM_NOT_FOUND
+                        item.error = ITEM_ERROR_NOT_IN_SITEMAP
+                        item.retry_count = 0
+                        # document_id / etag / last_modified / content_sha256 刻意保留：
+                        # URL 回归时仍可走增量，文档也不因下线而删除。
+
+                    created: dict[str, KnowledgeSourceItem] = {}
+                    for digest, url in desired:
+                        if digest in by_hash:
+                            continue
+                        item = KnowledgeSourceItem(
+                            source_id=source_id,
+                            normalized_url=url,
+                            url_hash=digest,
+                            status=ITEM_ACTIVE,
+                        )
+                        db.add(item)
+                        created[digest] = item
+                    await db.flush()
+
+                    snapshots = []
+                    for digest, url in desired:
+                        item = by_hash.get(digest) or created[digest]
+                        snapshots.append(
+                            _ItemSnapshot(
+                                id=item.id,
+                                normalized_url=item.normalized_url or url,
+                                etag=item.etag,
+                                last_modified=item.last_modified,
+                                content_sha256=item.content_sha256,
+                                document_id=item.document_id,
+                                status=item.status,
+                            )
+                        )
+                    await db.commit()
+                    return _ReconcileResult(snapshots=snapshots, pruned=pruned)
+                except IntegrityError:
+                    await db.rollback()
+                    if attempt == 1:
+                        continue
+                    return _ReconcileResult(error_code="sitemap_reconcile_conflict")
 
     @staticmethod
     async def _prepare_document(
