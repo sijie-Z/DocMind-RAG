@@ -788,9 +788,7 @@ class ConnectorService:
     ) -> None:
         """``_finish_sync_run`` 的哨兵包装：记录失败不得掩盖同步的原始结果/异常。"""
         try:
-            await self._finish_sync_run(
-                source_id, run_id, outcome=outcome, error_code=error_code
-            )
+            await self._finish_sync_run(source_id, run_id, outcome=outcome, error_code=error_code)
         except Exception:
             logger.exception("[CONNECTOR] 运行记录结束写入异常 source=%s", source_id)
 
@@ -870,9 +868,7 @@ class ConnectorService:
                 values["error_code"] = (error_code or "sync_exception")[:64]
                 values["error_summary"] = None
             else:
-                values["status"] = (
-                    outcome.status if outcome.status in RUN_STATUSES else RUN_FAILED
-                )
+                values["status"] = outcome.status if outcome.status in RUN_STATUSES else RUN_FAILED
                 values["ok"] = int(outcome.ok)
                 values["unchanged"] = int(outcome.unchanged)
                 values["failed"] = int(outcome.failed)
@@ -927,9 +923,7 @@ class ConnectorService:
                 if not stale_ids:
                     return
                 await db.execute(
-                    delete(KnowledgeSourceSyncRun).where(
-                        KnowledgeSourceSyncRun.id.in_(stale_ids)
-                    )
+                    delete(KnowledgeSourceSyncRun).where(KnowledgeSourceSyncRun.id.in_(stale_ids))
                 )
                 await db.commit()
         except Exception:

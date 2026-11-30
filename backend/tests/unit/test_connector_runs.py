@@ -313,9 +313,7 @@ async def test_creator_inactive_records_skipped_run(env):
 
 @pytest.mark.asyncio
 async def test_sitemap_source_changed_records_skipped_run(env):
-    source = await _create_source(
-        env, urls=[], source_type="sitemap", sitemap_url=SITEMAP_URL
-    )
+    source = await _create_source(env, urls=[], source_type="sitemap", sitemap_url=SITEMAP_URL)
     raw = MutatingRawFetcher(
         _urlset("https://example.com/p1"),
         env.maker,
@@ -570,9 +568,7 @@ async def test_scheduler_claimed_sync_defaults_to_scheduled(env):
         src = await db.get(KnowledgeSource, source.id)
         src.next_sync_at = cs_mod.utcnow() - timedelta(minutes=1)
         await db.commit()
-    claimed = await cs_mod.claim_due_sources(
-        cs_mod.utcnow(), limit=1, session_factory=env.maker
-    )
+    claimed = await cs_mod.claim_due_sources(cs_mod.utcnow(), limit=1, session_factory=env.maker)
     assert claimed == [source.id]
     outcome = await _sync(
         env,
