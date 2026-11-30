@@ -554,3 +554,18 @@ async def test_title_and_content_are_bounded_without_urls(env):
         assert "example.com" not in note.content
         assert "token=" not in note.content
         assert "@" not in note.content
+
+
+@pytest.mark.asyncio
+async def test_internal_alert_failure_is_swallowed(env, monkeypatch):
+    """告警内部步骤（源/收件人查询）异常必须在入口吞掉，绝不外抛。"""
+    source = await _create_source(env)
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("lookup failed")
+
+    monkeypatch.setattr(ca_mod, "_load_source", boom)
+    assert (
+        await notify_sync_failure(source.id, error_code="http_500", session_factory=env["maker"])
+        == 0
+    )
