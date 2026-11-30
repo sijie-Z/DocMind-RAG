@@ -260,8 +260,17 @@ class BaseAppSettings(BaseSettings):
     # 总开关，默认关闭：关闭时 /api/v1/knowledge-sources 一律 404，后台同步
     # 循环也不启动；既有上传/检索路径完全不受影响。
     CONNECTOR_ENABLED: bool = False
-    # 单个数据源允许的 URL 数（去重后）。超过在创建/更新时 422。
+    # 单个数据源允许的 URL 数（去重后）。超过在创建/更新时返回 400（批次二十
+    # 既有契约；批次二十二新增的配额/长度/间隔上限返回 422）。
     CONNECTOR_MAX_URLS_PER_SOURCE: int = 20
+    # 每个组织允许的数据源数量上限（含已暂停）。创建时达到上限返回 422。
+    CONNECTOR_MAX_SOURCES_PER_ORG: int = 20
+    # 单条原始 URL 的字符数上限（归一化前）。超过在创建/更新时 422。
+    CONNECTOR_MAX_URL_LENGTH: int = 2048
+    # 同步间隔上限（分钟，默认 7 天）。超过在创建/更新时 422。
+    CONNECTOR_MAX_INTERVAL_MINUTES: int = 10080
+    # 同步锁 TTL（秒）：一次 claim 的租约；进程崩溃后到达该时间即可被重新领取。
+    CONNECTOR_SYNC_LOCK_SECONDS: int = 300
     # 单次抓取的响应体字节上限（流式读取，超限立即中止）。
     CONNECTOR_MAX_BYTES: int = 2_000_000
     # 单次抓取超时（秒）——连接/读取/写入/池等待统一上限。

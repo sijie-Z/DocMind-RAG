@@ -281,6 +281,10 @@ DocMind/
 | Webhook 规则 | `/webhooks` | 入站 Webhook 规则管理、HMAC 验签投递与 outbox 处理（issue #478） |
 | 示例数据 | `/demo` | 演示文档与数据填充 |
 
+**连接器测试边界**：URL 连接器的自动化测试用 fake uploader/processor 与
+SQLite/MySQL 行验证同步链路；CI 不提供 MinIO/Kafka 服务，因此**未执行真实
+MinIO/Kafka E2E**（对象存储/消息队列故障路径由测试替身覆盖）。
+
 **OpenAI 兼容入口**：`POST /api/v1/chat/completions`。OpenAI Python / JS SDK 把
 `base_url` 设为 `http://localhost:8000/api/v1` 即可接入；认证使用
 `Authorization: Bearer dm_...`（需 `chat:write` scope）。`model` 仅支持

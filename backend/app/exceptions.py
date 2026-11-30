@@ -42,6 +42,19 @@ class ValidationError(AppError):
     message = "请求参数校验失败"
 
 
+class UnprocessableEntityError(ValidationError):
+    """422 — payload shape is valid but a value violates a business limit.
+
+    与 400 ``ValidationError`` 区分：连接器配额/URL 长度/间隔上下限等
+    “字段合法但超出运营上限”的场景按批次二十二口径返回 422。继承
+    ``ValidationError`` 以便既有 ``except ValidationError`` 调用方仍能捕获。
+    """
+
+    status_code = 422
+    error_code = "UNPROCESSABLE_ENTITY"
+    message = "请求内容无法处理"
+
+
 class AuthenticationError(AppError):
     """401 — missing or invalid credentials."""
 

@@ -282,6 +282,11 @@ DocMind/
 | Webhooks | `/webhooks` | Inbound webhook rule management, HMAC-verified delivery, outbox processing (issue #478) |
 | Demo Data | `/demo` | Seed demo documents & data |
 
+**Connector test boundary**: URL connector automation validates the sync path with
+a fake uploader/processor and SQLite/MySQL rows; CI provides no MinIO/Kafka
+services, so **no real MinIO/Kafka E2E is executed** (storage/queue failure paths
+are covered by test doubles).
+
 **OpenAI-compatible entry**: `POST /api/v1/chat/completions`. Point the OpenAI
 Python / JS SDK `base_url` at `http://localhost:8000/api/v1`; authenticate with
 `Authorization: Bearer dm_...` (requires the `chat:write` scope). `model` accepts

@@ -8,9 +8,12 @@
   Document + Job（trigger_type=connector，本机处理，不新增 Kafka topic）；
 - 404/网络错误保留旧文档并记状态；创建者停用即自动停同步。
 
-并发语义：``_active_sources`` 是**进程内**互斥（同名数据源同一时刻只跑一次）；
-多进程部署由到期领取的行锁（SKIP LOCKED）保证自动同步不重复领取，手动
-run-now 跨进程的互斥留后续（与仓内进程内调度器的已知边界一致）。
+并发语义（批次二十二起）：跨进程互斥由数据库行上的**同步锁**承担——
+``claim_source`` 用原子 ``UPDATE ... WHERE sync_lock_until IS NULL OR <= now``
+写入随机 token 与租约到期时间；调度与 run-now 共用这一条路径。锁持有期间
+第二个 claim 失败（run-now → 409 ``CONNECTOR_SYNC_IN_PROGRESS``，调度 → skip）；
+同步结束在 ``finally`` 中按 token 释放；进程崩溃来不及释放时，锁在 TTL 到期后
+可被重新领取。``_active_sources`` 仍是进程内单飞，作为廉价的第一道闸。
 """
 
 from __future__ import annotations
@@ -25,14 +28,19 @@ from io import BytesIO
 from typing import Awaitable, Callable
 from urllib.parse import urlsplit
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.time_utils import utcnow
-from app.exceptions import ConflictError, NotFoundError, ValidationError
+from app.exceptions import (
+    ConflictError,
+    NotFoundError,
+    UnprocessableEntityError,
+    ValidationError,
+)
 from app.models.document import (
     Document,
     DocumentStatus,
@@ -51,6 +59,7 @@ from app.models.knowledge_source import (
     KnowledgeSource,
     KnowledgeSourceItem,
 )
+from app.models.organization import Organization
 from app.models.user import User
 from app.services.audit_service import audit_service
 from app.services.connector_fetch import (
@@ -73,6 +82,137 @@ _background_tasks: set[asyncio.Task] = set()
 
 # 进程内单飞：同一 source 同一时刻只允许一个同步（手动/到点共用）。
 _active_sources: set[str] = set()
+
+# 本进程已 claim、尚未被 sync_source 消费的锁令牌（source_id -> token）。
+# 调度/run-now 在同一进程内 claim 后经此交给后台任务；跨进程互斥仍以数据库
+# ``sync_lock_token`` 为准，本表只是避免复制 token 到每个调用签名。
+_claimed_lock_tokens: dict[str, str] = {}
+
+
+def _max_sources_per_org() -> int:
+    return max(1, int(settings.CONNECTOR_MAX_SOURCES_PER_ORG))
+
+
+def _max_url_length() -> int:
+    return max(1, int(settings.CONNECTOR_MAX_URL_LENGTH))
+
+
+def _max_interval_minutes() -> int:
+    minimum = max(1, int(settings.CONNECTOR_MIN_INTERVAL_MINUTES))
+    return max(minimum, int(settings.CONNECTOR_MAX_INTERVAL_MINUTES))
+
+
+def _lock_ttl_seconds() -> int:
+    return max(1, int(settings.CONNECTOR_SYNC_LOCK_SECONDS))
+
+
+def _claim_statement(source_id: str, *, token: str, now: datetime, until: datetime):
+    """原子 claim：仅当锁空闲或已过期时写入 token/租约。
+
+    MySQL 默认 UPDATE 返回「实际变更行数」；token 每次随机，成功 claim 必然
+    变更 1 行，失败（锁未过期）变更 0 行，因此 ``rowcount`` 可作判据。
+    """
+    return (
+        update(KnowledgeSource)
+        .where(
+            KnowledgeSource.id == source_id,
+            or_(
+                KnowledgeSource.sync_lock_until.is_(None),
+                KnowledgeSource.sync_lock_until <= now,
+            ),
+        )
+        .values(
+            sync_lock_token=token,
+            sync_lock_until=until,
+            last_sync_started_at=now,
+            last_status=SOURCE_RUNNING,
+            last_error=None,
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def claim_source(
+    source_id: str,
+    *,
+    ttl_seconds: int | None = None,
+    now: datetime | None = None,
+    session_factory=None,
+) -> str | None:
+    """尝试领取数据源同步锁；成功返回 token，锁被占用返回 None。
+
+    原子性完全由 ``_claim_statement`` 的单条 UPDATE 保证（无需先读后写）。
+    """
+    factory = session_factory or AsyncSessionLocal
+    current = now if now is not None else utcnow()
+    ttl = max(1, int(ttl_seconds)) if ttl_seconds is not None else _lock_ttl_seconds()
+    token = uuid.uuid4().hex
+    async with factory() as db:
+        result = await db.execute(
+            _claim_statement(
+                source_id,
+                token=token,
+                now=current,
+                until=current + timedelta(seconds=ttl),
+            )
+        )
+        await db.commit()
+        return token if result.rowcount == 1 else None
+
+
+async def release_source_lock(
+    source_id: str,
+    token: str,
+    *,
+    session_factory=None,
+) -> bool:
+    """按 token 释放同步锁；token 不匹配（锁已过期被他人重领）时不动。
+
+    返回是否实际清除了本 token 持有的锁。
+    """
+    factory = session_factory or AsyncSessionLocal
+    async with factory() as db:
+        result = await db.execute(
+            update(KnowledgeSource)
+            .where(
+                KnowledgeSource.id == source_id,
+                KnowledgeSource.sync_lock_token == token,
+            )
+            .values(sync_lock_token=None, sync_lock_until=None)
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        return result.rowcount == 1
+
+
+async def renew_source_lock(
+    source_id: str,
+    token: str,
+    *,
+    ttl_seconds: int | None = None,
+    now: datetime | None = None,
+    session_factory=None,
+) -> bool:
+    """续租同步锁（持有者心跳）：token 匹配才延长 ``sync_lock_until``。
+
+    长同步（多 URL × 抓取预算）可能超过一次租约；stage 2 在抓取循环中定期
+    续租，避免合法长跑被误判为崩溃遗留锁。token 不匹配返回 False（锁已丢）。
+    """
+    factory = session_factory or AsyncSessionLocal
+    current = now if now is not None else utcnow()
+    ttl = max(1, int(ttl_seconds)) if ttl_seconds is not None else _lock_ttl_seconds()
+    async with factory() as db:
+        result = await db.execute(
+            update(KnowledgeSource)
+            .where(
+                KnowledgeSource.id == source_id,
+                KnowledgeSource.sync_lock_token == token,
+            )
+            .values(sync_lock_until=current + timedelta(seconds=ttl))
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        return result.rowcount == 1
 
 
 @dataclass
@@ -139,21 +279,28 @@ class _ItemOutcome:
 def _validate_interval(interval_minutes: int) -> None:
     minimum = max(1, int(settings.CONNECTOR_MIN_INTERVAL_MINUTES))
     if interval_minutes < minimum:
-        raise ValidationError(f"同步间隔不能少于 {minimum} 分钟")
-    if interval_minutes > 10080:
-        raise ValidationError("同步间隔不能超过 10080 分钟（7 天）")
+        raise UnprocessableEntityError(f"同步间隔不能少于 {minimum} 分钟")
+    maximum = _max_interval_minutes()
+    if interval_minutes > maximum:
+        raise UnprocessableEntityError(f"同步间隔不能超过 {maximum} 分钟")
 
 
 def normalize_source_urls(raw_urls: list[str]) -> list[str]:
-    """归一化 + 去重 + 数量上限；语法/字面量不安全一律 422。"""
+    """归一化 + 去重 + 数量/长度上限；语法/字面量不安全一律 4xx。"""
     allow_localhost = bool(settings.CONNECTOR_ALLOW_LOCALHOST)
+    max_length = _max_url_length()
     normalized: list[str] = []
     for raw in raw_urls:
+        if isinstance(raw, str) and len(raw.strip()) > max_length:
+            # 不回显原始 URL（可能含敏感 query）。
+            raise UnprocessableEntityError(f"单个 URL 不能超过 {max_length} 个字符")
         try:
             parsed = parse_connector_url(raw, allow_localhost=allow_localhost)
         except ConnectorFetchError as exc:
             # 不把原始 URL 回显进错误（可能含敏感 query）。
             raise ValidationError(f"URL 不合法：{exc.code}（{exc.message}）") from exc
+        if len(parsed.normalized) > max_length:
+            raise UnprocessableEntityError(f"单个 URL 不能超过 {max_length} 个字符")
         if parsed.normalized not in normalized:
             normalized.append(parsed.normalized)
     if not normalized:
@@ -245,6 +392,29 @@ class ConnectorService:
         created_by: int,
     ) -> KnowledgeSource:
         await self._validate_knowledge_base(db, org_id, knowledge_base_id)
+        # 配额是 check-then-insert：MySQL 下必须用组织行锁把同一组织的并发创建
+        # 串行化（锁随本次 commit 释放），否则两个请求可能同读 count 后都插入。
+        # SQLite 忽略 FOR UPDATE；串行语义由单测覆盖，真实并发由 integration 覆盖。
+        await db.execute(select(Organization.id).where(Organization.id == org_id).with_for_update())
+        maximum_sources = _max_sources_per_org()
+        # 必须用锁定读（current read）计数：MySQL 默认 REPEATABLE READ 下，
+        # 普通 COUNT 会复用事务开始时的快照，即使组织行锁已串行化，也可能
+        # 看不到前一个创建者刚提交的 source。锁定读始终读最新已提交版本。
+        existing_sources = len(
+            (
+                await db.execute(
+                    select(KnowledgeSource.id)
+                    .where(KnowledgeSource.organization_id == org_id)
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if existing_sources >= maximum_sources:
+            raise UnprocessableEntityError(
+                f"数据源数量已达上限 {maximum_sources}，请先删除不用的数据源"
+            )
         _validate_interval(interval_minutes)
         clean_name = name.strip() if isinstance(name, str) else ""
         if not clean_name:
@@ -331,6 +501,7 @@ class ConnectorService:
                 item.content_sha256 = None
                 item.status = ITEM_ACTIVE
                 item.error = None
+                item.retry_count = 0
         if enabled is not None:
             was_enabled = bool(source.enabled)
             source.enabled = bool(enabled)
@@ -360,12 +531,15 @@ class ConnectorService:
     async def queue_manual_sync(
         self, db: AsyncSession, org_id: int, source_id: str
     ) -> KnowledgeSource:
-        """run-now：校验后把 source 置 running 并在后台启动一次同步。"""
+        """run-now：原子 claim 后把同步交给后台任务；锁被占用返回 409。"""
         source = await self.get_source(db, org_id, source_id)
         if not source.enabled:
             raise ConflictError("数据源已暂停，请先恢复后再手动同步")
         if source.id in _active_sources:
-            raise ConflictError("该数据源正在同步，请稍后再试")
+            raise ConflictError(
+                "该数据源正在同步，请稍后再试",
+                error_code="CONNECTOR_SYNC_IN_PROGRESS",
+            )
         creator_active = (
             await db.execute(select(User.is_active).where(User.id == source.created_by))
         ).scalar_one_or_none()
@@ -376,10 +550,34 @@ class ConnectorService:
             source.last_error = "创建者已停用，自动同步已停止"
             await db.commit()
             raise ConflictError("创建者已停用，不能同步该数据源")
-        source.last_status = SOURCE_RUNNING
-        source.last_error = None
+        now = utcnow()
+        token = uuid.uuid4().hex
+        result = await db.execute(
+            _claim_statement(
+                source.id,
+                token=token,
+                now=now,
+                until=now + timedelta(seconds=_lock_ttl_seconds()),
+            )
+        )
+        if result.rowcount != 1:
+            # 跨进程/跨请求已有同步持有未过期锁。
+            await db.rollback()
+            raise ConflictError(
+                "该数据源正在同步，请稍后再试",
+                error_code="CONNECTOR_SYNC_IN_PROGRESS",
+            )
         await db.commit()
-        self.start_background_sync(source.id, status_already_running=True)
+        # 只有 commit 成功后才登记 token：commit 失败时不得把“未持有的锁”
+        # 留给同进程后续 sync_source 直接消费。
+        _claimed_lock_tokens[source.id] = token
+        try:
+            self.start_background_sync(source.id, status_already_running=True)
+        except Exception:
+            # 任务未能创建（如事件循环已关闭）：立即归还锁，避免白占 TTL。
+            _claimed_lock_tokens.pop(source.id, None)
+            await self._release_lock_quietly(source.id, token)
+            raise
         return source
 
     def start_background_sync(
@@ -410,13 +608,29 @@ class ConnectorService:
         now: datetime | None = None,
         advance_schedule: bool = True,
         status_already_running: bool = False,
+        lock_token: str | None = None,
     ) -> SyncOutcome:
+        token = lock_token or _claimed_lock_tokens.pop(source_id, None)
         if source_id in _active_sources:
+            # 进程内已有同步；若刚拿到新 claim（旧锁过期），立刻归还，避免白占 TTL。
+            if token is not None:
+                await self._release_lock_quietly(source_id, token)
             return SyncOutcome(
                 source_id=source_id,
                 status="skipped",
                 skipped_reason="in_progress",
             )
+        if token is None:
+            token = await claim_source(
+                source_id,
+                now=as_naive_utc(now) if now is not None else None,
+            )
+            if token is None:
+                return SyncOutcome(
+                    source_id=source_id,
+                    status="skipped",
+                    skipped_reason="locked",
+                )
         _active_sources.add(source_id)
         try:
             return await self._sync_source_locked(
@@ -427,21 +641,35 @@ class ConnectorService:
                 now=now,
                 advance_schedule=advance_schedule,
                 status_already_running=status_already_running,
+                lock_token=token,
             )
         except Exception:
-            # 未预期异常不得把 source 永久留在 running（可观测的失败终态）。
-            await self._mark_source_failed(source_id)
+            # 未预期异常不得把 source 永久留在 running（可观测的失败终态）；
+            # 只有仍持有锁时才写状态，避免覆盖已重领锁的新一轮同步结果。
+            await self._mark_source_failed(source_id, token)
             raise
         finally:
             _active_sources.discard(source_id)
+            await self._release_lock_quietly(source_id, token)
 
     @staticmethod
-    async def _mark_source_failed(source_id: str) -> None:
+    async def _release_lock_quietly(source_id: str, token: str) -> None:
+        try:
+            await release_source_lock(source_id, token)
+        except Exception:
+            # 释放失败不改变同步结果；锁会在 TTL 到期后自然失效。
+            logger.exception("[CONNECTOR] 释放同步锁失败 source=%s（TTL 到期后可重领）", source_id)
+
+    @staticmethod
+    async def _mark_source_failed(source_id: str, token: str) -> None:
         try:
             async with AsyncSessionLocal() as db:
                 await db.execute(
                     update(KnowledgeSource)
-                    .where(KnowledgeSource.id == source_id)
+                    .where(
+                        KnowledgeSource.id == source_id,
+                        KnowledgeSource.sync_lock_token == token,
+                    )
                     .values(last_status=SOURCE_FAILED, last_error="同步异常中止")
                     .execution_options(synchronize_session=False)
                 )
@@ -459,6 +687,7 @@ class ConnectorService:
         now: datetime | None,
         advance_schedule: bool,
         status_already_running: bool,
+        lock_token: str,
     ) -> SyncOutcome:
         started = now or utcnow()
         fetch = fetcher or build_default_fetcher()
@@ -473,7 +702,15 @@ class ConnectorService:
                 return SyncOutcome(
                     source_id=source_id, status="skipped", skipped_reason="not_found"
                 )
+            if source.sync_lock_token != lock_token:
+                # 租约已过期且被其它进程重领：本轮的快照/结果全部作废。
+                return SyncOutcome(
+                    source_id=source_id, status="skipped", skipped_reason="lock_lost"
+                )
             if not source.enabled:
+                source.last_status = SOURCE_FAILED
+                source.last_error = "数据源已暂停，本次同步跳过"
+                await db.commit()
                 return SyncOutcome(source_id=source_id, status="skipped", skipped_reason="disabled")
 
             creator_active = (
@@ -527,9 +764,20 @@ class ConnectorService:
             await db.commit()
         # 连接已归还：下面的 DNS/网络/抽取/对象上传期间不持有 DB 会话。
 
-        # 阶段 2：逐 URL 抓取与预处理（无 DB 会话）。
+        # 阶段 2：逐 URL 抓取与预处理（无 DB 会话）；按 TTL/3 续租避免长跑丢锁。
         outcomes: dict[int, _ItemOutcome] = {}
+        ttl_seconds = _lock_ttl_seconds()
+        renew_every_seconds = max(1.0, ttl_seconds / 3)
+        last_renewed_at = as_naive_utc(started) or utcnow()
         for snapshot in snapshots:
+            if (utcnow() - last_renewed_at).total_seconds() >= renew_every_seconds:
+                renewed = await renew_source_lock(source_id, lock_token, ttl_seconds=ttl_seconds)
+                if not renewed:
+                    # 锁已被其它进程重领：停止抓取，阶段 3 也不得落库。
+                    return SyncOutcome(
+                        source_id=source_id, status="skipped", skipped_reason="lock_lost"
+                    )
+                last_renewed_at = utcnow()
             try:
                 result = await fetch.fetch(
                     snapshot.normalized_url,
@@ -600,10 +848,20 @@ class ConnectorService:
         ok = unchanged = failed = 0
         errors: list[str] = []
         async with AsyncSessionLocal() as db:
-            source = await db.get(KnowledgeSource, source_id)
+            # 行锁包住“校验 token → 落库 → 提交”，防止校验后租约被重领：
+            # 锁丢失时本轮结果一律不写（由新持有者负责）。
+            source = (
+                await db.execute(
+                    select(KnowledgeSource).where(KnowledgeSource.id == source_id).with_for_update()
+                )
+            ).scalar_one_or_none()
             if source is None:
                 return SyncOutcome(
                     source_id=source_id, status="skipped", skipped_reason="not_found"
+                )
+            if source.sync_lock_token != lock_token:
+                return SyncOutcome(
+                    source_id=source_id, status="skipped", skipped_reason="lock_lost"
                 )
 
             creator_active = (
@@ -648,6 +906,8 @@ class ConnectorService:
                 if outcome.kind == "error":
                     item.status = outcome.item_status
                     item.error = outcome.error_text
+                    # 抓取/抽取/建文档任一失败都累加连续失败次数；成功路径归零。
+                    item.retry_count = int(item.retry_count or 0) + 1
                     if outcome.clear_cursor:
                         item.etag = None
                         item.last_modified = None
@@ -657,6 +917,7 @@ class ConnectorService:
                 if outcome.kind == "unchanged":
                     item.status = ITEM_ACTIVE
                     item.error = None
+                    item.retry_count = 0
                     if outcome.result is not None:
                         if outcome.result.etag:
                             item.etag = outcome.result.etag
@@ -670,6 +931,7 @@ class ConnectorService:
                 doc_id, job_id = await self._create_document_for_item(db, source, outcome.prepared)
                 item.status = ITEM_ACTIVE
                 item.error = None
+                item.retry_count = 0
                 item.document_id = doc_id
                 item.content_sha256 = outcome.prepared.digest
                 if outcome.result is not None:
@@ -837,9 +1099,14 @@ async def claim_due_sources(
     limit: int = 5,
     session_factory=None,
 ) -> list[str]:
-    """领取到期数据源并推进下次时间；MySQL 用 ``FOR UPDATE SKIP LOCKED``。
+    """领取到期数据源：行锁（SKIP LOCKED）+ 原子同步锁双重去重。
 
-    创建者已停用的到期源先置为暂停（可观测），不进入同步队列。
+    - MySQL 用 ``FOR UPDATE SKIP LOCKED`` 避免多进程同时选中同一行；
+    - 逐行尝试原子 claim（``sync_lock_until`` 空闲/过期才成功），成功才推进
+      ``next_sync_at`` 并把 token 交给后台任务；
+    - 锁被 run-now/其它进程占用时**不推进** next_sync_at，本轮跳过（等锁释放
+      或 TTL 到期后的下一轮再领）。
+    - 创建者已停用的到期源先置为暂停（可观测），不进入同步队列。
     """
     factory = session_factory or AsyncSessionLocal
     now = as_naive_utc(now)
@@ -872,6 +1139,12 @@ async def claim_due_sources(
                         KnowledgeSource.next_sync_at.isnot(None),
                         KnowledgeSource.next_sync_at <= now,
                         KnowledgeSource.created_by.in_(active_creator_ids),
+                        # 被 run-now 持有且未过期的锁不进入 SELECT，避免 LIMIT
+                        # 先截断导致后面的到期源被饿死；过期锁仍可被选中重领。
+                        or_(
+                            KnowledgeSource.sync_lock_until.is_(None),
+                            KnowledgeSource.sync_lock_until <= now,
+                        ),
                     )
                     .order_by(KnowledgeSource.next_sync_at)
                     .limit(limit)
@@ -882,10 +1155,26 @@ async def claim_due_sources(
             .all()
         )
         ids: list[str] = []
+        tokens: dict[str, str] = {}
+        ttl = timedelta(seconds=_lock_ttl_seconds())
         for source in rows:
+            token = uuid.uuid4().hex
+            result = await db.execute(
+                _claim_statement(
+                    source.id,
+                    token=token,
+                    now=now,
+                    until=now + ttl,
+                )
+            )
+            if result.rowcount != 1:
+                # 已有未过期锁（典型：run-now 正在跑）；不推进，等下一轮。
+                continue
             source.next_sync_at = now + timedelta(minutes=source.interval_minutes)
+            tokens[source.id] = token
             ids.append(source.id)
         await db.commit()
+        _claimed_lock_tokens.update(tokens)
         return ids
 
 
@@ -965,7 +1254,10 @@ __all__ = [
     "ConnectorService",
     "SyncOutcome",
     "claim_due_sources",
+    "claim_source",
     "connector_scheduler",
     "connector_service",
     "normalize_source_urls",
+    "release_source_lock",
+    "renew_source_lock",
 ]

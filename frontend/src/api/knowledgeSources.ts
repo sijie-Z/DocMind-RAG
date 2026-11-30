@@ -16,6 +16,7 @@ export interface KnowledgeSourceItem {
   normalized_url: string
   status: KnowledgeSourceItemStatus
   error: string | null
+  retry_count: number
   document_id: string | null
   last_fetched_at: string | null
 }

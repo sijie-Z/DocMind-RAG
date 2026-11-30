@@ -46,6 +46,7 @@ class KnowledgeSourceItemResponse(BaseModel):
     normalized_url: str
     status: str
     error: str | None = None
+    retry_count: int = 0
     document_id: str | None = None
     last_fetched_at: datetime | None = None
 

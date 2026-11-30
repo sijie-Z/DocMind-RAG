@@ -7,15 +7,17 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401  # 注册全部表供 create_all
+import app.services.connector_service as cs_mod
 from app.core.config import settings
 from app.core.database import Base, get_db
 from app.core.security import get_current_user
 from app.models.knowledge_base import KnowledgeBase
-from app.models.knowledge_source import KnowledgeSource
+from app.models.knowledge_source import KnowledgeSource, KnowledgeSourceItem
 from app.models.organization import Organization
 from app.models.rbac import (
     Permission,
@@ -39,6 +41,9 @@ KB2 = "kb-2"
 
 @pytest_asyncio.fixture
 async def api(monkeypatch):
+    # 进程内锁状态是模块级单例：逐用例清空，避免顺序依赖。
+    cs_mod._active_sources.clear()
+    cs_mod._claimed_lock_tokens.clear()
     engine = create_async_engine(
         "sqlite+aiosqlite:///:memory:",
         poolclass=StaticPool,
@@ -187,6 +192,8 @@ async def api(monkeypatch):
             app=app,
         )
     app.dependency_overrides.clear()
+    cs_mod._active_sources.clear()
+    cs_mod._claimed_lock_tokens.clear()
     await engine.dispose()
 
 
@@ -397,3 +404,104 @@ async def test_m30_run_now_blocked_when_creator_disabled(api):
         assert source.enabled is False
         assert source.last_status == "failed"
         assert "创建者已停用" in (source.last_error or "")
+
+
+# ── 批次二十二：运营上限 / 原子锁 / retry_count ─────────────────────
+
+
+@pytest.mark.asyncio
+async def test_org_source_quota_returns_422(api, monkeypatch):
+    monkeypatch.setattr(settings, "CONNECTOR_MAX_SOURCES_PER_ORG", 1)
+    assert (await _create(api)).status_code == 201
+    response = await _create(api)
+    assert response.status_code == 422, response.text
+    assert "上限" in response.text
+
+
+@pytest.mark.asyncio
+async def test_url_over_configured_length_returns_422(api, monkeypatch):
+    monkeypatch.setattr(settings, "CONNECTOR_MAX_URL_LENGTH", 64)
+    response = await _create(api, urls=["https://example.com/" + "a" * 60])
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.asyncio
+async def test_default_url_length_1000_accepted_and_2049_rejected(api):
+    long_ok = "https://example.com/" + "a" * 980
+    assert len(long_ok) == 1000
+    created = await _create(api, urls=[long_ok])
+    assert created.status_code == 201, created.text
+    assert created.json()["urls"] == [long_ok]
+
+    over = "https://example.com/" + "a" * 2029
+    assert len(over) == 2049
+    response = await _create(api, urls=[over])
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.asyncio
+async def test_interval_above_configured_max_returns_422(api, monkeypatch):
+    # schema 静态上限仍是 10080；动态配置收紧到 90 后服务层必须 422。
+    monkeypatch.setattr(settings, "CONNECTOR_MAX_INTERVAL_MINUTES", 90)
+    response = await _create(api, interval_minutes=91)
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.asyncio
+async def test_interval_below_dynamic_min_returns_422(api, monkeypatch):
+    # schema 静态下限 15 放行 20；动态下限抬到 30 后服务层必须 422。
+    monkeypatch.setattr(settings, "CONNECTOR_MIN_INTERVAL_MINUTES", 30)
+    response = await _create(api, interval_minutes=20)
+    assert response.status_code == 422, response.text
+    assert response.json()["error_code"] == "UNPROCESSABLE_ENTITY"
+
+
+@pytest.mark.asyncio
+async def test_update_url_over_length_returns_422(api, monkeypatch):
+    created = (await _create(api)).json()
+    monkeypatch.setattr(settings, "CONNECTOR_MAX_URL_LENGTH", 64)
+    overlong = "https://example.com/" + "a" * 60
+    response = await api.client.put(
+        f"/api/v1/knowledge-sources/{created['id']}", json={"urls": [overlong]}
+    )
+    assert response.status_code == 422, response.text
+    detail = await api.client.get(f"/api/v1/knowledge-sources/{created['id']}")
+    assert detail.json()["urls"] == ["https://example.com/docs"]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_run_now_returns_409_with_error_code(api):
+    created = (await _create(api)).json()
+    first = await api.client.post(f"/api/v1/knowledge-sources/{created['id']}/run-now")
+    assert first.status_code == 202, first.text
+    try:
+        second = await api.client.post(f"/api/v1/knowledge-sources/{created['id']}/run-now")
+        assert second.status_code == 409, second.text
+        assert second.json()["error_code"] == "CONNECTOR_SYNC_IN_PROGRESS"
+        assert api.background == [created["id"]]
+    finally:
+        # 后台同步被 fixture 替换为记录桩，锁不会自然释放；清掉进程内令牌表。
+        cs_mod._claimed_lock_tokens.clear()
+
+
+@pytest.mark.asyncio
+async def test_item_response_exposes_retry_count_and_errors(api):
+    created = (await _create(api)).json()
+    async with api.factory() as db:
+        item = (
+            await db.execute(
+                select(KnowledgeSourceItem).where(KnowledgeSourceItem.source_id == created["id"])
+            )
+        ).scalar_one()
+        item.retry_count = 2
+        item.error = "fetch_error: timeout"
+        source = await db.get(KnowledgeSource, created["id"])
+        source.last_error = "2 个 URL 同步失败"
+        await db.commit()
+
+    detail = await api.client.get(f"/api/v1/knowledge-sources/{created['id']}")
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["items"][0]["retry_count"] == 2
+    assert body["items"][0]["error"] == "fetch_error: timeout"
+    assert body["last_error"] == "2 个 URL 同步失败"
