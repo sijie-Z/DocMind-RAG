@@ -138,6 +138,13 @@
             <n-switch v-model:value="form.enabled" />
           </n-form-item>
         </div>
+        <n-form-item :label="t('knowledgeSources.alertOnFailure')">
+          <n-switch
+            v-model:value="form.alertOnFailure"
+            data-test="connector-alert-on-failure"
+          />
+          <template #feedback>{{ t('knowledgeSources.alertOnFailureHint') }}</template>
+        </n-form-item>
       </n-form>
       <template #footer>
         <div class="flex justify-end gap-2">
@@ -274,7 +281,8 @@ const form = reactive({
   urlsText: '',
   sitemapUrl: '',
   intervalMinutes: 60,
-  enabled: true
+  enabled: true,
+  alertOnFailure: true
 })
 
 const knowledgeBaseOptions = computed(() =>
@@ -488,6 +496,7 @@ const openCreate = () => {
   form.sitemapUrl = ''
   form.intervalMinutes = 60
   form.enabled = true
+  form.alertOnFailure = true
   showForm.value = true
 }
 
@@ -500,6 +509,7 @@ const openEdit = (source: KnowledgeSource) => {
   form.sitemapUrl = source.sitemap_url ?? ''
   form.intervalMinutes = source.interval_minutes
   form.enabled = source.enabled
+  form.alertOnFailure = source.alert_on_failure !== false
   showForm.value = true
 }
 
@@ -533,7 +543,8 @@ const save = async () => {
       name: form.name.trim(),
       knowledge_base_id: form.knowledgeBaseId as string,
       interval_minutes: form.intervalMinutes,
-      enabled: form.enabled
+      enabled: form.enabled,
+      alert_on_failure: form.alertOnFailure
     }
     const payload =
       form.sourceType === 'sitemap'

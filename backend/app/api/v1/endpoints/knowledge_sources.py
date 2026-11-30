@@ -68,6 +68,7 @@ def _to_response(
         urls=list(source.urls or []),
         interval_minutes=source.interval_minutes,
         enabled=source.enabled,
+        alert_on_failure=bool(source.alert_on_failure),
         created_by=source.created_by,
         next_sync_at=source.next_sync_at,
         last_synced_at=source.last_synced_at,
@@ -147,6 +148,7 @@ async def create_knowledge_source(
         created_by=current_user.id,
         source_type=payload.source_type,
         sitemap_url=payload.sitemap_url,
+        alert_on_failure=payload.alert_on_failure,
     )
     await audit_service.log_activity(
         user_id=current_user.id,
@@ -242,6 +244,7 @@ async def update_knowledge_source(
         "interval_minutes": payload.interval_minutes,
         "enabled": payload.enabled,
         "source_type": payload.source_type,
+        "alert_on_failure": payload.alert_on_failure,
     }
     if "sitemap_url" in payload.model_fields_set:
         # 显式给出（含 null）才交给服务层判定；未提供时保持原入口不变。

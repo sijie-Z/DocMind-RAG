@@ -1198,6 +1198,9 @@ export default {
     intervalMinutes: '同步间隔（分钟）',
     intervalHint: '可设置 {min}–{max} 分钟（默认 60）',
     enabled: '启用自动同步',
+    alertOnFailure: '同步失败时通知组织管理员',
+    alertOnFailureHint:
+      '同步终态为失败时，向组织所有者与管理员发送站内通知；成功、部分失败和跳过不告警。',
     status: '最近状态',
     statusNever: '尚未同步',
     statusValues: { running: '同步中', success: '成功', partial: '部分失败', failed: '失败' },

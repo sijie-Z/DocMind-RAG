@@ -121,6 +121,20 @@ class KnowledgeSource(Base):
         server_default="1",
         comment="是否启用（false=暂停自动同步）",
     )
+    # 批次二十七：同步失败告警。``last_alert_at`` 由条件 UPDATE 抢占（冷却 +
+    # 并发去重）；告警本身是旁路事务，绝不改变同步结果。
+    alert_on_failure: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="1",
+        comment="同步失败时是否通知组织管理员（默认开）",
+    )
+    last_alert_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="最近一次失败告警时间（naive UTC；冷却判断）",
+    )
     created_by: Mapped[int] = mapped_column(
         Integer,
         ForeignKey("users.id", ondelete="CASCADE"),
