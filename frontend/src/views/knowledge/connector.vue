@@ -341,7 +341,11 @@ const historyStatusLabel = (status: KnowledgeSourceRunStatus) =>
 const historyTriggerLabel = (trigger: KnowledgeSourceRun['trigger']) =>
   t(`knowledgeSources.triggerValues.${trigger}`)
 
+// 单调递增请求序号：翻页、切换数据源、关闭抽屉都会推进；只有最新请求能写状态。
+let historyRequestSeq = 0
+
 const resetHistory = () => {
+  historyRequestSeq += 1
   historySource.value = null
   historyRuns.value = []
   historyTotal.value = 0
@@ -353,22 +357,25 @@ const resetHistory = () => {
 const loadHistory = async () => {
   const source = historySource.value
   if (!source) return
+  const seq = ++historyRequestSeq
+  const requestedPage = historyPage.value
   historyLoading.value = true
   historyError.value = null
   try {
     const list = await listKnowledgeSourceRuns(source.id, {
-      page: historyPage.value,
+      page: requestedPage,
       pageSize: historyPageSize
     })
-    // 打开/切换到另一个数据源后，旧请求的迟到响应一律丢弃。
-    if (historySource.value?.id !== source.id) return
+    // 仅最新请求可落状态：快速翻页 2→3 时，page 2 的迟到响应不得覆盖 page 3；
+    // 关闭/切换数据源后，旧响应同样作废。
+    if (seq !== historyRequestSeq) return
     historyRuns.value = list.data
     historyTotal.value = list.total
   } catch (e) {
-    if (historySource.value?.id !== source.id) return
+    if (seq !== historyRequestSeq) return
     historyError.value = e instanceof Error ? e.message : String(e)
   } finally {
-    if (historySource.value?.id === source.id) historyLoading.value = false
+    if (seq === historyRequestSeq) historyLoading.value = false
   }
 }
 
