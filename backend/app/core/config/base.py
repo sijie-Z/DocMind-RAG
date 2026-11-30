@@ -280,6 +280,11 @@ class BaseAppSettings(BaseSettings):
     # 每源保留的同步运行历史条数（批次二十四）：终态写入后删除超出该值的
     # 最旧行（产品内数据清理，不是文件删除）。<=0 由服务层按 1 兜底。
     CONNECTOR_SYNC_RUN_RETENTION: int = 50
+    # 批次二十七：同一数据源两次失败告警的最小间隔（分钟，默认 60）。
+    # 告警仅针对终态为 failed 的运行；成功/部分失败/跳过一律不告警。
+    CONNECTOR_ALERT_COOLDOWN_MINUTES: int = 60
+    # 单次失败告警最多通知的收件人数（owner + active OrgAdmin，去重后取前 N）。
+    CONNECTOR_ALERT_MAX_RECIPIENTS: int = 20
     # 单次抓取的响应体字节上限（流式读取，超限立即中止）。
     CONNECTOR_MAX_BYTES: int = 2_000_000
     # 单次抓取超时（秒）——连接/读取/写入/池等待统一上限。
