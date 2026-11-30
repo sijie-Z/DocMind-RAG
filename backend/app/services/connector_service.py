@@ -14,6 +14,11 @@
 第二个 claim 失败（run-now → 409 ``CONNECTOR_SYNC_IN_PROGRESS``，调度 → skip）；
 同步结束在 ``finally`` 中按 token 释放；进程崩溃来不及释放时，锁在 TTL 到期后
 可被重新领取。``_active_sources`` 仍是进程内单飞，作为廉价的第一道闸。
+
+运行历史（批次二十四）：成功持有锁后写一条 running 运行记录，同步返回/抛
+异常时在同一旁路事务里收尾（含 skipped）；运行记录失败绝不影响同步。开始新
+运行会先把该源遗留的 running 行标为 failed/interrupted；收尾只更新
+``WHERE status='running'``，失锁旧运行不会覆盖新持有者的行。
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ from io import BytesIO
 from typing import Awaitable, Callable
 from urllib.parse import urlsplit
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,6 +57,13 @@ from app.models.knowledge_source import (
     ITEM_ACTIVE,
     ITEM_ERROR,
     ITEM_NOT_FOUND,
+    RUN_ERROR_INTERRUPTED,
+    RUN_FAILED,
+    RUN_RUNNING,
+    RUN_STATUSES,
+    RUN_TRIGGER_MANUAL,
+    RUN_TRIGGER_SCHEDULED,
+    RUN_TRIGGERS,
     SOURCE_FAILED,
     SOURCE_PARTIAL,
     SOURCE_RUNNING,
@@ -61,6 +73,7 @@ from app.models.knowledge_source import (
     SOURCE_TYPES,
     KnowledgeSource,
     KnowledgeSourceItem,
+    KnowledgeSourceSyncRun,
 )
 from app.models.organization import Organization
 from app.models.user import User
@@ -110,6 +123,29 @@ def _max_interval_minutes() -> int:
 
 def _lock_ttl_seconds() -> int:
     return max(1, int(settings.CONNECTOR_SYNC_LOCK_SECONDS))
+
+
+def _run_retention() -> int:
+    """每源保留的运行历史条数（<=0 按 1 兜底，避免误删当前行之外的全部历史）。"""
+    return max(1, int(settings.CONNECTOR_SYNC_RUN_RETENTION))
+
+
+def _normalize_run_trigger(trigger: str | None) -> str:
+    """触发方式闭集校验：未知值一律按 scheduled（不信任调用方自由字符串）。"""
+    return trigger if trigger in RUN_TRIGGERS else RUN_TRIGGER_SCHEDULED
+
+
+def _bounded_error_summary(errors: list[str]) -> str | None:
+    """错误码汇总：排序去重的稳定码集合，有界（≤10 项 / ≤500 字符）。
+
+    只放错误码，绝不拼接 URL、正文或原始异常文本。
+    """
+    if not errors:
+        return None
+    unique = sorted({str(code) for code in errors if code})
+    if not unique:
+        return None
+    return ", ".join(unique[:10])[:500]
 
 
 def _claim_statement(source_id: str, *, token: str, now: datetime, until: datetime):
@@ -651,7 +687,12 @@ class ConnectorService:
         # 留给同进程后续 sync_source 直接消费。
         _claimed_lock_tokens[source.id] = token
         try:
-            self.start_background_sync(source.id, status_already_running=True)
+            # 默认 trigger=manual（run-now 入口）；签名保持向后兼容，
+            # 既有只接受 status_already_running 的调用方/测试不需要改。
+            self.start_background_sync(
+                source.id,
+                status_already_running=True,
+            )
         except Exception:
             # 任务未能创建（如事件循环已关闭）：立即归还锁，避免白占 TTL。
             _claimed_lock_tokens.pop(source.id, None)
@@ -660,12 +701,17 @@ class ConnectorService:
         return source
 
     def start_background_sync(
-        self, source_id: str, *, status_already_running: bool = False
+        self,
+        source_id: str,
+        *,
+        status_already_running: bool = False,
+        trigger: str = RUN_TRIGGER_MANUAL,
     ) -> None:
         coro = self.sync_source(
             source_id,
             advance_schedule=False,
             status_already_running=status_already_running,
+            trigger=trigger,
         )
         try:
             task = asyncio.create_task(coro)
@@ -674,6 +720,179 @@ class ConnectorService:
             raise
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
+
+    # ── 同步运行历史（批次二十四）────────────────────────────────────
+    #
+    # 运行记录是旁路可观测性：始终开自己的短事务、吞掉自身所有异常。任何
+    # 记录失败都只写日志，绝不影响同步本身的状态、计数或返回值。
+
+    async def _record_run_start(
+        self,
+        source_id: str,
+        *,
+        trigger: str,
+        started: datetime | None = None,
+    ) -> int | None:
+        """``_start_sync_run`` 的哨兵包装：连助手自身的意外异常也不外泄。"""
+        try:
+            return await self._start_sync_run(source_id, trigger=trigger, started=started)
+        except Exception:
+            logger.exception("[CONNECTOR] 运行记录开始写入异常 source=%s", source_id)
+            return None
+
+    async def _record_run_finish(
+        self,
+        source_id: str,
+        run_id: int | None,
+        *,
+        outcome: SyncOutcome | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        """``_finish_sync_run`` 的哨兵包装：记录失败不得掩盖同步的原始结果/异常。"""
+        try:
+            await self._finish_sync_run(
+                source_id, run_id, outcome=outcome, error_code=error_code
+            )
+        except Exception:
+            logger.exception("[CONNECTOR] 运行记录结束写入异常 source=%s", source_id)
+
+    async def _start_sync_run(
+        self,
+        source_id: str,
+        *,
+        trigger: str,
+        started: datetime | None = None,
+    ) -> int | None:
+        """锁已持有后写一条 running 运行记录，返回行 id（失败返回 None）。
+
+        同一事务内先把该源遗留的 running 行收尾为 failed/interrupted（进程
+        崩溃或被新持有者抢占后的诚实记录），再插入本轮 running 行。
+        """
+        try:
+            async with AsyncSessionLocal() as db:
+                source = await db.get(KnowledgeSource, source_id)
+                if source is None:
+                    # 锁对应 source 已被删除：由同步核心按 not_found 处理。
+                    return None
+                now = started or utcnow()
+                await db.execute(
+                    update(KnowledgeSourceSyncRun)
+                    .where(
+                        KnowledgeSourceSyncRun.source_id == source_id,
+                        KnowledgeSourceSyncRun.status == RUN_RUNNING,
+                    )
+                    .values(
+                        status=RUN_FAILED,
+                        error_code=RUN_ERROR_INTERRUPTED,
+                        finished_at=now,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                run = KnowledgeSourceSyncRun(
+                    source_id=source_id,
+                    organization_id=source.organization_id,
+                    trigger=_normalize_run_trigger(trigger),
+                    status=RUN_RUNNING,
+                    started_at=now,
+                )
+                db.add(run)
+                await db.flush()
+                run_id = int(run.id)
+                await db.commit()
+                return run_id
+        except Exception:
+            logger.exception("[CONNECTOR] 写同步运行记录失败（开始） source=%s", source_id)
+            return None
+
+    async def _finish_sync_run(
+        self,
+        source_id: str,
+        run_id: int | None,
+        *,
+        outcome: SyncOutcome | None = None,
+        error_code: str | None = None,
+        finished: datetime | None = None,
+    ) -> None:
+        """把运行记录写成终态（失败静默），随后按保留策略清理旧行。
+
+        - 正常返回：status/计数映射自 ``SyncOutcome``；
+        - 未预期异常：调用方传 ``outcome=None``，记 failed + 稳定错误码；
+        - ``WHERE status='running'``：已被新持有者标为 interrupted/收尾的行
+          不会被本轮（失锁的旧运行）覆盖。
+        """
+        try:
+            values: dict[str, object] = {
+                "finished_at": finished or utcnow(),
+            }
+            if outcome is None:
+                values["status"] = RUN_FAILED
+                values["error_code"] = (error_code or "sync_exception")[:64]
+                values["error_summary"] = None
+            else:
+                values["status"] = (
+                    outcome.status if outcome.status in RUN_STATUSES else RUN_FAILED
+                )
+                values["ok"] = int(outcome.ok)
+                values["unchanged"] = int(outcome.unchanged)
+                values["failed"] = int(outcome.failed)
+                values["pruned"] = int(outcome.pruned)
+                code = outcome.errors[0] if outcome.errors else outcome.skipped_reason
+                values["error_code"] = str(code)[:64] if code else None
+                values["error_summary"] = _bounded_error_summary(outcome.errors)
+            async with AsyncSessionLocal() as db:
+                await db.execute(
+                    update(KnowledgeSourceSyncRun)
+                    .where(
+                        KnowledgeSourceSyncRun.id == run_id,
+                        KnowledgeSourceSyncRun.status == RUN_RUNNING,
+                    )
+                    .values(**values)
+                    .execution_options(synchronize_session=False)
+                )
+                await db.commit()
+        except Exception:
+            logger.exception("[CONNECTOR] 写同步运行记录失败（结束） source=%s", source_id)
+            return
+        await self._prune_sync_runs(source_id, keep_run_id=run_id)
+
+    async def _prune_sync_runs(self, source_id: str, *, keep_run_id: int | None) -> None:
+        """只保留该源最近 N 条运行记录（按 id 列表删除，SQLite/MySQL 通用）。
+
+        先按 ``started_at DESC, id DESC`` 取该源全部行 id，再切片出第 N 条之后
+        的最旧 id；删除时排除本轮刚收尾的行。任何失败只记日志。
+        """
+        try:
+            retention = _run_retention()
+            async with AsyncSessionLocal() as db:
+                ids = list(
+                    (
+                        await db.execute(
+                            select(KnowledgeSourceSyncRun.id)
+                            .where(KnowledgeSourceSyncRun.source_id == source_id)
+                            .order_by(
+                                KnowledgeSourceSyncRun.started_at.desc(),
+                                KnowledgeSourceSyncRun.id.desc(),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                stale_ids = [
+                    int(run_id)
+                    for run_id in ids[retention:]
+                    if keep_run_id is None or int(run_id) != int(keep_run_id)
+                ]
+                if not stale_ids:
+                    return
+                await db.execute(
+                    delete(KnowledgeSourceSyncRun).where(
+                        KnowledgeSourceSyncRun.id.in_(stale_ids)
+                    )
+                )
+                await db.commit()
+        except Exception:
+            logger.exception("[CONNECTOR] 清理同步运行记录失败 source=%s", source_id)
 
     # ── 同步核心 ─────────────────────────────────────────────────────
 
@@ -689,6 +908,7 @@ class ConnectorService:
         advance_schedule: bool = True,
         status_already_running: bool = False,
         lock_token: str | None = None,
+        trigger: str = RUN_TRIGGER_SCHEDULED,
     ) -> SyncOutcome:
         token = lock_token or _claimed_lock_tokens.pop(source_id, None)
         if source_id in _active_sources:
@@ -712,8 +932,14 @@ class ConnectorService:
                     skipped_reason="locked",
                 )
         _active_sources.add(source_id)
+        # 锁已成功持有才记运行历史；claim 之前/失败就返回的路径不产生行。
+        run_id = await self._record_run_start(
+            source_id,
+            trigger=trigger,
+            started=as_naive_utc(now) if now is not None else None,
+        )
         try:
-            return await self._sync_source_locked(
+            outcome = await self._sync_source_locked(
                 source_id,
                 fetcher=fetcher,
                 sitemap_fetcher=sitemap_fetcher,
@@ -727,8 +953,12 @@ class ConnectorService:
         except Exception:
             # 未预期异常不得把 source 永久留在 running（可观测的失败终态）；
             # 只有仍持有锁时才写状态，避免覆盖已重领锁的新一轮同步结果。
+            await self._record_run_finish(source_id, run_id, outcome=None)
             await self._mark_source_failed(source_id, token)
             raise
+        else:
+            await self._record_run_finish(source_id, run_id, outcome=outcome)
+            return outcome
         finally:
             _active_sources.discard(source_id)
             await self._release_lock_quietly(source_id, token)
