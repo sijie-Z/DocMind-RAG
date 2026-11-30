@@ -419,7 +419,8 @@ async def list_groups(
 ):
     # RFC 7644：startIndex 是 1-based；0/负数按最左页处理（clamp 到 1）。
     start_index = _query_int(request, "startIndex", 1, minimum=1, maximum=2**31 - 1, clamp_min=True)
-    count = _query_int(request, "count", 100, minimum=1, maximum=500)
+    # count=0 与 Users 口径一致：合法但返回空页（totalResults 仍为过滤后总数）。
+    count = _query_int(request, "count", 100, minimum=0, maximum=500)
     scim_filter = parse_group_filter(request.query_params.get("filter"))
     rows, total = await scim_groups.list_groups(
         db, identity.organization_id, start_index, count, scim_filter

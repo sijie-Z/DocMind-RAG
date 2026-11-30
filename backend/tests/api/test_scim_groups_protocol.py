@@ -119,11 +119,32 @@ async def test_list_pagination_and_start_index_clamping(scim_api):
     assert oversized.json()["itemsPerPage"] <= 500
 
 
-@pytest.mark.parametrize("params", [{"count": 0}, {"count": -1}, {"startIndex": "x"}])
+@pytest.mark.parametrize("params", [{"count": -1}, {"startIndex": "x"}])
 async def test_invalid_pagination_is_400_invalid_value(scim_api, params):
     response = await scim_api.client.get(GROUPS, params=params, headers=_auth(scim_api))
     assert response.status_code == 400, response.text
     assert response.json()["scimType"] == "invalidValue"
+
+
+async def test_count_zero_matches_users_empty_page_semantics(scim_api):
+    await _create(scim_api, "Zero-1")
+    await _create(scim_api, "Zero-2")
+
+    groups_zero = await scim_api.client.get(GROUPS, params={"count": 0}, headers=_auth(scim_api))
+    groups_all = await scim_api.client.get(GROUPS, headers=_auth(scim_api))
+    users_zero = await scim_api.client.get(
+        f"{SCIM}/Users", params={"count": 0}, headers=_auth(scim_api)
+    )
+    users_all = await scim_api.client.get(f"{SCIM}/Users", headers=_auth(scim_api))
+
+    for response in (groups_zero, users_zero):
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["itemsPerPage"] == 0
+        assert body["Resources"] == []
+    # totalResults 仍是过滤后总数，与默认分页一致。
+    assert groups_zero.json()["totalResults"] == groups_all.json()["totalResults"] == 2
+    assert users_zero.json()["totalResults"] == users_all.json()["totalResults"] > 0
 
 
 async def test_filters_display_name_case_insensitive_and_external_id(scim_api):
