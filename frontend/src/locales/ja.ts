@@ -1200,6 +1200,9 @@ export default {
     intervalMinutes: '同期間隔（分）',
     intervalHint: '{min}〜{max} 分で設定できます（既定 60 分）',
     enabled: '自動同期を有効化',
+    alertOnFailure: '同期失敗時に組織管理者へ通知',
+    alertOnFailureHint:
+      '同期が失敗で終了した場合、組織の所有者と管理者にアプリ内通知を送信します。成功・一部失敗・スキップでは通知しません。',
     status: '最新ステータス',
     statusNever: '未同期',
     statusValues: { running: '同期中', success: '成功', partial: '一部失敗', failed: '失敗' },

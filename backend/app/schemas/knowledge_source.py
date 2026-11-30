@@ -39,6 +39,7 @@ class KnowledgeSourceCreate(BaseModel):
         description="同步间隔（分钟，下限 15）",
     )
     enabled: bool = Field(True, description="创建后是否启用自动同步")
+    alert_on_failure: bool = Field(True, description="同步终态为失败时是否通知组织管理员（默认开）")
 
 
 class KnowledgeSourceUpdate(BaseModel):
@@ -49,6 +50,9 @@ class KnowledgeSourceUpdate(BaseModel):
     enabled: bool | None = None
     source_type: SourceType | None = Field(None, description="不可变：与当前类型不同则 422")
     sitemap_url: str | None = Field(None, description="sitemap 入口 URL（仅 sitemap 源）")
+    alert_on_failure: bool | None = Field(
+        None, description="同步失败时是否通知组织管理员（默认开）"
+    )
 
 
 class KnowledgeSourceItemResponse(BaseModel):
@@ -75,6 +79,7 @@ class KnowledgeSourceResponse(BaseModel):
     urls: list[str]
     interval_minutes: int
     enabled: bool
+    alert_on_failure: bool = True
     created_by: int
     next_sync_at: datetime | None = None
     last_synced_at: datetime | None = None

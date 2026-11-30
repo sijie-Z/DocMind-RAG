@@ -36,6 +36,8 @@ export interface KnowledgeSource {
   urls: string[]
   interval_minutes: number
   enabled: boolean
+  /** 批次二十七：同步终态为失败时是否通知组织管理员（默认开）。 */
+  alert_on_failure: boolean
   created_by: number
   next_sync_at: string | null
   last_synced_at: string | null
@@ -63,6 +65,7 @@ export interface KnowledgeSourceCreatePayload {
   urls: string[]
   interval_minutes: number
   enabled: boolean
+  alert_on_failure?: boolean
 }
 
 export type KnowledgeSourceUpdatePayload = Partial<KnowledgeSourceCreatePayload>

@@ -505,3 +505,47 @@ async def test_item_response_exposes_retry_count_and_errors(api):
     assert body["items"][0]["retry_count"] == 2
     assert body["items"][0]["error"] == "fetch_error: timeout"
     assert body["last_error"] == "2 个 URL 同步失败"
+
+
+# ── 批次二十七：失败告警开关 ────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_alert_on_failure_default_create_update_and_response(api):
+    """默认开；创建/更新透传；列表/详情响应一致；更新其它字段不重置开关。"""
+    created = await _create(api)
+    assert created.status_code == 201, created.text
+    body = created.json()
+    assert body["alert_on_failure"] is True
+    source_id = body["id"]
+
+    created_off = await _create(api, name="Off", alert_on_failure=False)
+    assert created_off.status_code == 201, created_off.text
+    off_id = created_off.json()["id"]
+    assert created_off.json()["alert_on_failure"] is False
+
+    listing = await api.client.get("/api/v1/knowledge-sources/")
+    flags = {row["id"]: row["alert_on_failure"] for row in listing.json()["data"]}
+    assert flags == {source_id: True, off_id: False}
+
+    detail = await api.client.get(f"/api/v1/knowledge-sources/{off_id}")
+    assert detail.status_code == 200
+    assert detail.json()["alert_on_failure"] is False
+
+    updated = await api.client.put(
+        f"/api/v1/knowledge-sources/{source_id}", json={"alert_on_failure": False}
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["alert_on_failure"] is False
+
+    renamed = await api.client.put(
+        f"/api/v1/knowledge-sources/{source_id}", json={"name": "Renamed"}
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["alert_on_failure"] is False
+
+    async with api.factory() as db:
+        stored = await db.get(KnowledgeSource, source_id)
+        assert stored.alert_on_failure is False
+        stored_off = await db.get(KnowledgeSource, off_id)
+        assert stored_off.alert_on_failure is False

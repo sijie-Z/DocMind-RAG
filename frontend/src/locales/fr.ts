@@ -1201,6 +1201,9 @@ export default {
     intervalMinutes: 'Intervalle de synchronisation (minutes)',
     intervalHint: 'Entre {min} et {max} minutes (60 par défaut)',
     enabled: 'Activer la synchronisation automatique',
+    alertOnFailure: 'Notifier les admins en cas d’échec de synchronisation',
+    alertOnFailureHint:
+      'Si une synchronisation se termine en échec, envoyer une notification in-app au propriétaire et aux administrateurs de l’organisation. Les succès, échecs partiels et exécutions ignorées ne déclenchent aucune alerte.',
     status: 'Dernier état',
     statusNever: 'Jamais synchronisé',
     statusValues: { running: 'Synchronisation', success: 'Succès', partial: 'Échec partiel', failed: 'Échec' },
