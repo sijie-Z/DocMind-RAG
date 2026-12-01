@@ -534,6 +534,30 @@ async def test_network_and_unexpected_errors_map_to_bounded_codes():
         assert "boom" not in str(exc.value)
 
 
+@pytest.mark.asyncio
+async def test_rate_limit_failure_makes_exactly_one_sdk_call():
+    """429 只允许一次 SDK 调用：限流必须立即有界失败，绝不重试风暴。
+
+    只断言最终错误码无法发现「有限次数重试」；这里同时钉住 fake 客户端的调用次数。
+    """
+    list_minio = FakeMinio(list_error=_s3_error(429, "SlowDown"))
+    client, _ = _client(list_minio)
+    with pytest.raises(ConnectorFetchError) as list_exc:
+        await _list(client)
+    assert list_exc.value.code == "s3_rate_limited"
+    assert len(list_minio.list_calls) == 1
+
+    get_minio = FakeMinio(
+        contents={"docs/a.md": b"text"},
+        get_error=_s3_error(429, "SlowDown"),
+    )
+    client, _ = _client(get_minio)
+    with pytest.raises(ConnectorFetchError) as get_exc:
+        await _get(client, "docs/a.md")
+    assert get_exc.value.code == "s3_rate_limited"
+    assert len(get_minio.get_calls) == 1
+
+
 # ── 重定向 / 默认工厂 ────────────────────────────────────────────────
 
 
