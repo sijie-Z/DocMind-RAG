@@ -117,7 +117,55 @@
             }}
           </template>
         </n-form-item>
-        <template v-else>
+        <template v-else-if="form.sourceType === 'notion'">
+          <n-form-item :label="t('knowledgeSources.notionPageIds')" required>
+            <n-input
+              v-model:value="form.notionPageIdsText"
+              type="textarea"
+              :autosize="{ minRows: 3, maxRows: 8 }"
+              :placeholder="t('knowledgeSources.notionPageIdsPlaceholder')"
+              data-test="connector-notion-page-ids"
+            />
+            <template #feedback>
+              {{
+                t('knowledgeSources.notionPageIdsHint', {
+                  max: CONNECTOR_NOTION_MAX_PAGE_IDS
+                })
+              }}
+            </template>
+          </n-form-item>
+          <n-form-item
+            :label="t('knowledgeSources.notionToken')"
+            :required="!editingId || !editingHasNotionToken"
+          >
+            <n-input
+              v-model:value="form.notionToken"
+              type="password"
+              show-password-on="click"
+              :placeholder="t('knowledgeSources.notionTokenPlaceholder')"
+              data-test="connector-notion-token"
+            />
+          </n-form-item>
+          <p class="-mt-2 mb-3 text-xs text-slate-500 dark:text-slate-400">
+            {{
+              editingId && editingHasNotionToken
+                ? t('knowledgeSources.notionTokenKeepHint')
+                : t('knowledgeSources.notionTokenHint')
+            }}
+          </p>
+          <n-form-item
+            v-if="editingId && editingHasNotionToken"
+            :label="t('knowledgeSources.notionTokenClear')"
+          >
+            <n-switch
+              v-model:value="form.clearNotionToken"
+              :disabled="!!form.notionToken.trim()"
+              data-test="connector-notion-clear-token"
+            />
+            <template #feedback>{{ t('knowledgeSources.notionTokenClearHint') }}</template>
+          </n-form-item>
+        </template>
+        <template v-else-if="form.sourceType === 'github'">
           <n-form-item :label="t('knowledgeSources.githubRepo')" required>
             <n-input
               v-model:value="form.githubRepo"
@@ -159,6 +207,7 @@
           >
             <n-switch
               v-model:value="form.clearGithubToken"
+              :disabled="!!form.githubToken.trim()"
               data-test="connector-github-clear-token"
             />
             <template #feedback>{{ t('knowledgeSources.githubTokenClearHint') }}</template>
@@ -280,7 +329,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import { computed, h, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   NButton,
@@ -323,6 +372,7 @@ import {
   CONNECTOR_MAX_INTERVAL_MINUTES,
   CONNECTOR_MAX_URL_LENGTH,
   CONNECTOR_MIN_INTERVAL_MINUTES,
+  CONNECTOR_NOTION_MAX_PAGE_IDS,
   CONNECTOR_SITEMAP_MAX_FILES,
   CONNECTOR_SITEMAP_MAX_PAGES,
   formatConnectorTime,
@@ -342,6 +392,7 @@ const error = ref<string | null>(null)
 const showForm = ref(false)
 const editingId = ref<string | null>(null)
 const editingHasToken = ref(false)
+const editingHasNotionToken = ref(false)
 
 const form = reactive({
   name: '',
@@ -354,6 +405,9 @@ const form = reactive({
   githubPathsText: '',
   githubToken: '',
   clearGithubToken: false,
+  notionPageIdsText: '',
+  notionToken: '',
+  clearNotionToken: false,
   intervalMinutes: 60,
   enabled: true,
   alertOnFailure: true
@@ -363,10 +417,38 @@ const knowledgeBaseOptions = computed(() =>
   knowledgeBases.value.map((kb) => ({ label: kb.name, value: kb.id }))
 )
 
+// 新令牌与「清除已保存令牌」互斥：输入新令牌即取消清除，开启清除即清空输入，
+// 避免前端可提交「notion_token + clear_notion_token」这种服务端必然 422 的组合。
+watch(
+  () => form.clearGithubToken,
+  (value) => {
+    if (value) form.githubToken = ''
+  }
+)
+watch(
+  () => form.githubToken,
+  (value) => {
+    if (value.trim()) form.clearGithubToken = false
+  }
+)
+watch(
+  () => form.clearNotionToken,
+  (value) => {
+    if (value) form.notionToken = ''
+  }
+)
+watch(
+  () => form.notionToken,
+  (value) => {
+    if (value.trim()) form.clearNotionToken = false
+  }
+)
+
 const sourceTypeOptions = computed(() => [
   { label: t('knowledgeSources.typeValues.url'), value: 'url' },
   { label: t('knowledgeSources.typeValues.sitemap'), value: 'sitemap' },
-  { label: t('knowledgeSources.typeValues.github'), value: 'github' }
+  { label: t('knowledgeSources.typeValues.github'), value: 'github' },
+  { label: t('knowledgeSources.typeValues.notion'), value: 'notion' }
 ])
 
 const statusType = (status: KnowledgeSourceStatus | null) => {
@@ -565,6 +647,7 @@ const loadAll = async () => {
 const openCreate = () => {
   editingId.value = null
   editingHasToken.value = false
+  editingHasNotionToken.value = false
   form.name = ''
   form.knowledgeBaseId = knowledgeBases.value[0]?.id ?? null
   form.sourceType = 'url'
@@ -575,6 +658,9 @@ const openCreate = () => {
   form.githubPathsText = ''
   form.githubToken = ''
   form.clearGithubToken = false
+  form.notionPageIdsText = ''
+  form.notionToken = ''
+  form.clearNotionToken = false
   form.intervalMinutes = 60
   form.enabled = true
   form.alertOnFailure = true
@@ -584,6 +670,7 @@ const openCreate = () => {
 const openEdit = (source: KnowledgeSource) => {
   editingId.value = source.id
   editingHasToken.value = source.has_github_token === true
+  editingHasNotionToken.value = source.has_notion_token === true
   form.name = source.name
   form.knowledgeBaseId = source.knowledge_base_id
   form.sourceType = source.source_type
@@ -595,6 +682,9 @@ const openEdit = (source: KnowledgeSource) => {
   // 令牌只写：编辑不回填，留空表示保留现有令牌；清除需显式开关。
   form.githubToken = ''
   form.clearGithubToken = false
+  form.notionPageIdsText = (source.notion_page_ids || []).join('\n')
+  form.notionToken = ''
+  form.clearNotionToken = false
   form.intervalMinutes = source.interval_minutes
   form.enabled = source.enabled
   form.alertOnFailure = source.alert_on_failure !== false
@@ -603,6 +693,7 @@ const openEdit = (source: KnowledgeSource) => {
 
 const parsedUrls = () => parseUrlLines(form.urlsText)
 const parsedGithubPaths = () => parseUrlLines(form.githubPathsText)
+const parsedNotionPageIds = () => parseUrlLines(form.notionPageIdsText)
 
 const formErrorKey = (error: ConnectorFormError): string => {
   if (error === 'urlTooLong') return 'knowledgeSources.urlTooLong'
@@ -611,6 +702,9 @@ const formErrorKey = (error: ConnectorFormError): string => {
   if (error === 'githubBranchInvalid') return 'knowledgeSources.githubBranchInvalid'
   if (error === 'githubPathsInvalid') return 'knowledgeSources.githubPathsInvalid'
   if (error === 'githubTokenTooLong') return 'knowledgeSources.githubTokenTooLong'
+  if (error === 'notionPageIdsInvalid') return 'knowledgeSources.notionPageIdsInvalid'
+  if (error === 'notionTokenRequired') return 'knowledgeSources.notionTokenRequired'
+  if (error === 'notionTokenTooLong') return 'knowledgeSources.notionTokenTooLong'
   return 'knowledgeSources.requiredHint'
 }
 
@@ -625,14 +719,17 @@ const save = async () => {
     githubRepo: form.githubRepo,
     githubBranch: form.githubBranch,
     githubPaths: parsedGithubPaths(),
-    githubToken: form.githubToken
+    githubToken: form.githubToken,
+    notionPageIds: parsedNotionPageIds(),
+    notionToken: form.notionToken,
+    notionTokenRequired: !editingId.value || !editingHasNotionToken.value
   })
   if (validationError) {
     const key = formErrorKey(validationError)
     message.warning(
       validationError === 'urlTooLong'
         ? t(key, { max: CONNECTOR_MAX_URL_LENGTH })
-        : validationError === 'githubTokenTooLong'
+        : validationError === 'githubTokenTooLong' || validationError === 'notionTokenTooLong'
           ? t(key, { max: 500 })
           : t(key)
     )
@@ -648,6 +745,7 @@ const save = async () => {
       alert_on_failure: form.alertOnFailure
     }
     const token = form.githubToken.trim()
+    const notionToken = form.notionToken.trim()
     const payload =
       form.sourceType === 'sitemap'
         ? {
@@ -670,7 +768,19 @@ const save = async () => {
                 ? { clear_github_token: true }
                 : {})
             }
-          : { ...base, source_type: 'url' as const, urls }
+          : form.sourceType === 'notion'
+            ? {
+                ...base,
+                source_type: 'notion' as const,
+                notion_page_ids: parsedNotionPageIds(),
+                urls: [],
+                // 只写字段：留空不提交（编辑时保留现有令牌）。
+                ...(notionToken ? { notion_token: notionToken } : {}),
+                ...(editingId.value && form.clearNotionToken
+                  ? { clear_notion_token: true }
+                  : {})
+              }
+            : { ...base, source_type: 'url' as const, urls }
     if (editingId.value) {
       await updateKnowledgeSource(editingId.value, payload)
       message.success(t('knowledgeSources.updateSuccess'))
@@ -784,7 +894,9 @@ const columns = computed<DataTableColumns<KnowledgeSource>>(() => [
                   ? 'info'
                   : source.source_type === 'github'
                     ? 'success'
-                    : 'default'
+                    : source.source_type === 'notion'
+                      ? 'warning'
+                      : 'default'
             },
             { default: () => t(`knowledgeSources.typeValues.${source.source_type}`) }
           ),
@@ -813,11 +925,21 @@ const columns = computed<DataTableColumns<KnowledgeSource>>(() => [
                   { count: source.item_count }
                 )}`
               )
-            : h(
-                'p',
-                { class: 'text-xs text-slate-500 dark:text-slate-400' },
-                t('knowledgeSources.urlCount', { count: source.urls.length })
-              )
+            : source.source_type === 'notion'
+              ? h(
+                  'p',
+                  { class: 'text-xs text-slate-500 dark:text-slate-400' },
+                  `${t('knowledgeSources.notionRootCount', {
+                    count: (source.notion_page_ids || []).length
+                  })} · ${t('knowledgeSources.discoveredCount', {
+                    count: source.item_count
+                  })}`
+                )
+              : h(
+                  'p',
+                  { class: 'text-xs text-slate-500 dark:text-slate-400' },
+                  t('knowledgeSources.urlCount', { count: source.urls.length })
+                )
       ])
   },
   {

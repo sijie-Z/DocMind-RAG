@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 MIN_INTERVAL_MINUTES = 15
 MAX_INTERVAL_MINUTES = 10080
 
-SourceType = Literal["url", "sitemap", "github"]
+SourceType = Literal["url", "sitemap", "github", "notion"]
 
 
 class KnowledgeSourceCreate(BaseModel):
@@ -24,11 +24,12 @@ class KnowledgeSourceCreate(BaseModel):
     knowledge_base_id: str = Field(
         ..., min_length=1, max_length=36, description="目标知识库（必须是本组织）"
     )
-    # sitemap/github 源必须为空数组；url 源至少一条（服务层校验并区分 400/422）。
+    # sitemap/github/notion 源必须为空数组；url 源至少一条（服务层校验并区分 400/422）。
     urls: list[str] = Field(
-        default_factory=list, description="URL 列表（source_type=sitemap/github 时必须为空）"
+        default_factory=list,
+        description="URL 列表（source_type=sitemap/github/notion 时必须为空）",
     )
-    source_type: SourceType = Field("url", description="数据源类型：url/sitemap/github")
+    source_type: SourceType = Field("url", description="数据源类型：url/sitemap/github/notion")
     sitemap_url: str | None = Field(
         None, description="sitemap 入口 URL（source_type=sitemap 时必填）"
     )
@@ -39,6 +40,14 @@ class KnowledgeSourceCreate(BaseModel):
     github_paths: list[str] | None = Field(None, description="路径前缀列表；空=全仓库")
     github_token: str | None = Field(
         None, description="GitHub PAT（只写；私有仓库需要，公开仓库可省略）"
+    )
+    # Notion 字段（仅 source_type=notion）。token 只写、永不回显；单页 ID 的
+    # 形状/数量由服务层线性校验（避免 schema 422 回显敏感原文）。
+    notion_page_ids: list[str] | None = Field(
+        None, description="Notion 根页面 ID 列表（1–20 个；带/不带连字符 UUID）"
+    )
+    notion_token: str | None = Field(
+        None, description="Notion integration token（只写；创建时必填）"
     )
     interval_minutes: int = Field(
         60,
@@ -53,7 +62,7 @@ class KnowledgeSourceCreate(BaseModel):
 class KnowledgeSourceUpdate(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=200)
     knowledge_base_id: str | None = Field(None, min_length=1, max_length=36)
-    urls: list[str] | None = Field(None, description="URL 列表（sitemap/github 源不可更新）")
+    urls: list[str] | None = Field(None, description="URL 列表（sitemap/github/notion 源不可更新）")
     interval_minutes: int | None = Field(None, ge=MIN_INTERVAL_MINUTES, le=MAX_INTERVAL_MINUTES)
     enabled: bool | None = None
     source_type: SourceType | None = Field(None, description="不可变：与当前类型不同则 422")
@@ -69,6 +78,15 @@ class KnowledgeSourceUpdate(BaseModel):
         None, description="新 GitHub PAT（只写；留空/省略=保留现有令牌）"
     )
     clear_github_token: bool = Field(False, description="显式清除已保存的 GitHub 令牌")
+    # Notion 字段（仅 notion 源）：page_ids 变更清空受影响 item 的增量游标；
+    # token 留空/省略=保留现有令牌，显式 clear_notion_token 清除。
+    notion_page_ids: list[str] | None = Field(
+        None, description="Notion 根页面 ID 列表（仅 notion 源；省略=保持不变）"
+    )
+    notion_token: str | None = Field(
+        None, description="新 Notion integration token（只写；留空/省略=保留现有令牌）"
+    )
+    clear_notion_token: bool = Field(False, description="显式清除已保存的 Notion token")
     alert_on_failure: bool | None = Field(
         None, description="同步失败时是否通知组织管理员（默认开）"
     )
@@ -100,6 +118,9 @@ class KnowledgeSourceResponse(BaseModel):
     github_branch: str | None = None
     github_paths: list[str] = []
     has_github_token: bool = False
+    # notion 源（批次二十九）：page ids 可回显；token 只写，仅暴露 bool。
+    notion_page_ids: list[str] = []
+    has_notion_token: bool = False
     urls: list[str]
     interval_minutes: int
     enabled: bool

@@ -69,6 +69,7 @@ from app.models.knowledge_source import (
     SOURCE_RUNNING,
     SOURCE_SUCCESS,
     SOURCE_TYPE_GITHUB,
+    SOURCE_TYPE_NOTION,
     SOURCE_TYPE_SITEMAP,
     SOURCE_TYPE_URL,
     SOURCE_TYPES,
@@ -99,6 +100,16 @@ from app.services.connector_github import (
     normalize_github_paths,
     normalize_github_repo,
     validate_github_token,
+)
+from app.services.connector_notion import (
+    NotionClient,
+    NotionPage,
+    NotionValidationError,
+    build_default_notion_client,
+    discover_notion_pages,
+    normalize_notion_page_ids,
+    notion_item_url,
+    validate_notion_token,
 )
 from app.services.connector_sitemap import discover_sitemap
 from app.services.knowledge_base_service import knowledge_base_service
@@ -304,6 +315,9 @@ class _SourceSnapshot:
     github_paths: list[str] | None = None
     github_token_ciphertext: str | None = None
     github_token_fingerprint: str | None = None
+    notion_page_ids: list[str] | None = None
+    notion_token_ciphertext: str | None = None
+    notion_token_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -320,6 +334,10 @@ class _ItemSnapshot:
     # github 源专用：仓库内相对路径与本次发现返回的 blob sha（增量判据）。
     github_path: str | None = None
     github_blob_sha: str | None = None
+    # notion 源专用：页面 ID、本次发现返回的 last_edited_time 与标题。
+    notion_page_id: str | None = None
+    notion_last_edited_time: str | None = None
+    notion_title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -361,6 +379,8 @@ class _ReconcileResult:
 ITEM_ERROR_NOT_IN_SITEMAP = "not_in_sitemap"
 # 同上，github 源：文件不在最近一次成功的仓库发现集中（下线但保留游标）。
 ITEM_ERROR_NOT_IN_GITHUB = "not_in_github"
+# 同上，notion 源：页面不在最近一次成功的页面发现集中（下线但保留游标）。
+ITEM_ERROR_NOT_IN_NOTION = "not_in_notion"
 # update_source 的「未提供」哨兵：None 是显式 null（sitemap 源不合法），二者必须区分。
 _UNSET = object()
 
@@ -403,6 +423,41 @@ def github_token_fingerprint(ciphertext: str | None) -> str | None:
 
     指纹不是凭据，也不可逆推明文；调用方只比较相等性，绝不记录/回显。
     """
+    if not ciphertext:
+        return None
+    return hashlib.sha256(ciphertext.encode("utf-8")).hexdigest()
+
+
+def _notion_validation(fn, *args):
+    """把客户端模块的 Notion 输入校验异常映射为 422（消息不回显 token）。"""
+    try:
+        return fn(*args)
+    except NotionValidationError as exc:
+        raise UnprocessableEntityError(str(exc)) from exc
+
+
+def encrypt_notion_token(token: str) -> str:
+    """用现有 Fernet helper 加密 Notion integration token；未配置密钥时 422。"""
+    try:
+        return encrypt_secret(token)
+    except WebhookEncryptionError as exc:
+        raise UnprocessableEntityError(
+            "未配置 WEBHOOK_ENCRYPTION_KEY，无法保存 Notion integration token"
+        ) from exc
+
+
+def decrypt_notion_token(ciphertext: str) -> str:
+    """解密 token；密钥不匹配/密文损坏时抛有界 ConnectorFetchError。"""
+    try:
+        return decrypt_secret(ciphertext)
+    except WebhookEncryptionError as exc:
+        raise ConnectorFetchError(
+            "notion_token_error", "Notion 令牌无法解密（加密密钥已变更或密文损坏）"
+        ) from exc
+
+
+def notion_token_fingerprint(ciphertext: str | None) -> str | None:
+    """密文的 sha256 指纹（只用于「发现期间令牌被轮换/清除」检测）。"""
     if not ciphertext:
         return None
     return hashlib.sha256(ciphertext.encode("utf-8")).hexdigest()
@@ -583,6 +638,8 @@ class ConnectorService:
         github_branch: str | None = None,
         github_paths: list[str] | None = None,
         github_token: str | None = None,
+        notion_page_ids: list[str] | None = None,
+        notion_token: str | None = None,
         alert_on_failure: bool = True,
     ) -> KnowledgeSource:
         await self._validate_knowledge_base(db, org_id, knowledge_base_id)
@@ -621,12 +678,16 @@ class ConnectorService:
         normalized_github_branch: str | None = None
         normalized_github_paths: list[str] | None = None
         github_token_ciphertext: str | None = None
+        normalized_notion_page_ids: list[str] | None = None
+        notion_token_ciphertext: str | None = None
         if source_type == SOURCE_TYPE_SITEMAP:
             # 互斥：sitemap 源的条目全部来自发现，urls 必须为空数组。
             if urls:
                 raise UnprocessableEntityError("sitemap 数据源不能配置 URL 列表")
             if github_repo is not None or github_branch is not None or github_paths or github_token:
                 raise UnprocessableEntityError("sitemap 数据源不支持 GitHub 字段")
+            if notion_page_ids is not None or notion_token:
+                raise UnprocessableEntityError("sitemap 数据源不支持 Notion 字段")
             normalized_sitemap = normalize_sitemap_url(sitemap_url)
         elif source_type == SOURCE_TYPE_GITHUB:
             # 互斥：github 源的条目全部来自仓库发现，urls 必须为空，且不接受 sitemap。
@@ -634,6 +695,8 @@ class ConnectorService:
                 raise UnprocessableEntityError("GitHub 数据源不能配置 URL 列表")
             if sitemap_url is not None:
                 raise UnprocessableEntityError("GitHub 数据源不支持 sitemap_url")
+            if notion_page_ids is not None or notion_token:
+                raise UnprocessableEntityError("GitHub 数据源不支持 Notion 字段")
             if not github_repo or not str(github_repo).strip():
                 raise UnprocessableEntityError("GitHub 数据源必须提供 owner/name 仓库")
             normalized_github_repo = _github_validation(normalize_github_repo, github_repo)
@@ -643,11 +706,32 @@ class ConnectorService:
                 token = _github_validation(validate_github_token, github_token)
                 # 明文只在本函数栈内存在：落库前立即加密，绝不写日志/审计。
                 github_token_ciphertext = encrypt_github_token(token)
+        elif source_type == SOURCE_TYPE_NOTION:
+            # 互斥：notion 源的条目全部来自页面发现，urls 必须为空，且不接受
+            # sitemap/GitHub 字段；根页面 ID 与 token 均必填。
+            if urls:
+                raise UnprocessableEntityError("Notion 数据源不能配置 URL 列表")
+            if sitemap_url is not None:
+                raise UnprocessableEntityError("Notion 数据源不支持 sitemap_url")
+            if github_repo is not None or github_branch is not None or github_paths or github_token:
+                raise UnprocessableEntityError("Notion 数据源不支持 GitHub 字段")
+            if not notion_page_ids:
+                raise UnprocessableEntityError("Notion 数据源必须提供至少一个根页面 ID")
+            normalized_notion_page_ids = _notion_validation(
+                normalize_notion_page_ids, notion_page_ids
+            )
+            if not notion_token or not str(notion_token).strip():
+                raise UnprocessableEntityError("Notion 数据源必须提供 integration token")
+            token = _notion_validation(validate_notion_token, notion_token)
+            # 明文只在本函数栈内存在：落库前立即加密，绝不写日志/审计。
+            notion_token_ciphertext = encrypt_notion_token(token)
         else:
             if sitemap_url is not None:
                 raise UnprocessableEntityError("URL 数据源不支持 sitemap_url")
             if github_repo is not None or github_branch is not None or github_paths or github_token:
                 raise UnprocessableEntityError("URL 数据源不支持 GitHub 字段")
+            if notion_page_ids is not None or notion_token:
+                raise UnprocessableEntityError("URL 数据源不支持 Notion 字段")
             normalized = normalize_source_urls(urls)
         now = utcnow()
         source = KnowledgeSource(
@@ -661,6 +745,8 @@ class ConnectorService:
             github_branch=normalized_github_branch,
             github_paths=normalized_github_paths,
             github_token_ciphertext=github_token_ciphertext,
+            notion_page_ids=normalized_notion_page_ids,
+            notion_token_ciphertext=notion_token_ciphertext,
             urls=normalized,
             interval_minutes=int(interval_minutes),
             enabled=bool(enabled),
@@ -702,6 +788,9 @@ class ConnectorService:
         github_paths: list[str] | None | object = _UNSET,
         github_token: str | None = None,
         clear_github_token: bool = False,
+        notion_page_ids: list[str] | None = None,
+        notion_token: str | None = None,
+        clear_notion_token: bool = False,
         alert_on_failure: bool | None = None,
     ) -> KnowledgeSource:
         source = await self.get_source(db, org_id, source_id)
@@ -710,6 +799,7 @@ class ConnectorService:
             raise UnprocessableEntityError("数据源类型创建后不可修改")
         is_sitemap = current_type == SOURCE_TYPE_SITEMAP
         is_github = current_type == SOURCE_TYPE_GITHUB
+        is_notion = current_type == SOURCE_TYPE_NOTION
         github_field_provided = (
             github_repo is not None
             or github_branch is not _UNSET
@@ -719,6 +809,13 @@ class ConnectorService:
         )
         if not is_github and github_field_provided:
             raise UnprocessableEntityError("仅 GitHub 数据源支持 GitHub 字段")
+        notion_field_provided = (
+            notion_page_ids is not None
+            or bool(notion_token and notion_token.strip())
+            or bool(clear_notion_token)
+        )
+        if not is_notion and notion_field_provided:
+            raise UnprocessableEntityError("仅 Notion 数据源支持 Notion 字段")
         if is_sitemap:
             if urls:
                 # sitemap 源的条目全部来自发现：非空 URL 列表一律拒绝；
@@ -733,6 +830,11 @@ class ConnectorService:
                 raise UnprocessableEntityError("GitHub 数据源不支持 URL 列表")
             if sitemap_url is not _UNSET:
                 raise UnprocessableEntityError("GitHub 数据源不支持 sitemap_url")
+        elif is_notion:
+            if urls:
+                raise UnprocessableEntityError("Notion 数据源不支持 URL 列表")
+            if sitemap_url is not _UNSET:
+                raise UnprocessableEntityError("Notion 数据源不支持 sitemap_url")
         elif sitemap_url is not _UNSET:
             raise UnprocessableEntityError("URL 数据源不支持 sitemap_url")
         kb_changed = knowledge_base_id is not None and knowledge_base_id != source.knowledge_base_id
@@ -773,8 +875,24 @@ class ConnectorService:
                 source.github_token_ciphertext = encrypt_github_token(token)
             if clear_github_token:
                 source.github_token_ciphertext = None
+        notion_config_changed = False
+        if is_notion:
+            if clear_notion_token and notion_token is not None and notion_token.strip():
+                raise UnprocessableEntityError("不能同时提供新令牌与清除令牌")
+            if notion_page_ids is not None:
+                validated_ids = _notion_validation(normalize_notion_page_ids, notion_page_ids)
+                if validated_ids != list(source.notion_page_ids or []):
+                    source.notion_page_ids = validated_ids
+                    notion_config_changed = True
+            if notion_token is not None and notion_token.strip():
+                # 令牌轮换不改变页面内容：不强制重抓（计划口径）；发现期间
+                # 轮换由 _reconcile_notion_items 的指纹复检判定 source_changed。
+                token = _notion_validation(validate_notion_token, notion_token)
+                source.notion_token_ciphertext = encrypt_notion_token(token)
+            if clear_notion_token:
+                source.notion_token_ciphertext = None
         deleted_item_ids: set[int] = set()
-        if urls is not None and not is_sitemap and not is_github:
+        if urls is not None and not is_sitemap and not is_github and not is_notion:
             normalized = normalize_source_urls(urls)
             existing = {item.url_hash: item for item in source.items}
             keep = {url_hash(url) for url in normalized}
@@ -797,6 +915,18 @@ class ConnectorService:
             # repo/branch/paths 变化后旧展示 URL 与 blob sha 游标全部失效：
             # 清空 document_id/etag/content_sha256 强制重新抓取；旧路径由下一次
             # 成功发现的裁剪逻辑标记 not_in_github（保留已生成文档）。
+            for item in source.items:
+                item.document_id = None
+                item.etag = None
+                item.last_modified = None
+                item.content_sha256 = None
+                item.status = ITEM_ACTIVE
+                item.error = None
+                item.retry_count = 0
+        if notion_config_changed:
+            # 根页面集合变化后，旧 last_edited_time 游标可能属于不再可达的页面；
+            # 清空 document_id/etag/content_sha256 强制下一次发现后重抓。旧页面由
+            # 下一次成功发现的裁剪逻辑标记 not_in_notion（保留已生成文档）。
             for item in source.items:
                 item.document_id = None
                 item.etag = None
@@ -1124,6 +1254,7 @@ class ConnectorService:
         fetcher: ConnectorFetcher | None = None,
         sitemap_fetcher: RawFetcher | None = None,
         github_client: GithubClient | None = None,
+        notion_client: NotionClient | None = None,
         uploader: Uploader | None = None,
         processor: Processor | None = None,
         now: datetime | None = None,
@@ -1170,6 +1301,7 @@ class ConnectorService:
                 fetcher=fetcher,
                 sitemap_fetcher=sitemap_fetcher,
                 github_client=github_client,
+                notion_client=notion_client,
                 uploader=uploader,
                 processor=processor,
                 now=now,
@@ -1222,6 +1354,7 @@ class ConnectorService:
         fetcher: ConnectorFetcher | None,
         sitemap_fetcher: RawFetcher | None,
         github_client: GithubClient | None,
+        notion_client: NotionClient | None,
         uploader: Uploader | None,
         processor: Processor | None,
         now: datetime | None,
@@ -1304,6 +1437,9 @@ class ConnectorService:
                 github_paths=list(source.github_paths or []) or None,
                 github_token_ciphertext=source.github_token_ciphertext,
                 github_token_fingerprint=github_token_fingerprint(source.github_token_ciphertext),
+                notion_page_ids=list(source.notion_page_ids or []) or None,
+                notion_token_ciphertext=source.notion_token_ciphertext,
+                notion_token_fingerprint=notion_token_fingerprint(source.notion_token_ciphertext),
             )
             if not status_already_running:
                 source.last_status = SOURCE_RUNNING
@@ -1450,6 +1586,106 @@ class ConnectorService:
             effective_snapshots = reconcile.snapshots
             pruned = reconcile.pruned
 
+        # 阶段 1.5（notion）：页面发现与对账。与 sitemap/github 同口径——只有
+        # 完全成功的发现才会插入/裁剪 item；任何失败都不动 item（不静默截断）。
+        if source_snapshot.source_type == SOURCE_TYPE_NOTION:
+            client = notion_client
+            if client is None:
+                token: str | None = None
+                if source_snapshot.notion_token_ciphertext:
+                    try:
+                        token = decrypt_notion_token(source_snapshot.notion_token_ciphertext)
+                    except ConnectorFetchError as exc:
+                        return await self._finish_notion_discovery_failure(
+                            source_id,
+                            lock_token,
+                            started=started,
+                            advance_schedule=advance_schedule,
+                            creator_id=creator_id,
+                            error_code=exc.code,
+                            error_text=exc.message,
+                        )
+                if not token:
+                    return await self._finish_notion_discovery_failure(
+                        source_id,
+                        lock_token,
+                        started=started,
+                        advance_schedule=advance_schedule,
+                        creator_id=creator_id,
+                        error_code="notion_token_error",
+                        error_text="Notion integration token 缺失",
+                    )
+                client = build_default_notion_client(token=token)
+            # BFS 发现最多约 2×MAX_PAGES 次 API 请求，可能超过一次租约：发现前
+            # 与发现成功后各续租一次；续租失败（锁被其它进程重领）立即中止，
+            # 不得用旧轮次结果落库。
+            try:
+                if not await renew_source_lock(
+                    source_id, lock_token, ttl_seconds=_lock_ttl_seconds()
+                ):
+                    return SyncOutcome(
+                        source_id=source_id, status="skipped", skipped_reason="lock_lost"
+                    )
+                pages = await discover_notion_pages(
+                    client, list(source_snapshot.notion_page_ids or [])
+                )
+                if not await renew_source_lock(
+                    source_id, lock_token, ttl_seconds=_lock_ttl_seconds()
+                ):
+                    return SyncOutcome(
+                        source_id=source_id, status="skipped", skipped_reason="lock_lost"
+                    )
+            except ConnectorFetchError as exc:
+                return await self._finish_notion_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code=exc.code,
+                    error_text=exc.message,
+                )
+            except Exception as exc:  # 未预期异常同样按发现失败处理（不裁剪）
+                logger.warning(
+                    "[CONNECTOR] Notion 发现异常 source=%s: %s",
+                    source_id,
+                    type(exc).__name__,
+                )
+                return await self._finish_notion_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code="notion_error",
+                    error_text="Notion 发现异常中止",
+                )
+            reconcile = await self._reconcile_notion_items(
+                source_id,
+                lock_token,
+                pages,
+                expected_page_ids=list(source_snapshot.notion_page_ids or []),
+                expected_token_fingerprint=source_snapshot.notion_token_fingerprint,
+            )
+            if reconcile.skipped_reason is not None:
+                return SyncOutcome(
+                    source_id=source_id,
+                    status="skipped",
+                    skipped_reason=reconcile.skipped_reason,
+                )
+            if reconcile.error_code is not None:
+                return await self._finish_notion_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code=reconcile.error_code,
+                    error_text="Notion 对账冲突（并发更新），本轮未应用",
+                )
+            effective_snapshots = reconcile.snapshots
+            pruned = reconcile.pruned
+
         # 阶段 2：逐 URL 抓取与预处理（无 DB 会话）；按 TTL/3 续租避免长跑丢锁。
         outcomes: dict[int, _ItemOutcome] = {}
         ttl_seconds = _lock_ttl_seconds()
@@ -1464,6 +1700,11 @@ class ConnectorService:
                         source_id=source_id, status="skipped", skipped_reason="lock_lost"
                     )
                 last_renewed_at = utcnow()
+            if source_snapshot.source_type == SOURCE_TYPE_NOTION:
+                outcomes[snapshot.id] = await self._process_notion_item(
+                    source_snapshot, snapshot, client, upload
+                )
+                continue
             if source_snapshot.source_type == SOURCE_TYPE_GITHUB:
                 outcomes[snapshot.id] = await self._process_github_item(
                     source_snapshot, snapshot, client, upload
@@ -1717,6 +1958,29 @@ class ConnectorService:
             error_text=error_text,
             error_prefix="github_discovery_failed",
             error_label="GitHub",
+        )
+
+    async def _finish_notion_discovery_failure(
+        self,
+        source_id: str,
+        lock_token: str,
+        *,
+        started: datetime,
+        advance_schedule: bool,
+        creator_id: int,
+        error_code: str,
+        error_text: str,
+    ) -> SyncOutcome:
+        return await self._finish_discovery_failure(
+            source_id,
+            lock_token,
+            started=started,
+            advance_schedule=advance_schedule,
+            creator_id=creator_id,
+            error_code=error_code,
+            error_text=error_text,
+            error_prefix="notion_discovery_failed",
+            error_label="Notion",
         )
 
     async def _finish_discovery_failure(
@@ -2124,6 +2388,216 @@ class ConnectorService:
         return _ReconcileResult(error_code="github_reconcile_conflict")
 
     @staticmethod
+    async def _process_notion_item(
+        source: _SourceSnapshot,
+        snapshot: _ItemSnapshot,
+        client: NotionClient,
+        uploader: Uploader,
+    ) -> _ItemOutcome:
+        """单个 notion 页面：last_edited_time 未变则跳过下载，否则展平重抓。"""
+        page_id = snapshot.notion_page_id
+        last_edited_time = snapshot.notion_last_edited_time
+        if not page_id or not last_edited_time:
+            return _ItemOutcome(
+                "error",
+                error_code="notion_error",
+                error_text="notion_error: 缺少页面游标",
+            )
+        if snapshot.document_id and snapshot.etag == last_edited_time:
+            # 增量命中：不下载、不建文档；调用方计入 unchanged。
+            return _ItemOutcome(
+                "unchanged",
+                result=FetchResult(
+                    final_url=snapshot.normalized_url,
+                    status_code=200,
+                    etag=last_edited_time,
+                    last_modified=None,
+                    content_type="text/plain",
+                    text=None,
+                    title=snapshot.notion_title,
+                    sha256=None,
+                ),
+            )
+        try:
+            text = await client.get_page_text(page_id)
+        except ConnectorFetchError as exc:
+            return _ItemOutcome(
+                "error",
+                item_status=ITEM_NOT_FOUND if exc.not_found else ITEM_ERROR,
+                error_code=exc.code,
+                error_text=_error_text(exc),
+            )
+        except Exception as exc:  # 单页失败隔离，不影响其它页面
+            logger.warning(
+                "[CONNECTOR] Notion 读取异常 item=%s: %s", snapshot.id, type(exc).__name__
+            )
+            return _ItemOutcome(
+                "error",
+                error_code="notion_error",
+                error_text=f"notion_error: {type(exc).__name__}",
+            )
+        result = FetchResult(
+            final_url=snapshot.normalized_url,
+            status_code=200,
+            etag=last_edited_time,
+            last_modified=None,
+            content_type="text/plain",
+            text=text,
+            title=snapshot.notion_title,
+            sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        )
+        try:
+            prepared = await ConnectorService._prepare_document(source, result, uploader)
+        except ConnectorFetchError as exc:
+            return _ItemOutcome("error", error_code=exc.code, error_text=_error_text(exc))
+        except Exception as exc:
+            logger.error(
+                "[CONNECTOR] Notion 建文档前置处理失败 item=%s: %s",
+                snapshot.id,
+                type(exc).__name__,
+            )
+            return _ItemOutcome(
+                "error",
+                error_code="document_error",
+                error_text=f"document_error: {type(exc).__name__}",
+            )
+        return _ItemOutcome("changed", result=result, prepared=prepared)
+
+    async def _reconcile_notion_items(
+        self,
+        source_id: str,
+        lock_token: str,
+        pages: list[NotionPage],
+        *,
+        expected_page_ids: list[str],
+        expected_token_fingerprint: str | None = None,
+    ) -> _ReconcileResult:
+        """发现成功后用短事务对账 notion item。
+
+        - 行锁内重查页面集合与 token 指纹（发现期间被并发改写 →
+          ``source_changed``，本轮不应用）；
+        - 新页面插入 item（``etag`` 先记本次 last_edited_time，``document_id``
+          为空，阶段 2 仍会下载——增量命中要求 document_id 存在）；
+        - 不在发现集中的条目 → ``not_found`` + ``not_in_notion``（保留
+          document_id/etag/content_sha256，页面回归后可继续增量）；
+        - 唯一键冲突（并发更新）回滚后整套重试一次。
+        """
+        for attempt in (1, 2):
+            async with AsyncSessionLocal() as db:
+                try:
+                    source = (
+                        await db.execute(
+                            select(KnowledgeSource)
+                            .where(KnowledgeSource.id == source_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if source is None:
+                        return _ReconcileResult(skipped_reason="not_found")
+                    if source.sync_lock_token != lock_token:
+                        return _ReconcileResult(skipped_reason="lock_lost")
+                    if not source.enabled:
+                        source.last_status = SOURCE_FAILED
+                        source.last_error = "数据源已暂停，本次同步跳过"
+                        await db.commit()
+                        return _ReconcileResult(skipped_reason="disabled")
+                    creator_active = (
+                        await db.execute(select(User.is_active).where(User.id == source.created_by))
+                    ).scalar_one_or_none()
+                    if creator_active is not True:
+                        source.enabled = False
+                        source.next_sync_at = None
+                        source.last_status = SOURCE_FAILED
+                        source.last_error = "创建者已停用，自动同步已停止"
+                        await db.commit()
+                        return _ReconcileResult(skipped_reason="creator_inactive")
+                    if (
+                        (source.source_type or SOURCE_TYPE_URL) != SOURCE_TYPE_NOTION
+                        or list(source.notion_page_ids or []) != list(expected_page_ids)
+                        or notion_token_fingerprint(source.notion_token_ciphertext)
+                        != expected_token_fingerprint
+                    ):
+                        # 发现期间配置/令牌被并发修改：旧发现集不可用于裁剪。
+                        source.last_status = SOURCE_FAILED
+                        source.last_error = "数据源在发现期间被修改，本轮未应用"
+                        await db.commit()
+                        return _ReconcileResult(skipped_reason="source_changed")
+
+                    existing = list(
+                        (
+                            await db.execute(
+                                select(KnowledgeSourceItem).where(
+                                    KnowledgeSourceItem.source_id == source_id
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    by_hash = {item.url_hash: item for item in existing}
+                    desired: list[tuple[str, str, NotionPage]] = []
+                    for page in pages:
+                        normalized = notion_item_url(page.page_id)
+                        desired.append((url_hash(normalized), normalized, page))
+                    desired_hashes = {digest for digest, _url, _page in desired}
+
+                    pruned = 0
+                    for item in existing:
+                        if item.url_hash in desired_hashes:
+                            continue
+                        if item.status != ITEM_NOT_FOUND:
+                            pruned += 1
+                        item.status = ITEM_NOT_FOUND
+                        item.error = ITEM_ERROR_NOT_IN_NOTION
+                        item.retry_count = 0
+                        # document_id / etag / content_sha256 刻意保留：页面回归时
+                        # 仍可走增量，已生成文档也不会因下线而被删除。
+
+                    created: dict[str, KnowledgeSourceItem] = {}
+                    for digest, normalized, page in desired:
+                        if digest in by_hash:
+                            continue
+                        item = KnowledgeSourceItem(
+                            source_id=source_id,
+                            normalized_url=normalized,
+                            url_hash=digest,
+                            etag=page.last_edited_time,
+                            status=ITEM_ACTIVE,
+                        )
+                        db.add(item)
+                        created[digest] = item
+                    await db.flush()
+
+                    snapshots = []
+                    for digest, normalized, page in desired:
+                        item = by_hash.get(digest) or created[digest]
+                        snapshots.append(
+                            _ItemSnapshot(
+                                id=item.id,
+                                normalized_url=item.normalized_url or normalized,
+                                etag=item.etag,
+                                last_modified=item.last_modified,
+                                content_sha256=item.content_sha256,
+                                document_id=item.document_id,
+                                status=item.status,
+                                notion_page_id=page.page_id,
+                                notion_last_edited_time=page.last_edited_time,
+                                notion_title=page.title,
+                            )
+                        )
+                    await db.commit()
+                    return _ReconcileResult(snapshots=snapshots, pruned=pruned)
+                except IntegrityError:
+                    await db.rollback()
+                    if attempt == 1:
+                        continue
+                    return _ReconcileResult(error_code="notion_reconcile_conflict")
+
+        # 循环两轮内必然 return/continue（类型上不可达）；显式兜底满足
+        # ruff RET503，语义与次轮冲突一致。
+        return _ReconcileResult(error_code="notion_reconcile_conflict")
+
+    @staticmethod
     async def _prepare_document(
         source: _SourceSnapshot,
         result: FetchResult,
@@ -2170,7 +2644,7 @@ class ConnectorService:
             uploaded_by=source.created_by,
             title=prepared.title,
             description=(
-                f"{'GitHub' if source.source_type == SOURCE_TYPE_GITHUB else 'URL'} "
+                f"{'GitHub' if source.source_type == SOURCE_TYPE_GITHUB else ('Notion' if source.source_type == SOURCE_TYPE_NOTION else 'URL')} "
                 f"数据源：{source.name}"
             )[:2000],
             keywords=[],

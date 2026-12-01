@@ -4,6 +4,7 @@ import {
   CONNECTOR_MAX_INTERVAL_MINUTES,
   CONNECTOR_MAX_URL_LENGTH,
   CONNECTOR_MIN_INTERVAL_MINUTES,
+  CONNECTOR_NOTION_MAX_PAGE_IDS,
   CONNECTOR_SITEMAP_MAX_FILES,
   CONNECTOR_SITEMAP_MAX_PAGES,
   findOverlongUrl,
@@ -11,6 +12,7 @@ import {
   isValidConnectorUrl,
   isValidGithubPathPrefix,
   isValidGithubRepo,
+  isValidNotionPageId,
   parseUrlLines,
   validateConnectorForm
 } from '@/utils/connectorForm'
@@ -200,6 +202,86 @@ describe('GitHub 仓库/路径校验（批次二十八）', () => {
         githubToken: 'x'.repeat(501)
       })
     ).toBe('githubTokenTooLong')
+  })
+})
+
+describe('Notion 页面 ID / token 校验（批次二十九）', () => {
+  const root = '0123456789abcdef0123456789abcdef'
+  const dashed = '01234567-89ab-cdef-0123-456789abcdef'
+
+  it('接受 32 位十六进制与标准 UUID，拒绝其它形态', () => {
+    expect(isValidNotionPageId(root)).toBe(true)
+    expect(isValidNotionPageId(root.toUpperCase())).toBe(true)
+    expect(isValidNotionPageId(dashed)).toBe(true)
+    expect(isValidNotionPageId(` ${dashed} `)).toBe(true)
+    expect(isValidNotionPageId('')).toBe(false)
+    expect(isValidNotionPageId('not-a-page-id')).toBe(false)
+    expect(isValidNotionPageId(root.slice(0, 31))).toBe(false)
+    expect(isValidNotionPageId('g'.repeat(32))).toBe(false)
+    expect(isValidNotionPageId('aaaaaaa-aaaaa-aaaa-aaaa-aaaaaaaaaaaa')).toBe(false)
+  })
+
+  it('validateConnectorForm：notion 模式校验页面数与 token 必填', () => {
+    const base = { name: 'Notion', knowledgeBaseId: 'kb-1', urls: [], sitemapUrl: '' }
+    expect(validateConnectorForm({ ...base, sourceType: 'notion' })).toBe('notionPageIdsInvalid')
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'notion',
+        notionPageIds: [root],
+        notionTokenRequired: true
+      })
+    ).toBe('notionTokenRequired')
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'notion',
+        notionPageIds: [root],
+        notionTokenRequired: true,
+        notionToken: 'ntn_abc'
+      })
+    ).toBeNull()
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'notion',
+        notionPageIds: ['bad-id'],
+        notionTokenRequired: true,
+        notionToken: 'ntn_abc'
+      })
+    ).toBe('notionPageIdsInvalid')
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'notion',
+        notionPageIds: Array.from({ length: CONNECTOR_NOTION_MAX_PAGE_IDS + 1 }, (_, i) =>
+          i.toString(16).padStart(32, '0')
+        ),
+        notionTokenRequired: true,
+        notionToken: 'ntn_abc'
+      })
+    ).toBe('notionPageIdsInvalid')
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'notion',
+        notionPageIds: [root],
+        notionTokenRequired: true,
+        notionToken: 'x'.repeat(501)
+      })
+    ).toBe('notionTokenTooLong')
+  })
+
+  it('编辑留空（token 已存在）不要求 token', () => {
+    const base = { name: 'Notion', knowledgeBaseId: 'kb-1', urls: [], sitemapUrl: '' }
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'notion',
+        notionPageIds: [dashed],
+        notionTokenRequired: false
+      })
+    ).toBeNull()
   })
 })
 

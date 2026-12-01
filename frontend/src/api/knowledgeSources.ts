@@ -10,8 +10,8 @@ import { apiUnwrap } from '@/utils/apiUnwrap'
  */
 export type KnowledgeSourceStatus = 'running' | 'success' | 'partial' | 'failed'
 export type KnowledgeSourceItemStatus = 'active' | 'not_found' | 'error'
-/** 批次二十三：url（手工 URL 列表）/ sitemap（发现全站页面）；批次二十八：github（仓库文档）。创建后不可变。 */
-export type KnowledgeSourceType = 'url' | 'sitemap' | 'github'
+/** 批次二十三：url（手工 URL 列表）/ sitemap（发现全站页面）；批次二十八：github（仓库文档）；批次二十九：notion（页面树）。创建后不可变。 */
+export type KnowledgeSourceType = 'url' | 'sitemap' | 'github' | 'notion'
 /** 批次二十四：同步运行历史（只读；含跳过/中断终态）。 */
 export type KnowledgeSourceRunStatus = 'running' | 'success' | 'partial' | 'failed' | 'skipped'
 export type KnowledgeSourceRunTrigger = 'scheduled' | 'manual'
@@ -38,6 +38,9 @@ export interface KnowledgeSource {
   github_branch?: string | null
   github_paths?: string[]
   has_github_token?: boolean
+  /** 批次二十九：notion 源（token 只写，响应仅暴露 has_notion_token）。 */
+  notion_page_ids?: string[]
+  has_notion_token?: boolean
   urls: string[]
   interval_minutes: number
   enabled: boolean
@@ -74,6 +77,12 @@ export interface KnowledgeSourceCreatePayload {
   github_token?: string | null
   /** 显式清除已保存令牌（仅更新）。 */
   clear_github_token?: boolean
+  /** 批次二十九：Notion 根页面 ID 列表（仅 notion 源）。 */
+  notion_page_ids?: string[] | null
+  /** 只写：Notion integration token；留空=保留现有令牌。 */
+  notion_token?: string | null
+  /** 显式清除已保存的 Notion token（仅更新）。 */
+  clear_notion_token?: boolean
   urls: string[]
   interval_minutes: number
   enabled: boolean
