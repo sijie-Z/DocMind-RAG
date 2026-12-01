@@ -70,6 +70,8 @@ def _to_response(
         github_paths=list(source.github_paths or []),
         # 只暴露存在性：密文与明文都绝不出现在响应/日志/审计中。
         has_github_token=bool(source.github_token_ciphertext),
+        notion_page_ids=list(source.notion_page_ids or []),
+        has_notion_token=bool(source.notion_token_ciphertext),
         urls=list(source.urls or []),
         interval_minutes=source.interval_minutes,
         enabled=source.enabled,
@@ -157,6 +159,8 @@ async def create_knowledge_source(
         github_branch=payload.github_branch,
         github_paths=payload.github_paths,
         github_token=payload.github_token,
+        notion_page_ids=payload.notion_page_ids,
+        notion_token=payload.notion_token,
         alert_on_failure=payload.alert_on_failure,
     )
     await audit_service.log_activity(
@@ -170,7 +174,11 @@ async def create_knowledge_source(
             else (
                 f"创建数据源: {source.name}（GitHub {source.github_repo}）"
                 if source.source_type == "github"
-                else f"创建数据源: {source.name}（{len(source.urls)} 个 URL）"
+                else (
+                    f"创建数据源: {source.name}（Notion {len(source.notion_page_ids or [])} 个根页面）"
+                    if source.source_type == "notion"
+                    else f"创建数据源: {source.name}（{len(source.urls)} 个 URL）"
+                )
             )
         ),
         db=db,
@@ -267,6 +275,9 @@ async def update_knowledge_source(
     update_kwargs["github_repo"] = payload.github_repo
     update_kwargs["github_token"] = payload.github_token
     update_kwargs["clear_github_token"] = payload.clear_github_token
+    update_kwargs["notion_page_ids"] = payload.notion_page_ids
+    update_kwargs["notion_token"] = payload.notion_token
+    update_kwargs["clear_notion_token"] = payload.clear_notion_token
     if "github_branch" in payload.model_fields_set:
         update_kwargs["github_branch"] = payload.github_branch
     if "github_paths" in payload.model_fields_set:
