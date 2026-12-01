@@ -337,5 +337,9 @@ class BaseAppSettings(BaseSettings):
     CONNECTOR_NOTION_MAX_BLOCKS_PER_PAGE: int = 2000
     # 子页面 BFS 深度上限（根页面为第 0 层；超过即发现失败，不静默丢弃子树）。
     CONNECTOR_NOTION_MAX_DEPTH: int = 4
+    # 容器块（toggle/column_list/column/synced_block/template/callout 等）嵌套
+    # 深度上限：Notion 只返回直接子块，子页面可能藏在容器内，必须递归穿透；
+    # 超过即发现失败（notion_too_many_blocks），绝不静默跳过。
+    CONNECTOR_NOTION_MAX_BLOCK_DEPTH: int = 10
     # 单页面展平文本的 UTF-8 字节上限（与 CONNECTOR_MAX_BYTES 独立）。
     CONNECTOR_NOTION_MAX_TEXT_BYTES: int = 2_000_000

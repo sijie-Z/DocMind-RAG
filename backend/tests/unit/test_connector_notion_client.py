@@ -95,6 +95,10 @@ def _block(block_id: str, block_type: str, data: dict, *, has_children: bool = F
     }
 
 
+def _container(block_id: str, block_type: str) -> dict:
+    return _block(block_id, block_type, {"rich_text": []}, has_children=True)
+
+
 # ── 页面 ID / token 校验 ────────────────────────────────────────────
 
 
@@ -446,7 +450,7 @@ async def test_get_page_text_depth_cap_is_bounded_error():
         )
 
     with pytest.raises(ConnectorFetchError) as exc:
-        await _client(handler, max_depth=0).get_page_text(ROOT)
+        await _client(handler, max_block_depth=0).get_page_text(ROOT)
     assert exc.value.code == "notion_too_many_blocks"
 
 
@@ -573,3 +577,158 @@ async def test_discovery_missing_root_and_empty_are_failures():
     with pytest.raises(ConnectorFetchError) as exc2:
         await discover_notion_pages(client, [], max_pages=100, max_depth=4)
     assert exc2.value.code == "notion_empty"
+
+
+# ── 容器块内的子页面（toggle/column 等）────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_discovery_finds_child_page_inside_toggle():
+    pages = {ROOT: _page(ROOT), CHILD: _page(CHILD)}
+    children = {
+        ROOT: [_container(BLOCK_1, "toggle")],
+        BLOCK_1: [_child_block(CHILD)],
+        CHILD: [],
+    }
+    client = FakeNotionClient(pages, children)
+    result = await discover_notion_pages(client, [ROOT], max_pages=100, max_depth=4)
+    assert [page.page_id for page in result] == sorted([ROOT, CHILD])
+    assert client.page_calls.count(CHILD) == 1
+    assert BLOCK_1 in client.child_calls
+
+
+@pytest.mark.asyncio
+async def test_discovery_finds_child_page_inside_columns():
+    pages = {ROOT: _page(ROOT), CHILD: _page(CHILD)}
+    children = {
+        ROOT: [_container(BLOCK_1, "column_list")],
+        BLOCK_1: [_container(BLOCK_2, "column")],
+        BLOCK_2: [_child_block(CHILD)],
+        CHILD: [],
+    }
+    client = FakeNotionClient(pages, children)
+    result = await discover_notion_pages(client, [ROOT], max_pages=100, max_depth=4)
+    assert [page.page_id for page in result] == sorted([ROOT, CHILD])
+    assert BLOCK_2 in client.child_calls
+
+
+@pytest.mark.asyncio
+async def test_discovery_container_depth_cap_fails_not_silently_skipped():
+    pages = {ROOT: _page(ROOT), CHILD: _page(CHILD)}
+    children = {
+        ROOT: [_container(BLOCK_1, "toggle")],
+        BLOCK_1: [_container(BLOCK_2, "column")],
+        BLOCK_2: [_child_block(CHILD)],
+        CHILD: [],
+    }
+    client = FakeNotionClient(pages, children)
+    with pytest.raises(ConnectorFetchError) as exc:
+        await discover_notion_pages(
+            client,
+            [ROOT],
+            max_pages=100,
+            max_depth=4,
+            max_block_depth=1,
+        )
+    assert exc.value.code == "notion_too_many_blocks"
+    # 深度超限在发现子页面之前失败：不得静默跳过或继续抓取。
+    assert CHILD not in client.page_calls
+
+
+@pytest.mark.asyncio
+async def test_discovery_nested_child_page_is_fetched_once():
+    pages = {ROOT: _page(ROOT), CHILD: _page(CHILD)}
+    children = {
+        ROOT: [
+            _container(BLOCK_1, "toggle"),
+            _container(BLOCK_2, "column"),
+        ],
+        BLOCK_1: [_child_block(CHILD)],
+        BLOCK_2: [_child_block(CHILD)],
+        CHILD: [],
+    }
+    client = FakeNotionClient(pages, children)
+    result = await discover_notion_pages(client, [ROOT], max_pages=100, max_depth=4)
+    assert [page.page_id for page in result] == sorted([ROOT, CHILD])
+    assert client.page_calls.count(CHILD) == 1
+
+
+@pytest.mark.asyncio
+async def test_discovery_aggregate_block_cap_across_containers():
+    pages = {ROOT: _page(ROOT), CHILD: _page(CHILD)}
+    children = {
+        ROOT: [_container(BLOCK_1, "toggle"), _child_block(CHILD)],
+        BLOCK_1: [],
+        CHILD: [],
+    }
+    client = FakeNotionClient(pages, children)
+    with pytest.raises(ConnectorFetchError) as exc:
+        await discover_notion_pages(
+            client,
+            [ROOT],
+            max_pages=100,
+            max_depth=4,
+            max_blocks_per_page=1,
+        )
+    assert exc.value.code == "notion_too_many_blocks"
+
+
+@pytest.mark.asyncio
+async def test_get_page_text_does_not_expand_child_page_inside_container():
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        paths.append(path)
+        if path == f"/v1/blocks/{ROOT}/children":
+            return httpx.Response(
+                200,
+                json=_children_payload(
+                    _block(
+                        BLOCK_1,
+                        "toggle",
+                        {"rich_text": [{"plain_text": "Outer"}]},
+                        has_children=True,
+                    )
+                ),
+            )
+        if path == f"/v1/blocks/{BLOCK_1}/children":
+            return httpx.Response(
+                200,
+                json=_children_payload(
+                    _block(
+                        BLOCK_2,
+                        "paragraph",
+                        {"rich_text": [{"plain_text": "Inner"}]},
+                    ),
+                    _block(
+                        CHILD,
+                        "child_page",
+                        {"title": "Nested child"},
+                        has_children=True,
+                    ),
+                ),
+            )
+        raise AssertionError(f"unexpected path {path}")
+
+    text = await _client(handler).get_page_text(ROOT)
+    assert "Outer" in text and "Inner" in text
+    # 子页面正文由独立页面导入，父页展平不得重复展开。
+    assert f"/v1/blocks/{CHILD}/children" not in paths
+
+
+@pytest.mark.asyncio
+async def test_list_children_endless_empty_cursors_is_bounded():
+    requests = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests["count"] += 1
+        return httpx.Response(
+            200,
+            json=_children_payload(has_more=True, next_cursor=f"cursor-{requests['count']}"),
+        )
+
+    with pytest.raises(ConnectorFetchError) as exc:
+        await _client(handler, max_children_requests=3).list_children(ROOT)
+    assert exc.value.code == "notion_error"
+    assert requests["count"] == 3

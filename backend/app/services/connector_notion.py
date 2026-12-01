@@ -41,6 +41,9 @@ NOTION_PAGE_ID_INPUT_MAX_LENGTH = 64
 NOTION_MAX_PAGE_IDS = 20
 NOTION_MAX_TOKEN_LENGTH = 500
 NOTION_PAGE_SIZE = 100
+# 单个块 ID 的分页请求次数上限：防御「has_more=true + 每次返回空结果 + 唯一
+# 游标」的伪分页，避免无限循环；超过即 notion_error。
+NOTION_MAX_CHILDREN_REQUESTS = 1000
 # JSON 响应体字节上限（流式读取，超限立即中止）；块分页响应可能较大。
 NOTION_MAX_RESPONSE_BYTES = 8_000_000
 
@@ -181,7 +184,8 @@ class NotionClient:
         api_version: str | None = None,
         max_blocks_per_page: int | None = None,
         max_text_bytes: int | None = None,
-        max_depth: int | None = None,
+        max_block_depth: int | None = None,
+        max_children_requests: int = NOTION_MAX_CHILDREN_REQUESTS,
         max_response_bytes: int = NOTION_MAX_RESPONSE_BYTES,
     ) -> None:
         from app.core.config import settings
@@ -208,11 +212,24 @@ class NotionClient:
                 else max_text_bytes
             ),
         )
-        self._max_depth = max(
+        self._max_block_depth = max(
             0,
-            int(settings.CONNECTOR_NOTION_MAX_DEPTH if max_depth is None else max_depth),
+            int(
+                settings.CONNECTOR_NOTION_MAX_BLOCK_DEPTH
+                if max_block_depth is None
+                else max_block_depth
+            ),
         )
+        self._max_children_requests = max(1, int(max_children_requests))
         self._max_response_bytes = max(1, int(max_response_bytes))
+
+    @property
+    def max_blocks_per_page(self) -> int:
+        return self._max_blocks_per_page
+
+    @property
+    def max_block_depth(self) -> int:
+        return self._max_block_depth
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -294,7 +311,16 @@ class NotionClient:
         blocks: list[dict] = []
         cursor: str | None = None
         seen_cursors: set[str] = set()
+        requests = 0
         while True:
+            requests += 1
+            if requests > self._max_children_requests:
+                # 伪分页防御：has_more=true + 空结果 + 每轮新游标时块数不增长，
+                # 仅靠块数上限无法终止；请求次数必须有界。
+                raise ConnectorFetchError(
+                    "notion_error",
+                    f"Notion 块分页请求超过上限 {self._max_children_requests}",
+                )
             params: dict[str, str] = {"page_size": str(NOTION_PAGE_SIZE)}
             if cursor:
                 params["start_cursor"] = cursor
@@ -360,10 +386,10 @@ class NotionClient:
                 continue
             if block.get("has_children") is not True:
                 continue
-            if depth >= self._max_depth:
+            if depth >= self._max_block_depth:
                 raise ConnectorFetchError(
                     "notion_too_many_blocks",
-                    f"块嵌套深度超过上限 {self._max_depth}",
+                    f"块嵌套深度超过上限 {self._max_block_depth}",
                 )
             child_id = block.get("id")
             if not isinstance(child_id, str) or not child_id:
@@ -442,16 +468,83 @@ def _child_page_id(block: dict) -> str | None:
         raise ConnectorFetchError("notion_error", "Notion 子页面 ID 不合法") from exc
 
 
+async def collect_child_page_ids(
+    client: NotionClient,
+    page_id: str,
+    *,
+    max_block_depth: int,
+    max_blocks_per_page: int,
+) -> list[str]:
+    """穿透容器块收集页面内的全部 ``child_page``（含 toggle/column 等内部）。
+
+    Notion 的 ``/blocks/{id}/children`` 只返回直接子块，子页面可能藏在
+    toggle/column_list/column/synced_block/template/callout 等容器里；这里对
+    ``has_children=true`` 的非页面块递归下钻（块深度上限
+    ``max_block_depth``），把任意深度的 child_page 记为发现结果。
+
+    - 单页面累计块数受 ``max_blocks_per_page`` 约束；
+    - 块嵌套深度超过上限 → ``notion_too_many_blocks``（绝不静默跳过子树）；
+    - 同一页面内的 child_page 去重，保持首次出现顺序。
+    """
+    found: list[str] = []
+    seen_pages: set[str] = set()
+    visited_blocks: set[str] = set()
+    total_blocks = 0
+
+    async def walk(block_id: str, depth: int) -> None:
+        nonlocal total_blocks
+        blocks = await client.list_children(block_id)
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            total_blocks += 1
+            if total_blocks > max_blocks_per_page:
+                raise ConnectorFetchError(
+                    "notion_too_many_blocks",
+                    f"单页面块数超过上限 {max_blocks_per_page}",
+                )
+            block_type = block.get("type")
+            if block_type == "child_page":
+                child_id = _child_page_id(block)
+                if child_id is not None and child_id not in seen_pages:
+                    seen_pages.add(child_id)
+                    found.append(child_id)
+                continue
+            if block_type == "child_database":
+                continue
+            if block.get("has_children") is not True:
+                continue
+            if depth >= max_block_depth:
+                raise ConnectorFetchError(
+                    "notion_too_many_blocks",
+                    f"块嵌套深度超过上限 {max_block_depth}",
+                )
+            child_block_id = block.get("id")
+            if not isinstance(child_block_id, str) or not child_block_id:
+                raise ConnectorFetchError("notion_error", "Notion 块缺少 ID")
+            if child_block_id in visited_blocks:
+                continue
+            visited_blocks.add(child_block_id)
+            await walk(child_block_id, depth + 1)
+
+    await walk(page_id, 0)
+    return found
+
+
 async def discover_notion_pages(
     client: NotionClient,
     root_page_ids: list[str],
     *,
     max_pages: int | None = None,
     max_depth: int | None = None,
+    max_block_depth: int | None = None,
+    max_blocks_per_page: int | None = None,
 ) -> list[NotionPage]:
     """从根页面 BFS 子页面，返回按 page_id 稳定排序的页面列表。
 
-    任一上限（页面总数/子页面深度）被突破、根页面缺失/归档、或结果为空都抛
+    子页面不仅来自页面的直接子块，也来自容器块（toggle/column 等）内部；
+    容器穿透受 ``CONNECTOR_NOTION_MAX_BLOCK_DEPTH`` 限制。任一上限（页面总数/
+    子页面深度/容器块深度/单页块数）被突破、根页面缺失/归档、或结果为空都抛
     ``ConnectorFetchError``；调用方据此判定整次发现失败，绝不裁剪既有条目。
     """
     from app.core.config import settings
@@ -462,6 +555,23 @@ async def discover_notion_pages(
     roots = normalize_notion_page_ids(root_page_ids)
     page_cap = max(1, int(settings.CONNECTOR_NOTION_MAX_PAGES if max_pages is None else max_pages))
     depth_cap = max(0, int(settings.CONNECTOR_NOTION_MAX_DEPTH if max_depth is None else max_depth))
+    block_depth_cap = max(
+        0,
+        int(
+            settings.CONNECTOR_NOTION_MAX_BLOCK_DEPTH
+            if max_block_depth is None
+            else max_block_depth
+        ),
+    )
+    if max_blocks_per_page is None:
+        max_blocks_per_page = int(
+            getattr(
+                client,
+                "max_blocks_per_page",
+                settings.CONNECTOR_NOTION_MAX_BLOCKS_PER_PAGE,
+            )
+        )
+    block_cap = max(1, int(max_blocks_per_page))
 
     pages: list[NotionPage] = []
     visited: set[str] = set()
@@ -479,14 +589,17 @@ async def discover_notion_pages(
                 f"Notion 页面总数超过上限 {page_cap}",
             )
         pages.append(page)
-        blocks = await client.list_children(page_id)
-        children: list[str] = []
-        for block in blocks:
-            if not isinstance(block, dict):
-                continue
-            child_id = _child_page_id(block)
-            if child_id is not None and child_id not in visited and child_id not in queued:
-                children.append(child_id)
+        discovered = await collect_child_page_ids(
+            client,
+            page_id,
+            max_block_depth=block_depth_cap,
+            max_blocks_per_page=block_cap,
+        )
+        children = [
+            child_id
+            for child_id in discovered
+            if child_id not in visited and child_id not in queued
+        ]
         if depth >= depth_cap:
             if children:
                 # 深度上限不是「静默丢弃更深子树」：存在更深子页面即整次失败。
@@ -515,7 +628,7 @@ def build_default_notion_client(*, token: str) -> NotionClient:
         api_version=settings.NOTION_API_VERSION,
         max_blocks_per_page=int(settings.CONNECTOR_NOTION_MAX_BLOCKS_PER_PAGE),
         max_text_bytes=int(settings.CONNECTOR_NOTION_MAX_TEXT_BYTES),
-        max_depth=int(settings.CONNECTOR_NOTION_MAX_DEPTH),
+        max_block_depth=int(settings.CONNECTOR_NOTION_MAX_BLOCK_DEPTH),
     )
 
 
@@ -525,6 +638,7 @@ __all__ = [
     "NotionPage",
     "NotionValidationError",
     "build_default_notion_client",
+    "collect_child_page_ids",
     "discover_notion_pages",
     "normalize_notion_page_id",
     "normalize_notion_page_ids",

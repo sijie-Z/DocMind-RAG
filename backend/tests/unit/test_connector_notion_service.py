@@ -65,6 +65,16 @@ def _child_block(page_id: str, title: str = "Child") -> dict:
     }
 
 
+def _container_block(block_id: str, block_type: str = "toggle") -> dict:
+    return {
+        "object": "block",
+        "id": block_id,
+        "type": block_type,
+        block_type: {"rich_text": []},
+        "has_children": True,
+    }
+
+
 class FakeNotionClient:
     def __init__(
         self,
@@ -426,6 +436,64 @@ async def test_first_sync_discovers_child_pages_and_creates_documents(factory, a
     assert len(docs) == 2
     assert {doc.title for doc in docs} == {"Page-aaaa", "Page-bbbb"}
     assert not any(TOKEN in call.get("detail", "") for call in audits)
+
+
+@pytest.mark.asyncio
+async def test_first_sync_discovers_child_page_inside_toggle(factory):
+    """子页面藏在 toggle 容器内也必须被发现（Notion 只返回直接子块）。"""
+    toggle_id = "11111111111111111111111111111111"
+    pages, children = _tree(ROOT, CHILD)
+    children[ROOT] = [_container_block(toggle_id, "toggle")]
+    children[toggle_id] = [_child_block(CHILD)]
+    client = FakeNotionClient(pages, children, {ROOT: "r", CHILD: "c"})
+    source = await _create(factory)
+    outcome = await _sync(source, client)
+    assert outcome.status == "success"
+    assert outcome.ok == 2
+    assert set(await _items(factory, source.id)) == {_url(ROOT), _url(CHILD)}
+    assert sorted(client.text_calls) == [ROOT, CHILD]
+
+
+@pytest.mark.asyncio
+async def test_notion_discovery_renews_sync_lease(factory, monkeypatch):
+    pages, children = _tree(ROOT)
+    source = await _create(factory)
+    real_renew = cs_mod.renew_source_lock
+    calls: list[str] = []
+
+    async def recording_renew(source_id, token, **kwargs):
+        calls.append(source_id)
+        return await real_renew(source_id, token, **kwargs)
+
+    monkeypatch.setattr(cs_mod, "renew_source_lock", recording_renew)
+    outcome = await _sync(source, FakeNotionClient(pages, children, {ROOT: "r"}))
+    assert outcome.status == "success"
+    # 发现前 + 发现成功后各续租一次（阶段 2 未触发额外续租）。
+    assert calls == [source.id, source.id]
+
+
+@pytest.mark.asyncio
+async def test_notion_discovery_lock_lost_after_bfs_aborts_without_changes(factory):
+    pages, children = _tree(ROOT)
+    source = await _create(factory)
+    await _sync(source, FakeNotionClient(pages, children, {ROOT: "v1"}))
+    before = await _items(factory, source.id)
+
+    async def steal_lock() -> None:
+        async with factory() as db:
+            row = await db.get(KnowledgeSource, source.id)
+            row.sync_lock_token = "other-process-token"
+            await db.commit()
+
+    client = FakeNotionClient(pages, children, {ROOT: "v2"}, on_get_page=steal_lock)
+    outcome = await _sync(source, client)
+    assert outcome.status == "skipped"
+    assert outcome.skipped_reason == "lock_lost"
+    assert client.text_calls == []
+    after = await _items(factory, source.id)
+    assert set(after) == set(before)
+    assert after[_url(ROOT)].etag == before[_url(ROOT)].etag
+    assert after[_url(ROOT)].document_id == before[_url(ROOT)].document_id
 
 
 @pytest.mark.asyncio

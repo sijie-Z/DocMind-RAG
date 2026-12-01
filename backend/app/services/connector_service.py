@@ -1616,10 +1616,25 @@ class ConnectorService:
                         error_text="Notion integration token 缺失",
                     )
                 client = build_default_notion_client(token=token)
+            # BFS 发现最多约 2×MAX_PAGES 次 API 请求，可能超过一次租约：发现前
+            # 与发现成功后各续租一次；续租失败（锁被其它进程重领）立即中止，
+            # 不得用旧轮次结果落库。
             try:
+                if not await renew_source_lock(
+                    source_id, lock_token, ttl_seconds=_lock_ttl_seconds()
+                ):
+                    return SyncOutcome(
+                        source_id=source_id, status="skipped", skipped_reason="lock_lost"
+                    )
                 pages = await discover_notion_pages(
                     client, list(source_snapshot.notion_page_ids or [])
                 )
+                if not await renew_source_lock(
+                    source_id, lock_token, ttl_seconds=_lock_ttl_seconds()
+                ):
+                    return SyncOutcome(
+                        source_id=source_id, status="skipped", skipped_reason="lock_lost"
+                    )
             except ConnectorFetchError as exc:
                 return await self._finish_notion_discovery_failure(
                     source_id,
