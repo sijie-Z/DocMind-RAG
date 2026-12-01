@@ -319,7 +319,10 @@ more root page IDs (32 hex characters or a standard UUID, 1–20) and BFS-discov
 child pages through `child_page` blocks. Total pages are capped at
 `CONNECTOR_NOTION_MAX_PAGES` (default 100), child depth at
 `CONNECTOR_NOTION_MAX_DEPTH` (default 4, roots at depth 0) and blocks per page at
-`CONNECTOR_NOTION_MAX_BLOCKS_PER_PAGE` (default 2000); exceeding any cap (or
+`CONNECTOR_NOTION_MAX_BLOCKS_PER_PAGE` (default 2000); child pages hidden inside
+container blocks (toggle/column_list/column/synced_block/template/callout etc.)
+are found by traversing those containers up to
+`CONNECTOR_NOTION_MAX_BLOCK_DEPTH` (default 10). Exceeding any cap (or
 auth/not-found/rate-limit/empty-tree failures) fails the whole discovery
 (`notion_too_many_pages` / `notion_too_many_blocks` / `notion_empty` etc.)
 instead of silently truncating, and no item is inserted or pruned. The Notion API
@@ -331,13 +334,14 @@ existing document pipeline; removed pages are marked `not_found` +
 `not_in_notion` while keeping the document and cursor. Integration tokens are
 encrypted at rest with `WEBHOOK_ENCRYPTION_KEY` (Fernet); saving one without a
 key is rejected with 422, and responses only expose `has_notion_token` — never
-plaintext or ciphertext in logs, audit entries or responses. **Token rotation
-only affects authentication for subsequent requests and does not clear
-incremental cursors**; changing the root page set clears affected items' cursors
-and forces a refetch. If page_ids/token are changed concurrently during
-discovery, the run is abandoned as `source_changed` without pruning any items.
-OAuth, Notion database queries/property mapping, comments/attachment downloads,
-real-time webhooks and cross-workspace access are out of scope.
+plaintext or ciphertext in logs, audit entries or responses. **Token
+rotation/removal only affects authentication for subsequent requests and does
+not clear incremental cursors; only changing the root page set (page_ids) clears
+affected items' cursors and forces a refetch.** If page_ids/token are changed
+concurrently during discovery, the run is abandoned as `source_changed` without
+pruning any items. OAuth, Notion database queries/property mapping,
+comments/attachment downloads, real-time webhooks and cross-workspace access are
+out of scope.
 
 **Sync run history boundary**: each source keeps only the newest
 `CONNECTOR_SYNC_RUN_RETENTION` (default 50) runs; older rows are deleted by id

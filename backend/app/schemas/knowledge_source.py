@@ -24,9 +24,10 @@ class KnowledgeSourceCreate(BaseModel):
     knowledge_base_id: str = Field(
         ..., min_length=1, max_length=36, description="目标知识库（必须是本组织）"
     )
-    # sitemap/github 源必须为空数组；url 源至少一条（服务层校验并区分 400/422）。
+    # sitemap/github/notion 源必须为空数组；url 源至少一条（服务层校验并区分 400/422）。
     urls: list[str] = Field(
-        default_factory=list, description="URL 列表（source_type=sitemap/github 时必须为空）"
+        default_factory=list,
+        description="URL 列表（source_type=sitemap/github/notion 时必须为空）",
     )
     source_type: SourceType = Field("url", description="数据源类型：url/sitemap/github/notion")
     sitemap_url: str | None = Field(
@@ -61,7 +62,7 @@ class KnowledgeSourceCreate(BaseModel):
 class KnowledgeSourceUpdate(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=200)
     knowledge_base_id: str | None = Field(None, min_length=1, max_length=36)
-    urls: list[str] | None = Field(None, description="URL 列表（sitemap/github 源不可更新）")
+    urls: list[str] | None = Field(None, description="URL 列表（sitemap/github/notion 源不可更新）")
     interval_minutes: int | None = Field(None, ge=MIN_INTERVAL_MINUTES, le=MAX_INTERVAL_MINUTES)
     enabled: bool | None = None
     source_type: SourceType | None = Field(None, description="不可变：与当前类型不同则 422")

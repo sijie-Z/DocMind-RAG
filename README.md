@@ -317,7 +317,10 @@ Webhook/实时同步、Issues/PR/Wiki、子模块与二进制/OCR。
 （32 位十六进制或标准 UUID，1–20 个）出发，经 `child_page` 块 BFS 递归发现子页面：
 页面总数 ≤ `CONNECTOR_NOTION_MAX_PAGES`（默认 100）、子页面深度 ≤
 `CONNECTOR_NOTION_MAX_DEPTH`（默认 4，根页面为第 0 层）、单页面块数 ≤
-`CONNECTOR_NOTION_MAX_BLOCKS_PER_PAGE`（默认 2000）；任一上限被突破（以及认证/
+`CONNECTOR_NOTION_MAX_BLOCKS_PER_PAGE`（默认 2000）；子页面可能藏在
+toggle/column_list/column/synced_block/template/callout 等容器块内，发现会穿透
+容器收集任意深度的 `child_page`，容器嵌套深度 ≤
+`CONNECTOR_NOTION_MAX_BLOCK_DEPTH`（默认 10）。任一上限被突破（以及认证/
 未找到/限流/空页面树）都让**整次发现失败**（`notion_too_many_pages` /
 `notion_too_many_blocks` / `notion_empty` 等），绝不静默截断，也不插入/裁剪 item。
 Notion API 主机固定为 `https://api.notion.com`（不接受用户配置，无 SSRF 面）。
@@ -325,11 +328,11 @@ Notion API 主机固定为 `https://api.notion.com`（不接受用户配置，�
 （≤ `CONNECTOR_NOTION_MAX_TEXT_BYTES`，默认 2 MB）后走既有文档处理链路；页面移除
 标记 `not_found` + `not_in_notion` 并保留已生成文档与增量游标。Integration token
 使用 `WEBHOOK_ENCRYPTION_KEY`（Fernet）加密入库；未配置密钥时拒绝保存（422），
-响应只暴露 `has_notion_token`，明文与密文绝不出现在日志/审计/响应中。**令牌轮换
-只影响后续请求认证，不清空增量游标**；根页面集合变化会清空受影响条目的游标并
-强制重抓。发现期间 page_ids/token 被并发改写时按 `source_changed` 放弃本轮（不
-裁剪任何条目）。不支持 OAuth、Notion 数据库查询/属性映射、评论/附件下载、实时
-Webhook 与跨 workspace。
+响应只暴露 `has_notion_token`，明文与密文绝不出现在日志/审计/响应中。**令牌轮换/
+清除只影响后续请求认证，不清空增量游标；只有根页面集合（page_ids）变化才会清空
+受影响条目的游标并强制重抓。** 发现期间 page_ids/token 被并发改写时按
+`source_changed` 放弃本轮（不裁剪任何条目）。不支持 OAuth、Notion 数据库查询/
+属性映射、评论/附件下载、实时 Webhook 与跨 workspace。
 
 **同步运行历史已知边界**：每源只保留最近
 `CONNECTOR_SYNC_RUN_RETENTION`（默认 50）条运行记录；超出部分按

@@ -105,7 +105,7 @@ class KnowledgeSource(Base):
         nullable=False,
         default=SOURCE_TYPE_URL,
         server_default=SOURCE_TYPE_URL,
-        comment="数据源类型：url/sitemap（创建后不可变）",
+        comment="数据源类型：url/sitemap/github/notion（创建后不可变）",
     )
     sitemap_url: Mapped[str | None] = mapped_column(
         String(MAX_NORMALIZED_URL_LENGTH),
