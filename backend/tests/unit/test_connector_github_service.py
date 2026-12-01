@@ -27,7 +27,7 @@ from app.models.user import User
 from app.services.connector_fetch import ConnectorFetchError
 from app.services.connector_github import GithubDocFile
 from app.services.connector_service import connector_service
-from app.services.webhook_service import decrypt_secret
+from app.services.webhook_service import decrypt_secret, encrypt_secret
 
 ORG1 = 1
 ORG2 = 2
@@ -53,16 +53,20 @@ class FakeGithubClient:
         *,
         list_error: Exception | None = None,
         get_errors: dict[str, Exception] | None = None,
+        on_list=None,
     ) -> None:
         self.tree = list(tree or [])
         self.contents = dict(contents or {})
         self.list_error = list_error
         self.get_errors = dict(get_errors or {})
+        self.on_list = on_list
         self.list_calls: list[tuple[str, str, list[str] | None]] = []
         self.get_calls: list[str] = []
 
     async def list_docs(self, repo: str, branch: str, paths: list[str] | None = None):
         self.list_calls.append((repo, branch, paths))
+        if self.on_list is not None:
+            await self.on_list()
         if isinstance(self.list_error, Exception):
             raise self.list_error
         return list(self.tree)
@@ -583,3 +587,103 @@ async def test_reconcile_source_changed_does_not_prune(factory):
     assert items[_url("docs/a.md")].status == "active"
     assert _url("README.md") not in items
     assert lock_token is None  # 首次错误 token 未持锁
+
+
+@pytest.mark.asyncio
+async def test_token_rotation_during_discovery_skips_and_keeps_items(factory):
+    """发现期间轮换令牌：指纹变化 → source_changed，旧令牌不得继续抓取。"""
+    source = await _create(factory, token=TOKEN)
+    await _sync(
+        source,
+        FakeGithubClient(tree=[GithubDocFile("README.md", "sha-r")], contents={"README.md": "v1"}),
+    )
+    before = await _items(factory, source.id)
+
+    async def rotate_token() -> None:
+        async with factory() as db:
+            row = await db.get(KnowledgeSource, source.id)
+            row.github_token_ciphertext = encrypt_secret("ghp_ROTATED_TOKEN")
+            await db.commit()
+
+    client = FakeGithubClient(
+        tree=[GithubDocFile("README.md", "sha-r2")],
+        contents={"README.md": "v2"},
+        on_list=rotate_token,
+    )
+    outcome = await _sync(source, client)
+    assert outcome.status == "skipped"
+    assert outcome.skipped_reason == "source_changed"
+    assert client.get_calls == []
+
+    after = await _items(factory, source.id)
+    assert set(after) == set(before)
+    assert after[_url("README.md")].etag == before[_url("README.md")].etag
+    assert after[_url("README.md")].document_id == before[_url("README.md")].document_id
+    assert after[_url("README.md")].content_sha256 == before[_url("README.md")].content_sha256
+
+
+# ── 对账事务：IntegrityError 回滚重试一次 ───────────────────────────
+
+
+class _FlakyCommitSession:
+    def __init__(self, session, *, fail: bool) -> None:
+        self._session = session
+        self._fail = fail
+
+    def __getattr__(self, name):
+        return getattr(self._session, name)
+
+    async def commit(self):
+        if self._fail:
+            from sqlalchemy.exc import IntegrityError
+
+            raise IntegrityError("INSERT", {}, Exception("Duplicate entry"))
+        return await self._session.commit()
+
+
+class _FlakyCommitContext:
+    def __init__(self, factory: FlakyCommitFactory) -> None:
+        self._factory = factory
+        self._ctx = None
+
+    async def __aenter__(self):
+        self._ctx = self._factory.maker()
+        session = await self._ctx.__aenter__()
+        self._factory.calls += 1
+        return _FlakyCommitSession(session, fail=self._factory.calls <= self._factory.fail_first)
+
+    async def __aexit__(self, *args):
+        return await self._ctx.__aexit__(*args)
+
+
+class FlakyCommitFactory:
+    def __init__(self, maker, *, fail_first: int) -> None:
+        self.maker = maker
+        self.fail_first = fail_first
+        self.calls = 0
+
+    def __call__(self):
+        return _FlakyCommitContext(self)
+
+
+@pytest.mark.asyncio
+async def test_reconcile_retries_once_after_integrity_error(factory, monkeypatch):
+    source = await _create(factory)
+    token = await cs_mod.claim_source(source.id, ttl_seconds=300, session_factory=factory)
+    assert token
+    flaky = FlakyCommitFactory(factory, fail_first=1)
+    monkeypatch.setattr(cs_mod, "AsyncSessionLocal", flaky)
+
+    result = await connector_service._reconcile_github_items(
+        source.id,
+        token,
+        [GithubDocFile("docs/a.md", "sha-a")],
+        expected_repo=REPO,
+        expected_branch=BRANCH,
+        expected_paths=[],
+        expected_token_fingerprint=None,
+    )
+    assert result.error_code is None and result.skipped_reason is None
+    assert [snapshot.normalized_url for snapshot in result.snapshots] == [_url("docs/a.md")]
+    assert flaky.calls == 2
+    assert set(await _items(factory, source.id)) == {_url("docs/a.md")}

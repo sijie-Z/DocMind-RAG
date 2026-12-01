@@ -155,6 +155,63 @@ async def test_list_docs_unauth_cap_and_authed_cap():
 
 
 @pytest.mark.asyncio
+async def test_list_docs_skips_git_symlink_blobs():
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = {
+            "tree": [
+                {"path": "docs/link.md", "type": "blob", "sha": "link", "mode": "120000"},
+                {"path": "docs/real.md", "type": "blob", "sha": "real", "mode": "100644"},
+                {"path": "docs/exec.md", "type": "blob", "sha": "exec", "mode": "100755"},
+            ]
+        }
+        return httpx.Response(200, json=payload)
+
+    files = await _client(handler).list_docs(REPO, "main")
+    # git symlink 的内容是链接目标而非文档正文；普通/可执行 blob 保留。
+    assert [file.path for file in files] == ["docs/exec.md", "docs/real.md"]
+
+
+@pytest.mark.asyncio
+async def test_async_client_hardening_kwargs(monkeypatch):
+    from app.services import connector_github as mod
+
+    captured: list[dict] = []
+    real_client = httpx.AsyncClient
+
+    class RecordingClient(real_client):
+        def __init__(self, *args, **kwargs):
+            captured.append(dict(kwargs))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(mod.httpx, "AsyncClient", RecordingClient)
+    client = _client(lambda request: _tree(("README.md", "sha-1")))
+    await client.list_docs(REPO, "main")
+
+    assert captured, "客户端必须通过 httpx.AsyncClient 发出请求"
+    assert captured[0]["follow_redirects"] is False
+    assert captured[0]["trust_env"] is False
+    assert isinstance(captured[0]["timeout"], httpx.Timeout)
+
+
+@pytest.mark.asyncio
+async def test_redirect_response_is_not_followed_to_other_host():
+    hosts: list[str] = []
+    urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        hosts.append(request.url.host)
+        urls.append(str(request.url))
+        return httpx.Response(302, headers={"location": "https://evil.example/steal"})
+
+    with pytest.raises(ConnectorFetchError) as exc:
+        await _client(handler).list_docs(REPO, "main")
+    assert exc.value.code == "github_error"
+    # 只请求过固定 API 主机一次；302 的 Location 绝不被跟随。
+    assert hosts == ["api.github.com"]
+    assert len(urls) == 1
+
+
+@pytest.mark.asyncio
 async def test_list_docs_truncated_and_empty_are_failures():
     def truncated(request: httpx.Request) -> httpx.Response:
         return _tree(("a.md", "1"), truncated=True)

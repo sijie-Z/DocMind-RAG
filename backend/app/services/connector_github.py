@@ -398,6 +398,9 @@ class GithubClient:
         for entry in tree:
             if not isinstance(entry, dict) or entry.get("type") != "blob":
                 continue
+            if str(entry.get("mode") or "") == "120000":
+                # git symlink：内容是链接目标路径而非文档正文，绝不能导入。
+                continue
             path = entry.get("path")
             sha = entry.get("sha")
             if not is_safe_tree_path(path) or not isinstance(sha, str) or not sha:

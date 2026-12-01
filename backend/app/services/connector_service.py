@@ -303,6 +303,7 @@ class _SourceSnapshot:
     github_branch: str | None = None
     github_paths: list[str] | None = None
     github_token_ciphertext: str | None = None
+    github_token_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -395,6 +396,16 @@ def decrypt_github_token(ciphertext: str) -> str:
         raise ConnectorFetchError(
             "github_token_error", "GitHub 令牌无法解密（加密密钥已变更或密文损坏）"
         ) from exc
+
+
+def github_token_fingerprint(ciphertext: str | None) -> str | None:
+    """密文的 sha256 指纹（只用于「发现期间令牌被轮换/清除」检测）。
+
+    指纹不是凭据，也不可逆推明文；调用方只比较相等性，绝不记录/回显。
+    """
+    if not ciphertext:
+        return None
+    return hashlib.sha256(ciphertext.encode("utf-8")).hexdigest()
 
 
 def _validate_interval(interval_minutes: int) -> None:
@@ -1292,6 +1303,7 @@ class ConnectorService:
                 github_branch=source.github_branch,
                 github_paths=list(source.github_paths or []) or None,
                 github_token_ciphertext=source.github_token_ciphertext,
+                github_token_fingerprint=github_token_fingerprint(source.github_token_ciphertext),
             )
             if not status_already_running:
                 source.last_status = SOURCE_RUNNING
@@ -1417,6 +1429,7 @@ class ConnectorService:
                 expected_repo=source_snapshot.github_repo or "",
                 expected_branch=source_snapshot.github_branch or "main",
                 expected_paths=list(source_snapshot.github_paths or []),
+                expected_token_fingerprint=source_snapshot.github_token_fingerprint,
             )
             if reconcile.skipped_reason is not None:
                 return SyncOutcome(
@@ -1982,10 +1995,11 @@ class ConnectorService:
         expected_repo: str,
         expected_branch: str,
         expected_paths: list[str],
+        expected_token_fingerprint: str | None = None,
     ) -> _ReconcileResult:
         """发现成功后用短事务对账 github item。
 
-        - 行锁内重查 token 与 repo/branch/paths（发现期间被并发改写 →
+        - 行锁内重查 token 与 repo/branch/paths/令牌指纹（发现期间被并发改写 →
           ``source_changed``，本轮不应用）；
         - 新路径插入 item（``etag`` 先记本次 blob sha，``document_id`` 为空，
           阶段 2 仍会下载——增量命中要求 document_id 存在）；
@@ -2027,6 +2041,8 @@ class ConnectorService:
                         or source.github_repo != expected_repo
                         or (source.github_branch or "main") != expected_branch
                         or list(source.github_paths or []) != list(expected_paths)
+                        or github_token_fingerprint(source.github_token_ciphertext)
+                        != expected_token_fingerprint
                     ):
                         # 发现期间配置被并发修改：旧发现集不可用于裁剪。
                         source.last_status = SOURCE_FAILED
@@ -2153,7 +2169,10 @@ class ConnectorService:
             knowledge_base_id=source.knowledge_base_id,
             uploaded_by=source.created_by,
             title=prepared.title,
-            description=f"URL 数据源：{source.name}"[:2000],
+            description=(
+                f"{'GitHub' if source.source_type == SOURCE_TYPE_GITHUB else 'URL'} "
+                f"数据源：{source.name}"
+            )[:2000],
             keywords=[],
             visibility=DocumentVisibility.ORGANIZATION,
             content_length=prepared.text_length,
@@ -2174,7 +2193,7 @@ class ConnectorService:
     @staticmethod
     def _summary_error(failed: int, errors: list[str]) -> str:
         recent = "、".join(sorted(set(errors))[:5])
-        return f"{failed} 个 URL 同步失败（{recent}）"[:2000]
+        return f"{failed} 个条目同步失败（{recent}）"[:2000]
 
     @staticmethod
     async def _default_uploader(object_name: str, data: bytes, content_type: str) -> None:
