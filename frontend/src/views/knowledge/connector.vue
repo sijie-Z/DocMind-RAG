@@ -159,6 +159,7 @@
           >
             <n-switch
               v-model:value="form.clearNotionToken"
+              :disabled="!!form.notionToken.trim()"
               data-test="connector-notion-clear-token"
             />
             <template #feedback>{{ t('knowledgeSources.notionTokenClearHint') }}</template>
@@ -206,6 +207,7 @@
           >
             <n-switch
               v-model:value="form.clearGithubToken"
+              :disabled="!!form.githubToken.trim()"
               data-test="connector-github-clear-token"
             />
             <template #feedback>{{ t('knowledgeSources.githubTokenClearHint') }}</template>
@@ -327,7 +329,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import { computed, h, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   NButton,
@@ -413,6 +415,33 @@ const form = reactive({
 
 const knowledgeBaseOptions = computed(() =>
   knowledgeBases.value.map((kb) => ({ label: kb.name, value: kb.id }))
+)
+
+// 新令牌与「清除已保存令牌」互斥：输入新令牌即取消清除，开启清除即清空输入，
+// 避免前端可提交「notion_token + clear_notion_token」这种服务端必然 422 的组合。
+watch(
+  () => form.clearGithubToken,
+  (value) => {
+    if (value) form.githubToken = ''
+  }
+)
+watch(
+  () => form.githubToken,
+  (value) => {
+    if (value.trim()) form.clearGithubToken = false
+  }
+)
+watch(
+  () => form.clearNotionToken,
+  (value) => {
+    if (value) form.notionToken = ''
+  }
+)
+watch(
+  () => form.notionToken,
+  (value) => {
+    if (value.trim()) form.clearNotionToken = false
+  }
 )
 
 const sourceTypeOptions = computed(() => [

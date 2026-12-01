@@ -276,4 +276,57 @@ describe('ConnectorView · 编辑 Notion 数据源', () => {
     expect('notion_token' in payload).toBe(false)
     wrapper.unmount()
   })
+
+  it('输入新令牌后清除开关禁用，不会同时提交两者', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    findButton('编辑')!.click()
+    await flushPromises()
+    await nextTick()
+
+    const clearSwitch = document.body.querySelector(
+      '[data-test="connector-notion-clear-token"]'
+    ) as HTMLElement | null
+    expect(clearSwitch).toBeTruthy()
+    await tokenInput(wrapper).setValue('ntn_NEW_TOKEN')
+    await nextTick()
+    expect(clearSwitch!.classList.contains('n-switch--disabled')).toBe(true)
+
+    findButton('保存')!.click()
+    await flushPromises()
+
+    expect(mockedUpdate).toHaveBeenCalledTimes(1)
+    const payload = mockedUpdate.mock.calls[0][1] as Record<string, unknown>
+    expect(payload.notion_token).toBe('ntn_NEW_TOKEN')
+    expect('clear_notion_token' in payload).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('先开启清除再输入新令牌会关闭清除，避免 422 组合', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    findButton('编辑')!.click()
+    await flushPromises()
+    await nextTick()
+
+    const clearSwitch = document.body.querySelector(
+      '[data-test="connector-notion-clear-token"]'
+    ) as HTMLElement | null
+    expect(clearSwitch).toBeTruthy()
+    clearSwitch!.click()
+    await flushPromises()
+    await nextTick()
+    await tokenInput(wrapper).setValue('ntn_AFTER_CLEAR')
+    await nextTick()
+    expect(clearSwitch!.classList.contains('n-switch--active')).toBe(false)
+
+    findButton('保存')!.click()
+    await flushPromises()
+
+    expect(mockedUpdate).toHaveBeenCalledTimes(1)
+    const payload = mockedUpdate.mock.calls[0][1] as Record<string, unknown>
+    expect(payload.notion_token).toBe('ntn_AFTER_CLEAR')
+    expect('clear_notion_token' in payload).toBe(false)
+    wrapper.unmount()
+  })
 })
