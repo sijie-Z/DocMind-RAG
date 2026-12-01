@@ -13,8 +13,13 @@ export const CONNECTOR_MAX_INTERVAL_MINUTES = 10080
 /** 与后端 CONNECTOR_SITEMAP_MAX_PAGES / MAX_FILES 默认值一致（提示用）。 */
 export const CONNECTOR_SITEMAP_MAX_PAGES = 200
 export const CONNECTOR_SITEMAP_MAX_FILES = 5
+/** 批次二十八：与后端 GitHub 校验上限一致（提示/早停用）。 */
+export const CONNECTOR_GITHUB_REPO_MAX_LENGTH = 200
+export const CONNECTOR_GITHUB_BRANCH_MAX_LENGTH = 100
+export const CONNECTOR_GITHUB_MAX_PATHS = 50
+export const CONNECTOR_GITHUB_PATH_MAX_LENGTH = 200
 
-export type ConnectorSourceType = 'url' | 'sitemap'
+export type ConnectorSourceType = 'url' | 'sitemap' | 'github'
 
 /** 表单 textarea → URL 列表（逐行 trim、丢弃空行，保持用户顺序）。 */
 export const parseUrlLines = (text: string): string[] =>
@@ -39,7 +44,14 @@ export const isValidConnectorUrl = (value: string): boolean => {
   }
 }
 
-export type ConnectorFormError = 'required' | 'urlTooLong' | 'sitemapInvalid'
+export type ConnectorFormError =
+  | 'required'
+  | 'urlTooLong'
+  | 'sitemapInvalid'
+  | 'githubRepoInvalid'
+  | 'githubBranchInvalid'
+  | 'githubPathsInvalid'
+  | 'githubTokenTooLong'
 
 export interface ConnectorFormInput {
   name: string
@@ -47,11 +59,45 @@ export interface ConnectorFormInput {
   sourceType: ConnectorSourceType
   urls: string[]
   sitemapUrl: string
+  githubRepo?: string
+  githubBranch?: string
+  githubPaths?: string[]
+  githubToken?: string
+}
+
+/** GitHub `owner/name` 线性校验（无回溯；仅 ASCII 字母/数字/-_./ 一段分隔）。 */
+export const isValidGithubRepo = (value: string): boolean => {
+  const repo = (value || '').trim()
+  if (!repo || repo.length > CONNECTOR_GITHUB_REPO_MAX_LENGTH) return false
+  const parts = repo.split('/')
+  if (parts.length !== 2) return false
+  const [owner, name] = parts
+  if (!owner || !name) return false
+  if (owner.length > 39 || name.length > 100) return false
+  if (owner.startsWith('-')) return false
+  for (const segment of parts) {
+    if (segment === '.' || segment === '..') return false
+    for (const char of segment) {
+      if (!/[A-Za-z0-9._-]/.test(char)) return false
+    }
+  }
+  return true
+}
+
+/** 路径前缀线性检查：拒绝绝对路径、`..`、反斜杠；空行由调用方过滤。 */
+export const isValidGithubPathPrefix = (value: string): boolean => {
+  const raw = (value || '').trim()
+  if (!raw) return false
+  if (raw.length > CONNECTOR_GITHUB_PATH_MAX_LENGTH) return false
+  if (raw.startsWith('/') || raw.startsWith('\\') || raw.includes('\\')) return false
+  const segments = raw.split('/')
+  return !segments.some((segment) => segment === '..')
 }
 
 /**
  * 创建/编辑表单的本地早停校验；服务端仍是最终裁决。
- * sitemap 模式只校验单个入口 URL；url 模式保持既有「至少一条 + 长度上限」。
+ * sitemap 模式只校验单个入口 URL；github 模式校验 repo/branch/paths/token 形状；
+ * url 模式保持既有「至少一条 + 长度上限」。
  */
 export const validateConnectorForm = (input: ConnectorFormInput): ConnectorFormError | null => {
   if (!input.name.trim() || !input.knowledgeBaseId) return 'required'
@@ -60,6 +106,16 @@ export const validateConnectorForm = (input: ConnectorFormInput): ConnectorFormE
     if (!sitemap) return 'required'
     if (sitemap.length > CONNECTOR_MAX_URL_LENGTH) return 'urlTooLong'
     if (!isValidConnectorUrl(sitemap)) return 'sitemapInvalid'
+    return null
+  }
+  if (input.sourceType === 'github') {
+    if (!isValidGithubRepo(input.githubRepo || '')) return 'githubRepoInvalid'
+    const branch = (input.githubBranch || '').trim() || 'main'
+    if (branch.length > CONNECTOR_GITHUB_BRANCH_MAX_LENGTH) return 'githubBranchInvalid'
+    const paths = (input.githubPaths || []).filter((path) => path.trim())
+    if (paths.length > CONNECTOR_GITHUB_MAX_PATHS) return 'githubPathsInvalid'
+    if (paths.some((path) => !isValidGithubPathPrefix(path))) return 'githubPathsInvalid'
+    if ((input.githubToken || '').length > 500) return 'githubTokenTooLong'
     return null
   }
   if (input.urls.length === 0) return 'required'

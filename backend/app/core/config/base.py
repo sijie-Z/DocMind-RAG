@@ -316,3 +316,13 @@ class BaseAppSettings(BaseSettings):
     # 元素放大攻击可把小响应变成数百万节点/数百 MB 内存，必须在 defusedxml
     # 建树前失败。超过即整次发现失败（sitemap_too_many_elements），不裁剪。
     CONNECTOR_SITEMAP_MAX_ELEMENTS: int = 50_000
+    # ── GitHub 仓库连接器（批次二十八）──────────────────────────────────
+    # 单次发现允许导入的文档文件数（携带 PAT）。超过即整次发现失败
+    # （github_too_many_files），绝不静默截断——截断会让未列出的既有条目被
+    # 误判为「已删除」而裁剪。
+    CONNECTOR_GITHUB_MAX_FILES: int = 100
+    # 未配置 PAT 时的文件数上限：GitHub 未认证 API 限流为 60 次/小时，
+    # 大仓库的逐个内容请求会迅速耗尽额度，因此默认收紧到 20。
+    CONNECTOR_GITHUB_MAX_FILES_UNAUTH: int = 20
+    # 单个文件内容字节上限（与 CONNECTOR_MAX_BYTES 独立；超过即该文件失败）。
+    CONNECTOR_GITHUB_MAX_FILE_BYTES: int = 1_000_000

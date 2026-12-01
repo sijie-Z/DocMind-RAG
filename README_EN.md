@@ -225,7 +225,7 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # main router (38 modules registered)
 │   │   │   └── endpoints/           # Endpoint implementations (37 files)
-│   │   ├── services/                # business services (56 services)
+│   │   ├── services/                # business services (57 services)
 │   │   ├── models/                  # ORM models (32 model files)
 │   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
@@ -254,7 +254,7 @@ DocMind/
 | Chat | `/chat` | Session CRUD, SSE streaming Q&A, strict mode, debug endpoints, OpenAI-compatible `/chat/completions` |
 | Knowledge | `/knowledge` | Knowledge retrieval, statistics, settings, retrieval eval cases and run history (bad case capture) |
 | Knowledge Bases | `/knowledge-bases` | Multi-knowledge-base entity CRUD (organization-scoped) |
-| Data Sources | `/knowledge-sources` | URL/site connector: source CRUD, sync-now, scheduled incremental fetch; every run that actually holds the sync lock (including skipped/interrupted) leaves a read-only run-history row at `/runs`; pre-claim locked/in_progress attempts are not recorded (batches 20/23/24, gated by `CONNECTOR_ENABLED`) |
+| Data Sources | `/knowledge-sources` | URL/sitemap/GitHub connector: source CRUD, sync-now, scheduled incremental fetch; `url` sources fetch configured pages, `sitemap` sources discover the whole site before incremental fetch, and `github` sources recursively discover Markdown/text files in a repository + branch and sync by blob SHA; every run that actually holds the sync lock (including skipped/interrupted) leaves a read-only run-history row at `/runs`; pre-claim locked/in_progress attempts are not recorded (batches 20/23/24/28, gated by `CONNECTOR_ENABLED`) |
 | Rubric Eval | `/eval` | Answer-level rubric specs (weighted yes/no with NEUTRAL/STRICT/LENIENT remapping), immutable versions and read-only diff, judge/fake runs with judge-vs-human-gold calibration (agreement + confusion matrix); scores **answers**, distinct from retrieval recall@k under `/knowledge/eval` |
 | Answer Quality Eval | `/eval/answer-quality` | Immutable run snapshots and trends from fixed-dimension judge scoring; distinct from rubric (user specs) and retrieval recall@k |
 | Contract Review | `/reviews` | Review cases / items / evidence snapshots + deterministic extraction and V1/V2 alignment + per-item decisions and report export (parser-original quotes + version hashes); org template library (immutable versions + read-only diff); inbound counterparty redline fact ledger (DOCX revisions/comments parsed, explicit unparsed rows, append-only, optimistic-locking disposition) |
@@ -289,6 +289,30 @@ DocMind/
 a fake uploader/processor and SQLite/MySQL rows; CI provides no MinIO/Kafka
 services, so **no real MinIO/Kafka E2E is executed** (storage/queue failure paths
 are covered by test doubles).
+
+**GitHub repository connector (batch 28)**: `source_type=github` recursively
+discovers `.md/.mdx/.markdown/.txt/.rst` files for an `owner/name` repository and
+branch (default `main`), optionally filtered by up to 50 path prefixes. A single
+discovery is capped at `CONNECTOR_GITHUB_MAX_FILES` (default 100), or
+`CONNECTOR_GITHUB_MAX_FILES_UNAUTH` (default 20; the unauthenticated API limit is
+60/h) without a PAT; exceeding the cap fails the whole discovery
+(`github_too_many_files`) instead of silently truncating. The GitHub API host is
+fixed to `https://api.github.com` (never user-configurable, so there is no SSRF
+surface). Incremental sync uses the blob SHA: unchanged files are not downloaded;
+changed/new files go through the existing document pipeline; removed paths are
+marked `not_found` + `not_in_github` while keeping the document and cursor.
+Discovery failures (auth/rate limit/network/empty repo/cap) change no items.
+Private-repository PATs are encrypted at rest with `WEBHOOK_ENCRYPTION_KEY`
+(Fernet); saving a token without a key is rejected with 422, while public repos
+need no token. Responses only expose `has_github_token`; plaintext and ciphertext
+never appear in logs, audit entries or responses. **Token rotation/removal only
+changes authentication for subsequent requests; it does not clear incremental
+cursors or force a refetch** (unchanged content is still skipped by blob SHA).
+Only repo/branch/paths changes clear the affected items' cursors and force a
+refetch. If the token is rotated or cleared concurrently during discovery, the
+run is abandoned as `source_changed` without pruning any items. GitHub
+webhooks/real-time sync, Issues/PR/Wiki, submodules and binary/OCR are out of
+scope.
 
 **Sync run history boundary**: each source keeps only the newest
 `CONNECTOR_SYNC_RUN_RETENTION` (default 50) runs; older rows are deleted by id

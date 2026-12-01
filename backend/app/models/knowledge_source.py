@@ -41,10 +41,11 @@ SOURCE_SUCCESS = "success"
 SOURCE_PARTIAL = "partial"
 SOURCE_FAILED = "failed"
 
-# source_type 闭集（source 级，批次二十三）
+# source_type 闭集（source 级，批次二十三；批次二十八新增 github）
 SOURCE_TYPE_URL = "url"
 SOURCE_TYPE_SITEMAP = "sitemap"
-SOURCE_TYPES = (SOURCE_TYPE_URL, SOURCE_TYPE_SITEMAP)
+SOURCE_TYPE_GITHUB = "github"
+SOURCE_TYPES = (SOURCE_TYPE_URL, SOURCE_TYPE_SITEMAP, SOURCE_TYPE_GITHUB)
 
 # status 闭集（item 级）
 ITEM_ACTIVE = "active"
@@ -109,6 +110,27 @@ class KnowledgeSource(Base):
         String(MAX_NORMALIZED_URL_LENGTH),
         nullable=True,
         comment="sitemap 入口 URL（仅 sitemap 源）",
+    )
+    # 批次二十八：GitHub 仓库连接器。四列仅 github 源使用，其余源保持 NULL。
+    github_repo: Mapped[str | None] = mapped_column(
+        String(200),
+        nullable=True,
+        comment="GitHub 仓库 owner/name（仅 github 源）",
+    )
+    github_branch: Mapped[str | None] = mapped_column(
+        String(100),
+        nullable=True,
+        comment="GitHub 分支/ref（默认 main；仅 github 源）",
+    )
+    github_paths: Mapped[list[str] | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="允许导入的路径前缀列表（NULL/空=全仓库；仅 github 源）",
+    )
+    github_token_ciphertext: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Fernet 加密的 GitHub PAT（明文永不入库；仅私有仓库需要）",
     )
     urls: Mapped[list[str]] = mapped_column(JSON, nullable=False, comment="原始 URL 列表")
     interval_minutes: Mapped[int] = mapped_column(
