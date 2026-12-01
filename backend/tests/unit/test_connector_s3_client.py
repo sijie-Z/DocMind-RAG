@@ -552,6 +552,23 @@ def test_pool_manager_never_follows_redirects(monkeypatch):
     assert captured["redirect"] is False
 
 
+def test_default_minio_factory_builds_client_without_network():
+    """默认工厂必须能构造 Minio 客户端（构造不联网），且禁用重试/重定向跟随。"""
+    from minio import Minio
+
+    from app.services import connector_s3
+
+    client = S3ConnectorClient(allow_private_endpoints=False)
+    endpoint = connector_s3.parse_s3_endpoint("https://8.8.8.8:9000")
+    minio = client._build_minio(
+        endpoint=endpoint, access_key="ACCESS", secret_key="SECRET", region="us-east-1"
+    )
+    assert isinstance(minio, Minio)
+    assert isinstance(minio._http, connector_s3._NoRedirectPoolManager)
+    retries = minio._http.connection_pool_kw.get("retries")
+    assert getattr(retries, "total", None) == 0
+
+
 def test_build_default_client_reads_settings(monkeypatch):
     from app.core.config import settings
 
