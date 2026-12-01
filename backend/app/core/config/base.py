@@ -326,3 +326,16 @@ class BaseAppSettings(BaseSettings):
     CONNECTOR_GITHUB_MAX_FILES_UNAUTH: int = 20
     # 单个文件内容字节上限（与 CONNECTOR_MAX_BYTES 独立；超过即该文件失败）。
     CONNECTOR_GITHUB_MAX_FILE_BYTES: int = 1_000_000
+    # ── Notion 页面连接器（批次二十九）──────────────────────────────────
+    # Notion API 版本头（固定主机 https://api.notion.com；版本可随官方升级显式调整）。
+    NOTION_API_VERSION: str = "2022-06-28"
+    # 单次发现允许的页面总数（根页面 + 子页面，去重后）。超过即整次发现失败
+    # （notion_too_many_pages），绝不静默截断——截断会让未列出的既有条目被误判
+    # 为「已删除」而裁剪。
+    CONNECTOR_NOTION_MAX_PAGES: int = 100
+    # 单页面块数上限（list_children 全量分页计数）；超过即 notion_too_many_blocks。
+    CONNECTOR_NOTION_MAX_BLOCKS_PER_PAGE: int = 2000
+    # 子页面 BFS 深度上限（根页面为第 0 层；超过即发现失败，不静默丢弃子树）。
+    CONNECTOR_NOTION_MAX_DEPTH: int = 4
+    # 单页面展平文本的 UTF-8 字节上限（与 CONNECTOR_MAX_BYTES 独立）。
+    CONNECTOR_NOTION_MAX_TEXT_BYTES: int = 2_000_000
