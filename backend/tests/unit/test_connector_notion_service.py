@@ -607,6 +607,31 @@ async def test_page_ids_or_token_change_during_discovery_skips_and_keeps_items(f
     assert set(await _items(factory, source.id)) == set(before)
 
 
+@pytest.mark.asyncio
+async def test_token_clear_during_discovery_skips_and_keeps_items(factory):
+    """发现期间清除令牌：指纹变为 None → source_changed，不裁剪/不抓取。"""
+    pages, children = _tree(ROOT)
+    source = await _create(factory)
+    await _sync(source, FakeNotionClient(pages, children, {ROOT: "v1"}))
+    before = await _items(factory, source.id)
+
+    async def clear_token() -> None:
+        async with factory() as db:
+            row = await db.get(KnowledgeSource, source.id)
+            row.notion_token_ciphertext = None
+            await db.commit()
+
+    client = FakeNotionClient(pages, children, {ROOT: "v2"}, on_get_page=clear_token)
+    outcome = await _sync(source, client)
+    assert outcome.status == "skipped"
+    assert outcome.skipped_reason == "source_changed"
+    assert client.text_calls == []
+    after = await _items(factory, source.id)
+    assert set(after) == set(before)
+    assert after[_url(ROOT)].etag == before[_url(ROOT)].etag
+    assert after[_url(ROOT)].document_id == before[_url(ROOT)].document_id
+
+
 # ── 对账事务：IntegrityError 回滚重试一次 ───────────────────────────
 
 
