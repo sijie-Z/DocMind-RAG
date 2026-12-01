@@ -68,6 +68,7 @@ from app.models.knowledge_source import (
     SOURCE_PARTIAL,
     SOURCE_RUNNING,
     SOURCE_SUCCESS,
+    SOURCE_TYPE_GITHUB,
     SOURCE_TYPE_SITEMAP,
     SOURCE_TYPE_URL,
     SOURCE_TYPES,
@@ -88,9 +89,25 @@ from app.services.connector_fetch import (
     build_default_sitemap_fetcher,
     parse_connector_url,
 )
+from app.services.connector_github import (
+    GithubClient,
+    GithubDocFile,
+    GithubValidationError,
+    build_default_github_client,
+    github_content_sha256,
+    normalize_github_branch,
+    normalize_github_paths,
+    normalize_github_repo,
+    validate_github_token,
+)
 from app.services.connector_sitemap import discover_sitemap
 from app.services.knowledge_base_service import knowledge_base_service
 from app.services.scheduler.schedule import as_naive_utc
+from app.services.webhook_service import (
+    WebhookEncryptionError,
+    decrypt_secret,
+    encrypt_secret,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -282,6 +299,10 @@ class _SourceSnapshot:
     enabled: bool
     source_type: str = SOURCE_TYPE_URL
     sitemap_url: str | None = None
+    github_repo: str | None = None
+    github_branch: str | None = None
+    github_paths: list[str] | None = None
+    github_token_ciphertext: str | None = None
 
 
 @dataclass(frozen=True)
@@ -295,6 +316,9 @@ class _ItemSnapshot:
     content_sha256: str | None
     document_id: str | None
     status: str
+    # github 源专用：仓库内相对路径与本次发现返回的 blob sha（增量判据）。
+    github_path: str | None = None
+    github_blob_sha: str | None = None
 
 
 @dataclass(frozen=True)
@@ -334,8 +358,43 @@ class _ReconcileResult:
 
 # item.error 的稳定值：条目不在最近一次成功的 sitemap 发现集中（下线但保留游标）。
 ITEM_ERROR_NOT_IN_SITEMAP = "not_in_sitemap"
+# 同上，github 源：文件不在最近一次成功的仓库发现集中（下线但保留游标）。
+ITEM_ERROR_NOT_IN_GITHUB = "not_in_github"
 # update_source 的「未提供」哨兵：None 是显式 null（sitemap 源不合法），二者必须区分。
 _UNSET = object()
+
+
+def github_item_url(repo: str, branch: str, path: str) -> str:
+    """github item 的展示/唯一键 URL（仅展示；不发起请求）。"""
+    return f"https://github.com/{repo}/blob/{branch}/{path}"
+
+
+def _github_validation(fn, *args):
+    """把客户端模块的输入校验异常映射为 422（消息不回显 token）。"""
+    try:
+        return fn(*args)
+    except GithubValidationError as exc:
+        raise UnprocessableEntityError(str(exc)) from exc
+
+
+def encrypt_github_token(token: str) -> str:
+    """用现有 Fernet helper 加密 PAT；未配置密钥时 422（公开仓库可不填）。"""
+    try:
+        return encrypt_secret(token)
+    except WebhookEncryptionError as exc:
+        raise UnprocessableEntityError(
+            "未配置 WEBHOOK_ENCRYPTION_KEY，无法保存私有仓库 GitHub 令牌；公开仓库可不填令牌"
+        ) from exc
+
+
+def decrypt_github_token(ciphertext: str) -> str:
+    """解密 PAT；密钥不匹配/密文损坏时抛有界 ConnectorFetchError。"""
+    try:
+        return decrypt_secret(ciphertext)
+    except WebhookEncryptionError as exc:
+        raise ConnectorFetchError(
+            "github_token_error", "GitHub 令牌无法解密（加密密钥已变更或密文损坏）"
+        ) from exc
 
 
 def _validate_interval(interval_minutes: int) -> None:
@@ -509,6 +568,10 @@ class ConnectorService:
         created_by: int,
         source_type: str = SOURCE_TYPE_URL,
         sitemap_url: str | None = None,
+        github_repo: str | None = None,
+        github_branch: str | None = None,
+        github_paths: list[str] | None = None,
+        github_token: str | None = None,
         alert_on_failure: bool = True,
     ) -> KnowledgeSource:
         await self._validate_knowledge_base(db, org_id, knowledge_base_id)
@@ -543,14 +606,37 @@ class ConnectorService:
             raise UnprocessableEntityError("数据源类型不合法")
         normalized: list[str] = []
         normalized_sitemap: str | None = None
+        normalized_github_repo: str | None = None
+        normalized_github_branch: str | None = None
+        normalized_github_paths: list[str] | None = None
+        github_token_ciphertext: str | None = None
         if source_type == SOURCE_TYPE_SITEMAP:
             # 互斥：sitemap 源的条目全部来自发现，urls 必须为空数组。
             if urls:
                 raise UnprocessableEntityError("sitemap 数据源不能配置 URL 列表")
+            if github_repo is not None or github_branch is not None or github_paths or github_token:
+                raise UnprocessableEntityError("sitemap 数据源不支持 GitHub 字段")
             normalized_sitemap = normalize_sitemap_url(sitemap_url)
+        elif source_type == SOURCE_TYPE_GITHUB:
+            # 互斥：github 源的条目全部来自仓库发现，urls 必须为空，且不接受 sitemap。
+            if urls:
+                raise UnprocessableEntityError("GitHub 数据源不能配置 URL 列表")
+            if sitemap_url is not None:
+                raise UnprocessableEntityError("GitHub 数据源不支持 sitemap_url")
+            if not github_repo or not str(github_repo).strip():
+                raise UnprocessableEntityError("GitHub 数据源必须提供 owner/name 仓库")
+            normalized_github_repo = _github_validation(normalize_github_repo, github_repo)
+            normalized_github_branch = _github_validation(normalize_github_branch, github_branch)
+            normalized_github_paths = _github_validation(normalize_github_paths, github_paths)
+            if github_token is not None and str(github_token).strip():
+                token = _github_validation(validate_github_token, github_token)
+                # 明文只在本函数栈内存在：落库前立即加密，绝不写日志/审计。
+                github_token_ciphertext = encrypt_github_token(token)
         else:
             if sitemap_url is not None:
                 raise UnprocessableEntityError("URL 数据源不支持 sitemap_url")
+            if github_repo is not None or github_branch is not None or github_paths or github_token:
+                raise UnprocessableEntityError("URL 数据源不支持 GitHub 字段")
             normalized = normalize_source_urls(urls)
         now = utcnow()
         source = KnowledgeSource(
@@ -560,6 +646,10 @@ class ConnectorService:
             name=clean_name,
             source_type=source_type,
             sitemap_url=normalized_sitemap,
+            github_repo=normalized_github_repo,
+            github_branch=normalized_github_branch,
+            github_paths=normalized_github_paths,
+            github_token_ciphertext=github_token_ciphertext,
             urls=normalized,
             interval_minutes=int(interval_minutes),
             enabled=bool(enabled),
@@ -596,6 +686,11 @@ class ConnectorService:
         enabled: bool | None = None,
         source_type: str | None = None,
         sitemap_url: str | None | object = _UNSET,
+        github_repo: str | None = None,
+        github_branch: str | None | object = _UNSET,
+        github_paths: list[str] | None | object = _UNSET,
+        github_token: str | None = None,
+        clear_github_token: bool = False,
         alert_on_failure: bool | None = None,
     ) -> KnowledgeSource:
         source = await self.get_source(db, org_id, source_id)
@@ -603,6 +698,16 @@ class ConnectorService:
         if source_type is not None and source_type != current_type:
             raise UnprocessableEntityError("数据源类型创建后不可修改")
         is_sitemap = current_type == SOURCE_TYPE_SITEMAP
+        is_github = current_type == SOURCE_TYPE_GITHUB
+        github_field_provided = (
+            github_repo is not None
+            or github_branch is not _UNSET
+            or github_paths is not _UNSET
+            or bool(github_token and github_token.strip())
+            or bool(clear_github_token)
+        )
+        if not is_github and github_field_provided:
+            raise UnprocessableEntityError("仅 GitHub 数据源支持 GitHub 字段")
         if is_sitemap:
             if urls:
                 # sitemap 源的条目全部来自发现：非空 URL 列表一律拒绝；
@@ -612,6 +717,11 @@ class ConnectorService:
                 if sitemap_url is None:
                     raise UnprocessableEntityError("sitemap URL 不能为空")
                 source.sitemap_url = normalize_sitemap_url(str(sitemap_url))
+        elif is_github:
+            if urls:
+                raise UnprocessableEntityError("GitHub 数据源不支持 URL 列表")
+            if sitemap_url is not _UNSET:
+                raise UnprocessableEntityError("GitHub 数据源不支持 sitemap_url")
         elif sitemap_url is not _UNSET:
             raise UnprocessableEntityError("URL 数据源不支持 sitemap_url")
         kb_changed = knowledge_base_id is not None and knowledge_base_id != source.knowledge_base_id
@@ -628,8 +738,32 @@ class ConnectorService:
             if not clean_name:
                 raise ValidationError("数据源名称不能为空")
             source.name = clean_name
+        github_config_changed = False
+        if is_github:
+            if clear_github_token and github_token is not None and github_token.strip():
+                raise UnprocessableEntityError("不能同时提供新令牌与清除令牌")
+            if github_repo is not None:
+                validated_repo = _github_validation(normalize_github_repo, github_repo)
+                if validated_repo != source.github_repo:
+                    source.github_repo = validated_repo
+                    github_config_changed = True
+            if github_branch is not _UNSET and github_branch is not None:
+                validated_branch = _github_validation(normalize_github_branch, str(github_branch))
+                if validated_branch != (source.github_branch or "main"):
+                    source.github_branch = validated_branch
+                    github_config_changed = True
+            if github_paths is not _UNSET:
+                validated_paths = _github_validation(normalize_github_paths, github_paths)
+                if list(validated_paths or []) != list(source.github_paths or []):
+                    source.github_paths = validated_paths
+                    github_config_changed = True
+            if github_token is not None and github_token.strip():
+                token = _github_validation(validate_github_token, github_token)
+                source.github_token_ciphertext = encrypt_github_token(token)
+            if clear_github_token:
+                source.github_token_ciphertext = None
         deleted_item_ids: set[int] = set()
-        if urls is not None and not is_sitemap:
+        if urls is not None and not is_sitemap and not is_github:
             normalized = normalize_source_urls(urls)
             existing = {item.url_hash: item for item in source.items}
             keep = {url_hash(url) for url in normalized}
@@ -648,6 +782,18 @@ class ConnectorService:
                         )
                     )
             source.urls = normalized
+        if github_config_changed:
+            # repo/branch/paths 变化后旧展示 URL 与 blob sha 游标全部失效：
+            # 清空 document_id/etag/content_sha256 强制重新抓取；旧路径由下一次
+            # 成功发现的裁剪逻辑标记 not_in_github（保留已生成文档）。
+            for item in source.items:
+                item.document_id = None
+                item.etag = None
+                item.last_modified = None
+                item.content_sha256 = None
+                item.status = ITEM_ACTIVE
+                item.error = None
+                item.retry_count = 0
         if kb_changed:
             # 目标知识库变化：旧增量游标属于旧库，必须清空以强制重新抓取/建文档，
             # 否则同内容 sha256 会命中 unchanged，新库永远拿不到文档。
@@ -966,6 +1112,7 @@ class ConnectorService:
         *,
         fetcher: ConnectorFetcher | None = None,
         sitemap_fetcher: RawFetcher | None = None,
+        github_client: GithubClient | None = None,
         uploader: Uploader | None = None,
         processor: Processor | None = None,
         now: datetime | None = None,
@@ -1011,6 +1158,7 @@ class ConnectorService:
                 source_id,
                 fetcher=fetcher,
                 sitemap_fetcher=sitemap_fetcher,
+                github_client=github_client,
                 uploader=uploader,
                 processor=processor,
                 now=now,
@@ -1062,6 +1210,7 @@ class ConnectorService:
         *,
         fetcher: ConnectorFetcher | None,
         sitemap_fetcher: RawFetcher | None,
+        github_client: GithubClient | None,
         uploader: Uploader | None,
         processor: Processor | None,
         now: datetime | None,
@@ -1139,6 +1288,10 @@ class ConnectorService:
                 enabled=source.enabled,
                 source_type=source.source_type or SOURCE_TYPE_URL,
                 sitemap_url=source.sitemap_url,
+                github_repo=source.github_repo,
+                github_branch=source.github_branch,
+                github_paths=list(source.github_paths or []) or None,
+                github_token_ciphertext=source.github_token_ciphertext,
             )
             if not status_already_running:
                 source.last_status = SOURCE_RUNNING
@@ -1206,6 +1359,84 @@ class ConnectorService:
             effective_snapshots = reconcile.snapshots
             pruned = reconcile.pruned
 
+        # 阶段 1.5（github）：仓库发现与对账。与 sitemap 同口径——只有完全成功
+        # 的发现才会插入/裁剪 item；任何失败都不动 item（不静默截断）。
+        if source_snapshot.source_type == SOURCE_TYPE_GITHUB:
+            client = github_client
+            if client is None:
+                token: str | None = None
+                if source_snapshot.github_token_ciphertext:
+                    try:
+                        token = decrypt_github_token(source_snapshot.github_token_ciphertext)
+                    except ConnectorFetchError as exc:
+                        return await self._finish_github_discovery_failure(
+                            source_id,
+                            lock_token,
+                            started=started,
+                            advance_schedule=advance_schedule,
+                            creator_id=creator_id,
+                            error_code=exc.code,
+                            error_text=exc.message,
+                        )
+                client = build_default_github_client(token=token)
+            try:
+                files = await client.list_docs(
+                    source_snapshot.github_repo or "",
+                    source_snapshot.github_branch or "main",
+                    source_snapshot.github_paths,
+                )
+            except ConnectorFetchError as exc:
+                return await self._finish_github_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code=exc.code,
+                    error_text=exc.message,
+                )
+            except Exception as exc:  # 未预期异常同样按发现失败处理（不裁剪）
+                logger.warning(
+                    "[CONNECTOR] GitHub 发现异常 source=%s: %s",
+                    source_id,
+                    type(exc).__name__,
+                )
+                return await self._finish_github_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code="github_error",
+                    error_text="GitHub 发现异常中止",
+                )
+            reconcile = await self._reconcile_github_items(
+                source_id,
+                lock_token,
+                files,
+                expected_repo=source_snapshot.github_repo or "",
+                expected_branch=source_snapshot.github_branch or "main",
+                expected_paths=list(source_snapshot.github_paths or []),
+            )
+            if reconcile.skipped_reason is not None:
+                return SyncOutcome(
+                    source_id=source_id,
+                    status="skipped",
+                    skipped_reason=reconcile.skipped_reason,
+                )
+            if reconcile.error_code is not None:
+                return await self._finish_github_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code=reconcile.error_code,
+                    error_text="GitHub 对账冲突（并发更新），本轮未应用",
+                )
+            effective_snapshots = reconcile.snapshots
+            pruned = reconcile.pruned
+
         # 阶段 2：逐 URL 抓取与预处理（无 DB 会话）；按 TTL/3 续租避免长跑丢锁。
         outcomes: dict[int, _ItemOutcome] = {}
         ttl_seconds = _lock_ttl_seconds()
@@ -1220,6 +1451,11 @@ class ConnectorService:
                         source_id=source_id, status="skipped", skipped_reason="lock_lost"
                     )
                 last_renewed_at = utcnow()
+            if source_snapshot.source_type == SOURCE_TYPE_GITHUB:
+                outcomes[snapshot.id] = await self._process_github_item(
+                    source_snapshot, snapshot, client, upload
+                )
+                continue
             try:
                 result = await fetch.fetch(
                     snapshot.normalized_url,
@@ -1435,6 +1671,54 @@ class ConnectorService:
         error_code: str,
         error_text: str,
     ) -> SyncOutcome:
+        return await self._finish_discovery_failure(
+            source_id,
+            lock_token,
+            started=started,
+            advance_schedule=advance_schedule,
+            creator_id=creator_id,
+            error_code=error_code,
+            error_text=error_text,
+            error_prefix="sitemap_discovery_failed",
+            error_label="sitemap",
+        )
+
+    async def _finish_github_discovery_failure(
+        self,
+        source_id: str,
+        lock_token: str,
+        *,
+        started: datetime,
+        advance_schedule: bool,
+        creator_id: int,
+        error_code: str,
+        error_text: str,
+    ) -> SyncOutcome:
+        return await self._finish_discovery_failure(
+            source_id,
+            lock_token,
+            started=started,
+            advance_schedule=advance_schedule,
+            creator_id=creator_id,
+            error_code=error_code,
+            error_text=error_text,
+            error_prefix="github_discovery_failed",
+            error_label="GitHub",
+        )
+
+    async def _finish_discovery_failure(
+        self,
+        source_id: str,
+        lock_token: str,
+        *,
+        started: datetime,
+        advance_schedule: bool,
+        creator_id: int,
+        error_code: str,
+        error_text: str,
+        error_prefix: str,
+        error_label: str,
+    ) -> SyncOutcome:
         """发现失败：只写 source 的失败终态，绝不插入/裁剪任何 item。"""
         skipped_reason = "discovery_failed"
         async with AsyncSessionLocal() as db:
@@ -1471,7 +1755,7 @@ class ConnectorService:
             finished = utcnow()
             source.last_synced_at = finished
             source.last_status = SOURCE_FAILED
-            source.last_error = (f"sitemap_discovery_failed: {error_code}: {error_text}")[:2000]
+            source.last_error = (f"{error_prefix}: {error_code}: {error_text}")[:2000]
             if advance_schedule:
                 source.next_sync_at = finished + timedelta(minutes=source.interval_minutes)
             await db.commit()
@@ -1481,7 +1765,7 @@ class ConnectorService:
             action="connector_sync",
             target_type="knowledge_source",
             target_id=source_id,
-            detail=f"连接器同步 failed: sitemap 发现失败（{error_code}），条目未变更",
+            detail=f"连接器同步 failed: {error_label} 发现失败（{error_code}），条目未变更",
         )
         return SyncOutcome(
             source_id=source_id,
@@ -1612,6 +1896,216 @@ class ConnectorService:
         # 循环两轮内必然 return/continue（类型上不可达）；显式兜底满足
         # ruff RET503，语义与次轮冲突一致。
         return _ReconcileResult(error_code="sitemap_reconcile_conflict")
+
+    @staticmethod
+    async def _process_github_item(
+        source: _SourceSnapshot,
+        snapshot: _ItemSnapshot,
+        client: GithubClient,
+        uploader: Uploader,
+    ) -> _ItemOutcome:
+        """单个 github item：blob sha 未变则跳过下载，否则走既有建文档链路。"""
+        blob_sha = snapshot.github_blob_sha
+        path = snapshot.github_path
+        if blob_sha and path and snapshot.document_id and snapshot.etag == blob_sha:
+            # 增量命中：不下载、不建文档；调用方计入 unchanged。
+            return _ItemOutcome(
+                "unchanged",
+                result=FetchResult(
+                    final_url=snapshot.normalized_url,
+                    status_code=200,
+                    etag=blob_sha,
+                    last_modified=None,
+                    content_type="text/plain",
+                    text=None,
+                    title=None,
+                    sha256=None,
+                ),
+            )
+        if not path:
+            return _ItemOutcome(
+                "error", error_code="github_error", error_text="github_error: 缺少文件路径"
+            )
+        try:
+            text = await client.get_file(
+                source.github_repo or "", source.github_branch or "main", path
+            )
+        except ConnectorFetchError as exc:
+            return _ItemOutcome(
+                "error",
+                item_status=ITEM_NOT_FOUND if exc.not_found else ITEM_ERROR,
+                error_code=exc.code,
+                error_text=_error_text(exc),
+            )
+        except Exception as exc:  # 单文件失败隔离，不影响其它文件
+            logger.warning(
+                "[CONNECTOR] GitHub 读取异常 item=%s: %s", snapshot.id, type(exc).__name__
+            )
+            return _ItemOutcome(
+                "error",
+                error_code="github_error",
+                error_text=f"github_error: {type(exc).__name__}",
+            )
+        result = FetchResult(
+            final_url=snapshot.normalized_url,
+            status_code=200,
+            etag=blob_sha,
+            last_modified=None,
+            content_type="text/plain",
+            text=text,
+            title=None,
+            sha256=github_content_sha256(text),
+        )
+        try:
+            prepared = await ConnectorService._prepare_document(source, result, uploader)
+        except ConnectorFetchError as exc:
+            return _ItemOutcome("error", error_code=exc.code, error_text=_error_text(exc))
+        except Exception as exc:
+            logger.error(
+                "[CONNECTOR] GitHub 建文档前置处理失败 item=%s: %s",
+                snapshot.id,
+                type(exc).__name__,
+            )
+            return _ItemOutcome(
+                "error",
+                error_code="document_error",
+                error_text=f"document_error: {type(exc).__name__}",
+            )
+        return _ItemOutcome("changed", result=result, prepared=prepared)
+
+    async def _reconcile_github_items(
+        self,
+        source_id: str,
+        lock_token: str,
+        files: list[GithubDocFile],
+        *,
+        expected_repo: str,
+        expected_branch: str,
+        expected_paths: list[str],
+    ) -> _ReconcileResult:
+        """发现成功后用短事务对账 github item。
+
+        - 行锁内重查 token 与 repo/branch/paths（发现期间被并发改写 →
+          ``source_changed``，本轮不应用）；
+        - 新路径插入 item（``etag`` 先记本次 blob sha，``document_id`` 为空，
+          阶段 2 仍会下载——增量命中要求 document_id 存在）；
+        - 不在发现集中的条目 → ``not_found`` + ``not_in_github``（保留
+          document_id/etag/content_sha256，路径回归后可继续增量）；
+        - 唯一键冲突（并发更新）回滚后整套重试一次。
+        """
+        for attempt in (1, 2):
+            async with AsyncSessionLocal() as db:
+                try:
+                    source = (
+                        await db.execute(
+                            select(KnowledgeSource)
+                            .where(KnowledgeSource.id == source_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if source is None:
+                        return _ReconcileResult(skipped_reason="not_found")
+                    if source.sync_lock_token != lock_token:
+                        return _ReconcileResult(skipped_reason="lock_lost")
+                    if not source.enabled:
+                        source.last_status = SOURCE_FAILED
+                        source.last_error = "数据源已暂停，本次同步跳过"
+                        await db.commit()
+                        return _ReconcileResult(skipped_reason="disabled")
+                    creator_active = (
+                        await db.execute(select(User.is_active).where(User.id == source.created_by))
+                    ).scalar_one_or_none()
+                    if creator_active is not True:
+                        source.enabled = False
+                        source.next_sync_at = None
+                        source.last_status = SOURCE_FAILED
+                        source.last_error = "创建者已停用，自动同步已停止"
+                        await db.commit()
+                        return _ReconcileResult(skipped_reason="creator_inactive")
+                    if (
+                        (source.source_type or SOURCE_TYPE_URL) != SOURCE_TYPE_GITHUB
+                        or source.github_repo != expected_repo
+                        or (source.github_branch or "main") != expected_branch
+                        or list(source.github_paths or []) != list(expected_paths)
+                    ):
+                        # 发现期间配置被并发修改：旧发现集不可用于裁剪。
+                        source.last_status = SOURCE_FAILED
+                        source.last_error = "数据源在发现期间被修改，本轮未应用"
+                        await db.commit()
+                        return _ReconcileResult(skipped_reason="source_changed")
+
+                    existing = list(
+                        (
+                            await db.execute(
+                                select(KnowledgeSourceItem).where(
+                                    KnowledgeSourceItem.source_id == source_id
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    by_hash = {item.url_hash: item for item in existing}
+                    desired: list[tuple[str, str, GithubDocFile]] = []
+                    for file in files:
+                        normalized = github_item_url(expected_repo, expected_branch, file.path)
+                        desired.append((url_hash(normalized), normalized, file))
+                    desired_hashes = {digest for digest, _url, _file in desired}
+
+                    pruned = 0
+                    for item in existing:
+                        if item.url_hash in desired_hashes:
+                            continue
+                        if item.status != ITEM_NOT_FOUND:
+                            pruned += 1
+                        item.status = ITEM_NOT_FOUND
+                        item.error = ITEM_ERROR_NOT_IN_GITHUB
+                        item.retry_count = 0
+                        # document_id / etag / content_sha256 刻意保留：文件回归时
+                        # 仍可走增量，已生成文档也不会因下线而被删除。
+
+                    created: dict[str, KnowledgeSourceItem] = {}
+                    for digest, normalized, file in desired:
+                        if digest in by_hash:
+                            continue
+                        item = KnowledgeSourceItem(
+                            source_id=source_id,
+                            normalized_url=normalized,
+                            url_hash=digest,
+                            etag=file.blob_sha,
+                            status=ITEM_ACTIVE,
+                        )
+                        db.add(item)
+                        created[digest] = item
+                    await db.flush()
+
+                    snapshots = []
+                    for digest, normalized, file in desired:
+                        item = by_hash.get(digest) or created[digest]
+                        snapshots.append(
+                            _ItemSnapshot(
+                                id=item.id,
+                                normalized_url=item.normalized_url or normalized,
+                                etag=item.etag,
+                                last_modified=item.last_modified,
+                                content_sha256=item.content_sha256,
+                                document_id=item.document_id,
+                                status=item.status,
+                                github_path=file.path,
+                                github_blob_sha=file.blob_sha,
+                            )
+                        )
+                    await db.commit()
+                    return _ReconcileResult(snapshots=snapshots, pruned=pruned)
+                except IntegrityError:
+                    await db.rollback()
+                    if attempt == 1:
+                        continue
+                    return _ReconcileResult(error_code="github_reconcile_conflict")
+
+        # 循环两轮内必然 return/continue（类型上不可达）；显式兜底满足
+        # ruff RET503，语义与次轮冲突一致。
+        return _ReconcileResult(error_code="github_reconcile_conflict")
 
     @staticmethod
     async def _prepare_document(
