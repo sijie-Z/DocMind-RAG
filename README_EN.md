@@ -225,7 +225,7 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # main router (38 modules registered)
 │   │   │   └── endpoints/           # Endpoint implementations (37 files)
-│   │   ├── services/                # business services (57 services)
+│   │   ├── services/                # business services (58 services)
 │   │   ├── models/                  # ORM models (32 model files)
 │   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
@@ -254,7 +254,7 @@ DocMind/
 | Chat | `/chat` | Session CRUD, SSE streaming Q&A, strict mode, debug endpoints, OpenAI-compatible `/chat/completions` |
 | Knowledge | `/knowledge` | Knowledge retrieval, statistics, settings, retrieval eval cases and run history (bad case capture) |
 | Knowledge Bases | `/knowledge-bases` | Multi-knowledge-base entity CRUD (organization-scoped) |
-| Data Sources | `/knowledge-sources` | URL/sitemap/GitHub connector: source CRUD, sync-now, scheduled incremental fetch; `url` sources fetch configured pages, `sitemap` sources discover the whole site before incremental fetch, and `github` sources recursively discover Markdown/text files in a repository + branch and sync by blob SHA; every run that actually holds the sync lock (including skipped/interrupted) leaves a read-only run-history row at `/runs`; pre-claim locked/in_progress attempts are not recorded (batches 20/23/24/28, gated by `CONNECTOR_ENABLED`) |
+| Data Sources | `/knowledge-sources` | URL/sitemap/GitHub/Notion connector: source CRUD, sync-now, scheduled incremental fetch; `url` sources fetch configured pages, `sitemap` sources discover the whole site before incremental fetch, `github` sources recursively discover Markdown/text files in a repository + branch and sync by blob SHA, and `notion` sources BFS-discover a page tree from root pages and sync by `last_edited_time`; every run that actually holds the sync lock (including skipped/interrupted) leaves a read-only run-history row at `/runs`; pre-claim locked/in_progress attempts are not recorded (batches 20/23/24/28/29, gated by `CONNECTOR_ENABLED`) |
 | Rubric Eval | `/eval` | Answer-level rubric specs (weighted yes/no with NEUTRAL/STRICT/LENIENT remapping), immutable versions and read-only diff, judge/fake runs with judge-vs-human-gold calibration (agreement + confusion matrix); scores **answers**, distinct from retrieval recall@k under `/knowledge/eval` |
 | Answer Quality Eval | `/eval/answer-quality` | Immutable run snapshots and trends from fixed-dimension judge scoring; distinct from rubric (user specs) and retrieval recall@k |
 | Contract Review | `/reviews` | Review cases / items / evidence snapshots + deterministic extraction and V1/V2 alignment + per-item decisions and report export (parser-original quotes + version hashes); org template library (immutable versions + read-only diff); inbound counterparty redline fact ledger (DOCX revisions/comments parsed, explicit unparsed rows, append-only, optimistic-locking disposition) |
@@ -313,6 +313,31 @@ refetch. If the token is rotated or cleared concurrently during discovery, the
 run is abandoned as `source_changed` without pruning any items. GitHub
 webhooks/real-time sync, Issues/PR/Wiki, submodules and binary/OCR are out of
 scope.
+
+**Notion pages connector (batch 29)**: `source_type=notion` starts from one or
+more root page IDs (32 hex characters or a standard UUID, 1–20) and BFS-discovers
+child pages through `child_page` blocks. Total pages are capped at
+`CONNECTOR_NOTION_MAX_PAGES` (default 100), child depth at
+`CONNECTOR_NOTION_MAX_DEPTH` (default 4, roots at depth 0) and blocks per page at
+`CONNECTOR_NOTION_MAX_BLOCKS_PER_PAGE` (default 2000); exceeding any cap (or
+auth/not-found/rate-limit/empty-tree failures) fails the whole discovery
+(`notion_too_many_pages` / `notion_too_many_blocks` / `notion_empty` etc.)
+instead of silently truncating, and no item is inserted or pruned. The Notion API
+host is fixed to `https://api.notion.com` (never user-configurable, so there is
+no SSRF surface). Incremental sync compares `last_edited_time`: unchanged pages
+are not downloaded; changed/new pages are recursively flattened into bounded
+plain text (≤ `CONNECTOR_NOTION_MAX_TEXT_BYTES`, default 2 MB) and go through the
+existing document pipeline; removed pages are marked `not_found` +
+`not_in_notion` while keeping the document and cursor. Integration tokens are
+encrypted at rest with `WEBHOOK_ENCRYPTION_KEY` (Fernet); saving one without a
+key is rejected with 422, and responses only expose `has_notion_token` — never
+plaintext or ciphertext in logs, audit entries or responses. **Token rotation
+only affects authentication for subsequent requests and does not clear
+incremental cursors**; changing the root page set clears affected items' cursors
+and forces a refetch. If page_ids/token are changed concurrently during
+discovery, the run is abandoned as `source_changed` without pruning any items.
+OAuth, Notion database queries/property mapping, comments/attachment downloads,
+real-time webhooks and cross-workspace access are out of scope.
 
 **Sync run history boundary**: each source keeps only the newest
 `CONNECTOR_SYNC_RUN_RETENTION` (default 50) runs; older rows are deleted by id
