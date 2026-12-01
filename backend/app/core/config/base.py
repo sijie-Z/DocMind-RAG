@@ -343,3 +343,14 @@ class BaseAppSettings(BaseSettings):
     CONNECTOR_NOTION_MAX_BLOCK_DEPTH: int = 10
     # 单页面展平文本的 UTF-8 字节上限（与 CONNECTOR_MAX_BYTES 独立）。
     CONNECTOR_NOTION_MAX_TEXT_BYTES: int = 2_000_000
+    # ── S3 / MinIO 对象存储连接器（批次三十）────────────────────────────
+    # 单次发现允许导入的文本对象数（按扩展名过滤、目录占位键已跳过）。超过即
+    # 整次发现失败（s3_too_many_files），绝不静默截断——截断会让未列出的既有
+    # 条目被误判为「已删除」而裁剪。
+    CONNECTOR_S3_MAX_FILES: int = 500
+    # 单个对象正文的字节上限（与 CONNECTOR_MAX_BYTES 独立；超过即该对象失败）。
+    CONNECTOR_S3_MAX_FILE_BYTES: int = 2_000_000
+    # 私网/ULA endpoint 开关（默认 false）：endpoint 由用户/管理员提供，默认只
+    # 允许全球可路由地址；MinIO 内网部署需显式开启。环回、链路本地与云元数据
+    # 地址（169.254.169.254、fd00:ec2::254、fe80::/10）无论开关如何都拒绝。
+    CONNECTOR_S3_ALLOW_PRIVATE_ENDPOINTS: bool = False
