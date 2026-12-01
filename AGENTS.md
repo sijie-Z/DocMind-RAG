@@ -1,0 +1,149 @@
+# AGENTS.md — DocMind 接手说明（云端开发版）
+
+> 更新时间：2026-12-01（本地）。读者：在 GitHub 上直接接管本仓库的 AI agent / 开发者。
+> **以 `origin/develop` 为唯一事实源**；本地未推送的分支、`_scratch/` 计划与评审记录都不是产品代码。
+
+## 1. 项目是什么
+
+DocMind 是企业级文档问答 + 合同核验 + PER Agent 平台：
+
+- 后端：FastAPI + SQLAlchemy(async) + MySQL 8 + Redis 7 + Elasticsearch 8 + Kafka + MinIO
+- Agent：PER（Planner → Executor → Reflector）+ 工具注册表/上下文引擎/技能学习/子 Agent/HITL
+- 前端：Vue 3 + TypeScript + Vite + Naive UI + Pinia + vue-i18n（zh/en/ja/fr 四语，zh 为源语言）
+- 部署：docker-compose、K8s manifests、Prometheus/Grafana、OpenTelemetry
+- 入口文档：根 `README.md`（功能矩阵/API 表/测试边界）、`docs/architecture.html`、`deploy/README.md`
+
+## 2. 当前权威状态（开工前先核对）
+
+- 分支：`develop` 为集成分支；`main` 只在发版时更新
+- 基线：`origin/develop` = `0c246544`（批次二十七合并）
+- 迁移 head：`059_connector_sync_alerts`（Alembic 单 head；新增迁移必须 `down_revision` 指向它）
+- 最近合并（均有独立正确性 + 变异评审 + CI 全绿 + post-merge CI 读回）：
+  - #786 Sitemap 网站连接器 → `5fec6018`
+  - #787 连接器同步运行历史 → `dc5fe4ce`
+  - #788 SCIM 2.0 Users 供应 → `71146475`
+  - #789 SCIM 2.0 Groups + 组→角色映射 → `c0c448a5`
+  - #790 连接器同步失败告警 → `0c246544`
+- 与本次交接无关的旧开 PR（不要顺便改）：#753（ACL 内部标记）、#672（dependabot）
+
+先执行：
+
+```bash
+git fetch origin
+git log --oneline -5 origin/develop
+```
+
+不要假设本文件里的 SHA 永远最新；以 fetch 结果为准。
+
+## 3. 云端快速开始
+
+```bash
+git clone git@github.com:sijie-Z/DocMind-RAG.git
+cd DocMind-RAG
+git switch develop
+
+# 后端（Python 3.12）
+cd backend
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python -m pytest tests/ -q          # 全量较慢；先跑改动相关文件
+python -m ruff check app/ tests/ scripts/ evals/
+python -m ruff format --check app/ tests/ scripts/ evals/
+
+# 前端（Node >= 22.19；CI 用 Node 22）
+cd ../frontend
+npm ci
+npm run test          # vitest run
+npm run type-check    # vue-tsc --noEmit
+npm run check:no-purple
+```
+
+- CI 提供 MySQL 8 / Redis 7 / Elasticsearch 8 服务；本地跑 `tests/integration` 需设置 `RUN_INTEGRATION=1` 与真实 `DATABASE_URL` 等。
+- 迁移：`cd backend && alembic upgrade head`；迁移必须在 MySQL 上可 `upgrade head → downgrade base → upgrade head`。
+- 文档数字不变量：`python scripts/check_doc_facts.py`；改路由/模块/服务/模型数量时要同步 `docs/facts.json`、`docs/METRICS.md`、README/README_EN 与 `tests/unit/test_outbound_claims.py`。
+- CI 工作流：`.github/workflows/ci-fast.yml`（主门禁）、`ci-hygiene.yml`、`codeql.yml`、`ci-nightly.yml`。PR 必须等 CI 全绿再合并。
+
+## 4. 不可违反的红线
+
+1. **删除审批**：任何删除（文件/目录/缓存/临时产物/数据库行）都必须先给用户逐项清单（路径 + 大小 + 影响），等用户明确同意。不得 `rm -rf`、`git clean -fdx`、批量删分支。
+2. **临时文件只放仓库内**：`<repo>/_scratch/` 或 `<repo>/.scratch/`；pytest `--basetemp=<repo>/.scratch/pytest/<run-id>`；禁止写到 `/tmp` 之外的盘符根/家目录根（仓库内 scratch 是允许的）。
+3. **不直改 develop、不 force-push develop、不 amend 已推送提交**；一人一分支一 PR。
+4. **commitlint**：conventional commits（`feat|fix|test|chore|docs|style|refactor|perf|ci|build|revert`）；`merge`、`harden` 等非法类型会被拒。提交前 `git status`，不要 `git add -A` 卷入无关文件。
+5. **UI 禁紫**：改前端先读 `frontend/DESIGN_SYSTEM.md`（若存在）并跑 `npm run check:no-purple`；四语文案必须同步 `zh/en/ja/fr` 与 i18n key 快照/基线。
+6. **秘密**：不提交 `.env`、token、密钥；GitHub token 不入库、不打印。仓库只用 `.env.example`。
+7. **诚实**：测试失败/被杀/超时如实报告；不把跳过说成通过，不编造证据。
+
+## 5. 交付工作流（每个任务）
+
+1. 从最新 `origin/develop` 开分支：`git switch -c feat|fix/<域>-<主题> origin/develop`。
+2. 先写**判别性测试**（改前会红、改后绿）；前端测试文件头注释「变异点」。
+3. 实现最小充分改动；迁移保持幂等、单 head、MySQL 安全 downgrade。
+4. 本地闸门：ruff check/format、相关 pytest（分块，低内存）、`vue-tsc`、eslint、相关 vitest、i18n 四道闸、`check_doc_facts.py`。
+5. **两个独立评审**（只读、对抗式；至少一个做变异实验）：正确性/安全 + 变异；按 CRITICAL/IMPORTANT/NIT/FYI 汇总，修复后复评。
+6. PR 到 `develop`：正文含背景/范围/验证（命令 + 数字）/已知边界。
+7. CI 全绿（所有 check success/skipped/neutral）→ squash merge（commit 标题用 PR 标题）。
+8. 合并后读回：`git fetch origin develop`，核对 merge SHA、迁移单 head、post-merge CI 全绿；更新状态记录。
+
+## 6. 架构地图
+
+```
+backend/
+  app/api/v1/endpoints/       # 路由（38 个路由模块 / 37 个端点文件，统一 /api/v1）
+  app/services/               # 业务服务（56 个）
+  app/models/                 # SQLAlchemy 模型（32 个文件）
+  app/agent/                  # PER Agent、工具、子 Agent、HITL
+  app/rag/                    # 检索、缓存、评测、索引
+  app/scim/                   # SCIM 2.0 协议层（批次 25/26）
+  app/mcp_server/             # MCP Server（dm_ API key）
+  alembic/versions/           # 迁移（当前 head 059）
+  tests/{unit,api,integration,behavior}
+frontend/src/
+  views/                      # 27 个页面模块（51 条路由记录/46 具名）
+  components/                 # 含 organization/SsoSettingsPanel（SSO + SCIM 令牌）
+  api/ stores/ locales/ utils/
+```
+
+关键入口：`backend/app/main.py`、`bootstrap.py`、`api/v1/router.py`；前端 `router/index.ts`、`locales/{zh,en,ja,fr}.ts`。
+
+## 7. 已交付能力（避免重复造）
+
+- RAG 检索/缓存/评测、文档上传解析、知识库多租户 RBAC
+- PER Agent、工作流、调度任务、技能学习、HITL、MCP Server、OpenAI 兼容 `/chat/completions`
+- 公开知识库只读检索/聊天/iframe 嵌入
+- 企业 SSO OIDC（PKCE/state/nonce/JWKS/JIT/角色映射/RP logout）
+- SCIM 2.0 Users（token 供应、禁用保护）+ Groups（组→角色，复用 SSO `group_role_mapping`）
+- 连接器：URL 列表、sitemap 发现（页数/文件数/元素数上限、SSRF 安全）、同步运行历史、失败告警
+- 评测：检索 recall@k、rubric、答案质量、bad case 捕获
+
+## 8. 已知边界 / 残余风险
+
+- 无真实 MinIO/Kafka E2E；CI integration 有 MySQL/Redis/ES，但没有 MinIO/Kafka。
+- sitemap 不支持 `.xml.gz`；索引嵌套 >1 层失败；裁剪不删除文档（只标记下线）。
+- SCIM：Groups 角色映射依赖 SSO `group_role_mapping`；无映射只同步成员不改角色；真实 MySQL RR 并发/死锁只在 SQL 顺序测试与编译守卫层面验证。
+- 连接器告警：通知服务 1 分钟同 title 去重会让审计计数略高；全部发送失败时冷却已消费；fan-out 在同步锁释放前执行。
+- 无真实 Okta/Entra/IdP E2E；云上可用测试容器/模拟 IdP 补。
+- 迁移必须在 MySQL 上验证；SQLite 测试不能覆盖行锁/快照语义。
+
+## 9. 下一批候选（按竞品差距）
+
+1. GitHub 文档连接器（竞品 3/4 有；公开仓库可无 token，私有需加密 PAT）
+2. Notion 连接器（Dify/RAGFlow 有）
+3. S3/MinIO 连接器（企业对象存储）
+4. MCP 工具扩展 / 更多 Agent 工具
+5. sitemap `.xml.gz` 与更大索引支持（小批）
+
+## 10. 不在 GitHub 上的东西
+
+- 本地执行方的特性分支提交（`feat/scim-*`、`feat/connector-*` 等）未推送；其内容已通过 squash 合并进 develop，**GitHub 上的 develop 是完整结果**。
+- 本地的 `_scratch/orchestration/` 计划/任务书/评审报告、worktree、变异副本、pytest basetemp、MySQL 测试库未上传，也不需要上传；需要背景时读 PR #786–#790 的描述即可。
+- 本地 `.env`、演示数据、本地数据库不在仓库；云端用环境变量/CI secrets 自行配置。
+
+## 11. 接手后的第一件事
+
+```bash
+git fetch origin && git log --oneline -5 origin/develop
+cd backend && python -m pytest tests/unit/test_outbound_claims.py -q   # 快速核对该基线可跑
+cd ../frontend && npm ci && npm run check:no-purple
+```
+
+然后从「下一批候选」里选一个，开分支、写判别性测试、走第 5 节工作流。
