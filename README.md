@@ -224,7 +224,7 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 38 个模块）
 │   │   │   └── endpoints/           # 端点实现（37 个文件）
-│   │   ├── services/                # 业务服务层（56 个服务）
+│   │   ├── services/                # 业务服务层（57 个服务）
 │   │   ├── models/                  # ORM 模型（32 个模型文件）
 │   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
@@ -253,7 +253,7 @@ DocMind/
 | 聊天 | `/chat` | 会话 CRUD、SSE 流式问答、严格模式、调试端点、OpenAI 兼容 `/chat/completions` |
 | 知识库 | `/knowledge` | 知识库文档检索、统计、设置、检索评测用例/运行历史（bad case 捕获） |
 | 知识库管理 | `/knowledge-bases` | 多知识库实体 CRUD（组织隔离） |
-| 数据源 | `/knowledge-sources` | URL/Sitemap 网站连接器：数据源 CRUD、立即同步、定时增量抓取；`url` 源逐条抓取，`sitemap` 源每次同步先发现全站页面再增量抓取；每次**实际持有同步锁**的运行（含跳过/中断）留一条只读运行历史 `/runs`，claim 前即返回的 locked/in_progress 不记录（批次二十/二十三/二十四，`CONNECTOR_ENABLED` 门控） |
+| 数据源 | `/knowledge-sources` | URL/Sitemap/GitHub 连接器：数据源 CRUD、立即同步、定时增量抓取；`url` 源逐条抓取，`sitemap` 源每次同步先发现全站页面再增量抓取，`github` 源按仓库+分支递归发现 Markdown/文本文件并按 blob SHA 增量抓取；每次**实际持有同步锁**的运行（含跳过/中断）留一条只读运行历史 `/runs`，claim 前即返回的 locked/in_progress 不记录（批次二十/二十三/二十四/二十八，`CONNECTOR_ENABLED` 门控） |
 | Rubric 评测 | `/eval` | 回答级 rubric 评分表（加权 yes/no + NEUTRAL/STRICT/LENIENT 重映射）、不可变版本与只读 diff、judge/fake 运行与 judge 人工金标校准（一致率 + 混淆矩阵）；评的是**答案**，与 `/knowledge/eval` 的检索 recall@k 不同口径 |
 | 答案质量评测 | `/eval/answer-quality` | 固定维度连续分评委运行的不可变历史快照与趋势；与 rubric（用户评分表）和检索 recall@k 是三套判定对象 |
 | 合同核验 | `/reviews` | 核验案件/核验项/证据快照 + 确定性抽取与 V1/V2 对齐 + 逐项决策与核验单导出（原文证据 + 版本哈希）；组织级模板库（不可变版本 + 只读 diff）；对方红线事实台账（DOCX 修订/批注解析、显式 unparsed、append-only、乐观锁 disposition） |
@@ -296,6 +296,19 @@ index 嵌套深度 ≤2、单次文件数 ≤`CONNECTOR_SITEMAP_MAX_FILES`、页
 （抓取/解析/为空/超上限）一律不改动既有条目；只有完全成功的发现才会把不在发现
 集中的条目标记为 `not_found` + `not_in_sitemap`，且**保留已生成的文档与增量游标**
 （文档删除需用户显式操作，URL 回归后可继续增量）。
+
+**GitHub 仓库连接器（批次二十八）**：`source_type=github` 按 `owner/name` + 分支
+（默认 `main`）递归发现 `.md/.mdx/.markdown/.txt/.rst` 文件，可选用最多 50 条路径
+前缀过滤；单次发现文件数受 `CONNECTOR_GITHUB_MAX_FILES`（默认 100）限制，未配置
+PAT 时受 `CONNECTOR_GITHUB_MAX_FILES_UNAUTH`（默认 20；未认证 API 限流 60/h）限制，
+超限整次发现失败（`github_too_many_files`），绝不静默截断。GitHub API 主机固定为
+`https://api.github.com`（不接受用户配置，无 SSRF 面）。增量按 blob SHA：未变化不
+下载；变化/新文件走既有文档处理链路；路径移除标记 `not_found` + `not_in_github`
+并保留已生成文档与增量游标。发现失败（认证/限流/网络/空仓库/超限）不改动任何
+条目。私有仓库 PAT 使用 `WEBHOOK_ENCRYPTION_KEY`（Fernet）加密入库；未配置密钥时
+拒绝保存令牌（422），公开仓库无需令牌；API 响应只暴露 `has_github_token`，令牌
+明文与密文绝不出现在日志/审计/响应中。不支持 GitHub Webhook/实时同步、
+Issues/PR/Wiki、子模块与二进制/OCR。
 
 **同步运行历史已知边界**：每源只保留最近
 `CONNECTOR_SYNC_RUN_RETENTION`（默认 50）条运行记录；超出部分按
