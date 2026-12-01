@@ -305,8 +305,14 @@ Discovery failures (auth/rate limit/network/empty repo/cap) change no items.
 Private-repository PATs are encrypted at rest with `WEBHOOK_ENCRYPTION_KEY`
 (Fernet); saving a token without a key is rejected with 422, while public repos
 need no token. Responses only expose `has_github_token`; plaintext and ciphertext
-never appear in logs, audit entries or responses. GitHub webhooks/real-time sync,
-Issues/PR/Wiki, submodules and binary/OCR are out of scope.
+never appear in logs, audit entries or responses. **Token rotation/removal only
+changes authentication for subsequent requests; it does not clear incremental
+cursors or force a refetch** (unchanged content is still skipped by blob SHA).
+Only repo/branch/paths changes clear the affected items' cursors and force a
+refetch. If the token is rotated or cleared concurrently during discovery, the
+run is abandoned as `source_changed` without pruning any items. GitHub
+webhooks/real-time sync, Issues/PR/Wiki, submodules and binary/OCR are out of
+scope.
 
 **Sync run history boundary**: each source keeps only the newest
 `CONNECTOR_SYNC_RUN_RETENTION` (default 50) runs; older rows are deleted by id

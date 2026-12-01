@@ -307,8 +307,11 @@ PAT 时受 `CONNECTOR_GITHUB_MAX_FILES_UNAUTH`（默认 20；未认证 API 限�
 并保留已生成文档与增量游标。发现失败（认证/限流/网络/空仓库/超限）不改动任何
 条目。私有仓库 PAT 使用 `WEBHOOK_ENCRYPTION_KEY`（Fernet）加密入库；未配置密钥时
 拒绝保存令牌（422），公开仓库无需令牌；API 响应只暴露 `has_github_token`，令牌
-明文与密文绝不出现在日志/审计/响应中。不支持 GitHub Webhook/实时同步、
-Issues/PR/Wiki、子模块与二进制/OCR。
+明文与密文绝不出现在日志/审计/响应中。**令牌轮换/清除只影响后续请求的认证，不会
+清空增量游标、也不会强制重新抓取**（内容未变仍按 blob SHA 跳过）；只有
+repo/branch/paths 变更会清空受影响条目的游标并强制重抓。发现期间令牌被并发
+轮换/清除时按 `source_changed` 放弃本轮（不裁剪任何条目）。不支持 GitHub
+Webhook/实时同步、Issues/PR/Wiki、子模块与二进制/OCR。
 
 **同步运行历史已知边界**：每源只保留最近
 `CONNECTOR_SYNC_RUN_RETENTION`（默认 50）条运行记录；超出部分按
