@@ -310,7 +310,7 @@ def test_readme_module_counts_match_code():
     assert counts == {
         "endpoints": 37,
         "routers": 38,
-        "services": 58,
+        "services": 59,
         "models": 32,
         "views": 27,
         "route_records": 51,
@@ -424,6 +424,7 @@ def test_readme_module_counts_match_code():
             "27 个页面模块，49 条路由记录 / 44 条具名路由",
             "49 条路由记录（44 条具名路由",
             "57 个服务",
+            "58 个服务",
         ],
     )
     _assert_present(
@@ -432,7 +433,7 @@ def test_readme_module_counts_match_code():
             "38 个端点模块",
             "注册 38 个模块",
             "37 个文件",
-            "58 个服务",
+            "59 个服务",
             "32 个模型文件",
             "27 个页面模块，51 条路由记录 / 46 条具名路由",
             "51 条路由记录（46 条具名路由",
@@ -527,6 +528,7 @@ def test_readme_module_counts_match_code():
             "27 page modules, 49 route records / 44 named routes",
             "49 route records (44 named routes",
             "57 services",
+            "58 services",
         ],
     )
     _assert_present(
@@ -535,7 +537,7 @@ def test_readme_module_counts_match_code():
             "38 endpoint modules",
             "38 modules registered",
             "37 files",
-            "58 services",
+            "59 services",
             "32 model files",
             "27 page modules, 51 route records / 46 named routes",
             "51 route records (46 named routes",

@@ -13,6 +13,9 @@ import {
   isValidGithubPathPrefix,
   isValidGithubRepo,
   isValidNotionPageId,
+  isValidS3Bucket,
+  isValidS3Endpoint,
+  isValidS3Prefix,
   parseUrlLines,
   validateConnectorForm
 } from '@/utils/connectorForm'
@@ -281,6 +284,122 @@ describe('Notion 页面 ID / token 校验（批次二十九）', () => {
         notionPageIds: [dashed],
         notionTokenRequired: false
       })
+    ).toBeNull()
+  })
+})
+
+describe('S3 endpoint / bucket / 前缀校验（批次三十）', () => {
+  it('endpoint 仅接受无 userinfo/query/fragment/路径的 http(s)', () => {
+    expect(isValidS3Endpoint('https://minio.example.com')).toBe(true)
+    expect(isValidS3Endpoint('http://minio.example.com:9000')).toBe(true)
+    expect(isValidS3Endpoint('https://8.8.8.8:9000/')).toBe(true)
+    expect(isValidS3Endpoint('')).toBe(false)
+    expect(isValidS3Endpoint('ftp://minio.example.com')).toBe(false)
+    expect(isValidS3Endpoint('https://user:pass@minio.example.com')).toBe(false)
+    expect(isValidS3Endpoint('https://minio.example.com?x=1')).toBe(false)
+    expect(isValidS3Endpoint('https://minio.example.com#frag')).toBe(false)
+    expect(isValidS3Endpoint('https://minio.example.com/api')).toBe(false)
+    expect(isValidS3Endpoint(`https://${'a'.repeat(500)}.com`)).toBe(false)
+  })
+
+  it('bucket 为 3–63 位小写 DNS 风格且非 IPv4 形式', () => {
+    expect(isValidS3Bucket('docs-bucket')).toBe(true)
+    expect(isValidS3Bucket('my.docs.bucket')).toBe(true)
+    expect(isValidS3Bucket('a'.repeat(63))).toBe(true)
+    expect(isValidS3Bucket('ab')).toBe(false)
+    expect(isValidS3Bucket('Docs-bucket')).toBe(false)
+    expect(isValidS3Bucket('-docs')).toBe(false)
+    expect(isValidS3Bucket('docs-')).toBe(false)
+    expect(isValidS3Bucket('docs..bucket')).toBe(false)
+    expect(isValidS3Bucket('192.168.1.1')).toBe(false)
+    expect(isValidS3Bucket('a'.repeat(64))).toBe(false)
+  })
+
+  it('前缀不能以 / 开头且不超过 500 字符', () => {
+    expect(isValidS3Prefix('')).toBe(true)
+    expect(isValidS3Prefix('docs/')).toBe(true)
+    expect(isValidS3Prefix('a'.repeat(500))).toBe(true)
+    expect(isValidS3Prefix('/docs')).toBe(false)
+    expect(isValidS3Prefix('a'.repeat(501))).toBe(false)
+  })
+
+  it('validateConnectorForm：s3 模式校验字段与凭据成对', () => {
+    const base = {
+      name: 'S3',
+      knowledgeBaseId: 'kb-1',
+      urls: [],
+      sitemapUrl: '',
+      sourceType: 's3' as const,
+      s3Endpoint: 'https://minio.example.com:9000',
+      s3Bucket: 'docs-bucket',
+      s3Prefix: 'docs/',
+      s3Region: 'us-east-1'
+    }
+    expect(
+      validateConnectorForm({
+        ...base,
+        s3AccessKey: 'AK',
+        s3SecretKey: 'SK',
+        s3CredentialsRequired: true
+      })
+    ).toBeNull()
+    expect(
+      validateConnectorForm({ ...base, s3AccessKey: 'AK', s3SecretKey: 'SK' })
+    ).toBeNull()
+    expect(
+      validateConnectorForm({
+        ...base,
+        s3Endpoint: 'ftp://minio.example.com',
+        s3AccessKey: 'AK',
+        s3SecretKey: 'SK'
+      })
+    ).toBe('s3EndpointInvalid')
+    expect(
+      validateConnectorForm({
+        ...base,
+        s3Bucket: 'Bad_Bucket',
+        s3AccessKey: 'AK',
+        s3SecretKey: 'SK'
+      })
+    ).toBe('s3BucketInvalid')
+    expect(
+      validateConnectorForm({
+        ...base,
+        s3Prefix: '/docs',
+        s3AccessKey: 'AK',
+        s3SecretKey: 'SK'
+      })
+    ).toBe('s3PrefixInvalid')
+    expect(
+      validateConnectorForm({
+        ...base,
+        s3Region: 'r'.repeat(65),
+        s3AccessKey: 'AK',
+        s3SecretKey: 'SK'
+      })
+    ).toBe('s3RegionInvalid')
+    expect(
+      validateConnectorForm({ ...base, s3CredentialsRequired: true })
+    ).toBe('s3CredentialsRequired')
+    expect(
+      validateConnectorForm({
+        ...base,
+        s3AccessKey: 'AK',
+        s3SecretKey: '',
+        s3CredentialsRequired: true
+      })
+    ).toBe('s3CredentialsRequired')
+    expect(
+      validateConnectorForm({
+        ...base,
+        s3AccessKey: 'AK',
+        s3SecretKey: 'x'.repeat(501),
+        s3CredentialsRequired: true
+      })
+    ).toBe('s3CredentialTooLong')
+    // 编辑时凭据已存在：留空保持，不要求重新填写。
+    expect(
+      validateConnectorForm({ ...base, s3CredentialsRequired: false })
     ).toBeNull()
   })
 })
