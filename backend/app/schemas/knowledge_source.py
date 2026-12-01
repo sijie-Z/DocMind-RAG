@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 MIN_INTERVAL_MINUTES = 15
 MAX_INTERVAL_MINUTES = 10080
 
-SourceType = Literal["url", "sitemap"]
+SourceType = Literal["url", "sitemap", "github"]
 
 
 class KnowledgeSourceCreate(BaseModel):
@@ -24,13 +24,21 @@ class KnowledgeSourceCreate(BaseModel):
     knowledge_base_id: str = Field(
         ..., min_length=1, max_length=36, description="目标知识库（必须是本组织）"
     )
-    # sitemap 源必须为空数组；url 源至少一条（服务层校验并区分 400/422）。
+    # sitemap/github 源必须为空数组；url 源至少一条（服务层校验并区分 400/422）。
     urls: list[str] = Field(
-        default_factory=list, description="URL 列表（source_type=sitemap 时必须为空）"
+        default_factory=list, description="URL 列表（source_type=sitemap/github 时必须为空）"
     )
-    source_type: SourceType = Field("url", description="数据源类型：url/sitemap")
+    source_type: SourceType = Field("url", description="数据源类型：url/sitemap/github")
     sitemap_url: str | None = Field(
         None, description="sitemap 入口 URL（source_type=sitemap 时必填）"
+    )
+    # GitHub 字段（仅 source_type=github）。token 只写、永不回显；长度/字符集
+    # 由服务层校验（schema 不设 max_length，避免 422 回显令牌原文）。
+    github_repo: str | None = Field(None, max_length=200, description="仓库 owner/name")
+    github_branch: str | None = Field(None, max_length=100, description="分支/ref，默认 main")
+    github_paths: list[str] | None = Field(None, description="路径前缀列表；空=全仓库")
+    github_token: str | None = Field(
+        None, description="GitHub PAT（只写；私有仓库需要，公开仓库可省略）"
     )
     interval_minutes: int = Field(
         60,
@@ -45,11 +53,22 @@ class KnowledgeSourceCreate(BaseModel):
 class KnowledgeSourceUpdate(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=200)
     knowledge_base_id: str | None = Field(None, min_length=1, max_length=36)
-    urls: list[str] | None = Field(None, description="URL 列表（sitemap 源不可更新）")
+    urls: list[str] | None = Field(None, description="URL 列表（sitemap/github 源不可更新）")
     interval_minutes: int | None = Field(None, ge=MIN_INTERVAL_MINUTES, le=MAX_INTERVAL_MINUTES)
     enabled: bool | None = None
     source_type: SourceType | None = Field(None, description="不可变：与当前类型不同则 422")
     sitemap_url: str | None = Field(None, description="sitemap 入口 URL（仅 sitemap 源）")
+    github_repo: str | None = Field(
+        None, max_length=200, description="仓库 owner/name（仅 github 源）"
+    )
+    github_branch: str | None = Field(
+        None, max_length=100, description="分支/ref（仅 github 源；空串/省略保持不变）"
+    )
+    github_paths: list[str] | None = Field(None, description="路径前缀列表（仅 github 源）")
+    github_token: str | None = Field(
+        None, description="新 GitHub PAT（只写；留空/省略=保留现有令牌）"
+    )
+    clear_github_token: bool = Field(False, description="显式清除已保存的 GitHub 令牌")
     alert_on_failure: bool | None = Field(
         None, description="同步失败时是否通知组织管理员（默认开）"
     )
@@ -76,6 +95,11 @@ class KnowledgeSourceResponse(BaseModel):
     name: str
     source_type: str
     sitemap_url: str | None = None
+    # github 源（批次二十八）：repo/branch/paths 可回显；token 只写，仅暴露 bool。
+    github_repo: str | None = None
+    github_branch: str | None = None
+    github_paths: list[str] = []
+    has_github_token: bool = False
     urls: list[str]
     interval_minutes: int
     enabled: bool

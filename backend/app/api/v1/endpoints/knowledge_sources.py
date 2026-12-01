@@ -65,6 +65,11 @@ def _to_response(
         name=source.name,
         source_type=source.source_type or "url",
         sitemap_url=source.sitemap_url,
+        github_repo=source.github_repo,
+        github_branch=source.github_branch,
+        github_paths=list(source.github_paths or []),
+        # 只暴露存在性：密文与明文都绝不出现在响应/日志/审计中。
+        has_github_token=bool(source.github_token_ciphertext),
         urls=list(source.urls or []),
         interval_minutes=source.interval_minutes,
         enabled=source.enabled,
@@ -148,6 +153,10 @@ async def create_knowledge_source(
         created_by=current_user.id,
         source_type=payload.source_type,
         sitemap_url=payload.sitemap_url,
+        github_repo=payload.github_repo,
+        github_branch=payload.github_branch,
+        github_paths=payload.github_paths,
+        github_token=payload.github_token,
         alert_on_failure=payload.alert_on_failure,
     )
     await audit_service.log_activity(
@@ -158,7 +167,11 @@ async def create_knowledge_source(
         detail=(
             f"创建数据源: {source.name}（sitemap）"
             if source.source_type == "sitemap"
-            else f"创建数据源: {source.name}（{len(source.urls)} 个 URL）"
+            else (
+                f"创建数据源: {source.name}（GitHub {source.github_repo}）"
+                if source.source_type == "github"
+                else f"创建数据源: {source.name}（{len(source.urls)} 个 URL）"
+            )
         ),
         db=db,
     )
@@ -249,6 +262,15 @@ async def update_knowledge_source(
     if "sitemap_url" in payload.model_fields_set:
         # 显式给出（含 null）才交给服务层判定；未提供时保持原入口不变。
         update_kwargs["sitemap_url"] = payload.sitemap_url
+    # GitHub 字段同样区分「未提供」与「显式给出」：branch/paths 未提供时保持
+    # 原值；token 只有非空才写入（留空=保留），清除走显式 clear_github_token。
+    update_kwargs["github_repo"] = payload.github_repo
+    update_kwargs["github_token"] = payload.github_token
+    update_kwargs["clear_github_token"] = payload.clear_github_token
+    if "github_branch" in payload.model_fields_set:
+        update_kwargs["github_branch"] = payload.github_branch
+    if "github_paths" in payload.model_fields_set:
+        update_kwargs["github_paths"] = payload.github_paths
     source = await connector_service.update_source(
         db,
         org_id,

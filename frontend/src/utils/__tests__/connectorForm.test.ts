@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
+  CONNECTOR_GITHUB_MAX_PATHS,
   CONNECTOR_MAX_INTERVAL_MINUTES,
   CONNECTOR_MAX_URL_LENGTH,
   CONNECTOR_MIN_INTERVAL_MINUTES,
@@ -8,6 +9,8 @@ import {
   findOverlongUrl,
   formatConnectorTime,
   isValidConnectorUrl,
+  isValidGithubPathPrefix,
+  isValidGithubRepo,
   parseUrlLines,
   validateConnectorForm
 } from '@/utils/connectorForm'
@@ -132,6 +135,71 @@ describe('validateConnectorForm', () => {
         })
       ).toBe('required')
     }
+  })
+})
+
+describe('GitHub 仓库/路径校验（批次二十八）', () => {
+  it('owner/name 线性校验', () => {
+    expect(isValidGithubRepo('acme/docs')).toBe(true)
+    expect(isValidGithubRepo('acme/.github')).toBe(true)
+    expect(isValidGithubRepo(' acme/docs ')).toBe(true)
+    expect(isValidGithubRepo('acme')).toBe(false)
+    expect(isValidGithubRepo('acme/docs/extra')).toBe(false)
+    expect(isValidGithubRepo('/docs')).toBe(false)
+    expect(isValidGithubRepo('acme/../docs')).toBe(false)
+    expect(isValidGithubRepo('acme/do cs')).toBe(false)
+    expect(isValidGithubRepo('acme/do\\cs')).toBe(false)
+    expect(isValidGithubRepo(`${'x'.repeat(40)}/docs`)).toBe(false)
+  })
+
+  it('路径前缀拒绝绝对路径与 ..，限制单条长度', () => {
+    expect(isValidGithubPathPrefix('docs')).toBe(true)
+    expect(isValidGithubPathPrefix('docs/guides')).toBe(true)
+    expect(isValidGithubPathPrefix('/etc')).toBe(false)
+    expect(isValidGithubPathPrefix('../secret')).toBe(false)
+    expect(isValidGithubPathPrefix('docs/../secret')).toBe(false)
+    expect(isValidGithubPathPrefix('docs\\guide')).toBe(false)
+    expect(isValidGithubPathPrefix('a'.repeat(201))).toBe(false)
+  })
+
+  it('validateConnectorForm：github 模式校验 repo/branch/paths/token', () => {
+    const base = { name: 'GH', knowledgeBaseId: 'kb-1', urls: [], sitemapUrl: '' }
+    expect(validateConnectorForm({ ...base, sourceType: 'github' })).toBe('githubRepoInvalid')
+    expect(
+      validateConnectorForm({ ...base, sourceType: 'github', githubRepo: 'acme/docs' })
+    ).toBeNull()
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'github',
+        githubRepo: 'acme/docs',
+        githubBranch: 'a'.repeat(101)
+      })
+    ).toBe('githubBranchInvalid')
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'github',
+        githubRepo: 'acme/docs',
+        githubPaths: ['../secret']
+      })
+    ).toBe('githubPathsInvalid')
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'github',
+        githubRepo: 'acme/docs',
+        githubPaths: Array.from({ length: CONNECTOR_GITHUB_MAX_PATHS + 1 }, (_, i) => `p${i}`)
+      })
+    ).toBe('githubPathsInvalid')
+    expect(
+      validateConnectorForm({
+        ...base,
+        sourceType: 'github',
+        githubRepo: 'acme/docs',
+        githubToken: 'x'.repeat(501)
+      })
+    ).toBe('githubTokenTooLong')
   })
 })
 

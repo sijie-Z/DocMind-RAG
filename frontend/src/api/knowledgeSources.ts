@@ -10,8 +10,8 @@ import { apiUnwrap } from '@/utils/apiUnwrap'
  */
 export type KnowledgeSourceStatus = 'running' | 'success' | 'partial' | 'failed'
 export type KnowledgeSourceItemStatus = 'active' | 'not_found' | 'error'
-/** 批次二十三：url（手工 URL 列表）/ sitemap（发现全站页面）。创建后不可变。 */
-export type KnowledgeSourceType = 'url' | 'sitemap'
+/** 批次二十三：url（手工 URL 列表）/ sitemap（发现全站页面）；批次二十八：github（仓库文档）。创建后不可变。 */
+export type KnowledgeSourceType = 'url' | 'sitemap' | 'github'
 /** 批次二十四：同步运行历史（只读；含跳过/中断终态）。 */
 export type KnowledgeSourceRunStatus = 'running' | 'success' | 'partial' | 'failed' | 'skipped'
 export type KnowledgeSourceRunTrigger = 'scheduled' | 'manual'
@@ -33,6 +33,11 @@ export interface KnowledgeSource {
   name: string
   source_type: KnowledgeSourceType
   sitemap_url: string | null
+  /** 批次二十八：github 源（token 只写，响应仅暴露 has_github_token）。 */
+  github_repo?: string | null
+  github_branch?: string | null
+  github_paths?: string[]
+  has_github_token?: boolean
   urls: string[]
   interval_minutes: number
   enabled: boolean
@@ -62,6 +67,13 @@ export interface KnowledgeSourceCreatePayload {
   knowledge_base_id: string
   source_type?: KnowledgeSourceType
   sitemap_url?: string | null
+  github_repo?: string | null
+  github_branch?: string | null
+  github_paths?: string[] | null
+  /** 只写：创建/更新时非空才提交；留空=保留现有令牌。 */
+  github_token?: string | null
+  /** 显式清除已保存令牌（仅更新）。 */
+  clear_github_token?: boolean
   urls: string[]
   interval_minutes: number
   enabled: boolean
