@@ -102,7 +102,7 @@
           />
           <template #feedback>{{ t('knowledgeSources.urlsHint', { max: CONNECTOR_MAX_URL_LENGTH }) }}</template>
         </n-form-item>
-        <n-form-item v-else :label="t('knowledgeSources.sitemapUrl')" required>
+        <n-form-item v-else-if="form.sourceType === 'sitemap'" :label="t('knowledgeSources.sitemapUrl')" required>
           <n-input
             v-model:value="form.sitemapUrl"
             :placeholder="t('knowledgeSources.sitemapUrlPlaceholder')"
@@ -117,6 +117,70 @@
             }}
           </template>
         </n-form-item>
+        <template v-else>
+          <n-form-item :label="t('knowledgeSources.githubRepo')" required>
+            <n-input
+              v-model:value="form.githubRepo"
+              :placeholder="t('knowledgeSources.githubRepoPlaceholder')"
+              :maxlength="CONNECTOR_GITHUB_REPO_MAX_LENGTH"
+              data-test="connector-github-repo"
+            />
+            <template #feedback>{{ t('knowledgeSources.githubRepoHint') }}</template>
+          </n-form-item>
+          <div class="grid gap-4 md:grid-cols-2">
+            <n-form-item :label="t('knowledgeSources.githubBranch')">
+              <n-input
+                v-model:value="form.githubBranch"
+                :placeholder="t('knowledgeSources.githubBranchPlaceholder')"
+                :maxlength="CONNECTOR_GITHUB_BRANCH_MAX_LENGTH"
+                data-test="connector-github-branch"
+              />
+            </n-form-item>
+            <n-form-item :label="t('knowledgeSources.githubToken')">
+              <n-input
+                v-model:value="form.githubToken"
+                type="password"
+                show-password-on="click"
+                :placeholder="t('knowledgeSources.githubTokenPlaceholder')"
+                data-test="connector-github-token"
+              />
+            </n-form-item>
+          </div>
+          <p class="-mt-2 mb-3 text-xs text-slate-500 dark:text-slate-400">
+            {{
+              editingId && editingHasToken
+                ? t('knowledgeSources.githubTokenKeepHint')
+                : t('knowledgeSources.githubTokenHint')
+            }}
+          </p>
+          <n-form-item
+            v-if="editingId && editingHasToken"
+            :label="t('knowledgeSources.githubTokenClear')"
+          >
+            <n-switch
+              v-model:value="form.clearGithubToken"
+              data-test="connector-github-clear-token"
+            />
+            <template #feedback>{{ t('knowledgeSources.githubTokenClearHint') }}</template>
+          </n-form-item>
+          <n-form-item :label="t('knowledgeSources.githubPaths')">
+            <n-input
+              v-model:value="form.githubPathsText"
+              type="textarea"
+              :autosize="{ minRows: 2, maxRows: 8 }"
+              :placeholder="t('knowledgeSources.githubPathsPlaceholder')"
+              data-test="connector-github-paths"
+            />
+            <template #feedback>
+              {{
+                t('knowledgeSources.githubPathsHint', {
+                  max: CONNECTOR_GITHUB_MAX_PATHS,
+                  length: CONNECTOR_GITHUB_PATH_MAX_LENGTH
+                })
+              }}
+            </template>
+          </n-form-item>
+        </template>
         <div class="grid gap-4 md:grid-cols-2">
           <n-form-item :label="t('knowledgeSources.intervalMinutes')">
             <n-input-number
@@ -252,6 +316,10 @@ import {
 } from '@/api/knowledgeSources'
 import { listKnowledgeBases, type KnowledgeBaseEntity } from '@/api/knowledgeBases'
 import {
+  CONNECTOR_GITHUB_BRANCH_MAX_LENGTH,
+  CONNECTOR_GITHUB_MAX_PATHS,
+  CONNECTOR_GITHUB_PATH_MAX_LENGTH,
+  CONNECTOR_GITHUB_REPO_MAX_LENGTH,
   CONNECTOR_MAX_INTERVAL_MINUTES,
   CONNECTOR_MAX_URL_LENGTH,
   CONNECTOR_MIN_INTERVAL_MINUTES,
@@ -273,6 +341,7 @@ const saving = ref(false)
 const error = ref<string | null>(null)
 const showForm = ref(false)
 const editingId = ref<string | null>(null)
+const editingHasToken = ref(false)
 
 const form = reactive({
   name: '',
@@ -280,6 +349,11 @@ const form = reactive({
   sourceType: 'url' as KnowledgeSourceType,
   urlsText: '',
   sitemapUrl: '',
+  githubRepo: '',
+  githubBranch: 'main',
+  githubPathsText: '',
+  githubToken: '',
+  clearGithubToken: false,
   intervalMinutes: 60,
   enabled: true,
   alertOnFailure: true
@@ -291,7 +365,8 @@ const knowledgeBaseOptions = computed(() =>
 
 const sourceTypeOptions = computed(() => [
   { label: t('knowledgeSources.typeValues.url'), value: 'url' },
-  { label: t('knowledgeSources.typeValues.sitemap'), value: 'sitemap' }
+  { label: t('knowledgeSources.typeValues.sitemap'), value: 'sitemap' },
+  { label: t('knowledgeSources.typeValues.github'), value: 'github' }
 ])
 
 const statusType = (status: KnowledgeSourceStatus | null) => {
@@ -489,11 +564,17 @@ const loadAll = async () => {
 
 const openCreate = () => {
   editingId.value = null
+  editingHasToken.value = false
   form.name = ''
   form.knowledgeBaseId = knowledgeBases.value[0]?.id ?? null
   form.sourceType = 'url'
   form.urlsText = ''
   form.sitemapUrl = ''
+  form.githubRepo = ''
+  form.githubBranch = 'main'
+  form.githubPathsText = ''
+  form.githubToken = ''
+  form.clearGithubToken = false
   form.intervalMinutes = 60
   form.enabled = true
   form.alertOnFailure = true
@@ -502,11 +583,18 @@ const openCreate = () => {
 
 const openEdit = (source: KnowledgeSource) => {
   editingId.value = source.id
+  editingHasToken.value = source.has_github_token === true
   form.name = source.name
   form.knowledgeBaseId = source.knowledge_base_id
   form.sourceType = source.source_type
   form.urlsText = source.urls.join('\n')
   form.sitemapUrl = source.sitemap_url ?? ''
+  form.githubRepo = source.github_repo ?? ''
+  form.githubBranch = source.github_branch || 'main'
+  form.githubPathsText = (source.github_paths || []).join('\n')
+  // 令牌只写：编辑不回填，留空表示保留现有令牌；清除需显式开关。
+  form.githubToken = ''
+  form.clearGithubToken = false
   form.intervalMinutes = source.interval_minutes
   form.enabled = source.enabled
   form.alertOnFailure = source.alert_on_failure !== false
@@ -514,10 +602,15 @@ const openEdit = (source: KnowledgeSource) => {
 }
 
 const parsedUrls = () => parseUrlLines(form.urlsText)
+const parsedGithubPaths = () => parseUrlLines(form.githubPathsText)
 
 const formErrorKey = (error: ConnectorFormError): string => {
   if (error === 'urlTooLong') return 'knowledgeSources.urlTooLong'
   if (error === 'sitemapInvalid') return 'knowledgeSources.sitemapInvalid'
+  if (error === 'githubRepoInvalid') return 'knowledgeSources.githubRepoInvalid'
+  if (error === 'githubBranchInvalid') return 'knowledgeSources.githubBranchInvalid'
+  if (error === 'githubPathsInvalid') return 'knowledgeSources.githubPathsInvalid'
+  if (error === 'githubTokenTooLong') return 'knowledgeSources.githubTokenTooLong'
   return 'knowledgeSources.requiredHint'
 }
 
@@ -528,12 +621,20 @@ const save = async () => {
     knowledgeBaseId: form.knowledgeBaseId,
     sourceType: form.sourceType,
     urls,
-    sitemapUrl: form.sitemapUrl
+    sitemapUrl: form.sitemapUrl,
+    githubRepo: form.githubRepo,
+    githubBranch: form.githubBranch,
+    githubPaths: parsedGithubPaths(),
+    githubToken: form.githubToken
   })
   if (validationError) {
     const key = formErrorKey(validationError)
     message.warning(
-      validationError === 'urlTooLong' ? t(key, { max: CONNECTOR_MAX_URL_LENGTH }) : t(key)
+      validationError === 'urlTooLong'
+        ? t(key, { max: CONNECTOR_MAX_URL_LENGTH })
+        : validationError === 'githubTokenTooLong'
+          ? t(key, { max: 500 })
+          : t(key)
     )
     return
   }
@@ -546,6 +647,7 @@ const save = async () => {
       enabled: form.enabled,
       alert_on_failure: form.alertOnFailure
     }
+    const token = form.githubToken.trim()
     const payload =
       form.sourceType === 'sitemap'
         ? {
@@ -554,7 +656,21 @@ const save = async () => {
             sitemap_url: form.sitemapUrl.trim(),
             urls: []
           }
-        : { ...base, source_type: 'url' as const, urls }
+        : form.sourceType === 'github'
+          ? {
+              ...base,
+              source_type: 'github' as const,
+              github_repo: form.githubRepo.trim(),
+              github_branch: form.githubBranch.trim() || 'main',
+              github_paths: parsedGithubPaths(),
+              urls: [],
+              // 只写字段：留空不提交（编辑时保留现有令牌）。
+              ...(token ? { github_token: token } : {}),
+              ...(editingId.value && form.clearGithubToken
+                ? { clear_github_token: true }
+                : {})
+            }
+          : { ...base, source_type: 'url' as const, urls }
     if (editingId.value) {
       await updateKnowledgeSource(editingId.value, payload)
       message.success(t('knowledgeSources.updateSuccess'))
@@ -661,7 +777,15 @@ const columns = computed<DataTableColumns<KnowledgeSource>>(() => [
         h('div', { class: 'flex flex-wrap items-center gap-2' }, [
           h(
             NTag,
-            { size: 'small', type: source.source_type === 'sitemap' ? 'info' : 'default' },
+            {
+              size: 'small',
+              type:
+                source.source_type === 'sitemap'
+                  ? 'info'
+                  : source.source_type === 'github'
+                    ? 'success'
+                    : 'default'
+            },
             { default: () => t(`knowledgeSources.typeValues.${source.source_type}`) }
           ),
           h('p', { class: 'font-medium text-slate-900 dark:text-slate-100' }, source.name)
@@ -677,11 +801,23 @@ const columns = computed<DataTableColumns<KnowledgeSource>>(() => [
                 count: source.item_count
               })}`
             )
-          : h(
-              'p',
-              { class: 'text-xs text-slate-500 dark:text-slate-400' },
-              t('knowledgeSources.urlCount', { count: source.urls.length })
-            )
+          : source.source_type === 'github'
+            ? h(
+                'p',
+                {
+                  class: 'max-w-64 truncate text-xs text-slate-500 dark:text-slate-400',
+                  title: `${source.github_repo ?? ''}@${source.github_branch ?? 'main'}`
+                },
+                `${source.github_repo ?? ''}@${source.github_branch ?? 'main'} · ${t(
+                  'knowledgeSources.discoveredCount',
+                  { count: source.item_count }
+                )}`
+              )
+            : h(
+                'p',
+                { class: 'text-xs text-slate-500 dark:text-slate-400' },
+                t('knowledgeSources.urlCount', { count: source.urls.length })
+              )
       ])
   },
   {
