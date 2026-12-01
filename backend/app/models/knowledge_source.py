@@ -41,11 +41,12 @@ SOURCE_SUCCESS = "success"
 SOURCE_PARTIAL = "partial"
 SOURCE_FAILED = "failed"
 
-# source_type 闭集（source 级，批次二十三；批次二十八新增 github）
+# source_type 闭集（source 级，批次二十三；批次二十八新增 github；批次二十九 notion）
 SOURCE_TYPE_URL = "url"
 SOURCE_TYPE_SITEMAP = "sitemap"
 SOURCE_TYPE_GITHUB = "github"
-SOURCE_TYPES = (SOURCE_TYPE_URL, SOURCE_TYPE_SITEMAP, SOURCE_TYPE_GITHUB)
+SOURCE_TYPE_NOTION = "notion"
+SOURCE_TYPES = (SOURCE_TYPE_URL, SOURCE_TYPE_SITEMAP, SOURCE_TYPE_GITHUB, SOURCE_TYPE_NOTION)
 
 # status 闭集（item 级）
 ITEM_ACTIVE = "active"
@@ -104,7 +105,7 @@ class KnowledgeSource(Base):
         nullable=False,
         default=SOURCE_TYPE_URL,
         server_default=SOURCE_TYPE_URL,
-        comment="数据源类型：url/sitemap（创建后不可变）",
+        comment="数据源类型：url/sitemap/github/notion（创建后不可变）",
     )
     sitemap_url: Mapped[str | None] = mapped_column(
         String(MAX_NORMALIZED_URL_LENGTH),
@@ -131,6 +132,17 @@ class KnowledgeSource(Base):
         Text,
         nullable=True,
         comment="Fernet 加密的 GitHub PAT（明文永不入库；仅私有仓库需要）",
+    )
+    # 批次二十九：Notion 页面连接器。两列仅 notion 源使用，其余源保持 NULL。
+    notion_page_ids: Mapped[list[str] | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="Notion 根页面 ID 列表（32 位小写十六进制，1–20 个；仅 notion 源）",
+    )
+    notion_token_ciphertext: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Fernet 加密的 Notion integration token（明文永不入库；仅 notion 源）",
     )
     urls: Mapped[list[str]] = mapped_column(JSON, nullable=False, comment="原始 URL 列表")
     interval_minutes: Mapped[int] = mapped_column(

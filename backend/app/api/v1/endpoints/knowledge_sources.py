@@ -1,8 +1,12 @@
-"""URL/Sitemap 网站连接器 API（批次二十 MVP；批次二十三 sitemap 发现）。
+"""URL/Sitemap/GitHub/Notion 连接器 API（批次二十 MVP；批次二十三 sitemap；
+批次二十八 GitHub；批次二十九 Notion）。
 
 数据源类型：
 - ``url``：用户配置 URL 列表，逐条增量抓取；
-- ``sitemap``：只有一个 sitemap 入口，同步时先发现再增量抓取全站页面。
+- ``sitemap``：只有一个 sitemap 入口，同步时先发现再增量抓取全站页面；
+- ``github``：按仓库 + 分支递归发现 Markdown/文本文件并按 blob SHA 增量抓取；
+- ``notion``：从一个或多个根页面 BFS 发现页面树（含容器块内子页面），按
+  ``last_edited_time`` 增量抓取。
 
 权限/租户：
 - 读：``knowledge:read`` + ``knowledge_base:read``；
@@ -70,6 +74,8 @@ def _to_response(
         github_paths=list(source.github_paths or []),
         # 只暴露存在性：密文与明文都绝不出现在响应/日志/审计中。
         has_github_token=bool(source.github_token_ciphertext),
+        notion_page_ids=list(source.notion_page_ids or []),
+        has_notion_token=bool(source.notion_token_ciphertext),
         urls=list(source.urls or []),
         interval_minutes=source.interval_minutes,
         enabled=source.enabled,
@@ -127,7 +133,9 @@ async def list_knowledge_sources(
     status_code=status.HTTP_201_CREATED,
     description=(
         "创建数据源。source_type=url 时使用 urls 列表；source_type=sitemap 时 "
-        "urls 必须为空并提供 sitemap_url（同步时自动发现全站页面）。"
+        "urls 必须为空并提供 sitemap_url（同步时自动发现全站页面）；"
+        "source_type=github 时提供 github_repo（可选 branch/paths/token）；"
+        "source_type=notion 时提供 notion_page_ids 与 notion_token。"
     ),
     dependencies=[
         Depends(require_connector_enabled),
@@ -157,6 +165,8 @@ async def create_knowledge_source(
         github_branch=payload.github_branch,
         github_paths=payload.github_paths,
         github_token=payload.github_token,
+        notion_page_ids=payload.notion_page_ids,
+        notion_token=payload.notion_token,
         alert_on_failure=payload.alert_on_failure,
     )
     await audit_service.log_activity(
@@ -170,7 +180,11 @@ async def create_knowledge_source(
             else (
                 f"创建数据源: {source.name}（GitHub {source.github_repo}）"
                 if source.source_type == "github"
-                else f"创建数据源: {source.name}（{len(source.urls)} 个 URL）"
+                else (
+                    f"创建数据源: {source.name}（Notion {len(source.notion_page_ids or [])} 个根页面）"
+                    if source.source_type == "notion"
+                    else f"创建数据源: {source.name}（{len(source.urls)} 个 URL）"
+                )
             )
         ),
         db=db,
@@ -234,7 +248,8 @@ async def list_knowledge_source_runs(
     response_model=KnowledgeSourceResponse,
     description=(
         "更新数据源。source_type 创建后不可变（传不同类型返回 422）；"
-        "sitemap 源可修改 sitemap_url，但不接受非空 urls；url 源不接受 sitemap_url。"
+        "sitemap 源可修改 sitemap_url，但不接受非空 urls；url/github/notion 源"
+        "不接受 sitemap_url；各类型专属字段互斥。"
     ),
     dependencies=[
         Depends(require_connector_enabled),
@@ -267,6 +282,9 @@ async def update_knowledge_source(
     update_kwargs["github_repo"] = payload.github_repo
     update_kwargs["github_token"] = payload.github_token
     update_kwargs["clear_github_token"] = payload.clear_github_token
+    update_kwargs["notion_page_ids"] = payload.notion_page_ids
+    update_kwargs["notion_token"] = payload.notion_token
+    update_kwargs["clear_notion_token"] = payload.clear_notion_token
     if "github_branch" in payload.model_fields_set:
         update_kwargs["github_branch"] = payload.github_branch
     if "github_paths" in payload.model_fields_set:

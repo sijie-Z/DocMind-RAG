@@ -224,7 +224,7 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 38 个模块）
 │   │   │   └── endpoints/           # 端点实现（37 个文件）
-│   │   ├── services/                # 业务服务层（57 个服务）
+│   │   ├── services/                # 业务服务层（58 个服务）
 │   │   ├── models/                  # ORM 模型（32 个模型文件）
 │   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
@@ -253,7 +253,7 @@ DocMind/
 | 聊天 | `/chat` | 会话 CRUD、SSE 流式问答、严格模式、调试端点、OpenAI 兼容 `/chat/completions` |
 | 知识库 | `/knowledge` | 知识库文档检索、统计、设置、检索评测用例/运行历史（bad case 捕获） |
 | 知识库管理 | `/knowledge-bases` | 多知识库实体 CRUD（组织隔离） |
-| 数据源 | `/knowledge-sources` | URL/Sitemap/GitHub 连接器：数据源 CRUD、立即同步、定时增量抓取；`url` 源逐条抓取，`sitemap` 源每次同步先发现全站页面再增量抓取，`github` 源按仓库+分支递归发现 Markdown/文本文件并按 blob SHA 增量抓取；每次**实际持有同步锁**的运行（含跳过/中断）留一条只读运行历史 `/runs`，claim 前即返回的 locked/in_progress 不记录（批次二十/二十三/二十四/二十八，`CONNECTOR_ENABLED` 门控） |
+| 数据源 | `/knowledge-sources` | URL/Sitemap/GitHub/Notion 连接器：数据源 CRUD、立即同步、定时增量抓取；`url` 源逐条抓取，`sitemap` 源每次同步先发现全站页面再增量抓取，`github` 源按仓库+分支递归发现 Markdown/文本文件并按 blob SHA 增量抓取，`notion` 源从根页面 BFS 发现页面树并按 `last_edited_time` 增量抓取；每次**实际持有同步锁**的运行（含跳过/中断）留一条只读运行历史 `/runs`，claim 前即返回的 locked/in_progress 不记录（批次二十/二十三/二十四/二十八/二十九，`CONNECTOR_ENABLED` 门控） |
 | Rubric 评测 | `/eval` | 回答级 rubric 评分表（加权 yes/no + NEUTRAL/STRICT/LENIENT 重映射）、不可变版本与只读 diff、judge/fake 运行与 judge 人工金标校准（一致率 + 混淆矩阵）；评的是**答案**，与 `/knowledge/eval` 的检索 recall@k 不同口径 |
 | 答案质量评测 | `/eval/answer-quality` | 固定维度连续分评委运行的不可变历史快照与趋势；与 rubric（用户评分表）和检索 recall@k 是三套判定对象 |
 | 合同核验 | `/reviews` | 核验案件/核验项/证据快照 + 确定性抽取与 V1/V2 对齐 + 逐项决策与核验单导出（原文证据 + 版本哈希）；组织级模板库（不可变版本 + 只读 diff）；对方红线事实台账（DOCX 修订/批注解析、显式 unparsed、append-only、乐观锁 disposition） |
@@ -312,6 +312,27 @@ PAT 时受 `CONNECTOR_GITHUB_MAX_FILES_UNAUTH`（默认 20；未认证 API 限�
 repo/branch/paths 变更会清空受影响条目的游标并强制重抓。发现期间令牌被并发
 轮换/清除时按 `source_changed` 放弃本轮（不裁剪任何条目）。不支持 GitHub
 Webhook/实时同步、Issues/PR/Wiki、子模块与二进制/OCR。
+
+**Notion 页面连接器（批次二十九）**：`source_type=notion` 从一个或多个根页面 ID
+（32 位十六进制或标准 UUID，1–20 个）出发，经 `child_page` 块 BFS 递归发现子页面：
+页面总数 ≤ `CONNECTOR_NOTION_MAX_PAGES`（默认 100）、子页面深度 ≤
+`CONNECTOR_NOTION_MAX_DEPTH`（默认 4，根页面为第 0 层）、单页面块数 ≤
+`CONNECTOR_NOTION_MAX_BLOCKS_PER_PAGE`（默认 2000）；子页面可能藏在
+toggle/column_list/column/synced_block/template/callout 等容器块内，发现会穿透
+容器收集任意深度的 `child_page`，容器嵌套深度 ≤
+`CONNECTOR_NOTION_MAX_BLOCK_DEPTH`（默认 10）。任一上限被突破（以及认证/
+未找到/限流/空页面树）都让**整次发现失败**（`notion_too_many_pages` /
+`notion_too_many_blocks` / `notion_empty` 等），绝不静默截断，也不插入/裁剪 item。
+Notion API 主机固定为 `https://api.notion.com`（不接受用户配置，无 SSRF 面）。
+增量按 `last_edited_time`：未变化不下载；变化/新页面把块递归展平为有界纯文本
+（≤ `CONNECTOR_NOTION_MAX_TEXT_BYTES`，默认 2 MB）后走既有文档处理链路；页面移除
+标记 `not_found` + `not_in_notion` 并保留已生成文档与增量游标。Integration token
+使用 `WEBHOOK_ENCRYPTION_KEY`（Fernet）加密入库；未配置密钥时拒绝保存（422），
+响应只暴露 `has_notion_token`，明文与密文绝不出现在日志/审计/响应中。**令牌轮换/
+清除只影响后续请求认证，不清空增量游标；只有根页面集合（page_ids）变化才会清空
+受影响条目的游标并强制重抓。** 发现期间 page_ids/token 被并发改写时按
+`source_changed` 放弃本轮（不裁剪任何条目）。不支持 OAuth、Notion 数据库查询/
+属性映射、评论/附件下载、实时 Webhook 与跨 workspace。
 
 **同步运行历史已知边界**：每源只保留最近
 `CONNECTOR_SYNC_RUN_RETENTION`（默认 50）条运行记录；超出部分按
