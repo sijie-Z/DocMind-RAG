@@ -33,10 +33,12 @@ logger = logging.getLogger(__name__)
 
 SERVER_NAME = "docmind-knowledge"
 SERVER_INSTRUCTIONS = (
-    "DocMind read-only knowledge base. Use search_knowledge_base to find relevant "
-    "document chunks, then get_document to read a bounded excerpt. All access is "
-    "scoped to the organization bound to the presented API key; private documents "
-    "follow the document ACL."
+    "DocMind read-only knowledge base. Use list_knowledge_bases and list_documents "
+    "to discover available knowledge bases and documents, search_knowledge_base to "
+    "find relevant document chunks, then get_document to read a bounded excerpt. "
+    "get_document_metadata returns metadata without content. All access is scoped "
+    "to the organization bound to the presented API key; private documents follow "
+    "the document ACL."
 )
 
 
