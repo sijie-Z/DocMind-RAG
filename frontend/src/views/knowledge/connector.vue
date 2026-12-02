@@ -112,7 +112,8 @@
             {{
               t('knowledgeSources.sitemapHint', {
                 pages: CONNECTOR_SITEMAP_MAX_PAGES,
-                files: CONNECTOR_SITEMAP_MAX_FILES
+                files: CONNECTOR_SITEMAP_MAX_FILES,
+                mb: CONNECTOR_SITEMAP_MAX_DECOMPRESSED_MB
               })
             }}
           </template>
@@ -459,6 +460,7 @@ import {
   CONNECTOR_S3_ENDPOINT_MAX_LENGTH,
   CONNECTOR_S3_PREFIX_MAX_LENGTH,
   CONNECTOR_S3_REGION_MAX_LENGTH,
+  CONNECTOR_SITEMAP_MAX_DECOMPRESSED_MB,
   CONNECTOR_SITEMAP_MAX_FILES,
   CONNECTOR_SITEMAP_MAX_PAGES,
   formatConnectorTime,

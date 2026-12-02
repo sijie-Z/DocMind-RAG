@@ -13,6 +13,12 @@ export const CONNECTOR_MAX_INTERVAL_MINUTES = 10080
 /** 与后端 CONNECTOR_SITEMAP_MAX_PAGES / MAX_FILES 默认值一致（提示用）。 */
 export const CONNECTOR_SITEMAP_MAX_PAGES = 200
 export const CONNECTOR_SITEMAP_MAX_FILES = 5
+/**
+ * 与后端 CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES 默认值一致（提示用，单位 MB）。
+ * 仅 `.xml.gz`/gzip sitemap 解压后的字节上限；wire 上限另见后端
+ * CONNECTOR_SITEMAP_MAX_BYTES。
+ */
+export const CONNECTOR_SITEMAP_MAX_DECOMPRESSED_MB = 20
 /** 批次二十八：与后端 GitHub 校验上限一致（提示/早停用）。 */
 export const CONNECTOR_GITHUB_REPO_MAX_LENGTH = 200
 export const CONNECTOR_GITHUB_BRANCH_MAX_LENGTH = 100

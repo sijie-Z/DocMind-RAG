@@ -5,6 +5,7 @@ import {
   CONNECTOR_MAX_URL_LENGTH,
   CONNECTOR_MIN_INTERVAL_MINUTES,
   CONNECTOR_NOTION_MAX_PAGE_IDS,
+  CONNECTOR_SITEMAP_MAX_DECOMPRESSED_MB,
   CONNECTOR_SITEMAP_MAX_FILES,
   CONNECTOR_SITEMAP_MAX_PAGES,
   findOverlongUrl,
@@ -30,6 +31,7 @@ describe('连接器表单常量（与后端默认值一致）', () => {
   it('sitemap 页面/文件上限与后端默认值一致', () => {
     expect(CONNECTOR_SITEMAP_MAX_PAGES).toBe(200)
     expect(CONNECTOR_SITEMAP_MAX_FILES).toBe(5)
+    expect(CONNECTOR_SITEMAP_MAX_DECOMPRESSED_MB).toBe(20)
   })
 })
 
