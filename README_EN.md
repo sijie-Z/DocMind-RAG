@@ -225,7 +225,7 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # main router (38 modules registered)
 │   │   │   └── endpoints/           # Endpoint implementations (37 files)
-│   │   ├── services/                # business services (59 services)
+│   │   ├── services/                # business services (60 services)
 │   │   ├── models/                  # ORM models (32 model files)
 │   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
@@ -420,18 +420,23 @@ streaming final-chunk `docmind_citations`) with public id / title / score only.
 `finish_reason` is always `stop`; `usage` is a server-side token estimate derived
 from input/output text length, not a value returned by the upstream model.
 
-**Inbound MCP Server (read-only knowledge base, batch 16)**:
+**Inbound MCP Server (read-only knowledge base, batch 16 / batch 31)**:
 `/api/v1/mcp/server` (Streamable HTTP, stateless + JSON responses). Disabled by
 default (`MCP_SERVER_ENABLED=false` returns 404). Accepts only
 `Authorization: Bearer dm_...` (requires the `knowledge:read` scope; the
 organization is always the key-bound organization — JWTs and org-unbound keys
-are rejected). Exposes two read-only tools, `search_knowledge_base` and
-`get_document`: retrieval always passes `viewer_user_id` (private documents
-never enter results), document reads enforce the key-bound organization plus
-the viewer ACL, and cross-organization/private documents return the same
-not-found text; `top_k`/`max_chars` are server-capped. Each key has an
-in-process fixed-window rate limit (429 + `Retry-After`), and audit records only
-tool/org/result count/latency (never document text or the raw key). Point any
+are rejected). Exposes five read-only tools: `search_knowledge_base`,
+`get_document`, `list_knowledge_bases`, `list_documents` and
+`get_document_metadata`. Retrieval always passes `viewer_user_id` (private
+documents never enter results); document reads, document metadata and both
+listings are constrained by the key-bound organization plus the viewer ACL —
+cross-organization/private documents return the same not-found text while
+listings return an empty page that is identical to an unknown kb_id, and
+listings never return document content. `list_knowledge_bases` counts only
+documents visible to the same viewer. `top_k`/`max_chars`, page size and search
+length are server-capped. Each key has an in-process fixed-window rate limit
+(429 + `Retry-After`), and audit records only tool/org/result count/latency/
+outcome (never query text, filenames, document text or the raw key). Point any
 MCP client's Streamable HTTP URL at this endpoint. Counters are per replica;
 cross-replica consistency is future work.
 

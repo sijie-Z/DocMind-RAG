@@ -1,6 +1,6 @@
-"""入站 MCP Server 的只读知识库工具（批次十六）。
+"""入站 MCP Server 的只读知识库工具（批次十六，批次三十一扩展）。
 
-只暴露两个工具，且都不产生写副作用：
+只暴露五个只读工具，且都不产生写副作用：
 
 - ``search_knowledge_base``：组织范围检索。**必须**把认证用户的 id 作为
   ``viewer_user_id`` 传给检索层（否则私有文档会进入结果，且共享检索缓存
@@ -8,9 +8,15 @@
 - ``get_document``：先按 key 绑定组织 + viewer ACL 取文档；跨组织、私有不可见
   统一返回同一条 not-found 文案（不泄露存在性）。正文截断到
   ``MCP_SERVER_MAX_CHARS`` 并显式标记 ``truncated``。
+- ``list_knowledge_bases``：分页列出 key 绑定组织内的知识库（可选名称搜索），
+  ``document_count`` 只统计同一 viewer 可见的文档。
+- ``list_documents``：分页列出 viewer 可见文档的元数据（可选知识库/状态过滤），
+  **不返回正文**；跨组织 kb_id 与不存在的 kb_id 同样返回空页。
+- ``get_document_metadata``：读取单个 viewer 可见文档的元数据（无正文）；
+  跨组织/私有不可见与不存在统一 ``Document not found``。
 
 审计：每次工具调用写 ``mcp_tool_call``，只含 tool / org / 结果数 / latency /
-outcome，绝不含查询正文、文档正文或原始 API key。
+outcome，绝不含查询词、文件名、文档正文或原始 API key。
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -30,11 +37,19 @@ from app.core.config import settings
 from app.core.security import get_document_for_user
 from app.exceptions import AuthorizationError, NotFoundError
 from app.mcp_server.auth import MCPIdentity, get_mcp_identity
+from app.models.document import DocumentStatus
 from app.rag.errors import RetrievalUnavailableError
 from app.rag.source_provenance import SourceProvenanceUnavailableError
 from app.services.audit_service import audit_service
 from app.services.document_preview import load_document_preview_text
 from app.services.knowledge_service import knowledge_service
+from app.services.mcp_catalog_service import (
+    DEFAULT_PAGE_SIZE,
+    MAX_PAGE,
+    MAX_PAGE_SIZE,
+    MAX_SEARCH_LENGTH,
+    mcp_catalog_service,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +175,50 @@ async def _load_visible_document(
             # 跨组织 / 私有不可见统一成同一条文案，不泄露文档是否存在。
             raise NotFoundError(NOT_FOUND_MESSAGE) from None
         return visible.filename or ""
+
+
+def _isoformat(value: datetime | None) -> str | None:
+    return value.isoformat() if isinstance(value, datetime) else None
+
+
+def _status_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    return str(getattr(value, "value", value))
+
+
+async def _load_visible_document_metadata(
+    identity: MCPIdentity,
+    document_id: str,
+) -> dict[str, Any]:
+    """按 key 绑定组织 + viewer ACL 取文档元数据（无正文）。"""
+    from app.models.document import Document
+
+    async with identity.session_factory() as db:
+        document = await db.get(Document, document_id)
+        if document is None or document.organization_id != identity.organization_id:
+            raise NotFoundError(NOT_FOUND_MESSAGE)
+
+        viewer = _MCPViewer(
+            id=identity.user_id,
+            organization_id=identity.organization_id,
+        )
+        try:
+            visible = await get_document_for_user(db, viewer, document_id)
+        except (NotFoundError, AuthorizationError):
+            # 跨组织 / 私有不可见统一成同一条文案，不泄露文档是否存在。
+            raise NotFoundError(NOT_FOUND_MESSAGE) from None
+        return {
+            "id": visible.id,
+            "title": visible.title,
+            "filename": visible.filename,
+            "knowledge_base_id": visible.knowledge_base_id,
+            "status": _status_value(visible.status),
+            "file_size": visible.file_size,
+            "content_type": visible.mime_type,
+            "created_at": _isoformat(visible.created_at),
+            "updated_at": _isoformat(visible.updated_at),
+        }
 
 
 def register_readonly_tools(server: MCPServer) -> None:
@@ -355,3 +414,240 @@ def register_readonly_tools(server: MCPServer) -> None:
             "total_chars": len(content),
             "text_provenance": getattr(preview, "text_provenance", None),
         }
+
+    @server.tool(
+        name="list_knowledge_bases",
+        description=(
+            "List the authenticated organization's knowledge bases. Read-only. "
+            "Returns paginated id, name, description, document_count and updated_at; "
+            "document_count counts only documents visible to the API key's user. "
+            "Never returns document content."
+        ),
+        annotations=_READ_ONLY,
+        structured_output=False,
+    )
+    async def list_knowledge_bases(
+        page: Annotated[
+            int,
+            Field(description="1-based page number (1-100000).", ge=1, le=MAX_PAGE),
+        ] = 1,
+        page_size: Annotated[
+            int,
+            Field(description="Page size (1-100).", ge=1, le=MAX_PAGE_SIZE),
+        ] = DEFAULT_PAGE_SIZE,
+        search: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional knowledge-base name filter (substring, max 200 characters)."
+                ),
+                max_length=MAX_SEARCH_LENGTH,
+            ),
+        ] = None,
+    ) -> dict[str, Any]:
+        identity = _require_identity()
+        started_at = time.perf_counter()
+        try:
+            async with identity.session_factory() as db:
+                rows, total, counts = await mcp_catalog_service.list_visible_knowledge_bases(
+                    db,
+                    identity.organization_id,
+                    identity.user_id,
+                    page=page,
+                    page_size=page_size,
+                    search=search,
+                )
+        except ValueError:
+            await _audit_tool_call(
+                identity,
+                tool="list_knowledge_bases",
+                started_at=started_at,
+                result_count=0,
+                outcome="invalid_params",
+            )
+            raise ToolError("Invalid parameters") from None
+        except Exception:
+            await _audit_tool_call(
+                identity,
+                tool="list_knowledge_bases",
+                started_at=started_at,
+                result_count=0,
+                outcome="error",
+            )
+            raise ToolError("Knowledge base listing is temporarily unavailable") from None
+
+        results = [
+            {
+                "id": knowledge_base.id,
+                "name": knowledge_base.name,
+                "description": knowledge_base.description,
+                "document_count": int(counts.get(knowledge_base.id, 0)),
+                "updated_at": _isoformat(knowledge_base.updated_at),
+            }
+            for knowledge_base in rows
+        ]
+        await _audit_tool_call(
+            identity,
+            tool="list_knowledge_bases",
+            started_at=started_at,
+            result_count=len(results),
+            outcome="ok",
+        )
+        return {
+            "count": len(results),
+            "total": int(total),
+            "page": page,
+            "page_size": page_size,
+            "results": results,
+        }
+
+    @server.tool(
+        name="list_documents",
+        description=(
+            "List metadata for documents the API key's user can access. Read-only. "
+            "Optionally filter by knowledge_base_id or processing status. Returns id, "
+            "title, filename, knowledge_base_id, status, file_size and timestamps; "
+            "never returns document content. Private documents follow the viewer ACL."
+        ),
+        annotations=_READ_ONLY,
+        structured_output=False,
+    )
+    async def list_documents(
+        knowledge_base_id: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional knowledge-base id. Cross-organization ids return the same "
+                    "empty page as unknown ids."
+                ),
+                min_length=1,
+                max_length=64,
+            ),
+        ] = None,
+        status: Annotated[
+            Literal["pending", "uploaded", "parsing", "parsed", "indexed", "failed"] | None,
+            Field(description="Optional processing-status filter."),
+        ] = None,
+        page: Annotated[
+            int,
+            Field(description="1-based page number (1-100000).", ge=1, le=MAX_PAGE),
+        ] = 1,
+        page_size: Annotated[
+            int,
+            Field(description="Page size (1-100).", ge=1, le=MAX_PAGE_SIZE),
+        ] = DEFAULT_PAGE_SIZE,
+    ) -> dict[str, Any]:
+        identity = _require_identity()
+        started_at = time.perf_counter()
+        try:
+            status_value = DocumentStatus(status) if status is not None else None
+            async with identity.session_factory() as db:
+                rows, total = await mcp_catalog_service.list_visible_documents(
+                    db,
+                    identity.organization_id,
+                    identity.user_id,
+                    knowledge_base_id=knowledge_base_id,
+                    status=status_value,
+                    page=page,
+                    page_size=page_size,
+                )
+        except ValueError:
+            await _audit_tool_call(
+                identity,
+                tool="list_documents",
+                started_at=started_at,
+                result_count=0,
+                outcome="invalid_params",
+            )
+            raise ToolError("Invalid parameters") from None
+        except Exception:
+            await _audit_tool_call(
+                identity,
+                tool="list_documents",
+                started_at=started_at,
+                result_count=0,
+                outcome="error",
+            )
+            raise ToolError("Document listing is temporarily unavailable") from None
+
+        results = [
+            {
+                "id": document.id,
+                "title": document.title,
+                "filename": document.filename,
+                "knowledge_base_id": document.knowledge_base_id,
+                "status": _status_value(document.status),
+                "file_size": document.file_size,
+                "created_at": _isoformat(document.created_at),
+                "updated_at": _isoformat(document.updated_at),
+            }
+            for document in rows
+        ]
+        await _audit_tool_call(
+            identity,
+            tool="list_documents",
+            started_at=started_at,
+            result_count=len(results),
+            outcome="ok",
+        )
+        return {
+            "count": len(results),
+            "total": int(total),
+            "page": page,
+            "page_size": page_size,
+            "results": results,
+        }
+
+    @server.tool(
+        name="get_document_metadata",
+        description=(
+            "Read a document's metadata from the authenticated organization. Read-only. "
+            "Returns id, title, filename, knowledge_base_id, status, file_size, "
+            "content_type and timestamps; never returns document content. Private "
+            "documents follow the viewer ACL; invisible and missing documents share "
+            "one not-found text."
+        ),
+        annotations=_READ_ONLY,
+        structured_output=False,
+    )
+    async def get_document_metadata(
+        document_id: Annotated[
+            str,
+            Field(
+                description="Document id returned by search_knowledge_base or list_documents.",
+                min_length=1,
+                max_length=64,
+            ),
+        ],
+    ) -> dict[str, Any]:
+        identity = _require_identity()
+        started_at = time.perf_counter()
+        try:
+            metadata = await _load_visible_document_metadata(identity, document_id)
+        except (NotFoundError, AuthorizationError):
+            await _audit_tool_call(
+                identity,
+                tool="get_document_metadata",
+                started_at=started_at,
+                result_count=0,
+                outcome="not_found",
+            )
+            raise ToolError(NOT_FOUND_MESSAGE) from None
+        except Exception:
+            await _audit_tool_call(
+                identity,
+                tool="get_document_metadata",
+                started_at=started_at,
+                result_count=0,
+                outcome="error",
+            )
+            raise ToolError("Document metadata is unavailable") from None
+
+        await _audit_tool_call(
+            identity,
+            tool="get_document_metadata",
+            started_at=started_at,
+            result_count=1,
+            outcome="ok",
+        )
+        return metadata
