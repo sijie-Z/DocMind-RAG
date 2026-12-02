@@ -39,8 +39,10 @@ import app.models  # noqa: F401 — 注册全部表，供 create_all
 from app.api.v1.endpoints import mcp as mcp_endpoint
 from app.core.config import settings
 from app.core.database import Base
+from app.exceptions import NotFoundError
 from app.mcp_server import server as mcp_server_module
 from app.mcp_server import tools as mcp_tools
+from app.mcp_server.auth import MCPIdentity
 from app.models.document import (
     Document,
     DocumentAcl,
@@ -636,6 +638,32 @@ async def test_superuser_key_cannot_bypass_viewer_acl_in_read_tools(env):
 
 
 # ── 审计 / 错误边界 ──────────────────────────────────────────────────
+
+
+async def test_metadata_helper_normalizes_all_not_found_messages(env):
+    """helper 层也必须统一 not-found 文案（工具层还会再归一化一次）。
+
+    变异「跨组织 not-found 文案不同」只有在 helper 层才有可观察差异；工具层
+    的 ``except ...: raise ToolError(NOT_FOUND_MESSAGE)`` 是第二道防线。
+    """
+    identity = MCPIdentity(
+        user_id=USER_ID,
+        organization_id=ORG_ID,
+        api_key_id="test-key",
+        session_factory=env.factory,
+    )
+
+    async def message(document_id: str) -> str:
+        with pytest.raises(NotFoundError) as excinfo:
+            await mcp_tools._load_visible_document_metadata(identity, document_id)
+        return excinfo.value.message
+
+    messages = {
+        await message(DOC_PRIVATE_PEER),
+        await message(DOC_OTHER_ORG),
+        await message("doc-does-not-exist"),
+    }
+    assert messages == {mcp_tools.NOT_FOUND_MESSAGE}
 
 
 async def test_read_tools_audit_is_minimal_and_has_no_sensitive_data(env):
