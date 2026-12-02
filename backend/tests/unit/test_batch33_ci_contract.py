@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import subprocess
@@ -31,6 +32,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401  # 注册全部表
+import tests.integration.test_minio_kafka_e2e as e2e_mod
 from app.core.database import Base
 from app.models.knowledge_base import KnowledgeBase
 from app.models.knowledge_source import (
@@ -45,6 +47,8 @@ from tests.integration.test_minio_kafka_e2e import (
     _cleanup_bucket,
     _delete_test_rows,
     _delete_topic_best_effort,
+    _run_e2e_with_bucket_cleanup,
+    _topic_absent_best_effort,
 )
 
 MINIO_DIGEST = "sha256:8eab66bc22c945ec72d421773d6d382ed03637fe1f66f604bc3e7d0119fdcec0"
@@ -224,6 +228,101 @@ async def test_delete_topic_spy_logs_failure(caplog):
         await _delete_topic_best_effort(admin, "docmind-e2e-test")
 
     assert "清理 Kafka topic 失败" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_bucket_cleanup_call_site_invoked_with_unique_bucket(monkeypatch):
+    """fake 级调用点测试：E2E 使用的 wrapper 必须用**唯一 bucket** 调清理。"""
+    calls: list[tuple[object, str]] = []
+    monkeypatch.setattr(e2e_mod, "_cleanup_bucket", lambda raw, bucket: calls.append((raw, bucket)))
+    raw = object()
+    ran: list[bool] = []
+
+    async def body() -> None:
+        ran.append(True)
+
+    await _run_e2e_with_bucket_cleanup(raw, "b33-unique-bucket", body)
+
+    assert ran == [True]
+    assert calls == [(raw, "b33-unique-bucket")]
+
+
+@pytest.mark.asyncio
+async def test_bucket_cleanup_call_site_runs_on_body_failure(monkeypatch):
+    calls: list[tuple[object, str]] = []
+    monkeypatch.setattr(e2e_mod, "_cleanup_bucket", lambda raw, bucket: calls.append((raw, bucket)))
+    raw = object()
+
+    async def body() -> None:
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        await _run_e2e_with_bucket_cleanup(raw, "b33-unique-bucket", body)
+
+    assert calls == [(raw, "b33-unique-bucket")]
+
+
+def test_e2e_tests_invoke_bucket_cleanup_wrapper():
+    """静态调用点守卫：删除 E2E 中的 wrapper 调用会让此测试变红。"""
+    for function_name in (
+        "test_minio_storage_round_trip_and_lazy_bucket",
+        "test_s3_connector_real_minio_lifecycle",
+    ):
+        source = inspect.getsource(getattr(e2e_mod, function_name))
+        assert "_run_e2e_with_bucket_cleanup(raw, bucket, _body)" in source, function_name
+
+
+class _FakeTopicAdmin:
+    def __init__(self, responses: list[list[str]]) -> None:
+        self.responses = responses
+        self.closed = False
+
+    async def start(self) -> None:
+        return None
+
+    async def list_topics(self) -> set[str]:
+        value = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        return set(value)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_topic_absent_helper_true_when_deleted(monkeypatch):
+    fake = _FakeTopicAdmin([[]])
+    monkeypatch.setattr(e2e_mod, "_kafka_ready", lambda: True)
+    monkeypatch.setattr(e2e_mod, "AIOKafkaAdminClient", lambda **kwargs: fake)
+
+    result = await _topic_absent_best_effort(
+        ["localhost:9092"], "t", timeout_seconds=0.01, poll_interval=0.001
+    )
+
+    assert result is True
+    assert fake.closed is True
+
+
+@pytest.mark.asyncio
+async def test_topic_absent_helper_false_while_topic_still_present(monkeypatch):
+    fake = _FakeTopicAdmin([["t"]])
+    monkeypatch.setattr(e2e_mod, "_kafka_ready", lambda: True)
+    monkeypatch.setattr(e2e_mod, "AIOKafkaAdminClient", lambda **kwargs: fake)
+
+    result = await _topic_absent_best_effort(
+        ["localhost:9092"], "t", timeout_seconds=0.01, poll_interval=0.001
+    )
+
+    assert result is False
+    assert fake.closed is True
+
+
+@pytest.mark.asyncio
+async def test_topic_absent_helper_none_when_broker_unreachable(monkeypatch):
+    monkeypatch.setattr(e2e_mod, "_kafka_ready", lambda: False)
+
+    result = await _topic_absent_best_effort(["localhost:9092"], "t")
+
+    assert result is None
 
 
 @pytest.mark.asyncio

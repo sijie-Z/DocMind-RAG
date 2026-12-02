@@ -45,6 +45,7 @@ import os
 import socket
 import urllib.request
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from urllib.parse import urlsplit
 
@@ -302,6 +303,57 @@ async def _delete_topic_best_effort(admin: AIOKafkaAdminClient, topic: str) -> N
         logger.warning("清理 Kafka topic 失败 topic=%s", topic, exc_info=True)
 
 
+async def _topic_absent_best_effort(
+    bootstrap: list[str],
+    topic: str,
+    *,
+    timeout_seconds: float = 10.0,
+    poll_interval: float = 0.5,
+) -> bool | None:
+    """清理后验证 topic 已不存在：True=不存在，False=仍存在，None=broker 不可达。
+
+    CI（Linux）broker 在删除后仍存活，断言会实际执行；本地 Windows 的 Kafka 在
+    topic 删除时会自行退出（平台限制），此时返回 None，由调用方记录 warning。
+    """
+    if not _kafka_ready():
+        return None
+    admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap, request_timeout_ms=10_000)
+    try:
+        await asyncio.wait_for(admin.start(), timeout=20)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.1, timeout_seconds)
+        while True:
+            topics = await asyncio.wait_for(admin.list_topics(), timeout=15)
+            if topic not in topics:
+                return True
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(poll_interval)
+    except Exception:  # noqa: BLE001 - broker 不可达/查询失败按未知处理并留痕
+        logger.warning("检查 Kafka topic 是否删除失败 topic=%s", topic, exc_info=True)
+        return None
+    finally:
+        try:
+            await asyncio.wait_for(admin.close(), timeout=10)
+        except Exception:  # noqa: BLE001
+            logger.warning("关闭 Kafka 校验 admin 失败", exc_info=True)
+
+
+async def _run_e2e_with_bucket_cleanup(
+    raw: Minio, bucket: str, body: Callable[[], Awaitable[None]]
+) -> None:
+    """E2E 的 bucket 清理唯一调用点。
+
+    E2E 用例把主体放进 ``body``，由本函数在 finally 中清理**唯一 bucket**。
+    fake 调用点单测 monkeypatch ``_cleanup_bucket`` 并驱动本函数，删除这个
+    finally 会让单测变红；E2E 用例结束后还会断言 bucket 确实不存在。
+    """
+    try:
+        await body()
+    finally:
+        _cleanup_bucket(raw, bucket)
+
+
 async def _source_exists(maker, source_id: str) -> bool:
     async with maker() as db:
         row = await db.execute(select(KnowledgeSource.id).where(KnowledgeSource.id == source_id))
@@ -322,7 +374,8 @@ async def test_minio_storage_round_trip_and_lazy_bucket(monkeypatch):
     client = MinioClient()  # 新实例：_bucket_checked=False，可验证懒创建
     raw = _fresh_raw_client()
     assert not raw.bucket_exists(bucket), "唯一 bucket 名不应已存在"
-    try:
+
+    async def _body() -> None:
         client.put_object(
             object_name,
             io.BytesIO(payload),
@@ -353,8 +406,8 @@ async def test_minio_storage_round_trip_and_lazy_bucket(monkeypatch):
         with pytest.raises(S3Error) as excinfo:
             client.stat_object(object_name)
         assert excinfo.value.code in {"NoSuchKey", "NoSuchObject", "NotFound"}
-    finally:
-        _cleanup_bucket(raw, bucket)
+
+    await _run_e2e_with_bucket_cleanup(raw, bucket, _body)
     assert not raw.bucket_exists(bucket), "清理后测试 bucket 应已删除"
 
 
@@ -550,10 +603,9 @@ async def test_s3_connector_real_minio_lifecycle(db_factory):
         ignored_key: uuid.uuid4().bytes,
     }
     source_id: str | None = None
-    org_id: int | None = None
-    kb_id: str | None = None
-    user_id: int | None = None
-    try:
+
+    async def _body() -> None:
+        nonlocal source_id
         raw.make_bucket(bucket)
         for key, data in seeded.items():
             raw.put_object(bucket, key, io.BytesIO(data), len(data))
@@ -736,8 +788,8 @@ async def test_s3_connector_real_minio_lifecycle(db_factory):
                     await _delete_test_rows(db_factory, org_id=org_id, kb_id=kb_id, user_id=user_id)
                 except Exception:  # noqa: BLE001
                     logger.warning("清理测试组织行失败 org=%s", org_id, exc_info=True)
-    finally:
-        _cleanup_bucket(raw, bucket)
+
+    await _run_e2e_with_bucket_cleanup(raw, bucket, _body)
 
     assert not raw.bucket_exists(bucket), "清理后测试 bucket 应已删除"
     assert source_id is not None
@@ -801,6 +853,17 @@ async def test_kafka_producer_consumer_round_trip():
             await asyncio.wait_for(admin.close(), timeout=10)
         except Exception:  # noqa: BLE001
             logger.warning("关闭 Kafka admin 失败", exc_info=True)
+
+    # 清理调用点证据：CI（Linux）broker 删除后仍存活，此断言强制执行；
+    # 本地 Windows Kafka 删除 topic 会自行退出（平台限制），退化为 warning。
+    topic_absent = await _topic_absent_best_effort(bootstrap, topic)
+    if topic_absent is None:
+        logger.warning(
+            "清理后 Kafka broker 不可达，跳过 topic 不存在断言"
+            "（Windows 本地 Kafka 删除 topic 会退出；Linux CI 会强制执行）"
+        )
+    else:
+        assert topic_absent, "清理后测试 topic 应已删除"
 
 
 # ── CI 哨兵：不经过 RUN_INTEGRATION 门，REQUIRE=1 时服务缺失必须失败 ───
