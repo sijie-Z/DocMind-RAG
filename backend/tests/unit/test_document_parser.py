@@ -237,6 +237,41 @@ class TestParsePptx:
         assert result["chunks"]
 
     @pytest.mark.asyncio
+    async def test_filled_picture_placeholder_counted_as_media(
+        self, parser: DocumentParser, tmp_path
+    ):
+        """图片占位符填充后 shape_type 仍是 PLACEHOLDER：必须计入 skipped_media。
+
+        变异点：去掉 ``hasattr(shape, "image")`` 分支 → 填充图片会落入
+        skipped_other_shapes，本用例的 media/other 计数同时红。
+        """
+        pptx = pytest.importorskip("pptx")
+        from PIL import Image
+        from pptx.enum.shapes import PP_PLACEHOLDER
+
+        png = tmp_path / "placeholder.png"
+        Image.new("RGB", (8, 8), "white").save(png)
+        presentation = pptx.Presentation()
+        # 默认模板 layout 8 = Picture with Caption（含 PICTURE 占位符）。
+        slide = presentation.slides.add_slide(presentation.slide_layouts[8])
+        slide.shapes.title.text = "Picture slide"
+        picture_placeholder = next(
+            placeholder
+            for placeholder in slide.placeholders
+            if placeholder.placeholder_format.type == PP_PLACEHOLDER.PICTURE
+        )
+        picture_placeholder.insert_picture(str(png))
+        path = tmp_path / "picture-placeholder.pptx"
+        presentation.save(path)
+
+        result = await parser._parse_pptx(str(path))
+
+        assert "Picture slide" in result["content"]
+        assert result["metadata"]["skipped_media_count"] == 1
+        assert result["metadata"]["skipped_other_shape_count"] == 0
+        assert result["metadata"]["slides"][0]["media_skipped"] == 1
+
+    @pytest.mark.asyncio
     async def test_group_nesting_is_bounded(self, parser: DocumentParser, tmp_path):
         """7 层嵌套 group：深度上限内文本保留，越界子树跳过并计数（不递归爆栈）。"""
         pptx = pytest.importorskip("pptx")

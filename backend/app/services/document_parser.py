@@ -664,7 +664,14 @@ class DocumentParser:
                 return ["\n".join(table_lines)]
             return []
 
-        if shape_type in (
+        # 图片/媒体分类：普通图片与媒体按 shape_type 识别；**已填充图片的占位符**
+        # 在 python-pptx 里 shape_type 仍是 PLACEHOLDER（类为 PlaceholderPicture），
+        # 只能靠公开的 ``image`` 属性与空占位符区分——否则会被误记到
+        # skipped_other_shapes，与 metadata 的“跳过媒体数”语义不符。
+        is_picture_placeholder = shape_type == MSO_SHAPE_TYPE.PLACEHOLDER and hasattr(
+            shape, "image"
+        )
+        if is_picture_placeholder or shape_type in (
             MSO_SHAPE_TYPE.PICTURE,
             MSO_SHAPE_TYPE.LINKED_PICTURE,
             MSO_SHAPE_TYPE.MEDIA,
@@ -688,9 +695,11 @@ class DocumentParser:
 
         范围边界：只取幻灯片正文（含 group shape 内的文本与表格单元格）；
         图片/视频/音频（需 OCR/媒体处理）、演讲者备注页、动画均不在本解析器
-        内。空正文与 ``_parse_excel`` 一致：返回空 ``content``（由上层按既有
-        空文档语义处理），不伪造文本。损坏/加密/非 OOXML 文件统一包装成有界
-        ``PPTX解析失败`` 异常，绝不泄漏原始异常类型或超长正文。
+        内。空正文（只有图片/空白页）返回空 ``content`` 与零个 chunk，不伪造文本；
+        这与空 ``.xlsx`` **不同**（后者仍输出工作表标题行）——空内容由下游
+        ``doc_processor`` 的 CHUNK_EMPTY 空分块护栏判为处理失败，不会落入 INDEXED。
+        损坏/加密/非 OOXML 文件统一包装成有界 ``PPTX解析失败`` 异常，绝不泄漏
+        原始异常类型或超长正文。
         """
         try:
             # 先做 OOXML 包级预检：python-pptx 对损坏包会抛 PackageNotFoundError，
