@@ -296,10 +296,10 @@ index 嵌套深度 ≤2、单次文件数 ≤`CONNECTOR_SITEMAP_MAX_FILES`、页
 拒绝）；**支持 `.xml.gz`（gzip）**：入口与 sitemap index 子文件均可压缩，URL 以
 `.gz` 结尾，或 Content-Type 为 `application/gzip`/`application/x-gzip`/
 `application/octet-stream` 且响应体带 gzip magic 时解压；压缩后（wire）字节仍受
-`CONNECTOR_SITEMAP_MAX_BYTES`（默认 10MB）约束，解压后字节受
-`CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES`（默认 20MB）约束，超限
-`sitemap_too_large`；损坏/截断 gzip 为 `sitemap_gzip_invalid`；无 gzip magic 的
-octet-stream 仍按 `content_type` 拒绝。解压结果与普通 XML 走同一套
+`CONNECTOR_SITEMAP_MAX_BYTES`（默认 10MB）约束，**超限为既有 `too_large`**；
+解压后字节受 `CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES`（默认 20MB）约束，
+**超限为 `sitemap_too_large`**；损坏/截断 gzip 为 `sitemap_gzip_invalid`；无
+gzip magic 的 octet-stream 仍按 `content_type` 拒绝。解压结果与普通 XML 走同一套
 DOCTYPE/ENTITY/元素/页数/文件数上限。仅支持 gzip——brotli/zstd、zip 多文件与
 嵌套 index >2 不支持；只接受单个 gzip member（尾随零填充容忍，串联 member/
 非零尾随数据按 `sitemap_gzip_invalid` 拒绝）；HTTP `Content-Encoding` 的透明
