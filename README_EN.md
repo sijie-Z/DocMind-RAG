@@ -293,10 +293,14 @@ round-trips, real S3 connector sync (first sync / unchanged ETag with no
 re-download / only the changed object re-fetched / deleted object marked
 `not_in_s3` while its document is kept) and a Kafka producer→consumer round-trip
 are real E2E tests (`RUN_INTEGRATION=1` plus reachable services; the CI
-`REQUIRE_MINIO_KAFKA=1` sentinel fails instead of silently skipping). **Still not
-E2E**: the full Kafka → worker parse/chunk/embed → ES processing chain, and
-MinIO multipart upload/large-file/policy behaviour; those remain covered by
-unit/API test doubles.
+`REQUIRE_MINIO_KAFKA=1` sentinel fails instead of silently skipping). Batch 35
+adds the **Kafka → worker → ES document processing chain** as real E2E: a
+produced message → real consumer/`run_consume_loop` → real `DocumentProcessor`
+→ MinIO download/parse/chunk → real ES indexing → document INDEXED/job SUCCESS
+(embedding uses a deterministic local stand-in that records calls/dimension).
+**Still not E2E**: external embedding-provider calls (no CI credentials, the
+stand-in is always used), and MinIO multipart upload/large-file/policy
+behaviour; those remain covered by unit/API test doubles.
 
 **Sitemap connector known boundaries**: only `urlset` / `sitemapindex` are
 supported (namespace-insensitive; index nesting depth ≤2, files per discovery

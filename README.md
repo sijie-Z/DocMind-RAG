@@ -290,8 +290,11 @@ integration job 自批次三十三起提供**真实 MinIO 与 Kafka 服务**：M
 put/get/stat/presign/remove 往返、S3 连接器真实同步（首次/ETag 未变不重下/单对象
 变化只重抓/删除标记 `not_in_s3` 且保留文档）与 Kafka producer→consumer 往返均为
 真实 E2E（`RUN_INTEGRATION=1` 且服务可达；CI 的 `REQUIRE_MINIO_KAFKA=1` 哨兵确保
-不会静默 skip）。**仍未 E2E**：Kafka → worker 文档解析/分块/嵌入 → ES 的完整处理
-链，以及 MinIO 多部件上传/大文件/权限策略；这些仍由单元/接口测试替身覆盖。
+不会静默 skip）。批次三十五把 **Kafka → worker → ES 文档处理链**也纳入真实 E2E：
+生产消息 → 真实 consumer/`run_consume_loop` → 真实 `DocumentProcessor` → MinIO
+下载/解析/分块 → 真实 ES 索引 → 文档 INDEXED/job SUCCESS（嵌入用确定性本地替身，
+记录调用与维度）。**仍未 E2E**：外部 embedding 供应商调用（CI 无凭据，始终替身）、
+MinIO 多部件上传/大文件/权限策略；这些仍由单元/接口测试替身覆盖。
 
 **Sitemap 连接器已知边界**：仅支持 `urlset` / `sitemapindex`（命名空间不敏感；
 index 嵌套深度 ≤2、单次文件数 ≤`CONNECTOR_SITEMAP_MAX_FILES`、页面数
