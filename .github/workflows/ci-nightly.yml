@@ -33,7 +33,7 @@ env:
 
 jobs:
   backend-integration:
-    name: Backend Integration Tests (MySQL + Redis)
+    name: Backend Integration Tests (MySQL + Redis + ES + MinIO + Kafka)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -86,6 +86,46 @@ jobs:
           --health-interval=10s
           --health-timeout=5s
           --health-retries=20
+      # 批次三十三：与 ci-fast.yml 的 integration job 保持同一份 MinIO/Kafka
+      # service 定义（有意的重复，见 ci-fast 注释）。nightly 只跑
+      # tests/integration/，不补这些服务的话真实 MinIO/Kafka E2E 会整组 skip。
+      minio:
+        # 同 ci-fast.yml：Chainguard 签名镜像、digest 固定、非 root（/data 0777）。
+        image: cgr.dev/chainguard/minio:latest-dev@sha256:8eab66bc22c945ec72d421773d6d382ed03637fe1f66f604bc3e7d0119fdcec0
+        env:
+          MINIO_ROOT_USER: docmind-test-access
+          MINIO_ROOT_PASSWORD: docmind-test-secret-32chars
+        command: "server /data --console-address :9001"
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd="wget -q -O - http://127.0.0.1:9000/minio/health/live"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      kafka:
+        image: apache/kafka:3.9.1@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed
+        env:
+          KAFKA_NODE_ID: '1'
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1'
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1'
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1'
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: '0'
+          CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd="/opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --list"
+          --health-interval=10s
+          --health-timeout=15s
+          --health-retries=20
 
     env:
       DATABASE_URL: mysql+aiomysql://root:root@127.0.0.1:3306/test_db
@@ -94,6 +134,11 @@ jobs:
       ELASTICSEARCH_HOSTS: '["http://localhost:9200"]'
       KAFKA_BOOTSTRAP_SERVERS: localhost:9092
       MINIO_ENDPOINT: localhost:9000
+      MINIO_ACCESS_KEY: docmind-test-access
+      MINIO_SECRET_KEY: docmind-test-secret-32chars
+      MINIO_SECURE: 'false'
+      MINIO_BUCKET_NAME: docmind-test
+      REQUIRE_MINIO_KAFKA: '1'
 
     steps:
       - uses: actions/checkout@v7
