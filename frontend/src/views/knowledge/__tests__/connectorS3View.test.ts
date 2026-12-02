@@ -203,8 +203,8 @@ describe('ConnectorView · 创建 S3 数据源', () => {
     await inputByPlaceholder(wrapper, 'docs-bucket').setValue(BUCKET)
     await inputByPlaceholder(wrapper, 'docs/').setValue('docs/')
     await inputByPlaceholder(wrapper, 'us-east-1').setValue('us-east-1')
-    await inputByPlaceholder(wrapper, 'AKIA... / minioadmin').setValue('ACCESS_KEY')
-    await inputByPlaceholder(wrapper, '••••••••').setValue('SECRET_KEY')
+    await inputByPlaceholder(wrapper, 'AKIA... / minioadmin').setValue('  ACCESS_KEY  ')
+    await inputByPlaceholder(wrapper, '••••••••').setValue('  SECRET_KEY  ')
     findButton('保存')!.click()
     await flushPromises()
 
@@ -216,8 +216,9 @@ describe('ConnectorView · 创建 S3 数据源', () => {
         s3_bucket: BUCKET,
         s3_prefix: 'docs/',
         s3_region: 'us-east-1',
+        // access key 允许 trim；secret key 必须逐字符保留（含前后空格）。
         s3_access_key: 'ACCESS_KEY',
-        s3_secret_key: 'SECRET_KEY',
+        s3_secret_key: '  SECRET_KEY  ',
         urls: [],
         knowledge_base_id: 'kb-1'
       })

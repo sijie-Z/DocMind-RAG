@@ -302,15 +302,21 @@ describe('S3 endpoint / bucket / 前缀校验（批次三十）', () => {
     expect(isValidS3Endpoint(`https://${'a'.repeat(500)}.com`)).toBe(false)
   })
 
-  it('bucket 为 3–63 位小写 DNS 风格且非 IPv4 形式', () => {
+  it('bucket 为 3–63 位小写 DNS 风格、逐 label、拒绝保留前缀且非 IPv4 形式', () => {
     expect(isValidS3Bucket('docs-bucket')).toBe(true)
     expect(isValidS3Bucket('my.docs.bucket')).toBe(true)
+    expect(isValidS3Bucket('a-b.c-d')).toBe(true)
     expect(isValidS3Bucket('a'.repeat(63))).toBe(true)
     expect(isValidS3Bucket('ab')).toBe(false)
     expect(isValidS3Bucket('Docs-bucket')).toBe(false)
     expect(isValidS3Bucket('-docs')).toBe(false)
     expect(isValidS3Bucket('docs-')).toBe(false)
     expect(isValidS3Bucket('docs..bucket')).toBe(false)
+    expect(isValidS3Bucket('docs.-bucket')).toBe(false)
+    expect(isValidS3Bucket('docs.bucket-')).toBe(false)
+    expect(isValidS3Bucket('xn--docs')).toBe(false)
+    expect(isValidS3Bucket('sthree-docs')).toBe(false)
+    expect(isValidS3Bucket('amzn-s3-demo-bucket')).toBe(false)
     expect(isValidS3Bucket('192.168.1.1')).toBe(false)
     expect(isValidS3Bucket('a'.repeat(64))).toBe(false)
   })
@@ -345,6 +351,15 @@ describe('S3 endpoint / bucket / 前缀校验（批次三十）', () => {
     ).toBeNull()
     expect(
       validateConnectorForm({ ...base, s3AccessKey: 'AK', s3SecretKey: 'SK' })
+    ).toBeNull()
+    // secret key 不 trim：前后空格是凭据的一部分，只用于“是否填写”的判断。
+    expect(
+      validateConnectorForm({
+        ...base,
+        s3AccessKey: 'AK',
+        s3SecretKey: '  SK  ',
+        s3CredentialsRequired: true
+      })
     ).toBeNull()
     expect(
       validateConnectorForm({

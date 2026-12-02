@@ -101,6 +101,19 @@ def test_parse_endpoint_rejects_localhost_and_metadata_host_names():
             parse_s3_endpoint(raw)
 
 
+def test_endpoint_validation_messages_never_echo_input():
+    """422/校验错误文案必须通用：绝不回显 endpoint（可能含 userinfo/password）。"""
+    with pytest.raises(S3ValidationError) as exc:
+        parse_s3_endpoint("https://user:supersecret@minio.example.com:9000")
+    assert str(exc.value) == "S3 endpoint 不合法"
+    assert "supersecret" not in str(exc.value)
+
+    with pytest.raises(S3ValidationError) as exc:
+        parse_s3_endpoint("https://user:supersecret@" + "a" * 600)
+    assert str(exc.value) == "S3 endpoint 不合法"
+    assert "supersecret" not in str(exc.value)
+
+
 # ── endpoint 地址/DNS 校验 ───────────────────────────────────────────
 
 
@@ -209,6 +222,7 @@ def test_bucket_validation():
     assert normalize_s3_bucket(" docs-bucket ") == "docs-bucket"
     assert normalize_s3_bucket("my.docs.bucket") == "my.docs.bucket"
     assert normalize_s3_bucket("a" * 63) == "a" * 63
+    assert normalize_s3_bucket("a-b.c-d") == "a-b.c-d"
     for bad in (
         "",
         "ab",
@@ -216,7 +230,12 @@ def test_bucket_validation():
         "-docs",
         "docs-",
         "docs..bucket",
+        "docs.-bucket",
+        "docs.bucket-",
         "docs_bucket",
+        "xn--docs",
+        "sthree-docs",
+        "amzn-s3-demo-bucket",
         "192.168.1.1",
         "a" * 64,
         None,
@@ -248,10 +267,13 @@ def test_region_and_credential_validation():
         normalize_s3_region("us east 1")
 
     assert validate_s3_access_key(" AKIA123 ") == "AKIA123"
-    assert validate_s3_secret_key(" s3cr3t+/= ") == "s3cr3t+/="
+    # secret key 必须逐字符保留（不 strip）：前后空格是凭据的一部分。
+    assert validate_s3_secret_key(" s3cr3t+/= ") == " s3cr3t+/= "
+    assert validate_s3_secret_key("  spaced secret  ") == "  spaced secret  "
     for bad in ("", "   ", "a" * 501, "bad\x00key", None):
         with pytest.raises(S3ValidationError):
             validate_s3_access_key(bad)
+    for bad in ("", "   ", "a" * 501, "bad\x00key", None):
         with pytest.raises(S3ValidationError):
             validate_s3_secret_key(bad)
 
@@ -568,29 +590,250 @@ def test_pool_manager_never_follows_redirects(monkeypatch):
 
     def fake_urlopen(self, method, url, redirect=True, **kwargs):
         captured["redirect"] = redirect
+        captured["preload_content"] = kwargs.get("preload_content")
         return "response"
 
     monkeypatch.setattr(urllib3.PoolManager, "urlopen", fake_urlopen)
-    pool = connector_s3._NoRedirectPoolManager()
+    pool = connector_s3._PinnedNoRedirectPoolManager(pinned_ip="8.8.8.8", max_body_bytes=100)
     assert pool.urlopen("GET", "https://example.com/") == "response"
     assert captured["redirect"] is False
+    # 预载必须被关闭，否则超大 ListObjects/错误 XML 会在返回前被读进内存。
+    assert captured["preload_content"] is False
+
+
+def test_oversized_response_body_fails_bounded(monkeypatch):
+    """minio 预载/缓存 ListObjects 或错误 XML 时也必须受响应体上限约束。"""
+    import io
+
+    from urllib3.response import HTTPResponse
+
+    from app.services import connector_s3
+
+    def make_response() -> HTTPResponse:
+        return HTTPResponse(
+            body=io.BytesIO(b"x" * 500),
+            headers={"content-length": "500"},
+            status=200,
+            preload_content=False,
+            request_method="GET",
+        )
+
+    captured: dict = {}
+
+    def fake_urlopen(self, method, url, redirect=True, **kwargs):
+        captured["preload_content"] = kwargs.get("preload_content")
+        return make_response()
+
+    monkeypatch.setattr(urllib3.PoolManager, "urlopen", fake_urlopen)
+    pool = connector_s3._PinnedNoRedirectPoolManager(pinned_ip="8.8.8.8", max_body_bytes=100)
+
+    response = pool.urlopen("GET", "http://minio.example:9000/bucket?list-type=2")
+    assert captured["preload_content"] is False
+    with pytest.raises(ConnectorFetchError) as exc:
+        response.read()
+    assert exc.value.code == "s3_response_too_large"
+    response.close()
+
+    data_response = pool.urlopen("GET", "http://minio.example:9000/bucket?list-type=2")
+    with pytest.raises(ConnectorFetchError) as exc:
+        _ = data_response.data
+    assert exc.value.code == "s3_response_too_large"
+    data_response.close()
+
+
+@pytest.mark.asyncio
+async def test_real_minio_list_body_is_bounded_over_fake_transport(monkeypatch):
+    """真实 Minio list 路径（preload/XML 缓存）在超大响应下必须有界失败。"""
+    import socket
+    import threading
+    from dataclasses import replace
+
+    from app.services import connector_s3
+
+    body = b"<ListBucketResult>" + b"x" * 5000 + b"</ListBucketResult>"
+    server_sock, client_sock = socket.socketpair()
+    done = threading.Event()
+
+    def serve() -> None:
+        try:
+            received = b""
+            while b"\r\n\r\n" not in received:
+                chunk = server_sock.recv(4096)
+                if not chunk:
+                    return
+                received += chunk
+            server_sock.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                + body
+            )
+        except OSError:
+            pass
+        finally:
+            done.set()
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    def fake_create_connection(address, *args, **kwargs):
+        return client_sock
+
+    monkeypatch.setattr(
+        connector_s3._urllib3_connection, "create_connection", fake_create_connection
+    )
+
+    client = connector_s3.S3ConnectorClient(allow_private_endpoints=False, max_response_bytes=1000)
+    endpoint = replace(
+        connector_s3.parse_s3_endpoint("http://8.8.8.8:9000"), addresses=("8.8.8.8",)
+    )
+    minio = client._build_minio(
+        endpoint=endpoint, access_key="ACCESS", secret_key="SECRET", region="us-east-1"
+    )
+    # 直接调用真实 Minio 的 list（绕过 injectable factory，确保走生产 PoolManager）。
+    with pytest.raises(ConnectorFetchError) as exc:
+        await connector_s3.S3ConnectorClient._guarded(
+            client,
+            lambda: list(minio.list_objects("docs-bucket", recursive=True)),
+        )
+    assert exc.value.code == "s3_response_too_large"
+    assert done.wait(5)
+    server_sock.close()
+
+
+@pytest.mark.asyncio
+async def test_endpoint_pins_validated_ip_against_rebinding_dns(monkeypatch):
+    """校验解析公网地址、连接阶段模拟第二次解析返回 127.0.0.1：必须仍连已校验 IP。"""
+    from dataclasses import replace
+
+    from app.services import connector_s3
+
+    resolutions: list[str] = []
+
+    async def resolver(host: str, port: int) -> list[str]:
+        resolutions.append(host)
+        return ["93.184.216.34"] if len(resolutions) == 1 else ["127.0.0.1"]
+
+    endpoint = await validate_s3_endpoint(
+        "http://rebind.example:9000", allow_private_endpoints=False, resolver=resolver
+    )
+    assert endpoint.addresses == ("93.184.216.34",)
+
+    client = S3ConnectorClient(allow_private_endpoints=False)
+    minio = client._build_minio(
+        endpoint=endpoint, access_key="ACCESS", secret_key="SECRET", region="us-east-1"
+    )
+    pool = minio._http
+    assert isinstance(pool, connector_s3._PinnedNoRedirectPoolManager)
+
+    # 连接层探针：未固定 IP 时 urllib3 会把主机名交给 create_connection，
+    # 这里模拟“第二次解析返回 127.0.0.1”；固定后目标只会是已校验 IP。
+    targets: list[tuple[str, int]] = []
+
+    def fake_create_connection(address, *args, **kwargs):
+        host, port = address
+        if host == "rebind.example":
+            host = "127.0.0.1"  # 模拟 rebinding 的第二次解析
+        targets.append((host, port))
+        raise OSError("probe stop")
+
+    monkeypatch.setattr(
+        connector_s3._urllib3_connection, "create_connection", fake_create_connection
+    )
+
+    with pytest.raises(urllib3.exceptions.HTTPError):
+        pool.urlopen("GET", "http://rebind.example:9000/bucket?list-type=2")
+    assert targets == [("93.184.216.34", 9000)]
+    assert resolutions == ["rebind.example"]  # 只有校验阶段解析过一次
+
+    # Host/SNI 仍使用原主机名：pin 只改 TCP 目标，不改连接对象 host。
+    conn_pool = pool.connection_from_host("rebind.example", 9000, scheme="http")
+    conn = conn_pool.ConnectionCls(conn_pool.host, conn_pool.port, **conn_pool.conn_kw)
+    assert conn.host == "rebind.example"
+    assert conn._pinned_ip == "93.184.216.34"
+
+    https_resolutions: list[str] = []
+
+    async def https_resolver(host: str, port: int) -> list[str]:
+        https_resolutions.append(host)
+        return ["93.184.216.34"]
+
+    https_endpoint = await validate_s3_endpoint(
+        "https://rebind.example:9000",
+        allow_private_endpoints=False,
+        resolver=https_resolver,
+    )
+    https_pool = client._build_minio(
+        endpoint=https_endpoint, access_key="ACCESS", secret_key="SECRET", region="us-east-1"
+    )._http
+    https_conn_pool = https_pool.connection_from_host("rebind.example", 9000, scheme="https")
+    https_conn = https_conn_pool.ConnectionCls(
+        https_conn_pool.host, https_conn_pool.port, **https_conn_pool.conn_kw
+    )
+    assert https_conn.host == "rebind.example"
+    assert https_conn.server_hostname is None  # SNI/证书校验仍取原主机名
+    assert https_conn._pinned_ip == "93.184.216.34"
+
+    # 地址集合为空（未经校验/被篡改）必须 fail closed。
+    with pytest.raises(ConnectorFetchError) as exc:
+        client._build_minio(
+            endpoint=replace(endpoint, addresses=()),
+            access_key="ACCESS",
+            secret_key="SECRET",
+            region=None,
+        )
+    assert exc.value.code == "s3_endpoint_invalid"
+
+
+@pytest.mark.asyncio
+async def test_endpoint_validation_timeout_is_bounded():
+    import asyncio
+
+    async def hanging_resolver(host: str, port: int) -> list[str]:
+        await asyncio.sleep(5)
+        return ["8.8.8.8"]
+
+    client = S3ConnectorClient(
+        resolver=hanging_resolver,
+        allow_private_endpoints=False,
+        timeout_seconds=1.0,
+        total_timeout_seconds=1.0,
+    )
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(ConnectorFetchError) as exc:
+        await client.list_objects(
+            "http://hang.example:9000",
+            "docs-bucket",
+            None,
+            access_key="ACCESS",
+            secret_key="SECRET",
+        )
+    elapsed = loop.time() - started
+    assert exc.value.code == "s3_endpoint_invalid"
+    assert elapsed < 3.0
 
 
 def test_default_minio_factory_builds_client_without_network():
-    """默认工厂必须能构造 Minio 客户端（构造不联网），且禁用重试/重定向跟随。"""
+    """默认工厂必须能构造 Minio 客户端（构造不联网），且固定 IP/禁用重试。"""
+    from dataclasses import replace
+
     from minio import Minio
 
     from app.services import connector_s3
 
     client = S3ConnectorClient(allow_private_endpoints=False)
-    endpoint = connector_s3.parse_s3_endpoint("https://8.8.8.8:9000")
+    endpoint = replace(
+        connector_s3.parse_s3_endpoint("https://8.8.8.8:9000"), addresses=("8.8.8.8",)
+    )
     minio = client._build_minio(
         endpoint=endpoint, access_key="ACCESS", secret_key="SECRET", region="us-east-1"
     )
     assert isinstance(minio, Minio)
-    assert isinstance(minio._http, connector_s3._NoRedirectPoolManager)
+    assert isinstance(minio._http, connector_s3._PinnedNoRedirectPoolManager)
     retries = minio._http.connection_pool_kw.get("retries")
     assert getattr(retries, "total", None) == 0
+    conn_pool = minio._http.connection_from_host(endpoint.host, endpoint.port, scheme="https")
+    conn = conn_pool.ConnectionCls(conn_pool.host, conn_pool.port, **conn_pool.conn_kw)
+    assert conn._pinned_ip == "8.8.8.8"
 
 
 def test_build_default_client_reads_settings(monkeypatch):
@@ -598,7 +841,9 @@ def test_build_default_client_reads_settings(monkeypatch):
 
     monkeypatch.setattr(settings, "CONNECTOR_S3_MAX_FILES", 7)
     monkeypatch.setattr(settings, "CONNECTOR_S3_MAX_FILE_BYTES", 11)
+    monkeypatch.setattr(settings, "CONNECTOR_S3_MAX_RESPONSE_BYTES", 13)
     monkeypatch.setattr(settings, "CONNECTOR_S3_ALLOW_PRIVATE_ENDPOINTS", True)
     client = build_default_s3_client()
     assert client.max_files == 7
     assert client.max_file_bytes == 11
+    assert client.max_response_bytes == 13

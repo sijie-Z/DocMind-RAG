@@ -344,17 +344,21 @@ Notion API 主机固定为 `https://api.notion.com`（不接受用户配置，�
 userinfo/query/fragment/路径；环回、链路本地与云元数据地址
 （`169.254.169.254`、`fd00:ec2::254`、`fe80::/10`）**始终**拒绝；私网/ULA endpoint
 仅在 `CONNECTOR_S3_ALLOW_PRIVATE_ENDPOINTS=true`（默认 false，MinIO 内网部署需开启）
-时允许，DNS 解析后的每个地址都会校验，并用已校验的 host:port + secure 标志构造
-Minio 客户端（HTTP 层禁用重定向跟随）。增量按对象 ETag：未变化不下载；变化/新对象
+时允许，DNS 解析后的每个地址都会校验，并从**已校验地址集合**中固定一个 IP 作为
+TCP 连接目标（HTTP Host 头与 HTTPS SNI 仍使用原主机名，连接阶段不再做第二次 DNS
+解析，杜绝 DNS-rebinding 改写连接；集合为空/目标不在集合内一律 fail closed），HTTP
+层禁用重定向跟随。所有 HTTP 响应体（含 minio 预载/缓存的 ListObjects 与错误 XML）
+统一受 `CONNECTOR_S3_MAX_RESPONSE_BYTES`（默认 4 MB）约束，超限
+`s3_response_too_large`。增量按对象 ETag：未变化不下载；变化/新对象
 读取正文（单对象 ≤ `CONNECTOR_S3_MAX_FILE_BYTES`，默认 2 MB；HTML 走现有正文抽取，
 其它按 UTF-8 解码，失败 `s3_decode`）后走既有文档处理链路；对象移除标记
 `not_found` + `not_in_s3` 并保留已生成文档与增量游标。access key/secret key 使用
 `WEBHOOK_ENCRYPTION_KEY`（Fernet）加密入库；未配置密钥时拒绝保存（422），响应只
 暴露 `has_s3_credentials`，明文与密文绝不出现在日志/审计/响应中。endpoint/bucket/
-prefix/凭据变更会清空受影响条目的游标并强制重抓；发现期间这些配置被并发改写时按
-`source_changed` 放弃本轮（不裁剪任何条目）。DNS 校验与 Minio 客户端自身解析之间
-存在理论上的 rebinding 窗口（已禁用 HTTP 重定向跟随，其余由网络层保证）。不支持
-PDF/DOCX 等二进制解析、S3 事件通知/队列、跨账号 AssumeRole 与对象删除传播。
+prefix/凭据变更会清空受影响条目的游标并强制重抓；发现/抓取期间这些配置被并发改写时
+按 `source_changed` 放弃本轮（不裁剪任何条目、不落旧游标）。secret key 逐字符保留
+（不 strip）。不支持 PDF/DOCX 等二进制解析、S3 事件通知/队列、跨账号 AssumeRole 与
+对象删除传播。
 
 **同步运行历史已知边界**：每源只保留最近
 `CONNECTOR_SYNC_RUN_RETENTION`（默认 50）条运行记录；超出部分按

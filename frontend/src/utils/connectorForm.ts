@@ -164,16 +164,30 @@ export const isValidS3Endpoint = (value: string): boolean => {
   }
 }
 
-/** S3 bucket 线性校验：3–63 位小写字母/数字/-/.，首尾为字母或数字，非 IPv4 形式。 */
+/** S3 bucket 线性校验：3–63 位小写字母/数字/-/.，逐 label、保留前缀、非 IPv4 形式。 */
 export const isValidS3Bucket = (value: string): boolean => {
   const bucket = (value || '').trim()
   if (bucket.length < CONNECTOR_S3_BUCKET_MIN_LENGTH) return false
   if (bucket.length > CONNECTOR_S3_BUCKET_MAX_LENGTH) return false
   if (!/^[a-z0-9.-]+$/.test(bucket)) return false
   if (!/^[a-z0-9]/.test(bucket) || !/[a-z0-9]$/.test(bucket)) return false
-  if (bucket.includes('..')) return false
-  const parts = bucket.split('.')
-  if (parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)) {
+  if (
+    bucket.startsWith('xn--') ||
+    bucket.startsWith('sthree-') ||
+    bucket.startsWith('amzn-s3-demo-')
+  ) {
+    return false
+  }
+  const labels = bucket.split('.')
+  for (const label of labels) {
+    if (label.length < 1 || label.length > CONNECTOR_S3_BUCKET_MAX_LENGTH) return false
+    if (label.startsWith('-') || label.endsWith('-')) return false
+    if (!/^[a-z0-9-]+$/.test(label)) return false
+  }
+  if (
+    labels.length === 4 &&
+    labels.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)
+  ) {
     return false
   }
   return true
@@ -232,12 +246,13 @@ export const validateConnectorForm = (input: ConnectorFormInput): ConnectorFormE
     if (!isValidS3Prefix(input.s3Prefix || '')) return 's3PrefixInvalid'
     if ((input.s3Region || '').length > CONNECTOR_S3_REGION_MAX_LENGTH) return 's3RegionInvalid'
     const accessKey = (input.s3AccessKey || '').trim()
-    const secretKey = (input.s3SecretKey || '').trim()
-    if (input.s3CredentialsRequired && (!accessKey || !secretKey)) {
+    // secret key 保留逐字符原值（只 trim 用于“是否填写”的判断，绝不提交 trim 后的值）。
+    const secretKey = input.s3SecretKey || ''
+    if (input.s3CredentialsRequired && (!accessKey || !secretKey.trim())) {
       return 's3CredentialsRequired'
     }
     // 轮换凭据必须成对提供，避免提交「只换 access key」的半套凭据。
-    if (Boolean(accessKey) !== Boolean(secretKey)) return 's3CredentialsRequired'
+    if (Boolean(accessKey) !== Boolean(secretKey.trim())) return 's3CredentialsRequired'
     if (
       accessKey.length > CONNECTOR_S3_CREDENTIAL_MAX_LENGTH ||
       secretKey.length > CONNECTOR_S3_CREDENTIAL_MAX_LENGTH

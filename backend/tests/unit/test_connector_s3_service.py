@@ -63,12 +63,14 @@ class FakeS3Client:
         list_error: Exception | None = None,
         get_errors: dict[str, Exception] | None = None,
         on_list=None,
+        on_get=None,
     ) -> None:
         self.objects = list(objects or [])
         self.contents = dict(contents or {})
         self.list_error = list_error
         self.get_errors = dict(get_errors or {})
         self.on_list = on_list
+        self.on_get = on_get
         self.list_calls: list[dict] = []
         self.get_calls: list[str] = []
 
@@ -109,6 +111,8 @@ class FakeS3Client:
         region: str | None = None,
     ) -> S3ObjectContent:
         self.get_calls.append(key)
+        if self.on_get is not None:
+            await self.on_get()
         error = self.get_errors.get(key)
         if isinstance(error, Exception):
             raise error
@@ -272,6 +276,15 @@ async def test_create_s3_source_encrypts_credentials(factory):
     assert SECRET not in source.s3_secret_key_ciphertext
     assert decrypt_secret(source.s3_access_key_ciphertext) == ACCESS
     assert decrypt_secret(source.s3_secret_key_ciphertext) == SECRET
+
+
+@pytest.mark.asyncio
+async def test_create_s3_preserves_secret_key_exactly(factory):
+    """secret key 必须逐字符保存：前后空格不得被 strip（access key 可 strip）。"""
+    spaced_secret = "  spaced secret value  "
+    source = await _create(factory, access_key="  AK  ", secret_key=spaced_secret)
+    assert decrypt_secret(source.s3_access_key_ciphertext) == "AK"
+    assert decrypt_secret(source.s3_secret_key_ciphertext) == spaced_secret
 
 
 @pytest.mark.asyncio
@@ -761,6 +774,86 @@ async def test_lock_lost_after_discovery_aborts_without_changes(factory):
     after = await _items(factory, source.id)
     assert set(after) == set(before)
     assert after[_url("docs/a.md")].etag == before[_url("docs/a.md")].etag
+
+
+# ── 阶段 3 复检：同步期间配置变更不得落旧游标 ────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_config_change_during_phase2_skips_without_stale_cursors(factory):
+    objects = [_obj("docs/a.md", "etag-a"), _obj("docs/b.txt", "etag-b")]
+    contents = {"docs/a.md": "Alpha", "docs/b.txt": "Beta"}
+    source = await _create(factory)
+    await _sync(source, FakeS3Client(objects, contents))
+    before = await _items(factory, source.id)
+
+    def mutator(column: str, value: object):
+        async def mutate() -> None:
+            async with factory() as db:
+                row = await db.get(KnowledgeSource, source.id)
+                setattr(row, column, value)
+                await db.commit()
+
+        return mutate
+
+    changed_objects = [_obj("docs/a.md", "etag-a"), _obj("docs/b.txt", "etag-b2")]
+    changed_contents = {"docs/a.md": "Alpha", "docs/b.txt": "Beta v2"}
+    for column, value in (
+        ("s3_endpoint", "https://1.1.1.1:9000"),
+        ("s3_bucket", "other-bucket"),
+        ("s3_prefix", "other/"),
+    ):
+        client = FakeS3Client(changed_objects, changed_contents, on_get=mutator(column, value))
+        outcome = await _sync(source, client)
+        assert outcome.status == "skipped"
+        assert outcome.skipped_reason == "source_changed"
+        # 阶段 2 已经下载了变化对象，但阶段 3 复检发现配置变更 → 结果不落库。
+        assert client.get_calls == ["docs/b.txt"]
+        after = await _items(factory, source.id)
+        assert after[_url("docs/b.txt")].etag == before[_url("docs/b.txt")].etag
+        assert after[_url("docs/b.txt")].document_id == before[_url("docs/b.txt")].document_id
+        assert after[_url("docs/b.txt")].content_sha256 == before[_url("docs/b.txt")].content_sha256
+        updated_source = await _source(factory, source.id)
+        assert "同步期间被修改" in (updated_source.last_error or "")
+
+        # 恢复原配置供下一轮使用。
+        async with factory() as db:
+            row = await db.get(KnowledgeSource, source.id)
+            row.s3_endpoint = ENDPOINT
+            row.s3_bucket = BUCKET
+            row.s3_prefix = PREFIX
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_credential_rotation_during_phase2_skips_without_stale_cursors(factory):
+    objects = [_obj("docs/b.txt", "etag-b")]
+    contents = {"docs/b.txt": "Beta"}
+    source = await _create(factory)
+    await _sync(source, FakeS3Client(objects, contents))
+    before = (await _items(factory, source.id))[_url("docs/b.txt")]
+
+    async def rotate_credentials() -> None:
+        async with factory() as db:
+            row = await db.get(KnowledgeSource, source.id)
+            row.s3_access_key_ciphertext = encrypt_secret("ROTATED_ACCESS")
+            row.s3_secret_key_ciphertext = encrypt_secret("ROTATED_SECRET")
+            await db.commit()
+
+    client = FakeS3Client(
+        [_obj("docs/b.txt", "etag-b2")],
+        {"docs/b.txt": "Beta v2"},
+        on_get=rotate_credentials,
+    )
+    outcome = await _sync(source, client)
+    assert outcome.status == "skipped"
+    assert outcome.skipped_reason == "source_changed"
+    assert client.get_calls == ["docs/b.txt"]
+    after = (await _items(factory, source.id))[_url("docs/b.txt")]
+    assert after.etag == before.etag
+    assert after.document_id == before.document_id
+    assert after.content_sha256 == before.content_sha256
+    assert "同步期间被修改" in ((await _source(factory, source.id)).last_error or "")
 
 
 # ── 对账事务：IntegrityError 回滚重试一次 ───────────────────────────

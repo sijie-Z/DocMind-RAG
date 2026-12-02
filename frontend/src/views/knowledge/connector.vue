@@ -900,7 +900,8 @@ const save = async () => {
     const token = form.githubToken.trim()
     const notionToken = form.notionToken.trim()
     const s3AccessKey = form.s3AccessKey.trim()
-    const s3SecretKey = form.s3SecretKey.trim()
+    // secret key 逐字符保留：不以 trim 后的值提交（服务端同样不 strip）。
+    const s3SecretKey = form.s3SecretKey
     const payload =
       form.sourceType === 'sitemap'
         ? {
@@ -953,7 +954,7 @@ const save = async () => {
                       }),
                   urls: [],
                   // 只写字段：成对留空不提交（编辑时保留现有凭据）。
-                  ...(s3AccessKey && s3SecretKey
+                  ...(s3AccessKey && s3SecretKey.trim()
                     ? { s3_access_key: s3AccessKey, s3_secret_key: s3SecretKey }
                     : {}),
                   ...(editingId.value && form.clearS3Credentials

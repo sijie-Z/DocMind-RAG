@@ -51,8 +51,10 @@ class KnowledgeSourceCreate(BaseModel):
     )
     # S3/MinIO 字段（仅 source_type=s3）。access key/secret key 只写、永不回显；
     # 长度/字符集由服务层线性校验（schema 不设 max_length，避免 422 回显凭据原文）。
+    # endpoint 不设 schema max_length：pydantic 的 422 会回显输入值，可能泄露
+    # userinfo/password；长度与语法由服务层统一校验并返回不含原始输入的文案。
     s3_endpoint: str | None = Field(
-        None, max_length=500, description="S3 endpoint（http/https，不含 userinfo/query）"
+        None, description="S3 endpoint（http/https，不含 userinfo/query）"
     )
     s3_bucket: str | None = Field(None, max_length=255, description="S3 bucket 名")
     s3_prefix: str | None = Field(
@@ -104,7 +106,7 @@ class KnowledgeSourceUpdate(BaseModel):
     # S3 字段（仅 s3 源）：endpoint/bucket 省略=保持；prefix/region 显式 null=清除；
     # 凭据留空=保留，显式 clear_s3_credentials 清除（与新凭据互斥）。
     s3_endpoint: str | None = Field(
-        None, max_length=500, description="新 S3 endpoint（省略/空=保持不变）"
+        None, description="新 S3 endpoint（省略/空=保持不变；长度/语法由服务层校验）"
     )
     s3_bucket: str | None = Field(
         None, max_length=255, description="新 S3 bucket（省略/空=保持不变）"

@@ -356,9 +356,14 @@ validate it for SSRF: http/https only, no userinfo/query/fragment/path; loopback
 link-local and cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`,
 `fe80::/10`) are **always** rejected; private/ULA endpoints require
 `CONNECTOR_S3_ALLOW_PRIVATE_ENDPOINTS=true` (default false; MinIO on an internal
-network must enable it), every DNS-resolved address is checked, and the Minio
-client is built from the validated host:port + secure flag (HTTP redirects are
-disabled). Incremental sync uses object ETags: unchanged objects are not
+network must enable it), every DNS-resolved address is checked, and one address
+from the **validated set** is pinned as the TCP target (HTTP Host header and
+HTTPS SNI keep the original hostname and there is no second DNS lookup at connect
+time, closing DNS-rebinding; an empty set or a target outside the set fails
+closed). HTTP redirects are disabled. All HTTP response bodies (including the
+ListObjects and error XML that minio preloads/caches) are capped by
+`CONNECTOR_S3_MAX_RESPONSE_BYTES` (default 4 MB) with `s3_response_too_large`.
+Incremental sync uses object ETags: unchanged objects are not
 downloaded; changed/new objects are read (≤ `CONNECTOR_S3_MAX_FILE_BYTES`,
 default 2 MB; HTML goes through the existing text extractor, other files are
 strictly UTF-8 decoded, failure `s3_decode`) and go through the existing document
@@ -368,10 +373,9 @@ document and cursor. Access/secret keys are encrypted at rest with
 and responses only expose `has_s3_credentials` — never plaintext or ciphertext in
 logs, audit entries or responses. Changing endpoint/bucket/prefix/credentials
 clears the affected items' cursors and forces a refetch; if any of these are
-changed concurrently during discovery, the run is abandoned as `source_changed`
-without pruning any items. A theoretical DNS-rebinding window remains between our
-resolution check and the Minio client's own resolution (redirect following is
-disabled); other guarantees rely on the network layer. PDF/DOCX parsing, S3 event
+changed concurrently during discovery or per-object fetch, the run is abandoned
+as `source_changed` without pruning items or writing stale cursors. Secret keys
+are preserved byte-for-byte (never stripped). PDF/DOCX parsing, S3 event
 notifications/queues, cross-account AssumeRole and object-deletion propagation are
 out of scope.
 

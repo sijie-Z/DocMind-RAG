@@ -350,6 +350,9 @@ class BaseAppSettings(BaseSettings):
     CONNECTOR_S3_MAX_FILES: int = 500
     # 单个对象正文的字节上限（与 CONNECTOR_MAX_BYTES 独立；超过即该对象失败）。
     CONNECTOR_S3_MAX_FILE_BYTES: int = 2_000_000
+    # 单个 HTTP 响应体（含 ListObjects XML 与错误 XML，minio 会预载/缓存）的字节
+    # 上限：超过即 s3_response_too_large，避免恶意 endpoint 用超大响应耗尽内存。
+    CONNECTOR_S3_MAX_RESPONSE_BYTES: int = 4_000_000
     # 私网/ULA endpoint 开关（默认 false）：endpoint 由用户/管理员提供，默认只
     # 允许全球可路由地址；MinIO 内网部署需显式开启。环回、链路本地与云元数据
     # 地址（169.254.169.254、fd00:ec2::254、fe80::/10）无论开关如何都拒绝。

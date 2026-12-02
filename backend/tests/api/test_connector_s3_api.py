@@ -21,6 +21,7 @@ from app.models.organization import Organization
 from app.models.user import User
 from app.services.audit_service import audit_service
 from app.services.connector_service import connector_service
+from app.services.webhook_service import decrypt_secret
 
 ORG1 = 1
 ORG2 = 2
@@ -263,6 +264,43 @@ async def test_invalid_fields_are_422_without_echo(api):
         )
         assert response.status_code == 422, response.text
         assert "user:pass" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_overlong_endpoint_422_never_echoes_userinfo(api):
+    """schema 不再对 endpoint 设 max_length；服务层 422 文案必须通用、不回显输入。"""
+    secret_endpoint = "https://user:supersecret@" + "a" * 600
+    created = await api.client.post(
+        "/api/v1/knowledge-sources/", json=_payload(s3_endpoint=secret_endpoint)
+    )
+    assert created.status_code == 422, created.text
+    assert "supersecret" not in created.text
+    assert "user:" not in created.text
+    assert "a" * 100 not in created.text
+
+    ok = await api.client.post("/api/v1/knowledge-sources/", json=_payload())
+    assert ok.status_code == 201, ok.text
+    updated = await api.client.put(
+        f"/api/v1/knowledge-sources/{ok.json()['id']}",
+        json={"s3_endpoint": secret_endpoint},
+    )
+    assert updated.status_code == 422, updated.text
+    assert "supersecret" not in updated.text
+    assert "a" * 100 not in updated.text
+
+
+@pytest.mark.asyncio
+async def test_create_preserves_secret_key_exactly(api):
+    spaced_secret = "  spaced secret value  "
+    response = await api.client.post(
+        "/api/v1/knowledge-sources/",
+        json=_payload(s3_access_key="  AK  ", s3_secret_key=spaced_secret),
+    )
+    assert response.status_code == 201, response.text
+    async with api.factory() as db:
+        source = await connector_service.get_source(db, ORG1, response.json()["id"])
+        assert decrypt_secret(source.s3_access_key_ciphertext) == "AK"
+        assert decrypt_secret(source.s3_secret_key_ciphertext) == spaced_secret
 
 
 @pytest.mark.asyncio

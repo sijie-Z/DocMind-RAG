@@ -2168,6 +2168,25 @@ class ConnectorService:
                 await db.commit()
                 return SyncOutcome(source_id=source_id, status="skipped", skipped_reason="disabled")
 
+            if (source.source_type or SOURCE_TYPE_URL) == SOURCE_TYPE_S3 and (
+                source.s3_endpoint != source_snapshot.s3_endpoint
+                or source.s3_bucket != source_snapshot.s3_bucket
+                or (source.s3_prefix or None) != (source_snapshot.s3_prefix or None)
+                or s3_credentials_fingerprint(
+                    source.s3_access_key_ciphertext,
+                    source.s3_secret_key_ciphertext,
+                )
+                != source_snapshot.s3_credentials_fingerprint
+            ):
+                # 阶段 2 期间 endpoint/bucket/prefix/凭据被并发修改：本轮的
+                # item 游标/文档属于旧配置，不得落库（由新配置的下一轮负责）。
+                source.last_status = SOURCE_FAILED
+                source.last_error = "数据源在同步期间被修改，本轮未应用"
+                await db.commit()
+                return SyncOutcome(
+                    source_id=source_id, status="skipped", skipped_reason="source_changed"
+                )
+
             current_items = {
                 item.id: item
                 for item in (
