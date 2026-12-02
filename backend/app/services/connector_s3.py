@@ -25,11 +25,12 @@
 - **上限即失败**：对象数（文本 + 二进制）超过 ``CONNECTOR_S3_MAX_FILES``（默认 500）、单对象字节
   超过 ``CONNECTOR_S3_MAX_FILE_BYTES``（默认 2 MB）、空结果都抛
   ``ConnectorFetchError``，由服务层决定「发现失败不插入/不裁剪」，绝不静默截断；
-- **二进制文档（批次三十四）**：``.pdf``/``.docx`` 与文本对象一起发现；``get_object``
-  返回**原始字节**（绝不当 UTF-8 文本解码），受 ``CONNECTOR_S3_MAX_BINARY_BYTES``
-  （默认 20 MB）约束，超限 ``s3_file_too_large``、空对象 ``s3_empty_content``。
-  ``.pptx``/``.xlsx`` 等其它二进制格式仍不在白名单内；对象正文的 HTTP 响应体上限
-  放宽到二进制上限，ListObjects/错误 XML 仍用 ``CONNECTOR_S3_MAX_RESPONSE_BYTES``；
+- **二进制文档（批次三十四/三十六）**：``.pdf``/``.docx``/``.xlsx``/``.pptx`` 与文本
+  对象一起发现；``get_object`` 返回**原始字节**（绝不当 UTF-8 文本解码），受
+  ``CONNECTOR_S3_MAX_BINARY_BYTES``（默认 20 MB）约束，超限 ``s3_file_too_large``、
+  空对象 ``s3_empty_content``。``.xls``/``.doc`` 等旧版二进制格式仍不在白名单内；
+  对象正文的 HTTP 响应体上限放宽到二进制上限，ListObjects/错误 XML 仍用
+  ``CONNECTOR_S3_MAX_RESPONSE_BYTES``；
 - **不重试风暴**：底层 urllib3 关闭自动重试；限流只返回稳定错误码
   ``s3_rate_limited``（Retry-After 仅用于有界服务端日志）。
 
@@ -66,14 +67,17 @@ logger = logging.getLogger(__name__)
 
 # 可导入的文本对象扩展名（大小写不敏感；目录占位键以 / 结尾，直接跳过）。
 S3_TEXT_EXTENSIONS = (".md", ".markdown", ".txt", ".html", ".htm", ".rst", ".csv", ".json")
-# 二进制文档扩展名（批次三十四）：原始字节上传 + 现有解析管线；内容绝不当文本解码。
-S3_BINARY_EXTENSIONS = (".pdf", ".docx")
-# 发现阶段的可导入扩展名 = 文本 + 二进制；.pptx/.xlsx 等仍不在白名单内。
+# 二进制文档扩展名（批次三十四/三十六）：原始字节上传 + 现有解析管线；
+# 内容绝不当文本解码。旧版 .doc/.xls 仍不支持。
+S3_BINARY_EXTENSIONS = (".pdf", ".docx", ".xlsx", ".pptx")
+# 发现阶段的可导入扩展名 = 文本 + 二进制；.doc/.xls 等旧格式仍不在白名单内。
 S3_DOC_EXTENSIONS = S3_TEXT_EXTENSIONS + S3_BINARY_EXTENSIONS
 # 二进制对象的 MIME（上传 MinIO 时的 content_type；与 file_service 保持一致）。
 S3_BINARY_MIME_TYPES = {
     ".pdf": "application/pdf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
 
 S3_ENDPOINT_MAX_LENGTH = 500
@@ -171,7 +175,8 @@ class S3ObjectContent:
     """单个对象的内容。
 
     文本对象：``text`` 为 html 抽取/UTF-8 解码后的正文，``raw`` 为 None；
-    二进制对象（.pdf/.docx）：``raw`` 为**原始字节**（绝不解码），``text`` 为 None。
+    二进制对象（.pdf/.docx/.xlsx/.pptx）：``raw`` 为**原始字节**（绝不解码），
+    ``text`` 为 None。
     """
 
     text: str | None
@@ -493,7 +498,7 @@ def s3_binary_extension(key: object) -> str | None:
 
 
 def is_s3_binary_key(key: object) -> bool:
-    """对象键是否按二进制文档处理（.pdf/.docx；大小写不敏感）。"""
+    """对象键是否按二进制文档处理（.pdf/.docx/.xlsx/.pptx；大小写不敏感）。"""
     return s3_binary_extension(key) is not None
 
 
@@ -1006,8 +1011,9 @@ class S3ConnectorClient:
         """读取单个对象（流式 + 字节上限）。
 
         文本对象：2 MB 上限，html 抽取/UTF-8 解码（既有路径不变）；
-        二进制对象（.pdf/.docx）：``CONNECTOR_S3_MAX_BINARY_BYTES`` 上限，返回
-        **原始字节**（``raw``），绝不当文本解码；空对象 ``s3_empty_content``。
+        二进制对象（.pdf/.docx/.xlsx/.pptx）：``CONNECTOR_S3_MAX_BINARY_BYTES``
+        上限，返回**原始字节**（``raw``），绝不当文本解码；空对象
+        ``s3_empty_content``。
         """
         parsed = await self._validated_endpoint(endpoint)
         try:

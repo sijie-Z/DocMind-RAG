@@ -11,13 +11,13 @@
 
 以解析器的实际支持列表为准：
 
-- 文档：PDF、Word（.docx）、Excel（.xlsx）、TXT、Markdown（.md）、CSV。
+- 文档：PDF、Word（.docx）、Excel（.xlsx）、PowerPoint（.pptx）、TXT、Markdown（.md）、CSV。
 - 图片：PNG、JPG、JPEG、GIF、WEBP、BMP；GIF 只识别第一帧。
 
 需要注意：
 
 - 旧版 Word（.doc）与 Excel（.xls）不受支持：上传入口会直接拒绝，并提示另存为 .docx / .xlsx。
-- 暂不支持 .ppt / .pptx 演示文稿；上传入口会直接拒绝。
+- 旧版 PowerPoint（.ppt）不受支持：上传入口会按「不支持的文件格式」直接拒绝，请先另存为 .pptx 再上传。.pptx 只抽取幻灯片文本框与表格文字；图片/媒体与演讲者备注不做 OCR/解析。
 - 图片只做 OCR 文字识别，不做图像内容理解；识别不到文字的图片会显式解析失败，而不是生成空文档。
 
 单个文件上限为 100MB，超过会直接拒绝。

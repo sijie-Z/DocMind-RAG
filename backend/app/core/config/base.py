@@ -355,8 +355,9 @@ class BaseAppSettings(BaseSettings):
     CONNECTOR_S3_MAX_FILES: int = 500
     # 单个对象正文的字节上限（与 CONNECTOR_MAX_BYTES 独立；超过即该对象失败）。
     CONNECTOR_S3_MAX_FILE_BYTES: int = 2_000_000
-    # 单个二进制文档（.pdf/.docx，批次三十四）的原始字节上限：二进制走原始文件
-    # 上传 + 现有解析管线，文本对象仍用上面的 CONNECTOR_S3_MAX_FILE_BYTES。
+    # 单个二进制文档（.pdf/.docx/.xlsx/.pptx，批次三十四/三十六）的原始字节上限：
+    # 二进制走原始文件上传 + 现有解析管线，文本对象仍用上面的
+    # CONNECTOR_S3_MAX_FILE_BYTES。
     CONNECTOR_S3_MAX_BINARY_BYTES: int = 20_000_000
     # 单个 HTTP 响应体（含 ListObjects XML 与错误 XML，minio 会预载/缓存）的字节
     # 上限：超过即 s3_response_too_large，避免恶意 endpoint 用超大响应耗尽内存。

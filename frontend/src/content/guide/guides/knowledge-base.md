@@ -4,8 +4,8 @@
 
 上传格式、大小限制、状态含义与失败处理，详见「快速开始 / 上传第一份文档」。核心口径：
 
-- 支持 PDF、Word（.docx）、Excel（.xlsx）、TXT、Markdown、CSV 与常见图片；图片只做 OCR。
-- 不支持 .doc、.ppt / .pptx。
+- 支持 PDF、Word（.docx）、Excel（.xlsx）、PowerPoint（.pptx）、TXT、Markdown、CSV 与常见图片；图片只做 OCR。
+- 不支持 .doc、.ppt 旧版二进制格式解析（.docx/.xlsx/.pptx 可用）；.pptx 的图片/媒体与备注不做 OCR/解析。
 - 单文件上限 100MB，上传是异步处理，状态变为「已索引」后才可检索。
 
 ## 列表与查看

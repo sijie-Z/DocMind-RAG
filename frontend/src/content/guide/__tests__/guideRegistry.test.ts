@@ -80,18 +80,17 @@ describe('使用文档 · 注册表完整性', () => {
 describe('使用文档 · 事实口径', () => {
   const allContent = GUIDE_DOCS.map((doc) => doc.content).join('\n')
 
-  it('不出现未支持功能的宣称（PPT/演示文稿、弱口令）', () => {
-    expect(allContent).not.toContain('PowerPoint')
+  it('不出现未支持功能的宣称（旧版 .ppt、弱口令）', () => {
     expect(allContent).not.toContain('支持 PPT')
     expect(allContent).not.toContain('123456')
     expect(allContent).not.toContain('guest /')
   })
 
   it('关键格式与 OCR 口径与解析器一致', () => {
-    for (const token of ['PDF', 'Word', '.docx', '.xlsx', 'Markdown', 'CSV', 'OCR']) {
+    for (const token of ['PDF', 'Word', '.docx', '.xlsx', 'PowerPoint', '.pptx', 'Markdown', 'CSV', 'OCR']) {
       expect(allContent, `缺少格式声明 ${token}`).toContain(token)
     }
-    expect(allContent).toContain('不支持 .ppt / .pptx')
+    expect(allContent).toContain('旧版 PowerPoint（.ppt）不受支持')
     expect(allContent).toContain('只做 OCR')
   })
 

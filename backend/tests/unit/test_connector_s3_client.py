@@ -292,9 +292,11 @@ def test_doc_key_filter_and_etag_normalization():
         "g.json",
         "docs/report.PDF",
         "docs/spec.docx",
+        "a.xlsx",
+        "docs/slides.PPTX",
     ):
         assert is_s3_doc_key(key)
-    # .pptx/.xlsx 等其它二进制仍不同步；目录占位与不安全键继续拒绝。
+    # 旧版二进制 .doc/.xls 与其它非白名单扩展名仍不同步；目录占位与不安全键继续拒绝。
     for key in (
         "docs/",
         ".md",
@@ -302,8 +304,8 @@ def test_doc_key_filter_and_etag_normalization():
         "a" * 1100,
         "a\x00.md",
         None,
-        "a.pptx",
-        "a.xlsx",
+        "a.doc",
+        "a.xls",
         "a.exe",
         "a.pdf/",
     ):
@@ -311,13 +313,24 @@ def test_doc_key_filter_and_etag_normalization():
 
     assert is_s3_binary_key("docs/report.PDF")
     assert is_s3_binary_key("docs/spec.DOCX")
+    assert is_s3_binary_key("docs/data.XLSX")
+    assert is_s3_binary_key("docs/slides.PPTX")
     assert not is_s3_binary_key("a.md")
     assert not is_s3_binary_key(".pdf")
-    assert not is_s3_binary_key("a.pptx")
+    assert not is_s3_binary_key("a.doc")
+    assert not is_s3_binary_key("a.xls")
     assert s3_binary_mime_type("a.pdf") == "application/pdf"
     assert (
         s3_binary_mime_type("a.docx")
         == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    assert (
+        s3_binary_mime_type("a.xlsx")
+        == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    assert (
+        s3_binary_mime_type("a.pptx")
+        == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
     )
     assert s3_binary_mime_type("a.md") is None
 
@@ -441,14 +454,16 @@ async def test_list_objects_filters_sorts_and_passes_credentials():
     objects = await _list(client)
     assert [obj.key for obj in objects] == [
         "docs/a.md",
+        "docs/data.xlsx",
         "docs/report.pdf",
+        "docs/slides.pptx",
         "docs/sub/b.HTML",
         "docs/z.txt",
     ]
     assert objects[0].etag == "e-a"
-    assert objects[1].etag == "e-pdf"
-    assert objects[2].etag == "e-b"
-    assert objects[3].last_modified == modified.isoformat()
+    assert objects[2].etag == "e-pdf"
+    assert objects[4].etag == "e-b"
+    assert objects[5].last_modified == modified.isoformat()
     assert minio.list_calls == [{"bucket": "docs-bucket", "prefix": "docs/", "recursive": True}]
     assert captured["access_key"] == ACCESS
     assert captured["secret_key"] == SECRET
@@ -469,7 +484,7 @@ async def test_list_objects_cap_fails_instead_of_truncating():
 
 @pytest.mark.asyncio
 async def test_list_objects_empty_fails():
-    client, _ = _client(FakeMinio([FakeObject("docs/slides.pptx")]))
+    client, _ = _client(FakeMinio([FakeObject("docs/legacy.doc")]))
     with pytest.raises(ConnectorFetchError) as exc:
         await _list(client)
     assert exc.value.code == "s3_empty"
@@ -581,6 +596,34 @@ async def test_get_object_binary_returns_original_bytes_without_decoding():
     docx = FakeMinio(contents={"docs/spec.DOCX": DOCX_BYTES})
     client, _ = _client(docx, max_file_bytes=5, max_binary_bytes=len(DOCX_BYTES))
     assert (await _get(client, "docs/spec.DOCX")).raw == DOCX_BYTES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "mime"),
+    [
+        (
+            "docs/data.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+        (
+            "docs/slides.pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ),
+    ],
+)
+async def test_get_object_ooxml_office_returns_original_bytes(key, mime):
+    """批次三十六：XLSX/PPTX 与 PDF/DOCX 同一条原字节路径（绝不 UTF-8 解码）。"""
+    payload = b"PK\x03\x04\x14\x00\xff\xfe" + key.encode() * 2
+    minio = FakeMinio(contents={key: payload})
+    client, _ = _client(minio, max_file_bytes=5, max_binary_bytes=len(payload))
+    content = await _get(client, key)
+    assert content.text is None
+    assert content.raw == payload
+    assert content.byte_length == len(payload)
+    assert s3_binary_mime_type(key) == mime
+    assert minio.responses[0].closed is True
+    assert minio.responses[0].released is True
 
 
 @pytest.mark.asyncio
