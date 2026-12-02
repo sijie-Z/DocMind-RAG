@@ -353,3 +353,15 @@ class TestChatParseUploadLegacyFormats:
             await chat_ep.chat_parse_upload(file=upload, db=_fake_db(), current_user=MagicMock())
         assert exc.value.status_code == 400
         assert "另存为" in exc.value.message
+
+
+class TestUploadDocumentTypeMapping:
+    """批次三十六：/documents/upload 的扩展名 → DocumentType 映射覆盖 Office 全格式。"""
+
+    def test_office_extensions_map_consistently(self):
+        from app.api.v1.endpoints.documents import get_document_type
+        from app.models.document import DocumentType
+
+        assert get_document_type("report.docx") is DocumentType.WORD
+        assert get_document_type("book.xlsx") is DocumentType.EXCEL
+        assert get_document_type("deck.pptx") is DocumentType.PPT

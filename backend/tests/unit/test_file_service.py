@@ -8,6 +8,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.exceptions import ValidationError
+from app.models.document import DocumentType
 from app.services.file_service import _ALLOWED_MIME_TYPES, FileUploadService
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -42,6 +43,9 @@ class TestValidateFile:
     def test_valid_docx(self, svc):
         svc._validate_file("report.docx", 1024)
 
+    def test_valid_pptx(self, svc):
+        svc._validate_file("slides.pptx", 1024)
+
     def test_valid_txt(self, svc):
         svc._validate_file("notes.txt", 1024)
 
@@ -72,6 +76,26 @@ class TestValidateFile:
         assert ".xls" not in svc.allowed_extensions
         assert ".docx" in svc.allowed_extensions
         assert ".xlsx" in svc.allowed_extensions
+        assert ".pptx" in svc.allowed_extensions
+
+
+class TestDocumentTypeMapping:
+    """批次三十六：上传路径的扩展名 → DocumentType / MIME 与解析能力一致。"""
+
+    def test_office_extension_type_mapping(self, svc):
+        assert svc._get_document_type(".docx") is DocumentType.WORD
+        assert svc._get_document_type(".xlsx") is DocumentType.EXCEL
+        assert svc._get_document_type(".pptx") is DocumentType.PPT
+
+    def test_office_extension_content_type_mapping(self, svc):
+        assert (
+            svc._get_content_type(".xlsx")
+            == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+        assert (
+            svc._get_content_type(".pptx")
+            == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        )
 
     def test_avatar_valid(self, svc):
         svc._validate_file("avatar.jpg", 1024, is_avatar=True)
@@ -159,6 +183,20 @@ class TestAllowedMimeTypes:
             ".docx"
             in _ALLOWED_MIME_TYPES[
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            ]
+        )
+
+    def test_xlsx_pptx_mime(self):
+        assert (
+            ".xlsx"
+            in _ALLOWED_MIME_TYPES[
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ]
+        )
+        assert (
+            ".pptx"
+            in _ALLOWED_MIME_TYPES[
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
             ]
         )
 
