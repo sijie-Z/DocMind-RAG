@@ -94,12 +94,11 @@ jobs:
         env:
           MINIO_ROOT_USER: docmind-test-access
           MINIO_ROOT_PASSWORD: docmind-test-secret-32chars
-        # 同 ci-fast.yml：镜像以非 root 运行且 /data 为空 VOLUME（root 所有），
-        # 改用 world-writable 的 /tmp/data。
-        command: "server /tmp/data --console-address :9001"
+        # 同 ci-fast.yml：默认 `server /data`；CI 测试容器以 root 运行以写空卷。
         ports:
           - 9000:9000
         options: >-
+          --user root
           --health-cmd="wget -q -O - http://127.0.0.1:9000/minio/health/live"
           --health-interval=10s
           --health-timeout=5s

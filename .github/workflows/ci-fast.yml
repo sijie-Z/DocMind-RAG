@@ -309,13 +309,14 @@ jobs:
           # 应用侧用 MINIO_* 连接，服务侧用 MINIO_ROOT_* 创建根凭据。
           MINIO_ROOT_USER: docmind-test-access
           MINIO_ROOT_PASSWORD: docmind-test-secret-32chars
-        # 该镜像以非 root 用户（minio）运行，且镜像内没有 /data 目录：
-        # Docker 为声明的 VOLUME /data 创建的空匿名卷属 root，minio 用户不可写。
-        # 改用 world-writable 的 /tmp/data，避免 CI 测试容器以 root 运行。
-        command: "server /tmp/data --console-address :9001"
+        # 镜像默认命令是 `server /data`（/data 为声明的 VOLUME），但镜像以
+        # 非 root 用户 minio 运行、镜像内又无 /data 目录：Docker 创建的空匿名卷
+        # 属 root，minio 用户不可写。CI 测试容器以 root 运行（临时、无生产凭据），
+        # 保持默认的 `server /data`，数据不持久化。
         ports:
           - 9000:9000
         options: >-
+          --user root
           --health-cmd="wget -q -O - http://127.0.0.1:9000/minio/health/live"
           --health-interval=10s
           --health-timeout=5s
