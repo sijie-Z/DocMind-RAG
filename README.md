@@ -285,9 +285,13 @@ DocMind/
 | 示例数据 | `/demo` | 演示文档与数据填充 |
 
 **连接器测试边界**：URL/Sitemap/GitHub/Notion/S3 连接器的自动化测试用 fake
-uploader/processor、fake 响应与注入客户端、SQLite/MySQL 行验证同步链路；CI 不提供
-MinIO/Kafka 服务，因此**未执行真实 MinIO/Kafka E2E**（对象存储/消息队列故障路径
-由测试替身覆盖）。
+uploader/processor、fake 响应与注入客户端、SQLite/MySQL 行验证同步链路。CI 的
+integration job 自批次三十三起提供**真实 MinIO 与 Kafka 服务**：MinIO 存储
+put/get/stat/presign/remove 往返、S3 连接器真实同步（首次/ETag 未变不重下/单对象
+变化只重抓/删除标记 `not_in_s3` 且保留文档）与 Kafka producer→consumer 往返均为
+真实 E2E（`RUN_INTEGRATION=1` 且服务可达；CI 的 `REQUIRE_MINIO_KAFKA=1` 哨兵确保
+不会静默 skip）。**仍未 E2E**：Kafka → worker 文档解析/分块/嵌入 → ES 的完整处理
+链，以及 MinIO 多部件上传/大文件/权限策略；这些仍由单元/接口测试替身覆盖。
 
 **Sitemap 连接器已知边界**：仅支持 `urlset` / `sitemapindex`（命名空间不敏感；
 index 嵌套深度 ≤2、单次文件数 ≤`CONNECTOR_SITEMAP_MAX_FILES`、页面数

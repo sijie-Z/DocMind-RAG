@@ -117,7 +117,7 @@ frontend/src/
 
 ## 8. 已知边界 / 残余风险
 
-- 无真实 MinIO/Kafka E2E；CI integration 有 MySQL/Redis/ES，但没有 MinIO/Kafka。
+- 真实 MinIO/Kafka E2E 已覆盖（批次三十三）：MinIO 存储往返（put/get/stat/presign/remove + bucket 懒创建）、S3 连接器真实同步（首次/ETag 未变不重下/单对象变化只重抓/删除标记 `not_in_s3` 且保留文档）、Kafka producer→consumer 往返；CI integration 与 nightly 均带 MinIO+Kafka service，`REQUIRE_MINIO_KAFKA=1` 哨兵防止静默 skip。仍未 E2E：Kafka → worker 文档处理链（解析/分块/嵌入/ES）与 MinIO 多部件/权限策略。
 - sitemap 支持 `.xml.gz`（有界 gzip：wire 10MB、解压后 20MB、仅单 member；wire 超限 `too_large`，解压超限 `sitemap_too_large`）；索引嵌套 >1 层失败；裁剪不删除文档（只标记下线）。
 - SCIM：Groups 角色映射依赖 SSO `group_role_mapping`；无映射只同步成员不改角色；真实 MySQL RR 并发/死锁只在 SQL 顺序测试与编译守卫层面验证。
 - 连接器告警：通知服务 1 分钟同 title 去重会让审计计数略高；全部发送失败时冷却已消费；fan-out 在同步锁释放前执行。

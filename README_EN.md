@@ -287,9 +287,16 @@ DocMind/
 
 **Connector test boundary**: URL/sitemap/GitHub/Notion/S3 connector automation
 validates the sync path with a fake uploader/processor, fake responses, injected
-clients and SQLite/MySQL rows; CI provides no MinIO/Kafka services, so **no real
-MinIO/Kafka E2E is executed** (storage/queue failure paths are covered by test
-doubles).
+clients and SQLite/MySQL rows. Since batch 33 the CI integration job provides
+**real MinIO and Kafka services**: MinIO storage put/get/stat/presign/remove
+round-trips, real S3 connector sync (first sync / unchanged ETag with no
+re-download / only the changed object re-fetched / deleted object marked
+`not_in_s3` while its document is kept) and a Kafka producer→consumer round-trip
+are real E2E tests (`RUN_INTEGRATION=1` plus reachable services; the CI
+`REQUIRE_MINIO_KAFKA=1` sentinel fails instead of silently skipping). **Still not
+E2E**: the full Kafka → worker parse/chunk/embed → ES processing chain, and
+MinIO multipart upload/large-file/policy behaviour; those remain covered by
+unit/API test doubles.
 
 **Sitemap connector known boundaries**: only `urlset` / `sitemapindex` are
 supported (namespace-insensitive; index nesting depth ≤2, files per discovery
