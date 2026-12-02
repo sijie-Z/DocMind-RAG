@@ -1181,7 +1181,7 @@ export default {
     typeValues: { url: 'URL list', sitemap: 'Sitemap', github: 'GitHub', notion: 'Notion', s3: 'S3/MinIO' },
     sitemapUrl: 'Sitemap URL',
     sitemapUrlPlaceholder: 'https://example.com/sitemap.xml',
-    sitemapHint: 'Discovers site pages on each sync: up to {pages} pages and {files} sitemap files per run; .xml.gz is not supported',
+    sitemapHint: 'Discovers site pages on each sync: up to {pages} pages and {files} sitemap files per run; .xml.gz is supported (decompressed limit {mb} MB)',
     sitemapInvalid: 'Sitemap URL must be an http/https URL',
     githubRepo: 'GitHub repository',
     githubRepoPlaceholder: 'owner/name, for example docmind/docs',

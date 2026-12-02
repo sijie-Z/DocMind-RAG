@@ -1188,7 +1188,7 @@ export default {
     typeValues: { url: 'URL 列表', sitemap: 'Sitemap', github: 'GitHub', notion: 'Notion', s3: 'S3/MinIO' },
     sitemapUrl: 'Sitemap 地址',
     sitemapUrlPlaceholder: 'https://example.com/sitemap.xml',
-    sitemapHint: '同步时自动发现站点页面：单次最多 {pages} 个页面、{files} 个 sitemap 文件；不支持 .xml.gz',
+    sitemapHint: '同步时自动发现站点页面：单次最多 {pages} 个页面、{files} 个 sitemap 文件；支持 .xml.gz（解压后上限 {mb} MB）',
     sitemapInvalid: 'Sitemap 地址必须是 http/https URL',
     githubRepo: 'GitHub 仓库',
     githubRepoPlaceholder: 'owner/name，例如 docmind/docs',

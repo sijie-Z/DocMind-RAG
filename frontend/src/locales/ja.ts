@@ -1190,7 +1190,7 @@ export default {
     typeValues: { url: 'URL リスト', sitemap: 'Sitemap', github: 'GitHub', notion: 'Notion', s3: 'S3/MinIO' },
     sitemapUrl: 'Sitemap URL',
     sitemapUrlPlaceholder: 'https://example.com/sitemap.xml',
-    sitemapHint: '同期時にサイトのページを自動検出します（1 回あたり最大 {pages} ページ、{files} 個の sitemap ファイル）。.xml.gz は未対応',
+    sitemapHint: '同期時にサイトのページを自動検出します（1 回あたり最大 {pages} ページ、{files} 個の sitemap ファイル）。.xml.gz 対応（解凍後上限 {mb} MB）',
     sitemapInvalid: 'Sitemap URL は http/https の URL である必要があります',
     githubRepo: 'GitHub リポジトリ',
     githubRepoPlaceholder: 'owner/name（例：docmind/docs）',

@@ -11,7 +11,10 @@
   校验（防 302→169.254.169.254）；
 - **流式读取 + 字节上限**：超过上限立即中止，不把超大响应读进内存；
 - **Content-Type 白名单**：仅 text/html、text/plain、application/xhtml+xml；
-- **超时/证书**：httpx 默认证书校验开启，统一超时上限。
+- **超时/证书**：httpx 默认证书校验开启，统一超时上限；
+- **sitemap gzip（批次三十二）**：仅 ``fetch_raw`` 路径支持 ``.xml.gz``/gzip
+  响应；使用有界流式解压（wire 与解压后字节分别设上限），非 gzip magic 的
+  octet-stream 与损坏 gzip 一律有界失败，页面抓取路径不受影响。
 
 可测性：``resolver`` 与 ``transport`` 可注入（生产默认 ``socket.getaddrinfo``
 与真实网络）；测试无需出站。
@@ -24,7 +27,8 @@ import hashlib
 import ipaddress
 import re
 import socket
-from dataclasses import dataclass
+import zlib
+from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Protocol, TypeVar
 from urllib.parse import urljoin, urlsplit
 
@@ -61,6 +65,14 @@ ALLOWED_CONTENT_TYPES = frozenset({"text/html", "text/plain", "application/xhtml
 # 伪装成 XML 也不得被当成 sitemap 解析。text/plain 覆盖部分服务器用纯文本
 # 提供 sitemap 的情况。
 SITEMAP_CONTENT_TYPES = frozenset({"application/xml", "text/xml", "text/plain"})
+# sitemap gzip 支持（批次三十二）：URL 路径以 .xml.gz/.gz 结尾，或 Content-Type
+# 属于本集合**且**响应体以 gzip magic（1f 8b）开头时按 gzip 处理。
+# octet-stream 必须同时通过 magic 校验才放行——绝不能把任意二进制流当 sitemap。
+SITEMAP_GZIP_CONTENT_TYPES = frozenset(
+    {"application/gzip", "application/x-gzip", "application/octet-stream"}
+)
+SITEMAP_RAW_CONTENT_TYPES = SITEMAP_CONTENT_TYPES | SITEMAP_GZIP_CONTENT_TYPES
+GZIP_MAGIC = b"\x1f\x8b"
 SITEMAP_ACCEPT = "application/xml,text/xml,text/plain;q=0.9"
 PAGE_ACCEPT = "text/html,application/xhtml+xml,text/plain;q=0.9"
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
@@ -118,7 +130,12 @@ class FetchResult:
 
 @dataclass(frozen=True)
 class RawFetchResult:
-    """原始字节抓取结果（批次二十三）：与 ``FetchResult`` 共用同一条请求循环。"""
+    """原始字节抓取结果（批次二十三）：与 ``FetchResult`` 共用同一条请求循环。
+
+    批次三十二：``fetch_raw`` 对 gzip sitemap 返回**解压后**的 ``body``（受
+    ``CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES`` 约束），``content_type`` 仍
+    保留响应头原值；``not_modified`` 为真时 ``body`` 为空。
+    """
 
     final_url: str
     status_code: int
@@ -136,8 +153,9 @@ class RawFetcher(Protocol):
         self,
         raw_url: str,
         *,
-        allowed_content_types: frozenset[str] = SITEMAP_CONTENT_TYPES,
+        allowed_content_types: frozenset[str] = SITEMAP_RAW_CONTENT_TYPES,
         max_bytes: int | None = None,
+        max_decompressed_bytes: int | None = None,
         accept: str = SITEMAP_ACCEPT,
     ) -> RawFetchResult: ...
 
@@ -360,6 +378,71 @@ def extract_text(raw: bytes, *, content_type: str) -> tuple[str, str | None]:
     return text, title or None
 
 
+def _content_media_type(content_type: str | None) -> str:
+    return (content_type or "").split(";")[0].strip().lower()
+
+
+def _default_max_decompressed_bytes() -> int:
+    """gzip 解压上限：调用时读取配置（便于测试 monkeypatch）。"""
+    from app.core.config import settings
+
+    return max(1, int(settings.CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES))
+
+
+def _has_gzip_url_suffix(url: str) -> bool:
+    """URL 路径是否以 ``.gz`` 结尾（覆盖 ``.xml.gz``；大小写不敏感）。"""
+    try:
+        return urlsplit(url).path.lower().endswith(".gz")
+    except ValueError:
+        return False
+
+
+def decompress_gzip_bounded(raw: bytes, *, max_bytes: int) -> bytes:
+    """有界 gzip 解压：边解压边计数，超过 ``max_bytes`` 立即失败。
+
+    只使用 ``zlib.decompressobj(16 + zlib.MAX_WBITS)`` 逐块解压（绝不对无界
+    数据调用 ``gzip.decompress``）：每次最多请求剩余额度 + 1 字节，因此解压
+    输出峰值内存受 ``max_bytes`` 约束，压缩炸弹（小 wire 大解压）在超限的第一个
+    字节即被拒绝。只接受单个 gzip member——串联 member 会让“小 wire、多次
+    member”反复复制剩余输入，形成另一种放大；尾随零填充可容忍。截断/格式错误/
+    多余尾随数据统一映射为 ``sitemap_gzip_invalid``。
+    """
+    limit = max(1, int(max_bytes))
+    if not raw:
+        raise ConnectorFetchError("sitemap_gzip_invalid", "gzip 响应体为空")
+    output = bytearray()
+    pending = raw
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        while pending:
+            chunk = decompressor.decompress(pending, limit + 1 - len(output))
+            output.extend(chunk)
+            if len(output) > limit:
+                raise ConnectorFetchError(
+                    "sitemap_too_large",
+                    f"sitemap 解压后超过大小上限 {limit} 字节",
+                )
+            pending = decompressor.unconsumed_tail
+        # 输入耗尽后继续在同样额度内榨干内部缓冲（不得无限读取）。
+        while True:
+            chunk = decompressor.decompress(b"", limit + 1 - len(output))
+            output.extend(chunk)
+            if len(output) > limit:
+                raise ConnectorFetchError(
+                    "sitemap_too_large",
+                    f"sitemap 解压后超过大小上限 {limit} 字节",
+                )
+            if not chunk:
+                break
+        if not decompressor.eof:
+            raise ConnectorFetchError("sitemap_gzip_invalid", "gzip 数据不完整")
+        if decompressor.unused_data.strip(b"\x00"):
+            raise ConnectorFetchError("sitemap_gzip_invalid", "gzip 含多余尾随数据")
+    except zlib.error as exc:
+        raise ConnectorFetchError("sitemap_gzip_invalid", "gzip 数据格式错误") from exc
+    return bytes(output)
+
+
 class ConnectorFetcher:
     """生产抓取器；``resolver``/``transport`` 可注入用于测试。"""
 
@@ -452,14 +535,22 @@ class ConnectorFetcher:
         self,
         raw_url: str,
         *,
-        allowed_content_types: frozenset[str] = SITEMAP_CONTENT_TYPES,
+        allowed_content_types: frozenset[str] = SITEMAP_RAW_CONTENT_TYPES,
         max_bytes: int | None = None,
+        max_decompressed_bytes: int | None = None,
         accept: str = SITEMAP_ACCEPT,
     ) -> RawFetchResult:
         """抓取原始响应字节（批次二十三 sitemap 用）。
 
         与 ``fetch`` 共享同一条请求循环（DNS 全解析校验、IP 固定、逐跳重定向、
         总超时、流式大小上限），仅 Content-Type 白名单与字节上限不同。
+
+        批次三十二：sitemap 路径支持 gzip。URL 以 ``.gz`` 结尾，或 Content-Type
+        为 gzip/octet-stream 且响应体以 gzip magic 开头时，按 gzip 有界解压；
+        解压后字节受 ``CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES`` 约束
+        （``max_decompressed_bytes`` 可显式覆盖）。wire（压缩后）字节仍受
+        ``max_bytes`` 约束。非 gzip magic 的 octet-stream 仍以 ``content_type``
+        错误拒绝；损坏/截断 gzip → ``sitemap_gzip_invalid``。
         """
         limit = self._max_bytes if max_bytes is None else max(1, int(max_bytes))
         result = await self._guarded(
@@ -471,13 +562,37 @@ class ConnectorFetcher:
                 allowed_content_types=allowed_content_types,
                 max_bytes=limit,
                 content_type_error=(
-                    "Content-Type 不在 sitemap 白名单（application/xml、text/xml、text/plain）"
+                    "Content-Type 不在 sitemap 白名单（application/xml、text/xml、"
+                    "text/plain；gzip 需 application/gzip、application/x-gzip 或 "
+                    "application/octet-stream 且带 gzip magic）"
                 ),
             )
         )
         if result.not_modified:
             # sitemap 发现从不发条件请求；304 说明目标行为异常，按有界失败处理。
             raise ConnectorFetchError("unexpected_304", "sitemap 请求在无条件 GET 下返回 304")
+
+        media_type = _content_media_type(result.content_type)
+        typed_gzip = media_type in SITEMAP_GZIP_CONTENT_TYPES
+        if typed_gzip and not result.body.startswith(GZIP_MAGIC):
+            # 声称 gzip/octet-stream 但没有 magic：按既有 content_type 错误拒绝，
+            # 绝不放行任意二进制流（对 .gz URL 同样先做此判定，错误码稳定）。
+            raise ConnectorFetchError(
+                "content_type",
+                "Content-Type 声称 gzip/octet-stream 但响应体缺少 gzip magic",
+                status_code=200,
+            )
+        if _has_gzip_url_suffix(result.final_url) or typed_gzip:
+            decompressed_limit = (
+                max(1, int(max_decompressed_bytes))
+                if max_decompressed_bytes is not None
+                else _default_max_decompressed_bytes()
+            )
+            # 解压是 CPU 工作：放到工作线程，避免大 sitemap 阻塞事件循环。
+            decompressed = await asyncio.to_thread(
+                decompress_gzip_bounded, result.body, max_bytes=decompressed_limit
+            )
+            return replace(result, body=decompressed)
         return result
 
     async def _fetch_page_impl(
@@ -659,8 +774,9 @@ def build_default_fetcher(*, max_bytes: int | None = None) -> ConnectorFetcher:
 def build_default_sitemap_fetcher() -> ConnectorFetcher:
     """sitemap 专用抓取器：SSRF/超时/重定向实现与 ``fetch`` 完全相同。
 
-    唯一差异是响应体上限使用 ``CONNECTOR_SITEMAP_MAX_BYTES``（默认 10MB），
-    避免大型 sitemap 被页面级 2MB 上限误拒。
+    差异：响应体 wire 上限使用 ``CONNECTOR_SITEMAP_MAX_BYTES``（默认 10MB），
+    避免大型 sitemap 被页面级 2MB 上限误拒；gzip 解压后的字节上限在
+    ``fetch_raw`` 调用时读取 ``CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES``。
     """
     from app.core.config import settings
 
@@ -672,12 +788,16 @@ __all__ = [
     "ConnectorFetcher",
     "ConnectorFetchError",
     "FetchResult",
+    "GZIP_MAGIC",
     "ParsedConnectorUrl",
     "RawFetchResult",
     "RawFetcher",
     "SITEMAP_CONTENT_TYPES",
+    "SITEMAP_GZIP_CONTENT_TYPES",
+    "SITEMAP_RAW_CONTENT_TYPES",
     "build_default_fetcher",
     "build_default_sitemap_fetcher",
+    "decompress_gzip_bounded",
     "extract_text",
     "parse_connector_url",
 ]

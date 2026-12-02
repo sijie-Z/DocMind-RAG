@@ -192,6 +192,8 @@ describe('ConnectorView · 创建 sitemap 数据源', () => {
     expect(wrapper.find('textarea').exists()).toBe(false)
     expect(wrapper.find('input[placeholder="https://example.com/sitemap.xml"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('单次最多 200 个页面')
+    expect(wrapper.text()).toContain('支持 .xml.gz')
+    expect(wrapper.text()).toContain('解压后上限 20 MB')
     wrapper.unmount()
   })
 

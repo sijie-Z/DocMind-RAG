@@ -311,7 +311,12 @@ class BaseAppSettings(BaseSettings):
     CONNECTOR_SITEMAP_MAX_FILES: int = 5
     # sitemap 原始响应体字节上限（仅 sitemap 抓取使用；页面抓取仍用
     # CONNECTOR_MAX_BYTES）。大型企业 sitemap 可达数 MB，2MB 页面上限会误拒。
+    # 对 ``.xml.gz`` 指**线上（压缩后）**字节：wire 上限与解压上限分别设防。
     CONNECTOR_SITEMAP_MAX_BYTES: int = 10_000_000
+    # sitemap gzip 解压后的字节上限（批次三十二）：仅对 `.xml.gz`/gzip 响应生效，
+    # 边解压边计数，超过即 ``sitemap_too_large`` 失败——小 wire、大解压的压缩炸弹
+    # 必须在有界内存内被拒绝，绝不把整个解压结果读进内存。
+    CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES: int = 20_000_000
     # sitemap 单个文件的 XML 元素数上限（按原始字节 ``b"<"`` 计数，O(n) 预扫描）。
     # 元素放大攻击可把小响应变成数百万节点/数百 MB 内存，必须在 defusedxml
     # 建树前失败。超过即整次发现失败（sitemap_too_many_elements），不裁剪。
