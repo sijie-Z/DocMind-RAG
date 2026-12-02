@@ -46,6 +46,17 @@ _TABLE_ACCURATE_SETTINGS: dict[str, Any] = {
     "edge_min_length": 3,
 }
 
+# ── PPTX 文本抽取（python-pptx；只取文本框/表格，图片与媒体跳过）────────
+# 有界：group shape 递归深度、metadata 中的逐页明细、跳过计数器全部有上限，
+# 恶意/异常文件不能通过这些维度把内存或栈打爆。
+_PPTX_MAX_GROUP_DEPTH = 5
+_PPTX_MAX_SLIDES_IN_METADATA = 200
+_PPTX_MAX_SKIP_COUNTER = 9999
+_PPTX_MAX_ERROR_CHARS = 300
+
+# 按解码顺序（shape tree）拼接同一页内的多个文本块；页与页之间空行分隔。
+_PPTX_SLIDE_HEADER = "【幻灯片 {number}】"
+
 
 def normalize_parse_profile(value: Any) -> ParseProfile:
     """把上传入口的可选档位收敛为受限枚举；非法值显式拒绝（不静默跑错档）。
@@ -120,6 +131,7 @@ class DocumentParser:
             ".pdf": self._parse_pdf,
             ".docx": self._parse_docx,
             ".xlsx": self._parse_excel,
+            ".pptx": self._parse_pptx,
             ".txt": self._parse_txt,
             ".md": self._parse_txt,
             ".csv": self._parse_txt,
@@ -609,6 +621,153 @@ class DocumentParser:
 
         except Exception as e:
             raise Exception(f"Excel文件解析失败: {str(e)}")
+
+    # ── PPTX（python-pptx）────────────────────────────────────────────
+    @staticmethod
+    def _pptx_bump(counter: dict[str, int], name: str) -> None:
+        """有界计数：恶意文件里媒体/异常 shape 再多也只记到上限。"""
+        counter[name] = min(counter.get(name, 0) + 1, _PPTX_MAX_SKIP_COUNTER)
+
+    def _pptx_shape_texts(
+        self,
+        shape: Any,
+        depth: int,
+        counters: dict[str, int],
+    ) -> list[str]:
+        """递归抽取单个 shape 的文本；图片/媒体/其它无文本 shape 只计数跳过。
+
+        - group shape：深度受限递归（超过上限整棵子树跳过并计数）；
+        - 表格（GraphicFrame.has_table）：按行 ``cell | cell`` 拼接单元格文本；
+        - 文本框/占位符：``text_frame.text``；
+        - 图片、媒体（视频/音频）、图表、连接线等：不产出文本，计入有界计数器。
+        """
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+        shape_type = getattr(shape, "shape_type", None)
+        if shape_type == MSO_SHAPE_TYPE.GROUP:
+            if depth >= _PPTX_MAX_GROUP_DEPTH:
+                self._pptx_bump(counters, "skipped_group_depth")
+                return []
+            texts: list[str] = []
+            for child in shape.shapes:
+                texts.extend(self._pptx_shape_texts(child, depth + 1, counters))
+            return texts
+
+        if getattr(shape, "has_table", False):
+            table_lines: list[str] = []
+            for row in shape.table.rows:
+                cells = [cell.text.strip() for cell in row.cells]
+                if any(cells):
+                    table_lines.append(" | ".join(cells))
+            if table_lines:
+                self._pptx_bump(counters, "tables")
+                return ["\n".join(table_lines)]
+            return []
+
+        if shape_type in (
+            MSO_SHAPE_TYPE.PICTURE,
+            MSO_SHAPE_TYPE.LINKED_PICTURE,
+            MSO_SHAPE_TYPE.MEDIA,
+            MSO_SHAPE_TYPE.WEB_VIDEO,
+        ):
+            self._pptx_bump(counters, "skipped_media")
+            return []
+
+        if getattr(shape, "has_text_frame", False):
+            text = shape.text_frame.text.strip()
+            if text:
+                return [text]
+            return []
+
+        # 图表/连接线/组合外框等无文本 shape：留计数，便于识别“只有图形”的页。
+        self._pptx_bump(counters, "skipped_other_shapes")
+        return []
+
+    async def _parse_pptx(self, file_path: str) -> dict[str, Any]:
+        """解析 PowerPoint (.pptx)：逐页抽取文本框与表格文本。
+
+        范围边界：只取幻灯片正文（含 group shape 内的文本与表格单元格）；
+        图片/视频/音频（需 OCR/媒体处理）、演讲者备注页、动画均不在本解析器
+        内。空正文与 ``_parse_excel`` 一致：返回空 ``content``（由上层按既有
+        空文档语义处理），不伪造文本。损坏/加密/非 OOXML 文件统一包装成有界
+        ``PPTX解析失败`` 异常，绝不泄漏原始异常类型或超长正文。
+        """
+        try:
+            # 先做 OOXML 包级预检：python-pptx 对损坏包会抛 PackageNotFoundError，
+            # 预先判断能给调用方更可操作的错误；加密的 PPTX 是 OLE 容器（非 zip）。
+            if not zipfile.is_zipfile(file_path):
+                raise ValueError("不是有效的 PPTX（OOXML zip），可能已损坏、加密或是旧版 .ppt")
+            with zipfile.ZipFile(file_path) as zf:
+                names = set(zf.namelist())
+            if "ppt/presentation.xml" not in names:
+                raise ValueError("不是有效的 PPTX（缺少 ppt/presentation.xml）")
+
+            try:
+                from pptx import Presentation
+            except ImportError as exc:  # 依赖缺失与文件损坏区分开，便于运维定位
+                raise RuntimeError("PPTX 解析依赖 python-pptx 未安装") from exc
+
+            presentation = Presentation(file_path)
+            counters: dict[str, int] = {
+                "tables": 0,
+                "skipped_media": 0,
+                "skipped_group_depth": 0,
+                "skipped_other_shapes": 0,
+            }
+            slide_infos: list[dict[str, Any]] = []
+            text_parts: list[str] = []
+            slide_count = 0
+            text_slide_count = 0
+
+            for slide_number, slide in enumerate(presentation.slides, 1):
+                slide_count = slide_number
+                before = dict(counters)
+                slide_texts: list[str] = []
+                for shape in slide.shapes:
+                    slide_texts.extend(self._pptx_shape_texts(shape, 0, counters))
+                slide_text = "\n".join(part for part in slide_texts if part.strip())
+                if slide_text.strip():
+                    text_parts.append(
+                        f"{_PPTX_SLIDE_HEADER.format(number=slide_number)}\n{slide_text}"
+                    )
+                    text_slide_count += 1
+                if len(slide_infos) < _PPTX_MAX_SLIDES_IN_METADATA:
+                    slide_infos.append(
+                        {
+                            "slide_number": slide_number,
+                            "text_length": len(slide_text),
+                            "tables_found": counters["tables"] - before["tables"],
+                            "media_skipped": counters["skipped_media"] - before["skipped_media"],
+                        }
+                    )
+
+            text_content = "\n\n".join(text_parts)
+            metadata: dict[str, Any] = {
+                "parser": "python-pptx",
+                "slide_count": slide_count,
+                "text_slide_count": text_slide_count,
+                "tables_count": counters["tables"],
+                "skipped_media_count": counters["skipped_media"],
+                "skipped_group_depth_count": counters["skipped_group_depth"],
+                "skipped_other_shape_count": counters["skipped_other_shapes"],
+                "slides": slide_infos,
+            }
+            if slide_count > _PPTX_MAX_SLIDES_IN_METADATA:
+                # 逐页明细有界截断，但页数总量仍如实记录。
+                metadata["slides_truncated"] = True
+
+            return {
+                "content": text_content.strip(),
+                "content_length": len(text_content),
+                "metadata": metadata,
+                "chunks": await self._create_contextual_chunks(text_content),
+            }
+
+        except Exception as e:
+            message = str(e).strip().replace("\n", " ") or type(e).__name__
+            message = message[:_PPTX_MAX_ERROR_CHARS]
+            logger.error(f"PPTX 解析失败: {message}")
+            raise Exception(f"PPTX解析失败: {message}") from e
 
     async def _parse_txt(self, file_path: str) -> dict[str, Any]:
         """解析文本文件"""

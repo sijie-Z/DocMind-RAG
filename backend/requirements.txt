@@ -78,6 +78,10 @@ pandas>=2.0.0
 numpy>=1.24.0
 Pillow>=12.3.0
 python-docx>=0.8.11
+# Office 演示文稿文本抽取（.pptx → 逐页文本框/表格文本；图片/媒体跳过）。
+# 纯 Python + lxml/Pillow（二者已在依赖内），无外部二进制；仅解析器按需 import，
+# 不参与服务启动路径。旧版二进制 .ppt 不支持。
+python-pptx>=0.6.23
 requests>=2.31.0
 tenacity>=8.2.0
 bcrypt>=4.0.1
