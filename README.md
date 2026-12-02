@@ -293,7 +293,15 @@ MinIO/Kafka 服务，因此**未执行真实 MinIO/Kafka E2E**（对象存储/�
 index 嵌套深度 ≤2、单次文件数 ≤`CONNECTOR_SITEMAP_MAX_FILES`、页面数
 ≤`CONNECTOR_SITEMAP_MAX_PAGES`、单文件 XML 元素数
 ≤`CONNECTOR_SITEMAP_MAX_ELEMENTS`（默认 50000，按字节预扫描，元素放大在建树前
-拒绝）；**不支持 `.xml.gz`**（压缩 sitemap 需先解压，不在本批范围）。发现失败
+拒绝）；**支持 `.xml.gz`（gzip）**：入口与 sitemap index 子文件均可压缩，URL 以
+`.gz` 结尾，或 Content-Type 为 `application/gzip`/`application/x-gzip`/
+`application/octet-stream` 且响应体带 gzip magic 时解压；压缩后（wire）字节仍受
+`CONNECTOR_SITEMAP_MAX_BYTES`（默认 10MB）约束，解压后字节受
+`CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES`（默认 20MB）约束，超限
+`sitemap_too_large`；损坏/截断 gzip 为 `sitemap_gzip_invalid`；无 gzip magic 的
+octet-stream 仍按 `content_type` 拒绝。解压结果与普通 XML 走同一套
+DOCTYPE/ENTITY/元素/页数/文件数上限。仅支持 gzip——brotli/zstd、zip 多文件与
+嵌套 index >2 不支持。发现失败
 （抓取/解析/为空/超上限）一律不改动既有条目；只有完全成功的发现才会把不在发现
 集中的条目标记为 `not_found` + `not_in_sitemap`，且**保留已生成的文档与增量游标**
 （文档删除需用户显式操作，URL 回归后可继续增量）。

@@ -291,6 +291,28 @@ clients and SQLite/MySQL rows; CI provides no MinIO/Kafka services, so **no real
 MinIO/Kafka E2E is executed** (storage/queue failure paths are covered by test
 doubles).
 
+**Sitemap connector known boundaries**: only `urlset` / `sitemapindex` are
+supported (namespace-insensitive; index nesting depth ≤2, files per discovery
+≤`CONNECTOR_SITEMAP_MAX_FILES`, pages ≤`CONNECTOR_SITEMAP_MAX_PAGES`, XML
+elements per file ≤`CONNECTOR_SITEMAP_MAX_ELEMENTS` (default 50000, byte
+pre-scan, element amplification rejected before tree building)). **`.xml.gz`
+(gzip) is supported**: both the entry file and sitemap-index children may be
+compressed; a response is decompressed when the URL path ends in `.gz`, or the
+Content-Type is `application/gzip`/`application/x-gzip`/`application/octet-stream`
+and the body starts with the gzip magic bytes. Compressed (wire) bytes remain
+capped by `CONNECTOR_SITEMAP_MAX_BYTES` (default 10MB) and decompressed bytes by
+`CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES` (default 20MB); exceeding the latter
+fails with `sitemap_too_large`, and corrupt/truncated gzip fails with
+`sitemap_gzip_invalid`. An `application/octet-stream` body without gzip magic is
+still rejected with the existing `content_type` error. Decompressed content goes
+through the same DOCTYPE/ENTITY/element/page/file caps as plain XML. Only gzip
+is supported: brotli/zstd, multi-file zip and nested indexes deeper than 2 are
+out of scope. Failed discovery (fetch/parse/empty/cap) never changes existing
+items; only a fully successful discovery marks items missing from the result as
+`not_found` + `not_in_sitemap` while keeping generated documents and incremental
+cursors (document deletion requires an explicit user action; URLs that return
+keep syncing incrementally).
+
 **GitHub repository connector (batch 28)**: `source_type=github` recursively
 discovers `.md/.mdx/.markdown/.txt/.rst` files for an `owner/name` repository and
 branch (default `main`), optionally filtered by up to 50 path prefixes. A single
