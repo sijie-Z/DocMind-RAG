@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import threading
 import time
 
@@ -22,6 +23,7 @@ from app.services.connector_fetch import (
     RawFetchResult,
     build_default_fetcher,
     build_default_sitemap_fetcher,
+    decompress_gzip_bounded,
 )
 from app.services.connector_sitemap import (
     MAX_SITEMAP_DEPTH,
@@ -504,6 +506,242 @@ async def test_fetch_raw_404_marked_not_found():
     assert exc.value.code == "http_404" and exc.value.not_found is True
 
 
+# ── 批次三十二：.xml.gz 有界解压 / 识别 / 解压后安全上限 ─────────────
+
+GZ_ENTRY = "https://example.com/sitemap.xml.gz"
+
+
+def _gz(data: bytes, level: int = 9) -> bytes:
+    return gzip.compress(data, level)
+
+
+def _gzip_fetcher(handler, *, max_bytes: int = 10_000_000, **kwargs) -> ConnectorFetcher:
+    return ConnectorFetcher(
+        resolver=_resolver_public,
+        transport=httpx.MockTransport(handler),
+        timeout_seconds=2,
+        max_bytes=max_bytes,
+        **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_discover_sitemap_urlset_from_xml_gz():
+    raw = _urlset("https://example.com/a", "https://example.com/b")
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "application/xml"}, content=_gz(raw)
+        )
+    )
+    result = await discover_sitemap(GZ_ENTRY, fetcher=fetcher)
+    assert result.urls == ["https://example.com/a", "https://example.com/b"]
+    assert result.sitemap_files == [GZ_ENTRY]
+
+
+@pytest.mark.asyncio
+async def test_discover_sitemap_index_expands_gz_child():
+    index_url = "https://example.com/sitemap.xml"
+    child = "https://example.com/child.xml.gz"
+    plain_index = _index(child)
+    gz_child = _gz(_urlset("https://example.com/a", "https://example.com/b"))
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200,
+            headers={"content-type": "application/xml"},
+            content=plain_index if str(request.url) == index_url else gz_child,
+        )
+    )
+    result = await discover_sitemap(index_url, fetcher=fetcher)
+    assert result.urls == ["https://example.com/a", "https://example.com/b"]
+    assert result.sitemap_files == [index_url, child]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content_type",
+    ["application/gzip", "application/x-gzip", "application/octet-stream"],
+)
+async def test_fetch_raw_detects_gzip_by_content_type_plus_magic(content_type):
+    plain = _urlset("https://example.com/x")
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": content_type}, content=_gz(plain)
+        )
+    )
+    result = await fetcher.fetch_raw("https://example.com/sitemap.xml")
+    assert result.body == plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["https://example.com/sitemap.xml", GZ_ENTRY])
+@pytest.mark.parametrize(
+    "content_type",
+    ["application/gzip", "application/x-gzip", "application/octet-stream"],
+)
+async def test_typed_gzip_without_magic_still_content_type_error(url, content_type):
+    """声称 gzip/octet-stream 但 body 无 magic：不得放行任意二进制流。"""
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": content_type}, content=b"<urlset></urlset>"
+        )
+    )
+    with pytest.raises(ConnectorFetchError) as exc:
+        await fetcher.fetch_raw(url)
+    assert exc.value.code == "content_type"
+
+
+@pytest.mark.asyncio
+async def test_gz_url_suffix_with_plain_body_is_gzip_invalid():
+    """`.gz` URL 即按 gzip 处理；body 无 magic 时是损坏 gzip，而不是成功。"""
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "text/xml"}, content=b"<urlset></urlset>"
+        )
+    )
+    with pytest.raises(ConnectorFetchError) as exc:
+        await fetcher.fetch_raw(GZ_ENTRY)
+    assert exc.value.code == "sitemap_gzip_invalid"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"\x1f\x8bnot a gzip stream",
+        _gz(_urlset("https://example.com/x"))[:-6],  # 截断：缺少 trailer
+    ],
+    ids=["corrupt", "truncated"],
+)
+async def test_corrupt_or_truncated_gzip_maps_to_bounded_error(payload):
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "application/xml"}, content=payload
+        )
+    )
+    with pytest.raises(ConnectorFetchError) as exc:
+        await fetcher.fetch_raw(GZ_ENTRY)
+    assert exc.value.code == "sitemap_gzip_invalid"
+
+
+@pytest.mark.asyncio
+async def test_gzip_bomb_fails_bounded_by_decompressed_limit():
+    """小 wire、大解压：在解压上限处失败（sitemap_too_large），不 OOM。"""
+    bomb = _gz(b"<urlset>" + b"A" * 5_000_000)
+    assert len(bomb) < 10_000_000
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "application/gzip"}, content=bomb
+        )
+    )
+    started = time.monotonic()
+    with pytest.raises(ConnectorFetchError) as exc:
+        await fetcher.fetch_raw(GZ_ENTRY, max_decompressed_bytes=1024)
+    elapsed = time.monotonic() - started
+    assert exc.value.code == "sitemap_too_large"
+    assert "1024" in exc.value.message
+    assert elapsed < 5.0, f"解压上限未在有界时间内生效（{elapsed:.1f}s）"
+
+
+@pytest.mark.asyncio
+async def test_decompressed_limit_exact_boundary_accepted():
+    plain = _urlset("https://example.com/x")
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "application/xml"}, content=_gz(plain)
+        )
+    )
+    result = await fetcher.fetch_raw(GZ_ENTRY, max_decompressed_bytes=len(plain))
+    assert result.body == plain
+    with pytest.raises(ConnectorFetchError) as exc:
+        await fetcher.fetch_raw(GZ_ENTRY, max_decompressed_bytes=len(plain) - 1)
+    assert exc.value.code == "sitemap_too_large"
+
+
+@pytest.mark.asyncio
+async def test_wire_limit_still_applies_to_compressed_bytes():
+    """gzip 支持不得绕过 wire 上限：压缩后字节超限仍是既有 too_large。"""
+    plain = _urlset("https://example.com/x")
+    wire = _gz(plain)
+    assert len(wire) > 16
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "application/xml"}, content=wire
+        )
+    )
+    with pytest.raises(ConnectorFetchError) as exc:
+        await fetcher.fetch_raw(GZ_ENTRY, max_bytes=16)
+    assert exc.value.code == "too_large"
+
+
+@pytest.mark.asyncio
+async def test_decompressed_doctype_is_rejected_by_existing_pipeline():
+    payload = (
+        b'<?xml version="1.0"?><!DOCTYPE urlset [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+        b"<urlset><url><loc>&xxe;</loc></url></urlset>"
+    )
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "application/xml"}, content=_gz(payload)
+        )
+    )
+    with pytest.raises(ConnectorFetchError) as exc:
+        await discover_sitemap(GZ_ENTRY, fetcher=fetcher)
+    assert exc.value.code == "sitemap_doctype"
+
+
+@pytest.mark.asyncio
+async def test_decompressed_element_bomb_still_hits_element_cap():
+    bomb_xml = b"<" * 50_001
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "application/xml"}, content=_gz(bomb_xml)
+        )
+    )
+    with pytest.raises(ConnectorFetchError) as exc:
+        await discover_sitemap(GZ_ENTRY, fetcher=fetcher, max_elements=50_000)
+    assert exc.value.code == "sitemap_too_many_elements"
+
+
+@pytest.mark.asyncio
+async def test_decompressed_page_limit_still_enforced():
+    raw = _urlset(*(f"https://example.com/p{i}" for i in range(3)))
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "application/xml"}, content=_gz(raw)
+        )
+    )
+    with pytest.raises(ConnectorFetchError) as exc:
+        await discover_sitemap(GZ_ENTRY, fetcher=fetcher, max_pages=2)
+    assert exc.value.code == "sitemap_too_many_pages"
+
+
+@pytest.mark.asyncio
+async def test_configured_decompressed_limit_is_used_by_fetch_raw(monkeypatch):
+    from app.core.config import settings
+
+    plain = _urlset("https://example.com/x")
+    monkeypatch.setattr(settings, "CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES", len(plain) - 1)
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "application/xml"}, content=_gz(plain)
+        )
+    )
+    with pytest.raises(ConnectorFetchError) as exc:
+        await fetcher.fetch_raw(GZ_ENTRY)
+    assert exc.value.code == "sitemap_too_large"
+
+
+def test_decompress_gzip_bounded_supports_concatenated_members():
+    combined = _gz(b"<a/>") + _gz(b"<b/>")
+    assert decompress_gzip_bounded(combined, max_bytes=1024) == b"<a/><b/>"
+
+
+def test_decompress_gzip_bounded_rejects_empty_body():
+    with pytest.raises(ConnectorFetchError) as exc:
+        decompress_gzip_bounded(b"", max_bytes=1024)
+    assert exc.value.code == "sitemap_gzip_invalid"
+
+
 # ── 配置接线：专用 sitemap 抓取器只改字节上限 ───────────────────────
 
 
@@ -522,4 +760,5 @@ def test_sitemap_defaults_match_plan():
     assert settings.CONNECTOR_SITEMAP_MAX_PAGES == 200
     assert settings.CONNECTOR_SITEMAP_MAX_FILES == 5
     assert settings.CONNECTOR_SITEMAP_MAX_BYTES == 10_000_000
+    assert settings.CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES == 20_000_000
     assert settings.CONNECTOR_SITEMAP_MAX_ELEMENTS == 50_000

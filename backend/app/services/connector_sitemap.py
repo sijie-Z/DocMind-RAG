@@ -7,8 +7,10 @@
 
 安全边界：
 
-- 原始响应由抓取层限制字节数（``CONNECTOR_SITEMAP_MAX_BYTES``）并做 SSRF/
-  重定向/超时校验；本模块不做网络直接调用；
+- 原始响应由抓取层限制字节数（wire 上限 ``CONNECTOR_SITEMAP_MAX_BYTES``；
+  gzip 解压后另受 ``CONNECTOR_SITEMAP_MAX_DECOMPRESSED_BYTES`` 约束）并做
+  SSRF/重定向/超时校验；本模块不做网络直接调用；解压后的字节与普通 XML
+  完全走同一套解析/安全上限；
 - 解析前先做 C 速度的字节预扫描：``raw.count(b"<")`` 超过
   ``CONNECTOR_SITEMAP_MAX_ELEMENTS`` 立即 ``sitemap_too_many_elements`` 失败——
   元素放大攻击（极小字节数构造数百万节点）在 defusedxml 建树前被拒绝；
@@ -40,7 +42,7 @@ from defusedxml.common import DefusedXmlException
 from defusedxml.ElementTree import fromstring
 
 from app.services.connector_fetch import (
-    SITEMAP_CONTENT_TYPES,
+    SITEMAP_RAW_CONTENT_TYPES,
     ConnectorFetchError,
     RawFetcher,
     parse_connector_url,
@@ -212,7 +214,9 @@ async def discover_sitemap(
                 "sitemap_too_many_files", f"sitemap 文件数超过上限 {file_limit}"
             )
         seen_files.add(current)
-        raw = await fetcher.fetch_raw(current, allowed_content_types=SITEMAP_CONTENT_TYPES)
+        raw = await fetcher.fetch_raw(
+            current, allowed_content_types=SITEMAP_RAW_CONTENT_TYPES
+        )
         sitemap_files.append(current)
 
         # 大文档解析放到工作线程：不阻塞事件循环（scheduler/其它请求不被拖住）。
