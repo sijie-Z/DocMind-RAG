@@ -301,7 +301,9 @@ index 嵌套深度 ≤2、单次文件数 ≤`CONNECTOR_SITEMAP_MAX_FILES`、页
 `sitemap_too_large`；损坏/截断 gzip 为 `sitemap_gzip_invalid`；无 gzip magic 的
 octet-stream 仍按 `content_type` 拒绝。解压结果与普通 XML 走同一套
 DOCTYPE/ENTITY/元素/页数/文件数上限。仅支持 gzip——brotli/zstd、zip 多文件与
-嵌套 index >2 不支持。发现失败
+嵌套 index >2 不支持；只接受单个 gzip member（尾随零填充容忍，串联 member/
+非零尾随数据按 `sitemap_gzip_invalid` 拒绝）；HTTP `Content-Encoding` 的透明
+解码仍由 HTTP 客户端负责，本支持针对 sitemap 文件本身的 gzip 压缩。发现失败
 （抓取/解析/为空/超上限）一律不改动既有条目；只有完全成功的发现才会把不在发现
 集中的条目标记为 `not_found` + `not_in_sitemap`，且**保留已生成的文档与增量游标**
 （文档删除需用户显式操作，URL 回归后可继续增量）。

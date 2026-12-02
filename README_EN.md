@@ -307,7 +307,11 @@ fails with `sitemap_too_large`, and corrupt/truncated gzip fails with
 still rejected with the existing `content_type` error. Decompressed content goes
 through the same DOCTYPE/ENTITY/element/page/file caps as plain XML. Only gzip
 is supported: brotli/zstd, multi-file zip and nested indexes deeper than 2 are
-out of scope. Failed discovery (fetch/parse/empty/cap) never changes existing
+out of scope. Only a single gzip member is accepted (trailing zero padding is
+tolerated; concatenated members or non-zero trailing data fail with
+`sitemap_gzip_invalid`). HTTP `Content-Encoding` decoding remains the HTTP
+client's responsibility; this support targets gzip-compressed sitemap files
+themselves. Failed discovery (fetch/parse/empty/cap) never changes existing
 items; only a fully successful discovery marks items missing from the result as
 `not_found` + `not_in_sitemap` while keeping generated documents and incremental
 cursors (document deletion requires an explicit user action; URLs that return

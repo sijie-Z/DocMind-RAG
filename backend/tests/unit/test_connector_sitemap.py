@@ -690,6 +690,19 @@ async def test_decompressed_doctype_is_rejected_by_existing_pipeline():
 
 
 @pytest.mark.asyncio
+async def test_decompressed_entity_declaration_is_rejected():
+    payload = b"<!ENTITY xxe SYSTEM 'file:///etc/passwd'><urlset></urlset>"
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200, headers={"content-type": "application/xml"}, content=_gz(payload)
+        )
+    )
+    with pytest.raises(ConnectorFetchError) as exc:
+        await discover_sitemap(GZ_ENTRY, fetcher=fetcher)
+    assert exc.value.code == "sitemap_doctype"
+
+
+@pytest.mark.asyncio
 async def test_decompressed_element_bomb_still_hits_element_cap():
     bomb_xml = b"<" * 50_001
     fetcher = _gzip_fetcher(
@@ -700,6 +713,21 @@ async def test_decompressed_element_bomb_still_hits_element_cap():
     with pytest.raises(ConnectorFetchError) as exc:
         await discover_sitemap(GZ_ENTRY, fetcher=fetcher, max_elements=50_000)
     assert exc.value.code == "sitemap_too_many_elements"
+
+
+@pytest.mark.asyncio
+async def test_decompressed_file_limit_still_enforced():
+    children = [f"https://example.com/s{i}.xml.gz" for i in range(3)]
+    fetcher = _gzip_fetcher(
+        lambda request: httpx.Response(
+            200,
+            headers={"content-type": "application/xml"},
+            content=_gz(_index(*children)),
+        )
+    )
+    with pytest.raises(ConnectorFetchError) as exc:
+        await discover_sitemap(GZ_ENTRY, fetcher=fetcher, max_files=2)
+    assert exc.value.code == "sitemap_too_many_files"
 
 
 @pytest.mark.asyncio
@@ -731,9 +759,16 @@ async def test_configured_decompressed_limit_is_used_by_fetch_raw(monkeypatch):
     assert exc.value.code == "sitemap_too_large"
 
 
-def test_decompress_gzip_bounded_supports_concatenated_members():
+def test_decompress_gzip_bounded_rejects_concatenated_members():
+    """串联 member 会让剩余输入被反复复制（放大风险），一律拒绝。"""
     combined = _gz(b"<a/>") + _gz(b"<b/>")
-    assert decompress_gzip_bounded(combined, max_bytes=1024) == b"<a/><b/>"
+    with pytest.raises(ConnectorFetchError) as exc:
+        decompress_gzip_bounded(combined, max_bytes=1024)
+    assert exc.value.code == "sitemap_gzip_invalid"
+
+
+def test_decompress_gzip_bounded_tolerates_zero_padding():
+    assert decompress_gzip_bounded(_gz(b"<a/>") + b"\x00" * 8, max_bytes=1024) == b"<a/>"
 
 
 def test_decompress_gzip_bounded_rejects_empty_body():

@@ -403,41 +403,41 @@ def decompress_gzip_bounded(raw: bytes, *, max_bytes: int) -> bytes:
     只使用 ``zlib.decompressobj(16 + zlib.MAX_WBITS)`` 逐块解压（绝不对无界
     数据调用 ``gzip.decompress``）：每次最多请求剩余额度 + 1 字节，因此解压
     输出峰值内存受 ``max_bytes`` 约束，压缩炸弹（小 wire 大解压）在超限的第一个
-    字节即被拒绝。支持多 member 的 gzip 流；截断/格式错误统一映射为
-    ``sitemap_gzip_invalid``。
+    字节即被拒绝。只接受单个 gzip member——串联 member 会让“小 wire、多次
+    member”反复复制剩余输入，形成另一种放大；尾随零填充可容忍。截断/格式错误/
+    多余尾随数据统一映射为 ``sitemap_gzip_invalid``。
     """
     limit = max(1, int(max_bytes))
     if not raw:
         raise ConnectorFetchError("sitemap_gzip_invalid", "gzip 响应体为空")
     output = bytearray()
     pending = raw
+    decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
     try:
         while pending:
-            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            while pending:
-                chunk = decompressor.decompress(pending, limit + 1 - len(output))
-                output.extend(chunk)
-                if len(output) > limit:
-                    raise ConnectorFetchError(
-                        "sitemap_too_large",
-                        f"sitemap 解压后超过大小上限 {limit} 字节",
-                    )
-                pending = decompressor.unconsumed_tail
-            # 输入耗尽后继续在同样额度内榨干内部缓冲（不得无限读取）。
-            while True:
-                chunk = decompressor.decompress(b"", limit + 1 - len(output))
-                output.extend(chunk)
-                if len(output) > limit:
-                    raise ConnectorFetchError(
-                        "sitemap_too_large",
-                        f"sitemap 解压后超过大小上限 {limit} 字节",
-                    )
-                if not chunk:
-                    break
-            if not decompressor.eof:
-                raise ConnectorFetchError("sitemap_gzip_invalid", "gzip 数据不完整")
-            # 串联 gzip member 是合法格式：继续处理剩余输入。
-            pending = decompressor.unused_data
+            chunk = decompressor.decompress(pending, limit + 1 - len(output))
+            output.extend(chunk)
+            if len(output) > limit:
+                raise ConnectorFetchError(
+                    "sitemap_too_large",
+                    f"sitemap 解压后超过大小上限 {limit} 字节",
+                )
+            pending = decompressor.unconsumed_tail
+        # 输入耗尽后继续在同样额度内榨干内部缓冲（不得无限读取）。
+        while True:
+            chunk = decompressor.decompress(b"", limit + 1 - len(output))
+            output.extend(chunk)
+            if len(output) > limit:
+                raise ConnectorFetchError(
+                    "sitemap_too_large",
+                    f"sitemap 解压后超过大小上限 {limit} 字节",
+                )
+            if not chunk:
+                break
+        if not decompressor.eof:
+            raise ConnectorFetchError("sitemap_gzip_invalid", "gzip 数据不完整")
+        if decompressor.unused_data.strip(b"\x00"):
+            raise ConnectorFetchError("sitemap_gzip_invalid", "gzip 含多余尾随数据")
     except zlib.error as exc:
         raise ConnectorFetchError("sitemap_gzip_invalid", "gzip 数据格式错误") from exc
     return bytes(output)
