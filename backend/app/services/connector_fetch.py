@@ -588,8 +588,9 @@ class ConnectorFetcher:
                 if max_decompressed_bytes is not None
                 else _default_max_decompressed_bytes()
             )
-            decompressed = decompress_gzip_bounded(
-                result.body, max_bytes=decompressed_limit
+            # 解压是 CPU 工作：放到工作线程，避免大 sitemap 阻塞事件循环。
+            decompressed = await asyncio.to_thread(
+                decompress_gzip_bounded, result.body, max_bytes=decompressed_limit
             )
             return replace(result, body=decompressed)
         return result
