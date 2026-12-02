@@ -18,16 +18,17 @@
 
 ## 跳过语义
 
-- 未设置 ``RUN_INTEGRATION=1``：整个模块 skip；
-- 已设置但服务不可达/凭据未配置：单用例 skip 并给出明确原因；
-- CI integration job 额外设置 ``REQUIRE_MINIO_KAFKA=1``，此时哨兵用例失败而
-  不是跳过，保证「CI 中实际执行」。
+- 三个 E2E 用例：未设置 ``RUN_INTEGRATION=1`` 时逐用例 skip；设置了但服务不可达/
+  凭据未配置时同样 skip 并给出明确原因；
+- **CI 哨兵不经过 RUN_INTEGRATION 门**：只要 ``REQUIRE_MINIO_KAFKA=1``，即使
+  ``RUN_INTEGRATION`` 漏设，MinIO/Kafka/连接器私网 endpoint/数据库 schema 任一
+  不可用都必须 **failed**，杜绝 CI 全组静默 skip 假绿。
 
 ## 资源纪律
 
 - bucket/object/prefix/topic 名全部带 ``uuid4`` 后缀；只创建、清理**自己**的
   资源；所有清理在 ``finally`` 中执行（失败路径同样清理），且只删除本用例
-  创建的 bucket/topic 与数据库行。
+  创建的 bucket/topic 与数据库行；清理失败写 warning 日志（绝不静默吞掉）。
 - SQLite/MySQL 兼容：本地可用 ``DATABASE_URL=sqlite+aiosqlite:///...`` 跑
   （自动 ``create_all``）；CI 用已迁移的 MySQL（缺表则 skip）。
 """
@@ -39,11 +40,11 @@ import hashlib
 import io
 import ipaddress
 import json
+import logging
 import os
 import socket
 import urllib.request
 import uuid
-from contextlib import suppress
 from datetime import timedelta
 from urllib.parse import urlsplit
 
@@ -81,10 +82,13 @@ from app.services.audit_service import audit_service
 from app.services.connector_s3 import build_default_s3_client
 from app.services.connector_service import ITEM_ERROR_NOT_IN_S3, connector_service
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("RUN_INTEGRATION") != "1",
-    reason="需要真实 MinIO/Kafka（设置 RUN_INTEGRATION=1 并确保服务可达）",
-)
+logger = logging.getLogger(__name__)
+
+
+def _require_integration() -> None:
+    """单个 E2E 用例的 RUN_INTEGRATION 门（哨兵不经过此门）。"""
+    if os.getenv("RUN_INTEGRATION") != "1":
+        pytest.skip("需要真实 MinIO/Kafka（设置 RUN_INTEGRATION=1 并确保服务可达）")
 
 
 # ── 服务探测 ─────────────────────────────────────────────────────────
@@ -217,6 +221,42 @@ def _connector_endpoint() -> str | None:
     return None
 
 
+async def _db_schema_problem() -> str | None:
+    """CI 哨兵：connector E2E 所需 schema 必须存在（不能只验服务端口）。"""
+
+    async def _check() -> str | None:
+        engine = create_async_engine(settings.DATABASE_URL, poolclass=NullPool)
+        try:
+            async with engine.connect() as conn:
+                if settings.DATABASE_URL.lower().startswith("sqlite"):
+                    result = await conn.execute(
+                        text(
+                            "SELECT name FROM sqlite_master "
+                            "WHERE type='table' AND name='knowledge_sources'"
+                        )
+                    )
+                    found = result.scalar()
+                else:
+                    result = await conn.execute(
+                        text(
+                            "SELECT COUNT(*) FROM information_schema.tables "
+                            "WHERE table_schema = DATABASE() "
+                            "AND table_name = 'knowledge_sources'"
+                        )
+                    )
+                    found = int(result.scalar() or 0)
+            if not found:
+                return "数据库缺少 knowledge_sources 表（connector E2E 前置未满足）"
+            return None
+        finally:
+            await engine.dispose()
+
+    try:
+        return await asyncio.wait_for(_check(), timeout=8)
+    except Exception as exc:  # noqa: BLE001 - 哨兵只返回有界原因
+        return f"数据库不可达/检查失败（{type(exc).__name__}）"
+
+
 def _require_minio_env() -> None:
     if not settings.MINIO_ACCESS_KEY or not settings.MINIO_SECRET_KEY:
         pytest.skip("MINIO_ACCESS_KEY/MINIO_SECRET_KEY 未配置（无法连接真实 MinIO）")
@@ -235,13 +275,37 @@ def _fresh_raw_client() -> Minio:
 
 
 def _cleanup_bucket(raw: Minio, bucket: str) -> None:
-    """只清理本测试创建的 bucket：先删自身前缀下对象，再删空 bucket。"""
-    with suppress(Exception):
-        for obj in raw.list_objects(bucket, recursive=True):
-            with suppress(Exception):
-                raw.remove_object(bucket, obj.object_name)
-    with suppress(Exception):
+    """只清理本测试创建的 bucket；任何清理失败记录日志，绝不静默。"""
+    try:
+        objects = list(raw.list_objects(bucket, recursive=True))
+    except Exception:  # noqa: BLE001 - 清理失败不改变测试结论，但必须留痕
+        logger.warning("清理 bucket=%s 时列举对象失败", bucket, exc_info=True)
+        objects = []
+    for obj in objects:
+        try:
+            raw.remove_object(bucket, obj.object_name)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "清理对象失败 bucket=%s object=%s", bucket, obj.object_name, exc_info=True
+            )
+    try:
         raw.remove_bucket(bucket)
+    except Exception:  # noqa: BLE001
+        logger.warning("清理 bucket 失败 bucket=%s", bucket, exc_info=True)
+
+
+async def _delete_topic_best_effort(admin: AIOKafkaAdminClient, topic: str) -> None:
+    """删除本测试创建的 topic；失败记录日志（Windows 本地 broker 会因 rename 退出）。"""
+    try:
+        await asyncio.wait_for(admin.delete_topics([topic], timeout_ms=10_000), timeout=15)
+    except Exception:  # noqa: BLE001
+        logger.warning("清理 Kafka topic 失败 topic=%s", topic, exc_info=True)
+
+
+async def _source_exists(maker, source_id: str) -> bool:
+    async with maker() as db:
+        row = await db.execute(select(KnowledgeSource.id).where(KnowledgeSource.id == source_id))
+        return row.scalar_one_or_none() is not None
 
 
 # ── MinIO 存储 E2E ───────────────────────────────────────────────────
@@ -249,6 +313,7 @@ def _cleanup_bucket(raw: Minio, bucket: str) -> None:
 
 @pytest.mark.asyncio
 async def test_minio_storage_round_trip_and_lazy_bucket(monkeypatch):
+    _require_integration()
     _require_minio_env()
     bucket = f"docmind-e2e-{uuid.uuid4().hex[:12]}"
     object_name = f"e2e/{uuid.uuid4().hex}.bin"
@@ -290,6 +355,7 @@ async def test_minio_storage_round_trip_and_lazy_bucket(monkeypatch):
         assert excinfo.value.code in {"NoSuchKey", "NoSuchObject", "NotFound"}
     finally:
         _cleanup_bucket(raw, bucket)
+    assert not raw.bucket_exists(bucket), "清理后测试 bucket 应已删除"
 
 
 # ── S3 连接器 E2E（真实 MinIO）───────────────────────────────────────
@@ -458,6 +524,7 @@ def _etag_of(data: bytes) -> str:
 
 @pytest.mark.asyncio
 async def test_s3_connector_real_minio_lifecycle(db_factory):
+    _require_integration()
     _require_minio_env()
     endpoint = _connector_endpoint()
     if endpoint is None:
@@ -477,7 +544,6 @@ async def test_s3_connector_real_minio_lifecycle(db_factory):
     alpha_v2 = "# Alpha\n\nsecond version with more text"
 
     raw = _fresh_raw_client()
-    raw.make_bucket(bucket)
     seeded = {
         alpha_key: alpha_v1.encode(),
         beta_key: beta_v1.encode(),
@@ -488,6 +554,7 @@ async def test_s3_connector_real_minio_lifecycle(db_factory):
     kb_id: str | None = None
     user_id: int | None = None
     try:
+        raw.make_bucket(bucket)
         for key, data in seeded.items():
             raw.put_object(bucket, key, io.BytesIO(data), len(data))
             if key != ignored_key:
@@ -646,7 +713,7 @@ async def test_s3_connector_real_minio_lifecycle(db_factory):
             assert beta_doc_before in {doc.id for doc in documents4}, "下线不得删除已生成文档"
         finally:
             if source_id is not None:
-                with suppress(Exception):
+                try:
                     async with db_factory() as db:
                         await db.execute(
                             delete(KnowledgeSourceSyncRun).where(
@@ -662,10 +729,19 @@ async def test_s3_connector_real_minio_lifecycle(db_factory):
                             delete(KnowledgeSource).where(KnowledgeSource.id == source_id)
                         )
                         await db.commit()
+                except Exception:  # noqa: BLE001 - 清理失败必须留痕
+                    logger.warning("清理 source 相关 DB 行失败 source=%s", source_id, exc_info=True)
             if org_id is not None and kb_id is not None and user_id is not None:
-                await _delete_test_rows(db_factory, org_id=org_id, kb_id=kb_id, user_id=user_id)
+                try:
+                    await _delete_test_rows(db_factory, org_id=org_id, kb_id=kb_id, user_id=user_id)
+                except Exception:  # noqa: BLE001
+                    logger.warning("清理测试组织行失败 org=%s", org_id, exc_info=True)
     finally:
         _cleanup_bucket(raw, bucket)
+
+    assert not raw.bucket_exists(bucket), "清理后测试 bucket 应已删除"
+    assert source_id is not None
+    assert not await _source_exists(db_factory, source_id), "清理后测试 source 应已删除"
 
 
 # ── Kafka 往返 smoke ─────────────────────────────────────────────────
@@ -673,6 +749,7 @@ async def test_s3_connector_real_minio_lifecycle(db_factory):
 
 @pytest.mark.asyncio
 async def test_kafka_producer_consumer_round_trip():
+    _require_integration()
     if not _kafka_ready():
         pytest.skip(f"Kafka 不可达（{settings.KAFKA_BOOTSTRAP_SERVERS}）")
 
@@ -680,8 +757,10 @@ async def test_kafka_producer_consumer_round_trip():
     topic = f"docmind-e2e-{uuid.uuid4().hex[:12]}"
     payload = {"source": "batch33-e2e", "id": uuid.uuid4().hex, "seq": 1}
     admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap, request_timeout_ms=10_000)
-    await asyncio.wait_for(admin.start(), timeout=20)
+    producer: KafkaProducerClient | None = None
+    consumer: AIOKafkaConsumer | None = None
     try:
+        await asyncio.wait_for(admin.start(), timeout=20)
         await asyncio.wait_for(
             admin.create_topics(
                 [NewTopic(name=topic, num_partitions=1, replication_factor=1)],
@@ -698,30 +777,41 @@ async def test_kafka_producer_consumer_round_trip():
             enable_auto_commit=False,
             consumer_timeout_ms=30_000,
         )
-        try:
-            await asyncio.wait_for(producer.start(), timeout=20)
-            assert producer.producer is not None, "Kafka producer 未能启动"
-            await asyncio.wait_for(consumer.start(), timeout=20)
-            sent = await asyncio.wait_for(producer.send_message(topic, payload), timeout=15)
-            assert sent is True
-            message = await asyncio.wait_for(consumer.getone(), timeout=30)
-            assert json.loads(message.value.decode("utf-8")) == payload
-        finally:
-            with suppress(Exception):
-                await asyncio.wait_for(consumer.stop(), timeout=10)
-            with suppress(Exception):
-                await asyncio.wait_for(producer.stop(), timeout=10)
+        await asyncio.wait_for(producer.start(), timeout=20)
+        assert producer.producer is not None, "Kafka producer 未能启动"
+        await asyncio.wait_for(consumer.start(), timeout=20)
+        sent = await asyncio.wait_for(producer.send_message(topic, payload), timeout=15)
+        assert sent is True
+        message = await asyncio.wait_for(consumer.getone(), timeout=30)
+        assert json.loads(message.value.decode("utf-8")) == payload
     finally:
-        with suppress(Exception):
-            await asyncio.wait_for(admin.delete_topics([topic], timeout_ms=10_000), timeout=15)
-        with suppress(Exception):
+        if consumer is not None:
+            try:
+                await asyncio.wait_for(consumer.stop(), timeout=10)
+            except Exception:  # noqa: BLE001 - 清理失败必须留痕
+                logger.warning("停止 Kafka consumer 失败", exc_info=True)
+        if producer is not None:
+            try:
+                await asyncio.wait_for(producer.stop(), timeout=10)
+            except Exception:  # noqa: BLE001
+                logger.warning("停止 Kafka producer 失败", exc_info=True)
+        await _delete_topic_best_effort(admin, topic)
+        try:
             await asyncio.wait_for(admin.stop(), timeout=10)
+        except Exception:  # noqa: BLE001
+            logger.warning("停止 Kafka admin 失败", exc_info=True)
 
 
-# ── CI 哨兵：服务必须真实可达，禁止静默全 skip ───────────────────────
+# ── CI 哨兵：不经过 RUN_INTEGRATION 门，REQUIRE=1 时服务缺失必须失败 ───
 
 
-def test_ci_services_not_silently_skipped():
+@pytest.mark.asyncio
+async def test_ci_services_not_silently_skipped():
+    """哨兵独立于 RUN_INTEGRATION：CI 设置 REQUIRE_MINIO_KAFKA=1 时必须真实可达。
+
+    该用例刻意**不使用** ``_require_integration()``：即使 CI 漏设
+    ``RUN_INTEGRATION``，只要探针要求存在，服务/DB 缺失就必须 failed 而不是 skip。
+    """
     if os.getenv("REQUIRE_MINIO_KAFKA") != "1":
         pytest.skip("REQUIRE_MINIO_KAFKA 未设置（本地运行允许服务缺失时 skip）")
 
@@ -736,6 +826,9 @@ def test_ci_services_not_silently_skipped():
         )
     if not _kafka_ready():
         problems.append(f"Kafka broker 不可达（{settings.KAFKA_BOOTSTRAP_SERVERS}）")
-    assert not problems, (
-        "RUN_INTEGRATION=1 且 REQUIRE_MINIO_KAFKA=1，但真实服务不可用：" + "；".join(problems)
+    db_problem = await _db_schema_problem()
+    if db_problem is not None:
+        problems.append(db_problem)
+    assert not problems, "REQUIRE_MINIO_KAFKA=1，但 CI 所需真实服务/数据库不可用：" + "；".join(
+        problems
     )
