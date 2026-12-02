@@ -151,6 +151,22 @@ describe('ConnectorView · 创建 S3 数据源', () => {
     wrapper.unmount()
   })
 
+  it('前缀提示说明 PDF/DOCX 支持与二进制大小上限', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    findButton('新建数据源')!.click()
+    await flushPromises()
+    await nextTick()
+    typeSelect(wrapper)!.vm.$emit('update:value', 's3')
+    await nextTick()
+
+    const text = wrapper.text()
+    expect(text).toContain('PDF/DOCX')
+    expect(text).toContain('.pdf/.docx')
+    expect(text).toContain('20 MB')
+    wrapper.unmount()
+  })
+
   it('bucket 不合法时前端早停，不调用创建 API', async () => {
     const wrapper = mountView()
     await flushPromises()

@@ -1186,7 +1186,7 @@ export default {
     knowledgeBase: 'Base de connaissances',
     knowledgeBasePlaceholder: 'Sélectionner une base de connaissances',
     type: 'Type',
-    typeHint: 'Liste d’URL : pages gérées manuellement ; Sitemap : découverte de toutes les pages depuis le sitemap du site ; GitHub : import incrémental des fichiers Markdown/texte d’un dépôt et d’une branche ; Notion : import récursif de l’arborescence depuis les pages racines ; S3/MinIO : import incrémental d’objets texte depuis un bucket + préfixe',
+    typeHint: 'Liste d’URL : pages gérées manuellement ; Sitemap : découverte de toutes les pages depuis le sitemap du site ; GitHub : import incrémental des fichiers Markdown/texte d’un dépôt et d’une branche ; Notion : import récursif de l’arborescence depuis les pages racines ; S3/MinIO : import incrémental d’objets texte et de PDF/DOCX depuis un bucket + préfixe',
     typeImmutableHint: 'Le type ne peut pas être modifié après création',
     typeValues: { url: 'Liste d’URL', sitemap: 'Sitemap', github: 'GitHub', notion: 'Notion', s3: 'S3/MinIO' },
     sitemapUrl: 'URL du sitemap',
@@ -1237,7 +1237,7 @@ export default {
     s3Prefix: 'Préfixe (facultatif)',
     s3PrefixPlaceholder: 'docs/',
     s3PrefixHint:
-      'Seuls les objets texte sous ce préfixe sont synchronisés ; 500 caractères maximum et ne doit pas commencer par /',
+      'Seuls les objets texte et les fichiers PDF/DOCX (.pdf/.docx, binaires jusqu’à {binaryMaxMb} Mo) sous ce préfixe sont synchronisés ; 500 caractères maximum et ne doit pas commencer par /',
     s3PrefixInvalid:
       'Le préfixe ne doit pas commencer par / et ne peut pas dépasser 500 caractères',
     s3Region: 'Région (facultatif)',

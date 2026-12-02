@@ -267,7 +267,11 @@
               :maxlength="CONNECTOR_S3_PREFIX_MAX_LENGTH"
               data-test="connector-s3-prefix"
             />
-            <template #feedback>{{ t('knowledgeSources.s3PrefixHint') }}</template>
+            <template #feedback>{{
+              t('knowledgeSources.s3PrefixHint', {
+                binaryMaxMb: CONNECTOR_S3_MAX_BINARY_MB
+              })
+            }}</template>
           </n-form-item>
           <div class="grid gap-4 md:grid-cols-2">
             <n-form-item
@@ -458,6 +462,7 @@ import {
   CONNECTOR_S3_BUCKET_MAX_LENGTH,
   CONNECTOR_S3_CREDENTIAL_MAX_LENGTH,
   CONNECTOR_S3_ENDPOINT_MAX_LENGTH,
+  CONNECTOR_S3_MAX_BINARY_MB,
   CONNECTOR_S3_PREFIX_MAX_LENGTH,
   CONNECTOR_S3_REGION_MAX_LENGTH,
   CONNECTOR_SITEMAP_MAX_DECOMPRESSED_MB,

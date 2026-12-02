@@ -1183,7 +1183,7 @@ export default {
     knowledgeBase: '知识库',
     knowledgeBasePlaceholder: '选择目标知识库',
     type: '类型',
-    typeHint: 'URL 列表：手工维护要抓取的页面；Sitemap：从站点 sitemap 自动发现全站页面；GitHub：按仓库与分支增量导入 Markdown/文本文件；Notion：从根页面递归导入页面树；S3/MinIO：从 bucket + 前缀增量导入文本对象',
+    typeHint: 'URL 列表：手工维护要抓取的页面；Sitemap：从站点 sitemap 自动发现全站页面；GitHub：按仓库与分支增量导入 Markdown/文本文件；Notion：从根页面递归导入页面树；S3/MinIO：从 bucket + 前缀增量导入文本对象与 PDF/DOCX',
     typeImmutableHint: '类型创建后不可修改',
     typeValues: { url: 'URL 列表', sitemap: 'Sitemap', github: 'GitHub', notion: 'Notion', s3: 'S3/MinIO' },
     sitemapUrl: 'Sitemap 地址',
@@ -1231,7 +1231,8 @@ export default {
     s3BucketInvalid: 'Bucket 必须为 3–63 位小写 DNS 风格名称',
     s3Prefix: '前缀（可选）',
     s3PrefixPlaceholder: 'docs/',
-    s3PrefixHint: '仅同步该前缀下的文本对象；最长 500 字符，不能以 / 开头',
+    s3PrefixHint:
+      '仅同步该前缀下的文本对象与 PDF/DOCX（.pdf/.docx，单个二进制文件上限 {binaryMaxMb} MB）；最长 500 字符，不能以 / 开头',
     s3PrefixInvalid: '前缀不能以 / 开头且不能超过 500 个字符',
     s3Region: '区域（可选）',
     s3RegionPlaceholder: 'us-east-1',

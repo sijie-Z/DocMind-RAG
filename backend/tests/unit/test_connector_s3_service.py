@@ -6,7 +6,10 @@ SQLite in-memory + fake S3 客户端；不发起真实网络。endpoint 使用�
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -20,14 +23,15 @@ import app.services.connector_service as cs_mod
 from app.core.config import settings
 from app.core.database import Base
 from app.exceptions import NotFoundError, UnprocessableEntityError
-from app.models.document import Document
+from app.models.document import Document, DocumentStatus, DocumentType
 from app.models.knowledge_base import KnowledgeBase
+from app.models.knowledge_job import KnowledgeProcessingJob
 from app.models.knowledge_source import KnowledgeSource, KnowledgeSourceItem
 from app.models.organization import Organization
 from app.models.user import User
-from app.services.connector_fetch import ConnectorFetchError
+from app.services.connector_fetch import ConnectorFetchError, FetchResult
 from app.services.connector_s3 import S3Object, S3ObjectContent, s3_item_url
-from app.services.connector_service import connector_service
+from app.services.connector_service import ConnectorService, connector_service
 from app.services.webhook_service import decrypt_secret, encrypt_secret
 
 ORG1 = 1
@@ -45,9 +49,22 @@ BUCKET = "docs-bucket"
 PREFIX = "docs/"
 REGION = "us-east-1"
 
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+# 含非法 UTF-8 字节：若被当文本解码必然失败，能钉住「原始字节」语义。
+PDF_BYTES = b"%PDF-1.7\n%\xff\xfe\x00\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
+DOCX_BYTES = b"PK\x03\x04\x14\x00\xff\xfe" + b"word/document.xml" * 3
+
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _sha_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _md5_bytes(raw: bytes) -> str:
+    return hashlib.md5(raw, usedforsecurity=False).hexdigest()
 
 
 def _obj(key: str, etag: str = "etag-1", size: int = 10) -> S3Object:
@@ -58,7 +75,7 @@ class FakeS3Client:
     def __init__(
         self,
         objects: list[S3Object] | None = None,
-        contents: dict[str, str] | None = None,
+        contents: dict[str, str | bytes] | None = None,
         *,
         list_error: Exception | None = None,
         get_errors: dict[str, Exception] | None = None,
@@ -116,8 +133,11 @@ class FakeS3Client:
         error = self.get_errors.get(key)
         if isinstance(error, Exception):
             raise error
-        text = self.contents[key]
-        return S3ObjectContent(text=text, title=None, byte_length=len(text.encode("utf-8")))
+        data = self.contents[key]
+        if isinstance(data, bytes):
+            # 二进制对象：与 S3ConnectorClient 的契约一致——原始字节，绝不解码。
+            return S3ObjectContent(text=None, title=None, byte_length=len(data), raw=data)
+        return S3ObjectContent(text=data, title=None, byte_length=len(data.encode("utf-8")))
 
 
 async def _noop_uploader(object_name: str, data: bytes, content_type: str) -> None:
@@ -126,6 +146,33 @@ async def _noop_uploader(object_name: str, data: bytes, content_type: str) -> No
 
 async def _noop_processor(document_id: str, job_id: int) -> object:
     return True
+
+
+class _RecordingUploader:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    async def __call__(self, object_name: str, data: bytes, content_type: str) -> None:
+        self.calls.append({"object_name": object_name, "data": data, "content_type": content_type})
+
+
+class _RecordingProcessor:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int]] = []
+
+    async def __call__(self, document_id: str, job_id: int) -> object:
+        self.calls.append((document_id, job_id))
+        return True
+
+
+class _DiscardingUploader:
+    """只计数、不保留 payload：用于证明 prepare 结果本身不驻留字节。"""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def __call__(self, object_name: str, data: bytes, content_type: str) -> None:
+        self.calls += 1
 
 
 @pytest_asyncio.fixture
@@ -581,6 +628,260 @@ async def test_etag_change_refetches_one_object(factory):
     assert item.etag == "etag-b2"
     assert item.document_id != before.document_id
     assert item.content_sha256 == _sha("Beta v2")
+
+
+@pytest.mark.asyncio
+async def test_binary_pdf_docx_raw_upload_and_real_document_types(factory):
+    """批次三十四：PDF/DOCX 原始字节上传 + 真实 file_type/MIME + 解析任务入队。"""
+    objects = [
+        _obj("docs/report.pdf", "etag-pdf"),
+        _obj("docs/spec.docx", "etag-docx"),
+        _obj("docs/a.md", "etag-md"),
+    ]
+    contents = {
+        "docs/report.pdf": PDF_BYTES,
+        "docs/spec.docx": DOCX_BYTES,
+        "docs/a.md": "Alpha",
+    }
+    uploader = _RecordingUploader()
+    processor = _RecordingProcessor()
+    source = await _create(factory)
+    outcome = await connector_service.sync_source(
+        source.id,
+        s3_client=FakeS3Client(objects, contents),
+        uploader=uploader,
+        processor=processor,
+    )
+
+    assert outcome.status == "success"
+    assert (outcome.ok, outcome.unchanged, outcome.failed, outcome.pruned) == (3, 0, 0, 0)
+    await asyncio.sleep(0.05)
+    assert len(processor.calls) == 3
+
+    async with factory() as db:
+        docs = {doc.filename: doc for doc in (await db.execute(select(Document))).scalars().all()}
+        jobs = (await db.execute(select(KnowledgeProcessingJob))).scalars().all()
+    assert set(docs) == {"report.pdf", "spec.docx", "a.txt"}
+
+    pdf = docs["report.pdf"]
+    assert pdf.file_type is DocumentType.PDF
+    assert pdf.mime_type == "application/pdf"
+    assert pdf.file_size == len(PDF_BYTES)
+    assert pdf.md5_hash == _md5_bytes(PDF_BYTES)
+    assert pdf.content_length == 0
+    assert pdf.title == "report.pdf"
+    assert pdf.description == "S3 数据源：S3 docs"
+    assert pdf.status is DocumentStatus.PENDING
+    assert pdf.file_path == f"connector/{ORG1}/{_sha_bytes(PDF_BYTES)}.pdf"
+
+    docx = docs["spec.docx"]
+    assert docx.file_type is DocumentType.WORD
+    assert docx.mime_type == DOCX_MIME
+    assert docx.file_size == len(DOCX_BYTES)
+    assert docx.content_length == 0
+    assert docx.file_path == f"connector/{ORG1}/{_sha_bytes(DOCX_BYTES)}.docx"
+
+    # 文本路径不回归：仍是 TXT/text/plain、正文抽取与长度（既有命名 a.txt）。
+    text_doc = docs["a.txt"]
+    assert text_doc.file_type is DocumentType.TXT
+    assert text_doc.mime_type == "text/plain"
+    assert text_doc.content_length == len("Alpha")
+    assert text_doc.file_path == f"connector/{ORG1}/{_sha('Alpha')}.txt"
+
+    uploads = {call["object_name"]: call for call in uploader.calls}
+    assert uploads[pdf.file_path]["data"] == PDF_BYTES
+    assert uploads[pdf.file_path]["content_type"] == "application/pdf"
+    assert uploads[docx.file_path]["data"] == DOCX_BYTES
+    assert uploads[docx.file_path]["content_type"] == DOCX_MIME
+    assert uploads[text_doc.file_path]["data"] == b"Alpha"
+    assert uploads[text_doc.file_path]["content_type"] == "text/plain; charset=utf-8"
+
+    items = await _items(factory, source.id)
+    assert items[_url("docs/report.pdf")].etag == "etag-pdf"
+    assert items[_url("docs/report.pdf")].content_sha256 == _sha_bytes(PDF_BYTES)
+    assert items[_url("docs/report.pdf")].document_id == pdf.id
+    assert items[_url("docs/spec.docx")].content_sha256 == _sha_bytes(DOCX_BYTES)
+
+    assert len(jobs) == 3
+    assert all(job.trigger_type == "connector" for job in jobs)
+    doc_ids = {doc.id for doc in docs.values()}
+    assert {job.document_id for job in jobs} == doc_ids
+    assert {job.id for job in jobs} == {job_id for _doc_id, job_id in processor.calls}
+    assert {doc_id for doc_id, _job_id in processor.calls} == doc_ids
+
+
+@pytest.mark.asyncio
+async def test_binary_etag_unchanged_skips_and_change_rebuilds(factory):
+    objects = [_obj("docs/report.pdf", "etag-1")]
+    uploader = _RecordingUploader()
+    source = await _create(factory)
+    first = await connector_service.sync_source(
+        source.id,
+        s3_client=FakeS3Client(objects, {"docs/report.pdf": PDF_BYTES}),
+        uploader=uploader,
+        processor=_noop_processor,
+    )
+    assert first.ok == 1
+    before = (await _items(factory, source.id))[_url("docs/report.pdf")]
+
+    unchanged_client = FakeS3Client(objects, {"docs/report.pdf": PDF_BYTES})
+    second = await connector_service.sync_source(
+        source.id,
+        s3_client=unchanged_client,
+        uploader=uploader,
+        processor=_noop_processor,
+    )
+    assert (second.ok, second.unchanged, second.failed) == (1, 1, 0)
+    assert unchanged_client.get_calls == []
+    assert len(uploader.calls) == 1
+
+    new_bytes = PDF_BYTES + b"% second page\n"
+    changed_client = FakeS3Client(
+        [_obj("docs/report.pdf", "etag-2")], {"docs/report.pdf": new_bytes}
+    )
+    third = await connector_service.sync_source(
+        source.id,
+        s3_client=changed_client,
+        uploader=uploader,
+        processor=_noop_processor,
+    )
+    assert (third.ok, third.unchanged, third.failed) == (1, 0, 0)
+    assert changed_client.get_calls == ["docs/report.pdf"]
+    after = (await _items(factory, source.id))[_url("docs/report.pdf")]
+    assert after.etag == "etag-2"
+    assert after.content_sha256 == _sha_bytes(new_bytes)
+    assert after.document_id != before.document_id
+    assert uploader.calls[-1]["data"] == new_bytes
+
+
+@pytest.mark.asyncio
+async def test_binary_removed_object_not_in_s3_preserves_document(factory):
+    objects = [_obj("docs/a.md", "etag-md"), _obj("docs/report.pdf", "etag-pdf")]
+    contents = {"docs/a.md": "Alpha", "docs/report.pdf": PDF_BYTES}
+    source = await _create(factory)
+    await connector_service.sync_source(
+        source.id,
+        s3_client=FakeS3Client(objects, contents),
+        uploader=_noop_uploader,
+        processor=_noop_processor,
+    )
+    before = (await _items(factory, source.id))[_url("docs/report.pdf")]
+
+    removed = FakeS3Client([_obj("docs/a.md", "etag-md")], {"docs/a.md": "Alpha"})
+    outcome = await connector_service.sync_source(
+        source.id, s3_client=removed, uploader=_noop_uploader, processor=_noop_processor
+    )
+    assert outcome.pruned == 1
+    item = (await _items(factory, source.id))[_url("docs/report.pdf")]
+    assert item.status == "not_found" and item.error == "not_in_s3"
+    assert item.document_id == before.document_id
+    assert item.content_sha256 == _sha_bytes(PDF_BYTES)
+    async with factory() as db:
+        remaining = {
+            doc.filename: doc for doc in (await db.execute(select(Document))).scalars().all()
+        }
+    assert set(remaining) == {"a.txt", "report.pdf"}
+
+
+@pytest.mark.asyncio
+async def test_binary_fetch_failure_is_isolated(factory):
+    objects = [_obj("docs/a.md", "etag-a"), _obj("docs/report.pdf", "etag-pdf")]
+    client = FakeS3Client(
+        objects,
+        {"docs/a.md": "Alpha", "docs/report.pdf": PDF_BYTES},
+        get_errors={"docs/report.pdf": ConnectorFetchError("s3_file_too_large", "超限")},
+    )
+    source = await _create(factory)
+    outcome = await connector_service.sync_source(
+        source.id, s3_client=client, uploader=_noop_uploader, processor=_noop_processor
+    )
+    assert outcome.status == "partial"
+    assert (outcome.ok, outcome.failed) == (1, 1)
+    assert outcome.errors == ["s3_file_too_large"]
+    items = await _items(factory, source.id)
+    pdf_item = items[_url("docs/report.pdf")]
+    assert pdf_item.status == "error" and pdf_item.retry_count == 1
+    assert "s3_file_too_large" in (pdf_item.error or "")
+    assert pdf_item.document_id is None
+    async with factory() as db:
+        docs = {doc.filename for doc in (await db.execute(select(Document))).scalars().all()}
+    assert docs == {"a.txt"}
+
+
+@pytest.mark.asyncio
+async def test_prepare_binary_document_bounds_filename_and_rejects_bad_input():
+    uploader = _RecordingUploader()
+    source = SimpleNamespace(organization_id=ORG1)
+    long_key = "docs/" + "长" * 300 + ".pdf"
+    prepared = await ConnectorService._prepare_binary_document(
+        source, long_key, PDF_BYTES, uploader
+    )
+    assert prepared.file_type is DocumentType.PDF
+    assert prepared.mime_type == "application/pdf"
+    assert prepared.text_length == 0
+    assert prepared.digest == _sha_bytes(PDF_BYTES)
+    assert prepared.object_name == f"connector/{ORG1}/{_sha_bytes(PDF_BYTES)}.pdf"
+    assert len(prepared.filename) == 255
+    assert uploader.calls[0]["data"] == PDF_BYTES
+    assert uploader.calls[0]["content_type"] == "application/pdf"
+
+    with pytest.raises(ConnectorFetchError) as exc:
+        await ConnectorService._prepare_binary_document(source, "docs/empty.pdf", b"", uploader)
+    assert exc.value.code == "s3_empty_content"
+
+    # .pptx 走不到这里（发现阶段已过滤）；防御性拒绝，避免未来放行时当文本处理。
+    with pytest.raises(ConnectorFetchError) as exc:
+        await ConnectorService._prepare_binary_document(
+            source, "docs/slides.pptx", b"PK\x03\x04", uploader
+        )
+    assert exc.value.code == "s3_error"
+
+
+@pytest.mark.asyncio
+async def test_prepared_documents_retain_no_payload_bytes():
+    """M1 回归：prepare 完成后只保留元数据，绝不驻留对象 payload。
+
+    20MB 二进制 × 500 对象若在 _ItemOutcome.prepared 里各留一份，单次同步会驻留
+    约 10GB；这里直接探测 _PreparedDocument 的每个字段都不含 bytes。
+    """
+    uploader = _DiscardingUploader()
+    source = SimpleNamespace(organization_id=ORG1)
+    prepared_docs = []
+    raws = [PDF_BYTES + str(index).encode() for index in range(3)]
+    for index, raw in enumerate(raws):
+        prepared_docs.append(
+            await ConnectorService._prepare_binary_document(
+                source, f"docs/report{index}.pdf", raw, uploader
+            )
+        )
+    text_result = FetchResult(
+        final_url="https://example.com/docs/a",
+        status_code=200,
+        etag=None,
+        last_modified=None,
+        content_type="text/plain",
+        text="Alpha",
+        title=None,
+        sha256=None,
+    )
+    prepared_docs.append(await ConnectorService._prepare_document(source, text_result, uploader))
+
+    assert uploader.calls == 4
+    retained_bytes = 0
+    for prepared in prepared_docs:
+        assert not hasattr(prepared, "content")
+        for field in dataclasses.fields(prepared):
+            value = getattr(prepared, field.name)
+            assert not isinstance(value, (bytes, bytearray)), field.name
+            if isinstance(value, (bytes, bytearray)):
+                retained_bytes += len(value)
+    assert retained_bytes == 0
+
+    assert [prepared.file_size for prepared in prepared_docs[:3]] == [len(raw) for raw in raws]
+    assert prepared_docs[0].md5_hash == _md5_bytes(raws[0])
+    assert prepared_docs[0].digest == _sha_bytes(raws[0])
+    assert prepared_docs[3].file_size == len(b"Alpha")
+    assert prepared_docs[3].md5_hash == _md5_bytes(b"Alpha")
 
 
 @pytest.mark.asyncio
