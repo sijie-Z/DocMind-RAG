@@ -362,7 +362,10 @@ HTTPS SNI keep the original hostname and there is no second DNS lookup at connec
 time, closing DNS-rebinding; an empty set or a target outside the set fails
 closed). HTTP redirects are disabled. All HTTP response bodies (including the
 ListObjects and error XML that minio preloads/caches) are capped by
-`CONNECTOR_S3_MAX_RESPONSE_BYTES` (default 4 MB) with `s3_response_too_large`.
+`CONNECTOR_S3_MAX_RESPONSE_BYTES` (default 4 MB, measured on the wire) with
+`s3_response_too_large`; **non-identity Content-Encoding (gzip/br etc.) is
+rejected before any body is read** (`s3_error`) and urllib3 decompression is
+disabled, so a <4 MB compression bomb cannot expand into GBs.
 Incremental sync uses object ETags: unchanged objects are not
 downloaded; changed/new objects are read (≤ `CONNECTOR_S3_MAX_FILE_BYTES`,
 default 2 MB; HTML goes through the existing text extractor, other files are

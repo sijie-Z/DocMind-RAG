@@ -699,6 +699,205 @@ async def test_real_minio_list_body_is_bounded_over_fake_transport(monkeypatch):
     server_sock.close()
 
 
+def _fake_http_transport(monkeypatch, response_bytes: bytes):
+    """socketpair fake transport：返回已连接 socket，并回写给定原始 HTTP 响应。"""
+    import socket
+    import threading
+
+    from app.services import connector_s3
+
+    server_sock, client_sock = socket.socketpair()
+    done = threading.Event()
+
+    def serve() -> None:
+        try:
+            received = b""
+            while b"\r\n\r\n" not in received:
+                chunk = server_sock.recv(4096)
+                if not chunk:
+                    return
+                received += chunk
+            server_sock.sendall(response_bytes)
+        except OSError:
+            pass
+        finally:
+            done.set()
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    def fake_create_connection(address, *args, **kwargs):
+        return client_sock
+
+    monkeypatch.setattr(
+        connector_s3._urllib3_connection, "create_connection", fake_create_connection
+    )
+    return server_sock, done
+
+
+def _count_response_reads(monkeypatch):
+    """统计 urllib3 HTTPResponse.read 调用：用于证明拒绝发生在读正文之前。"""
+    from urllib3.response import HTTPResponse
+
+    reads: list[int] = []
+    original = HTTPResponse.read
+
+    def counting_read(self, *args, **kwargs):
+        reads.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(HTTPResponse, "read", counting_read)
+    return reads
+
+
+def _gzip_wire(decoded: bytes) -> bytes:
+    import gzip
+
+    return gzip.compress(decoded, 9)
+
+
+@pytest.mark.asyncio
+async def test_gzip_list_response_rejected_before_decode(monkeypatch):
+    """gzip 压缩炸弹（wire < cap，decoded 远超 cap）必须在读取正文前拒绝。"""
+    import gzip
+    from dataclasses import replace
+
+    from app.services import connector_s3
+
+    decoded = b"<ListBucketResult>" + b"x" * 200_000 + b"</ListBucketResult>"
+    wire = _gzip_wire(decoded)
+    assert len(wire) < 1000 < len(decoded)
+    assert len(gzip.decompress(wire)) == len(decoded)
+
+    response = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n"
+        b"Content-Encoding: gzip\r\n" + f"Content-Length: {len(wire)}\r\n\r\n".encode() + wire
+    )
+    server_sock, done = _fake_http_transport(monkeypatch, response)
+    reads = _count_response_reads(monkeypatch)
+
+    client = connector_s3.S3ConnectorClient(allow_private_endpoints=False, max_response_bytes=1000)
+    endpoint = replace(
+        connector_s3.parse_s3_endpoint("http://8.8.8.8:9000"), addresses=("8.8.8.8",)
+    )
+    minio = client._build_minio(
+        endpoint=endpoint, access_key="ACCESS", secret_key="SECRET", region="us-east-1"
+    )
+    with pytest.raises(ConnectorFetchError) as exc:
+        await connector_s3.S3ConnectorClient._guarded(
+            client, lambda: list(minio.list_objects("docs-bucket", recursive=True))
+        )
+    assert exc.value.code == "s3_error"
+    assert "Content-Encoding" in str(exc.value)
+    # 证据：解码后 200KB+（远超 1000 上限），但客户端一次正文读取都没有发生。
+    assert len(decoded) > 200_000
+    assert reads == []
+    assert done.wait(5)
+    server_sock.close()
+
+
+@pytest.mark.asyncio
+async def test_gzip_error_response_rejected_before_decode(monkeypatch):
+    """gzip 压缩的 500 错误响应同样在读取/解析正文前有界失败。"""
+    from dataclasses import replace
+
+    from app.services import connector_s3
+
+    decoded = b"<Error>" + b"e" * 200_000 + b"</Error>"
+    wire = _gzip_wire(decoded)
+    assert len(wire) < 1000 < len(decoded)
+
+    response = (
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/xml\r\n"
+        b"Content-Encoding: gzip\r\n" + f"Content-Length: {len(wire)}\r\n\r\n".encode() + wire
+    )
+    server_sock, done = _fake_http_transport(monkeypatch, response)
+    reads = _count_response_reads(monkeypatch)
+
+    client = connector_s3.S3ConnectorClient(allow_private_endpoints=False, max_response_bytes=1000)
+    endpoint = replace(
+        connector_s3.parse_s3_endpoint("http://8.8.8.8:9000"), addresses=("8.8.8.8",)
+    )
+    minio = client._build_minio(
+        endpoint=endpoint, access_key="ACCESS", secret_key="SECRET", region="us-east-1"
+    )
+    with pytest.raises(ConnectorFetchError) as exc:
+        await connector_s3.S3ConnectorClient._guarded(
+            client, lambda: list(minio.list_objects("docs-bucket", recursive=True))
+        )
+    assert exc.value.code == "s3_error"
+    assert "Content-Encoding" in str(exc.value)
+    assert len(decoded) > 200_000
+    assert reads == []
+    assert done.wait(5)
+    server_sock.close()
+
+
+@pytest.mark.asyncio
+async def test_gzip_get_object_response_rejected_before_decode(monkeypatch):
+    """get_object 的 gzip 响应也在读取正文前拒绝（2MB 对象上限之外的双保险）。"""
+    from dataclasses import replace
+
+    from app.services import connector_s3
+
+    decoded = b"A" * 300_000
+    wire = _gzip_wire(decoded)
+    assert len(wire) < 1000 < len(decoded)
+
+    response = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+        b"Content-Encoding: gzip\r\n" + f"Content-Length: {len(wire)}\r\n\r\n".encode() + wire
+    )
+    server_sock, done = _fake_http_transport(monkeypatch, response)
+    reads = _count_response_reads(monkeypatch)
+
+    client = connector_s3.S3ConnectorClient(allow_private_endpoints=False, max_response_bytes=1000)
+    endpoint = replace(
+        connector_s3.parse_s3_endpoint("http://8.8.8.8:9000"), addresses=("8.8.8.8",)
+    )
+    real_minio = client._build_minio(
+        endpoint=endpoint, access_key="ACCESS", secret_key="SECRET", region="us-east-1"
+    )
+    client._factory = lambda **kwargs: real_minio  # type: ignore[assignment]
+
+    with pytest.raises(ConnectorFetchError) as exc:
+        await client.get_object(
+            "http://8.8.8.8:9000",
+            "docs-bucket",
+            "docs/a.md",
+            access_key="ACCESS",
+            secret_key="SECRET",
+            region="us-east-1",
+        )
+    assert exc.value.code == "s3_error"
+    assert "Content-Encoding" in str(exc.value)
+    assert len(decoded) >= 300_000
+    assert reads == []
+    assert done.wait(5)
+    server_sock.close()
+
+
+def test_identity_content_encoding_is_allowed_and_decode_disabled(monkeypatch):
+    """identity/无编码仍正常工作，且 response.decode_content 被强制 False。"""
+    import io
+
+    from urllib3.response import HTTPResponse
+
+    from app.services import connector_s3
+
+    fake_response = HTTPResponse(
+        body=io.BytesIO(b"ok"),
+        headers={"content-encoding": "identity", "content-length": "2"},
+        status=200,
+        preload_content=False,
+        request_method="GET",
+    )
+    monkeypatch.setattr(urllib3.PoolManager, "urlopen", lambda *a, **k: fake_response)
+    pool = connector_s3._PinnedNoRedirectPoolManager(pinned_ip="8.8.8.8", max_body_bytes=100)
+    response = pool.urlopen("GET", "http://minio.example:9000/x")
+    assert response.decode_content is False
+    assert response.read() == b"ok"
+
+
 @pytest.mark.asyncio
 async def test_endpoint_pins_validated_ip_against_rebinding_dns(monkeypatch):
     """校验解析公网地址、连接阶段模拟第二次解析返回 127.0.0.1：必须仍连已校验 IP。"""

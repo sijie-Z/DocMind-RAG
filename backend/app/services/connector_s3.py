@@ -17,7 +17,9 @@
   PoolManager 强制 ``preload_content=False`` 并用有界 reader 包装 ``_fp``；任何
   响应（含 ``read(None)`` / ``response.data``）超过
   ``CONNECTOR_S3_MAX_RESPONSE_BYTES``（默认 4 MB）立即
-  ``s3_response_too_large``，避免恶意 endpoint 用超大响应耗尽内存；
+  ``s3_response_too_large``，避免恶意 endpoint 用超大响应耗尽内存；同时
+  **拒绝非 identity 的 Content-Encoding**（gzip/br 等）并关闭 urllib3 解压——
+  压缩炸弹可让 <4MB wire 展开成 GB，必须在读取正文前有界失败（``s3_error``）；
 - **凭据保密**：access key/secret key 只作为 Minio 构造参数与请求签名使用；错误码、
   日志、异常消息永远不含凭据、响应体或对象内容；
 - **上限即失败**：文本对象数超过 ``CONNECTOR_S3_MAX_FILES``（默认 500）、单对象字节
@@ -96,6 +98,9 @@ NAT64_NETWORKS = (
 )
 IPV4_COMPATIBLE_NETWORK = ipaddress.ip_network("::/96")
 IPV4_TRANSLATED_NETWORK = ipaddress.ip_network("::ffff:0:0/96")
+
+# S3/MinIO 对象与 ListObjects/错误 XML 不应做 HTTP 内容编码；只接受 identity。
+ALLOWED_CONTENT_ENCODINGS = frozenset({"", "identity", "none"})
 
 _BUCKET_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
 _BUCKET_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
@@ -629,6 +634,25 @@ class _PinnedNoRedirectPoolManager(urllib3.PoolManager):
         # 禁止 urllib3 在返回前把整个响应体读进内存；后续读取由有界代理负责。
         kw["preload_content"] = False
         response = super().urlopen(method, url, redirect=False, **kw)
+        headers = getattr(response, "headers", None)
+        if headers is not None:
+            # 拒绝非 identity 的 Content-Encoding：gzip/br 等会在 urllib3 内部
+            # 解压，压缩炸弹可以 <4MB wire 展开成 GB（wire 上限防不住）。S3 对象
+            # 与 XML 响应本就不应做内容编码，直接在读取正文前有界失败。
+            try:
+                encoding = str(headers.get("content-encoding") or "").strip().lower()
+            except Exception:
+                encoding = "invalid"
+            if encoding not in ALLOWED_CONTENT_ENCODINGS:
+                close = getattr(response, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+                raise ConnectorFetchError("s3_error", "S3 响应 Content-Encoding 不受支持")
+            # 双保险：即使后续调用未显式传 decode_content，也不做解压。
+            response.decode_content = False
         fp = getattr(response, "_fp", None)
         if fp is not None and not getattr(response, "_s3_body_bounded", False):
             response._fp = _BoundedBodyReader(fp, self._max_body_bytes)
