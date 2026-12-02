@@ -309,6 +309,10 @@ jobs:
           # 应用侧用 MINIO_* 连接，服务侧用 MINIO_ROOT_* 创建根凭据。
           MINIO_ROOT_USER: docmind-test-access
           MINIO_ROOT_PASSWORD: docmind-test-secret-32chars
+        # 该镜像以非 root 用户（minio）运行，且镜像内没有 /data 目录：
+        # Docker 为声明的 VOLUME /data 创建的空匿名卷属 root，minio 用户不可写。
+        # 改用 world-writable 的 /tmp/data，避免 CI 测试容器以 root 运行。
+        command: "server /tmp/data --console-address :9001"
         ports:
           - 9000:9000
         options: >-
@@ -322,7 +326,7 @@ jobs:
       kafka:
         image: apache/kafka:3.9.1
         env:
-          KAFKA_NODE_ID: 1
+          KAFKA_NODE_ID: '1'
           KAFKA_PROCESS_ROLES: broker,controller
           KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
           KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
@@ -330,10 +334,10 @@ jobs:
           KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
           KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
           KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
-          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
-          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1'
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1'
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1'
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: '0'
           CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
         ports:
           - 9092:9092
