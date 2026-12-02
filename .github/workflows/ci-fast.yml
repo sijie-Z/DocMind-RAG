@@ -294,6 +294,54 @@ jobs:
           --health-interval=10s
           --health-timeout=5s
           --health-retries=20
+      # 批次三十三：env 里的 MINIO_ENDPOINT/KAFKA_BOOTSTRAP_SERVERS 此前指向
+      # 不存在的服务（与 ES 曾经的问题同类）。这里补上真实服务并写 E2E。
+      #
+      # MinIO：官方 Docker Hub 仓库 minio/minio 已于 2025 年删除（registry 返回
+      # 401/404），dl.min.io 对所有社区二进制返回 410。此处使用 Docker Hub 上
+      # 仍可拉取的社区镜像 alpine/minio，固定到最后一个社区 release 标签；
+      # 仅用于 CI 测试（测试凭据，非生产）。已核实镜像内含 /usr/local/bin/minio
+      # 与 BusyBox /usr/bin/wget（健康检查依赖）。
+      minio:
+        image: alpine/minio:RELEASE.2025-10-15T17-29-55Z
+        env:
+          # 必须与 job env 的 MINIO_ACCESS_KEY / MINIO_SECRET_KEY 一致：
+          # 应用侧用 MINIO_* 连接，服务侧用 MINIO_ROOT_* 创建根凭据。
+          MINIO_ROOT_USER: docmind-test-access
+          MINIO_ROOT_PASSWORD: docmind-test-secret-32chars
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd="wget -q -O - http://localhost:9000/minio/health/live"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      # Kafka：Bitnami 公共镜像目录已于 2025-08 清空（bitnami/kafka 已无 tag），
+      # 改用 Apache 官方镜像，KRaft 单节点（controller+broker 合一，无 ZooKeeper）。
+      # 配置取自 apache/kafka 官方 docker/examples 的单节点 plaintext compose。
+      kafka:
+        image: apache/kafka:3.9.1
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+          CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd="/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"
+          --health-interval=10s
+          --health-timeout=10s
+          --health-retries=20
 
     env:
       DATABASE_URL: mysql+aiomysql://root:root@127.0.0.1:3306/test_db
@@ -302,6 +350,16 @@ jobs:
       ELASTICSEARCH_HOSTS: '["http://localhost:9200"]'
       KAFKA_BOOTSTRAP_SERVERS: localhost:9092
       MINIO_ENDPOINT: localhost:9000
+      # 批次三十三：真实 MinIO/Kafka E2E。凭据与服务容器的 MINIO_ROOT_* 一致；
+      # 私网端点是 S3 连接器测试所需（连接器按安全设计始终拒绝 localhost/IP 环回，
+      # 测试会改用一个非环回的本机私网地址访问同一端口）。
+      MINIO_ACCESS_KEY: docmind-test-access
+      MINIO_SECRET_KEY: docmind-test-secret-32chars
+      MINIO_SECURE: 'false'
+      MINIO_BUCKET_NAME: docmind-test
+      CONNECTOR_S3_ALLOW_PRIVATE_ENDPOINTS: 'true'
+      # 哨兵：服务不可达时失败而不是整组静默 skip（只在 CI 设置）。
+      REQUIRE_MINIO_KAFKA: '1'
       # nightly 里这行在工作流级 env，这里下移到 job 级（ci-fast 的其它 job 不需要它）。
       # 不加它，tests/integration 下 3 个带 skipif(RUN_INTEGRATION != "1") 的文件会整组跳过。
       RUN_INTEGRATION: '1'
