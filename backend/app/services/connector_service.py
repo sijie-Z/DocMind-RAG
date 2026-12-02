@@ -113,14 +113,17 @@ from app.services.connector_notion import (
     validate_notion_token,
 )
 from app.services.connector_s3 import (
+    S3_BINARY_MIME_TYPES,
     S3ClientProtocol,
     S3ConnectorClient,
     S3Object,
     S3ValidationError,
     build_default_s3_client,
+    is_s3_binary_key,
     normalize_s3_bucket,
     normalize_s3_prefix,
     normalize_s3_region,
+    s3_binary_extension,
     s3_item_url,
     validate_s3_access_key,
     validate_s3_endpoint,
@@ -367,16 +370,23 @@ class _ItemSnapshot:
 
 @dataclass(frozen=True)
 class _PreparedDocument:
-    """抓取阶段完成的对象上传与正文派生（不触碰 DB）。"""
+    """抓取阶段完成的对象上传与正文派生（不触碰 DB）。
+
+    批次三十四修订：**不保留对象正文/原始字节**。二进制文档可达 20MB，若每个
+    待落库条目都持有 payload，500 个对象会让一次同步驻留数 GB 内存；上传在
+    ``prepare`` 阶段完成，后续只保留元数据（``file_size``/``md5_hash`` 等）。
+    """
 
     doc_id: str
     object_name: str
-    content: bytes
+    file_size: int
     digest: str
     filename: str
     title: str
     md5_hash: str
     text_length: int
+    file_type: DocumentType = DocumentType.TXT
+    mime_type: str = "text/plain"
 
 
 @dataclass
@@ -3003,7 +3013,12 @@ class ConnectorService:
         access_key: str,
         secret_key: str,
     ) -> _ItemOutcome:
-        """单个 s3 对象：ETag 未变且已有文档则跳过下载，否则读取文本建文档。"""
+        """单个 s3 对象：ETag 未变且已有文档则跳过下载。
+
+        按扩展名分派（批次三十四）：文本对象走既有 html 抽取/UTF-8 解码路径；
+        ``.pdf``/``.docx`` 使用 ``get_object`` 返回的**原始字节**建文档（绝不把
+        二进制当文本解码），Document 类型/MIME 与对象名后缀均来自扩展名。
+        """
         key = snapshot.s3_key
         current_etag = snapshot.s3_object_etag
         if not key or not current_etag:
@@ -3050,20 +3065,45 @@ class ConnectorService:
                 error_code="s3_error",
                 error_text=f"s3_error: {type(exc).__name__}",
             )
-        result = FetchResult(
-            final_url=snapshot.normalized_url,
-            status_code=200,
-            etag=current_etag,
-            last_modified=None,
-            content_type="text/plain",
-            text=content.text,
-            title=content.title,
-            sha256=hashlib.sha256(content.text.encode("utf-8")).hexdigest(),
-        )
         try:
-            prepared = await ConnectorService._prepare_document(source, result, uploader)
+            if is_s3_binary_key(key):
+                raw = content.raw
+                if not isinstance(raw, bytes) or not raw:
+                    raise ConnectorFetchError("s3_empty_content", "对象内容为空")
+                prepared = await ConnectorService._prepare_binary_document(
+                    source, key, raw, uploader
+                )
+                result = FetchResult(
+                    final_url=snapshot.normalized_url,
+                    status_code=200,
+                    etag=current_etag,
+                    last_modified=None,
+                    content_type=prepared.mime_type,
+                    text=None,
+                    title=None,
+                    sha256=prepared.digest,
+                )
+            else:
+                if content.text is None:
+                    raise ConnectorFetchError("s3_decode", "文本对象缺少正文")
+                result = FetchResult(
+                    final_url=snapshot.normalized_url,
+                    status_code=200,
+                    etag=current_etag,
+                    last_modified=None,
+                    content_type="text/plain",
+                    text=content.text,
+                    title=content.title,
+                    sha256=hashlib.sha256(content.text.encode("utf-8")).hexdigest(),
+                )
+                prepared = await ConnectorService._prepare_document(source, result, uploader)
         except ConnectorFetchError as exc:
-            return _ItemOutcome("error", error_code=exc.code, error_text=_error_text(exc))
+            return _ItemOutcome(
+                "error",
+                item_status=ITEM_NOT_FOUND if exc.not_found else ITEM_ERROR,
+                error_code=exc.code,
+                error_text=_error_text(exc),
+            )
         except Exception as exc:
             logger.error(
                 "[CONNECTOR] S3 建文档前置处理失败 item=%s: %s",
@@ -3224,6 +3264,45 @@ class ConnectorService:
         return _ReconcileResult(error_code="s3_reconcile_conflict")
 
     @staticmethod
+    async def _prepare_binary_document(
+        source: _SourceSnapshot,
+        key: str,
+        raw: bytes,
+        uploader: Uploader,
+    ) -> _PreparedDocument:
+        """S3 二进制文档（批次三十四）：原始字节上传 + 现有解析管线。
+
+        - sha256(raw) 作为 digest（item.content_sha256）与对象名；
+        - 上传的是**原始文件字节**，content_type 按扩展名（pdf/docx）；
+        - filename = key 的 basename（有界 255），title = filename；
+        - Document 类型为 PDF/WORD、MIME 为真实二进制类型，``text_length=0``
+          （绝不把二进制当文本解码）。
+        """
+        ext = s3_binary_extension(key)
+        if ext is None:
+            raise ConnectorFetchError("s3_error", "S3 二进制对象扩展名不受支持")
+        if not raw:
+            raise ConnectorFetchError("s3_empty_content", "对象内容为空")
+        mime_type = S3_BINARY_MIME_TYPES[ext]
+        digest = hashlib.sha256(raw).hexdigest()
+        object_name = f"connector/{source.organization_id}/{digest}{ext}"
+        await uploader(object_name, raw, mime_type)
+        basename = key.rsplit("/", 1)[-1].strip()
+        filename = (basename or f"connector-{digest[:8]}{ext}")[:255]
+        return _PreparedDocument(
+            doc_id=str(uuid.uuid4()),
+            object_name=object_name,
+            file_size=len(raw),
+            digest=digest,
+            filename=filename,
+            title=filename[:500],
+            md5_hash=hashlib.md5(raw, usedforsecurity=False).hexdigest(),
+            text_length=0,
+            file_type=DocumentType.PDF if ext == ".pdf" else DocumentType.WORD,
+            mime_type=mime_type,
+        )
+
+    @staticmethod
     async def _prepare_document(
         source: _SourceSnapshot,
         result: FetchResult,
@@ -3242,12 +3321,14 @@ class ConnectorService:
         return _PreparedDocument(
             doc_id=str(uuid.uuid4()),
             object_name=object_name,
-            content=content,
+            file_size=len(content),
             digest=digest,
             filename=filename,
             title=(result.title or filename)[:500],
             md5_hash=hashlib.md5(content, usedforsecurity=False).hexdigest(),
             text_length=len(text),
+            file_type=DocumentType.TXT,
+            mime_type="text/plain",
         )
 
     @staticmethod
@@ -3260,9 +3341,9 @@ class ConnectorService:
             id=prepared.doc_id,
             filename=prepared.filename,
             file_path=prepared.object_name,
-            file_size=len(prepared.content),
-            file_type=DocumentType.TXT,
-            mime_type="text/plain",
+            file_size=prepared.file_size,
+            file_type=prepared.file_type,
+            mime_type=prepared.mime_type,
             md5_hash=prepared.md5_hash,
             status=DocumentStatus.PENDING,
             organization_id=source.organization_id,

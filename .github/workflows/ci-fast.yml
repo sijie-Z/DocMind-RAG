@@ -232,7 +232,10 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
       (github.event_name == 'pull_request' && github.base_ref == 'develop')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 30 → 45：批次三十三加入真实 MinIO/Kafka E2E 后，本 job 在 develop 上
+    # 曾于 30 分钟被 cancel（PR 上约 29m45s，余量过小）。保留完整 tests/ 单进程
+    # 语义，只放宽墙钟预算。
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:

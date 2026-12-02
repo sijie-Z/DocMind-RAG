@@ -254,7 +254,7 @@ DocMind/
 | Chat | `/chat` | Session CRUD, SSE streaming Q&A, strict mode, debug endpoints, OpenAI-compatible `/chat/completions` |
 | Knowledge | `/knowledge` | Knowledge retrieval, statistics, settings, retrieval eval cases and run history (bad case capture) |
 | Knowledge Bases | `/knowledge-bases` | Multi-knowledge-base entity CRUD (organization-scoped) |
-| Data Sources | `/knowledge-sources` | URL/sitemap/GitHub/Notion/S3 connector: source CRUD, sync-now, scheduled incremental fetch; `url` sources fetch configured pages, `sitemap` sources discover the whole site before incremental fetch, `github` sources recursively discover Markdown/text files in a repository + branch and sync by blob SHA, `notion` sources BFS-discover a page tree from root pages and sync by `last_edited_time`, and `s3` sources discover text objects under a bucket + prefix and sync by object ETag; every run that actually holds the sync lock (including skipped/interrupted) leaves a read-only run-history row at `/runs`; pre-claim locked/in_progress attempts are not recorded (batches 20/23/24/28/29/30, gated by `CONNECTOR_ENABLED`) |
+| Data Sources | `/knowledge-sources` | URL/sitemap/GitHub/Notion/S3 connector: source CRUD, sync-now, scheduled incremental fetch; `url` sources fetch configured pages, `sitemap` sources discover the whole site before incremental fetch, `github` sources recursively discover Markdown/text files in a repository + branch and sync by blob SHA, `notion` sources BFS-discover a page tree from root pages and sync by `last_edited_time`, and `s3` sources discover text objects and PDF/DOCX under a bucket + prefix and sync by object ETag; every run that actually holds the sync lock (including skipped/interrupted) leaves a read-only run-history row at `/runs`; pre-claim locked/in_progress attempts are not recorded (batches 20/23/24/28/29/30, gated by `CONNECTOR_ENABLED`) |
 | Rubric Eval | `/eval` | Answer-level rubric specs (weighted yes/no with NEUTRAL/STRICT/LENIENT remapping), immutable versions and read-only diff, judge/fake runs with judge-vs-human-gold calibration (agreement + confusion matrix); scores **answers**, distinct from retrieval recall@k under `/knowledge/eval` |
 | Answer Quality Eval | `/eval/answer-quality` | Immutable run snapshots and trends from fixed-dimension judge scoring; distinct from rubric (user specs) and retrieval recall@k |
 | Contract Review | `/reviews` | Review cases / items / evidence snapshots + deterministic extraction and V1/V2 alignment + per-item decisions and report export (parser-original quotes + version hashes); org template library (immutable versions + read-only diff); inbound counterparty redline fact ledger (DOCX revisions/comments parsed, explicit unparsed rows, append-only, optimistic-locking disposition) |
@@ -380,8 +380,8 @@ out of scope.
 **S3 / MinIO object storage connector (batch 30)**: `source_type=s3` lists objects
 (ListObjectsV2 with recursive pagination) under `s3_endpoint` + `s3_bucket` and an
 optional `s3_prefix` (≤500 characters, must not start with `/`), importing only
-`.md/.markdown/.txt/.html/.htm/.rst/.csv/.json` text objects while skipping
-directory placeholder keys. A single discovery is capped at
+`.md/.markdown/.txt/.html/.htm/.rst/.csv/.json` text objects and `.pdf/.docx` binary
+documents while skipping directory placeholder keys. A single discovery is capped at
 `CONNECTOR_S3_MAX_FILES` (default 500); exceeding it fails the whole discovery
 (`s3_too_many_files`) instead of silently truncating, and an empty result is
 `s3_empty`. The endpoint is user/admin supplied, so both save and each sync run
@@ -393,17 +393,26 @@ network must enable it), every DNS-resolved address is checked, and one address
 from the **validated set** is pinned as the TCP target (HTTP Host header and
 HTTPS SNI keep the original hostname and there is no second DNS lookup at connect
 time, closing DNS-rebinding; an empty set or a target outside the set fails
-closed). HTTP redirects are disabled. All HTTP response bodies (including the
-ListObjects and error XML that minio preloads/caches) are capped by
+closed). HTTP redirects are disabled. Metadata response bodies (the ListObjects and
+error XML that minio preloads/caches) are capped by
 `CONNECTOR_S3_MAX_RESPONSE_BYTES` (default 4 MB, measured on the wire) with
-`s3_response_too_large`; **non-identity Content-Encoding (gzip/br etc.) is
+`s3_response_too_large`; object-body GET 200 responses are allowed up to
+`max(response cap, CONNECTOR_S3_MAX_BINARY_BYTES)` and are then bounded by object
+type in the fetch layer. Oversized binary objects always surface
+`s3_file_too_large`, including when the HTTP bounded reader trips first. **Non-identity Content-Encoding (gzip/br etc.) is
 rejected before any body is read** (`s3_error`) and urllib3 decompression is
 disabled, so a <4 MB compression bomb cannot expand into GBs.
 Incremental sync uses object ETags: unchanged objects are not
 downloaded; changed/new objects are read (≤ `CONNECTOR_S3_MAX_FILE_BYTES`,
 default 2 MB; HTML goes through the existing text extractor, other files are
 strictly UTF-8 decoded, failure `s3_decode`) and go through the existing document
-pipeline; removed objects are marked `not_found` + `not_in_s3` while keeping the
+pipeline; `.pdf`/`.docx` files are read as **raw bytes** (≤
+`CONNECTOR_S3_MAX_BINARY_BYTES`, default 20 MB; oversized `s3_file_too_large`,
+empty `s3_empty_content`; never text-decoded), uploaded byte-for-byte as
+`connector/{org}/{sha256}{ext}`, stored as a PDF/WORD Document with the real MIME
+(`application/pdf` / docx MIME) and `content_length=0`, and still enqueue a
+`trigger_type=connector` processing job for the existing parser (parse quality
+depends on that parser); removed objects are marked `not_found` + `not_in_s3` while keeping the
 document and cursor. Access/secret keys are encrypted at rest with
 `WEBHOOK_ENCRYPTION_KEY` (Fernet); saving them without a key is rejected with 422,
 and responses only expose `has_s3_credentials` — never plaintext or ciphertext in
@@ -411,9 +420,9 @@ logs, audit entries or responses. Changing endpoint/bucket/prefix/credentials
 clears the affected items' cursors and forces a refetch; if any of these are
 changed concurrently during discovery or per-object fetch, the run is abandoned
 as `source_changed` without pruning items or writing stale cursors. Secret keys
-are preserved byte-for-byte (never stripped). PDF/DOCX parsing, S3 event
-notifications/queues, cross-account AssumeRole and object-deletion propagation are
-out of scope.
+are preserved byte-for-byte (never stripped). PPTX/XLSX/image OCR and other binary
+formats, S3 event notifications/queues, cross-account AssumeRole and object-deletion
+propagation are out of scope.
 
 **Sync run history boundary**: each source keeps only the newest
 `CONNECTOR_SYNC_RUN_RETENTION` (default 50) runs; older rows are deleted by id

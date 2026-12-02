@@ -22,9 +22,14 @@
   压缩炸弹可让 <4MB wire 展开成 GB，必须在读取正文前有界失败（``s3_error``）；
 - **凭据保密**：access key/secret key 只作为 Minio 构造参数与请求签名使用；错误码、
   日志、异常消息永远不含凭据、响应体或对象内容；
-- **上限即失败**：文本对象数超过 ``CONNECTOR_S3_MAX_FILES``（默认 500）、单对象字节
+- **上限即失败**：对象数（文本 + 二进制）超过 ``CONNECTOR_S3_MAX_FILES``（默认 500）、单对象字节
   超过 ``CONNECTOR_S3_MAX_FILE_BYTES``（默认 2 MB）、空结果都抛
   ``ConnectorFetchError``，由服务层决定「发现失败不插入/不裁剪」，绝不静默截断；
+- **二进制文档（批次三十四）**：``.pdf``/``.docx`` 与文本对象一起发现；``get_object``
+  返回**原始字节**（绝不当 UTF-8 文本解码），受 ``CONNECTOR_S3_MAX_BINARY_BYTES``
+  （默认 20 MB）约束，超限 ``s3_file_too_large``、空对象 ``s3_empty_content``。
+  ``.pptx``/``.xlsx`` 等其它二进制格式仍不在白名单内；对象正文的 HTTP 响应体上限
+  放宽到二进制上限，ListObjects/错误 XML 仍用 ``CONNECTOR_S3_MAX_RESPONSE_BYTES``；
 - **不重试风暴**：底层 urllib3 关闭自动重试；限流只返回稳定错误码
   ``s3_rate_limited``（Retry-After 仅用于有界服务端日志）。
 
@@ -60,7 +65,16 @@ from app.services.connector_fetch import ConnectorFetchError, extract_text
 logger = logging.getLogger(__name__)
 
 # 可导入的文本对象扩展名（大小写不敏感；目录占位键以 / 结尾，直接跳过）。
-S3_DOC_EXTENSIONS = (".md", ".markdown", ".txt", ".html", ".htm", ".rst", ".csv", ".json")
+S3_TEXT_EXTENSIONS = (".md", ".markdown", ".txt", ".html", ".htm", ".rst", ".csv", ".json")
+# 二进制文档扩展名（批次三十四）：原始字节上传 + 现有解析管线；内容绝不当文本解码。
+S3_BINARY_EXTENSIONS = (".pdf", ".docx")
+# 发现阶段的可导入扩展名 = 文本 + 二进制；.pptx/.xlsx 等仍不在白名单内。
+S3_DOC_EXTENSIONS = S3_TEXT_EXTENSIONS + S3_BINARY_EXTENSIONS
+# 二进制对象的 MIME（上传 MinIO 时的 content_type；与 file_service 保持一致）。
+S3_BINARY_MIME_TYPES = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
 
 S3_ENDPOINT_MAX_LENGTH = 500
 S3_BUCKET_MIN_LENGTH = 3
@@ -154,11 +168,16 @@ class S3Object:
 
 @dataclass(frozen=True)
 class S3ObjectContent:
-    """单个对象的文本内容（html 已抽取，其它按 UTF-8 解码）。"""
+    """单个对象的内容。
 
-    text: str
+    文本对象：``text`` 为 html 抽取/UTF-8 解码后的正文，``raw`` 为 None；
+    二进制对象（.pdf/.docx）：``raw`` 为**原始字节**（绝不解码），``text`` 为 None。
+    """
+
+    text: str | None
     title: str | None
     byte_length: int
+    raw: bytes | None = None
 
 
 class S3ClientProtocol(Protocol):
@@ -462,6 +481,28 @@ def validate_s3_secret_key(raw: object) -> str:
     return _validate_credential(raw, "secret key", strip=False)
 
 
+def s3_binary_extension(key: object) -> str | None:
+    """对象键的二进制文档扩展名（小写）；非二进制/不合法 → None。"""
+    if not isinstance(key, str) or not key:
+        return None
+    lowered = key.lower()
+    for ext in S3_BINARY_EXTENSIONS:
+        if lowered.endswith(ext) and len(lowered) > len(ext):
+            return ext
+    return None
+
+
+def is_s3_binary_key(key: object) -> bool:
+    """对象键是否按二进制文档处理（.pdf/.docx；大小写不敏感）。"""
+    return s3_binary_extension(key) is not None
+
+
+def s3_binary_mime_type(key: object) -> str | None:
+    """二进制对象的 MIME；文本/不支持扩展名 → None。"""
+    ext = s3_binary_extension(key)
+    return S3_BINARY_MIME_TYPES[ext] if ext is not None else None
+
+
 def is_s3_doc_key(key: object) -> bool:
     """对象键是否可导入：非空、非目录占位、扩展名白名单、长度/控制字符安全。"""
     if not isinstance(key, str) or not key:
@@ -610,7 +651,14 @@ class _PinnedNoRedirectPoolManager(urllib3.PoolManager):
         "https": _PinnedHTTPSConnectionPool,
     }
 
-    def __init__(self, *, pinned_ip: str, max_body_bytes: int, **kwargs) -> None:
+    def __init__(
+        self,
+        *,
+        pinned_ip: str,
+        max_body_bytes: int,
+        max_object_bytes: int | None = None,
+        **kwargs,
+    ) -> None:
         if not pinned_ip:
             raise ConnectorFetchError("s3_endpoint_invalid", ENDPOINT_INVALID_MESSAGE)
         # 自定义字段不能进 connection_pool_kw：urllib3 的 PoolKey 归一化只接受
@@ -618,6 +666,12 @@ class _PinnedNoRedirectPoolManager(urllib3.PoolManager):
         # 因此在 _new_pool 里把已校验 IP/响应上限注入 pool 构造参数。
         self._pinned_ip = pinned_ip
         self._max_body_bytes = max(1, int(max_body_bytes))
+        # 对象正文（get_object 200 响应）的最大字节数：二进制文档上限可能高于
+        # 元数据/错误 XML 的响应体上限。直接构造 pool（测试/兼容路径）时默认相同。
+        self._max_object_bytes = max(
+            self._max_body_bytes,
+            int(max_object_bytes) if max_object_bytes is not None else self._max_body_bytes,
+        )
         super().__init__(**kwargs)
         # PoolManager.__init__ 会写实例属性，覆盖类属性；这里必须再设一次。
         self.pool_classes_by_scheme = dict(type(self).pool_classes_by_scheme)
@@ -655,7 +709,16 @@ class _PinnedNoRedirectPoolManager(urllib3.PoolManager):
             response.decode_content = False
         fp = getattr(response, "_fp", None)
         if fp is not None and not getattr(response, "_s3_body_bounded", False):
-            response._fp = _BoundedBodyReader(fp, self._max_body_bytes)
+            # 对象正文（无查询串的 200 GET）允许到二进制上限；ListObjects、
+            # bucket 元数据与错误 XML 等仍用更小的响应体上限，保持 DoS 防线。
+            limit = self._max_body_bytes
+            if (
+                getattr(response, "status", None) == 200
+                and str(method).upper() == "GET"
+                and "?" not in str(url)
+            ):
+                limit = self._max_object_bytes
+            response._fp = _BoundedBodyReader(fp, limit)
             response._s3_body_bounded = True
         return response
 
@@ -741,6 +804,7 @@ class S3ConnectorClient:
         resolver: Resolver | None = None,
         max_files: int | None = None,
         max_file_bytes: int | None = None,
+        max_binary_bytes: int | None = None,
         max_response_bytes: int | None = None,
         allow_private_endpoints: bool | None = None,
         timeout_seconds: float = 15.0,
@@ -757,6 +821,14 @@ class S3ConnectorClient:
         self._max_file_bytes = max(
             1,
             int(settings.CONNECTOR_S3_MAX_FILE_BYTES if max_file_bytes is None else max_file_bytes),
+        )
+        self._max_binary_bytes = max(
+            1,
+            int(
+                settings.CONNECTOR_S3_MAX_BINARY_BYTES
+                if max_binary_bytes is None
+                else max_binary_bytes
+            ),
         )
         self._max_response_bytes = max(
             1,
@@ -783,6 +855,10 @@ class S3ConnectorClient:
         return self._max_file_bytes
 
     @property
+    def max_binary_bytes(self) -> int:
+        return self._max_binary_bytes
+
+    @property
     def max_response_bytes(self) -> int:
         return self._max_response_bytes
 
@@ -805,6 +881,7 @@ class S3ConnectorClient:
         http_client = _PinnedNoRedirectPoolManager(
             pinned_ip=pinned_ip,
             max_body_bytes=self._max_response_bytes,
+            max_object_bytes=max(self._max_response_bytes, self._max_binary_bytes),
             timeout=timeout,
             maxsize=4,
             cert_reqs="CERT_REQUIRED",
@@ -907,11 +984,11 @@ class S3ConnectorClient:
                     # 绝不静默截断：截断会让未列出的既有条目被误判为已删除。
                     raise ConnectorFetchError(
                         "s3_too_many_files",
-                        f"S3 文本对象数超过上限 {self._max_files}",
+                        f"S3 对象数超过上限 {self._max_files}",
                     )
             found.sort(key=lambda item: item.key)
             if not found:
-                raise ConnectorFetchError("s3_empty", "bucket/prefix 下未发现可导入的文本对象")
+                raise ConnectorFetchError("s3_empty", "bucket/prefix 下未发现可导入的对象")
             return found
 
         return await self._guarded(_list)
@@ -926,7 +1003,12 @@ class S3ConnectorClient:
         secret_key: str,
         region: str | None = None,
     ) -> S3ObjectContent:
-        """读取单个对象：流式读取 + 字节上限 + html 抽取/UTF-8 解码。"""
+        """读取单个对象（流式 + 字节上限）。
+
+        文本对象：2 MB 上限，html 抽取/UTF-8 解码（既有路径不变）；
+        二进制对象（.pdf/.docx）：``CONNECTOR_S3_MAX_BINARY_BYTES`` 上限，返回
+        **原始字节**（``raw``），绝不当文本解码；空对象 ``s3_empty_content``。
+        """
         parsed = await self._validated_endpoint(endpoint)
         try:
             clean_bucket = normalize_s3_bucket(bucket)
@@ -940,6 +1022,9 @@ class S3ConnectorClient:
             or _contains_control(key)
         ):
             raise ConnectorFetchError("s3_error", "S3 对象键不合法")
+
+        binary_ext = s3_binary_extension(key)
+        max_bytes = self._max_binary_bytes if binary_ext is not None else self._max_file_bytes
 
         def _get() -> bytes:
             client = self._factory(
@@ -956,11 +1041,20 @@ class S3ConnectorClient:
                     if not chunk:
                         break
                     body.extend(chunk)
-                    if len(body) > self._max_file_bytes:
+                    if len(body) > max_bytes:
                         raise ConnectorFetchError(
                             "s3_file_too_large",
-                            f"对象超过大小上限 {self._max_file_bytes} 字节",
+                            f"对象超过大小上限 {max_bytes} 字节",
                         )
+            except ConnectorFetchError as exc:
+                # 二进制对象的有界响应读取触发的是 HTTP 层 s3_response_too_large；
+                # 对调用方统一映射为对象语义的 s3_file_too_large（文档承诺的错误码）。
+                if binary_ext is not None and exc.code == "s3_response_too_large":
+                    raise ConnectorFetchError(
+                        "s3_file_too_large",
+                        f"对象超过大小上限 {max_bytes} 字节",
+                    ) from exc
+                raise
             finally:
                 close = getattr(response, "close", None)
                 release = getattr(response, "release_conn", None)
@@ -971,6 +1065,10 @@ class S3ConnectorClient:
             return bytes(body)
 
         raw = await self._guarded(_get)
+        if binary_ext is not None:
+            if not raw:
+                raise ConnectorFetchError("s3_empty_content", "对象内容为空")
+            return S3ObjectContent(text=None, title=None, byte_length=len(raw), raw=raw)
         return _decode_s3_content(key, raw)
 
 
@@ -981,6 +1079,7 @@ def build_default_s3_client() -> S3ConnectorClient:
     return S3ConnectorClient(
         max_files=int(settings.CONNECTOR_S3_MAX_FILES),
         max_file_bytes=int(settings.CONNECTOR_S3_MAX_FILE_BYTES),
+        max_binary_bytes=int(settings.CONNECTOR_S3_MAX_BINARY_BYTES),
         max_response_bytes=int(settings.CONNECTOR_S3_MAX_RESPONSE_BYTES),
         allow_private_endpoints=bool(settings.CONNECTOR_S3_ALLOW_PRIVATE_ENDPOINTS),
         timeout_seconds=float(settings.CONNECTOR_TIMEOUT_SECONDS),
@@ -989,19 +1088,25 @@ def build_default_s3_client() -> S3ConnectorClient:
 
 
 __all__ = [
+    "S3_BINARY_EXTENSIONS",
+    "S3_BINARY_MIME_TYPES",
     "S3_DOC_EXTENSIONS",
+    "S3_TEXT_EXTENSIONS",
     "S3ConnectorClient",
     "S3Endpoint",
     "S3Object",
     "S3ObjectContent",
     "S3ValidationError",
     "build_default_s3_client",
+    "is_s3_binary_key",
     "is_s3_doc_key",
     "normalize_s3_bucket",
     "normalize_s3_etag",
     "normalize_s3_prefix",
     "normalize_s3_region",
     "parse_s3_endpoint",
+    "s3_binary_extension",
+    "s3_binary_mime_type",
     "s3_item_url",
     "validate_s3_access_key",
     "validate_s3_endpoint",

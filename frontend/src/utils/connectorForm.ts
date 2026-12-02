@@ -35,6 +35,11 @@ export const CONNECTOR_S3_BUCKET_MAX_LENGTH = 63
 export const CONNECTOR_S3_PREFIX_MAX_LENGTH = 500
 export const CONNECTOR_S3_REGION_MAX_LENGTH = 64
 export const CONNECTOR_S3_CREDENTIAL_MAX_LENGTH = 500
+/**
+ * 批次三十四：与后端 CONNECTOR_S3_MAX_BINARY_BYTES 默认值一致（提示用，单位 MB）。
+ * 前端提示通过 i18n 插值引用，避免配置调整后文案漂移。
+ */
+export const CONNECTOR_S3_MAX_BINARY_MB = 20
 
 export type ConnectorSourceType = 'url' | 'sitemap' | 'github' | 'notion' | 's3'
 

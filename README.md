@@ -253,7 +253,7 @@ DocMind/
 | 聊天 | `/chat` | 会话 CRUD、SSE 流式问答、严格模式、调试端点、OpenAI 兼容 `/chat/completions` |
 | 知识库 | `/knowledge` | 知识库文档检索、统计、设置、检索评测用例/运行历史（bad case 捕获） |
 | 知识库管理 | `/knowledge-bases` | 多知识库实体 CRUD（组织隔离） |
-| 数据源 | `/knowledge-sources` | URL/Sitemap/GitHub/Notion/S3 连接器：数据源 CRUD、立即同步、定时增量抓取；`url` 源逐条抓取，`sitemap` 源每次同步先发现全站页面再增量抓取，`github` 源按仓库+分支递归发现 Markdown/文本文件并按 blob SHA 增量抓取，`notion` 源从根页面 BFS 发现页面树并按 `last_edited_time` 增量抓取，`s3` 源从 bucket + 前缀发现文本对象并按对象 ETag 增量抓取；每次**实际持有同步锁**的运行（含跳过/中断）留一条只读运行历史 `/runs`，claim 前即返回的 locked/in_progress 不记录（批次二十/二十三/二十四/二十八/二十九/三十，`CONNECTOR_ENABLED` 门控） |
+| 数据源 | `/knowledge-sources` | URL/Sitemap/GitHub/Notion/S3 连接器：数据源 CRUD、立即同步、定时增量抓取；`url` 源逐条抓取，`sitemap` 源每次同步先发现全站页面再增量抓取，`github` 源按仓库+分支递归发现 Markdown/文本文件并按 blob SHA 增量抓取，`notion` 源从根页面 BFS 发现页面树并按 `last_edited_time` 增量抓取，`s3` 源从 bucket + 前缀发现文本对象与 PDF/DOCX 并按对象 ETag 增量抓取；每次**实际持有同步锁**的运行（含跳过/中断）留一条只读运行历史 `/runs`，claim 前即返回的 locked/in_progress 不记录（批次二十/二十三/二十四/二十八/二十九/三十，`CONNECTOR_ENABLED` 门控） |
 | Rubric 评测 | `/eval` | 回答级 rubric 评分表（加权 yes/no + NEUTRAL/STRICT/LENIENT 重映射）、不可变版本与只读 diff、judge/fake 运行与 judge 人工金标校准（一致率 + 混淆矩阵）；评的是**答案**，与 `/knowledge/eval` 的检索 recall@k 不同口径 |
 | 答案质量评测 | `/eval/answer-quality` | 固定维度连续分评委运行的不可变历史快照与趋势；与 rubric（用户评分表）和检索 recall@k 是三套判定对象 |
 | 合同核验 | `/reviews` | 核验案件/核验项/证据快照 + 确定性抽取与 V1/V2 对齐 + 逐项决策与核验单导出（原文证据 + 版本哈希）；组织级模板库（不可变版本 + 只读 diff）；对方红线事实台账（DOCX 修订/批注解析、显式 unparsed、append-only、乐观锁 disposition） |
@@ -351,8 +351,9 @@ Notion API 主机固定为 `https://api.notion.com`（不接受用户配置，�
 
 **S3 / MinIO 对象存储连接器（批次三十）**：`source_type=s3` 从 `s3_endpoint` +
 `s3_bucket` + 可选 `s3_prefix`（≤500，不能以 `/` 开头）列出对象（ListObjectsV2
-递归分页），只导入 `.md/.markdown/.txt/.html/.htm/.rst/.csv/.json` 文本对象并跳过
-目录占位键；单次发现对象数 ≤ `CONNECTOR_S3_MAX_FILES`（默认 500），超过即整次发现
+递归分页），只导入 `.md/.markdown/.txt/.html/.htm/.rst/.csv/.json` 文本对象与
+`.pdf/.docx` 二进制文档并跳过目录占位键；单次发现对象数 ≤ `CONNECTOR_S3_MAX_FILES`
+（默认 500），超过即整次发现
 失败（`s3_too_many_files`），绝不静默截断；空结果 `s3_empty`。endpoint 由用户/
 管理员提供，保存与每次同步都会做 SSRF 校验：仅 http/https、无
 userinfo/query/fragment/路径；环回、链路本地与云元数据地址
@@ -361,19 +362,29 @@ userinfo/query/fragment/路径；环回、链路本地与云元数据地址
 时允许，DNS 解析后的每个地址都会校验，并从**已校验地址集合**中固定一个 IP 作为
 TCP 连接目标（HTTP Host 头与 HTTPS SNI 仍使用原主机名，连接阶段不再做第二次 DNS
 解析，杜绝 DNS-rebinding 改写连接；集合为空/目标不在集合内一律 fail closed），HTTP
-层禁用重定向跟随。所有 HTTP 响应体（含 minio 预载/缓存的 ListObjects 与错误 XML）
-统一受 `CONNECTOR_S3_MAX_RESPONSE_BYTES`（默认 4 MB，按线上字节计）约束，超限
-`s3_response_too_large`；**非 identity 的 Content-Encoding（gzip/br 等）在读取正文前
+层禁用重定向跟随。ListObjects/错误 XML 等元数据响应体（含 minio 预载/缓存）统一受
+`CONNECTOR_S3_MAX_RESPONSE_BYTES`（默认 4 MB，按线上字节计）约束，超限
+`s3_response_too_large`；对象正文 GET 200 的响应体上限放宽到
+`max(响应上限, CONNECTOR_S3_MAX_BINARY_BYTES)`，再由抓取层按对象类型判大小。
+二进制对象读取超限统一报 `s3_file_too_large`（即使先触发的是 HTTP 有界 reader 的
+`s3_response_too_large`）。
+**非 identity 的 Content-Encoding（gzip/br 等）在读取正文前
 直接拒绝**（`s3_error`）并关闭 urllib3 解压，防止 <4MB 的压缩炸弹展开成 GB。增量按
 对象 ETag：未变化不下载；变化/新对象
 读取正文（单对象 ≤ `CONNECTOR_S3_MAX_FILE_BYTES`，默认 2 MB；HTML 走现有正文抽取，
-其它按 UTF-8 解码，失败 `s3_decode`）后走既有文档处理链路；对象移除标记
+其它按 UTF-8 解码，失败 `s3_decode`）后走既有文档处理链路；`.pdf`/`.docx` 读取
+**原始字节**（单对象 ≤ `CONNECTOR_S3_MAX_BINARY_BYTES`，默认 20 MB，超限
+`s3_file_too_large`、空对象 `s3_empty_content`，绝不当文本解码），以
+`connector/{org}/{sha256}{ext}` 原样上传，Document 标记 PDF/WORD 与真实 MIME
+（`application/pdf` / docx MIME）、`content_length=0`，并照常创建
+`trigger_type=connector` 的处理任务交给现有解析管线（解析质量取决于现有 parser）。
+对象移除标记
 `not_found` + `not_in_s3` 并保留已生成文档与增量游标。access key/secret key 使用
 `WEBHOOK_ENCRYPTION_KEY`（Fernet）加密入库；未配置密钥时拒绝保存（422），响应只
 暴露 `has_s3_credentials`，明文与密文绝不出现在日志/审计/响应中。endpoint/bucket/
 prefix/凭据变更会清空受影响条目的游标并强制重抓；发现/抓取期间这些配置被并发改写时
 按 `source_changed` 放弃本轮（不裁剪任何条目、不落旧游标）。secret key 逐字符保留
-（不 strip）。不支持 PDF/DOCX 等二进制解析、S3 事件通知/队列、跨账号 AssumeRole 与
+（不 strip）。不支持 PPTX/XLSX/图片 OCR 等其它二进制格式、S3 事件通知/队列、跨账号 AssumeRole 与
 对象删除传播。
 
 **同步运行历史已知边界**：每源只保留最近

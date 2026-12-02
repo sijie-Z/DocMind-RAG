@@ -20,12 +20,14 @@ from app.services.connector_s3 import (
     S3ConnectorClient,
     S3ValidationError,
     build_default_s3_client,
+    is_s3_binary_key,
     is_s3_doc_key,
     normalize_s3_bucket,
     normalize_s3_etag,
     normalize_s3_prefix,
     normalize_s3_region,
     parse_s3_endpoint,
+    s3_binary_mime_type,
     s3_item_url,
     validate_s3_access_key,
     validate_s3_endpoint,
@@ -279,10 +281,45 @@ def test_region_and_credential_validation():
 
 
 def test_doc_key_filter_and_etag_normalization():
-    for key in ("a.md", "a.MARKDOWN", "b.txt", "c.html", "d.htm", "e.rst", "f.csv", "g.json"):
+    for key in (
+        "a.md",
+        "a.MARKDOWN",
+        "b.txt",
+        "c.html",
+        "d.htm",
+        "e.rst",
+        "f.csv",
+        "g.json",
+        "docs/report.PDF",
+        "docs/spec.docx",
+    ):
         assert is_s3_doc_key(key)
-    for key in ("docs/", "a.pdf", ".md", "", "a" * 1100, "a\x00.md", None):
+    # .pptx/.xlsx 等其它二进制仍不同步；目录占位与不安全键继续拒绝。
+    for key in (
+        "docs/",
+        ".md",
+        "",
+        "a" * 1100,
+        "a\x00.md",
+        None,
+        "a.pptx",
+        "a.xlsx",
+        "a.exe",
+        "a.pdf/",
+    ):
         assert not is_s3_doc_key(key)
+
+    assert is_s3_binary_key("docs/report.PDF")
+    assert is_s3_binary_key("docs/spec.DOCX")
+    assert not is_s3_binary_key("a.md")
+    assert not is_s3_binary_key(".pdf")
+    assert not is_s3_binary_key("a.pptx")
+    assert s3_binary_mime_type("a.pdf") == "application/pdf"
+    assert (
+        s3_binary_mime_type("a.docx")
+        == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    assert s3_binary_mime_type("a.md") is None
 
     assert normalize_s3_etag('"abc123"') == "abc123"
     assert normalize_s3_etag(" abc123 ") == "abc123"
@@ -367,6 +404,7 @@ def _client(minio: FakeMinio, **kwargs) -> tuple[S3ConnectorClient, dict]:
     kwargs.setdefault("allow_private_endpoints", False)
     kwargs.setdefault("max_files", 500)
     kwargs.setdefault("max_file_bytes", 2_000_000)
+    kwargs.setdefault("max_binary_bytes", 2_000_000)
     return S3ConnectorClient(client_factory=factory, **kwargs), captured
 
 
@@ -391,7 +429,9 @@ async def test_list_objects_filters_sorts_and_passes_credentials():
         [
             FakeObject("docs/z.txt", 5, '"e-z"', modified),
             FakeObject("docs/a.md", 7, "e-a", None),
-            FakeObject("docs/skip.pdf"),
+            FakeObject("docs/report.pdf", 11, '"e-pdf"'),
+            FakeObject("docs/data.xlsx"),
+            FakeObject("docs/slides.pptx"),
             FakeObject("docs/dir/"),
             FakeObject("docs/sub/b.HTML", 9, '"e-b"'),
             FakeObject("other.md"),
@@ -399,10 +439,16 @@ async def test_list_objects_filters_sorts_and_passes_credentials():
     )
     client, captured = _client(minio)
     objects = await _list(client)
-    assert [obj.key for obj in objects] == ["docs/a.md", "docs/sub/b.HTML", "docs/z.txt"]
+    assert [obj.key for obj in objects] == [
+        "docs/a.md",
+        "docs/report.pdf",
+        "docs/sub/b.HTML",
+        "docs/z.txt",
+    ]
     assert objects[0].etag == "e-a"
-    assert objects[1].etag == "e-b"
-    assert objects[2].last_modified == modified.isoformat()
+    assert objects[1].etag == "e-pdf"
+    assert objects[2].etag == "e-b"
+    assert objects[3].last_modified == modified.isoformat()
     assert minio.list_calls == [{"bucket": "docs-bucket", "prefix": "docs/", "recursive": True}]
     assert captured["access_key"] == ACCESS
     assert captured["secret_key"] == SECRET
@@ -417,14 +463,18 @@ async def test_list_objects_cap_fails_instead_of_truncating():
     with pytest.raises(ConnectorFetchError) as exc:
         await _list(client)
     assert exc.value.code == "s3_too_many_files"
+    assert "对象数超过上限" in str(exc.value)
+    assert "文本对象" not in str(exc.value)
 
 
 @pytest.mark.asyncio
 async def test_list_objects_empty_fails():
-    client, _ = _client(FakeMinio([FakeObject("docs/readme.pdf")]))
+    client, _ = _client(FakeMinio([FakeObject("docs/slides.pptx")]))
     with pytest.raises(ConnectorFetchError) as exc:
         await _list(client)
     assert exc.value.code == "s3_empty"
+    assert "可导入的对象" in str(exc.value)
+    assert "文本对象" not in str(exc.value)
 
 
 @pytest.mark.asyncio
@@ -506,6 +556,59 @@ async def test_get_object_rejects_invalid_key():
     with pytest.raises(ConnectorFetchError) as exc:
         await _get(client, "docs/\x00bad.md")
     assert exc.value.code == "s3_error"
+
+
+# ── get_object：二进制文档（批次三十四）────────────────────────────
+
+
+# 含非法 UTF-8 字节：一旦被当文本解码必然失败，因此能钉住「原始字节」语义。
+PDF_BYTES = b"%PDF-1.7\n%\xff\xfe\x00\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
+DOCX_BYTES = b"PK\x03\x04\x14\x00\xff\xfe" + b"word/document.xml" * 3
+
+
+@pytest.mark.asyncio
+async def test_get_object_binary_returns_original_bytes_without_decoding():
+    minio = FakeMinio(contents={"docs/report.pdf": PDF_BYTES})
+    client, _ = _client(minio, max_file_bytes=5, max_binary_bytes=len(PDF_BYTES))
+    content = await _get(client, "docs/report.pdf")
+    assert content.text is None
+    assert content.raw == PDF_BYTES
+    assert content.byte_length == len(PDF_BYTES)
+    assert b"\xff\xfe" in content.raw
+    assert minio.responses[0].closed is True
+    assert minio.responses[0].released is True
+
+    docx = FakeMinio(contents={"docs/spec.DOCX": DOCX_BYTES})
+    client, _ = _client(docx, max_file_bytes=5, max_binary_bytes=len(DOCX_BYTES))
+    assert (await _get(client, "docs/spec.DOCX")).raw == DOCX_BYTES
+
+
+@pytest.mark.asyncio
+async def test_get_object_binary_cap_uses_binary_limit_not_text_limit():
+    payload = DOCX_BYTES
+    oversized = FakeMinio(contents={"docs/spec.docx": payload})
+    client, _ = _client(oversized, max_file_bytes=5, max_binary_bytes=len(payload) - 1)
+    with pytest.raises(ConnectorFetchError) as exc:
+        await _get(client, "docs/spec.docx")
+    assert exc.value.code == "s3_file_too_large"
+    assert oversized.responses[0].closed is True
+
+    # 超过文本对象上限（5 字节）但不超过二进制上限：必须成功。
+    allowed = FakeMinio(contents={"docs/spec.docx": payload})
+    client, _ = _client(allowed, max_file_bytes=5, max_binary_bytes=len(payload))
+    content = await _get(client, "docs/spec.docx")
+    assert content.raw == payload
+    assert len(content.raw) > 5
+
+
+@pytest.mark.asyncio
+async def test_get_object_binary_empty_content_fails():
+    minio = FakeMinio(contents={"docs/empty.pdf": b""})
+    client, _ = _client(minio)
+    with pytest.raises(ConnectorFetchError) as exc:
+        await _get(client, "docs/empty.pdf")
+    assert exc.value.code == "s3_empty_content"
+    assert minio.responses[0].closed is True
 
 
 # ── 错误映射 ─────────────────────────────────────────────────────────
@@ -756,6 +859,52 @@ def _gzip_wire(decoded: bytes) -> bytes:
 
 
 @pytest.mark.asyncio
+async def test_binary_object_can_exceed_metadata_response_cap(monkeypatch):
+    """对象正文受二进制上限约束，不被 4MB 级元数据响应体上限误杀。"""
+    from dataclasses import replace
+
+    from app.services import connector_s3
+
+    body = b"%PDF-1.7\n" + b"x" * (5_000_000 - 9)
+    response = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n"
+        + f"Content-Length: {len(body)}\r\n\r\n".encode()
+        + body
+    )
+    server_sock, done = _fake_http_transport(monkeypatch, response)
+
+    client = S3ConnectorClient(
+        allow_private_endpoints=False,
+        max_response_bytes=1000,
+        max_file_bytes=1000,
+        max_binary_bytes=len(body),
+        total_timeout_seconds=30.0,
+    )
+    endpoint = replace(
+        connector_s3.parse_s3_endpoint("http://8.8.8.8:9000"), addresses=("8.8.8.8",)
+    )
+    real_minio = client._build_minio(
+        endpoint=endpoint, access_key="ACCESS", secret_key="SECRET", region="us-east-1"
+    )
+    client._factory = lambda **kwargs: real_minio  # type: ignore[assignment]
+
+    content = await client.get_object(
+        "http://8.8.8.8:9000",
+        "docs-bucket",
+        "docs/big.pdf",
+        access_key="ACCESS",
+        secret_key="SECRET",
+        region="us-east-1",
+    )
+    assert content.text is None
+    assert content.raw is not None
+    assert len(content.raw) == len(body)
+    assert content.raw.startswith(b"%PDF-1.7")
+    assert done.wait(5)
+    server_sock.close()
+
+
+@pytest.mark.asyncio
 async def test_gzip_list_response_rejected_before_decode(monkeypatch):
     """gzip 压缩炸弹（wire < cap，decoded 远超 cap）必须在读取正文前拒绝。"""
     import gzip
@@ -872,6 +1021,55 @@ async def test_gzip_get_object_response_rejected_before_decode(monkeypatch):
     assert "Content-Encoding" in str(exc.value)
     assert len(decoded) >= 300_000
     assert reads == []
+    assert done.wait(5)
+    server_sock.close()
+
+
+@pytest.mark.asyncio
+async def test_oversized_binary_response_maps_to_file_too_large(monkeypatch):
+    """真实 Minio 风格的响应读取超限：二进制必须报 s3_file_too_large。
+
+    对象正文的有界 reader 上限是 max(响应上限, 二进制上限)；命中 HTTP 层
+    ``s3_response_too_large`` 时，二进制路径要映射为对象语义的错误码。
+    """
+    from dataclasses import replace
+
+    from app.services import connector_s3
+
+    body = b"%PDF-1.7\n" + b"x" * 5000
+    response = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n"
+        + f"Content-Length: {len(body)}\r\n\r\n".encode()
+        + body
+    )
+    server_sock, done = _fake_http_transport(monkeypatch, response)
+
+    client = S3ConnectorClient(
+        allow_private_endpoints=False,
+        max_response_bytes=1000,
+        max_file_bytes=1000,
+        max_binary_bytes=1000,
+        total_timeout_seconds=30.0,
+    )
+    endpoint = replace(
+        connector_s3.parse_s3_endpoint("http://8.8.8.8:9000"), addresses=("8.8.8.8",)
+    )
+    real_minio = client._build_minio(
+        endpoint=endpoint, access_key="ACCESS", secret_key="SECRET", region="us-east-1"
+    )
+    client._factory = lambda **kwargs: real_minio  # type: ignore[assignment]
+
+    with pytest.raises(ConnectorFetchError) as exc:
+        await client.get_object(
+            "http://8.8.8.8:9000",
+            "docs-bucket",
+            "docs/big.pdf",
+            access_key="ACCESS",
+            secret_key="SECRET",
+            region="us-east-1",
+        )
+    assert exc.value.code == "s3_file_too_large"
+    assert "大小上限" in str(exc.value)
     assert done.wait(5)
     server_sock.close()
 
@@ -1040,9 +1238,11 @@ def test_build_default_client_reads_settings(monkeypatch):
 
     monkeypatch.setattr(settings, "CONNECTOR_S3_MAX_FILES", 7)
     monkeypatch.setattr(settings, "CONNECTOR_S3_MAX_FILE_BYTES", 11)
+    monkeypatch.setattr(settings, "CONNECTOR_S3_MAX_BINARY_BYTES", 17)
     monkeypatch.setattr(settings, "CONNECTOR_S3_MAX_RESPONSE_BYTES", 13)
     monkeypatch.setattr(settings, "CONNECTOR_S3_ALLOW_PRIVATE_ENDPOINTS", True)
     client = build_default_s3_client()
     assert client.max_files == 7
     assert client.max_file_bytes == 11
+    assert client.max_binary_bytes == 17
     assert client.max_response_bytes == 13
