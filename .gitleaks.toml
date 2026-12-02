@@ -23,4 +23,6 @@ regexes = [
   '''SECRET-VICTIM-SALARY-42''',          # backend/tests/unit/test_issue_a1_memory_idor.py 夹具
   '''sk-secret-123456''',                 # frontend/src/views/profile/__tests__/profileProviderExperiment.test.ts 夹具
   '''token-org\.pdf''',                   # backend/tests/api/test_chat_history_attachments.py 夹具文件名
+  '''docmind-test-secret-32chars''',      # .github/workflows/ci-fast.yml + ci-nightly.yml MinIO service 的 CI-only 测试密码（4 处 generic-api-key 命中；非真实凭据）
+  '''docmind-test-access''',              # 同上 MINIO_ROOT_USER / MINIO_ACCESS_KEY（防御性放行：当前未被 rule 命中，避免后续规则变化误报）
 ]
