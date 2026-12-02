@@ -797,9 +797,10 @@ async def test_kafka_producer_consumer_round_trip():
                 logger.warning("停止 Kafka producer 失败", exc_info=True)
         await _delete_topic_best_effort(admin, topic)
         try:
-            await asyncio.wait_for(admin.stop(), timeout=10)
+            # aiokafka 的 AdminClient 只有 close()，没有 stop()（清理冒烟暴露）。
+            await asyncio.wait_for(admin.close(), timeout=10)
         except Exception:  # noqa: BLE001
-            logger.warning("停止 Kafka admin 失败", exc_info=True)
+            logger.warning("关闭 Kafka admin 失败", exc_info=True)
 
 
 # ── CI 哨兵：不经过 RUN_INTEGRATION 门，REQUIRE=1 时服务缺失必须失败 ───
