@@ -214,9 +214,7 @@ async def discover_sitemap(
                 "sitemap_too_many_files", f"sitemap 文件数超过上限 {file_limit}"
             )
         seen_files.add(current)
-        raw = await fetcher.fetch_raw(
-            current, allowed_content_types=SITEMAP_RAW_CONTENT_TYPES
-        )
+        raw = await fetcher.fetch_raw(current, allowed_content_types=SITEMAP_RAW_CONTENT_TYPES)
         sitemap_files.append(current)
 
         # 大文档解析放到工作线程：不阻塞事件循环（scheduler/其它请求不被拖住）。
