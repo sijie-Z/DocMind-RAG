@@ -480,6 +480,9 @@ async def test_sdk_initialize_and_tools_list(env):
         assert {tool.name for tool in tools.tools} == {
             "search_knowledge_base",
             "get_document",
+            "list_knowledge_bases",
+            "list_documents",
+            "get_document_metadata",
         }
         for tool in tools.tools:
             assert tool.description
