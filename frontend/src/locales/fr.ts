@@ -1186,9 +1186,9 @@ export default {
     knowledgeBase: 'Base de connaissances',
     knowledgeBasePlaceholder: 'Sélectionner une base de connaissances',
     type: 'Type',
-    typeHint: 'Liste d’URL : pages gérées manuellement ; Sitemap : découverte de toutes les pages depuis le sitemap du site ; GitHub : import incrémental des fichiers Markdown/texte d’un dépôt et d’une branche ; Notion : import récursif de l’arborescence depuis les pages racines',
+    typeHint: 'Liste d’URL : pages gérées manuellement ; Sitemap : découverte de toutes les pages depuis le sitemap du site ; GitHub : import incrémental des fichiers Markdown/texte d’un dépôt et d’une branche ; Notion : import récursif de l’arborescence depuis les pages racines ; S3/MinIO : import incrémental d’objets texte depuis un bucket + préfixe',
     typeImmutableHint: 'Le type ne peut pas être modifié après création',
-    typeValues: { url: 'Liste d’URL', sitemap: 'Sitemap', github: 'GitHub', notion: 'Notion' },
+    typeValues: { url: 'Liste d’URL', sitemap: 'Sitemap', github: 'GitHub', notion: 'Notion', s3: 'S3/MinIO' },
     sitemapUrl: 'URL du sitemap',
     sitemapUrlPlaceholder: 'https://example.com/sitemap.xml',
     sitemapHint: 'Découvre les pages du site à chaque synchronisation : jusqu’à {pages} pages et {files} fichiers sitemap ; .xml.gz non pris en charge',
@@ -1223,8 +1223,43 @@ export default {
     notionTokenClearHint: 'L’activation supprime le jeton lors de l’enregistrement ; la synchronisation échouera jusqu’à la saisie d’un nouveau jeton.',
     notionTokenRequired: 'La création d’une source Notion nécessite un jeton d’intégration',
     notionTokenTooLong: 'Le jeton Notion ne peut pas dépasser {max} caractères',
+    s3Endpoint: 'Endpoint',
+    s3EndpointPlaceholder: 'https://minio.example.com:9000',
+    s3EndpointHint:
+      'http/https uniquement ; userinfo/query/fragment et chemins sont refusés. Un endpoint privé exige CONNECTOR_S3_ALLOW_PRIVATE_ENDPOINTS côté serveur.',
+    s3EndpointInvalid:
+      'L’endpoint doit être en http/https, sans userinfo, query, fragment ni chemin',
+    s3Bucket: 'Bucket',
+    s3BucketPlaceholder: 'docs-bucket',
+    s3BucketHint:
+      '3 à 63 caractères minuscules, chiffres, - et . ; doit être un nom de bucket S3 valide',
+    s3BucketInvalid: 'Le bucket doit être un nom DNS en minuscules de 3 à 63 caractères',
+    s3Prefix: 'Préfixe (facultatif)',
+    s3PrefixPlaceholder: 'docs/',
+    s3PrefixHint:
+      'Seuls les objets texte sous ce préfixe sont synchronisés ; 500 caractères maximum et ne doit pas commencer par /',
+    s3PrefixInvalid:
+      'Le préfixe ne doit pas commencer par / et ne peut pas dépasser 500 caractères',
+    s3Region: 'Région (facultatif)',
+    s3RegionPlaceholder: 'us-east-1',
+    s3RegionInvalid: 'La région ne peut pas dépasser 64 caractères',
+    s3AccessKey: 'Access key',
+    s3AccessKeyPlaceholder: 'AKIA... / minioadmin',
+    s3SecretKey: 'Secret key',
+    s3SecretKeyPlaceholder: '••••••••',
+    s3CredentialsHint:
+      'Les identifiants sont chiffrés avec Fernet au repos et ne sont jamais renvoyés ; la création exige à la fois l’access key et la secret key.',
+    s3CredentialsKeepHint:
+      'Des identifiants sont enregistrés ; laissez vide pour les conserver ou saisissez les deux pour les remplacer.',
+    s3CredentialsClear: 'Supprimer les identifiants enregistrés',
+    s3CredentialsClearHint:
+      'L’activation supprime les identifiants S3 lors de l’enregistrement ; la synchronisation échouera jusqu’à leur nouvelle saisie.',
+    s3CredentialsRequired:
+      'Une source S3 nécessite à la fois une access key et une secret key',
+    s3CredentialTooLong: 'Les identifiants S3 ne peuvent pas dépasser {max} caractères',
     notionRootCount: '{count} page(s) racine(s)',
     discoveredCount: '{count} page(s) découverte(s)',
+    discoveredObjects: '{count} objet(s) découvert(s)',
     urls: 'Liste des URL',
     urlsPlaceholder: 'https://example.com/docs\nhttps://example.com/faq',
     urlsHint: 'Une URL par ligne ; {max} caractères maximum par URL ; ports standard http/https uniquement',

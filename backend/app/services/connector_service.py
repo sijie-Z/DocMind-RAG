@@ -70,6 +70,7 @@ from app.models.knowledge_source import (
     SOURCE_SUCCESS,
     SOURCE_TYPE_GITHUB,
     SOURCE_TYPE_NOTION,
+    SOURCE_TYPE_S3,
     SOURCE_TYPE_SITEMAP,
     SOURCE_TYPE_URL,
     SOURCE_TYPES,
@@ -110,6 +111,20 @@ from app.services.connector_notion import (
     normalize_notion_page_ids,
     notion_item_url,
     validate_notion_token,
+)
+from app.services.connector_s3 import (
+    S3ClientProtocol,
+    S3ConnectorClient,
+    S3Object,
+    S3ValidationError,
+    build_default_s3_client,
+    normalize_s3_bucket,
+    normalize_s3_prefix,
+    normalize_s3_region,
+    s3_item_url,
+    validate_s3_access_key,
+    validate_s3_endpoint,
+    validate_s3_secret_key,
 )
 from app.services.connector_sitemap import discover_sitemap
 from app.services.knowledge_base_service import knowledge_base_service
@@ -318,6 +333,13 @@ class _SourceSnapshot:
     notion_page_ids: list[str] | None = None
     notion_token_ciphertext: str | None = None
     notion_token_fingerprint: str | None = None
+    s3_endpoint: str | None = None
+    s3_bucket: str | None = None
+    s3_prefix: str | None = None
+    s3_region: str | None = None
+    s3_access_key_ciphertext: str | None = None
+    s3_secret_key_ciphertext: str | None = None
+    s3_credentials_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -338,6 +360,9 @@ class _ItemSnapshot:
     notion_page_id: str | None = None
     notion_last_edited_time: str | None = None
     notion_title: str | None = None
+    # s3 源专用：对象键与本次发现返回的 ETag（增量判据）。
+    s3_key: str | None = None
+    s3_object_etag: str | None = None
 
 
 @dataclass(frozen=True)
@@ -381,6 +406,8 @@ ITEM_ERROR_NOT_IN_SITEMAP = "not_in_sitemap"
 ITEM_ERROR_NOT_IN_GITHUB = "not_in_github"
 # 同上，notion 源：页面不在最近一次成功的页面发现集中（下线但保留游标）。
 ITEM_ERROR_NOT_IN_NOTION = "not_in_notion"
+# 同上，s3 源：对象不在最近一次成功的 bucket/prefix 发现集中（下线但保留游标）。
+ITEM_ERROR_NOT_IN_S3 = "not_in_s3"
 # update_source 的「未提供」哨兵：None 是显式 null（sitemap 源不合法），二者必须区分。
 _UNSET = object()
 
@@ -461,6 +488,69 @@ def notion_token_fingerprint(ciphertext: str | None) -> str | None:
     if not ciphertext:
         return None
     return hashlib.sha256(ciphertext.encode("utf-8")).hexdigest()
+
+
+def _s3_validation(fn, *args):
+    """把 S3 客户端模块的输入校验异常映射为 422（消息不回显输入值/凭据）。"""
+    try:
+        return fn(*args)
+    except S3ValidationError as exc:
+        raise UnprocessableEntityError(exc.message) from exc
+
+
+async def validate_s3_endpoint_input(raw: str | None) -> str:
+    """校验 endpoint（语法 + DNS 全解析逐地址）并返回归一化字符串。
+
+    私网/ULA 是否放行由 ``CONNECTOR_S3_ALLOW_PRIVATE_ENDPOINTS``（默认 false）
+    决定；环回/链路本地/元数据地址始终拒绝。任何失败 422 且不回显原始 endpoint
+    （可能含 userinfo）。
+    """
+    try:
+        endpoint = await validate_s3_endpoint(
+            raw or "",
+            allow_private_endpoints=bool(settings.CONNECTOR_S3_ALLOW_PRIVATE_ENDPOINTS),
+        )
+    except S3ValidationError as exc:
+        raise UnprocessableEntityError(exc.message) from exc
+    return endpoint.normalized
+
+
+def encrypt_s3_credentials(access_key: str, secret_key: str) -> tuple[str, str]:
+    """用现有 Fernet helper 加密 S3 凭据；未配置密钥时 422（不回显凭据）。"""
+    try:
+        return encrypt_secret(access_key), encrypt_secret(secret_key)
+    except WebhookEncryptionError as exc:
+        raise UnprocessableEntityError("未配置 WEBHOOK_ENCRYPTION_KEY，无法保存 S3 凭据") from exc
+
+
+def decrypt_s3_credentials(
+    access_key_ciphertext: str | None, secret_key_ciphertext: str | None
+) -> tuple[str, str]:
+    """解密 S3 凭据；缺失/密钥不匹配/密文损坏时抛有界 ConnectorFetchError。"""
+    if not access_key_ciphertext or not secret_key_ciphertext:
+        raise ConnectorFetchError("s3_credentials_error", "S3 凭据缺失")
+    try:
+        return (
+            decrypt_secret(access_key_ciphertext),
+            decrypt_secret(secret_key_ciphertext),
+        )
+    except WebhookEncryptionError as exc:
+        raise ConnectorFetchError(
+            "s3_credentials_error", "S3 凭据无法解密（加密密钥已变更或密文损坏）"
+        ) from exc
+
+
+def s3_credentials_fingerprint(
+    access_key_ciphertext: str | None, secret_key_ciphertext: str | None
+) -> str | None:
+    """凭据密文的 sha256 指纹（只比较相等性；绝不记录/回显明文或密文）。"""
+    if not access_key_ciphertext and not secret_key_ciphertext:
+        return None
+    digest = hashlib.sha256()
+    digest.update((access_key_ciphertext or "").encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update((secret_key_ciphertext or "").encode("utf-8"))
+    return digest.hexdigest()
 
 
 def _validate_interval(interval_minutes: int) -> None:
@@ -640,6 +730,12 @@ class ConnectorService:
         github_token: str | None = None,
         notion_page_ids: list[str] | None = None,
         notion_token: str | None = None,
+        s3_endpoint: str | None = None,
+        s3_bucket: str | None = None,
+        s3_prefix: str | None = None,
+        s3_region: str | None = None,
+        s3_access_key: str | None = None,
+        s3_secret_key: str | None = None,
         alert_on_failure: bool = True,
     ) -> KnowledgeSource:
         await self._validate_knowledge_base(db, org_id, knowledge_base_id)
@@ -680,6 +776,21 @@ class ConnectorService:
         github_token_ciphertext: str | None = None
         normalized_notion_page_ids: list[str] | None = None
         notion_token_ciphertext: str | None = None
+        normalized_s3_endpoint: str | None = None
+        normalized_s3_bucket: str | None = None
+        normalized_s3_prefix: str | None = None
+        normalized_s3_region: str | None = None
+        s3_access_key_ciphertext: str | None = None
+        s3_secret_key_ciphertext: str | None = None
+        # 「提供了任何 S3 字段」按 None 判定而非真值：空串也视为跨类型误用。
+        s3_field_provided = (
+            s3_endpoint is not None
+            or s3_bucket is not None
+            or s3_prefix is not None
+            or s3_region is not None
+            or s3_access_key is not None
+            or s3_secret_key is not None
+        )
         if source_type == SOURCE_TYPE_SITEMAP:
             # 互斥：sitemap 源的条目全部来自发现，urls 必须为空数组。
             if urls:
@@ -688,6 +799,8 @@ class ConnectorService:
                 raise UnprocessableEntityError("sitemap 数据源不支持 GitHub 字段")
             if notion_page_ids is not None or notion_token:
                 raise UnprocessableEntityError("sitemap 数据源不支持 Notion 字段")
+            if s3_field_provided:
+                raise UnprocessableEntityError("sitemap 数据源不支持 S3 字段")
             normalized_sitemap = normalize_sitemap_url(sitemap_url)
         elif source_type == SOURCE_TYPE_GITHUB:
             # 互斥：github 源的条目全部来自仓库发现，urls 必须为空，且不接受 sitemap。
@@ -697,6 +810,8 @@ class ConnectorService:
                 raise UnprocessableEntityError("GitHub 数据源不支持 sitemap_url")
             if notion_page_ids is not None or notion_token:
                 raise UnprocessableEntityError("GitHub 数据源不支持 Notion 字段")
+            if s3_field_provided:
+                raise UnprocessableEntityError("GitHub 数据源不支持 S3 字段")
             if not github_repo or not str(github_repo).strip():
                 raise UnprocessableEntityError("GitHub 数据源必须提供 owner/name 仓库")
             normalized_github_repo = _github_validation(normalize_github_repo, github_repo)
@@ -708,13 +823,15 @@ class ConnectorService:
                 github_token_ciphertext = encrypt_github_token(token)
         elif source_type == SOURCE_TYPE_NOTION:
             # 互斥：notion 源的条目全部来自页面发现，urls 必须为空，且不接受
-            # sitemap/GitHub 字段；根页面 ID 与 token 均必填。
+            # sitemap/GitHub/S3 字段；根页面 ID 与 token 均必填。
             if urls:
                 raise UnprocessableEntityError("Notion 数据源不能配置 URL 列表")
             if sitemap_url is not None:
                 raise UnprocessableEntityError("Notion 数据源不支持 sitemap_url")
             if github_repo is not None or github_branch is not None or github_paths or github_token:
                 raise UnprocessableEntityError("Notion 数据源不支持 GitHub 字段")
+            if s3_field_provided:
+                raise UnprocessableEntityError("Notion 数据源不支持 S3 字段")
             if not notion_page_ids:
                 raise UnprocessableEntityError("Notion 数据源必须提供至少一个根页面 ID")
             normalized_notion_page_ids = _notion_validation(
@@ -725,6 +842,36 @@ class ConnectorService:
             token = _notion_validation(validate_notion_token, notion_token)
             # 明文只在本函数栈内存在：落库前立即加密，绝不写日志/审计。
             notion_token_ciphertext = encrypt_notion_token(token)
+        elif source_type == SOURCE_TYPE_S3:
+            # 互斥：s3 源的条目全部来自 bucket/prefix 发现，urls 必须为空，且不
+            # 接受 sitemap/GitHub/Notion 字段；endpoint/bucket/凭据均必填。
+            if urls:
+                raise UnprocessableEntityError("S3 数据源不能配置 URL 列表")
+            if sitemap_url is not None:
+                raise UnprocessableEntityError("S3 数据源不支持 sitemap_url")
+            if github_repo is not None or github_branch is not None or github_paths or github_token:
+                raise UnprocessableEntityError("S3 数据源不支持 GitHub 字段")
+            if notion_page_ids is not None or notion_token:
+                raise UnprocessableEntityError("S3 数据源不支持 Notion 字段")
+            if not s3_endpoint or not str(s3_endpoint).strip():
+                raise UnprocessableEntityError("S3 数据源必须提供 endpoint")
+            normalized_s3_endpoint = await validate_s3_endpoint_input(s3_endpoint)
+            normalized_s3_bucket = _s3_validation(normalize_s3_bucket, s3_bucket)
+            normalized_s3_prefix = _s3_validation(normalize_s3_prefix, s3_prefix)
+            normalized_s3_region = _s3_validation(normalize_s3_region, s3_region)
+            if (
+                not s3_access_key
+                or not str(s3_access_key).strip()
+                or not s3_secret_key
+                or not str(s3_secret_key).strip()
+            ):
+                raise UnprocessableEntityError("S3 数据源必须提供 access key 与 secret key")
+            access_key = _s3_validation(validate_s3_access_key, s3_access_key)
+            secret_key = _s3_validation(validate_s3_secret_key, s3_secret_key)
+            # 明文只在本函数栈内存在：落库前立即加密，绝不写日志/审计。
+            s3_access_key_ciphertext, s3_secret_key_ciphertext = encrypt_s3_credentials(
+                access_key, secret_key
+            )
         else:
             if sitemap_url is not None:
                 raise UnprocessableEntityError("URL 数据源不支持 sitemap_url")
@@ -732,6 +879,8 @@ class ConnectorService:
                 raise UnprocessableEntityError("URL 数据源不支持 GitHub 字段")
             if notion_page_ids is not None or notion_token:
                 raise UnprocessableEntityError("URL 数据源不支持 Notion 字段")
+            if s3_field_provided:
+                raise UnprocessableEntityError("URL 数据源不支持 S3 字段")
             normalized = normalize_source_urls(urls)
         now = utcnow()
         source = KnowledgeSource(
@@ -747,6 +896,12 @@ class ConnectorService:
             github_token_ciphertext=github_token_ciphertext,
             notion_page_ids=normalized_notion_page_ids,
             notion_token_ciphertext=notion_token_ciphertext,
+            s3_endpoint=normalized_s3_endpoint,
+            s3_bucket=normalized_s3_bucket,
+            s3_prefix=normalized_s3_prefix,
+            s3_region=normalized_s3_region,
+            s3_access_key_ciphertext=s3_access_key_ciphertext,
+            s3_secret_key_ciphertext=s3_secret_key_ciphertext,
             urls=normalized,
             interval_minutes=int(interval_minutes),
             enabled=bool(enabled),
@@ -791,6 +946,13 @@ class ConnectorService:
         notion_page_ids: list[str] | None = None,
         notion_token: str | None = None,
         clear_notion_token: bool = False,
+        s3_endpoint: str | None = None,
+        s3_bucket: str | None = None,
+        s3_prefix: str | None | object = _UNSET,
+        s3_region: str | None | object = _UNSET,
+        s3_access_key: str | None = None,
+        s3_secret_key: str | None = None,
+        clear_s3_credentials: bool = False,
         alert_on_failure: bool | None = None,
     ) -> KnowledgeSource:
         source = await self.get_source(db, org_id, source_id)
@@ -800,6 +962,7 @@ class ConnectorService:
         is_sitemap = current_type == SOURCE_TYPE_SITEMAP
         is_github = current_type == SOURCE_TYPE_GITHUB
         is_notion = current_type == SOURCE_TYPE_NOTION
+        is_s3 = current_type == SOURCE_TYPE_S3
         github_field_provided = (
             github_repo is not None
             or github_branch is not _UNSET
@@ -816,6 +979,17 @@ class ConnectorService:
         )
         if not is_notion and notion_field_provided:
             raise UnprocessableEntityError("仅 Notion 数据源支持 Notion 字段")
+        s3_field_provided = (
+            s3_endpoint is not None
+            or s3_bucket is not None
+            or s3_prefix is not _UNSET
+            or s3_region is not _UNSET
+            or s3_access_key is not None
+            or s3_secret_key is not None
+            or bool(clear_s3_credentials)
+        )
+        if not is_s3 and s3_field_provided:
+            raise UnprocessableEntityError("仅 S3 数据源支持 S3 字段")
         if is_sitemap:
             if urls:
                 # sitemap 源的条目全部来自发现：非空 URL 列表一律拒绝；
@@ -835,6 +1009,11 @@ class ConnectorService:
                 raise UnprocessableEntityError("Notion 数据源不支持 URL 列表")
             if sitemap_url is not _UNSET:
                 raise UnprocessableEntityError("Notion 数据源不支持 sitemap_url")
+        elif is_s3:
+            if urls:
+                raise UnprocessableEntityError("S3 数据源不支持 URL 列表")
+            if sitemap_url is not _UNSET:
+                raise UnprocessableEntityError("S3 数据源不支持 sitemap_url")
         elif sitemap_url is not _UNSET:
             raise UnprocessableEntityError("URL 数据源不支持 sitemap_url")
         kb_changed = knowledge_base_id is not None and knowledge_base_id != source.knowledge_base_id
@@ -891,8 +1070,48 @@ class ConnectorService:
                 source.notion_token_ciphertext = encrypt_notion_token(token)
             if clear_notion_token:
                 source.notion_token_ciphertext = None
+        s3_config_changed = False
+        if is_s3:
+            access_provided = bool(s3_access_key and s3_access_key.strip())
+            secret_provided = bool(s3_secret_key and s3_secret_key.strip())
+            if clear_s3_credentials and (access_provided or secret_provided):
+                raise UnprocessableEntityError("不能同时提供新 S3 凭据与清除凭据")
+            if access_provided != secret_provided:
+                raise UnprocessableEntityError("S3 access key 与 secret key 必须同时提供")
+            if s3_endpoint is not None:
+                validated_endpoint = await validate_s3_endpoint_input(s3_endpoint)
+                if validated_endpoint != source.s3_endpoint:
+                    source.s3_endpoint = validated_endpoint
+                    s3_config_changed = True
+            if s3_bucket is not None:
+                validated_bucket = _s3_validation(normalize_s3_bucket, s3_bucket)
+                if validated_bucket != source.s3_bucket:
+                    source.s3_bucket = validated_bucket
+                    s3_config_changed = True
+            if s3_prefix is not _UNSET:
+                validated_prefix = _s3_validation(normalize_s3_prefix, s3_prefix)
+                if validated_prefix != (source.s3_prefix or None):
+                    source.s3_prefix = validated_prefix
+                    s3_config_changed = True
+            if s3_region is not _UNSET:
+                validated_region = _s3_validation(normalize_s3_region, s3_region)
+                if validated_region != (source.s3_region or None):
+                    # 区域只影响请求签名/路由，不改变对象内容：不强制重抓。
+                    source.s3_region = validated_region
+            if access_provided and secret_provided:
+                access_key = _s3_validation(validate_s3_access_key, s3_access_key)
+                secret_key = _s3_validation(validate_s3_secret_key, s3_secret_key)
+                # 凭据轮换：明文只在本函数栈内存在，落库前立即加密。
+                source.s3_access_key_ciphertext, source.s3_secret_key_ciphertext = (
+                    encrypt_s3_credentials(access_key, secret_key)
+                )
+                s3_config_changed = True
+            if clear_s3_credentials:
+                source.s3_access_key_ciphertext = None
+                source.s3_secret_key_ciphertext = None
+                s3_config_changed = True
         deleted_item_ids: set[int] = set()
-        if urls is not None and not is_sitemap and not is_github and not is_notion:
+        if urls is not None and not is_sitemap and not is_github and not is_notion and not is_s3:
             normalized = normalize_source_urls(urls)
             existing = {item.url_hash: item for item in source.items}
             keep = {url_hash(url) for url in normalized}
@@ -927,6 +1146,18 @@ class ConnectorService:
             # 根页面集合变化后，旧 last_edited_time 游标可能属于不再可达的页面；
             # 清空 document_id/etag/content_sha256 强制下一次发现后重抓。旧页面由
             # 下一次成功发现的裁剪逻辑标记 not_in_notion（保留已生成文档）。
+            for item in source.items:
+                item.document_id = None
+                item.etag = None
+                item.last_modified = None
+                item.content_sha256 = None
+                item.status = ITEM_ACTIVE
+                item.error = None
+                item.retry_count = 0
+        if s3_config_changed:
+            # endpoint/bucket/prefix/凭据变更后旧 ETag 游标与已生成文档可能属于
+            # 另一套对象空间：清空游标强制下一次发现成功后重新下载/建文档。旧对象
+            # 由下一次成功发现的裁剪逻辑标记 not_in_s3（保留已生成文档）。
             for item in source.items:
                 item.document_id = None
                 item.etag = None
@@ -1255,6 +1486,7 @@ class ConnectorService:
         sitemap_fetcher: RawFetcher | None = None,
         github_client: GithubClient | None = None,
         notion_client: NotionClient | None = None,
+        s3_client: S3ConnectorClient | None = None,
         uploader: Uploader | None = None,
         processor: Processor | None = None,
         now: datetime | None = None,
@@ -1302,6 +1534,7 @@ class ConnectorService:
                 sitemap_fetcher=sitemap_fetcher,
                 github_client=github_client,
                 notion_client=notion_client,
+                s3_client=s3_client,
                 uploader=uploader,
                 processor=processor,
                 now=now,
@@ -1355,6 +1588,7 @@ class ConnectorService:
         sitemap_fetcher: RawFetcher | None,
         github_client: GithubClient | None,
         notion_client: NotionClient | None,
+        s3_client: S3ConnectorClient | None,
         uploader: Uploader | None,
         processor: Processor | None,
         now: datetime | None,
@@ -1440,6 +1674,15 @@ class ConnectorService:
                 notion_page_ids=list(source.notion_page_ids or []) or None,
                 notion_token_ciphertext=source.notion_token_ciphertext,
                 notion_token_fingerprint=notion_token_fingerprint(source.notion_token_ciphertext),
+                s3_endpoint=source.s3_endpoint,
+                s3_bucket=source.s3_bucket,
+                s3_prefix=source.s3_prefix,
+                s3_region=source.s3_region,
+                s3_access_key_ciphertext=source.s3_access_key_ciphertext,
+                s3_secret_key_ciphertext=source.s3_secret_key_ciphertext,
+                s3_credentials_fingerprint=s3_credentials_fingerprint(
+                    source.s3_access_key_ciphertext, source.s3_secret_key_ciphertext
+                ),
             )
             if not status_already_running:
                 source.last_status = SOURCE_RUNNING
@@ -1686,6 +1929,107 @@ class ConnectorService:
             effective_snapshots = reconcile.snapshots
             pruned = reconcile.pruned
 
+        # 阶段 1.5（s3）：bucket/prefix 对象发现与对账。与 sitemap/github/notion
+        # 同口径——只有完全成功的发现才会插入/裁剪 item；任何失败都不动 item
+        # （不静默截断、不因一次网络失败把既有对象标记下线）。
+        s3_access_key: str | None = None
+        s3_secret_key: str | None = None
+        if source_snapshot.source_type == SOURCE_TYPE_S3:
+            client = s3_client or build_default_s3_client()
+            # 凭据必填：即使测试注入了客户端也先解密（缺失/密钥变更 →
+            # s3_credentials_error 发现失败，不插入/不裁剪）。
+            try:
+                s3_access_key, s3_secret_key = decrypt_s3_credentials(
+                    source_snapshot.s3_access_key_ciphertext,
+                    source_snapshot.s3_secret_key_ciphertext,
+                )
+            except ConnectorFetchError as exc:
+                return await self._finish_s3_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code=exc.code,
+                    error_text=exc.message,
+                )
+            # ListObjectsV2 分页在超大 bucket 上可能超过一次租约：发现前与发现
+            # 成功后各续租一次；续租失败（锁被其它进程重领）立即中止，不得用
+            # 旧轮次结果落库。
+            try:
+                if not await renew_source_lock(
+                    source_id, lock_token, ttl_seconds=_lock_ttl_seconds()
+                ):
+                    return SyncOutcome(
+                        source_id=source_id, status="skipped", skipped_reason="lock_lost"
+                    )
+                objects = await client.list_objects(
+                    source_snapshot.s3_endpoint or "",
+                    source_snapshot.s3_bucket or "",
+                    source_snapshot.s3_prefix,
+                    access_key=s3_access_key,
+                    secret_key=s3_secret_key,
+                    region=source_snapshot.s3_region,
+                )
+                if not await renew_source_lock(
+                    source_id, lock_token, ttl_seconds=_lock_ttl_seconds()
+                ):
+                    return SyncOutcome(
+                        source_id=source_id, status="skipped", skipped_reason="lock_lost"
+                    )
+            except ConnectorFetchError as exc:
+                return await self._finish_s3_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code=exc.code,
+                    error_text=exc.message,
+                )
+            except Exception as exc:  # 未预期异常同样按发现失败处理（不裁剪）
+                logger.warning(
+                    "[CONNECTOR] S3 发现异常 source=%s: %s",
+                    source_id,
+                    type(exc).__name__,
+                )
+                return await self._finish_s3_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code="s3_error",
+                    error_text="S3 发现异常中止",
+                )
+            reconcile = await self._reconcile_s3_items(
+                source_id,
+                lock_token,
+                objects,
+                expected_endpoint=source_snapshot.s3_endpoint,
+                expected_bucket=source_snapshot.s3_bucket,
+                expected_prefix=source_snapshot.s3_prefix,
+                expected_credentials_fingerprint=source_snapshot.s3_credentials_fingerprint,
+            )
+            if reconcile.skipped_reason is not None:
+                return SyncOutcome(
+                    source_id=source_id,
+                    status="skipped",
+                    skipped_reason=reconcile.skipped_reason,
+                )
+            if reconcile.error_code is not None:
+                return await self._finish_s3_discovery_failure(
+                    source_id,
+                    lock_token,
+                    started=started,
+                    advance_schedule=advance_schedule,
+                    creator_id=creator_id,
+                    error_code=reconcile.error_code,
+                    error_text="S3 对账冲突（并发更新），本轮未应用",
+                )
+            effective_snapshots = reconcile.snapshots
+            pruned = reconcile.pruned
+
         # 阶段 2：逐 URL 抓取与预处理（无 DB 会话）；按 TTL/3 续租避免长跑丢锁。
         outcomes: dict[int, _ItemOutcome] = {}
         ttl_seconds = _lock_ttl_seconds()
@@ -1700,6 +2044,16 @@ class ConnectorService:
                         source_id=source_id, status="skipped", skipped_reason="lock_lost"
                     )
                 last_renewed_at = utcnow()
+            if source_snapshot.source_type == SOURCE_TYPE_S3:
+                outcomes[snapshot.id] = await self._process_s3_item(
+                    source_snapshot,
+                    snapshot,
+                    client,
+                    upload,
+                    access_key=s3_access_key or "",
+                    secret_key=s3_secret_key or "",
+                )
+                continue
             if source_snapshot.source_type == SOURCE_TYPE_NOTION:
                 outcomes[snapshot.id] = await self._process_notion_item(
                     source_snapshot, snapshot, client, upload
@@ -1813,6 +2167,25 @@ class ConnectorService:
                 source.last_error = "同步期间数据源被暂停，结果未应用"
                 await db.commit()
                 return SyncOutcome(source_id=source_id, status="skipped", skipped_reason="disabled")
+
+            if (source.source_type or SOURCE_TYPE_URL) == SOURCE_TYPE_S3 and (
+                source.s3_endpoint != source_snapshot.s3_endpoint
+                or source.s3_bucket != source_snapshot.s3_bucket
+                or (source.s3_prefix or None) != (source_snapshot.s3_prefix or None)
+                or s3_credentials_fingerprint(
+                    source.s3_access_key_ciphertext,
+                    source.s3_secret_key_ciphertext,
+                )
+                != source_snapshot.s3_credentials_fingerprint
+            ):
+                # 阶段 2 期间 endpoint/bucket/prefix/凭据被并发修改：本轮的
+                # item 游标/文档属于旧配置，不得落库（由新配置的下一轮负责）。
+                source.last_status = SOURCE_FAILED
+                source.last_error = "数据源在同步期间被修改，本轮未应用"
+                await db.commit()
+                return SyncOutcome(
+                    source_id=source_id, status="skipped", skipped_reason="source_changed"
+                )
 
             current_items = {
                 item.id: item
@@ -1981,6 +2354,29 @@ class ConnectorService:
             error_text=error_text,
             error_prefix="notion_discovery_failed",
             error_label="Notion",
+        )
+
+    async def _finish_s3_discovery_failure(
+        self,
+        source_id: str,
+        lock_token: str,
+        *,
+        started: datetime,
+        advance_schedule: bool,
+        creator_id: int,
+        error_code: str,
+        error_text: str,
+    ) -> SyncOutcome:
+        return await self._finish_discovery_failure(
+            source_id,
+            lock_token,
+            started=started,
+            advance_schedule=advance_schedule,
+            creator_id=creator_id,
+            error_code=error_code,
+            error_text=error_text,
+            error_prefix="s3_discovery_failed",
+            error_label="S3",
         )
 
     async def _finish_discovery_failure(
@@ -2598,6 +2994,236 @@ class ConnectorService:
         return _ReconcileResult(error_code="notion_reconcile_conflict")
 
     @staticmethod
+    async def _process_s3_item(
+        source: _SourceSnapshot,
+        snapshot: _ItemSnapshot,
+        client: S3ClientProtocol,
+        uploader: Uploader,
+        *,
+        access_key: str,
+        secret_key: str,
+    ) -> _ItemOutcome:
+        """单个 s3 对象：ETag 未变且已有文档则跳过下载，否则读取文本建文档。"""
+        key = snapshot.s3_key
+        current_etag = snapshot.s3_object_etag
+        if not key or not current_etag:
+            return _ItemOutcome(
+                "error",
+                error_code="s3_error",
+                error_text="s3_error: 缺少对象键或 ETag",
+            )
+        if snapshot.document_id and snapshot.etag and snapshot.etag == current_etag:
+            # 增量命中：不下载、不建文档；调用方计入 unchanged。
+            return _ItemOutcome(
+                "unchanged",
+                result=FetchResult(
+                    final_url=snapshot.normalized_url,
+                    status_code=200,
+                    etag=current_etag,
+                    last_modified=None,
+                    content_type="text/plain",
+                    text=None,
+                    title=None,
+                    sha256=None,
+                ),
+            )
+        try:
+            content = await client.get_object(
+                source.s3_endpoint or "",
+                source.s3_bucket or "",
+                key,
+                access_key=access_key,
+                secret_key=secret_key,
+                region=source.s3_region,
+            )
+        except ConnectorFetchError as exc:
+            return _ItemOutcome(
+                "error",
+                item_status=ITEM_NOT_FOUND if exc.not_found else ITEM_ERROR,
+                error_code=exc.code,
+                error_text=_error_text(exc),
+            )
+        except Exception as exc:  # 单对象失败隔离，不影响其它对象
+            logger.warning("[CONNECTOR] S3 读取异常 item=%s: %s", snapshot.id, type(exc).__name__)
+            return _ItemOutcome(
+                "error",
+                error_code="s3_error",
+                error_text=f"s3_error: {type(exc).__name__}",
+            )
+        result = FetchResult(
+            final_url=snapshot.normalized_url,
+            status_code=200,
+            etag=current_etag,
+            last_modified=None,
+            content_type="text/plain",
+            text=content.text,
+            title=content.title,
+            sha256=hashlib.sha256(content.text.encode("utf-8")).hexdigest(),
+        )
+        try:
+            prepared = await ConnectorService._prepare_document(source, result, uploader)
+        except ConnectorFetchError as exc:
+            return _ItemOutcome("error", error_code=exc.code, error_text=_error_text(exc))
+        except Exception as exc:
+            logger.error(
+                "[CONNECTOR] S3 建文档前置处理失败 item=%s: %s",
+                snapshot.id,
+                type(exc).__name__,
+            )
+            return _ItemOutcome(
+                "error",
+                error_code="document_error",
+                error_text=f"document_error: {type(exc).__name__}",
+            )
+        return _ItemOutcome("changed", result=result, prepared=prepared)
+
+    async def _reconcile_s3_items(
+        self,
+        source_id: str,
+        lock_token: str,
+        objects: list[S3Object],
+        *,
+        expected_endpoint: str | None,
+        expected_bucket: str | None,
+        expected_prefix: str | None,
+        expected_credentials_fingerprint: str | None = None,
+    ) -> _ReconcileResult:
+        """发现成功后用短事务对账 s3 item。
+
+        - 行锁内重查 endpoint/bucket/prefix/凭据密文指纹（发现期间被并发改写 →
+          ``source_changed``，本轮不应用）；
+        - 新对象插入 item（``etag`` 先记本次对象 ETag，``document_id`` 为空，
+          阶段 2 仍会下载——增量命中要求 document_id 存在）；
+        - 不在发现集中的条目 → ``not_found`` + ``not_in_s3``（保留
+          document_id/etag/content_sha256，对象回归后可继续增量）；
+        - 唯一键冲突（并发更新）回滚后整套重试一次。
+        """
+        for attempt in (1, 2):
+            async with AsyncSessionLocal() as db:
+                try:
+                    source = (
+                        await db.execute(
+                            select(KnowledgeSource)
+                            .where(KnowledgeSource.id == source_id)
+                            .with_for_update()
+                        )
+                    ).scalar_one_or_none()
+                    if source is None:
+                        return _ReconcileResult(skipped_reason="not_found")
+                    if source.sync_lock_token != lock_token:
+                        return _ReconcileResult(skipped_reason="lock_lost")
+                    if not source.enabled:
+                        source.last_status = SOURCE_FAILED
+                        source.last_error = "数据源已暂停，本次同步跳过"
+                        await db.commit()
+                        return _ReconcileResult(skipped_reason="disabled")
+                    creator_active = (
+                        await db.execute(select(User.is_active).where(User.id == source.created_by))
+                    ).scalar_one_or_none()
+                    if creator_active is not True:
+                        source.enabled = False
+                        source.next_sync_at = None
+                        source.last_status = SOURCE_FAILED
+                        source.last_error = "创建者已停用，自动同步已停止"
+                        await db.commit()
+                        return _ReconcileResult(skipped_reason="creator_inactive")
+                    if (
+                        (source.source_type or SOURCE_TYPE_URL) != SOURCE_TYPE_S3
+                        or source.s3_endpoint != expected_endpoint
+                        or source.s3_bucket != expected_bucket
+                        or (source.s3_prefix or None) != (expected_prefix or None)
+                        or s3_credentials_fingerprint(
+                            source.s3_access_key_ciphertext,
+                            source.s3_secret_key_ciphertext,
+                        )
+                        != expected_credentials_fingerprint
+                    ):
+                        # 发现期间配置/凭据被并发修改：旧发现集不可用于裁剪。
+                        source.last_status = SOURCE_FAILED
+                        source.last_error = "数据源在发现期间被修改，本轮未应用"
+                        await db.commit()
+                        return _ReconcileResult(skipped_reason="source_changed")
+
+                    existing = list(
+                        (
+                            await db.execute(
+                                select(KnowledgeSourceItem).where(
+                                    KnowledgeSourceItem.source_id == source_id
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    by_hash = {item.url_hash: item for item in existing}
+                    bucket = expected_bucket or ""
+                    desired: list[tuple[str, str, S3Object]] = []
+                    seen_hashes: set[str] = set()
+                    for obj in objects:
+                        normalized = s3_item_url(bucket, obj.key)
+                        digest = url_hash(normalized)
+                        if digest in seen_hashes:
+                            continue
+                        seen_hashes.add(digest)
+                        desired.append((digest, normalized, obj))
+                    desired_hashes = set(seen_hashes)
+
+                    pruned = 0
+                    for item in existing:
+                        if item.url_hash in desired_hashes:
+                            continue
+                        if item.status != ITEM_NOT_FOUND:
+                            pruned += 1
+                        item.status = ITEM_NOT_FOUND
+                        item.error = ITEM_ERROR_NOT_IN_S3
+                        item.retry_count = 0
+                        # document_id / etag / content_sha256 刻意保留：对象回归时
+                        # 仍可走增量，已生成文档也不会因下线而被删除。
+
+                    created: dict[str, KnowledgeSourceItem] = {}
+                    for digest, normalized, obj in desired:
+                        if digest in by_hash:
+                            continue
+                        item = KnowledgeSourceItem(
+                            source_id=source_id,
+                            normalized_url=normalized,
+                            url_hash=digest,
+                            etag=obj.etag,
+                            status=ITEM_ACTIVE,
+                        )
+                        db.add(item)
+                        created[digest] = item
+                    await db.flush()
+
+                    snapshots = []
+                    for digest, normalized, obj in desired:
+                        item = by_hash.get(digest) or created[digest]
+                        snapshots.append(
+                            _ItemSnapshot(
+                                id=item.id,
+                                normalized_url=item.normalized_url or normalized,
+                                etag=item.etag,
+                                last_modified=item.last_modified,
+                                content_sha256=item.content_sha256,
+                                document_id=item.document_id,
+                                status=item.status,
+                                s3_key=obj.key,
+                                s3_object_etag=obj.etag,
+                            )
+                        )
+                    await db.commit()
+                    return _ReconcileResult(snapshots=snapshots, pruned=pruned)
+                except IntegrityError:
+                    await db.rollback()
+                    if attempt == 1:
+                        continue
+                    return _ReconcileResult(error_code="s3_reconcile_conflict")
+
+        # 循环两轮内必然 return/continue（类型上不可达）；显式兜底满足
+        # ruff RET503，语义与次轮冲突一致。
+        return _ReconcileResult(error_code="s3_reconcile_conflict")
+
+    @staticmethod
     async def _prepare_document(
         source: _SourceSnapshot,
         result: FetchResult,
@@ -2644,7 +3270,7 @@ class ConnectorService:
             uploaded_by=source.created_by,
             title=prepared.title,
             description=(
-                f"{'GitHub' if source.source_type == SOURCE_TYPE_GITHUB else ('Notion' if source.source_type == SOURCE_TYPE_NOTION else 'URL')} "
+                f"{'GitHub' if source.source_type == SOURCE_TYPE_GITHUB else ('Notion' if source.source_type == SOURCE_TYPE_NOTION else ('S3' if source.source_type == SOURCE_TYPE_S3 else 'URL'))} "
                 f"数据源：{source.name}"
             )[:2000],
             keywords=[],

@@ -10,8 +10,8 @@ import { apiUnwrap } from '@/utils/apiUnwrap'
  */
 export type KnowledgeSourceStatus = 'running' | 'success' | 'partial' | 'failed'
 export type KnowledgeSourceItemStatus = 'active' | 'not_found' | 'error'
-/** 批次二十三：url（手工 URL 列表）/ sitemap（发现全站页面）；批次二十八：github（仓库文档）；批次二十九：notion（页面树）。创建后不可变。 */
-export type KnowledgeSourceType = 'url' | 'sitemap' | 'github' | 'notion'
+/** 批次二十三：url（手工 URL 列表）/ sitemap（发现全站页面）；批次二十八：github（仓库文档）；批次二十九：notion（页面树）；批次三十：s3（对象存储）。创建后不可变。 */
+export type KnowledgeSourceType = 'url' | 'sitemap' | 'github' | 'notion' | 's3'
 /** 批次二十四：同步运行历史（只读；含跳过/中断终态）。 */
 export type KnowledgeSourceRunStatus = 'running' | 'success' | 'partial' | 'failed' | 'skipped'
 export type KnowledgeSourceRunTrigger = 'scheduled' | 'manual'
@@ -41,6 +41,12 @@ export interface KnowledgeSource {
   /** 批次二十九：notion 源（token 只写，响应仅暴露 has_notion_token）。 */
   notion_page_ids?: string[]
   has_notion_token?: boolean
+  /** 批次三十：s3 源（凭据只写，响应仅暴露 has_s3_credentials）。 */
+  s3_endpoint?: string | null
+  s3_bucket?: string | null
+  s3_prefix?: string | null
+  s3_region?: string | null
+  has_s3_credentials?: boolean
   urls: string[]
   interval_minutes: number
   enabled: boolean
@@ -83,6 +89,16 @@ export interface KnowledgeSourceCreatePayload {
   notion_token?: string | null
   /** 显式清除已保存的 Notion token（仅更新）。 */
   clear_notion_token?: boolean
+  /** 批次三十：S3 endpoint/bucket/prefix/region（仅 s3 源）。 */
+  s3_endpoint?: string | null
+  s3_bucket?: string | null
+  s3_prefix?: string | null
+  s3_region?: string | null
+  /** 只写：S3 access key/secret key；留空=保留现有凭据。 */
+  s3_access_key?: string | null
+  s3_secret_key?: string | null
+  /** 显式清除已保存的 S3 凭据（仅更新）。 */
+  clear_s3_credentials?: boolean
   urls: string[]
   interval_minutes: number
   enabled: boolean

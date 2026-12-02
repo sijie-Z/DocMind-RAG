@@ -1,12 +1,14 @@
-"""URL/Sitemap/GitHub/Notion 连接器 API（批次二十 MVP；批次二十三 sitemap；
-批次二十八 GitHub；批次二十九 Notion）。
+"""URL/Sitemap/GitHub/Notion/S3 连接器 API（批次二十 MVP；批次二十三 sitemap；
+批次二十八 GitHub；批次二十九 Notion；批次三十 S3/MinIO）。
 
 数据源类型：
 - ``url``：用户配置 URL 列表，逐条增量抓取；
 - ``sitemap``：只有一个 sitemap 入口，同步时先发现再增量抓取全站页面；
 - ``github``：按仓库 + 分支递归发现 Markdown/文本文件并按 blob SHA 增量抓取；
 - ``notion``：从一个或多个根页面 BFS 发现页面树（含容器块内子页面），按
-  ``last_edited_time`` 增量抓取。
+  ``last_edited_time`` 增量抓取；
+- ``s3``：从 S3/MinIO bucket + prefix 发现文本对象，按对象 ETag 增量抓取；
+  endpoint 由用户提供，服务层做 SSRF 校验（默认仅公网地址）。
 
 权限/租户：
 - 读：``knowledge:read`` + ``knowledge_base:read``；
@@ -76,6 +78,14 @@ def _to_response(
         has_github_token=bool(source.github_token_ciphertext),
         notion_page_ids=list(source.notion_page_ids or []),
         has_notion_token=bool(source.notion_token_ciphertext),
+        s3_endpoint=source.s3_endpoint,
+        s3_bucket=source.s3_bucket,
+        s3_prefix=source.s3_prefix,
+        s3_region=source.s3_region,
+        # 只暴露存在性：S3 凭据的明文与密文都绝不出现在响应/日志/审计中。
+        has_s3_credentials=bool(
+            source.s3_access_key_ciphertext and source.s3_secret_key_ciphertext
+        ),
         urls=list(source.urls or []),
         interval_minutes=source.interval_minutes,
         enabled=source.enabled,
@@ -135,7 +145,9 @@ async def list_knowledge_sources(
         "创建数据源。source_type=url 时使用 urls 列表；source_type=sitemap 时 "
         "urls 必须为空并提供 sitemap_url（同步时自动发现全站页面）；"
         "source_type=github 时提供 github_repo（可选 branch/paths/token）；"
-        "source_type=notion 时提供 notion_page_ids 与 notion_token。"
+        "source_type=notion 时提供 notion_page_ids 与 notion_token；"
+        "source_type=s3 时提供 s3_endpoint/s3_bucket/s3_access_key/s3_secret_key"
+        "（可选 s3_prefix/s3_region）。"
     ),
     dependencies=[
         Depends(require_connector_enabled),
@@ -167,6 +179,12 @@ async def create_knowledge_source(
         github_token=payload.github_token,
         notion_page_ids=payload.notion_page_ids,
         notion_token=payload.notion_token,
+        s3_endpoint=payload.s3_endpoint,
+        s3_bucket=payload.s3_bucket,
+        s3_prefix=payload.s3_prefix,
+        s3_region=payload.s3_region,
+        s3_access_key=payload.s3_access_key,
+        s3_secret_key=payload.s3_secret_key,
         alert_on_failure=payload.alert_on_failure,
     )
     await audit_service.log_activity(
@@ -183,7 +201,11 @@ async def create_knowledge_source(
                 else (
                     f"创建数据源: {source.name}（Notion {len(source.notion_page_ids or [])} 个根页面）"
                     if source.source_type == "notion"
-                    else f"创建数据源: {source.name}（{len(source.urls)} 个 URL）"
+                    else (
+                        f"创建数据源: {source.name}（S3 {source.s3_bucket}）"
+                        if source.source_type == "s3"
+                        else f"创建数据源: {source.name}（{len(source.urls)} 个 URL）"
+                    )
                 )
             )
         ),
@@ -248,8 +270,9 @@ async def list_knowledge_source_runs(
     response_model=KnowledgeSourceResponse,
     description=(
         "更新数据源。source_type 创建后不可变（传不同类型返回 422）；"
-        "sitemap 源可修改 sitemap_url，但不接受非空 urls；url/github/notion 源"
-        "不接受 sitemap_url；各类型专属字段互斥。"
+        "sitemap 源可修改 sitemap_url，但不接受非空 urls；url/github/notion/s3 源"
+        "不接受 sitemap_url；各类型专属字段互斥。s3 源留空凭据=保留，"
+        "clear_s3_credentials=true 显式清除。"
     ),
     dependencies=[
         Depends(require_connector_enabled),
@@ -285,6 +308,17 @@ async def update_knowledge_source(
     update_kwargs["notion_page_ids"] = payload.notion_page_ids
     update_kwargs["notion_token"] = payload.notion_token
     update_kwargs["clear_notion_token"] = payload.clear_notion_token
+    # S3 字段同样区分「未提供」与「显式给出」：endpoint/bucket/凭据省略保持原值，
+    # prefix/region 显式 null 表示清除；凭据留空=保留，清除走显式开关。
+    update_kwargs["s3_endpoint"] = payload.s3_endpoint
+    update_kwargs["s3_bucket"] = payload.s3_bucket
+    update_kwargs["s3_access_key"] = payload.s3_access_key
+    update_kwargs["s3_secret_key"] = payload.s3_secret_key
+    update_kwargs["clear_s3_credentials"] = payload.clear_s3_credentials
+    if "s3_prefix" in payload.model_fields_set:
+        update_kwargs["s3_prefix"] = payload.s3_prefix
+    if "s3_region" in payload.model_fields_set:
+        update_kwargs["s3_region"] = payload.s3_region
     if "github_branch" in payload.model_fields_set:
         update_kwargs["github_branch"] = payload.github_branch
     if "github_paths" in payload.model_fields_set:
