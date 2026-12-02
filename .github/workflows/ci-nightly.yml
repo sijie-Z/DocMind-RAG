@@ -33,7 +33,7 @@ env:
 
 jobs:
   backend-integration:
-    name: Backend Integration Tests (MySQL + Redis)
+    name: Backend Integration Tests (MySQL + Redis + ES + MinIO + Kafka)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -90,21 +90,21 @@ jobs:
       # service 定义（有意的重复，见 ci-fast 注释）。nightly 只跑
       # tests/integration/，不补这些服务的话真实 MinIO/Kafka E2E 会整组 skip。
       minio:
-        image: alpine/minio:RELEASE.2025-10-15T17-29-55Z
+        # 同 ci-fast.yml：Chainguard 签名镜像、digest 固定、非 root（/data 0777）。
+        image: cgr.dev/chainguard/minio:latest-dev@sha256:8eab66bc22c945ec72d421773d6d382ed03637fe1f66f604bc3e7d0119fdcec0
         env:
           MINIO_ROOT_USER: docmind-test-access
           MINIO_ROOT_PASSWORD: docmind-test-secret-32chars
-        # 同 ci-fast.yml：默认 `server /data`；CI 测试容器以 root 运行以写空卷。
+        command: "server /data --console-address :9001"
         ports:
           - 9000:9000
         options: >-
-          --user root
           --health-cmd="wget -q -O - http://127.0.0.1:9000/minio/health/live"
           --health-interval=10s
           --health-timeout=5s
           --health-retries=20
       kafka:
-        image: apache/kafka:3.9.1
+        image: apache/kafka:3.9.1@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed
         env:
           KAFKA_NODE_ID: '1'
           KAFKA_PROCESS_ROLES: broker,controller
@@ -138,7 +138,6 @@ jobs:
       MINIO_SECRET_KEY: docmind-test-secret-32chars
       MINIO_SECURE: 'false'
       MINIO_BUCKET_NAME: docmind-test
-      CONNECTOR_S3_ALLOW_PRIVATE_ENDPOINTS: 'true'
       REQUIRE_MINIO_KAFKA: '1'
 
     steps:
