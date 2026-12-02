@@ -118,7 +118,7 @@ frontend/src/
 ## 8. 已知边界 / 残余风险
 
 - 无真实 MinIO/Kafka E2E；CI integration 有 MySQL/Redis/ES，但没有 MinIO/Kafka。
-- sitemap 不支持 `.xml.gz`；索引嵌套 >1 层失败；裁剪不删除文档（只标记下线）。
+- sitemap 支持 `.xml.gz`（有界 gzip：wire 10MB、解压后 20MB、仅单 member；wire 超限 `too_large`，解压超限 `sitemap_too_large`）；索引嵌套 >1 层失败；裁剪不删除文档（只标记下线）。
 - SCIM：Groups 角色映射依赖 SSO `group_role_mapping`；无映射只同步成员不改角色；真实 MySQL RR 并发/死锁只在 SQL 顺序测试与编译守卫层面验证。
 - 连接器告警：通知服务 1 分钟同 title 去重会让审计计数略高；全部发送失败时冷却已消费；fan-out 在同步锁释放前执行。
 - 无真实 Okta/Entra/IdP E2E；云上可用测试容器/模拟 IdP 补。
@@ -130,7 +130,6 @@ frontend/src/
 2. Notion 连接器（Dify/RAGFlow 有）
 3. S3/MinIO 连接器（企业对象存储）
 4. MCP 工具扩展 / 更多 Agent 工具
-5. sitemap `.xml.gz` 与更大索引支持（小批）
 
 ## 10. 不在 GitHub 上的东西
 
