@@ -57,6 +57,7 @@ from tests.integration.test_kafka_worker_pipeline_e2e import (
     _assert_pipeline_results,
     _cleanup_pipeline_resources,
     _clear_pipeline_redis_keys,
+    _committed_offset_value,
     _consumer_group_absence_problem,
     _consumer_group_absent_best_effort,
     _delete_es_document_chunks,
@@ -69,6 +70,7 @@ from tests.integration.test_kafka_worker_pipeline_e2e import (
     _remove_minio_bucket_object,
     _reset_pipeline_process_singletons,
     _run_e2e_with_pipeline_cleanup,
+    _wait_commit,
     _wait_redis_key_absent,
 )
 
@@ -1094,3 +1096,45 @@ async def test_reset_process_singletons_discards_es_redis_db_clients(monkeypatch
     assert es_mod._holder._client is None
     assert closed == [True]
     assert fake_engine.disposed == 1
+
+
+# ── CI 回归（PR #799）：aiokafka committed() 返回形状 ─────────────────
+
+
+def test_committed_offset_value_normalizes_none_int_and_object_shapes():
+    """committed() 在 CI 返回 int；本地/替身可能返回对象或 None。"""
+    assert _committed_offset_value(None) is None
+    assert _committed_offset_value(0) == 0
+    assert _committed_offset_value(7) == 7
+    assert _committed_offset_value(SimpleNamespace(offset=9)) == 9
+    assert _committed_offset_value(SimpleNamespace(offset="11")) == 11
+    assert _committed_offset_value(SimpleNamespace(offset=None)) is None
+    assert _committed_offset_value(True) is None
+
+
+@pytest.mark.asyncio
+async def test_wait_commit_accepts_int_offset_shape():
+    """CI 回归：committed() 返回 int 时 `_wait_commit` 不得抛 AttributeError。"""
+
+    class _IntCommittedConsumer:
+        def __init__(self) -> None:
+            self._values = [0, 5]
+
+        async def committed(self, tp):
+            if len(self._values) > 1:
+                return self._values.pop(0)
+            return self._values[0]
+
+    # 第一次返回 0（未到期望）→ 轮询；第二次返回 5（= offset+1）→ 通过。
+    await _wait_commit(_IntCommittedConsumer(), "b35-topic", 0, 5)
+
+
+@pytest.mark.asyncio
+async def test_wait_commit_accepts_object_offset_shape():
+    """兼容带 .offset 的对象形状（旧替身/其它版本）。"""
+
+    class _ObjectCommittedConsumer:
+        async def committed(self, tp):
+            return SimpleNamespace(offset=5)
+
+    await _wait_commit(_ObjectCommittedConsumer(), "b35-topic", 0, 5)

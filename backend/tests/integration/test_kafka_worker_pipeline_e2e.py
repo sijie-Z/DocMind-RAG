@@ -797,6 +797,30 @@ async def _wait_document_terminal(maker, document_id: str, job_id: int) -> None:
     pytest.fail(f"文档在 {_TERMINAL_TIMEOUT_SECONDS}s 内未到 INDEXED（最后状态 {last_state}）")
 
 
+def _committed_offset_value(committed) -> int | None:
+    """把 aiokafka ``committed()`` 的不同返回形状归一为 int 偏移。
+
+    CI 实测（PR #799）：aiokafka 的 ``AIOKafkaConsumer.committed(tp)`` 返回
+    **int 偏移**（本地 0.13 源码同样返回 ``commit_map[partition].offset``），
+    旧版本/替身可能返回带 ``.offset`` 的对象，未提交则返回 ``None``。三者都必须处理：
+
+    - ``None`` → 未提交；
+    - ``int`` → 该偏移（``bool`` 视为非法）；
+    - 带 ``.offset`` 的对象 → 其偏移（``None``/非法值视为未提交）。
+    """
+    if committed is None or isinstance(committed, bool):
+        return None
+    if isinstance(committed, int):
+        return committed
+    offset = getattr(committed, "offset", None)
+    if offset is None or isinstance(offset, bool):
+        return None
+    try:
+        return int(offset)
+    except (TypeError, ValueError):
+        return None
+
+
 async def _wait_commit(consumer, topic: str, partition: int, expected_offset: int) -> None:
     """有界等待 consumer 显式按条提交到 ``消息 offset + 1``。"""
     loop = asyncio.get_running_loop()
@@ -805,10 +829,10 @@ async def _wait_commit(consumer, topic: str, partition: int, expected_offset: in
     last = None
     while loop.time() < deadline:
         committed = await asyncio.wait_for(consumer.committed(tp), timeout=10)
-        last = None if committed is None else committed.offset
-        if committed is not None and committed.offset >= expected_offset:
-            assert committed.offset == expected_offset, (
-                f"consumer 提交越过/偏离预期：committed={committed.offset} expected={expected_offset}"
+        last = _committed_offset_value(committed)
+        if last is not None and last >= expected_offset:
+            assert last == expected_offset, (
+                f"consumer 提交越过/偏离预期：committed={last} expected={expected_offset}"
             )
             return
         await asyncio.sleep(0.2)
