@@ -483,6 +483,10 @@ async def test_s3_connector_real_minio_lifecycle(db_factory):
         beta_key: beta_v1.encode(),
         ignored_key: uuid.uuid4().bytes,
     }
+    source_id: str | None = None
+    org_id: int | None = None
+    kb_id: str | None = None
+    user_id: int | None = None
     try:
         for key, data in seeded.items():
             raw.put_object(bucket, key, io.BytesIO(data), len(data))
@@ -490,7 +494,6 @@ async def test_s3_connector_real_minio_lifecycle(db_factory):
                 assert raw.stat_object(bucket, key).etag.strip('"') == _etag_of(data)
 
         org_id, kb_id, user_id, suffix = await _seed_org_kb(db_factory)
-        source_id = None
         try:
             async with db_factory() as db:
                 source = await connector_service.create_source(
@@ -659,7 +662,8 @@ async def test_s3_connector_real_minio_lifecycle(db_factory):
                             delete(KnowledgeSource).where(KnowledgeSource.id == source_id)
                         )
                         await db.commit()
-            await _delete_test_rows(db_factory, org_id=org_id, kb_id=kb_id, user_id=user_id)
+            if org_id is not None and kb_id is not None and user_id is not None:
+                await _delete_test_rows(db_factory, org_id=org_id, kb_id=kb_id, user_id=user_id)
     finally:
         _cleanup_bucket(raw, bucket)
 
@@ -676,11 +680,14 @@ async def test_kafka_producer_consumer_round_trip():
     topic = f"docmind-e2e-{uuid.uuid4().hex[:12]}"
     payload = {"source": "batch33-e2e", "id": uuid.uuid4().hex, "seq": 1}
     admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap, request_timeout_ms=10_000)
-    await admin.start()
+    await asyncio.wait_for(admin.start(), timeout=20)
     try:
-        await admin.create_topics(
-            [NewTopic(name=topic, num_partitions=1, replication_factor=1)],
-            timeout_ms=15_000,
+        await asyncio.wait_for(
+            admin.create_topics(
+                [NewTopic(name=topic, num_partitions=1, replication_factor=1)],
+                timeout_ms=15_000,
+            ),
+            timeout=20,
         )
         producer = KafkaProducerClient()
         consumer = AIOKafkaConsumer(
@@ -689,15 +696,15 @@ async def test_kafka_producer_consumer_round_trip():
             group_id=f"docmind-e2e-{uuid.uuid4().hex[:12]}",
             auto_offset_reset="earliest",
             enable_auto_commit=False,
-            consumer_timeout_ms=15_000,
+            consumer_timeout_ms=30_000,
         )
         try:
-            await producer.start()
+            await asyncio.wait_for(producer.start(), timeout=20)
             assert producer.producer is not None, "Kafka producer 未能启动"
-            await consumer.start()
+            await asyncio.wait_for(consumer.start(), timeout=20)
             sent = await asyncio.wait_for(producer.send_message(topic, payload), timeout=15)
             assert sent is True
-            message = await asyncio.wait_for(consumer.getone(), timeout=15)
+            message = await asyncio.wait_for(consumer.getone(), timeout=30)
             assert json.loads(message.value.decode("utf-8")) == payload
         finally:
             with suppress(Exception):
