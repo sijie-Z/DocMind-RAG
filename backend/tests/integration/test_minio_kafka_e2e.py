@@ -43,6 +43,7 @@ import json
 import logging
 import os
 import socket
+import sys
 import urllib.request
 import uuid
 from collections.abc import Awaitable, Callable
@@ -337,6 +338,27 @@ async def _topic_absent_best_effort(
             await asyncio.wait_for(admin.close(), timeout=10)
         except Exception:  # noqa: BLE001
             logger.warning("关闭 Kafka 校验 admin 失败", exc_info=True)
+
+
+def _topic_absence_problem(
+    topic_absent: bool | None,
+    *,
+    require: bool | None = None,
+    platform_name: str | None = None,
+) -> str | None:
+    """CI 严格性判定：REQUIRE=1 且非 Windows 时，broker 不可达即失败。
+
+    Windows 本地 Kafka 删除 topic 会触发平台自身的 broker 退出，此场景降级为
+    warning（测试断言在清理前已完成）；Linux CI 必须满足「broker 存活且 topic
+    已删除」。
+    """
+    if require is None:
+        require = os.getenv("REQUIRE_MINIO_KAFKA") == "1"
+    if platform_name is None:
+        platform_name = sys.platform
+    if topic_absent is None and require and platform_name != "win32":
+        return "清理后 Kafka broker 不可达，无法验证 topic 删除（CI 要求 broker 存活）"
+    return None
 
 
 async def _run_e2e_with_bucket_cleanup(
@@ -857,7 +879,11 @@ async def test_kafka_producer_consumer_round_trip():
     # 清理调用点证据：CI（Linux）broker 删除后仍存活，此断言强制执行；
     # 本地 Windows Kafka 删除 topic 会自行退出（平台限制），退化为 warning。
     topic_absent = await _topic_absent_best_effort(bootstrap, topic)
-    if topic_absent is None:
+    problem = _topic_absence_problem(topic_absent)
+    if problem is not None:
+        pytest.fail(problem)
+    elif topic_absent is None:
+        # 非 CI / Windows：记录平台限制，不误报。
         logger.warning(
             "清理后 Kafka broker 不可达，跳过 topic 不存在断言"
             "（Windows 本地 Kafka 删除 topic 会退出；Linux CI 会强制执行）"

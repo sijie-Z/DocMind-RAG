@@ -48,6 +48,7 @@ from tests.integration.test_minio_kafka_e2e import (
     _delete_test_rows,
     _delete_topic_best_effort,
     _run_e2e_with_bucket_cleanup,
+    _topic_absence_problem,
     _topic_absent_best_effort,
 )
 
@@ -323,6 +324,22 @@ async def test_topic_absent_helper_none_when_broker_unreachable(monkeypatch):
     result = await _topic_absent_best_effort(["localhost:9092"], "t")
 
     assert result is None
+
+
+def test_topic_absence_problem_strict_in_ci():
+    assert _topic_absence_problem(None, require=True, platform_name="linux") is not None
+
+
+def test_topic_absence_problem_allows_windows_platform_limitation():
+    assert _topic_absence_problem(None, require=True, platform_name="win32") is None
+
+
+def test_topic_absence_problem_defers_outside_ci():
+    assert _topic_absence_problem(None, require=False, platform_name="linux") is None
+
+
+def test_topic_absence_problem_absent_topic_is_fine():
+    assert _topic_absence_problem(True, require=True, platform_name="linux") is None
 
 
 @pytest.mark.asyncio
