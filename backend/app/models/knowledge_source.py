@@ -41,12 +41,20 @@ SOURCE_SUCCESS = "success"
 SOURCE_PARTIAL = "partial"
 SOURCE_FAILED = "failed"
 
-# source_type 闭集（source 级，批次二十三；批次二十八新增 github；批次二十九 notion）
+# source_type 闭集（source 级，批次二十三；批次二十八新增 github；批次二十九 notion；
+# 批次三十新增 s3）
 SOURCE_TYPE_URL = "url"
 SOURCE_TYPE_SITEMAP = "sitemap"
 SOURCE_TYPE_GITHUB = "github"
 SOURCE_TYPE_NOTION = "notion"
-SOURCE_TYPES = (SOURCE_TYPE_URL, SOURCE_TYPE_SITEMAP, SOURCE_TYPE_GITHUB, SOURCE_TYPE_NOTION)
+SOURCE_TYPE_S3 = "s3"
+SOURCE_TYPES = (
+    SOURCE_TYPE_URL,
+    SOURCE_TYPE_SITEMAP,
+    SOURCE_TYPE_GITHUB,
+    SOURCE_TYPE_NOTION,
+    SOURCE_TYPE_S3,
+)
 
 # status 闭集（item 级）
 ITEM_ACTIVE = "active"
@@ -105,7 +113,7 @@ class KnowledgeSource(Base):
         nullable=False,
         default=SOURCE_TYPE_URL,
         server_default=SOURCE_TYPE_URL,
-        comment="数据源类型：url/sitemap/github/notion（创建后不可变）",
+        comment="数据源类型：url/sitemap/github/notion/s3（创建后不可变）",
     )
     sitemap_url: Mapped[str | None] = mapped_column(
         String(MAX_NORMALIZED_URL_LENGTH),
@@ -143,6 +151,37 @@ class KnowledgeSource(Base):
         Text,
         nullable=True,
         comment="Fernet 加密的 Notion integration token（明文永不入库；仅 notion 源）",
+    )
+    # 批次三十：S3/MinIO 对象存储连接器。六列仅 s3 源使用，其余源保持 NULL。
+    s3_endpoint: Mapped[str | None] = mapped_column(
+        String(500),
+        nullable=True,
+        comment="S3 endpoint（http/https，不含 userinfo/query/fragment；仅 s3 源）",
+    )
+    s3_bucket: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        comment="S3 bucket（3–63 位小写 DNS 风格；仅 s3 源）",
+    )
+    s3_prefix: Mapped[str | None] = mapped_column(
+        String(500),
+        nullable=True,
+        comment="S3 对象键前缀（可空；不含前导斜杠；仅 s3 源）",
+    )
+    s3_region: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="S3 区域（可空；S3 兼容存储通常忽略；仅 s3 源）",
+    )
+    s3_access_key_ciphertext: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Fernet 加密的 S3 access key（明文永不入库；仅 s3 源）",
+    )
+    s3_secret_key_ciphertext: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Fernet 加密的 S3 secret key（明文永不入库；仅 s3 源）",
     )
     urls: Mapped[list[str]] = mapped_column(JSON, nullable=False, comment="原始 URL 列表")
     interval_minutes: Mapped[int] = mapped_column(

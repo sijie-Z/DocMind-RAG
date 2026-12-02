@@ -230,6 +230,87 @@
             </template>
           </n-form-item>
         </template>
+        <template v-else-if="form.sourceType === 's3'">
+          <n-form-item :label="t('knowledgeSources.s3Endpoint')" required>
+            <n-input
+              v-model:value="form.s3Endpoint"
+              :placeholder="t('knowledgeSources.s3EndpointPlaceholder')"
+              :maxlength="CONNECTOR_S3_ENDPOINT_MAX_LENGTH"
+              data-test="connector-s3-endpoint"
+            />
+            <template #feedback>{{ t('knowledgeSources.s3EndpointHint') }}</template>
+          </n-form-item>
+          <div class="grid gap-4 md:grid-cols-2">
+            <n-form-item :label="t('knowledgeSources.s3Bucket')" required>
+              <n-input
+                v-model:value="form.s3Bucket"
+                :placeholder="t('knowledgeSources.s3BucketPlaceholder')"
+                :maxlength="CONNECTOR_S3_BUCKET_MAX_LENGTH"
+                data-test="connector-s3-bucket"
+              />
+              <template #feedback>{{ t('knowledgeSources.s3BucketHint') }}</template>
+            </n-form-item>
+            <n-form-item :label="t('knowledgeSources.s3Region')">
+              <n-input
+                v-model:value="form.s3Region"
+                :placeholder="t('knowledgeSources.s3RegionPlaceholder')"
+                :maxlength="CONNECTOR_S3_REGION_MAX_LENGTH"
+                data-test="connector-s3-region"
+              />
+            </n-form-item>
+          </div>
+          <n-form-item :label="t('knowledgeSources.s3Prefix')">
+            <n-input
+              v-model:value="form.s3Prefix"
+              :placeholder="t('knowledgeSources.s3PrefixPlaceholder')"
+              :maxlength="CONNECTOR_S3_PREFIX_MAX_LENGTH"
+              data-test="connector-s3-prefix"
+            />
+            <template #feedback>{{ t('knowledgeSources.s3PrefixHint') }}</template>
+          </n-form-item>
+          <div class="grid gap-4 md:grid-cols-2">
+            <n-form-item
+              :label="t('knowledgeSources.s3AccessKey')"
+              :required="!editingId || !editingHasS3Credentials"
+            >
+              <n-input
+                v-model:value="form.s3AccessKey"
+                :placeholder="t('knowledgeSources.s3AccessKeyPlaceholder')"
+                data-test="connector-s3-access-key"
+              />
+            </n-form-item>
+            <n-form-item
+              :label="t('knowledgeSources.s3SecretKey')"
+              :required="!editingId || !editingHasS3Credentials"
+            >
+              <n-input
+                v-model:value="form.s3SecretKey"
+                type="password"
+                show-password-on="click"
+                :placeholder="t('knowledgeSources.s3SecretKeyPlaceholder')"
+                data-test="connector-s3-secret-key"
+              />
+            </n-form-item>
+          </div>
+          <p class="-mt-2 mb-3 text-xs text-slate-500 dark:text-slate-400">
+            {{
+              editingId && editingHasS3Credentials
+                ? t('knowledgeSources.s3CredentialsKeepHint')
+                : t('knowledgeSources.s3CredentialsHint')
+            }}
+          </p>
+          <n-form-item
+            v-if="editingId && editingHasS3Credentials"
+            :label="t('knowledgeSources.s3CredentialsClear')"
+          >
+            <n-switch
+              v-model:value="form.clearS3Credentials"
+              :disabled="!!form.s3AccessKey.trim() || !!form.s3SecretKey.trim()"
+              data-test="connector-s3-clear-credentials"
+            />
+            <template #feedback>{{ t('knowledgeSources.s3CredentialsClearHint') }}</template>
+          </n-form-item>
+        </template>
         <div class="grid gap-4 md:grid-cols-2">
           <n-form-item :label="t('knowledgeSources.intervalMinutes')">
             <n-input-number
@@ -373,6 +454,11 @@ import {
   CONNECTOR_MAX_URL_LENGTH,
   CONNECTOR_MIN_INTERVAL_MINUTES,
   CONNECTOR_NOTION_MAX_PAGE_IDS,
+  CONNECTOR_S3_BUCKET_MAX_LENGTH,
+  CONNECTOR_S3_CREDENTIAL_MAX_LENGTH,
+  CONNECTOR_S3_ENDPOINT_MAX_LENGTH,
+  CONNECTOR_S3_PREFIX_MAX_LENGTH,
+  CONNECTOR_S3_REGION_MAX_LENGTH,
   CONNECTOR_SITEMAP_MAX_FILES,
   CONNECTOR_SITEMAP_MAX_PAGES,
   formatConnectorTime,
@@ -393,6 +479,7 @@ const showForm = ref(false)
 const editingId = ref<string | null>(null)
 const editingHasToken = ref(false)
 const editingHasNotionToken = ref(false)
+const editingHasS3Credentials = ref(false)
 
 const form = reactive({
   name: '',
@@ -408,6 +495,13 @@ const form = reactive({
   notionPageIdsText: '',
   notionToken: '',
   clearNotionToken: false,
+  s3Endpoint: '',
+  s3Bucket: '',
+  s3Prefix: '',
+  s3Region: '',
+  s3AccessKey: '',
+  s3SecretKey: '',
+  clearS3Credentials: false,
   intervalMinutes: 60,
   enabled: true,
   alertOnFailure: true
@@ -443,12 +537,34 @@ watch(
     if (value.trim()) form.clearNotionToken = false
   }
 )
+watch(
+  () => form.clearS3Credentials,
+  (value) => {
+    if (value) {
+      form.s3AccessKey = ''
+      form.s3SecretKey = ''
+    }
+  }
+)
+watch(
+  () => form.s3AccessKey,
+  (value) => {
+    if (value.trim()) form.clearS3Credentials = false
+  }
+)
+watch(
+  () => form.s3SecretKey,
+  (value) => {
+    if (value.trim()) form.clearS3Credentials = false
+  }
+)
 
 const sourceTypeOptions = computed(() => [
   { label: t('knowledgeSources.typeValues.url'), value: 'url' },
   { label: t('knowledgeSources.typeValues.sitemap'), value: 'sitemap' },
   { label: t('knowledgeSources.typeValues.github'), value: 'github' },
-  { label: t('knowledgeSources.typeValues.notion'), value: 'notion' }
+  { label: t('knowledgeSources.typeValues.notion'), value: 'notion' },
+  { label: t('knowledgeSources.typeValues.s3'), value: 's3' }
 ])
 
 const statusType = (status: KnowledgeSourceStatus | null) => {
@@ -648,6 +764,7 @@ const openCreate = () => {
   editingId.value = null
   editingHasToken.value = false
   editingHasNotionToken.value = false
+  editingHasS3Credentials.value = false
   form.name = ''
   form.knowledgeBaseId = knowledgeBases.value[0]?.id ?? null
   form.sourceType = 'url'
@@ -661,6 +778,13 @@ const openCreate = () => {
   form.notionPageIdsText = ''
   form.notionToken = ''
   form.clearNotionToken = false
+  form.s3Endpoint = ''
+  form.s3Bucket = ''
+  form.s3Prefix = ''
+  form.s3Region = ''
+  form.s3AccessKey = ''
+  form.s3SecretKey = ''
+  form.clearS3Credentials = false
   form.intervalMinutes = 60
   form.enabled = true
   form.alertOnFailure = true
@@ -671,6 +795,7 @@ const openEdit = (source: KnowledgeSource) => {
   editingId.value = source.id
   editingHasToken.value = source.has_github_token === true
   editingHasNotionToken.value = source.has_notion_token === true
+  editingHasS3Credentials.value = source.has_s3_credentials === true
   form.name = source.name
   form.knowledgeBaseId = source.knowledge_base_id
   form.sourceType = source.source_type
@@ -685,6 +810,14 @@ const openEdit = (source: KnowledgeSource) => {
   form.notionPageIdsText = (source.notion_page_ids || []).join('\n')
   form.notionToken = ''
   form.clearNotionToken = false
+  form.s3Endpoint = source.s3_endpoint ?? ''
+  form.s3Bucket = source.s3_bucket ?? ''
+  form.s3Prefix = source.s3_prefix ?? ''
+  form.s3Region = source.s3_region ?? ''
+  // 凭据只写：编辑不回填，留空表示保留现有凭据；清除需显式开关。
+  form.s3AccessKey = ''
+  form.s3SecretKey = ''
+  form.clearS3Credentials = false
   form.intervalMinutes = source.interval_minutes
   form.enabled = source.enabled
   form.alertOnFailure = source.alert_on_failure !== false
@@ -705,6 +838,12 @@ const formErrorKey = (error: ConnectorFormError): string => {
   if (error === 'notionPageIdsInvalid') return 'knowledgeSources.notionPageIdsInvalid'
   if (error === 'notionTokenRequired') return 'knowledgeSources.notionTokenRequired'
   if (error === 'notionTokenTooLong') return 'knowledgeSources.notionTokenTooLong'
+  if (error === 's3EndpointInvalid') return 'knowledgeSources.s3EndpointInvalid'
+  if (error === 's3BucketInvalid') return 'knowledgeSources.s3BucketInvalid'
+  if (error === 's3PrefixInvalid') return 'knowledgeSources.s3PrefixInvalid'
+  if (error === 's3RegionInvalid') return 'knowledgeSources.s3RegionInvalid'
+  if (error === 's3CredentialsRequired') return 'knowledgeSources.s3CredentialsRequired'
+  if (error === 's3CredentialTooLong') return 'knowledgeSources.s3CredentialTooLong'
   return 'knowledgeSources.requiredHint'
 }
 
@@ -722,15 +861,29 @@ const save = async () => {
     githubToken: form.githubToken,
     notionPageIds: parsedNotionPageIds(),
     notionToken: form.notionToken,
-    notionTokenRequired: !editingId.value || !editingHasNotionToken.value
+    notionTokenRequired: !editingId.value || !editingHasNotionToken.value,
+    s3Endpoint: form.s3Endpoint,
+    s3Bucket: form.s3Bucket,
+    s3Prefix: form.s3Prefix,
+    s3Region: form.s3Region,
+    s3AccessKey: form.s3AccessKey,
+    s3SecretKey: form.s3SecretKey,
+    s3CredentialsRequired: !editingId.value || !editingHasS3Credentials.value
   })
   if (validationError) {
     const key = formErrorKey(validationError)
     message.warning(
       validationError === 'urlTooLong'
         ? t(key, { max: CONNECTOR_MAX_URL_LENGTH })
-        : validationError === 'githubTokenTooLong' || validationError === 'notionTokenTooLong'
-          ? t(key, { max: 500 })
+        : validationError === 'githubTokenTooLong' ||
+            validationError === 'notionTokenTooLong' ||
+            validationError === 's3CredentialTooLong'
+          ? t(key, {
+              max:
+                validationError === 's3CredentialTooLong'
+                  ? CONNECTOR_S3_CREDENTIAL_MAX_LENGTH
+                  : 500
+            })
           : t(key)
     )
     return
@@ -746,6 +899,9 @@ const save = async () => {
     }
     const token = form.githubToken.trim()
     const notionToken = form.notionToken.trim()
+    const s3AccessKey = form.s3AccessKey.trim()
+    // secret key 逐字符保留：不以 trim 后的值提交（服务端同样不 strip）。
+    const s3SecretKey = form.s3SecretKey
     const payload =
       form.sourceType === 'sitemap'
         ? {
@@ -780,7 +936,32 @@ const save = async () => {
                   ? { clear_notion_token: true }
                   : {})
               }
-            : { ...base, source_type: 'url' as const, urls }
+            : form.sourceType === 's3'
+              ? {
+                  ...base,
+                  source_type: 's3' as const,
+                  s3_endpoint: form.s3Endpoint.trim(),
+                  s3_bucket: form.s3Bucket.trim(),
+                  // 编辑时空值表示清除 prefix/region；创建时空值省略。
+                  ...(editingId.value
+                    ? {
+                        s3_prefix: form.s3Prefix.trim() || null,
+                        s3_region: form.s3Region.trim() || null
+                      }
+                    : {
+                        ...(form.s3Prefix.trim() ? { s3_prefix: form.s3Prefix.trim() } : {}),
+                        ...(form.s3Region.trim() ? { s3_region: form.s3Region.trim() } : {})
+                      }),
+                  urls: [],
+                  // 只写字段：成对留空不提交（编辑时保留现有凭据）。
+                  ...(s3AccessKey && s3SecretKey.trim()
+                    ? { s3_access_key: s3AccessKey, s3_secret_key: s3SecretKey }
+                    : {}),
+                  ...(editingId.value && form.clearS3Credentials
+                    ? { clear_s3_credentials: true }
+                    : {})
+                }
+              : { ...base, source_type: 'url' as const, urls }
     if (editingId.value) {
       await updateKnowledgeSource(editingId.value, payload)
       message.success(t('knowledgeSources.updateSuccess'))
@@ -896,7 +1077,9 @@ const columns = computed<DataTableColumns<KnowledgeSource>>(() => [
                     ? 'success'
                     : source.source_type === 'notion'
                       ? 'warning'
-                      : 'default'
+                      : source.source_type === 's3'
+                        ? 'info'
+                        : 'default'
             },
             { default: () => t(`knowledgeSources.typeValues.${source.source_type}`) }
           ),
@@ -935,7 +1118,22 @@ const columns = computed<DataTableColumns<KnowledgeSource>>(() => [
                     count: source.item_count
                   })}`
                 )
-              : h(
+              : source.source_type === 's3'
+                ? h(
+                    'p',
+                    {
+                      class: 'max-w-64 truncate text-xs text-slate-500 dark:text-slate-400',
+                      title: `s3://${source.s3_bucket ?? ''}${
+                        source.s3_prefix ? `/${source.s3_prefix}` : ''
+                      }`
+                    },
+                    `s3://${source.s3_bucket ?? ''}${
+                      source.s3_prefix ? `/${source.s3_prefix}` : ''
+                    } · ${t('knowledgeSources.discoveredObjects', {
+                      count: source.item_count
+                    })}`
+                  )
+                : h(
                   'p',
                   { class: 'text-xs text-slate-500 dark:text-slate-400' },
                   t('knowledgeSources.urlCount', { count: source.urls.length })
