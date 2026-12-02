@@ -385,6 +385,7 @@ async def test_tools_list_exposes_five_readonly_tools_with_bounded_params(env):
 
     kb_schema = by_name["list_knowledge_bases"].input_schema["properties"]
     assert kb_schema["page"]["minimum"] == 1
+    assert kb_schema["page"]["maximum"] == 100000
     assert kb_schema["page_size"]["maximum"] == 100
     assert kb_schema["page_size"]["minimum"] == 1
     search_string_branches = [
@@ -395,6 +396,7 @@ async def test_tools_list_exposes_five_readonly_tools_with_bounded_params(env):
 
     doc_schema = by_name["list_documents"].input_schema["properties"]
     assert doc_schema["page_size"]["maximum"] == 100
+    assert doc_schema["page"]["maximum"] == 100000
     status_schema = doc_schema["status"]
     status_enum_branches = [branch for branch in status_schema.get("anyOf", []) if "enum" in branch]
     assert len(status_enum_branches) == 1
@@ -740,6 +742,23 @@ async def test_get_document_metadata_failure_is_bounded_and_audited(env, monkeyp
     detail = json.loads(env.audit.calls[-1]["detail"])
     assert detail["outcome"] == "error"
     assert detail["result_count"] == 0
+
+
+async def test_page_upper_bound_is_bounded_and_inclusive(env):
+    raw = await env.make_key()
+    async with _sdk_session(env, raw) as session:
+        await session.initialize()
+        too_big_kb = await session.call_tool("list_knowledge_bases", {"page": 100_001})
+        too_big_docs = await session.call_tool("list_documents", {"page": 100_001})
+        at_cap = _tool_json(await session.call_tool("list_documents", {"page": 100_000}))
+    for result in (too_big_kb, too_big_docs):
+        assert result.is_error is True
+        text = _tool_text(result)
+        assert "less than or equal to 100000" in text
+        assert "Traceback" not in text
+    # 上界本身必须可用：空页 + 真实 total，而不是错误。
+    assert at_cap["count"] == 0
+    assert at_cap["total"] == 5
 
 
 async def test_invalid_params_are_bounded_tool_errors_not_500(env):

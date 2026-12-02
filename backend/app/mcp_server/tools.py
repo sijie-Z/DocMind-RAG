@@ -45,6 +45,7 @@ from app.services.document_preview import load_document_preview_text
 from app.services.knowledge_service import knowledge_service
 from app.services.mcp_catalog_service import (
     DEFAULT_PAGE_SIZE,
+    MAX_PAGE,
     MAX_PAGE_SIZE,
     MAX_SEARCH_LENGTH,
     mcp_catalog_service,
@@ -428,7 +429,7 @@ def register_readonly_tools(server: MCPServer) -> None:
     async def list_knowledge_bases(
         page: Annotated[
             int,
-            Field(description="1-based page number.", ge=1),
+            Field(description="1-based page number (1-100000).", ge=1, le=MAX_PAGE),
         ] = 1,
         page_size: Annotated[
             int,
@@ -529,7 +530,7 @@ def register_readonly_tools(server: MCPServer) -> None:
         ] = None,
         page: Annotated[
             int,
-            Field(description="1-based page number.", ge=1),
+            Field(description="1-based page number (1-100000).", ge=1, le=MAX_PAGE),
         ] = 1,
         page_size: Annotated[
             int,

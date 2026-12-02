@@ -32,6 +32,7 @@ from app.models.document import (
 from app.models.knowledge_base import KnowledgeBase
 
 MAX_PAGE_SIZE = 100
+MAX_PAGE = 100_000
 DEFAULT_PAGE_SIZE = 20
 MAX_SEARCH_LENGTH = 200
 
@@ -57,8 +58,8 @@ def _validate_viewer_user_id(viewer_user_id: int) -> int:
 
 
 def _normalize_pagination(page: int, page_size: int) -> tuple[int, int]:
-    if isinstance(page, bool) or not isinstance(page, int) or page < 1:
-        raise ValueError("page must be an integer >= 1")
+    if isinstance(page, bool) or not isinstance(page, int) or page < 1 or page > MAX_PAGE:
+        raise ValueError(f"page must be an integer between 1 and {MAX_PAGE}")
     if (
         isinstance(page_size, bool)
         or not isinstance(page_size, int)
@@ -67,6 +68,11 @@ def _normalize_pagination(page: int, page_size: int) -> tuple[int, int]:
     ):
         raise ValueError(f"page_size must be an integer between 1 and {MAX_PAGE_SIZE}")
     return page, page_size
+
+
+def _escape_like(term: str) -> str:
+    """把 LIKE 通配符转义成字面量（先转义反斜杠，再转义 % 与 _）。"""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _normalize_search(search: str | None) -> str | None:
@@ -128,7 +134,8 @@ class MCPCatalogService:
 
         conditions = [KnowledgeBase.organization_id == org_id]
         if term:
-            conditions.append(KnowledgeBase.name.contains(term))
+            # % / _ / \ 全部按字面量匹配；否则搜索 "100%" 会退化成全表通配。
+            conditions.append(KnowledgeBase.name.like(f"%{_escape_like(term)}%", escape="\\"))
 
         total = int(
             (await db.execute(select(func.count(KnowledgeBase.id)).where(*conditions))).scalar()

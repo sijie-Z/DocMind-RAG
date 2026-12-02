@@ -27,7 +27,7 @@ from app.models.document import (
 from app.models.knowledge_base import KnowledgeBase
 from app.models.organization import Organization
 from app.models.user import User
-from app.services.mcp_catalog_service import MCPCatalogService
+from app.services.mcp_catalog_service import MAX_PAGE, MCPCatalogService
 
 ORG_ID = 42
 OTHER_ORG_ID = 43
@@ -276,6 +276,15 @@ async def test_pagination_is_stable_and_bounded(db, service):
             await service.list_visible_documents(db, ORG_ID, USER_ID, page_size=bad_size)
     with pytest.raises(ValueError):
         await service.list_visible_documents(db, ORG_ID, USER_ID, page=0)
+    with pytest.raises(ValueError):
+        await service.list_visible_documents(db, ORG_ID, USER_ID, page=MAX_PAGE + 1)
+
+    # 上界本身是合法的：返回空页而不是错误（total 仍为真实匹配数）。
+    rows, total = await service.list_visible_documents(
+        db, ORG_ID, USER_ID, page=MAX_PAGE, page_size=1
+    )
+    assert rows == []
+    assert total == len(VISIBLE_ORG_DOC_IDS)
 
 
 async def test_status_filter_is_closed_set(db, service):
@@ -332,6 +341,57 @@ async def test_knowledge_base_list_org_scope_search_and_visible_counts(db, servi
     assert [row.id for row in rows] == [KB_BETA]
     assert total == 1
     assert counts[KB_BETA] == 1
+
+
+async def test_knowledge_base_search_treats_like_wildcards_literally(db, service):
+    """`%` / `_` 必须按字面量匹配，不能退化成 LIKE 通配符。"""
+    db.add_all(
+        [
+            KnowledgeBase(
+                id="kb-literal-percent",
+                organization_id=ORG_ID,
+                name="Tax 100% Rules",
+                created_by=USER_ID,
+            ),
+            KnowledgeBase(
+                id="kb-literal-underscore",
+                organization_id=ORG_ID,
+                name="snake_case KB",
+                created_by=USER_ID,
+            ),
+            KnowledgeBase(
+                id="kb-decoy-percent",
+                organization_id=ORG_ID,
+                name="Tax 100X Rules",
+                created_by=USER_ID,
+            ),
+            KnowledgeBase(
+                id="kb-decoy-underscore",
+                organization_id=ORG_ID,
+                name="snakeXcase KB",
+                created_by=USER_ID,
+            ),
+        ]
+    )
+    await db.commit()
+
+    rows, total, _ = await service.list_visible_knowledge_bases(db, ORG_ID, USER_ID, search="%")
+    assert {row.id for row in rows} == {"kb-literal-percent"}
+    assert total == 1
+
+    rows, total, _ = await service.list_visible_knowledge_bases(db, ORG_ID, USER_ID, search="_")
+    assert {row.id for row in rows} == {"kb-literal-underscore"}
+    assert total == 1
+
+    rows, total, _ = await service.list_visible_knowledge_bases(db, ORG_ID, USER_ID, search="100%")
+    assert {row.id for row in rows} == {"kb-literal-percent"}
+    assert total == 1
+
+    rows, total, _ = await service.list_visible_knowledge_bases(
+        db, ORG_ID, USER_ID, search="snake_case"
+    )
+    assert {row.id for row in rows} == {"kb-literal-underscore"}
+    assert total == 1
 
 
 async def test_knowledge_base_pagination_and_bounds(db, service):
