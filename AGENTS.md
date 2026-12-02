@@ -117,7 +117,7 @@ frontend/src/
 
 ## 8. 已知边界 / 残余风险
 
-- 真实 MinIO/Kafka E2E 已覆盖（批次三十三）：MinIO 存储往返（put/get/stat/presign/remove + bucket 懒创建）、S3 连接器真实同步（首次/ETag 未变不重下/单对象变化只重抓/删除标记 `not_in_s3` 且保留文档）、Kafka producer→consumer 往返；CI integration 与 nightly 均带 MinIO+Kafka service，`REQUIRE_MINIO_KAFKA=1` 哨兵防止静默 skip。仍未 E2E：Kafka → worker 文档处理链（解析/分块/嵌入/ES）与 MinIO 多部件/权限策略。
+- 真实 MinIO/Kafka E2E 已覆盖（批次三十三）：MinIO 存储往返（put/get/stat/presign/remove + bucket 懒创建）、S3 连接器真实同步（首次/ETag 未变不重下/单对象变化只重抓/删除标记 `not_in_s3` 且保留文档）、Kafka producer→consumer 往返；批次三十五补齐 **Kafka → worker → ES 文档处理链**真实 E2E（生产消息 → 真实 consumer/`run_consume_loop` → 真实 processor → MinIO 下载/解析/分块 → 真实 ES 索引 → 文档 INDEXED/job SUCCESS；嵌入为确定性本地替身，记录调用/维度）。CI integration 与 nightly 均带 MySQL+Redis+ES+MinIO+Kafka service，`REQUIRE_MINIO_KAFKA=1` 哨兵防止静默 skip。仍未 E2E：外部 embedding 供应商调用（CI 无凭据，始终替身）与 MinIO 多部件/权限策略。
 - sitemap 支持 `.xml.gz`（有界 gzip：wire 10MB、解压后 20MB、仅单 member；wire 超限 `too_large`，解压超限 `sitemap_too_large`）；索引嵌套 >1 层失败；裁剪不删除文档（只标记下线）。
 - S3 连接器（批次三十四）：`.pdf`/`.docx` 原样上传（sha256 命名对象）+ 真实 PDF/WORD Document 类型/MIME + 现有解析管线任务；单个二进制 ≤ `CONNECTOR_S3_MAX_BINARY_BYTES`（默认 20MB，超限 `s3_file_too_large`，空对象 `s3_empty_content`），文本对象仍 2MB 且路径不变；`.pptx/.xlsx`、图片 OCR 仍不同步。对象正文 GET 200 的响应体上限放宽到二进制上限，ListObjects/错误 XML 仍 4MB；二进制读取超限（含 HTTP 有界 reader 触发）统一 `s3_file_too_large`。
 - SCIM：Groups 角色映射依赖 SSO `group_role_mapping`；无映射只同步成员不改角色；真实 MySQL RR 并发/死锁只在 SQL 顺序测试与编译守卫层面验证。
