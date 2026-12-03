@@ -18,6 +18,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import ssl
 import threading
 import time
 from contextlib import contextmanager
@@ -202,6 +203,64 @@ class _RecordingHandler(BaseHTTPRequestHandler):
 def _local_server(handler_cls):
     handler_cls.records = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def _self_signed_certificate(tmp_path):
+    """生成 127.0.0.1 的自签名证书（测试专用，不落仓库）。"""
+    import datetime as dt
+    import ipaddress
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "docmind-webhook-test")])
+    now = dt.datetime.now(dt.UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=5))
+        .not_valid_after(now + dt.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    cert_path = tmp_path / "webhook-test-cert.pem"
+    key_path = tmp_path / "webhook-test-key.pem"
+    cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return cert_path, key_path
+
+
+@contextmanager
+def _local_tls_server(handler_cls, cert_path, key_path):
+    """自签名 HTTPS server：验证开启时必须拒绝，验证关闭时才会收到请求。"""
+    handler_cls.records = []
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(cert_path), str(key_path))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -452,6 +511,112 @@ async def test_sender_timeout_and_tls_failure_are_safe(env):
     assert tls_outcome.success is False
     assert tls_outcome.retryable is True
     assert tls_outcome.error in {"network_error", "timeout"}
+
+
+@pytest.mark.asyncio
+async def test_sender_enforces_tls_verification(env, monkeypatch, tmp_path):
+    """TLS 校验必须真实生效：自签名证书被拒、验证参数为 True、SSL context 强制校验。"""
+    # 1) 客户端构造参数：verify=True（mutation verify=False 在这里变红）。
+    captured: dict = {}
+
+    class CapturingClient:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+            raise RuntimeError("stop after construction")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(svc.httpx, "AsyncClient", CapturingClient)
+        outcome = await svc.OutboundWebhookSender().send(
+            f"http://{PUBLIC_IP}/hook", "s" * 32, {"event": "x"}
+        )
+    assert captured.get("verify") is True
+    assert captured.get("follow_redirects") is False
+    assert outcome.success is False
+
+    # 2) 生产 pinned transport 的 SSL context：CERT_REQUIRED + hostname 校验。
+    from app.services.connector_fetch import _PinnedAsyncHTTPTransport, _PinnedNetworkBackend
+
+    transport = _PinnedAsyncHTTPTransport(_PinnedNetworkBackend())
+    ssl_context = transport._pool._ssl_context
+    assert ssl_context.verify_mode == ssl.CERT_REQUIRED
+    assert ssl_context.check_hostname is True
+
+    # 3) 真实自签名 HTTPS server：verify 关闭才会完成握手并收到请求。
+    cert_path, key_path = _self_signed_certificate(tmp_path)
+
+    class Handler(_RecordingHandler):
+        body = b'{"ok":true}'
+
+    with _local_tls_server(Handler, cert_path, key_path) as server:
+        port = server.server_address[1]
+        tls_outcome = await svc.OutboundWebhookSender().send(
+            f"https://127.0.0.1:{port}/hook", "s" * 32, {"event": "x"}
+        )
+    assert tls_outcome.success is False
+    assert tls_outcome.retryable is True
+    assert tls_outcome.error in {"network_error", "timeout"}
+    # 证书校验失败发生在 HTTP 之前：server 不得收到任何请求体。
+    assert Handler.records == []
+
+
+@pytest.mark.asyncio
+async def test_rotate_secret_persists_new_secret_and_invalidates_old(env):
+    """轮换后：密文解出新 secret；新签名通过、旧签名失败；测试发送用新 secret。"""
+    endpoint, old_secret = await _make_endpoint(env)
+    async with env.factory() as db:
+        rotated, new_secret = await svc.rotate_endpoint_secret(db, 1, endpoint.id)
+        assert rotated.id == endpoint.id
+        assert new_secret != old_secret
+        stored = await db.get(OutboundWebhookEndpoint, endpoint.id)
+        decrypted = svc.decrypt_secret(stored.secret_encrypted)
+        assert decrypted == new_secret
+        assert decrypted != old_secret
+        # 轮换响应/密文不互相泄露。
+        assert new_secret not in rotated.secret_encrypted
+
+    payload = svc.build_connector_sync_failed_payload(
+        organization_id=1,
+        source_id="src-1",
+        source_name="产品文档",
+        source_type="url",
+        error_code="http_500",
+        run_id=7,
+    )
+    body = svc.serialize_payload(payload)
+    timestamp = "1700000000"
+
+    def verify(secret: str, header: str) -> bool:
+        expected = (
+            "sha256="
+            + hmac.new(
+                secret.encode("utf-8"),
+                f"{timestamp}.".encode() + body,
+                hashlib.sha256,
+            ).hexdigest()
+        )
+        return hmac.compare_digest(expected, header)
+
+    new_header = svc.build_signature(new_secret, timestamp, body)
+    old_header = svc.build_signature(old_secret, timestamp, body)
+    assert verify(new_secret, new_header) is True
+    assert verify(new_secret, old_header) is False
+    assert verify(old_secret, new_header) is False
+
+    # 后续发送（测试发送路径）必须使用轮换后的密文解出的新 secret。
+    class CaptureSender(svc.OutboundWebhookSender):
+        def __init__(self):
+            super().__init__()
+            self.secrets: list[str] = []
+
+        async def send(self, url, secret, payload, **kwargs):
+            self.secrets.append(secret)
+            return svc.SendOutcome(True, False, 200, 1, None)
+
+    sender = CaptureSender()
+    async with env.factory() as db:
+        outcome = await svc.test_endpoint_delivery(db, 1, endpoint.id, sender=sender)
+    assert outcome.success is True
+    assert sender.secrets == [new_secret]
 
 
 @pytest.mark.asyncio
