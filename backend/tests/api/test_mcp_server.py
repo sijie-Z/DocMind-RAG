@@ -483,6 +483,7 @@ async def test_sdk_initialize_and_tools_list(env):
             "list_knowledge_bases",
             "list_documents",
             "get_document_metadata",
+            "ask_knowledge_base",
         }
         for tool in tools.tools:
             assert tool.description
