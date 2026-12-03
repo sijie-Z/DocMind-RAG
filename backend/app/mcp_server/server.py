@@ -9,7 +9,8 @@
   ``ASGIResponse``，把原始 ``scope/receive/send`` 直接交给 MCP ASGI 应用，
   精确路径无重定向。
 - 认证/限流在 :mod:`app.mcp_server.auth` 的纯 ASGI 中间件里完成，先于 MCP
-  协议层；工具实现见 :mod:`app.mcp_server.tools`。
+  协议层；工具实现见 :mod:`app.mcp_server.tools`，文档资源
+  （``docmind://documents/{id}``）见 :mod:`app.mcp_server.resources`。
 - Session Manager 的 ``run()`` 由 ``app/bootstrap.py`` 的 lifespan 通过
   ``AsyncExitStack`` 进出（mounted/sub-app 的 lifespan 不会被父应用自动执行）。
 """
@@ -21,12 +22,12 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Callable
 
 from fastapi import APIRouter, Response
-from mcp.server.mcpserver import MCPServer
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp
 from mcp.server.transport_security import TransportSecuritySettings
 
 from app.core.database import AsyncSessionLocal
 from app.mcp_server.auth import MCPAuthMiddleware
+from app.mcp_server.resources import DocumentResourceServer
 from app.mcp_server.tools import register_readonly_tools
 
 logger = logging.getLogger(__name__)
@@ -39,9 +40,13 @@ SERVER_INSTRUCTIONS = (
     "get_document_metadata returns metadata without content. ask_knowledge_base "
     "answers a single question from the organization's knowledge base with "
     "citations (subject to the organization's monthly token quota; returns "
-    "no_context=true when nothing relevant is found). All access is scoped "
-    "to the organization bound to the presented API key; private documents follow "
-    "the document ACL."
+    "no_context=true when nothing relevant is found). Documents are also exposed "
+    "as read-only MCP resources: resources/list returns up to the 100 most "
+    "recently updated documents visible to the API key's user, and "
+    "resources/read on docmind://documents/{id} returns a bounded text excerpt "
+    "with an explicit [truncated] marker when the text was cut. All access is "
+    "scoped to the organization bound to the presented API key; private documents "
+    "follow the document ACL."
 )
 
 
@@ -68,7 +73,7 @@ class MCPInboundServer:
         self._session_factory = session_factory or AsyncSessionLocal
         self._running = False
 
-        server = MCPServer(
+        server = DocumentResourceServer(
             name=SERVER_NAME,
             instructions=SERVER_INSTRUCTIONS,
         )
