@@ -32,6 +32,7 @@ from app.exceptions import (
     AuthorizationError,
     NotFoundError,
     ServiceUnavailableError,
+    UnprocessableEntityError,
     ValidationError,
 )
 from app.models.organization import Organization, user_organization
@@ -46,6 +47,8 @@ from app.schemas.organization_settings import (
     OrganizationSettingsUpdate,
 )
 from app.schemas.scim import (
+    ScimSettingsResponse,
+    ScimSettingsUpdate,
     ScimTokenCreate,
     ScimTokenCreated,
     ScimTokenItem,
@@ -53,7 +56,7 @@ from app.schemas.scim import (
     ScimTokenRevoked,
 )
 from app.schemas.sso import SsoConfigResponse, SsoConfigUpdate, SsoDomainRequest
-from app.services import scim_service, sso_service
+from app.services import scim_service, scim_settings_service, sso_service
 from app.services.audit_service import audit_service
 from app.services.organization_settings_service import (
     organization_settings_service,
@@ -649,3 +652,93 @@ async def revoke_scim_token(
 
 organization_settings_router = router
 organization_settings_router.include_router(scim_tokens_router, prefix="/{organization_id}/scim")
+
+
+# ── SCIM 2.0 组织设置：组→角色映射（批次三十七）──────────────────────
+# 路径：/api/v1/organizations/{organization_id}/scim/settings
+# 门控：SCIM_ENABLED=false → 404（中间件先拦，路由依赖再兜底）。
+# 鉴权：组织管理员 + UPDATE_ORGANIZATION；跨组织非成员 404（不泄露存在性）。
+# 语义：SCIM 映射非空时优先于 SSO 映射；空对象/None → 清空 SCIM 映射并回退
+# SSO 映射；两者都空 → 只同步成员、不改角色。响应/审计不含映射内容。
+
+SCIM_SETTINGS_AUDIT_TARGET = "scim_settings"
+SCIM_SETTINGS_UPDATE_ACTION = "scim_settings_update"
+
+
+def _scim_settings_response(organization_id: int, row) -> ScimSettingsResponse:
+    raw = row.group_role_mapping if row is not None else None
+    mapping = sso_service.parse_group_role_mapping(raw)
+    return ScimSettingsResponse(
+        organization_id=organization_id,
+        group_role_mapping=mapping or None,
+        updated_at=row.updated_at if row is not None else None,
+        updated_by=row.updated_by if row is not None else None,
+    )
+
+
+scim_settings_router = APIRouter(dependencies=[Depends(_require_scim_enabled_dep)])
+
+
+@scim_settings_router.get(
+    "/settings",
+    response_model=ScimSettingsResponse,
+    summary="获取组织 SCIM 组→角色映射（管理员）",
+)
+async def get_scim_settings(
+    organization_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_scim_admin(db, current_user, organization_id)
+    row = await scim_settings_service.get_settings(db, organization_id)
+    return _scim_settings_response(organization_id, row)
+
+
+@scim_settings_router.put(
+    "/settings",
+    response_model=ScimSettingsResponse,
+    summary="更新组织 SCIM 组→角色映射（管理员，审计）",
+)
+async def update_scim_settings(
+    organization_id: int,
+    payload: ScimSettingsUpdate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_scim_admin(db, current_user, organization_id)
+    try:
+        row = await scim_settings_service.upsert_settings(
+            db,
+            organization_id,
+            payload.group_role_mapping,
+            updated_by=current_user.id,
+        )
+    except sso_service.SsoValidationError as exc:
+        await db.rollback()
+        raise UnprocessableEntityError("SCIM 组映射非法", detail=exc.code) from exc
+
+    # commit 前固化响应与审计计数（映射内容不进审计，只记键数量）。
+    response = _scim_settings_response(organization_id, row)
+    key_count = len(response.group_role_mapping or {})
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SCIM_SETTINGS_UPDATE_ACTION,
+        target_type=SCIM_SETTINGS_AUDIT_TARGET,
+        target_id=str(organization_id),
+        detail=json.dumps(
+            {
+                "organization_id": organization_id,
+                "operator_id": current_user.id,
+                "mapping_key_count": key_count,
+            },
+            ensure_ascii=False,
+        ),
+        request=request,
+        db=db,
+    )
+    return response
+
+
+organization_settings_router.include_router(scim_settings_router, prefix="/{organization_id}/scim")
