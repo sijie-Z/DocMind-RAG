@@ -17,8 +17,8 @@
 - 目标知识库必须属于同一组织（服务层校验）。
 
 功能门控：``CONNECTOR_ENABLED=false``（默认）时本路由一律 404。
-审计：create/update/delete/run-now 与每次同步结果（计数/状态）均落审计；
-不记录 URL 与正文。
+审计：create/update/delete/run-now、失败项重试与每次同步结果（计数/状态）均落
+审计；不记录 URL 与正文。
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ from app.core.security import (
     require_organization,
     require_scope,
 )
-from app.exceptions import NotFoundError
+from app.exceptions import ConflictError, NotFoundError
 from app.models.knowledge_source import ITEM_ERROR, KnowledgeSource
 from app.models.rbac import PermissionType
 from app.models.user import User
@@ -44,6 +44,7 @@ from app.schemas.knowledge_source import (
     KnowledgeSourceItemResponse,
     KnowledgeSourceListResponse,
     KnowledgeSourceResponse,
+    KnowledgeSourceRetryFailedResponse,
     KnowledgeSourceRunListResponse,
     KnowledgeSourceRunNowResponse,
     KnowledgeSourceRunResponse,
@@ -397,3 +398,41 @@ async def run_knowledge_source_now(
         db=db,
     )
     return KnowledgeSourceRunNowResponse(accepted=True, source_id=source.id, status="running")
+
+
+@router.post(
+    "/{source_id}/retry-failed",
+    response_model=KnowledgeSourceRetryFailedResponse,
+    status_code=status.HTTP_200_OK,
+    description=(
+        "批次三十八：把该数据源所有 status=error 的条目批量重置为 active 并清零"
+        "重试计数，然后复用 run-now 的手动同步排队。单次最多重置 500 项"
+        "（重复调用可分批处理）；只重置 error，active/not_found 与增量游标"
+        "（document_id/ETag/Last-Modified/content_sha256）保持不变。"
+        "组织隔离/不存在统一 404。先重置后排队：若数据源已暂停、创建者停用或"
+        "已有同步进行中，重置仍保留，响应以 queued=false 如实表达未排队；"
+        "审计 connector_failed_items_retry 只记录组织/数据源/操作者/重置数量。"
+    ),
+    dependencies=[
+        Depends(require_connector_enabled),
+        Depends(require_scope("knowledge:write")),
+        Depends(permission_required([PermissionType.MANAGE_KNOWLEDGE_BASE])),
+    ],
+)
+async def retry_knowledge_source_failed_items(
+    source_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    org_id = await require_organization(current_user, db)
+    await require_org_admin(db, current_user, org_id)
+    reset_count = await connector_service.retry_failed_items(db, org_id, source_id, current_user.id)
+    queued = False
+    if reset_count > 0:
+        # 先重置再排队（已提交）：排队冲突不撤销重置，也不谎报已排队。
+        try:
+            await connector_service.queue_manual_sync(db, org_id, source_id)
+            queued = True
+        except ConflictError:
+            queued = False
+    return KnowledgeSourceRetryFailedResponse(reset_count=reset_count, queued=queued)

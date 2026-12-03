@@ -191,6 +191,13 @@ class KnowledgeSourceRunNowResponse(BaseModel):
     status: str
 
 
+class KnowledgeSourceRetryFailedResponse(BaseModel):
+    """批次三十八：失败项重试结果（不含 URL/错误文本）。"""
+
+    reset_count: int
+    queued: bool
+
+
 class KnowledgeSourceRunResponse(BaseModel):
     """一次同步运行的历史快照（批次二十四；只读、不含 URL/正文）。"""
 

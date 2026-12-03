@@ -1290,6 +1290,13 @@ export default {
     urlCount: '{count} URL',
     errorCount: '{count} erreur(s)',
     retryCount: '{count} tentative(s) de reprise',
+    retryFailedItems: 'Réessayer les éléments en échec ({count})',
+    retryFailedQueued:
+      '{count} élément(s) en échec réinitialisé(s) et synchronisation planifiée',
+    retryFailedNotQueued:
+      '{count} élément(s) en échec réinitialisé(s), mais aucune synchronisation planifiée (source en pause, créateur désactivé ou synchronisation déjà en cours)',
+    retryFailedNone: 'Aucun élément en échec à réessayer',
+    retryFailedError: 'Échec de la nouvelle tentative des éléments en échec',
     actions: 'Actions',
     runNow: 'Synchroniser',
     edit: 'Modifier',

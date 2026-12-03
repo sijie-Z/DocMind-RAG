@@ -1275,6 +1275,12 @@ export default {
     urlCount: '{count} URL(s)',
     errorCount: '{count} error(s)',
     retryCount: '{count} retry attempt(s)',
+    retryFailedItems: 'Retry failed items ({count})',
+    retryFailedQueued: 'Reset {count} failed item(s) and queued a sync',
+    retryFailedNotQueued:
+      'Reset {count} failed item(s), but no sync was queued (source paused, creator disabled, or a sync is already running)',
+    retryFailedNone: 'No failed items to retry',
+    retryFailedError: 'Failed to retry failed items',
     actions: 'Actions',
     runNow: 'Sync now',
     edit: 'Edit',
