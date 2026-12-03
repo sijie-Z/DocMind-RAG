@@ -42,6 +42,7 @@ from app.models.scheduled_task import ScheduledTask, ScheduleRunStatus, Schedule
 from app.models.scim import (
     OrganizationScimGroup,
     OrganizationScimGroupMember,
+    OrganizationScimSettings,
     OrganizationScimToken,
     UserScimLink,
 )
@@ -86,6 +87,7 @@ __all__ = [
     "UserScimLink",
     "OrganizationScimGroup",
     "OrganizationScimGroupMember",
+    "OrganizationScimSettings",
     "user_organization",
     "Document",
     "ChatSession",
