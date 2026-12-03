@@ -89,3 +89,28 @@ class OutboundWebhookTestResult(BaseModel):
     status_code: int | None = None
     latency_ms: int
     error: str | None = None
+
+
+class OutboundWebhookDeliveryItem(BaseModel):
+    """投递历史安全摘要：绝不含 payload/secret/目标 URL。"""
+
+    id: int
+    event_type: str
+    status: str
+    attempts: int
+    last_response_code: int | None = None
+    last_error: str | None = None
+    created_at: datetime
+    next_attempt_at: datetime | None = None
+    completed_at: datetime | None = None
+
+
+class OutboundWebhookDeliveryList(BaseModel):
+    items: list[OutboundWebhookDeliveryItem]
+
+
+class OutboundWebhookRedeliverResult(BaseModel):
+    """手动重发结果：返回**新建**投递的 id/status（原记录保持不变）。"""
+
+    id: int
+    status: str
