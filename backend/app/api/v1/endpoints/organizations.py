@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import and_, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.endpoints.knowledge_sources import require_connector_enabled
 from app.api.v1.endpoints.notifications import create_notification
 from app.core.database import get_db
 from app.core.security import (
@@ -15,6 +16,7 @@ from app.core.security import (
     get_user_org_id,
     is_platform_admin,
     permission_required,
+    require_scope,
 )
 from app.exceptions import (
     AppError,
@@ -62,7 +64,12 @@ async def _ensure_org_visible_or_404(
     超管保留平台审计可见性，但组织本身不存在时同样 404。
     """
     if getattr(current_user, "is_superuser", False):
-        if await db.get(Organization, org_id) is None:
+        # 只用主键列判存在性：db.get(Organization) 会触发 selectin 加载
+        # documents/sessions/users/roles 等关系，纯存在性检查不应为此付代价。
+        exists = (
+            await db.execute(select(Organization.id).where(Organization.id == org_id))
+        ).scalar_one_or_none()
+        if exists is None:
             raise NotFoundError("组织不存在")
         return
     if get_user_org_id(current_user) == org_id:
@@ -689,16 +696,20 @@ async def get_organization_documents(
     response_model=ConnectorHealthOverviewResponse,
     summary="组织连接器健康概览（只读聚合）",
     description=(
-        "批次三十九：组织级连接器健康概览，供运营监控面板一次读取失败源、"
-        "错误项、运行中与即将同步计数。权限与组织信息一致（VIEW_ORGANIZATION，"
-        "组织管理员/平台管理员），跨组织非成员统一 404。只读：不触发同步、"
+        "批次三十九：组织级连接器健康概览，供运营面板一次读取失败源、错误项、"
+        "运行中与即将同步计数。门控/scope 与数据源家族一致（CONNECTOR_ENABLED=false "
+        "时 404；API Key 需 knowledge:read），权限为 per-org VIEW_ORGANIZATION"
+        "（组织管理员/平台管理员），跨组织非成员统一 404。只读：不触发同步、"
         "不修改任何数据。sources 最多返回 100 条（失败优先、最近同步在前），"
         "超出 truncated=true，totals 始终覆盖全组织；last_error 截断到 200 "
         "字符；响应不含 URL/token/secret/知识库 id。"
     ),
     dependencies=[
-        # 先做跨组织 404（不泄露组织存在性），再做 per-org 权限判定。
+        # 与 /knowledge-sources 家族一致：功能门控最先执行（关闭即 404）。
+        Depends(require_connector_enabled),
+        # 先做跨组织 404（不泄露组织存在性），再做 scope / per-org 权限判定。
         Depends(_ensure_org_visible_or_404),
+        Depends(require_scope("knowledge:read")),
         Depends(
             permission_required([PermissionType.VIEW_ORGANIZATION], organization_id_param="org_id")
         ),

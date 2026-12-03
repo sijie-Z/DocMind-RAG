@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401  # 注册全部表供 create_all
+from app.core.config import settings
 from app.core.database import Base, get_db
 from app.core.security import get_current_user
 from app.core.time_utils import utcnow
@@ -125,7 +126,9 @@ def _item(
 
 
 @pytest_asyncio.fixture
-async def api():
+async def api(monkeypatch):
+    # 与数据源家族一致：默认开启连接器；门控用例单独覆写为 False。
+    monkeypatch.setattr(settings, "CONNECTOR_ENABLED", True)
     engine = create_async_engine(
         "sqlite+aiosqlite:///:memory:",
         poolclass=StaticPool,
@@ -188,6 +191,15 @@ async def api():
             member=_actor(MEMBER, ORG1),
             foreign_admin=_actor(FOREIGN_ADMIN, ORG2),
             superuser=_actor(SUPERUSER, ORG1, superuser=True),
+            restricted_admin=SimpleNamespace(
+                id=SUPERUSER,
+                username="user1",
+                organization_id=ORG1,
+                is_superuser=True,
+                is_active=True,
+                role="user",
+                api_key_scopes=["chat:read"],
+            ),
         )
     app.dependency_overrides.clear()
     await engine.dispose()
@@ -377,7 +389,24 @@ async def test_overview_empty_organization_returns_honest_zeros(api):
     }
 
 
-# ── 组织隔离 / 权限 ────────────────────────────────────────────────
+# ── 功能门控 / scope / 权限 / 组织隔离 ──────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_disabled_feature_returns_404(api, monkeypatch):
+    """与数据源家族一致：CONNECTOR_ENABLED=false 时端点一律 404。"""
+    monkeypatch.setattr(settings, "CONNECTOR_ENABLED", False)
+    response = await api.client.get(BASE.format(org_id=ORG1))
+    assert response.status_code == 404, response.text
+
+
+@pytest.mark.asyncio
+async def test_overview_requires_knowledge_read_scope(api):
+    """受限 dm_ key 缺 knowledge:read scope → 403（与 /knowledge-sources 读端点一致）。"""
+    await _seed_health_data(api)
+    api.actor["user"] = api.restricted_admin
+    response = await api.client.get(BASE.format(org_id=ORG1))
+    assert response.status_code == 403, response.text
 
 
 @pytest.mark.asyncio
