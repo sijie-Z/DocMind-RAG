@@ -446,6 +446,26 @@ Gate, edit permission, cross-organization 404 and admin check are identical to
 run-now (`CONNECTOR_ENABLED=false` → 404; org admin + `knowledge:write` +
 `MANAGE_KNOWLEDGE_BASE`).
 
+**Connector health overview (batch 39)**: `GET
+/organizations/{org_id}/operations/connectors/overview` gives the operations
+monitoring panel a read-only organization-level aggregate (org admin / platform
+admin, `VIEW_ORGANIZATION` + organization isolation; a non-member of the target
+organization gets 404 without learning whether it exists). `totals` returns
+`sources` / `enabled` / `failing` (`last_status=failed` **or** the source still
+has `error` items) / `error_items` / `running` (`last_status=running`, written
+atomically when the sync lock is claimed) / `due_soon` (`next_sync_at <= now+1h`,
+including overdue). Each `sources` entry only contains
+id/name/source_type/enabled/last_status/last_error (truncated to ≤200 chars)/
+last_synced_at/next_sync_at/item_count/error_count/running, capped at 100 rows
+(failing first, most recently synced first; `truncated=true` when there are
+more, while `totals` still covers the whole organization). Responses never
+contain URLs, tokens, secrets or knowledge-base ids; the endpoint is read-only
+and never triggers a sync. The monitoring page shows a "connector health" card
+to admins with totals, the failing-source list (error tooltip / error count /
+last sync), a link to the data-source page, and the batch-38 "retry failed
+items" action for sources with `error_count>0`, refreshing the overview after a
+successful retry.
+
 **Sync run history boundary**: each source keeps only the newest
 `CONNECTOR_SYNC_RUN_RETENTION` (default 50) runs; older rows are deleted by id
 after ordering by `(started_at, id)`. Run
