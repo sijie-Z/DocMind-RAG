@@ -160,6 +160,21 @@ async def test_deliveries_gate_permissions_and_cross_org_404(webhook_api, monkey
         await webhook_api.client.post(_redeliver_url(endpoint_id, delivery_id))
     ).status_code == 404
 
+    # 平台管理员绕过成员检查：服务层仍必须强制端点/投递组织归属。
+    org2_endpoint = (await _create_endpoint(webhook_api, org=2, name="org2-hook"))["id"]
+    org2_delivery = await _seed_delivery(webhook_api, org2_endpoint, org=2)
+    _as(webhook_api, 99, 1, superuser=True)
+    assert (
+        await webhook_api.client.get(
+            f"{ORGS}/1/outbound-webhooks/{org2_endpoint}/deliveries"
+        )
+    ).status_code == 404
+    assert (
+        await webhook_api.client.post(
+            f"{ORGS}/1/outbound-webhooks/{org2_endpoint}/deliveries/{org2_delivery}/redeliver"
+        )
+    ).status_code == 404
+
     # 不存在的端点 / 投递：404。
     _as(webhook_api, 10, 1)
     assert (await webhook_api.client.get(_deliveries_url(99999))).status_code == 404
