@@ -26,7 +26,8 @@ vi.mock('@/api/knowledgeSources', () => ({
   createKnowledgeSource: vi.fn(),
   updateKnowledgeSource: vi.fn(),
   deleteKnowledgeSource: vi.fn(),
-  runKnowledgeSourceNow: vi.fn()
+  runKnowledgeSourceNow: vi.fn(),
+  retryKnowledgeSourceFailedItems: vi.fn()
 }))
 vi.mock('@/api/knowledgeBases', () => ({
   listKnowledgeBases: vi.fn()

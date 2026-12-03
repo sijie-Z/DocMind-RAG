@@ -253,7 +253,7 @@ DocMind/
 | 聊天 | `/chat` | 会话 CRUD、SSE 流式问答、严格模式、调试端点、OpenAI 兼容 `/chat/completions` |
 | 知识库 | `/knowledge` | 知识库文档检索、统计、设置、检索评测用例/运行历史（bad case 捕获） |
 | 知识库管理 | `/knowledge-bases` | 多知识库实体 CRUD（组织隔离） |
-| 数据源 | `/knowledge-sources` | URL/Sitemap/GitHub/Notion/S3 连接器：数据源 CRUD、立即同步、定时增量抓取；`url` 源逐条抓取，`sitemap` 源每次同步先发现全站页面再增量抓取，`github` 源按仓库+分支递归发现 Markdown/文本文件并按 blob SHA 增量抓取，`notion` 源从根页面 BFS 发现页面树并按 `last_edited_time` 增量抓取，`s3` 源从 bucket + 前缀发现文本对象与 PDF/DOCX/XLSX/PPTX 并按对象 ETag 增量抓取；每次**实际持有同步锁**的运行（含跳过/中断）留一条只读运行历史 `/runs`，claim 前即返回的 locked/in_progress 不记录（批次二十/二十三/二十四/二十八/二十九/三十，`CONNECTOR_ENABLED` 门控） |
+| 数据源 | `/knowledge-sources` | URL/Sitemap/GitHub/Notion/S3 连接器：数据源 CRUD、立即同步、失败项重试（`/retry-failed`）、定时增量抓取；`url` 源逐条抓取，`sitemap` 源每次同步先发现全站页面再增量抓取，`github` 源按仓库+分支递归发现 Markdown/文本文件并按 blob SHA 增量抓取，`notion` 源从根页面 BFS 发现页面树并按 `last_edited_time` 增量抓取，`s3` 源从 bucket + 前缀发现文本对象与 PDF/DOCX/XLSX/PPTX 并按对象 ETag 增量抓取；每次**实际持有同步锁**的运行（含跳过/中断）留一条只读运行历史 `/runs`，claim 前即返回的 locked/in_progress 不记录（批次二十/二十三/二十四/二十八/二十九/三十，`CONNECTOR_ENABLED` 门控） |
 | Rubric 评测 | `/eval` | 回答级 rubric 评分表（加权 yes/no + NEUTRAL/STRICT/LENIENT 重映射）、不可变版本与只读 diff、judge/fake 运行与 judge 人工金标校准（一致率 + 混淆矩阵）；评的是**答案**，与 `/knowledge/eval` 的检索 recall@k 不同口径 |
 | 答案质量评测 | `/eval/answer-quality` | 固定维度连续分评委运行的不可变历史快照与趋势；与 rubric（用户评分表）和检索 recall@k 是三套判定对象 |
 | 合同核验 | `/reviews` | 核验案件/核验项/证据快照 + 确定性抽取与 V1/V2 对齐 + 逐项决策与核验单导出（原文证据 + 版本哈希）；组织级模板库（不可变版本 + 只读 diff）；对方红线事实台账（DOCX 修订/批注解析、显式 unparsed、append-only、乐观锁 disposition） |
@@ -390,6 +390,19 @@ prefix/凭据变更会清空受影响条目的游标并强制重抓；发现/抓
 （不 strip）。不支持 .doc/.xls 旧版二进制、PPTX 图片/媒体与演讲者备注、XLSX 公式求值、
 图片 OCR（S3 路径）等其它二进制格式、S3 事件通知/队列、跨账号 AssumeRole 与
 对象删除传播。
+
+**失败项一键重试（批次三十八）**：`POST /knowledge-sources/{id}/retry-failed`
+只把 `status=error` 的条目重置为 `active` 并清零 `retry_count`/`error`（单次最多
+重置 500 项，重复调用可分批消化），`active`/`not_found` 条目以及
+`document_id`、ETag、Last-Modified、`content_sha256` 等增量游标保持不变——下一轮
+同步仍按既有游标增量抓取，不会强制全量重下。服务端先提交重置，再复用 run-now
+的 `queue_manual_sync` 排队手动同步；若数据源已暂停、创建者停用或已有同步进行
+中，重置仍保留，响应以 `{reset_count, queued:false}` 如实表达未排队（只有真正
+排队成功才返回 `queued:true`），不会把排队失败谎报成已触发同步。0 个失败项时
+安全 no-op（不排队、不写审计）。审计事件 `connector_failed_items_retry` 只含
+组织、数据源、操作者与重置数量，不含 URL、错误文本或正文；门控/编辑权限/跨组织
+404 与 run-now 完全一致（`CONNECTOR_ENABLED=false` 时 404，组织管理员 +
+`knowledge:write` + `MANAGE_KNOWLEDGE_BASE`）。
 
 **同步运行历史已知边界**：每源只保留最近
 `CONNECTOR_SYNC_RUN_RETENTION`（默认 50）条运行记录；超出部分按

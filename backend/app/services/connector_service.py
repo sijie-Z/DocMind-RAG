@@ -172,6 +172,11 @@ def _lock_ttl_seconds() -> int:
     return max(1, int(settings.CONNECTOR_SYNC_LOCK_SECONDS))
 
 
+# 批次三十八：单次「重试失败项」最多重置的 item 数。硬顶 500，调用方传入更大
+# 的 limit 也会被截断，避免一次清空海量失败条目；重复点击可分批消化。
+MAX_RETRY_FAILED_ITEMS = 500
+
+
 def _run_retention() -> int:
     """每源保留的运行历史条数（<=0 按 1 兜底，避免误删当前行之外的全部历史）。"""
     return max(1, int(settings.CONNECTOR_SYNC_RUN_RETENTION))
@@ -1271,6 +1276,77 @@ class ConnectorService:
             await self._release_lock_quietly(source.id, token)
             raise
         return source
+
+    async def retry_failed_items(
+        self,
+        db: AsyncSession,
+        org_id: int,
+        source_id: str,
+        actor_id: int,
+        limit: int = MAX_RETRY_FAILED_ITEMS,
+    ) -> int:
+        """批次三十八：把该源 ``status=error`` 的 item 批量重置为 ``active``。
+
+        语义：
+
+        - 组织隔离：先走 ``get_source``，不存在/跨组织统一 404，不泄露存在性；
+        - 只改 ``status/retry_count/error``：active 与 not_found 条目不动，
+          ``document_id``、ETag、Last-Modified、``content_sha256`` 等增量游标
+          全部保留——下一轮同步仍按既有游标增量抓取，不会强制全量重下；
+        - 单条 UPDATE：先按 id 取至多 ``min(limit, 500)`` 个 error 条目，再用
+          一条 ``UPDATE ... WHERE id IN (...) AND status=error`` 重置；UPDATE
+          再次校验 status，避免覆盖并发中已被同步改写的行；
+        - 返回**实际重置行数**；0 个失败项时安全 no-op（不写审计、不提交空事务）；
+        - 提交后审计一次 ``connector_failed_items_retry``，detail 只含组织、
+          数据源 id 与重置数量，不含 URL、错误文本或正文。
+
+        排队不在此方法内：API 层重置成功后复用 ``queue_manual_sync``；排队
+        冲突不会撤销已提交的重置（由响应 ``queued=false`` 如实表达）。
+        """
+        await self.get_source(db, org_id, source_id)
+        effective_limit = max(1, min(int(limit), MAX_RETRY_FAILED_ITEMS))
+        item_ids = list(
+            (
+                await db.execute(
+                    select(KnowledgeSourceItem.id)
+                    .where(
+                        KnowledgeSourceItem.source_id == source_id,
+                        KnowledgeSourceItem.status == ITEM_ERROR,
+                    )
+                    .order_by(KnowledgeSourceItem.id)
+                    .limit(effective_limit)
+                )
+            ).scalars()
+        )
+        if not item_ids:
+            # 0 个失败项：安全 no-op（不写审计、不做空写入）。
+            return 0
+        result = await db.execute(
+            update(KnowledgeSourceItem)
+            .where(
+                KnowledgeSourceItem.id.in_(item_ids),
+                KnowledgeSourceItem.source_id == source_id,
+                KnowledgeSourceItem.status == ITEM_ERROR,
+            )
+            .values(
+                status=ITEM_ACTIVE,
+                retry_count=0,
+                error=None,
+                updated_at=func.now(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        reset_count = int(result.rowcount or 0)
+        await db.commit()
+        if reset_count:
+            await audit_service.log_activity(
+                user_id=actor_id,
+                action="connector_failed_items_retry",
+                target_type="knowledge_source",
+                target_id=source_id,
+                detail=f"重试数据源失败项: 组织 {org_id}，重置 {reset_count} 项",
+            )
+        return reset_count
 
     def start_background_sync(
         self,

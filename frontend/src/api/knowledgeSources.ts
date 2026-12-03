@@ -113,6 +113,12 @@ export interface KnowledgeSourceRunNowResult {
   status: string
 }
 
+/** 批次三十八：失败项重试结果；reset_count=实际重置数，queued=是否已排队手动同步。 */
+export interface KnowledgeSourceRetryFailedResult {
+  reset_count: number
+  queued: boolean
+}
+
 export interface KnowledgeSourceRun {
   id: number
   trigger: KnowledgeSourceRunTrigger
@@ -185,6 +191,20 @@ export const runKnowledgeSourceNow = async (
     `/knowledge-sources/${encodeURIComponent(sourceId)}/run-now`
   )
   return apiUnwrap<KnowledgeSourceRunNowResult>(response)
+}
+
+/**
+ * 批次三十八：重置该源全部 status=error 条目并尝试排队手动同步。
+ * 服务端单次最多重置 500 项；queued=false 表示重置已生效但未排队
+ * （数据源暂停/创建者停用/已有同步进行中）。
+ */
+export const retryKnowledgeSourceFailedItems = async (
+  sourceId: string
+): Promise<KnowledgeSourceRetryFailedResult> => {
+  const response: AxiosResponse<unknown> = await request.post(
+    `/knowledge-sources/${encodeURIComponent(sourceId)}/retry-failed`
+  )
+  return apiUnwrap<KnowledgeSourceRetryFailedResult>(response)
 }
 
 /** 同步运行历史（批次二十四）：服务端分页，started_at DESC, id DESC。 */

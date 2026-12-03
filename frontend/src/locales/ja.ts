@@ -1284,6 +1284,12 @@ export default {
     urlCount: '{count} URL',
     errorCount: '{count} 件の異常',
     retryCount: '{count} 回再試行',
+    retryFailedItems: '失敗項目を再試行（{count}）',
+    retryFailedQueued: '失敗項目を {count} 件リセットし、同期をキューに追加しました',
+    retryFailedNotQueued:
+      '失敗項目を {count} 件リセットしましたが、同期はキューに追加されませんでした（データソース停止中・作成者無効・または同期実行中）',
+    retryFailedNone: '再試行する失敗項目はありません',
+    retryFailedError: '失敗項目の再試行に失敗しました',
     actions: '操作',
     runNow: '今すぐ同期',
     edit: '編集',
