@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.23.0] - 2026-12-03
+
+### Highlights — 竞品批次 8–40
+
+本版收口 2026-11-27 至 2026-12-03 的 33 个竞品批次（8–40），按主题归纳如下。
+
+- **安全与 CI**：合入 main 的依赖安全修复（`dompurify` 3.4.17、`markdown-it` 15.0.3、
+  `vue-i18n` 11.4.14、`happy-dom` 21.0.4、`vite` 8.3.4、`follow-redirects` 1.16.3、
+  `undici` 8.12.4、`handlebars` 4.7.10），并固化 CodeQL / ruff / gitleaks / 发布同步门禁；
+  各批次安全评审修复覆盖 SSRF 与 DNS rebinding、ReDoS、日志注入、跨租户隔离与分享令牌。
+- **身份与企业接入**：OIDC SSO（BFF + PKCE、JIT 最低权限、IdP group→角色映射、
+  RP-initiated logout），SCIM 2.0 用户/组同步与 SCIM group→role 映射设置。
+- **知识连接器**：URL/网站、sitemap（含 `.xml.gz`）、GitHub、Notion、S3/MinIO
+  （含 PDF/DOCX/XLSX/PPTX 二进制文档）连接器；定时增量同步、同步历史、失败告警、
+  失败项重试、健康概览，以及组织配额、原子租约与运营加固。
+- **Agent / API / MCP**：会话树导航与答案质量评测历史、Agent 工件层与只读分享
+  （访问统计/审计）、公开知识库只读检索/匿名聊天/iframe 嵌入、OpenAI 兼容
+  `/api/v1/chat/completions`、MCP Server（只读知识库工具）。
+- **向外通知**：连接器失败出站 Webhook（HMAC 签名、SSRF 防护、失败重试与毒丸隔离）。
+- **运营与可靠性**：组织月度 token 配额与工具白名单运行时强制执行、评审门控组织技能库、
+  分享过期/审计/`no-store`、MinIO/Kafka 与 worker→ES 真实链路 E2E、Office 解析。
+- **文档与测试**：每批执行双轮独立评审与变异测试（存活变异均作为覆盖缺口记录或补测转红），
+  同步 README / README_EN / AGENTS、四语 i18n 与文档事实门禁。
+
 ### Added
 
 - **版本化 Agent 工件层 + 右栏预览（竞品批次七）**：工具产出不再只是 500 字符截断的
