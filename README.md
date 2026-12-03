@@ -404,6 +404,23 @@ prefix/凭据变更会清空受影响条目的游标并强制重抓；发现/抓
 404 与 run-now 完全一致（`CONNECTOR_ENABLED=false` 时 404，组织管理员 +
 `knowledge:write` + `MANAGE_KNOWLEDGE_BASE`）。
 
+**连接器健康概览（批次三十九）**：`GET
+/organizations/{org_id}/operations/connectors/overview` 为运营面板提供组织级
+只读聚合（与数据源家族同门控：`CONNECTOR_ENABLED=false` 时 404，API Key 需
+`knowledge:read`；组织管理员/平台管理员，`VIEW_ORGANIZATION` + 组织隔离；跨组织
+非成员统一 404，不泄露组织存在性）。`totals` 返回 `sources` / `enabled` /
+`failing`（`last_status=failed` **或**仍有 `error` item 的源）/ `error_items` /
+`running`（`last_status=running`，claim 时原子写入）/ `due_soon`
+（`next_sync_at <= now+1h`，含已过期）；`sources` 每项只含
+id/name/source_type/enabled/last_status/last_error（截断 ≤200 字符）/
+last_synced_at/next_sync_at/item_count/error_count/running，最多 100 条（失败
+优先、最近同步在前；超出 `truncated=true`，totals 仍覆盖全组织）。响应不含
+URL/token/secret/知识库 id；端点只读，不触发同步。**知识库数据源页
+（`/knowledge/sources`）顶部**对该页管理员展示「连接器健康」卡片（该页无 admin
+路由门禁，组织管理员可实际到达）：totals、失败源列表（错误 tooltip/错误数/最近
+同步），并对 `error_count>0` 的源复用批次三十八「重试失败项」，成功后回读概览；
+组织切换时清空旧组织数据，加载失败显示错误态而不是旧源列表。
+
 **同步运行历史已知边界**：每源只保留最近
 `CONNECTOR_SYNC_RUN_RETENTION`（默认 50）条运行记录；超出部分按
 `(started_at, id)` 排序后删除最旧行；运行记录

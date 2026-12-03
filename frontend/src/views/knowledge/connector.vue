@@ -22,6 +22,13 @@
         </div>
       </header>
 
+      <!-- 批次三十九：连接器健康概览（仅组织/平台管理员可见；本页无 admin 路由门禁，
+           组织管理员可实际到达并查看；普通成员不渲染卡片、不发概览请求） -->
+      <ConnectorHealthCard
+        v-if="showConnectorHealth"
+        :org-id="userStore.currentOrgId"
+      />
+
       <div
         v-if="error"
         class="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300"
@@ -451,6 +458,8 @@ import {
   type KnowledgeSourceType
 } from '@/api/knowledgeSources'
 import { listKnowledgeBases, type KnowledgeBaseEntity } from '@/api/knowledgeBases'
+import { useUserStore } from '@/stores/user'
+import ConnectorHealthCard from '@/views/monitoring/ConnectorHealthCard.vue'
 import {
   CONNECTOR_GITHUB_BRANCH_MAX_LENGTH,
   CONNECTOR_GITHUB_MAX_PATHS,
@@ -477,6 +486,10 @@ import {
 
 const { t } = useI18n()
 const message = useMessage()
+const userStore = useUserStore()
+// 与监控页/组织页既有 admin 判定同源（is_superuser ∪ is_org_admin）：健康卡只对
+// 管理员渲染；本页本身无需 admin 路由权限，组织管理员可正常进入。
+const showConnectorHealth = computed(() => userStore.isAdmin)
 
 const sources = ref<KnowledgeSource[]>([])
 const knowledgeBases = ref<KnowledgeBaseEntity[]>([])
