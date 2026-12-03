@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
@@ -39,6 +40,9 @@ logger = logging.getLogger(__name__)
 SUPPORTED_MODEL = "docmind"
 MODEL_PREFIX = "docmind:"
 MAX_PUBLIC_CITATIONS = 8
+#: 入站 MCP ``ask_knowledge_base`` 的引用上限（client 需要 document_id 供
+#: 后续 ``get_document``；仍按文档去重并截断，避免响应无界）。
+MCP_MAX_CITATIONS = 10
 _DEFAULT_RETRIEVAL_TOP_K = 5
 # masking_service 的占位符形状：[PHONE_1] / [ID_CARD_12] / [EMAIL_3]。
 # 流式只扣留形似该形状的未闭合后缀，普通 `[` 不得阻塞正文。
@@ -200,6 +204,56 @@ def build_public_citations(context_results: list[dict[str, Any]]) -> list[dict[s
             citations[key] = {"id": key, "title": str(title), "score": score}
         elif score is not None and (existing["score"] is None or score > existing["score"]):
             existing["score"] = score
+    return list(citations.values())
+
+
+def build_mcp_citations(
+    context_results: list[dict[str, Any]],
+    *,
+    max_items: int = MCP_MAX_CITATIONS,
+) -> list[dict[str, Any]]:
+    """构造入站 MCP ``ask_knowledge_base`` 的引用列表。
+
+    与 :func:`build_public_citations` 的差异（刻意）：
+    - 包含 ``document_id``：MCP 客户端在同一组织/查看者 ACL 内，需要用该 id
+      继续调用 ``get_document``/``get_document_metadata``；
+    - 字段为 ``cite_id`` / ``document_id`` / ``title`` / ``score``，按文档去重；
+    - 上限 ``max_items``（默认 10），超出后**跳过新文档**但继续合并已收录
+      文档的更高分数，保证分数不被截断顺序影响。
+    """
+    limit = max(0, int(max_items))
+    citations: dict[str, dict[str, Any]] = {}
+    for result in context_results or []:
+        if not isinstance(result, dict):
+            continue
+        internal_id = result.get("document_id") or result.get("id") or result.get("chunk_id")
+        if not internal_id:
+            continue
+        document_id = str(internal_id)
+        title = str(result.get("filename") or result.get("title") or "Unknown document")[:200]
+        raw_score = result.get("relevance_score")
+        if raw_score is None:
+            raw_score = result.get("score")
+        try:
+            score = float(raw_score) if raw_score is not None else None
+        except (TypeError, ValueError):
+            score = None
+        if score is not None and not math.isfinite(score):
+            score = None
+        cite_id = _public_citation_id(document_id)
+        existing = citations.get(cite_id)
+        if existing is not None:
+            if score is not None and (existing["score"] is None or score > existing["score"]):
+                existing["score"] = score
+            continue
+        if len(citations) >= limit:
+            continue
+        citations[cite_id] = {
+            "cite_id": cite_id,
+            "document_id": document_id[:128],
+            "title": title,
+            "score": score,
+        }
     return list(citations.values())
 
 
@@ -377,8 +431,13 @@ async def record_usage(
     model: str,
     usage: tuple[int, int] | None,
     request_id: str | None = None,
+    source: str = "openai_compat",
+    feature: str = "openai_compat",
 ) -> None:
-    """写 ``source=openai_compat`` 的 token 账；失败不影响响应。"""
+    """写 token 账；默认 ``source=openai_compat``，MCP 调用传 ``mcp``/``mcp_ask``。
+
+    记账失败不影响响应。
+    """
     if not usage:
         return
     input_tokens, output_tokens = usage
@@ -392,14 +451,14 @@ async def record_usage(
             user_id=user_id,
             organization_id=organization_id,
             model=model,
-            source="openai_compat",
-            feature="openai_compat",
+            source=source,
+            feature=feature,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             request_id=request_id,
         )
     except Exception as exc:  # noqa: BLE001 — 记账失败不得反噬已经生成的回答
-        logger.warning("openai_compat token usage recording failed: %s", type(exc).__name__)
+        logger.warning("%s token usage recording failed: %s", source, type(exc).__name__)
 
 
 async def audit_completion(
