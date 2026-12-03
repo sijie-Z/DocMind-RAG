@@ -110,6 +110,243 @@ class TestSupportedContent:
         assert ".md" in parser.supported_extensions
         assert ".xlsx" in parser.supported_extensions
 
+    def test_pptx_dispatches_to_pptx_parser(self, parser: DocumentParser):
+        assert ".pptx" in parser.supported_extensions
+        assert parser.supported_extensions[".pptx"] == parser._parse_pptx
+
+
+class TestParseExcelRegression:
+    """批次三十六：只补 .xlsx 回归，不改既有 openpyxl 解析语义。"""
+
+    @pytest.mark.asyncio
+    async def test_parse_xlsx_multi_sheet_text_and_metadata(self, parser: DocumentParser, tmp_path):
+        pytest.importorskip("openpyxl")
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = "Sheet1"
+        sheet.append(["name", "qty"])
+        sheet.append(["Apple", 3])
+        second = workbook.create_sheet("第二表")
+        second["A1"] = "值"
+        path = tmp_path / "data.xlsx"
+        workbook.save(path)
+
+        result = await parser._parse_excel(str(path))
+
+        assert "【工作表: Sheet1】" in result["content"]
+        assert "name | qty" in result["content"]
+        assert "Apple | 3" in result["content"]
+        assert "【工作表: 第二表】" in result["content"]
+        assert "值" in result["content"]
+        assert [info["sheet_name"] for info in result["metadata"]["sheets"]] == [
+            "Sheet1",
+            "第二表",
+        ]
+        assert result["chunks"]
+
+    @pytest.mark.asyncio
+    async def test_parse_empty_xlsx_keeps_existing_semantics(
+        self, parser: DocumentParser, tmp_path
+    ):
+        pytest.importorskip("openpyxl")
+        from openpyxl import Workbook
+
+        workbook = Workbook()
+        path = tmp_path / "empty.xlsx"
+        workbook.save(path)
+
+        result = await parser._parse_excel(str(path))
+
+        # 既有语义：空工作簿仍输出工作表标题行，不抛错——本批不改。
+        assert result["content"] == "【工作表: Sheet】"
+        assert result["metadata"]["sheets"][0]["sheet_name"] == "Sheet"
+
+
+def _build_pptx(path, *, with_picture: bool = False) -> None:
+    """生成真实 .pptx（多 slide / 表格 / group / 空页 / 可选图片）。"""
+    pptx = pytest.importorskip("pptx")
+    from pptx.util import Inches
+
+    presentation = pptx.Presentation()
+    slide1 = presentation.slides.add_slide(presentation.slide_layouts[5])
+    slide1.shapes.title.text = "Deck Title"
+    body = slide1.shapes.add_textbox(Inches(1), Inches(2), Inches(4), Inches(1))
+    body.text_frame.text = "First slide body"
+
+    slide2 = presentation.slides.add_slide(presentation.slide_layouts[6])
+    table = slide2.shapes.add_table(2, 2, Inches(1), Inches(1), Inches(4), Inches(1.5)).table
+    table.cell(0, 0).text = "H1"
+    table.cell(0, 1).text = "H2"
+    table.cell(1, 0).text = "A"
+    table.cell(1, 1).text = "B"
+
+    slide3 = presentation.slides.add_slide(presentation.slide_layouts[6])
+    group = slide3.shapes.add_group_shape()
+    grouped = group.shapes.add_textbox(Inches(1), Inches(1), Inches(3), Inches(1))
+    grouped.text_frame.text = "Grouped text"
+
+    # 空 slide：有页、无文本。
+    presentation.slides.add_slide(presentation.slide_layouts[6])
+
+    if with_picture:
+        from PIL import Image
+
+        png = path.parent / "tiny.png"
+        Image.new("RGB", (8, 8), "white").save(png)
+        slide4 = presentation.slides.add_slide(presentation.slide_layouts[6])
+        slide4.shapes.add_picture(str(png), Inches(1), Inches(1))
+
+    presentation.save(path)
+
+
+class TestParsePptx:
+    """批次三十六：.pptx 逐页文本/表格/group 抽取；媒体跳过；错误有界。"""
+
+    @pytest.mark.asyncio
+    async def test_parse_multi_slide_table_group_and_empty_slide(
+        self, parser: DocumentParser, tmp_path
+    ):
+        path = tmp_path / "deck.pptx"
+        _build_pptx(path, with_picture=True)
+
+        result = await parser._parse_pptx(str(path))
+
+        content = result["content"]
+        assert "【幻灯片 1】" in content
+        assert "Deck Title" in content
+        assert "First slide body" in content
+        assert "【幻灯片 2】" in content
+        assert "H1 | H2" in content and "A | B" in content
+        assert "【幻灯片 3】" in content
+        assert "Grouped text" in content
+        # 空 slide 不产生标题/伪文本；图片不计入正文。
+        assert "【幻灯片 4】" not in content
+        assert "【幻灯片 5】" not in content
+
+        metadata = result["metadata"]
+        assert metadata["parser"] == "python-pptx"
+        assert metadata["slide_count"] == 5
+        assert metadata["text_slide_count"] == 3
+        assert metadata["tables_count"] == 1
+        assert metadata["skipped_media_count"] >= 1
+        assert [info["slide_number"] for info in metadata["slides"]] == [1, 2, 3, 4, 5]
+        assert metadata["slides"][1]["tables_found"] == 1
+        assert metadata["slides"][3]["text_length"] == 0
+        assert result["chunks"]
+
+    @pytest.mark.asyncio
+    async def test_filled_picture_placeholder_counted_as_media(
+        self, parser: DocumentParser, tmp_path
+    ):
+        """图片占位符填充后 shape_type 仍是 PLACEHOLDER：必须计入 skipped_media。
+
+        变异点：去掉 ``hasattr(shape, "image")`` 分支 → 填充图片会落入
+        skipped_other_shapes，本用例的 media/other 计数同时红。
+        """
+        pptx = pytest.importorskip("pptx")
+        from PIL import Image
+        from pptx.enum.shapes import PP_PLACEHOLDER
+
+        png = tmp_path / "placeholder.png"
+        Image.new("RGB", (8, 8), "white").save(png)
+        presentation = pptx.Presentation()
+        # 默认模板 layout 8 = Picture with Caption（含 PICTURE 占位符）。
+        slide = presentation.slides.add_slide(presentation.slide_layouts[8])
+        slide.shapes.title.text = "Picture slide"
+        picture_placeholder = next(
+            placeholder
+            for placeholder in slide.placeholders
+            if placeholder.placeholder_format.type == PP_PLACEHOLDER.PICTURE
+        )
+        picture_placeholder.insert_picture(str(png))
+        path = tmp_path / "picture-placeholder.pptx"
+        presentation.save(path)
+
+        result = await parser._parse_pptx(str(path))
+
+        assert "Picture slide" in result["content"]
+        assert result["metadata"]["skipped_media_count"] == 1
+        assert result["metadata"]["skipped_other_shape_count"] == 0
+        assert result["metadata"]["slides"][0]["media_skipped"] == 1
+
+    @pytest.mark.asyncio
+    async def test_group_nesting_is_bounded(self, parser: DocumentParser, tmp_path):
+        """7 层嵌套 group：深度上限内文本保留，越界子树跳过并计数（不递归爆栈）。"""
+        pptx = pytest.importorskip("pptx")
+        from pptx.util import Inches
+
+        presentation = pptx.Presentation()
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        group = slide.shapes.add_group_shape()
+        for level in range(7):
+            box = group.shapes.add_textbox(Inches(1), Inches(1), Inches(3), Inches(0.4))
+            box.text_frame.text = f"LEVEL{level}"
+            if level < 6:
+                group = group.shapes.add_group_shape()
+        path = tmp_path / "deep.pptx"
+        presentation.save(path)
+
+        result = await parser._parse_pptx(str(path))
+
+        # 深度 0..4 的 group 被遍历（文本 LEVEL0..LEVEL4），更深的整棵跳过。
+        for level in range(5):
+            assert f"LEVEL{level}" in result["content"], level
+        assert "LEVEL5" not in result["content"]
+        assert "LEVEL6" not in result["content"]
+        assert result["metadata"]["skipped_group_depth_count"] >= 1
+
+    @pytest.mark.asyncio
+    async def test_empty_deck_returns_empty_content_without_error(
+        self, parser: DocumentParser, tmp_path
+    ):
+        pptx = pytest.importorskip("pptx")
+
+        presentation = pptx.Presentation()
+        presentation.slides.add_slide(presentation.slide_layouts[6])
+        path = tmp_path / "empty.pptx"
+        presentation.save(path)
+
+        result = await parser._parse_pptx(str(path))
+
+        assert result["content"] == ""
+        assert result["content_length"] == 0
+        assert result["metadata"]["slide_count"] == 1
+        assert result["metadata"]["text_slide_count"] == 0
+        assert result["chunks"] == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            b"this is not a zip",
+            # 加密 PPTX 是 OLE/CFB 容器（非 OOXML zip），必须走同一条有界失败路径。
+            b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 32,
+        ],
+    )
+    async def test_corrupt_or_encrypted_pptx_fails_bounded(
+        self, parser: DocumentParser, tmp_path, payload
+    ):
+        path = tmp_path / "bad.pptx"
+        path.write_bytes(payload)
+
+        with pytest.raises(Exception, match="PPTX解析失败"):
+            await parser._parse_pptx(str(path))
+
+    @pytest.mark.asyncio
+    async def test_zip_without_presentation_xml_fails_bounded(
+        self, parser: DocumentParser, tmp_path
+    ):
+        import zipfile
+
+        path = tmp_path / "not-really.pptx"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("word/document.xml", "<xml/>")
+
+        with pytest.raises(Exception, match="PPTX解析失败"):
+            await parser._parse_pptx(str(path))
+
 
 # ── 图片 OCR（位图 → 文本 → 现有 chunk 管道）─────────────────────────
 

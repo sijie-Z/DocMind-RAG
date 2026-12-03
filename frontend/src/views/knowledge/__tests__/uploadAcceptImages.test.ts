@@ -46,7 +46,7 @@ describe('KnowledgeUploadPanel · accept 放行图片（OCR 支线配套）', ()
     const accept = input.attributes('accept') || ''
     // 精确 token（子串匹配会把 .xlsx 误当 .xls）
     const tokens = accept.split(',').map((s) => s.trim())
-    for (const ext of ['.pdf', '.docx', '.xlsx', '.txt', '.md', '.csv']) {
+    for (const ext of ['.pdf', '.docx', '.xlsx', '.pptx', '.txt', '.md', '.csv']) {
       expect(tokens).toContain(ext)
     }
     // 旧版二进制 Office 不再提供（解析链不支持）

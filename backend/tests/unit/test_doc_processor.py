@@ -406,3 +406,46 @@ async def test_process_image_document_success_path_feeds_chunks(monkeypatch, tmp
     assert ok is True
     assert any("文档图像识别文本" in c["chunk_text"] for c in captured["chunks"])
     assert any("文档图像识别文本" in t for t in captured["texts"])
+
+
+@pytest.mark.asyncio
+async def test_empty_pptx_parse_result_is_rejected_by_chunk_empty_guard(monkeypatch):
+    """空 PPTX（chunks=[]）必须由 CHUNK_EMPTY 护栏判失败，不得写成 INDEXED。
+
+    解析器对空 deck 返回空 content + 零 chunk（注意与空 .xlsx 不同：后者仍输出
+    工作表标题行）；worker 的空分块护栏是安全网。本用例钉住两者的交互契约。
+    """
+    import app.worker.doc_processor as dp_mod
+    from app.services.index_progress import IndexErrorCode, IndexStage
+
+    processor = DocumentProcessor()
+    failed = {}
+
+    async def fake_lock(_document_id):
+        return True
+
+    async def fake_load(_document_id, _job_id):
+        return SimpleNamespace(file_path="empty.pptx", organization_id="1", id="doc-1")
+
+    async def fake_parse(_file_path, _organization_id, parse_profile=None):
+        return {"chunks": []}
+
+    async def fake_mark_failed(document_id, error, job_id, *, preserve_indexed=False):
+        failed["error"] = error
+        failed["fields"] = dp_mod._structured_fields()
+
+    async def fake_release(_document_id):
+        pass
+
+    monkeypatch.setattr(processor, "_acquire_processing_lock", fake_lock)
+    monkeypatch.setattr(processor, "_load_and_mark_parsing", fake_load)
+    monkeypatch.setattr(processor.parser, "parse_document", fake_parse)
+    monkeypatch.setattr(processor, "_mark_failed", fake_mark_failed)
+    monkeypatch.setattr(processor, "_release_processing_lock", fake_release)
+
+    ok = await processor.process("doc-1", 7)
+
+    assert ok is False
+    assert "无有效文本内容" in failed["error"]
+    assert failed["fields"]["index_error_code"] == IndexErrorCode.CHUNK_EMPTY.value
+    assert failed["fields"]["index_stage"] == IndexStage.CHUNK.value

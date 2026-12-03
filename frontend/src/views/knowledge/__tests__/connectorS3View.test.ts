@@ -151,7 +151,7 @@ describe('ConnectorView · 创建 S3 数据源', () => {
     wrapper.unmount()
   })
 
-  it('前缀提示说明 PDF/DOCX 支持与二进制大小上限', async () => {
+  it('前缀提示说明 PDF/DOCX/XLSX/PPTX 支持与二进制大小上限', async () => {
     const wrapper = mountView()
     await flushPromises()
     findButton('新建数据源')!.click()
@@ -161,8 +161,8 @@ describe('ConnectorView · 创建 S3 数据源', () => {
     await nextTick()
 
     const text = wrapper.text()
-    expect(text).toContain('PDF/DOCX')
-    expect(text).toContain('.pdf/.docx')
+    expect(text).toContain('PDF/DOCX/XLSX/PPTX')
+    expect(text).toContain('.pdf/.docx/.xlsx/.pptx')
     expect(text).toContain('20 MB')
     wrapper.unmount()
   })

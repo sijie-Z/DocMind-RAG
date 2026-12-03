@@ -3015,9 +3015,10 @@ class ConnectorService:
     ) -> _ItemOutcome:
         """单个 s3 对象：ETag 未变且已有文档则跳过下载。
 
-        按扩展名分派（批次三十四）：文本对象走既有 html 抽取/UTF-8 解码路径；
-        ``.pdf``/``.docx`` 使用 ``get_object`` 返回的**原始字节**建文档（绝不把
-        二进制当文本解码），Document 类型/MIME 与对象名后缀均来自扩展名。
+        按扩展名分派（批次三十四/三十六）：文本对象走既有 html 抽取/UTF-8 解码
+        路径；``.pdf``/``.docx``/``.xlsx``/``.pptx`` 使用 ``get_object`` 返回的
+        **原始字节**建文档（绝不把二进制当文本解码），Document 类型/MIME 与对象名
+        后缀均来自扩展名。
         """
         key = snapshot.s3_key
         current_etag = snapshot.s3_object_etag
@@ -3270,13 +3271,13 @@ class ConnectorService:
         raw: bytes,
         uploader: Uploader,
     ) -> _PreparedDocument:
-        """S3 二进制文档（批次三十四）：原始字节上传 + 现有解析管线。
+        """S3 二进制文档（批次三十四/三十六）：原始字节上传 + 现有解析管线。
 
         - sha256(raw) 作为 digest（item.content_sha256）与对象名；
-        - 上传的是**原始文件字节**，content_type 按扩展名（pdf/docx）；
+        - 上传的是**原始文件字节**，content_type 按扩展名（pdf/docx/xlsx/pptx）；
         - filename = key 的 basename（有界 255），title = filename；
-        - Document 类型为 PDF/WORD、MIME 为真实二进制类型，``text_length=0``
-          （绝不把二进制当文本解码）。
+        - Document 类型为 PDF/WORD/EXCEL/PPT、MIME 为真实二进制类型，
+          ``text_length=0``（绝不把二进制当文本解码）。
         """
         ext = s3_binary_extension(key)
         if ext is None:
@@ -3284,6 +3285,12 @@ class ConnectorService:
         if not raw:
             raise ConnectorFetchError("s3_empty_content", "对象内容为空")
         mime_type = S3_BINARY_MIME_TYPES[ext]
+        document_type = {
+            ".pdf": DocumentType.PDF,
+            ".docx": DocumentType.WORD,
+            ".xlsx": DocumentType.EXCEL,
+            ".pptx": DocumentType.PPT,
+        }[ext]
         digest = hashlib.sha256(raw).hexdigest()
         object_name = f"connector/{source.organization_id}/{digest}{ext}"
         await uploader(object_name, raw, mime_type)
@@ -3298,7 +3305,7 @@ class ConnectorService:
             title=filename[:500],
             md5_hash=hashlib.md5(raw, usedforsecurity=False).hexdigest(),
             text_length=0,
-            file_type=DocumentType.PDF if ext == ".pdf" else DocumentType.WORD,
+            file_type=document_type,
             mime_type=mime_type,
         )
 
