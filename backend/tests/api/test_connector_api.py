@@ -549,3 +549,215 @@ async def test_alert_on_failure_default_create_update_and_response(api):
         assert stored.alert_on_failure is False
         stored_off = await db.get(KnowledgeSource, off_id)
         assert stored_off.alert_on_failure is False
+
+
+# ── 批次三十八：失败项一键重试 ──────────────────────────────────────
+
+
+def _error_item(source_id: str, url: str) -> KnowledgeSourceItem:
+    import hashlib
+
+    return KnowledgeSourceItem(
+        source_id=source_id,
+        normalized_url=url,
+        url_hash=hashlib.sha256(url.encode()).hexdigest(),
+        status="error",
+        retry_count=2,
+        error="fetch_error: timeout",
+    )
+
+
+async def _mark_error(api, source_id: str, url: str, **values) -> None:
+    async with api.factory() as db:
+        item = (
+            await db.execute(
+                select(KnowledgeSourceItem).where(
+                    KnowledgeSourceItem.source_id == source_id,
+                    KnowledgeSourceItem.normalized_url == url,
+                )
+            )
+        ).scalar_one()
+        item.status = "error"
+        item.retry_count = 2
+        item.error = "fetch_error: timeout"
+        for key, value in values.items():
+            setattr(item, key, value)
+        await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_retry_failed_resets_items_and_queues_once(api):
+    created = (await _create(api, urls=["https://example.com/a", "https://example.com/b"])).json()
+    source_id = created["id"]
+    await _mark_error(api, source_id, "https://example.com/a")
+
+    response = await api.client.post(f"/api/v1/knowledge-sources/{source_id}/retry-failed")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"reset_count": 1, "queued": True}
+    assert api.background == [source_id]
+
+    async with api.factory() as db:
+        reset = (
+            await db.execute(
+                select(KnowledgeSourceItem).where(
+                    KnowledgeSourceItem.source_id == source_id,
+                    KnowledgeSourceItem.normalized_url == "https://example.com/a",
+                )
+            )
+        ).scalar_one()
+        untouched = (
+            await db.execute(
+                select(KnowledgeSourceItem).where(
+                    KnowledgeSourceItem.source_id == source_id,
+                    KnowledgeSourceItem.normalized_url == "https://example.com/b",
+                )
+            )
+        ).scalar_one()
+    assert reset.status == "active" and reset.retry_count == 0 and reset.error is None
+    assert untouched.status == "active" and untouched.retry_count == 0
+
+    retry_audits = [c for c in api.audits if c["action"] == "connector_failed_items_retry"]
+    assert len(retry_audits) == 1
+    assert retry_audits[0]["target_id"] == source_id
+    assert retry_audits[0]["user_id"] == ADMIN
+    serializable = [{k: v for k, v in call.items() if k != "db"} for call in api.audits]
+    import json
+
+    dumped = json.dumps(serializable, ensure_ascii=False, default=str)
+    assert "example.com" not in dumped
+    assert "timeout" not in dumped
+
+
+@pytest.mark.asyncio
+async def test_retry_failed_cross_org_and_missing_are_404(api):
+    async with api.factory() as db:
+        foreign = await connector_service.create_source(
+            db,
+            ORG2,
+            name="Foreign",
+            knowledge_base_id=KB2,
+            urls=["https://example.com/foreign"],
+            interval_minutes=60,
+            enabled=True,
+            created_by=USER2,
+        )
+    await _mark_error(api, foreign.id, "https://example.com/foreign")
+
+    response = await api.client.post(f"/api/v1/knowledge-sources/{foreign.id}/retry-failed")
+    assert response.status_code == 404, response.text
+    missing = await api.client.post("/api/v1/knowledge-sources/does-not-exist/retry-failed")
+    assert missing.status_code == 404
+    assert api.background == []
+    assert not [c for c in api.audits if c["action"] == "connector_failed_items_retry"]
+
+    async with api.factory() as db:
+        item = (
+            await db.execute(
+                select(KnowledgeSourceItem).where(KnowledgeSourceItem.source_id == foreign.id)
+            )
+        ).scalar_one()
+    assert item.status == "error" and item.retry_count == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_failed_requires_gate_scope_and_org_admin(api, monkeypatch):
+    created = (await _create(api)).json()
+    source_id = created["id"]
+    await _mark_error(api, source_id, "https://example.com/docs")
+
+    monkeypatch.setattr(settings, "CONNECTOR_ENABLED", False)
+    assert (
+        await api.client.post(f"/api/v1/knowledge-sources/{source_id}/retry-failed")
+    ).status_code == 404
+    monkeypatch.setattr(settings, "CONNECTOR_ENABLED", True)
+
+    api.actor["user"] = api.member
+    assert (
+        await api.client.post(f"/api/v1/knowledge-sources/{source_id}/retry-failed")
+    ).status_code == 403
+    api.actor["user"] = api.operator
+    assert (
+        await api.client.post(f"/api/v1/knowledge-sources/{source_id}/retry-failed")
+    ).status_code == 403
+    api.actor["user"] = api.restricted_admin
+    assert (
+        await api.client.post(f"/api/v1/knowledge-sources/{source_id}/retry-failed")
+    ).status_code == 403
+
+    # 权限失败不得产生任何重置/排队/审计。
+    assert api.background == []
+    assert not [c for c in api.audits if c["action"] == "connector_failed_items_retry"]
+    async with api.factory() as db:
+        item = (
+            await db.execute(
+                select(KnowledgeSourceItem).where(KnowledgeSourceItem.source_id == source_id)
+            )
+        ).scalar_one()
+    assert item.status == "error" and item.retry_count == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_failed_without_errors_is_noop(api):
+    created = (await _create(api)).json()
+    response = await api.client.post(f"/api/v1/knowledge-sources/{created['id']}/retry-failed")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"reset_count": 0, "queued": False}
+    assert api.background == []
+    assert not [c for c in api.audits if c["action"] == "connector_failed_items_retry"]
+
+
+@pytest.mark.asyncio
+async def test_retry_failed_sync_running_keeps_reset_and_reports_not_queued(api):
+    created = (await _create(api)).json()
+    source_id = created["id"]
+    await _mark_error(api, source_id, "https://example.com/docs")
+    cs_mod._active_sources.add(source_id)
+    try:
+        response = await api.client.post(f"/api/v1/knowledge-sources/{source_id}/retry-failed")
+    finally:
+        cs_mod._active_sources.discard(source_id)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"reset_count": 1, "queued": False}
+    assert api.background == []
+    async with api.factory() as db:
+        item = (
+            await db.execute(
+                select(KnowledgeSourceItem).where(KnowledgeSourceItem.source_id == source_id)
+            )
+        ).scalar_one()
+    assert item.status == "active" and item.retry_count == 0
+    assert len([c for c in api.audits if c["action"] == "connector_failed_items_retry"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_failed_caps_at_500_per_call(api):
+    created = (await _create(api)).json()
+    source_id = created["id"]
+    async with api.factory() as db:
+        db.add_all([_error_item(source_id, f"https://example.com/err-{i}") for i in range(1, 503)])
+        await db.commit()
+
+    first = await api.client.post(f"/api/v1/knowledge-sources/{source_id}/retry-failed")
+    assert first.status_code == 200, first.text
+    assert first.json()["reset_count"] == 500
+    assert first.json()["queued"] is True
+
+    cs_mod._claimed_lock_tokens.clear()
+    second = await api.client.post(f"/api/v1/knowledge-sources/{source_id}/retry-failed")
+    assert second.status_code == 200, second.text
+    assert second.json()["reset_count"] == 2
+
+    async with api.factory() as db:
+        remaining = (
+            (
+                await db.execute(
+                    select(KnowledgeSourceItem).where(
+                        KnowledgeSourceItem.source_id == source_id,
+                        KnowledgeSourceItem.status == "error",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert remaining == []
