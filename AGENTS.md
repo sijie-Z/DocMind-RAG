@@ -114,6 +114,7 @@ frontend/src/
 - SCIM 2.0 Users（token 供应、禁用保护）+ Groups（组→角色，优先组织级 SCIM 映射，未配置回退 SSO `group_role_mapping`）
 - 连接器：URL 列表、sitemap 发现（页数/文件数/元素数上限、SSRF 安全）、同步运行历史、失败告警、失败项一键重试（`POST /knowledge-sources/{id}/retry-failed`，error→active、单次 ≤500、保留增量游标）、组织级连接器健康概览（`GET /organizations/{org_id}/operations/connectors/overview`，只读聚合、≤100 源/truncated、`VIEW_ORGANIZATION` + 跨组织 404）
 - 组织级出站 Webhook（批次四十）：`/organizations/{org}/outbound-webhooks` CRUD/启停/删除/secret 轮换/同步测试；连接器同步失败终态后为启用且订阅 `connector.sync_failed` 的端点入队，worker 签名投递（2xx 成功，429/5xx/网络错误 1m/5m 退避、3 次后终止，其它 4xx/3xx 立即终止），入队失败不影响告警/同步。**语义**：出站 webhook 是独立通知通道，站内告警无收件人/冷却去重时仍照常投递；告警异常不阻断入队，入队异常不影响告警；`OUTBOUND_WEBHOOKS_ENABLED=false` 时入队直接 no-op（不积累 pending 行），重新开启只处理新失败事件。
+- 出站 Webhook 投递历史/手动补发（批次四十二）：`GET /organizations/{org}/outbound-webhooks/{endpoint_id}/deliveries`（`VIEW_ORGANIZATION`；默认 20 条、上限 50、`status` 闭集过滤、`created_at` 倒序；响应仅 id/event_type/status/attempts/last_response_code/last_error/created_at/next_attempt_at/completed_at，绝不含 payload/secret/URL）；`POST .../deliveries/{delivery_id}/redeliver`（`UPDATE_ORGANIZATION`；仅 `failed`/`terminal`，克隆原 payload/事件新建 `pending`（attempts=0、立即到点），原记录逐字段不变；`pending`/`succeeded` → 409；跨组织/不存在 → 404；审计 `outbound_webhook_redeliver` 含组织/端点/新旧 id，无 payload/secret）。前端为端点行内展开表 + 条件重发按钮，不新增页面/路由。
 - 评测：检索 recall@k、rubric、答案质量、bad case 捕获
 
 ## 8. 已知边界 / 残余风险
@@ -126,7 +127,8 @@ frontend/src/
 - 连接器告警：通知服务 1 分钟同 title 去重会让审计计数略高；全部发送失败时冷却已消费；fan-out 在同步锁释放前执行。
 - 连接器失败项重试（批次三十八）：只重置 `status=error` 的 item（单次硬顶 500，重复调用分批），不触碰 `active`/`not_found`，保留 `document_id`/ETag/Last-Modified/`content_sha256` 与增量游标；先提交重置再复用 run-now 排队，暂停/创建者停用/已有同步时返回 `reset_count>0` + `queued=false`（重置不丢、不谎报排队）。若重置时该源已有同步在跑，运行中的同步在收尾时可能用旧的 item 快照覆盖本轮重置状态，下一轮同步会再次尝试；本批不做逐 item 重试、not_found 重置、清空 ETag 强制全量或自动重试策略变更。
 - 连接器健康概览（批次三十九）：只读聚合，不返回 URL/token/secret/知识库 id；`sources` 最多 100 条（失败优先、最近同步在前，超出 `truncated=true`），`totals` 始终覆盖全组织；`failing` = `last_status=failed` 或 `error_count>0`，`running` 以 `last_status=running` 为准（进程内 `_active_sources` 只做单飞，不单独上报），`due_soon` 含已过期未跑；门控/scope 与数据源家族一致（`CONNECTOR_ENABLED=false` → 404，API Key 需 `knowledge:read`）。前端卡片挂在 `/knowledge/sources` 数据源页顶部（该页无 admin 路由门禁，组织管理员可实际到达；仅 `isAdmin` 渲染），复用批次三十八重试入口并在成功后回读概览；组织切换清空旧组织数据，加载失败显示错误态而非旧源列表；不新增页面/路由。
-- 出站 Webhook（批次四十）：secret 只在创建/轮换响应出现一次，GET/审计/日志均不含 secret；URL 默认拒绝私网/环回/元数据（`OUTBOUND_WEBHOOK_ALLOW_PRIVATE=true` 仅本地开发例外），发送连接固定到 DNS 校验后的 IP、不跟随重定向、TLS 校验开启、连接 5s/总 10s、响应最多读 1 KiB；投递为 at-least-once（领取租约 60s，超时重领后旧 worker 的迟到结果按 attempts fencing 丢弃），可能重复投递；`OUTBOUND_WEBHOOKS_ENABLED` 默认关闭，关闭时管理 API 与投递 poll 均不工作；暂无投递历史 UI（仅最近状态）、自定义 headers/模板、Slack/飞书专用格式。
+- 出站 Webhook（批次四十）：secret 只在创建/轮换响应出现一次，GET/审计/日志均不含 secret；URL 默认拒绝私网/环回/元数据（`OUTBOUND_WEBHOOK_ALLOW_PRIVATE=true` 仅本地开发例外），发送连接固定到 DNS 校验后的 IP、不跟随重定向、TLS 校验开启、连接 5s/总 10s、响应最多读 1 KiB；投递为 at-least-once（领取租约 60s，超时重领后旧 worker 的迟到结果按 attempts fencing 丢弃），可能重复投递；`OUTBOUND_WEBHOOKS_ENABLED` 默认关闭，关闭时管理 API 与投递 poll 均不工作；自定义 headers/模板、Slack/飞书专用格式仍不支持。
+- 出站 Webhook 投递历史/手动补发（批次四十二）：列表/重发都复用端点组织归属校验（跨组织统一 404）；重发不修改原投递行、不重新构造 payload（直接克隆已存储的有界 JSON），可能造成一次重复投递（at-least-once）；对 `failed`（仍有自动重试计划）手动重发会与自动重试并存；无批量重发、payload 查看/下载、按组织配置的保留期或幂等键；终态记录默认保留 30 天（`OUTBOUND_WEBHOOK_RETENTION_DAYS`，每轮清理 ≤100 行）；前端无新页面/路由。
 - 无真实 Okta/Entra/IdP E2E；云上可用测试容器/模拟 IdP 补。
 - 迁移必须在 MySQL 上验证；SQLite 测试不能覆盖行锁/快照语义。
 

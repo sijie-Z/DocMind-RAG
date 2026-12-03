@@ -299,6 +299,19 @@ A background worker delivers: 2xx succeeds; 429/5xx/network errors retry after
 disabled endpoints are never delivered. `OUTBOUND_WEBHOOKS_ENABLED` defaults to
 false (management API 404 and the poll loop stays off).
 
+**Delivery history and manual redelivery (batch 42)**: org admins can expand the
+"deliveries" panel per endpoint to inspect the latest deliveries (time, event,
+status, attempts, response code and a redacted error summary).
+`GET /organizations/{org}/outbound-webhooks/{endpoint_id}/deliveries` returns 20
+rows by default (max 50, closed-set `status` filter), newest first; responses
+never include the payload, secret or target URL. A `failed`/`terminal` delivery
+can be redelivered via `POST .../deliveries/{delivery_id}/redeliver`, which
+clones the stored event payload into a **new** `pending` row (attempts=0, due
+immediately) while leaving the original immutable audit row untouched;
+`pending`/`succeeded` return 409. Terminal deliveries are retained for 30 days
+by default (`OUTBOUND_WEBHOOK_RETENTION_DAYS`, bounded cleanup of at most 100
+rows per worker poll).
+
 **Connector test boundary**: URL/sitemap/GitHub/Notion/S3 connector automation
 validates the sync path with a fake uploader/processor, fake responses, injected
 clients and SQLite/MySQL rows. Since batch 33 the CI integration job provides
