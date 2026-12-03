@@ -256,9 +256,14 @@ def _self_signed_certificate(tmp_path):
 
 @contextmanager
 def _local_tls_server(handler_cls, cert_path, key_path):
-    """自签名 HTTPS server：验证开启时必须拒绝，验证关闭时才会收到请求。"""
+    """自签名 HTTPS server：验证开启时必须拒绝，验证关闭时才会收到请求。
+
+    显式设置 ``minimum_version=TLSv1_2``：测试 server 不得回退到 TLSv1/TLSv1_1
+    （CodeQL weak-ssl 告警；现代客户端与生产 TLS 基线也不应接受旧协议）。
+    """
     handler_cls.records = []
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(str(cert_path), str(key_path))
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
     server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -549,6 +554,12 @@ async def test_sender_enforces_tls_verification(env, monkeypatch, tmp_path):
         body = b'{"ok":true}'
 
     with _local_tls_server(Handler, cert_path, key_path) as server:
+        server_context = server.socket.context
+        assert server_context.minimum_version == ssl.TLSVersion.TLSv1_2
+        assert server_context.minimum_version not in (
+            ssl.TLSVersion.TLSv1,
+            ssl.TLSVersion.TLSv1_1,
+        )
         port = server.server_address[1]
         tls_outcome = await svc.OutboundWebhookSender().send(
             f"https://127.0.0.1:{port}/hook", "s" * 32, {"event": "x"}

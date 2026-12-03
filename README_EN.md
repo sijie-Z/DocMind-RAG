@@ -225,8 +225,8 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # main router (38 modules registered)
 │   │   │   └── endpoints/           # Endpoint implementations (38 files)
-│   │   ├── services/                # business services (61 services)
-│   │   ├── models/                  # ORM models (32 model files)
+│   │   ├── services/                # business services (62 services)
+│   │   ├── models/                  # ORM models (33 model files)
 │   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
 │   ├── tests/                       # backend tests (unit + API + integration)
@@ -283,7 +283,6 @@ DocMind/
 | JSON-RPC | `/rpc` | HTTP JSON-RPC 2.0 (API key + `rpc` scope; gated by `RPC_HTTP_ENABLED`) |
 | User Settings | `/user` | Personal UI preferences |
 | Webhooks | `/webhooks` | Inbound webhook rule management, HMAC-verified delivery, outbox processing (issue #478) |
-| Outbound webhooks | `/organizations/{org}/outbound-webhooks` | Signed connector-failure delivery: CRUD, secret rotation, synchronous test (batch 40) |
 | Demo Data | `/demo` | Seed demo documents & data |
 
 **Outbound webhooks (batch 40)**: organization admins can register

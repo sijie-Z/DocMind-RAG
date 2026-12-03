@@ -224,8 +224,8 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 38 个模块）
 │   │   │   └── endpoints/           # 端点实现（38 个文件）
-│   │   ├── services/                # 业务服务层（61 个服务）
-│   │   ├── models/                  # ORM 模型（32 个模型文件）
+│   │   ├── services/                # 业务服务层（62 个服务）
+│   │   ├── models/                  # ORM 模型（33 个模型文件）
 │   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）
@@ -282,7 +282,6 @@ DocMind/
 | JSON-RPC | `/rpc` | HTTP JSON-RPC 2.0（API Key + `rpc` scope；`RPC_HTTP_ENABLED` 门控） |
 | 用户设置 | `/user` | 个人 UI 偏好 |
 | Webhook 规则 | `/webhooks` | 入站 Webhook 规则管理、HMAC 验签投递与 outbox 处理（issue #478） |
-| 出站 Webhook | `/organizations/{org}/outbound-webhooks` | 连接器同步失败签名投递：CRUD、secret 轮换、同步测试（批次四十） |
 | 示例数据 | `/demo` | 演示文档与数据填充 |
 
 **出站 Webhook（批次四十）**：组织设置中可配置 `connector.sync_failed`

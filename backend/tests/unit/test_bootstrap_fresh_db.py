@@ -236,7 +236,9 @@ async def test_guarded_legacy_database_still_requires_explicit_adoption(
     SCIM 令牌与用户链接两表（organization_scim_tokens / user_scim_links，
     迁移 057）；批次二十六加 SCIM 组与组成员两表
     （organization_scim_groups / organization_scim_group_members，迁移 058）；
-    批次三十七加组织级 SCIM 设置一表（organization_scim_settings，迁移 063）。
+    批次三十七加组织级 SCIM 设置一表（organization_scim_settings，迁移 063）；
+    批次四十加组织出站 Webhook 两表（outbound_webhook_endpoints /
+    outbound_webhook_deliveries，迁移 064）。
     这些表均来自 ORM 模型。
     该用例断言的是“create_all 产出的表数”必须随模型数同步，不是固定历史值。
     """
@@ -244,7 +246,7 @@ async def test_guarded_legacy_database_still_requires_explicit_adoption(
     async with engine.begin() as conn:
         await conn.run_sync(database_module.Base.metadata.create_all)
     tables_before = _table_names(db_path)
-    assert len(tables_before) == 70
+    assert len(tables_before) == 72
     assert _revision_rows(db_path) is None
 
     create_all = _spy_create_all(monkeypatch)
