@@ -28,6 +28,31 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
+def validate_group_role_mapping(value: dict[str, str] | None) -> dict[str, str] | None:
+    """校验并归一化 group → 角色映射（SSO 与 SCIM 设置共用同一口径）。
+
+    角色闭集只允许 ``org_admin``/``user``；键去空白后非空、<=128 字符、无控制
+    字符；最多 100 条。``None`` 原样返回；空对象返回 ``{}``（= 不启用映射）。
+    """
+    if value is None:
+        return None
+    if len(value) > MAX_ROLE_MAPPING_ENTRIES:
+        raise ValueError(f"映射条目不能超过 {MAX_ROLE_MAPPING_ENTRIES} 个")
+    normalized: dict[str, str] = {}
+    for raw_group, role in value.items():
+        group = (raw_group or "").strip()
+        if not group:
+            raise ValueError("group 不能为空")
+        if len(group) > MAX_GROUP_NAME_LENGTH:
+            raise ValueError(f"group 长度不能超过 {MAX_GROUP_NAME_LENGTH}")
+        if _has_control_chars(group):
+            raise ValueError("group 含非法字符")
+        if role not in SSO_ROLE_VALUES:
+            raise ValueError("角色只能是 org_admin 或 user")
+        normalized[group] = role
+    return normalized
+
+
 class SsoConfigUpdate(BaseModel):
     issuer: str = Field(min_length=1, max_length=500)
     client_id: str = Field(min_length=1, max_length=255)
@@ -74,23 +99,7 @@ class SsoConfigUpdate(BaseModel):
     @field_validator("group_role_mapping")
     @classmethod
     def _validate_mapping(cls, value: dict[str, str] | None) -> dict[str, str] | None:
-        if value is None:
-            return None
-        if len(value) > MAX_ROLE_MAPPING_ENTRIES:
-            raise ValueError(f"映射条目不能超过 {MAX_ROLE_MAPPING_ENTRIES} 个")
-        normalized: dict[str, str] = {}
-        for raw_group, role in value.items():
-            group = (raw_group or "").strip()
-            if not group:
-                raise ValueError("group 不能为空")
-            if len(group) > MAX_GROUP_NAME_LENGTH:
-                raise ValueError(f"group 长度不能超过 {MAX_GROUP_NAME_LENGTH}")
-            if _has_control_chars(group):
-                raise ValueError("group 含非法字符")
-            if role not in SSO_ROLE_VALUES:
-                raise ValueError("角色只能是 org_admin 或 user")
-            normalized[group] = role
-        return normalized
+        return validate_group_role_mapping(value)
 
 
 class SsoConfigResponse(BaseModel):

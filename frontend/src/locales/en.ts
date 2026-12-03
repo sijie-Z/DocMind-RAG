@@ -1007,7 +1007,7 @@ export default {
     title: 'SCIM 2.0 user provisioning',
     subtitle: 'IdPs sync users with a Bearer token',
     groupsMappingHint:
-      'Groups use the Group → role mapping in the SSO settings; without a mapping, only membership is synced and roles stay unchanged.',
+      'Groups use the SCIM group → role mapping below; when unset, the SSO mapping applies. With neither, only membership is synced and roles stay unchanged.',
     disabledHint: 'SCIM is disabled. Ask a platform admin to enable SCIM_ENABLED.',
     namePlaceholder: 'Token name (e.g. Okta)',
     generate: 'Generate token',
@@ -1035,6 +1035,17 @@ export default {
     createFailed: 'Failed to generate token',
     loadFailed: 'Failed to load SCIM tokens',
     empty: 'No SCIM tokens yet',
+    mappingTitle: 'SCIM group → role mapping',
+    mappingFallbackHint:
+      'When no SCIM mapping is configured, the SSO Group → role mapping applies. If neither is configured, only membership is synced and roles stay unchanged.',
+    mappingGroupPlaceholder: 'SCIM group name (displayName)',
+    addMapping: 'Add mapping',
+    clearMapping: 'Clear mapping',
+    mappingSaved: 'SCIM group mapping saved',
+    mappingCleared: 'SCIM group mapping cleared',
+    mappingSaveFailed: 'Failed to save SCIM group mapping',
+    mappingClearFailed: 'Failed to clear SCIM group mapping',
+    mappingLoadFailed: 'Failed to load SCIM group mapping',
   },
   sso: {
     loginTitle: 'Enterprise SSO',

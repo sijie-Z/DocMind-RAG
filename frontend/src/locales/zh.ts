@@ -1015,7 +1015,7 @@ export default {
     title: 'SCIM 2.0 用户供应',
     subtitle: 'IdP 通过 Bearer 令牌同步用户',
     groupsMappingHint:
-      'Groups 使用 SSO 设置中的 Group → 角色映射；未配置映射时仅同步成员关系，不改变角色。',
+      'Groups 使用下方 SCIM 组 → 角色映射；未配置时回退到 SSO 映射，两者都为空时仅同步成员关系，不改变角色。',
     disabledHint: 'SCIM 当前未启用；请联系平台管理员开启 SCIM_ENABLED。',
     namePlaceholder: '令牌名称（如 Okta）',
     generate: '生成令牌',
@@ -1042,6 +1042,17 @@ export default {
     createFailed: '生成令牌失败',
     loadFailed: '加载 SCIM 令牌失败',
     empty: '还没有 SCIM 令牌',
+    mappingTitle: 'SCIM 组 → 角色映射',
+    mappingFallbackHint:
+      '未配置 SCIM 映射时回退到 SSO 的 Group → 角色映射；两者都未配置时只同步成员关系，不改变角色。',
+    mappingGroupPlaceholder: 'SCIM 组名（displayName）',
+    addMapping: '添加映射',
+    clearMapping: '清空映射',
+    mappingSaved: 'SCIM 组映射已保存',
+    mappingCleared: 'SCIM 组映射已清空',
+    mappingSaveFailed: '保存 SCIM 组映射失败',
+    mappingClearFailed: '清空 SCIM 组映射失败',
+    mappingLoadFailed: '加载 SCIM 组映射失败',
   },
   sso: {
     loginTitle: '企业 SSO 登录',

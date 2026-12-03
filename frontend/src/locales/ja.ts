@@ -1014,7 +1014,7 @@ export default {
     title: 'SCIM 2.0 ユーザープロビジョニング',
     subtitle: 'IdP は Bearer トークンでユーザーを同期します',
     groupsMappingHint:
-      'グループは SSO 設定の「グループ → ロール」マッピングを使用します。マッピングがない場合はメンバーシップのみを同期し、ロールは変更しません。',
+      'グループは下の SCIM グループ → ロール マッピングを使用します。未設定の場合は SSO マッピングを使用し、どちらもない場合はメンバーシップのみを同期してロールは変更しません。',
     disabledHint:
       'SCIM は無効です。プラットフォーム管理者に SCIM_ENABLED の有効化を依頼してください。',
     namePlaceholder: 'トークン名（例: Okta）',
@@ -1044,6 +1044,17 @@ export default {
     createFailed: 'トークンの生成に失敗しました',
     loadFailed: 'SCIM トークンの読み込みに失敗しました',
     empty: 'SCIM トークンはまだありません',
+    mappingTitle: 'SCIM グループ → ロール マッピング',
+    mappingFallbackHint:
+      'SCIM マッピングが未設定の場合は SSO のグループ → ロール マッピングを使用します。どちらも未設定の場合はメンバーシップのみを同期し、ロールは変更しません。',
+    mappingGroupPlaceholder: 'SCIM グループ名（displayName）',
+    addMapping: 'マッピングを追加',
+    clearMapping: 'マッピングをクリア',
+    mappingSaved: 'SCIM グループ マッピングを保存しました',
+    mappingCleared: 'SCIM グループ マッピングをクリアしました',
+    mappingSaveFailed: 'SCIM グループ マッピングの保存に失敗しました',
+    mappingClearFailed: 'SCIM グループ マッピングのクリアに失敗しました',
+    mappingLoadFailed: 'SCIM グループ マッピングの読み込みに失敗しました',
   },
   sso: {
     loginTitle: '企業 SSO ログイン',

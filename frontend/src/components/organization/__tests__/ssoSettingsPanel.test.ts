@@ -35,6 +35,8 @@ const scimApiMock = vi.hoisted(() => ({
   listScimTokens: vi.fn(),
   createScimToken: vi.fn(),
   revokeScimToken: vi.fn(),
+  getScimSettings: vi.fn(),
+  updateScimSettings: vi.fn(),
 }))
 vi.mock('@/api/scim', () => scimApiMock)
 
@@ -71,6 +73,14 @@ describe('SsoSettingsPanel', () => {
     apiMock.getOrganizationSso.mockResolvedValue(configured)
     apiMock.updateOrganizationSso.mockResolvedValue(configured)
     scimApiMock.listScimTokens.mockResolvedValue({ data: { items: [] } })
+    scimApiMock.getScimSettings.mockResolvedValue({
+      data: {
+        organization_id: 7,
+        group_role_mapping: null,
+        updated_at: null,
+        updated_by: null,
+      },
+    })
   })
 
   it('secret 只写不读：页面不回显密文，占位提示保留现有 secret', async () => {

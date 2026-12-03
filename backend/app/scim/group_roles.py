@@ -1,8 +1,14 @@
-"""SCIM Groups → 组织角色同步（批次二十六）。
+"""SCIM Groups → 组织角色同步（批次二十六 / 三十七）。
 
-映射来源是组织现有 SSO 配置的 ``group_role_mapping``（JSON：组名 →
-``org_admin``/``user``），复用 ``sso_service.parse_group_role_mapping`` 的
-解析与 fail-closed 语义，不引入第二套映射格式。
+映射来源按优先级解析（批次三十七）：
+
+1. 组织级 SCIM 设置 ``organization_scim_settings.group_role_mapping``（非空时）；
+2. 回退到组织 SSO 配置的 ``group_role_mapping``（批次二十六行为）；
+3. 都为空/不存在 → 只同步成员关系，**不改任何角色**。
+
+两种来源都是同一 JSON 口径（组名 → ``org_admin``/``user``），复用
+``sso_service.parse_group_role_mapping`` 的解析与 fail-closed 语义，不引入
+第二套映射格式。
 
 口径：
 
@@ -36,7 +42,7 @@ from app.models.sso import (
     OrganizationSsoConfig,
 )
 from app.models.user import User
-from app.services import sso_service
+from app.services import scim_settings_service, sso_service
 from app.services.permission_service import permission_service
 
 
@@ -57,7 +63,17 @@ class RoleSyncResult:
 
 
 async def load_group_role_mapping(db: AsyncSession, organization_id: int) -> dict[str, str]:
-    """读取组织 SSO 映射；无配置/空/损坏一律空映射（= 不改角色）。"""
+    """按优先级读取映射：SCIM 设置 > SSO 配置 > 空（= 不改角色）。
+
+    SCIM 设置行不存在、映射为空或 JSON 损坏时回退到 SSO 映射；SSO 侧同样
+    损坏/为空则返回空映射。读取不取锁，不改变既有锁顺序（组织行 → 组成员 →
+    角色关联 → 用户行）。
+    """
+    settings = await scim_settings_service.get_settings(db, organization_id)
+    if settings is not None:
+        scim_mapping = sso_service.parse_group_role_mapping(settings.group_role_mapping)
+        if scim_mapping:
+            return scim_mapping
     raw = (
         await db.execute(
             select(OrganizationSsoConfig.group_role_mapping).where(

@@ -1015,7 +1015,7 @@ export default {
     title: 'Provisionnement des utilisateurs SCIM 2.0',
     subtitle: 'Les IdP synchronisent les utilisateurs avec un jeton Bearer',
     groupsMappingHint:
-      'Les groupes utilisent le mappage groupe → rôle des paramètres SSO ; sans mappage, seule l’appartenance est synchronisée et les rôles restent inchangés.',
+      'Les groupes utilisent le mappage groupe → rôle SCIM ci-dessous ; s’il n’est pas configuré, le mappage SSO s’applique. Si aucun des deux n’existe, seule l’appartenance est synchronisée et les rôles restent inchangés.',
     disabledHint:
       "SCIM est désactivé. Demandez à un administrateur de plateforme d'activer SCIM_ENABLED.",
     namePlaceholder: 'Nom du jeton (ex. Okta)',
@@ -1045,6 +1045,17 @@ export default {
     createFailed: 'Échec de la génération du jeton',
     loadFailed: 'Échec du chargement des jetons SCIM',
     empty: 'Aucun jeton SCIM pour le moment',
+    mappingTitle: 'Mappage groupe → rôle SCIM',
+    mappingFallbackHint:
+      'Si aucun mappage SCIM n’est configuré, le mappage groupe → rôle du SSO s’applique. Si aucun des deux n’est configuré, seule l’appartenance est synchronisée et les rôles restent inchangés.',
+    mappingGroupPlaceholder: 'Nom du groupe SCIM (displayName)',
+    addMapping: 'Ajouter un mappage',
+    clearMapping: 'Effacer le mappage',
+    mappingSaved: 'Mappage des groupes SCIM enregistré',
+    mappingCleared: 'Mappage des groupes SCIM effacé',
+    mappingSaveFailed: 'Échec de l’enregistrement du mappage des groupes SCIM',
+    mappingClearFailed: 'Échec de l’effacement du mappage des groupes SCIM',
+    mappingLoadFailed: 'Échec du chargement du mappage des groupes SCIM',
   },
   sso: {
     loginTitle: 'Connexion SSO entreprise',

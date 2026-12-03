@@ -89,17 +89,17 @@ npm run check:no-purple
 ```
 backend/
   app/api/v1/endpoints/       # 路由（38 个路由模块 / 37 个端点文件，统一 /api/v1）
-  app/services/               # 业务服务（56 个）
+  app/services/               # 业务服务（61 个）
   app/models/                 # SQLAlchemy 模型（32 个文件）
   app/agent/                  # PER Agent、工具、子 Agent、HITL
   app/rag/                    # 检索、缓存、评测、索引
-  app/scim/                   # SCIM 2.0 协议层（批次 25/26）
+  app/scim/                   # SCIM 2.0 协议层（批次 25/26/37）
   app/mcp_server/             # MCP Server（dm_ API key）
-  alembic/versions/           # 迁移（当前 head 059）
+  alembic/versions/           # 迁移（当前 head 063）
   tests/{unit,api,integration,behavior}
 frontend/src/
   views/                      # 27 个页面模块（51 条路由记录/46 具名）
-  components/                 # 含 organization/SsoSettingsPanel（SSO + SCIM 令牌）
+  components/                 # 含 organization/SsoSettingsPanel（SSO + SCIM 令牌 + 组→角色映射）
   api/ stores/ locales/ utils/
 ```
 
@@ -111,7 +111,7 @@ frontend/src/
 - PER Agent、工作流、调度任务、技能学习、HITL、MCP Server、OpenAI 兼容 `/chat/completions`
 - 公开知识库只读检索/聊天/iframe 嵌入
 - 企业 SSO OIDC（PKCE/state/nonce/JWKS/JIT/角色映射/RP logout）
-- SCIM 2.0 Users（token 供应、禁用保护）+ Groups（组→角色，复用 SSO `group_role_mapping`）
+- SCIM 2.0 Users（token 供应、禁用保护）+ Groups（组→角色，优先组织级 SCIM 映射，未配置回退 SSO `group_role_mapping`）
 - 连接器：URL 列表、sitemap 发现（页数/文件数/元素数上限、SSRF 安全）、同步运行历史、失败告警
 - 评测：检索 recall@k、rubric、答案质量、bad case 捕获
 
@@ -121,7 +121,7 @@ frontend/src/
 - sitemap 支持 `.xml.gz`（有界 gzip：wire 10MB、解压后 20MB、仅单 member；wire 超限 `too_large`，解压超限 `sitemap_too_large`）；索引嵌套 >1 层失败；裁剪不删除文档（只标记下线）。
 - S3 连接器（批次三十四/三十六）：`.pdf`/`.docx`/`.xlsx`/`.pptx` 原样上传（sha256 命名对象）+ 真实 PDF/WORD/EXCEL/PPT Document 类型/MIME + 现有解析管线任务；单个二进制 ≤ `CONNECTOR_S3_MAX_BINARY_BYTES`（默认 20MB，超限 `s3_file_too_large`，空对象 `s3_empty_content`），文本对象仍 2MB 且路径不变；旧版 `.doc/.xls`、PPTX 图片/媒体与演讲者备注、XLSX 公式求值、图片 OCR 仍不同步。对象正文 GET 200 的响应体上限放宽到二进制上限，ListObjects/错误 XML 仍 4MB；二进制读取超限（含 HTTP 有界 reader 触发）统一 `s3_file_too_large`。
 - 解析器（批次三十六）：新增 `.pptx` 逐页文本框/表格文本抽取（group shape 深度有界、图片/媒体跳过、损坏/加密/非 PPTX 有界失败、空正文返回空 content）；`.xlsx` openpyxl 语义不变；不支持 `.ppt`/`.doc`/`.xls` 旧版二进制、PPTX 演讲者备注与图片 OCR、XLSX 公式求值。
-- SCIM：Groups 角色映射依赖 SSO `group_role_mapping`；无映射只同步成员不改角色；真实 MySQL RR 并发/死锁只在 SQL 顺序测试与编译守卫层面验证。
+- SCIM：Groups 角色映射优先级为组织级 SCIM 设置（`/organizations/{id}/scim/settings`）> SSO `group_role_mapping` > 无映射（只同步成员不改角色）；真实 MySQL RR 并发/死锁只在 SQL 顺序测试与编译守卫层面验证。
 - 连接器告警：通知服务 1 分钟同 title 去重会让审计计数略高；全部发送失败时冷却已消费；fan-out 在同步锁释放前执行。
 - 无真实 Okta/Entra/IdP E2E；云上可用测试容器/模拟 IdP 补。
 - 迁移必须在 MySQL 上验证；SQLite 测试不能覆盖行锁/快照语义。
