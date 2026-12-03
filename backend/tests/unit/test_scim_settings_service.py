@@ -7,9 +7,12 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import pytest
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
+from sqlalchemy.dialects import mysql
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -115,3 +118,44 @@ def test_schema_and_service_reject_unknown_role():
         ScimSettingsUpdate(group_role_mapping={"Admins": "superuser"})
     with pytest.raises(sso_service.SsoValidationError):
         sso_service.serialize_group_role_mapping({"Admins": "superuser"})
+
+
+def test_conflict_reread_uses_mysql_for_update_current_read():
+    """MySQL RR 下并发首建冲突后的回读必须是 FOR UPDATE（current read）。"""
+    plain = str(scim_settings_service.settings_select(7).compile(dialect=mysql.dialect()))
+    locked = str(
+        scim_settings_service.settings_select(7, for_update=True).compile(dialect=mysql.dialect())
+    )
+    assert "FOR UPDATE" not in plain.upper()
+    assert "FOR UPDATE" in locked.upper()
+
+
+async def test_integrity_error_rereads_committed_winner_and_updates(db, monkeypatch):
+    """首次读看不到并发赢家（RR 旧快照）时，冲突后回读必须看到并更新该行。"""
+    # 并发赢家先提交一行。
+    await scim_settings_service.upsert_settings(db, 1, {"Winner": "user"}, updated_by=1)
+    await db.commit()
+    db.expunge_all()  # 清 identity map：下面走真实 INSERT → 主键冲突
+
+    # 模拟 REPEATABLE READ 旧快照：首次普通读取返回 None（看不到赢家）。
+    monkeypatch.setattr(scim_settings_service, "get_settings", AsyncMock(return_value=None))
+
+    row = await scim_settings_service.upsert_settings(db, 1, {"Mine": "org_admin"}, updated_by=2)
+    await db.commit()
+    assert row.group_role_mapping == '{"Mine":"org_admin"}'
+
+    # 冲突后走 current read 回读并更新：只有一行、不重复插入、不丢写。
+    rows = (
+        (
+            await db.execute(
+                select(OrganizationScimSettings).where(
+                    OrganizationScimSettings.organization_id == 1
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(rows) == 1
+    assert rows[0].group_role_mapping == '{"Mine":"org_admin"}'
+    assert rows[0].updated_by == 2

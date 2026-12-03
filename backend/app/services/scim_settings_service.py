@@ -24,14 +24,29 @@ from app.models.scim import OrganizationScimSettings
 from app.services import sso_service
 
 
+def settings_select(organization_id: int, *, for_update: bool = False):
+    """设置行读取语句；``for_update=True`` 生成 MySQL current read（FOR UPDATE）。
+
+    MySQL 默认 REPEATABLE READ：并发首建冲突后的普通 SELECT 仍复用事务快照，
+    看不到赢家刚提交的行；解锁读（FOR UPDATE）才能看到最新已提交版本。
+    """
+    stmt = select(OrganizationScimSettings).where(
+        OrganizationScimSettings.organization_id == organization_id
+    )
+    return stmt.with_for_update() if for_update else stmt
+
+
 async def get_settings(db: AsyncSession, organization_id: int) -> OrganizationScimSettings | None:
     """读取组织 SCIM 设置；从未配置返回 ``None``（不抛 404）。"""
+    return (await db.execute(settings_select(organization_id))).scalar_one_or_none()
+
+
+async def get_settings_for_update(
+    db: AsyncSession, organization_id: int
+) -> OrganizationScimSettings | None:
+    """解锁读（current read）：并发首建冲突后读取赢家已提交的行。"""
     return (
-        await db.execute(
-            select(OrganizationScimSettings).where(
-                OrganizationScimSettings.organization_id == organization_id
-            )
-        )
+        await db.execute(settings_select(organization_id, for_update=True))
     ).scalar_one_or_none()
 
 
@@ -45,7 +60,8 @@ async def upsert_settings(
     """创建/更新设置；``mapping`` 经 SSO 同一口径校验后序列化。
 
     ``None``/空对象 → 存 NULL（映射禁用）。并发首建用 savepoint 兜底：唯一键
-    冲突后回读并改为更新，避免把竞态冒泡成 500。
+    冲突后必须用 ``FOR UPDATE`` 解锁读回读赢家行（普通 SELECT 在 MySQL RR 下
+    仍看旧快照，会误判 None 并把 IntegrityError 冒泡成 500），随后改为更新。
     """
     serialized = sso_service.serialize_group_role_mapping(mapping)
     now = utcnow()
@@ -62,7 +78,8 @@ async def upsert_settings(
                 db.add(row)
                 await db.flush()
         except IntegrityError:
-            row = await get_settings(db, organization_id)
+            # current read：看到并发赢家已提交的行，绝不重复插入/丢写。
+            row = await get_settings_for_update(db, organization_id)
             if row is None:  # pragma: no cover - 唯一键冲突后行必然存在
                 raise
             row.group_role_mapping = serialized
