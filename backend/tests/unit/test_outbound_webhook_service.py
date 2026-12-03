@@ -15,6 +15,8 @@ fencing、终态清理有界、测试发送不入队。
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import threading
 import time
@@ -372,7 +374,16 @@ async def test_sender_signature_payload_and_bounded_response(env):
     record = Handler.records[0]
     headers = {key.lower(): value for key, value in record["headers"].items()}
     timestamp = headers["x-docmind-timestamp"]
-    assert headers["x-docmind-signature"] == svc.build_signature(secret, timestamp, record["body"])
+    # 独立按规范重算（不调用被测 build_signature，防止自洽式假绿）。
+    expected = (
+        "sha256="
+        + hmac.new(
+            secret.encode("utf-8"),
+            timestamp.encode("utf-8") + b"." + record["body"],
+            hashlib.sha256,
+        ).hexdigest()
+    )
+    assert headers["x-docmind-signature"] == expected
     assert abs(time.time() - int(timestamp)) < 60
     body = json.loads(record["body"])
     assert set(body) == {
