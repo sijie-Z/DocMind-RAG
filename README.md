@@ -223,7 +223,7 @@ DocMind/
 │   │   ├── rag/                     # 检索管线：retriever / reranker / pipeline / cache
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 38 个模块）
-│   │   │   └── endpoints/           # 端点实现（37 个文件）
+│   │   │   └── endpoints/           # 端点实现（38 个文件）
 │   │   ├── services/                # 业务服务层（61 个服务）
 │   │   ├── models/                  # ORM 模型（32 个模型文件）
 │   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
@@ -282,7 +282,19 @@ DocMind/
 | JSON-RPC | `/rpc` | HTTP JSON-RPC 2.0（API Key + `rpc` scope；`RPC_HTTP_ENABLED` 门控） |
 | 用户设置 | `/user` | 个人 UI 偏好 |
 | Webhook 规则 | `/webhooks` | 入站 Webhook 规则管理、HMAC 验签投递与 outbox 处理（issue #478） |
+| 出站 Webhook | `/organizations/{org}/outbound-webhooks` | 连接器同步失败签名投递：CRUD、secret 轮换、同步测试（批次四十） |
 | 示例数据 | `/demo` | 演示文档与数据填充 |
+
+**出站 Webhook（批次四十）**：组织设置中可配置 `connector.sync_failed`
+出站端点，连接器同步失败终态后异步签名投递。请求头
+`X-DocMind-Timestamp` + `X-DocMind-Signature: sha256=<hex(HMAC-SHA256(secret, timestamp + "." + body))>`；
+secret 32 字节、只在创建/轮换响应返回一次，落库为 Fernet 密文（复用
+`WEBHOOK_ENCRYPTION_KEY`）。URL 走与连接器一致的 SSRF 防护（仅 http/https、
+拒绝 userinfo、DNS 全解析拒绝私网/环回/链路本地/元数据、连接固定到已校验 IP、
+不跟随重定向、TLS 校验、连接 5s/总 10s、响应最多读 1 KiB）。投递在后台 worker
+进行：2xx 成功，429/5xx/网络错误按 1m/5m 退避，3 次后终止；其它 4xx/3xx 立即
+终止；禁用的端点不投递。`OUTBOUND_WEBHOOKS_ENABLED` 默认关闭（关闭时管理 API
+404、poll 不启动）。
 
 **连接器测试边界**：URL/Sitemap/GitHub/Notion/S3 连接器的自动化测试用 fake
 uploader/processor、fake 响应与注入客户端、SQLite/MySQL 行验证同步链路。CI 的

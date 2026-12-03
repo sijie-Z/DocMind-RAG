@@ -214,6 +214,60 @@ async def scim_api(monkeypatch):
     await engine.dispose()
 
 
+@pytest.fixture
+async def webhook_api(scim_api, monkeypatch):
+    """批次四十：出站 Webhook API 基座（复用 scim_api 的组织/用户/权限种子）。
+
+    额外种子：OUTBOUND_WEBHOOKS_ENABLED=true、合法 Fernet key、OrgAdmin 角色
+    补上 VIEW_ORGANIZATION（scim_api 只种了 UPDATE_ORGANIZATION）。授权仍走
+    真实 ``is_org_admin`` / ``get_user_permissions``。
+    """
+    from cryptography.fernet import Fernet
+    from sqlalchemy import select
+
+    from app.core.config import settings
+    from app.models.rbac import (
+        ORG_ADMIN_ROLE_NAME,
+        Permission,
+        PermissionType,
+        Role,
+        role_permission_association,
+    )
+
+    monkeypatch.setattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", True)
+    monkeypatch.setattr(settings, "OUTBOUND_WEBHOOK_ALLOW_PRIVATE", True)
+    monkeypatch.setattr(settings, "WEBHOOK_ENCRYPTION_KEY", Fernet.generate_key().decode())
+
+    async with scim_api.factory() as session:
+        perm = (
+            await session.execute(
+                select(Permission).where(Permission.name == PermissionType.VIEW_ORGANIZATION.value)
+            )
+        ).scalar_one_or_none()
+        if perm is None:
+            perm = Permission(name=PermissionType.VIEW_ORGANIZATION.value, description="view org")
+            session.add(perm)
+            await session.flush()
+        role = (
+            await session.execute(select(Role).where(Role.name == ORG_ADMIN_ROLE_NAME))
+        ).scalar_one()
+        exists = (
+            await session.execute(
+                select(role_permission_association.c.role_id).where(
+                    role_permission_association.c.role_id == role.id,
+                    role_permission_association.c.permission_id == perm.id,
+                )
+            )
+        ).first()
+        if exists is None:
+            await session.execute(
+                role_permission_association.insert().values(role_id=role.id, permission_id=perm.id)
+            )
+        await session.commit()
+
+    return scim_api
+
+
 def _scim_user(uid: int, org: int | None, *, superuser: bool = False):
     from types import SimpleNamespace
 

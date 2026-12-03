@@ -268,6 +268,35 @@ def validate_webhook_runtime(settings_obj: Settings) -> None:
         ) from exc
 
 
+def validate_outbound_webhook_runtime(settings_obj: Settings) -> None:
+    """出站 Webhook fail-closed 启动校验（批次四十）。
+
+    ``OUTBOUND_WEBHOOKS_ENABLED=true`` 时必须配置合法 Fernet key
+    （复用入站 webhook 的 ``WEBHOOK_ENCRYPTION_KEY``）。出站签名 secret 只存
+    密文；密钥缺失时宁可启动失败，也不带着"启用了但无法加密 secret"的状态运行。
+
+    关闭时（默认）不消费该字段，不给既有部署增加必填项。
+    """
+    if not getattr(settings_obj, "OUTBOUND_WEBHOOKS_ENABLED", False):
+        return
+    key = (getattr(settings_obj, "WEBHOOK_ENCRYPTION_KEY", "") or "").strip()
+    if not key:
+        raise ConfigError(
+            "settings.WEBHOOK_ENCRYPTION_KEY",
+            "OUTBOUND_WEBHOOKS_ENABLED=true 时必须配置 WEBHOOK_ENCRYPTION_KEY"
+            "（出站 webhook secret 的 Fernet key，fail-closed）",
+        )
+    try:
+        from cryptography.fernet import Fernet
+
+        Fernet(key.encode("utf-8"))
+    except Exception as exc:
+        raise ConfigError(
+            "settings.WEBHOOK_ENCRYPTION_KEY",
+            f"不是合法的 Fernet key: {exc}",
+        ) from exc
+
+
 def validate_sso_runtime(settings_obj: Settings) -> None:
     """企业 SSO fail-closed 启动校验（批次十九）。
 
@@ -416,6 +445,7 @@ def load_settings(profile: str | None = None, patches: list[str] | None = None) 
     _apply_hardware_tier(settings_obj)
     _apply_es_index_name(settings_obj)
     validate_webhook_runtime(settings_obj)
+    validate_outbound_webhook_runtime(settings_obj)
     validate_sso_runtime(settings_obj)
 
     _settings = settings_obj
@@ -486,5 +516,6 @@ __all__ = [
     "load_settings",
     "mask_secrets",
     "reset_settings",
+    "validate_outbound_webhook_runtime",
     "validate_webhook_runtime",
 ]

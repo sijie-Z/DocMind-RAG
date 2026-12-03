@@ -238,6 +238,23 @@ class BaseAppSettings(BaseSettings):
     # 按 agent 聊天格式传入 AgentService.chat(history=...)。
     WEBHOOK_REUSE_HISTORY_LIMIT: int = 20
 
+    # ── 出站 Webhook（批次四十）────────────────────────────────────────────
+    # 组织级出站 webhook：连接器同步失败事件异步签名投递。默认全关；关闭时
+    # /organizations/{org}/outbound-webhooks 一律 404，后台 poll 不启动，既有
+    # 入站 webhook / 连接器告警 / 同步行为完全不变。开启时复用入站 webhook 的
+    # ``WEBHOOK_ENCRYPTION_KEY``（Fernet）保存签名 secret（启动 fail-closed 校验），
+    # 不新增第二把数据密钥。
+    OUTBOUND_WEBHOOKS_ENABLED: bool = False
+    # 显式本地开发/测试例外（默认 false）：仅当它为 true 时允许向
+    # 私网/环回/链路本地地址投递（本机假 server 测试用）。生产绝不可开启。
+    OUTBOUND_WEBHOOK_ALLOW_PRIVATE: bool = False
+    # 投递 poll 间隔（秒）。
+    OUTBOUND_WEBHOOK_POLL_SECONDS: int = 5
+    # 单次投递的最大发送尝试次数（含首次）。失败退避见服务层常量 1m/5m。
+    OUTBOUND_WEBHOOK_MAX_ATTEMPTS: int = 3
+    # 终态（succeeded/terminal）投递行保留天数；到期由 poll 循环有界清理。
+    OUTBOUND_WEBHOOK_RETENTION_DAYS: int = 30
+
     # ── 企业 SSO（OIDC BFF MVP，批次十九）────────────────────────────────
     # 默认全关：关闭时公开 SSO 端点一律 404、管理端点 503，既有密码登录路径
     # 完全不受影响。开启需同时配置 SecuritySettings.SSO_ENCRYPTION_KEY（独立

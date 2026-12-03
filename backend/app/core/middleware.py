@@ -492,6 +492,53 @@ class PublicKbSecurityHeadersMiddleware:
         await self.app(scope, receive, send_wrapper)
 
 
+class OutboundWebhookGateMiddleware:
+    """``OUTBOUND_WEBHOOKS_ENABLED=false`` 时在路由/请求体校验之前统一 404。
+
+    与 ``ScimGateMiddleware`` 同因：路由级依赖只能挡住「请求体可解析」的请求，
+    非法 JSON 会在依赖之前变成 422，暴露端点形状。本中间件匹配
+    ``/api/v1/organizations/<任意组织段>/outbound-webhooks`` 子路由——**不要求
+    组织段是数字**：关闭时 ``/organizations/abc/outbound-webhooks``（或 ``+1``）
+    的非法 JSON 也必须先 404，不能泄露路由形状。其它路径零影响。
+    """
+
+    ORG_PREFIX = "/api/v1/organizations/"
+
+    def __init__(self, app):
+        self.app = app
+
+    @classmethod
+    def matches(cls, path: str) -> bool:
+        if not path.startswith(cls.ORG_PREFIX):
+            return False
+        parts = path[len(cls.ORG_PREFIX) :].split("/")
+        # parts[0] 是组织段（任意字符串；数字校验留给路由/端点），parts[1] 必须
+        # 正好是 outbound-webhooks。这样畸形/非数字组织段也不能绕过门控。
+        return len(parts) >= 2 and parts[1] == "outbound-webhooks"
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope.get("type") != "http"
+            or bool(getattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", False))
+            or not self.matches(scope.get("path", ""))
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        response = JSONResponse(
+            status_code=404,
+            content={
+                "success": False,
+                "code": 404,
+                "error_code": "NOT_FOUND",
+                "message": "出站 Webhook 未启用",
+                "detail": None,
+                "data": None,
+            },
+        )
+        await response(scope, receive, send)
+
+
 class ScimGateMiddleware:
     """``SCIM_ENABLED=false`` 时在路由/请求体校验之前统一 404（批次二十五）。
 
