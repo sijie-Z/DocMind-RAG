@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.0] - 2026-12-04
+
+### Added
+
+- **MCP `ask_knowledge_base`（竞品批次四十一）**：入站 MCP Server 新增第六个只读工具
+  `ask_knowledge_base`，在 key 绑定组织 + `viewer_user_id` 文档 ACL 内检索并生成带引用的
+  单轮答案（复用 OpenAI 兼容链路的检索、掩码与运行时策略，不新造 RAG）。`query` 去空白后
+  1..2000 字符；`top_k` 默认 8（与 `MCP_SERVER_MAX_TOP_K`、组织运行时策略取较小值）；
+  `max_answer_chars` 默认 4000（超服务端上限截断并标记 `truncated`）；引用按文档去重、
+  最多 10 条（`cite_id` / `document_id` / `title` / `score`）。调用前强制组织月度 token
+  配额（超限在检索/LLM 之前返回安全错误）；无检索结果返回 `no_context=true` 且不调用
+  LLM。用量记 `source=mcp` / `feature=mcp_ask`，审计事件 `mcp_ask_knowledge_base` 不含
+  查询词、答案正文或密钥。
+- **出站 Webhook 投递历史与手动补发（竞品批次四十二）**：端点新增投递记录查询
+  `GET /organizations/{org}/outbound-webhooks/{endpoint_id}/deliveries`（默认 20 条、
+  上限 50，支持 `status` 闭集过滤，按创建时间倒序；响应绝不含 payload、secret 或目标
+  URL），对 `failed`/`terminal` 投递可调用
+  `POST .../deliveries/{delivery_id}/redeliver` 克隆原 payload 新建 `pending` 投递
+  （原记录保持不变；`pending`/`succeeded` 返回 409）。终态投递默认保留 30 天
+  （`OUTBOUND_WEBHOOK_RETENTION_DAYS`，worker 每轮有界清理至多 100 行）；组织设置页
+  新增投递历史面板与补发操作，并补齐 zh/en/ja/fr 四语词条。
+
 ## [1.23.0] - 2026-12-03
 
 ### Highlights — 竞品批次 8–40
