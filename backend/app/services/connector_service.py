@@ -1668,8 +1668,9 @@ class ConnectorService:
                 )
             except Exception:
                 logger.exception("[CONNECTOR] 同步失败告警异常 source=%s", source_id)
-            # 批次四十：告警之后入队组织出站 webhook（只写 DB，不联网）。
-            # 入队失败同样只记日志，绝不影响告警或同步结果。
+            # 批次四十：出站 webhook 是**独立通知通道**——告警之后入队，即使
+            # 站内告警因无收件人/冷却被去重也照常投递；告警异常不阻断入队，
+            # 入队异常只记日志，绝不影响告警/同步结果。只写 DB，不联网。
             try:
                 await enqueue_connector_sync_failure(
                     source_id,

@@ -366,30 +366,33 @@ class OutboundWebhookSender:
             retryable = exc.code == "dns_failed"
             return SendOutcome(False, retryable, None, _elapsed(), exc.code)
 
-        body = serialize_payload(payload)
-        ts = timestamp or str(int(time.time()))
-        headers = {
-            "Content-Type": "application/json",
-            "User-Agent": self._user_agent,
-            "X-DocMind-Signature": build_signature(secret, ts, body),
-            "X-DocMind-Timestamp": ts,
-        }
-
         backend: _PinnedNetworkBackend | None = None
         transport: httpx.AsyncBaseTransport
-        if self._transport is None:
-            backend = _PinnedNetworkBackend()
-            transport = _PinnedAsyncHTTPTransport(backend)
-        else:
-            transport = self._transport
-
-        timeout = httpx.Timeout(
-            connect=self._connect_timeout,
-            read=self._total_timeout,
-            write=self._total_timeout,
-            pool=self._connect_timeout,
-        )
         try:
+            body = serialize_payload(payload)
+            ts = timestamp or str(int(time.time()))
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": self._user_agent,
+                "X-DocMind-Signature": build_signature(secret, ts, body),
+                "X-DocMind-Timestamp": ts,
+            }
+
+            # 传输层构造也在 try 内：坏 SSL_CERT_FILE 等环境错误（FileNotFoundError
+            # / OSError）必须转成安全 SendOutcome，绝不能冒出 send() 让 API 500 或
+            # worker 中断；错误摘要不含路径/secret/body。
+            if self._transport is None:
+                backend = _PinnedNetworkBackend()
+                transport = _PinnedAsyncHTTPTransport(backend)
+            else:
+                transport = self._transport
+
+            timeout = httpx.Timeout(
+                connect=self._connect_timeout,
+                read=self._total_timeout,
+                write=self._total_timeout,
+                pool=self._connect_timeout,
+            )
             async with asyncio.timeout(self._total_timeout):
                 async with httpx.AsyncClient(
                     timeout=timeout,
@@ -423,6 +426,10 @@ class OutboundWebhookSender:
             return SendOutcome(False, True, None, _elapsed(), "timeout")
         except httpx.HTTPError:
             # 连接失败/证书校验失败/协议错误统一安全摘要；不泄露底层细节。
+            return SendOutcome(False, True, None, _elapsed(), "network_error")
+        except OSError:
+            # 传输层/SSL context 构造失败（如坏 SSL_CERT_FILE）按网络错误处理；
+            # 摘要固定，绝不回显异常文本（可能含本地路径）。
             return SendOutcome(False, True, None, _elapsed(), "network_error")
         except Exception:
             logger.exception("[OUTBOUND_WEBHOOK] 发送器内部异常（按可重试处理）")
@@ -662,7 +669,14 @@ async def enqueue_event(
     *,
     now: datetime | None = None,
 ) -> int:
-    """为所有启用且订阅该事件的端点各写一行 ``pending``；返回行数。"""
+    """为所有启用且订阅该事件的端点各写一行 ``pending``；返回行数。
+
+    ``OUTBOUND_WEBHOOKS_ENABLED=false`` 时直接 no-op：功能关闭期间连接器失败
+    不得积累 pending 行（poll 不运行，这些行永远不会被投递，重新开启后会变成
+    陈旧事件洪水）。重新开启后只对**新的**失败事件入队。
+    """
+    if not bool(getattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", False)):
+        return 0
     if event_type not in ALLOWED_EVENTS:
         raise OutboundWebhookValidationError("invalid_events", "包含不支持的事件类型")
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -697,9 +711,12 @@ async def enqueue_connector_sync_failure(
 ) -> int:
     """连接器同步失败 → 入队出站事件。**只写 DB，不发起任何网络请求。**
 
-    调用方必须把本函数放在告警之后的独立 try/except 中：任何异常只记日志，
-    不得影响告警或同步结果。
+    功能关闭时直接返回 0（不查询、不写行），避免关闭期间积累永远不会被投递
+    的陈旧事件。调用方必须把本函数放在告警之后的独立 try/except 中：任何异常
+    只记日志，不得影响告警或同步结果。
     """
+    if not bool(getattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", False)):
+        return 0
     factory = session_factory or AsyncSessionLocal
     moment = now or utcnow()
     async with factory() as db:

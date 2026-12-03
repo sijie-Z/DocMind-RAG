@@ -61,6 +61,15 @@ async def test_gate_disabled_404_before_body_validation(webhook_api, monkeypatch
         _url(1), content=b'{"name": ', headers={"content-type": "application/json"}
     )
     assert response.status_code == 404
+    # 畸形/非数字组织段：关闭时同样必须在路由/请求体校验之前 404，
+    # 不能因 organization_id 解析失败先返回 422 而泄露端点形状。
+    for org_segment in ("abc", "+1"):
+        base = f"{ORGS}/{org_segment}/outbound-webhooks"
+        assert (await webhook_api.client.get(base)).status_code == 404, org_segment
+        malformed = await webhook_api.client.post(
+            base, content=b'{"name": ', headers={"content-type": "application/json"}
+        )
+        assert malformed.status_code == 404, org_segment
 
 
 @pytest.mark.asyncio

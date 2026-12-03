@@ -113,7 +113,7 @@ frontend/src/
 - 企业 SSO OIDC（PKCE/state/nonce/JWKS/JIT/角色映射/RP logout）
 - SCIM 2.0 Users（token 供应、禁用保护）+ Groups（组→角色，优先组织级 SCIM 映射，未配置回退 SSO `group_role_mapping`）
 - 连接器：URL 列表、sitemap 发现（页数/文件数/元素数上限、SSRF 安全）、同步运行历史、失败告警、失败项一键重试（`POST /knowledge-sources/{id}/retry-failed`，error→active、单次 ≤500、保留增量游标）、组织级连接器健康概览（`GET /organizations/{org_id}/operations/connectors/overview`，只读聚合、≤100 源/truncated、`VIEW_ORGANIZATION` + 跨组织 404）
-- 组织级出站 Webhook（批次四十）：`/organizations/{org}/outbound-webhooks` CRUD/启停/删除/secret 轮换/同步测试；连接器同步失败终态后为启用且订阅 `connector.sync_failed` 的端点入队，worker 签名投递（2xx 成功，429/5xx/网络错误 1m/5m 退避、3 次后终止，其它 4xx/3xx 立即终止），入队失败不影响告警/同步。
+- 组织级出站 Webhook（批次四十）：`/organizations/{org}/outbound-webhooks` CRUD/启停/删除/secret 轮换/同步测试；连接器同步失败终态后为启用且订阅 `connector.sync_failed` 的端点入队，worker 签名投递（2xx 成功，429/5xx/网络错误 1m/5m 退避、3 次后终止，其它 4xx/3xx 立即终止），入队失败不影响告警/同步。**语义**：出站 webhook 是独立通知通道，站内告警无收件人/冷却去重时仍照常投递；告警异常不阻断入队，入队异常不影响告警；`OUTBOUND_WEBHOOKS_ENABLED=false` 时入队直接 no-op（不积累 pending 行），重新开启只处理新失败事件。
 - 评测：检索 recall@k、rubric、答案质量、bad case 捕获
 
 ## 8. 已知边界 / 残余风险

@@ -60,6 +60,7 @@ async def env(monkeypatch):
     monkeypatch.setattr(settings, "WEBHOOK_ENCRYPTION_KEY", Fernet.generate_key().decode())
     # 本机临时 server 测试需要私网例外；URL 校验测试显式传 allow_private=False。
     monkeypatch.setattr(settings, "OUTBOUND_WEBHOOK_ALLOW_PRIVATE", True)
+    monkeypatch.setattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", True)
 
     engine = create_async_engine(
         "sqlite+aiosqlite://",
@@ -620,6 +621,26 @@ async def test_rotate_secret_persists_new_secret_and_invalidates_old(env):
 
 
 @pytest.mark.asyncio
+async def test_sender_transport_construction_failure_is_safe(env, monkeypatch):
+    """坏 SSL_CERT_FILE 等 SSL context 构造失败不得冒出 send()（API 500/worker 中断）。"""
+
+    class BoomTransport:
+        def __init__(self, backend):
+            raise FileNotFoundError(r"C:\secret\cert.pem")
+
+    monkeypatch.setattr(svc, "_PinnedAsyncHTTPTransport", BoomTransport)
+    outcome = await svc.OutboundWebhookSender().send(
+        f"http://{PUBLIC_IP}/hook", "super-secret-value", {"event": "x"}
+    )
+    assert outcome.success is False
+    assert outcome.retryable is True
+    assert outcome.error == "network_error"
+    # 摘要固定，不回显本地路径/secret/body。
+    assert "secret" not in (outcome.error or "").lower()
+    assert "cert.pem" not in (outcome.error or "")
+
+
+@pytest.mark.asyncio
 async def test_sender_http_status_retry_matrix():
     statuses_success = [200, 201, 204]
     statuses_retry = [429, 500, 502, 503]
@@ -703,6 +724,44 @@ async def test_enqueue_unknown_source_is_noop(env):
     )
     async with env.factory() as db:
         assert (await db.execute(select(OutboundWebhookDelivery))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_enqueue_is_noop_when_feature_disabled(env, monkeypatch):
+    """功能关闭时连接器失败不得积累 pending 行；重新开启只处理新事件。"""
+    from app.core.config import settings
+
+    await _make_endpoint(env)
+    monkeypatch.setattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", False)
+
+    def _no_session():
+        raise AssertionError("disabled enqueue must not open a DB session")
+
+    count = await svc.enqueue_connector_sync_failure(
+        "src-1", run_id=1, error_code="http_500", session_factory=_no_session
+    )
+    assert count == 0
+    # 直接调用 enqueue_event 也必须 no-op（纵深防御，不依赖调用方）。
+    async with env.factory() as db:
+        assert (
+            await svc.enqueue_event(
+                db, 1, svc.EVENT_CONNECTOR_SYNC_FAILED, {"event": "connector.sync_failed"}
+            )
+            == 0
+        )
+    async with env.factory() as db:
+        assert (await db.execute(select(OutboundWebhookDelivery))).scalars().all() == []
+
+    # 重新开启后不为关闭期间的事件补发；只有新的失败事件入队。
+    monkeypatch.setattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", True)
+    count = await svc.enqueue_connector_sync_failure(
+        "src-1", run_id=2, error_code="http_500", session_factory=env.factory
+    )
+    assert count == 1
+    async with env.factory() as db:
+        rows = (await db.execute(select(OutboundWebhookDelivery))).scalars().all()
+    assert len(rows) == 1
+    assert json.loads(rows[0].payload)["run_id"] == 2
 
 
 # ── worker：领取/重试/terminal/禁用/清理/fencing ───────────────────
