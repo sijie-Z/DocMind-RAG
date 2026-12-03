@@ -200,9 +200,7 @@ async def test_deliveries_gate_permissions_and_cross_org_404(webhook_api, monkey
     org2_delivery = await _seed_delivery(webhook_api, org2_endpoint, org=2)
     _as(webhook_api, 99, 1, superuser=True)
     assert (
-        await webhook_api.client.get(
-            f"{ORGS}/1/outbound-webhooks/{org2_endpoint}/deliveries"
-        )
+        await webhook_api.client.get(f"{ORGS}/1/outbound-webhooks/{org2_endpoint}/deliveries")
     ).status_code == 404
     assert (
         await webhook_api.client.post(
@@ -213,9 +211,7 @@ async def test_deliveries_gate_permissions_and_cross_org_404(webhook_api, monkey
     # 不存在的端点 / 投递：404。
     _as(webhook_api, 10, 1)
     assert (await webhook_api.client.get(_deliveries_url(99999))).status_code == 404
-    assert (
-        await webhook_api.client.post(_redeliver_url(endpoint_id, 99999))
-    ).status_code == 404
+    assert (await webhook_api.client.post(_redeliver_url(endpoint_id, 99999))).status_code == 404
 
 
 # ── 列表：排序 / limit / status 过滤 / 空列表 ────────────────────────
@@ -251,13 +247,9 @@ async def test_list_deliveries_ordering_limit_and_status_filter(webhook_api):
 
     limited = await webhook_api.client.get(_deliveries_url(endpoint_id), params={"limit": 1})
     assert [item["id"] for item in limited.json()["items"]] == [third]
-    clamped_high = await webhook_api.client.get(
-        _deliveries_url(endpoint_id), params={"limit": 999}
-    )
+    clamped_high = await webhook_api.client.get(_deliveries_url(endpoint_id), params={"limit": 999})
     assert len(clamped_high.json()["items"]) == 3
-    clamped_low = await webhook_api.client.get(
-        _deliveries_url(endpoint_id), params={"limit": 0}
-    )
+    clamped_low = await webhook_api.client.get(_deliveries_url(endpoint_id), params={"limit": 0})
     assert [item["id"] for item in clamped_low.json()["items"]] == [third]
 
     failed_only = await webhook_api.client.get(
@@ -432,7 +424,11 @@ async def test_redeliver_status_matrix(webhook_api):
     assert allowed.json()["status"] == "pending"
 
     pending_id = await _seed_delivery(
-        webhook_api, endpoint_id, status="pending", attempts=0, next_attempt_at=datetime(2026, 12, 1, 10, 0, 0)
+        webhook_api,
+        endpoint_id,
+        status="pending",
+        attempts=0,
+        next_attempt_at=datetime(2026, 12, 1, 10, 0, 0),
     )
     pending = await webhook_api.client.post(_redeliver_url(endpoint_id, pending_id))
     assert pending.status_code == 409
@@ -459,9 +455,7 @@ async def test_redeliver_status_matrix(webhook_api):
     other_endpoint = (await _create_endpoint(webhook_api, name="other"))["id"]
     foreign_delivery = await _seed_delivery(webhook_api, other_endpoint, status="terminal")
     before_count = await _count_deliveries(webhook_api, endpoint_id)
-    mismatch = await webhook_api.client.post(
-        _redeliver_url(endpoint_id, foreign_delivery)
-    )
+    mismatch = await webhook_api.client.post(_redeliver_url(endpoint_id, foreign_delivery))
     assert mismatch.status_code == 404
     assert await _count_deliveries(webhook_api, endpoint_id) == before_count
 
@@ -475,9 +469,7 @@ async def test_redeliver_requires_update_not_view_only(webhook_api):
 
     # user12 是组织 1 的 OrgAdmin；剥掉 UPDATE_ORGANIZATION，只保留 VIEW。
     async with webhook_api.factory() as db:
-        role = (
-            await db.execute(select(Role).where(Role.name == ORG_ADMIN_ROLE_NAME))
-        ).scalar_one()
+        role = (await db.execute(select(Role).where(Role.name == ORG_ADMIN_ROLE_NAME))).scalar_one()
         update_perm = (
             await db.execute(
                 select(Permission).where(
@@ -513,15 +505,11 @@ async def test_redeliver_cross_org_delivery_404(webhook_api):
     # org1 管理员带 org2 的端点/投递 id：端点先 404，且不产生任何行。
     _as(webhook_api, 10, 1)
     org1_endpoint = (await _create_endpoint(webhook_api, name="org1-hook"))["id"]
-    response = await webhook_api.client.post(
-        _redeliver_url(org1_endpoint, org2_delivery)
-    )
+    response = await webhook_api.client.post(_redeliver_url(org1_endpoint, org2_delivery))
     assert response.status_code == 404
     assert await _count_deliveries(webhook_api, org1_endpoint) == 0
 
     # 直接访问 org2 端点路径：跨组织 404。
-    cross = await webhook_api.client.post(
-        _redeliver_url(org2_endpoint, org2_delivery, org=2)
-    )
+    cross = await webhook_api.client.post(_redeliver_url(org2_endpoint, org2_delivery, org=2))
     assert cross.status_code == 404
     assert await _count_deliveries(webhook_api, org2_endpoint) == 1

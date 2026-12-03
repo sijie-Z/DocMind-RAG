@@ -450,9 +450,7 @@ async def redeliver_outbound_webhook_delivery(
         db, current_user, organization_id, permission=PermissionType.UPDATE_ORGANIZATION
     )
     try:
-        clone = await outbound.redeliver_delivery(
-            db, organization_id, endpoint_id, delivery_id
-        )
+        clone = await outbound.redeliver_delivery(db, organization_id, endpoint_id, delivery_id)
     except outbound.OutboundWebhookError as exc:
         _raise_outbound_error(exc)
     await audit_service.log_activity(
