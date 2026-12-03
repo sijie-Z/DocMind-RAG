@@ -1,6 +1,6 @@
 {
   "name": "docmind-frontend",
-  "version": "1.22.1-rc.1",
+  "version": "1.23.0",
   "engines": {
     "node": ">=22.22"
   },

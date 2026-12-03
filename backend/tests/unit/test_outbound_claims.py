@@ -271,7 +271,7 @@ def test_index_page_stats_are_current():
         ],
     )
     _assert_present(
-        "docs/index.html", ["v1.22", "3084", "冻结快照", 'stat-num">32<', 'stat-num">38<']
+        "docs/index.html", ["v1.23", "3084", "冻结快照", 'stat-num">32<', 'stat-num">38<']
     )
 
 
