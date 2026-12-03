@@ -36,6 +36,12 @@ vi.mock('@/api/monitoring', () => ({
   getMonitoringAlerts: vi.fn(),
   getMetrics: vi.fn(),
   getNotificationStatus: vi.fn(),
+  getConnectorHealthOverview: vi.fn(),
+}))
+// 批次三十九：连接器健康卡片只在 admin 上下文渲染；本组用例聚焦既有监控契约，
+// 以非管理员 store 保持卡片隐藏（不触发额外请求）。
+vi.mock('@/stores/user', () => ({
+  useUserStore: () => ({ isAdmin: false, currentOrgId: 1 }),
 }))
 vi.mock('@/api/user', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/user')>()
