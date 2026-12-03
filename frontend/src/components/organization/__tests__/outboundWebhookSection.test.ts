@@ -11,8 +11,9 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import { createI18n } from 'vue-i18n'
-import naive from 'naive-ui'
+import naive, { NSelect } from 'naive-ui'
 import zh from '@/locales/zh'
 
 vi.mock('@/stores/user', () => ({
@@ -169,5 +170,63 @@ describe('OutboundWebhookSection', () => {
     await flushPromises()
     expect(apiMock.deleteOutboundWebhook).toHaveBeenCalledWith(7, 1)
     expect(apiMock.listOutboundWebhooks.mock.calls.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('列表显示文档处理失败事件标签，未知事件回退原值', async () => {
+    apiMock.listOutboundWebhooks.mockResolvedValue({
+      data: {
+        items: [
+          endpoint({
+            id: 1,
+            events: ['connector.sync_failed', 'document.processing_failed'],
+          }),
+          endpoint({ id: 2, name: '旧端点', events: ['some.unknown_event'] }),
+        ],
+      },
+    })
+    const wrapper = mountSection()
+    await flushPromises()
+    const first = wrapper.findAll('[data-testid="outbound-row"]')[0]
+    expect(first.text()).toContain('连接器同步失败')
+    expect(first.text()).toContain('文档处理失败')
+    expect(first.text()).not.toContain('document.processing_failed')
+    // 未知遗留值不被前端静默丢弃，也不误标成已知事件。
+    expect(wrapper.findAll('[data-testid="outbound-row"]')[1].text()).toContain(
+      'some.unknown_event'
+    )
+  })
+
+  it('事件多选同时提供两个事件，并按所选值提交创建', async () => {
+    const wrapper = mountSection()
+    await flushPromises()
+
+    const select = wrapper.findComponent(NSelect)
+    expect(select.exists()).toBe(true)
+    expect(select.props('multiple')).toBe(true)
+    expect(select.props('options')).toEqual([
+      { label: '连接器同步失败', value: 'connector.sync_failed' },
+      { label: '文档处理失败', value: 'document.processing_failed' },
+    ])
+
+    // 模拟多选控件把两事件写回 v-model（点击下拉在 jsdom teleport 下不稳定）。
+    select.vm.$emit('update:value', [
+      'connector.sync_failed',
+      'document.processing_failed',
+    ])
+    await nextTick()
+
+    await wrapper.find('[data-testid="outbound-create-name"] input').setValue('多事件端点')
+    await wrapper
+      .find('[data-testid="outbound-create-url"] input')
+      .setValue('https://hooks.example.com/both')
+    await wrapper.find('[data-testid="outbound-create"]').trigger('click')
+    await flushPromises()
+
+    expect(apiMock.createOutboundWebhook).toHaveBeenCalledWith(7, {
+      name: '多事件端点',
+      url: 'https://hooks.example.com/both',
+      events: ['connector.sync_failed', 'document.processing_failed'],
+      enabled: true,
+    })
   })
 })
