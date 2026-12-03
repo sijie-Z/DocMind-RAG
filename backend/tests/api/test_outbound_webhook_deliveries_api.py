@@ -6,20 +6,29 @@
   权限；成员 403；跨组织/不存在 404；
 - 列表：created_at desc、limit 默认 20/上限 50/下限 1、status 闭集过滤、
   空列表；响应绝不含 payload/secret/目标 URL；
-- 重发：仅 failed/terminal；新建 pending（attempts=0、next_attempt_at 非空），
-  原记录逐字段不变；pending/succeeded → 409；审计含新旧 id 且无敏感性内容。
+- 重发：仅 failed/terminal；新建 pending（attempts=0、next_attempt_at 约等于
+  now），原记录全字段不变；pending/succeeded → 409；仅 VIEW 权限的组织管理员
+  不可重发（需 UPDATE）；审计含新旧 id 且无 payload/secret/URL。
 """
 
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
+from app.core.time_utils import utcnow
 from app.models.outbound_webhook import OutboundWebhookDelivery
+from app.models.rbac import (
+    ORG_ADMIN_ROLE_NAME,
+    Permission,
+    PermissionType,
+    Role,
+    role_permission_association,
+)
 from app.services import outbound_webhook_service as svc
 
 ORGS = "/api/v1/organizations"
@@ -109,6 +118,32 @@ async def _seed_delivery(
         await db.commit()
         await db.refresh(delivery)
         return delivery.id
+
+
+async def _seed_many_deliveries(api, endpoint_id: int, count: int) -> list[int]:
+    """一次事务写入 count 条 terminal 投递（created_at 递增，id 递增）。"""
+    base = datetime(2026, 12, 1, 0, 0, 0)
+    async with api.factory() as db:
+        rows = [
+            OutboundWebhookDelivery(
+                endpoint_id=endpoint_id,
+                org_id=1,
+                event_type=svc.EVENT_CONNECTOR_SYNC_FAILED,
+                payload=_payload_text(),
+                status="terminal",
+                attempts=1,
+                created_at=base + timedelta(minutes=index),
+                updated_at=base + timedelta(minutes=index),
+                last_response_code=500,
+                last_error="http_500",
+            )
+            for index in range(count)
+        ]
+        db.add_all(rows)
+        await db.flush()
+        ids = [int(row.id) for row in rows]
+        await db.commit()
+        return ids
 
 
 async def _get_delivery(api, delivery_id: int) -> OutboundWebhookDelivery:
@@ -242,6 +277,32 @@ async def test_list_deliveries_ordering_limit_and_status_filter(webhook_api):
     assert empty.json()["items"] == []
 
 
+# ── 列表：默认 20 / 硬上限 50（>50 行种子使删除 clamp 变红）───────────
+@pytest.mark.asyncio
+async def test_list_deliveries_default_20_and_max_50_clamp(webhook_api):
+    _as(webhook_api, 10, 1)
+    endpoint_id = (await _create_endpoint(webhook_api, name="many"))["id"]
+    ids = await _seed_many_deliveries(webhook_api, endpoint_id, 60)
+    newest, twentieth = ids[-1], ids[-20]
+
+    default = await webhook_api.client.get(_deliveries_url(endpoint_id))
+    assert default.status_code == 200
+    default_items = default.json()["items"]
+    assert len(default_items) == 20  # 默认 20，而不是全部 60
+    assert default_items[0]["id"] == newest
+    assert default_items[-1]["id"] == twentieth
+
+    capped = await webhook_api.client.get(_deliveries_url(endpoint_id), params={"limit": 999})
+    assert len(capped.json()["items"]) == 50  # 上限 50，而不是 60/999
+    assert capped.json()["items"][0]["id"] == newest
+
+    exact = await webhook_api.client.get(_deliveries_url(endpoint_id), params={"limit": 50})
+    assert len(exact.json()["items"]) == 50
+
+    single = await webhook_api.client.get(_deliveries_url(endpoint_id), params={"limit": 1})
+    assert [item["id"] for item in single.json()["items"]] == [newest]
+
+
 # ── 列表：字段闭集，绝不泄露 payload/secret/URL ──────────────────────
 @pytest.mark.asyncio
 async def test_list_deliveries_never_leaks_payload_secret_or_url(webhook_api):
@@ -280,7 +341,9 @@ async def test_list_deliveries_never_leaks_payload_secret_or_url(webhook_api):
 @pytest.mark.asyncio
 async def test_redeliver_terminal_clones_and_preserves_original(webhook_api):
     _as(webhook_api, 10, 1)
-    created = await _create_endpoint(webhook_api)
+    created = await _create_endpoint(
+        webhook_api, name="audit-check", url="http://127.0.0.1:9/audit-url-marker-42"
+    )
     endpoint_id = created["id"]
     secret = created["secret"]
     original_id = await _seed_delivery(
@@ -294,6 +357,7 @@ async def test_redeliver_terminal_clones_and_preserves_original(webhook_api):
         last_error="http_500",
     )
     before = await _get_delivery(webhook_api, original_id)
+    assert before.updated_at is not None
 
     response = await webhook_api.client.post(_redeliver_url(endpoint_id, original_id))
     assert response.status_code == 200, response.text
@@ -301,21 +365,25 @@ async def test_redeliver_terminal_clones_and_preserves_original(webhook_api):
     assert body["id"] != original_id
     assert body["status"] == "pending"
 
-    # 原记录是审计事实：逐字段不变。
+    # 原记录是审计事实：status/attempts/payload/updated_at 等全字段不变。
     after = await _get_delivery(webhook_api, original_id)
     assert after.status == "terminal"
     assert after.attempts == 3
     assert after.payload == before.payload
+    assert after.event_type == before.event_type
     assert after.last_response_code == 500
     assert after.last_error == "http_500"
     assert after.created_at == before.created_at
     assert after.updated_at == before.updated_at
+    assert after.next_attempt_at == before.next_attempt_at
 
-    # 新记录：pending、attempts=0、next_attempt_at 到点、payload/event 相同。
+    # 新记录：pending、attempts=0、next_attempt_at 约等于 now（不是未来/过去）、
+    # payload/event 与原文一致。
     clone = await _get_delivery(webhook_api, body["id"])
     assert clone.status == "pending"
     assert clone.attempts == 0
     assert clone.next_attempt_at is not None
+    assert abs((clone.next_attempt_at - utcnow()).total_seconds()) < 60
     assert clone.payload == before.payload
     assert clone.event_type == before.event_type
     assert clone.last_response_code is None and clone.last_error is None
@@ -324,7 +392,7 @@ async def test_redeliver_terminal_clones_and_preserves_original(webhook_api):
     listed = await webhook_api.client.get(_deliveries_url(endpoint_id))
     assert listed.json()["items"][0]["id"] == body["id"]
 
-    # 审计：动作正确、含组织/端点/新旧 id、无 payload/secret。
+    # 审计：动作正确、仅含组织/端点/新旧 id/事件，无 payload/secret/目标 URL。
     redeliver_calls = [
         call
         for call in webhook_api.audit.await_args_list
@@ -335,11 +403,19 @@ async def test_redeliver_terminal_clones_and_preserves_original(webhook_api):
     assert call.kwargs["target_type"] == "outbound_webhook"
     assert call.kwargs["target_id"] == str(endpoint_id)
     detail = json.loads(call.kwargs["detail"])
+    assert set(detail) == {
+        "organization_id",
+        "endpoint_id",
+        "delivery_id",
+        "new_delivery_id",
+        "event_type",
+    }
     assert detail["organization_id"] == 1
     assert detail["endpoint_id"] == endpoint_id
     assert detail["delivery_id"] == original_id
     assert detail["new_delivery_id"] == body["id"]
     assert PAYLOAD_SENTINEL not in call.kwargs["detail"]
+    assert "audit-url-marker-42" not in call.kwargs["detail"]
     assert secret not in call.kwargs["detail"]
 
 
@@ -388,6 +464,43 @@ async def test_redeliver_status_matrix(webhook_api):
     )
     assert mismatch.status_code == 404
     assert await _count_deliveries(webhook_api, endpoint_id) == before_count
+
+
+# ── 重发权限：仅 VIEW_ORGANIZATION 的组织管理员必须被拒（需 UPDATE）──
+@pytest.mark.asyncio
+async def test_redeliver_requires_update_not_view_only(webhook_api):
+    _as(webhook_api, 10, 1)
+    endpoint_id = (await _create_endpoint(webhook_api))["id"]
+    terminal_id = await _seed_delivery(webhook_api, endpoint_id, status="terminal")
+
+    # user12 是组织 1 的 OrgAdmin；剥掉 UPDATE_ORGANIZATION，只保留 VIEW。
+    async with webhook_api.factory() as db:
+        role = (
+            await db.execute(select(Role).where(Role.name == ORG_ADMIN_ROLE_NAME))
+        ).scalar_one()
+        update_perm = (
+            await db.execute(
+                select(Permission).where(
+                    Permission.name == PermissionType.UPDATE_ORGANIZATION.value
+                )
+            )
+        ).scalar_one()
+        await db.execute(
+            delete(role_permission_association).where(
+                role_permission_association.c.role_id == role.id,
+                role_permission_association.c.permission_id == update_perm.id,
+            )
+        )
+        await db.commit()
+
+    _as(webhook_api, 12, 1)
+    # VIEW 仍在：列表 200。
+    assert (await webhook_api.client.get(_deliveries_url(endpoint_id))).status_code == 200
+    # 重发需要 UPDATE：403，且不得新建投递、原记录不变。
+    response = await webhook_api.client.post(_redeliver_url(endpoint_id, terminal_id))
+    assert response.status_code == 403
+    assert (await _get_delivery(webhook_api, terminal_id)).status == "terminal"
+    assert await _count_deliveries(webhook_api, endpoint_id) == 1
 
 
 # ── 跨组织投递 404（即使组织管理员）──────────────────────────────────
