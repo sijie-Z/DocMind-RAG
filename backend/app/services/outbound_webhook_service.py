@@ -77,6 +77,18 @@ MAX_PAYLOAD_BYTES = 4096
 MAX_RESPONSE_BYTES = 1024
 MAX_LAST_ERROR_LENGTH = 500
 
+# ── 投递历史 / 手动重发（批次四十二）────────────────────────────────
+DEFAULT_DELIVERY_LIST_LIMIT = 20
+MAX_DELIVERY_LIST_LIMIT = 50
+# 仅失败（自动重试中）与已终止（不再自动重试）允许手动补发；pending 尚未
+# 投递、succeeded 已成功，重发会造成无意义重复。
+REDELIVERABLE_DELIVERY_STATUSES = frozenset(
+    {
+        OutboundWebhookDeliveryStatus.FAILED,
+        OutboundWebhookDeliveryStatus.TERMINAL,
+    }
+)
+
 CONNECT_TIMEOUT_SECONDS = 5.0
 TOTAL_TIMEOUT_SECONDS = 10.0
 RETRY_BACKOFF_SECONDS = (60, 300, 1800)  # 1m / 5m / 30m（attempts=1/2/3）
@@ -114,6 +126,10 @@ class OutboundWebhookValidationError(OutboundWebhookError):
 
 class OutboundWebhookNotFoundError(OutboundWebhookError):
     """端点不存在或不属于该组织（API 映射 404，不泄露跨组织存在性）。"""
+
+
+class OutboundWebhookConflictError(OutboundWebhookError):
+    """投递状态不允许该操作（API 映射 409，如重发非失败投递）。"""
 
 
 # ── URL 解析与 SSRF 校验 ─────────────────────────────────────────────
@@ -627,6 +643,112 @@ async def latest_delivery_map(
     for endpoint_id, status, created_at in rows.all():
         latest.setdefault(int(endpoint_id), (str(status), created_at))
     return latest
+
+
+# ── 投递历史 / 手动重发（批次四十二）────────────────────────────────
+def clamp_delivery_list_limit(limit: int | None) -> int:
+    """列表条数 clamp 到 [1, 50]（默认 20）；非整数由 API 层拒绝。"""
+    if limit is None:
+        return DEFAULT_DELIVERY_LIST_LIMIT
+    value = int(limit)
+    return max(1, min(value, MAX_DELIVERY_LIST_LIMIT))
+
+
+def safe_delivery_error(value: Any) -> str | None:
+    """响应层二次收口：去控制字符并限长，绝不放任意 DB 原文。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    cleaned = "".join(ch for ch in text if ord(ch) >= 0x20).strip()
+    return cleaned[:MAX_LAST_ERROR_LENGTH] or None
+
+
+def delivery_completed_at(delivery: OutboundWebhookDelivery) -> datetime | None:
+    """终态投递的完成时间；非终态（pending/failed）没有完成时间。"""
+    if delivery.status in (
+        OutboundWebhookDeliveryStatus.SUCCEEDED,
+        OutboundWebhookDeliveryStatus.TERMINAL,
+    ):
+        return delivery.updated_at
+    return None
+
+
+async def list_deliveries(
+    db: AsyncSession,
+    org_id: int,
+    endpoint_id: int,
+    *,
+    limit: int | None = None,
+    status: str | None = None,
+) -> list[OutboundWebhookDelivery]:
+    """端点最近投递（created_at desc，同秒按 id desc），组织隔离。
+
+    只返回对外安全摘要所需的行；payload/secret/URL 不在响应模型里，绝不
+    序列化。 ``status`` 为闭集过滤，未知值按 422 拒绝。
+    """
+    endpoint = await get_endpoint_or_404(db, org_id, endpoint_id)
+    if status is not None and status not in OutboundWebhookDeliveryStatus.ALL:
+        raise OutboundWebhookValidationError("invalid_status", "不支持的投递状态")
+    statement = select(OutboundWebhookDelivery).where(
+        OutboundWebhookDelivery.endpoint_id == endpoint.id,
+        OutboundWebhookDelivery.org_id == org_id,
+    )
+    if status is not None:
+        statement = statement.where(OutboundWebhookDelivery.status == status)
+    rows = await db.execute(
+        statement.order_by(
+            OutboundWebhookDelivery.created_at.desc(),
+            OutboundWebhookDelivery.id.desc(),
+        ).limit(clamp_delivery_list_limit(limit))
+    )
+    return list(rows.scalars().all())
+
+
+async def redeliver_delivery(
+    db: AsyncSession,
+    org_id: int,
+    endpoint_id: int,
+    delivery_id: int,
+    *,
+    now: datetime | None = None,
+) -> OutboundWebhookDelivery:
+    """把失败/终止投递的事件克隆成一条新的 pending 投递。
+
+    原投递行是审计事实，保持**完全不变**（status/attempts/错误/时间戳都不
+    写回）；新行 attempts=0、next_attempt_at=now，由 worker 按正常路径发送。
+    只复制已存储的有界 payload 文本与 event_type，不重新构造事件。
+    """
+    endpoint = await get_endpoint_or_404(db, org_id, endpoint_id)
+    delivery = (
+        await db.execute(
+            select(OutboundWebhookDelivery).where(
+                OutboundWebhookDelivery.id == delivery_id,
+                OutboundWebhookDelivery.endpoint_id == endpoint.id,
+                OutboundWebhookDelivery.org_id == org_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if delivery is None:
+        raise OutboundWebhookNotFoundError("delivery_not_found", "投递记录不存在")
+    if delivery.status not in REDELIVERABLE_DELIVERY_STATUSES:
+        raise OutboundWebhookConflictError(
+            "delivery_not_redeliverable", "仅失败或已终止的投递可以重新发送"
+        )
+    clone = OutboundWebhookDelivery(
+        endpoint_id=delivery.endpoint_id,
+        org_id=delivery.org_id,
+        event_type=delivery.event_type,
+        payload=delivery.payload,
+        status=OutboundWebhookDeliveryStatus.PENDING,
+        attempts=0,
+        next_attempt_at=now or utcnow(),
+        last_response_code=None,
+        last_error=None,
+    )
+    db.add(clone)
+    await db.commit()
+    await db.refresh(clone)
+    return clone
 
 
 async def test_endpoint_delivery(
