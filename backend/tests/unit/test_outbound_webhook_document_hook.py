@@ -173,9 +173,7 @@ async def test_process_success_path_never_enqueues(monkeypatch):
 
     async def fake_parse(_file_path, _organization_id, parse_profile=None):
         return {
-            "chunks": [
-                {"chunk_text": "hi", "chunk_index": 0, "chunk_length": 2, "metadata": {}}
-            ]
+            "chunks": [{"chunk_text": "hi", "chunk_index": 0, "chunk_length": 2, "metadata": {}}]
         }
 
     async def fake_embeddings(texts):
