@@ -270,7 +270,7 @@ describe('ConnectorHealthCard · 空/错误/截断/跳转', () => {
   })
 
   it('orgId 为空时不发请求', async () => {
-    const wrapper = mountCard(null)
+    mountCard(null)
     await flushPromises()
     expect(mockedOverview).not.toHaveBeenCalled()
   })

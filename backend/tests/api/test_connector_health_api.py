@@ -208,7 +208,8 @@ async def _seed_health_data(api) -> None:
                     last_status=SOURCE_FAILED,
                     last_error="boom: " + "x" * 300,
                     last_synced_at=now - timedelta(hours=2),
-                    next_sync_at=now + timedelta(minutes=30),
+                    # 已过期未跑也应计入 due_soon（<= now+1h 含过去）。
+                    next_sync_at=now - timedelta(minutes=5),
                 ),
                 _source(
                     "src-partial",
