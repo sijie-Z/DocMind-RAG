@@ -1564,7 +1564,6 @@ export default {
     },
     connectorHealth: 'Santé des connecteurs',
     connectorHealthDesc: 'Sources en échec, éléments en erreur et synchronisations à venir',
-    connectorViewSources: 'Voir les sources de données',
     connectorFailing: 'Sources en échec',
     connectorErrorItems: 'Éléments en erreur',
     connectorRunning: 'En cours',

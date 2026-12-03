@@ -1548,7 +1548,6 @@ export default {
     },
     connectorHealth: 'Connector health',
     connectorHealthDesc: 'Failing sources, error items and syncs due soon',
-    connectorViewSources: 'View data sources',
     connectorFailing: 'Failing sources',
     connectorErrorItems: 'Error items',
     connectorRunning: 'Running',

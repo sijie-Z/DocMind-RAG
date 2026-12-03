@@ -1554,7 +1554,6 @@ export default {
     },
     connectorHealth: '连接器健康',
     connectorHealthDesc: '失败源、错误项与即将同步的数据源概览',
-    connectorViewSources: '查看数据源',
     connectorFailing: '失败源',
     connectorErrorItems: '错误项',
     connectorRunning: '运行中',

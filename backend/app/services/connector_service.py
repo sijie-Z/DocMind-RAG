@@ -737,9 +737,7 @@ class ConnectorService:
             await db.execute(
                 select(
                     func.count(per_source.c.id),
-                    func.coalesce(
-                        func.sum(case((per_source.c.enabled.is_(True), 1), else_=0)), 0
-                    ),
+                    func.coalesce(func.sum(case((per_source.c.enabled.is_(True), 1), else_=0)), 0),
                     func.coalesce(func.sum(case((failing, 1), else_=0)), 0),
                     func.coalesce(func.sum(per_source.c.error_count), 0),
                     func.coalesce(

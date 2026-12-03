@@ -1556,7 +1556,6 @@ export default {
     },
     connectorHealth: 'コネクタのヘルス',
     connectorHealthDesc: '失敗ソース、エラー項目、まもなく同期されるデータソースの概要',
-    connectorViewSources: 'データソースを表示',
     connectorFailing: '失敗ソース',
     connectorErrorItems: 'エラー項目',
     connectorRunning: '実行中',

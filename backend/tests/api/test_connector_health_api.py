@@ -502,7 +502,11 @@ async def test_overview_uses_two_selects_regardless_of_source_count(api):
             ]
         )
         db.add_all(
-            [_item(f"n1-{idx}", j, ITEM_ERROR if j % 3 == 0 else ITEM_ACTIVE) for idx in range(40) for j in range(5)]
+            [
+                _item(f"n1-{idx}", j, ITEM_ERROR if j % 3 == 0 else ITEM_ACTIVE)
+                for idx in range(40)
+                for j in range(5)
+            ]
         )
         await db.commit()
 
