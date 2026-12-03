@@ -27,6 +27,7 @@ from app.core.security import (
 )
 from app.exceptions import (
     AuthorizationError,
+    ConflictError,
     NotFoundError,
     ServiceUnavailableError,
     UnprocessableEntityError,
@@ -37,8 +38,11 @@ from app.models.user import User
 from app.schemas.outbound_webhook import (
     OutboundWebhookCreate,
     OutboundWebhookCreated,
+    OutboundWebhookDeliveryItem,
+    OutboundWebhookDeliveryList,
     OutboundWebhookItem,
     OutboundWebhookList,
+    OutboundWebhookRedeliverResult,
     OutboundWebhookRotated,
     OutboundWebhookTestResult,
     OutboundWebhookUpdate,
@@ -54,6 +58,7 @@ OUTBOUND_WEBHOOK_UPDATE_ACTION = "outbound_webhook_update"
 OUTBOUND_WEBHOOK_DELETE_ACTION = "outbound_webhook_delete"
 OUTBOUND_WEBHOOK_ROTATE_ACTION = "outbound_webhook_rotate_secret"
 OUTBOUND_WEBHOOK_TEST_ACTION = "outbound_webhook_test"
+OUTBOUND_WEBHOOK_REDELIVER_ACTION = "outbound_webhook_redeliver"
 
 # ── 出站 Webhook（批次四十）───────────────────────────────────────────
 # 路径：/api/v1/organizations/{organization_id}/outbound-webhooks[/{id}]
@@ -135,7 +140,24 @@ def _outbound_item(
 def _raise_outbound_error(exc: outbound.OutboundWebhookError) -> None:
     if isinstance(exc, outbound.OutboundWebhookNotFoundError):
         raise NotFoundError("出站 Webhook 不存在") from exc
+    if isinstance(exc, outbound.OutboundWebhookConflictError):
+        raise ConflictError(str(exc), detail=exc.code) from exc
     raise UnprocessableEntityError("出站 Webhook 配置非法", detail=exc.code) from exc
+
+
+def _delivery_item(delivery) -> OutboundWebhookDeliveryItem:
+    """投递行 → 安全摘要（payload/secret/URL 不在响应模型内）。"""
+    return OutboundWebhookDeliveryItem(
+        id=delivery.id,
+        event_type=delivery.event_type,
+        status=delivery.status,
+        attempts=int(delivery.attempts or 0),
+        last_response_code=delivery.last_response_code,
+        last_error=outbound.safe_delivery_error(delivery.last_error),
+        created_at=delivery.created_at,
+        next_attempt_at=delivery.next_attempt_at,
+        completed_at=outbound.delivery_completed_at(delivery),
+    )
 
 
 router = APIRouter(dependencies=[Depends(_require_outbound_webhooks_enabled_dep)])
@@ -384,3 +406,71 @@ async def test_outbound_webhook(
         latency_ms=outcome.latency_ms,
         error=outcome.error,
     )
+
+
+@router.get(
+    "/outbound-webhooks/{endpoint_id}/deliveries",
+    response_model=OutboundWebhookDeliveryList,
+    summary="列出端点最近投递（管理员；不含 payload/secret/URL）",
+)
+async def list_outbound_webhook_deliveries(
+    organization_id: int,
+    endpoint_id: int,
+    limit: int = outbound.DEFAULT_DELIVERY_LIST_LIMIT,
+    status: str | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_outbound_admin(
+        db, current_user, organization_id, permission=PermissionType.VIEW_ORGANIZATION
+    )
+    try:
+        deliveries = await outbound.list_deliveries(
+            db, organization_id, endpoint_id, limit=limit, status=status
+        )
+    except outbound.OutboundWebhookError as exc:
+        _raise_outbound_error(exc)
+    return OutboundWebhookDeliveryList(items=[_delivery_item(delivery) for delivery in deliveries])
+
+
+@router.post(
+    "/outbound-webhooks/{endpoint_id}/deliveries/{delivery_id}/redeliver",
+    response_model=OutboundWebhookRedeliverResult,
+    summary="手动重发失败/终止投递（管理员，审计；原记录不变）",
+)
+async def redeliver_outbound_webhook_delivery(
+    organization_id: int,
+    endpoint_id: int,
+    delivery_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_outbound_admin(
+        db, current_user, organization_id, permission=PermissionType.UPDATE_ORGANIZATION
+    )
+    try:
+        clone = await outbound.redeliver_delivery(
+            db, organization_id, endpoint_id, delivery_id
+        )
+    except outbound.OutboundWebhookError as exc:
+        _raise_outbound_error(exc)
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=OUTBOUND_WEBHOOK_REDELIVER_ACTION,
+        target_type=OUTBOUND_WEBHOOK_AUDIT_TARGET,
+        target_id=str(endpoint_id),
+        detail=json.dumps(
+            {
+                "organization_id": organization_id,
+                "endpoint_id": endpoint_id,
+                "delivery_id": delivery_id,
+                "new_delivery_id": clone.id,
+                "event_type": clone.event_type,
+            },
+            ensure_ascii=False,
+        ),
+        request=request,
+        db=db,
+    )
+    return OutboundWebhookRedeliverResult(id=clone.id, status=clone.status)

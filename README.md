@@ -295,6 +295,16 @@ secret 32 字节、只在创建/轮换响应返回一次，落库为 Fernet 密�
 终止；禁用的端点不投递。`OUTBOUND_WEBHOOKS_ENABLED` 默认关闭（关闭时管理 API
 404、poll 不启动）。
 
+**投递历史与手动补发（批次四十二）**：组织管理员可在端点行展开「投递记录」，
+查看最近投递的时间、事件、状态、尝试次数、响应码与脱敏错误摘要。
+`GET /organizations/{org}/outbound-webhooks/{endpoint_id}/deliveries` 默认返回
+20 条（上限 50，支持 `status` 闭集过滤），按 `created_at` 倒序；响应绝不含
+payload、secret 或目标 URL。对 `failed`/`terminal` 的投递可调用
+`POST .../deliveries/{delivery_id}/redeliver`：克隆原事件 payload 新建一条
+`pending`（attempts=0、立即到点），**原记录保持不变**（审计事实）；`pending`/
+`succeeded` 返回 409。终态投递默认保留 30 天
+（`OUTBOUND_WEBHOOK_RETENTION_DAYS`，worker 每轮有界清理至多 100 行）。
+
 **连接器测试边界**：URL/Sitemap/GitHub/Notion/S3 连接器的自动化测试用 fake
 uploader/processor、fake 响应与注入客户端、SQLite/MySQL 行验证同步链路。CI 的
 integration job 自批次三十三起提供**真实 MinIO 与 Kafka 服务**：MinIO 存储

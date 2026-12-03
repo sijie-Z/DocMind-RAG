@@ -74,8 +74,9 @@
               </tr>
             </thead>
             <tbody>
-              <tr v-for="endpoint in endpoints" :key="endpoint.id" data-testid="outbound-row">
-                <td class="whitespace-nowrap">{{ endpoint.name }}</td>
+              <template v-for="endpoint in endpoints" :key="endpoint.id">
+                <tr data-testid="outbound-row">
+                  <td class="whitespace-nowrap">{{ endpoint.name }}</td>
                 <td class="max-w-72 break-all text-xs">{{ endpoint.url }}</td>
                 <td>
                   <n-tag
@@ -118,6 +119,17 @@
                 </td>
                 <td>
                   <div class="flex flex-wrap items-center gap-1">
+                    <n-button
+                      size="small"
+                      data-testid="outbound-deliveries-toggle"
+                      @click="toggleDeliveries(endpoint)"
+                    >
+                      {{
+                        expandedEndpointId === endpoint.id
+                          ? t('outboundWebhooks.deliveriesHide')
+                          : t('outboundWebhooks.deliveries')
+                      }}
+                    </n-button>
                     <n-button
                       size="small"
                       :loading="testingId === endpoint.id"
@@ -198,6 +210,104 @@
                   </div>
                 </td>
               </tr>
+                <tr
+                  v-if="expandedEndpointId === endpoint.id"
+                  data-testid="outbound-deliveries-panel"
+                >
+                  <td colspan="6" class="bg-slate-50 dark:bg-slate-900/40">
+                    <div class="p-2">
+                      <div class="mb-2 text-xs font-medium">
+                        {{ t('outboundWebhooks.deliveriesTitle') }}
+                      </div>
+                      <n-alert
+                        v-if="deliveriesError"
+                        type="error"
+                        :show-icon="true"
+                        data-testid="outbound-deliveries-error"
+                      >
+                        <div class="flex items-center justify-between gap-4">
+                          <span>{{ deliveriesError }}</span>
+                          <n-button
+                            size="small"
+                            data-testid="outbound-deliveries-retry"
+                            @click="loadDeliveries(endpoint.id)"
+                          >
+                            {{ t('common.retry') }}
+                          </n-button>
+                        </div>
+                      </n-alert>
+                      <n-spin v-else :show="deliveriesLoading">
+                        <n-empty
+                          v-if="!deliveriesLoading && deliveries.length === 0"
+                          :description="t('outboundWebhooks.deliveriesEmpty')"
+                          data-testid="outbound-deliveries-empty"
+                        />
+                        <n-table
+                          v-else
+                          :bordered="false"
+                          :single-line="false"
+                          data-testid="outbound-deliveries-table"
+                        >
+                          <thead>
+                            <tr>
+                              <th>{{ t('outboundWebhooks.deliveryColumns.time') }}</th>
+                              <th>{{ t('outboundWebhooks.deliveryColumns.event') }}</th>
+                              <th>{{ t('outboundWebhooks.deliveryColumns.status') }}</th>
+                              <th>{{ t('outboundWebhooks.deliveryColumns.attempts') }}</th>
+                              <th>{{ t('outboundWebhooks.deliveryColumns.response') }}</th>
+                              <th>{{ t('outboundWebhooks.deliveryColumns.error') }}</th>
+                              <th>{{ t('outboundWebhooks.deliveryColumns.actions') }}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr
+                              v-for="delivery in deliveries"
+                              :key="delivery.id"
+                              data-testid="outbound-delivery-row"
+                            >
+                              <td class="whitespace-nowrap text-xs">
+                                {{ formatDateTime(delivery.created_at, locale) }}
+                              </td>
+                              <td class="text-xs">{{ eventLabel(delivery.event_type) }}</td>
+                              <td>
+                                <n-tag
+                                  size="small"
+                                  :bordered="false"
+                                  :type="deliveryTagType(delivery.status)"
+                                >
+                                  {{ statusLabel(delivery.status) }}
+                                </n-tag>
+                              </td>
+                              <td class="text-xs">{{ delivery.attempts }}</td>
+                              <td class="text-xs">{{ delivery.last_response_code ?? '—' }}</td>
+                              <td class="max-w-56 text-xs">
+                                <n-tooltip v-if="delivery.last_error" trigger="hover">
+                                  <template #trigger>
+                                    <span class="cursor-help">{{ delivery.last_error }}</span>
+                                  </template>
+                                  {{ delivery.last_error }}
+                                </n-tooltip>
+                                <span v-else class="text-slate-400">—</span>
+                              </td>
+                              <td>
+                                <n-button
+                                  size="small"
+                                  :disabled="!isRedeliverable(delivery.status)"
+                                  :loading="redeliveringId === delivery.id"
+                                  data-testid="outbound-redeliver"
+                                  @click="redeliverDelivery(delivery)"
+                                >
+                                  {{ t('outboundWebhooks.redeliver') }}
+                                </n-button>
+                              </td>
+                            </tr>
+                          </tbody>
+                        </n-table>
+                      </n-spin>
+                    </div>
+                  </td>
+                </tr>
+              </template>
             </tbody>
           </n-table>
 
@@ -270,23 +380,26 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { NAlert, NButton, NCard, NDivider, NEmpty, NForm, NFormItem, NInput, NSelect, NSpin, NSwitch, NTable, NTag } from 'naive-ui'
-import { copyToClipboard } from '@/utils/format'
+import { NAlert, NButton, NCard, NDivider, NEmpty, NForm, NFormItem, NInput, NSelect, NSpin, NSwitch, NTable, NTag, NTooltip } from 'naive-ui'
+import { copyToClipboard, formatDateTime } from '@/utils/format'
 import { getErrorMessage } from '@/utils/apiError'
 import { useDedupedMessage } from '@/utils/message'
 import { useUserStore } from '@/stores/user'
 import {
   createOutboundWebhook,
   deleteOutboundWebhook,
+  listOutboundWebhookDeliveries,
   listOutboundWebhooks,
+  redeliverOutboundWebhookDelivery,
   rotateOutboundWebhookSecret,
   testOutboundWebhook,
   updateOutboundWebhook,
+  type OutboundWebhookDelivery,
   type OutboundWebhookEndpoint,
   type OutboundWebhookTestResult,
 } from '@/api/outboundWebhook'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const message = useDedupedMessage()
 const userStore = useUserStore()
 const orgId = userStore.currentOrgId
@@ -301,6 +414,11 @@ const testingId = ref<number | null>(null)
 const confirmingId = ref<number | null>(null)
 const newSecret = ref('')
 const testResults = reactive<Record<number, OutboundWebhookTestResult>>({})
+const expandedEndpointId = ref<number | null>(null)
+const deliveries = ref<OutboundWebhookDelivery[]>([])
+const deliveriesLoading = ref(false)
+const deliveriesError = ref('')
+const redeliveringId = ref<number | null>(null)
 
 const form = reactive({
   name: '',
@@ -329,6 +447,59 @@ function deliveryTagType(status: string): 'success' | 'error' | 'warning' | 'def
   if (status === 'terminal') return 'error'
   if (status === 'failed') return 'warning'
   return 'default'
+}
+
+/** 只有失败/已终止的投递可以手动补发；pending/processing 一律禁用。 */
+function isRedeliverable(status: string): boolean {
+  return status === 'failed' || status === 'terminal'
+}
+
+async function toggleDeliveries(endpoint: OutboundWebhookEndpoint) {
+  if (expandedEndpointId.value === endpoint.id) {
+    expandedEndpointId.value = null
+    return
+  }
+  expandedEndpointId.value = endpoint.id
+  deliveries.value = []
+  deliveriesError.value = ''
+  await loadDeliveries(endpoint.id)
+}
+
+async function loadDeliveries(endpointId: number) {
+  if (!orgId) return
+  deliveriesLoading.value = true
+  deliveriesError.value = ''
+  try {
+    const response = await listOutboundWebhookDeliveries(orgId, endpointId, { limit: 20 })
+    // 切换端点后旧响应不得覆盖新端点的列表。
+    if (expandedEndpointId.value !== endpointId) return
+    deliveries.value = response.data.items
+  } catch (error) {
+    if (expandedEndpointId.value !== endpointId) return
+    deliveriesError.value = getErrorMessage(
+      error,
+      t('outboundWebhooks.deliveriesLoadFailed')
+    )
+    deliveries.value = []
+  } finally {
+    if (expandedEndpointId.value === endpointId) deliveriesLoading.value = false
+  }
+}
+
+async function redeliverDelivery(delivery: OutboundWebhookDelivery) {
+  if (!orgId || expandedEndpointId.value === null) return
+  if (!isRedeliverable(delivery.status) || redeliveringId.value !== null) return
+  const endpointId = expandedEndpointId.value
+  redeliveringId.value = delivery.id
+  try {
+    await redeliverOutboundWebhookDelivery(orgId, endpointId, delivery.id)
+    message.success(t('outboundWebhooks.redelivered'))
+    await Promise.all([loadDeliveries(endpointId), load()])
+  } catch (error) {
+    message.error(getErrorMessage(error, t('outboundWebhooks.redeliverFailed')))
+  } finally {
+    redeliveringId.value = null
+  }
 }
 
 async function load() {

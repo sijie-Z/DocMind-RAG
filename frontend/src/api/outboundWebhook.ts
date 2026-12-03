@@ -47,6 +47,29 @@ export interface OutboundWebhookCreatePayload {
   enabled?: boolean
 }
 
+/** 投递历史安全摘要（不含 payload/secret/目标 URL）。 */
+export interface OutboundWebhookDelivery {
+  id: number
+  event_type: string
+  status: string
+  attempts: number
+  last_response_code: number | null
+  last_error: string | null
+  created_at: string
+  next_attempt_at: string | null
+  completed_at: string | null
+}
+
+export interface OutboundWebhookDeliveryList {
+  items: OutboundWebhookDelivery[]
+}
+
+/** 手动重发结果：新建投递的 id/status（原记录保持不变）。 */
+export interface OutboundWebhookRedelivered {
+  id: number
+  status: string
+}
+
 const SILENT = { headers: { 'X-Silent-Error': '1' } }
 
 export function listOutboundWebhooks(
@@ -105,6 +128,29 @@ export function testOutboundWebhook(
 ): Promise<AxiosResponse<OutboundWebhookTestResult>> {
   return request.post(
     `/organizations/${organizationId}/outbound-webhooks/${endpointId}/test`,
+    null,
+    SILENT
+  )
+}
+
+export function listOutboundWebhookDeliveries(
+  organizationId: number,
+  endpointId: number,
+  params: { limit?: number; status?: string } = {}
+): Promise<AxiosResponse<OutboundWebhookDeliveryList>> {
+  return request.get(
+    `/organizations/${organizationId}/outbound-webhooks/${endpointId}/deliveries`,
+    { params, ...SILENT }
+  )
+}
+
+export function redeliverOutboundWebhookDelivery(
+  organizationId: number,
+  endpointId: number,
+  deliveryId: number
+): Promise<AxiosResponse<OutboundWebhookRedelivered>> {
+  return request.post(
+    `/organizations/${organizationId}/outbound-webhooks/${endpointId}/deliveries/${deliveryId}/redeliver`,
     null,
     SILENT
   )
