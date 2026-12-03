@@ -16,6 +16,11 @@ from app.models.notification import Notification
 from app.models.org_skill import OrgSkill, OrgSkillVersion
 from app.models.organization import Organization, user_organization
 from app.models.organization_settings import OrganizationSettings
+from app.models.outbound_webhook import (
+    OutboundWebhookDelivery,
+    OutboundWebhookDeliveryStatus,
+    OutboundWebhookEndpoint,
+)
 from app.models.prompt import PromptTemplate
 from app.models.prompt_version import PromptTemplateVersion
 from app.models.public_kb import DocumentPublication, KbPublication
@@ -80,6 +85,9 @@ __all__ = [
     "OrgSkillVersion",
     "Organization",
     "OrganizationSettings",
+    "OutboundWebhookEndpoint",
+    "OutboundWebhookDelivery",
+    "OutboundWebhookDeliveryStatus",
     "OrganizationSsoConfig",
     "OrganizationSsoDomain",
     "UserSsoIdentity",

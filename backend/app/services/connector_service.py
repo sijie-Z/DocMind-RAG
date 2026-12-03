@@ -131,6 +131,7 @@ from app.services.connector_s3 import (
 )
 from app.services.connector_sitemap import discover_sitemap
 from app.services.knowledge_base_service import knowledge_base_service
+from app.services.outbound_webhook_service import enqueue_connector_sync_failure
 from app.services.scheduler.schedule import as_naive_utc
 from app.services.webhook_service import (
     WebhookEncryptionError,
@@ -1667,6 +1668,21 @@ class ConnectorService:
                 )
             except Exception:
                 logger.exception("[CONNECTOR] 同步失败告警异常 source=%s", source_id)
+            # 批次四十：出站 webhook 是**独立通知通道**——告警之后入队，即使
+            # 站内告警因无收件人/冷却被去重也照常投递；告警异常不阻断入队，
+            # 入队异常只记日志，绝不影响告警/同步结果。只写 DB，不联网。
+            try:
+                await enqueue_connector_sync_failure(
+                    source_id,
+                    run_id=run_id,
+                    error_code=alert_error_code,
+                    session_factory=AsyncSessionLocal,
+                )
+            except Exception:
+                logger.exception(
+                    "[CONNECTOR] 出站 webhook 入队异常 source=%s（不影响告警/同步）",
+                    source_id,
+                )
 
     async def _prune_sync_runs(self, source_id: str, *, keep_run_id: int | None) -> None:
         """只保留该源最近 N 条运行记录（按 id 列表删除，SQLite/MySQL 通用）。

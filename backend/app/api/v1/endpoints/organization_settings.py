@@ -19,6 +19,7 @@ from sqlalchemy import desc, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.endpoints.outbound_webhooks import router as outbound_webhooks_router
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import (
@@ -742,3 +743,6 @@ async def update_scim_settings(
 
 
 organization_settings_router.include_router(scim_settings_router, prefix="/{organization_id}/scim")
+
+
+organization_settings_router.include_router(outbound_webhooks_router, prefix="/{organization_id}")

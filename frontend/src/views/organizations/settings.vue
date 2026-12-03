@@ -101,6 +101,9 @@
           <!-- 批次十九：企业 SSO（OIDC）配置；secret 写-only。 -->
           <SsoSettingsPanel />
 
+          <!-- 批次四十：出站 Webhook（连接器同步失败通知）；secret 只显示一次。 -->
+          <OutboundWebhookSection />
+
           <n-card :title="t('orgSettings.effectiveTitle')" class="mb-6" :bordered="false">
             <n-table :bordered="false" :single-line="false">
               <thead>
@@ -188,6 +191,7 @@ import type {
 import { providerLabelKey } from '@/utils/providerLabels'
 import { formatDateTime } from '@/utils/format'
 import PublicKbPanel from '@/components/knowledge/PublicKbPanel.vue'
+import OutboundWebhookSection from '@/components/organization/OutboundWebhookSection.vue'
 import SsoSettingsPanel from '@/components/organization/SsoSettingsPanel.vue'
 
 const { t, locale } = useI18n()

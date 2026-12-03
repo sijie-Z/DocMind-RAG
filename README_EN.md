@@ -224,9 +224,9 @@ DocMind/
 │   │   ├── rag/                     # retriever / reranker / pipeline / cache
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # main router (38 modules registered)
-│   │   │   └── endpoints/           # Endpoint implementations (37 files)
-│   │   ├── services/                # business services (61 services)
-│   │   ├── models/                  # ORM models (32 model files)
+│   │   │   └── endpoints/           # Endpoint implementations (38 files)
+│   │   ├── services/                # business services (62 services)
+│   │   ├── models/                  # ORM models (33 model files)
 │   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
 │   ├── tests/                       # backend tests (unit + API + integration)
@@ -284,6 +284,20 @@ DocMind/
 | User Settings | `/user` | Personal UI preferences |
 | Webhooks | `/webhooks` | Inbound webhook rule management, HMAC-verified delivery, outbox processing (issue #478) |
 | Demo Data | `/demo` | Seed demo documents & data |
+
+**Outbound webhooks (batch 40)**: organization admins can register
+`connector.sync_failed` endpoints; a terminal connector sync failure enqueues an
+asynchronous signed delivery. Headers are `X-DocMind-Timestamp` and
+`X-DocMind-Signature: sha256=<hex(HMAC-SHA256(secret, timestamp + "." + body))>`.
+The 32-byte secret is returned only once on create/rotate and stored as Fernet
+ciphertext under `WEBHOOK_ENCRYPTION_KEY`. URLs use the same SSRF protections as
+connectors (http/https only, no userinfo, DNS answers must be public unless
+`OUTBOUND_WEBHOOK_ALLOW_PRIVATE=true`, connection pinned to the validated IP, no
+redirects, TLS verification, 5s connect / 10s total, response bounded to 1 KiB).
+A background worker delivers: 2xx succeeds; 429/5xx/network errors retry after
+1m/5m and terminate after 3 attempts; other 4xx/3xx terminate immediately;
+disabled endpoints are never delivered. `OUTBOUND_WEBHOOKS_ENABLED` defaults to
+false (management API 404 and the poll loop stays off).
 
 **Connector test boundary**: URL/sitemap/GitHub/Notion/S3 connector automation
 validates the sync path with a fake uploader/processor, fake responses, injected

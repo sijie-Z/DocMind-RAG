@@ -42,6 +42,7 @@ from app.core.database import close_db, init_db
 from app.core.elasticsearch import es_client, init_elasticsearch
 from app.core.kafka_client import kafka_producer
 from app.core.middleware import (
+    OutboundWebhookGateMiddleware,
     PerformanceASGIMiddleware,
     PublicKbSecurityHeadersMiddleware,
     RateLimitASGIMiddleware,
@@ -677,6 +678,25 @@ def build_lifespan(deps: LifespanDeps):
             else:
                 logger.info("WEBHOOKS_ENABLED=false，Webhook outbox poll 不启动")
 
+            # 批次四十：组织出站 Webhook 投递 poll 循环（OUTBOUND_WEBHOOKS_ENABLED
+            # 门控，默认关）。web/worker 入口都启动；多实例靠 FOR UPDATE SKIP
+            # LOCKED + attempts fencing 互斥，不会重复写回。入队由连接器同步失败
+            # 旁路触发，本循环只负责领取与发送，绝不阻塞同步链路。
+            outbound_webhook_task: asyncio.Task | None = None
+            if settings.OUTBOUND_WEBHOOKS_ENABLED and get_active_entrypoint() in ("web", "worker"):
+                from app.services.outbound_webhook_service import outbound_webhook_service
+
+                outbound_webhook_task = asyncio.create_task(outbound_webhook_service.poll_loop())
+                logger.info(
+                    "出站 Webhook 投递 poll 已启动（entrypoint=%s, interval=%ss）",
+                    get_active_entrypoint(),
+                    settings.OUTBOUND_WEBHOOK_POLL_SECONDS,
+                )
+            else:
+                logger.info(
+                    "OUTBOUND_WEBHOOKS_ENABLED=false 或入口不适用，出站 Webhook poll 不启动"
+                )
+
             logger.info("所有服务初始化完成")
 
             # issue #477：持久终端回收循环（web 入口；worker 不跑）。
@@ -753,6 +773,15 @@ def build_lifespan(deps: LifespanDeps):
                 logger.info("Webhook outbox poll 已取消")
         except Exception as e:
             logger.warning(f"取消 Webhook outbox poll 失败: {e}")
+
+        # 取消出站 Webhook 投递 poll（在途发送随事件循环终止；领取时已把
+        # next_attempt_at 推到 60s 租约到期后，下一轮可重新领取）
+        try:
+            if outbound_webhook_task:
+                outbound_webhook_task.cancel()
+                logger.info("出站 Webhook 投递 poll 已取消")
+        except Exception as e:
+            logger.warning(f"取消出站 Webhook 投递 poll 失败: {e}")
 
         # 持久终端收尾（issue #477）：停回收循环 + 关闭本地会话（尽力而为）
         try:
@@ -1467,6 +1496,10 @@ def build_app(
     #    之前对 SCIM 路径返回 404，避免非法 JSON 先得到 422 暴露端点形状。
     #    只匹配 /scim/v2 与 /api/v1/organizations/{id}/scim/*。
     app.add_middleware(ScimGateMiddleware)
+
+    # 7. 出站 Webhook 门控（批次四十，纯 ASGI）：关闭时同样先于请求体校验
+    #    对 /api/v1/organizations/{id}/outbound-webhooks* 返回 404。
+    app.add_middleware(OutboundWebhookGateMiddleware)
 
     # 异常处理（handler 定义在模块级：app.main 兼容导出，且可被单测直接调用）
     app.add_exception_handler(AppError, app_error_handler)
