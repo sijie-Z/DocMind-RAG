@@ -198,6 +198,45 @@ class KnowledgeSourceRetryFailedResponse(BaseModel):
     queued: bool
 
 
+class ConnectorHealthTotals(BaseModel):
+    """批次三十九：组织连接器健康概览的聚合计数。"""
+
+    sources: int = 0
+    enabled: int = 0
+    # failing = last_status=failed 或该源仍有 error item；不是「终态失败」的窄口径。
+    failing: int = 0
+    error_items: int = 0
+    running: int = 0
+    # next_sync_at <= now + 1h（含已过期未跑）；disabled 源的 next_sync_at 通常为 null。
+    due_soon: int = 0
+
+
+class ConnectorHealthSource(BaseModel):
+    """批次三十九：健康概览中的单个数据源（脱敏：无 URL/token/secret/知识库 id）。"""
+
+    id: str
+    name: str
+    source_type: str
+    enabled: bool
+    last_status: str | None = None
+    # 有界（<=200 字符）；源侧 last_error 本身可能更长，由服务层截断。
+    last_error: str | None = Field(None, max_length=200)
+    last_synced_at: datetime | None = None
+    next_sync_at: datetime | None = None
+    item_count: int = 0
+    error_count: int = 0
+    running: bool = False
+
+
+class ConnectorHealthOverviewResponse(BaseModel):
+    """批次三十九：组织级连接器健康概览（只读聚合，不触发同步）。"""
+
+    totals: ConnectorHealthTotals
+    sources: list[ConnectorHealthSource] = []
+    # sources 最多返回 100 条；truncated=true 表示还有更多（totals 仍覆盖全组织）。
+    truncated: bool = False
+
+
 class KnowledgeSourceRunResponse(BaseModel):
     """一次同步运行的历史快照（批次二十四；只读、不含 URL/正文）。"""
 

@@ -26,9 +26,11 @@ from app.exceptions import (
 from app.models.organization import Organization, user_organization
 from app.models.rbac import PermissionType, user_organization_role_association
 from app.models.user import User
+from app.schemas.knowledge_source import ConnectorHealthOverviewResponse
 from app.schemas.organization import OrganizationCreate, OrganizationUpdate
 from app.scim import groups as scim_groups
 from app.services.audit_service import audit_service
+from app.services.connector_service import connector_service
 from app.services.organization_service import organization_service
 from app.services.permission_service import permission_service
 
@@ -45,6 +47,36 @@ def _ensure_org_membership(current_user: User, org_id: int) -> None:
         return
     if get_user_org_id(current_user) != org_id:
         raise AuthorizationError("无权访问该组织的数据")
+
+
+async def _ensure_org_visible_or_404(
+    org_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> None:
+    """批次三十九：连接器健康概览的跨组织隔离 —— 非成员一律 404。
+
+    与数据源家族的既有口径一致（跨组织/不存在统一 404，不泄露组织或数据源
+    存在性）：本依赖先于 ``permission_required`` 执行；非成员看到的是
+    「组织不存在」而不是 403，成员才进入 per-org 权限判定（普通成员 → 403）。
+    超管保留平台审计可见性，但组织本身不存在时同样 404。
+    """
+    if getattr(current_user, "is_superuser", False):
+        if await db.get(Organization, org_id) is None:
+            raise NotFoundError("组织不存在")
+        return
+    if get_user_org_id(current_user) == org_id:
+        return
+    membership = (
+        await db.execute(
+            select(user_organization.c.user_id).where(
+                user_organization.c.user_id == current_user.id,
+                user_organization.c.organization_id == org_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if membership is None:
+        raise NotFoundError("组织不存在")
 
 
 @router.get("/tree", response_model=dict, summary="获取组织架构树")
@@ -650,3 +682,31 @@ async def get_organization_documents(
         return {"success": True, "data": doc_list}
     except Exception as e:
         raise AppError(f"获取关联文档失败: {str(e)}")
+
+
+@router.get(
+    "/{org_id}/operations/connectors/overview",
+    response_model=ConnectorHealthOverviewResponse,
+    summary="组织连接器健康概览（只读聚合）",
+    description=(
+        "批次三十九：组织级连接器健康概览，供运营监控面板一次读取失败源、"
+        "错误项、运行中与即将同步计数。权限与组织信息一致（VIEW_ORGANIZATION，"
+        "组织管理员/平台管理员），跨组织非成员统一 404。只读：不触发同步、"
+        "不修改任何数据。sources 最多返回 100 条（失败优先、最近同步在前），"
+        "超出 truncated=true，totals 始终覆盖全组织；last_error 截断到 200 "
+        "字符；响应不含 URL/token/secret/知识库 id。"
+    ),
+    dependencies=[
+        # 先做跨组织 404（不泄露组织存在性），再做 per-org 权限判定。
+        Depends(_ensure_org_visible_or_404),
+        Depends(
+            permission_required([PermissionType.VIEW_ORGANIZATION], organization_id_param="org_id")
+        ),
+    ],
+)
+async def get_organization_connector_health_overview(
+    org_id: int,
+    db: AsyncSession = Depends(get_db),
+):
+    """组织连接器健康概览：两条聚合查询，不按数据源/条目逐条查询（无 N+1）。"""
+    return await connector_service.get_health_overview(db, org_id)
