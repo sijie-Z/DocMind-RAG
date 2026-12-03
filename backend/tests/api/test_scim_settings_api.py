@@ -141,6 +141,48 @@ async def test_gate_disabled_404_before_body_validation(scim_api, monkeypatch):
     assert response.status_code == 404
 
 
+async def test_route_level_gate_404_without_scim_middleware(scim_api, monkeypatch):
+    """路由级门控必须独立生效：自建无 ScimGateMiddleware 的 app 仍 404。
+
+    生产 app 的中间件会先拦 SCIM 路径，若只测生产 app 就永远测不到路由依赖。
+    这里把 organization_settings 路由挂到一个不装 SCIM 中间件的最小 app 上：
+    SCIM_ENABLED=False 时 GET/PUT 必须 404；启用后同一 app 返回 200，证明 404
+    来自路由依赖而不是测试脚手架。
+    """
+    import httpx
+    from fastapi import FastAPI
+
+    from app.api.v1.endpoints import organization_settings
+    from app.core.config import settings
+    from app.core.database import get_db
+    from app.core.security import get_current_user
+    from app.main import app as real_app
+
+    mini = FastAPI(exception_handlers=dict(real_app.exception_handlers))
+    mini.include_router(
+        organization_settings.organization_settings_router,
+        prefix="/api/v1/organizations",
+    )
+
+    async def _override_db():
+        async with scim_api.factory() as session:
+            yield session
+
+    mini.dependency_overrides[get_db] = _override_db
+    mini.dependency_overrides[get_current_user] = lambda: scim_api.state.user
+
+    transport = httpx.ASGITransport(app=mini, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        monkeypatch.setattr(settings, "SCIM_ENABLED", False)
+        assert (await client.get(_settings_url(1))).status_code == 404
+        assert (
+            await client.put(_settings_url(1), json={"group_role_mapping": {}})
+        ).status_code == 404
+
+        monkeypatch.setattr(settings, "SCIM_ENABLED", True)
+        assert (await client.get(_settings_url(1))).status_code == 200
+
+
 async def test_member_403_cross_org_404_and_superuser_bypass(scim_api):
     scim_api.state.user = _user_like(11, 1)  # 普通成员
     assert (await scim_api.client.get(_settings_url(1))).status_code == 403
@@ -296,9 +338,13 @@ async def test_null_clears_scim_mapping_and_falls_back_to_sso(scim_api):
     await _set_sso_mapping(scim_api, 1, {"SsoAdmins": "org_admin"})
     assert (await _put_mapping(scim_api, {"ScimAdmins": "org_admin"})).status_code == 200
     assert (await _put_mapping(scim_api, None)).status_code == 200
+    assert (await _get_settings(scim_api)).json()["group_role_mapping"] is None
 
-    await _create_group(scim_api, "SsoAdmins", members=[12])
-    assert await _is_admin(scim_api, 12, 1) is True
+    # 用未预置为管理员的 11：只有 SSO 回退真正生效才会被提升；若回退被删，
+    # 无映射同步会直接跳过、11 仍是 user（本断言变红）。
+    assert await _is_admin(scim_api, 11, 1) is False
+    await _create_group(scim_api, "SsoAdmins", members=[11])
+    assert await _is_admin(scim_api, 11, 1) is True
 
 
 async def test_corrupt_scim_mapping_is_fail_closed_without_sso(scim_api):
