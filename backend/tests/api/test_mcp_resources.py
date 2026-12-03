@@ -397,6 +397,7 @@ async def test_resources_list_fields_scope_and_order(env):
     # 列表绝不带正文或存储路径。
     serialized = "\n".join(str(resource) for resource in result.resources)
     assert PUBLIC_TEXT not in serialized
+    assert GRANTED_TEXT not in serialized
     assert "file_path" not in serialized
     assert "minio" not in serialized.lower()
     assert "/42/" not in serialized
@@ -477,6 +478,7 @@ async def test_resource_read_truncates_and_marks(env, monkeypatch):
         result = await session.read_resource(f"docmind://documents/{DOC_PUBLIC}")
 
     content = result.contents[0]
+    assert content.text == PUBLIC_TEXT[:5] + "\n\n[truncated]"
     assert content.text.startswith("Hello")
     assert content.text.endswith("\n\n[truncated]")
     assert content.text[:5] == PUBLIC_TEXT[:5]
