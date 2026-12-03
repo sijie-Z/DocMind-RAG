@@ -229,3 +229,51 @@ export const listKnowledgeSourceRuns = async (
     page_size: payload?.page_size ?? 20
   }
 }
+
+/**
+ * 批次三十九：组织连接器健康概览（只读聚合）。
+ * 路径挂在 /organizations/{org_id}/operations/connectors/overview；与数据源
+ * 家族同门控（CONNECTOR_ENABLED=false → 404），API Key 需 knowledge:read，
+ * 权限为 per-org organization:read（组织管理员/平台管理员），跨组织非成员 404。
+ * sources 最多 100 条（失败优先），totals 始终覆盖全组织；last_error 已由服务端
+ * 截断到 200 字符，响应不含 URL/token/secret。
+ */
+export interface ConnectorHealthTotals {
+  sources: number
+  enabled: number
+  failing: number
+  error_items: number
+  running: number
+  due_soon: number
+}
+
+export interface ConnectorHealthOverviewSource {
+  id: string
+  name: string
+  source_type: string
+  enabled: boolean
+  last_status: string | null
+  last_error: string | null
+  last_synced_at: string | null
+  next_sync_at: string | null
+  item_count: number
+  error_count: number
+  running: boolean
+}
+
+export interface ConnectorHealthOverview {
+  totals: ConnectorHealthTotals
+  sources: ConnectorHealthOverviewSource[]
+  truncated: boolean
+}
+
+export const getConnectorHealthOverview = async (
+  orgId: number
+): Promise<ConnectorHealthOverview> => {
+  // 卡片自带内联错误态，X-Silent-Error 关闭响应拦截器的全局 toast。
+  const response: AxiosResponse<unknown> = await request.get(
+    `/organizations/${encodeURIComponent(orgId)}/operations/connectors/overview`,
+    { headers: { 'X-Silent-Error': '1' } }
+  )
+  return apiUnwrap<ConnectorHealthOverview>(response)
+}

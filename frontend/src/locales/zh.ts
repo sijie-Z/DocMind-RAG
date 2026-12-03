@@ -1575,7 +1575,8 @@ export default {
     connectorLastSynced: '最近同步',
     connectorRunningNow: '同步中',
     connectorDisabled: '已暂停',
-    connectorErrorCount: '错误项'
+    connectorErrorCount: '错误项',
+    connectorNoOrganization: '未选择组织，无法显示连接器健康概览'
   },
   search: {
     title: '智能搜索',

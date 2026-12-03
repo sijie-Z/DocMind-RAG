@@ -14,6 +14,7 @@ import { listKnowledgeBases } from '@/api/knowledgeBases'
 
 vi.mock('@/api/knowledgeSources', () => ({
   listKnowledgeSources: vi.fn(),
+  getConnectorHealthOverview: vi.fn(),
   createKnowledgeSource: vi.fn(),
   updateKnowledgeSource: vi.fn(),
   deleteKnowledgeSource: vi.fn(),
@@ -23,6 +24,12 @@ vi.mock('@/api/knowledgeSources', () => ({
 }))
 vi.mock('@/api/knowledgeBases', () => ({
   listKnowledgeBases: vi.fn()
+}))
+
+// 批次三十九：数据源页顶部健康卡按管理员可见；本组用例聚焦既有页面契约，
+// 以非管理员 store 保持卡片隐藏（不触发额外请求）。
+vi.mock('@/stores/user', () => ({
+  useUserStore: () => ({ isAdmin: false, currentOrgId: 1 })
 }))
 
 const mockedList = vi.mocked(listKnowledgeSources)

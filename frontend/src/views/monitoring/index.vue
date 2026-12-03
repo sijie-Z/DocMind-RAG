@@ -144,12 +144,6 @@
       </div>
     </div>
 
-    <!-- 批次三十九：连接器健康概览（仅组织/平台管理员可见；不新增页面/路由） -->
-    <ConnectorHealthCard
-      v-if="showConnectorHealth"
-      :org-id="userStore.currentOrgId"
-    />
-
     <!-- 趋势图表 -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <div class="bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-2xl border border-slate-200/60 dark:border-gray-700/60 p-5 shadow-sm">
@@ -213,13 +207,6 @@ import { formatDateTime } from '@/utils/format'
 import { apiUnwrap } from '@/utils/apiUnwrap'
 import { getErrorMessage } from '@/utils/apiError'
 import { filterPointsByTimeRange } from './timeRange'
-import ConnectorHealthCard from './ConnectorHealthCard.vue'
-import { useUserStore } from '@/stores/user'
-
-const userStore = useUserStore()
-// 与监控页既有 admin 判定同源（store.isAdmin = is_superuser ∪ is_org_admin）；
-// 卡片只在管理员上下文渲染，普通成员即使能到达页面也拿不到数据/入口。
-const showConnectorHealth = computed(() => userStore.isAdmin)
 
 // E14/D1：审计日志错误由本页 toast 呈现 —— 带 X-Silent-Error 关闭响应拦截器
 // 的全局 toast，避免同一失败两次弹提示。

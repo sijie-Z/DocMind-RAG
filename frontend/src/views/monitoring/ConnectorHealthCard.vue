@@ -3,41 +3,38 @@
     data-test="connector-health-card"
     class="bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-2xl border border-slate-200/60 dark:border-gray-700/60 p-5 shadow-sm"
   >
-    <div class="flex flex-col md:flex-row md:items-start md:justify-between gap-3 mb-4">
-      <div class="flex items-center gap-3">
-        <div class="w-10 h-10 rounded-xl bg-blue-100 dark:bg-blue-900/40 flex items-center justify-center">
-          <n-icon size="20" class="text-blue-600 dark:text-blue-400"><LinkOutline /></n-icon>
-        </div>
-        <div>
-          <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-300">
-            {{ t('monitoring.connectorHealth') }}
-          </h3>
-          <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            {{ t('monitoring.connectorHealthDesc') }}
-          </p>
-        </div>
+    <div class="flex items-center gap-3 mb-4">
+      <div class="w-10 h-10 rounded-xl bg-blue-100 dark:bg-blue-900/40 flex items-center justify-center">
+        <n-icon size="20" class="text-blue-600 dark:text-blue-400"><LinkOutline /></n-icon>
       </div>
-      <n-button
-        size="small"
-        quaternary
-        type="primary"
-        data-test="connector-health-view-sources"
-        @click="openConnectorsPage"
-      >
-        <template #icon><n-icon><OpenOutline /></n-icon></template>
-        {{ t('monitoring.connectorViewSources') }}
-      </n-button>
+      <div>
+        <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-300">
+          {{ t('monitoring.connectorHealth') }}
+        </h3>
+        <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+          {{ t('monitoring.connectorHealthDesc') }}
+        </p>
+      </div>
+    </div>
+
+    <!-- 无组织上下文：显式空态，不留白 -->
+    <div
+      v-if="orgId == null"
+      data-test="connector-health-no-org"
+      class="rounded-xl border border-dashed border-slate-300 dark:border-gray-600 p-6 text-center space-y-2"
+    >
+      <p class="text-sm text-slate-600 dark:text-slate-400">{{ t('monitoring.connectorNoOrganization') }}</p>
     </div>
 
     <!-- 加载态：首次加载（没有旧数据）才显示整块 spin；刷新时保留旧数据 -->
-    <div v-if="loading && !overview" data-test="connector-health-loading" class="py-10 text-center">
+    <div v-else-if="loading && !overview" data-test="connector-health-loading" class="py-10 text-center">
       <n-spin size="small" />
       <p class="text-xs text-slate-500 dark:text-slate-400 mt-3">{{ t('common.loading') }}</p>
     </div>
 
-    <!-- 错误态：内联错误（请求带 X-Silent-Error，不再全局 toast） -->
+    <!-- 错误态：请求带 X-Silent-Error，内联错误替代旧组织数据（不展示 stale 列表） -->
     <div
-      v-else-if="loadError && !overview"
+      v-else-if="loadError"
       data-test="connector-health-error"
       class="py-8 text-center space-y-3"
     >
@@ -91,9 +88,6 @@
       >
         <p class="text-sm text-slate-600 dark:text-slate-400">{{ t('monitoring.connectorEmpty') }}</p>
         <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('monitoring.connectorEmptyHint') }}</p>
-        <n-button size="small" type="primary" @click="openConnectorsPage">
-          {{ t('monitoring.connectorViewSources') }}
-        </n-button>
       </div>
 
       <!-- 失败源列表 -->
@@ -114,14 +108,12 @@
           >
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-2 flex-wrap">
-                <button
-                  type="button"
-                  data-test="connector-health-source-link"
-                  class="text-sm font-medium text-slate-800 dark:text-slate-100 hover:text-blue-600 dark:hover:text-blue-400 truncate"
-                  @click="openConnectorsPage"
+                <span
+                  data-test="connector-health-source-name"
+                  class="text-sm font-medium text-slate-800 dark:text-slate-100 truncate"
                 >
                   {{ source.name }}
-                </button>
+                </span>
                 <n-tag size="small" :bordered="false">{{ source.source_type }}</n-tag>
                 <n-tag v-if="source.running" size="small" type="info" :bordered="false">
                   {{ t('monitoring.connectorRunningNow') }}
@@ -182,32 +174,34 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRouter } from 'vue-router'
-import { AlertCircleOutline, LinkOutline, OpenOutline } from '@vicons/ionicons5'
+import { AlertCircleOutline, LinkOutline } from '@vicons/ionicons5'
 import { useDedupedMessage } from '@/utils/message'
 import { getErrorMessage } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/format'
 import {
   getConnectorHealthOverview,
+  retryKnowledgeSourceFailedItems,
   type ConnectorHealthOverview,
   type ConnectorHealthOverviewSource
-} from '@/api/monitoring'
-import { retryKnowledgeSourceFailedItems } from '@/api/knowledgeSources'
+} from '@/api/knowledgeSources'
 
 const props = defineProps<{
-  /** 当前组织；null/undefined 时不发起请求（卡片显示空态）。 */
+  /** 当前组织；null/undefined 时显示显式空态，不发起请求。 */
   orgId?: number | null
 }>()
 
 const { t, locale } = useI18n()
-const router = useRouter()
 const message = useDedupedMessage()
 
 const overview = ref<ConnectorHealthOverview | null>(null)
-const loading = ref(false)
+// 首次渲染即进入加载态（避免 orgId 非空时先闪一帧空白）。
+const loading = ref(props.orgId != null)
 const loadError = ref(false)
 const loadErrorMsg = ref('')
 const retryingIds = ref<string[]>([])
+// 当前 overview 属于哪个组织：重试入口只对「已加载组织」生效，组织切换后
+// 旧列表（含在途点击）不得触发旧组织的数据源请求。
+const loadedOrgId = ref<number | null>(null)
 
 const failingSources = computed<ConnectorHealthOverviewSource[]>(() =>
   (overview.value?.sources ?? []).filter(
@@ -215,25 +209,37 @@ const failingSources = computed<ConnectorHealthOverviewSource[]>(() =>
   )
 )
 
+const resetState = () => {
+  overview.value = null
+  loadedOrgId.value = null
+  loadError.value = false
+  loadErrorMsg.value = ''
+}
+
 // 竞态守卫：组织切换/手动重试可能重叠，旧响应不得覆盖最新结果。
 let loadSeq = 0
 const loadOverview = async () => {
   const seq = ++loadSeq
-  if (props.orgId == null) {
-    overview.value = null
+  const targetOrgId = props.orgId
+  if (targetOrgId == null) {
+    resetState()
     loading.value = false
-    loadError.value = false
     return
   }
   loading.value = true
   try {
-    const response = await getConnectorHealthOverview(props.orgId)
-    if (seq !== loadSeq) return
-    overview.value = response.data
+    const data = await getConnectorHealthOverview(targetOrgId)
+    if (seq !== loadSeq || targetOrgId !== props.orgId) return
+    overview.value = data
+    loadedOrgId.value = targetOrgId
     loadError.value = false
     loadErrorMsg.value = ''
   } catch (error: unknown) {
     if (seq !== loadSeq) return
+    // 组织切换/刷新失败：清掉旧组织数据并显示错误态，绝不把旧源列表当作
+    // 当前组织的真实状态继续展示。
+    overview.value = null
+    loadedOrgId.value = null
     loadError.value = true
     loadErrorMsg.value = getErrorMessage(error, t('monitoring.connectorLoadErrorDesc'))
   } finally {
@@ -242,6 +248,10 @@ const loadOverview = async () => {
 }
 
 const retryFailed = async (source: ConnectorHealthOverviewSource) => {
+  const targetOrgId = props.orgId
+  // 只允许对当前已加载组织的数据源重试；orgId 变化（watch flush:sync 已清空
+  // overview）或未加载时直接拒绝，避免请求落到旧组织的数据源上。
+  if (targetOrgId == null || loadedOrgId.value !== targetOrgId) return
   if (source.running || retryingIds.value.includes(source.id)) return
   retryingIds.value = [...retryingIds.value, source.id]
   try {
@@ -264,10 +274,14 @@ const retryFailed = async (source: ConnectorHealthOverviewSource) => {
   }
 }
 
-const openConnectorsPage = () => {
-  void router.push({ name: 'KnowledgeSources' })
-}
-
 onMounted(loadOverview)
-watch(() => props.orgId, loadOverview)
+// flush:'sync'：orgId 一变化立刻清空旧组织状态，关闭「旧列表仍可点击」的窗口。
+watch(
+  () => props.orgId,
+  () => {
+    resetState()
+    void loadOverview()
+  },
+  { flush: 'sync' }
+)
 </script>

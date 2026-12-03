@@ -23,14 +23,6 @@ const FLAT_KEYS = [
   'cpuTrend', 'memoryTrend', 'requestTrend', 'responseTrend', 'recentAlerts',
   'noData', 'loadFailed', 'loadFailedDesc', 'auditLoadFailed',
   'notificationService', 'notificationActive', 'notificationInactive', 'notificationUnknown',
-  // 批次三十九：连接器健康卡片（monitoring/index.vue → ConnectorHealthCard.vue）
-  'connectorHealth', 'connectorHealthDesc', 'connectorViewSources', 'connectorFailing',
-  'connectorErrorItems', 'connectorRunning', 'connectorDueSoon', 'connectorAllHealthy',
-  'connectorEmpty', 'connectorEmptyHint', 'connectorLoadFailed', 'connectorLoadErrorDesc',
-  'connectorRetryLoad', 'connectorRetryFailedItems', 'connectorRetryQueued',
-  'connectorRetryNotQueued', 'connectorRetryNone', 'connectorRetryError',
-  'connectorTruncated', 'connectorNeverSynced', 'connectorLastSynced',
-  'connectorRunningNow', 'connectorDisabled', 'connectorErrorCount',
 ]
 
 const NESTED: Array<[string, string[]]> = [

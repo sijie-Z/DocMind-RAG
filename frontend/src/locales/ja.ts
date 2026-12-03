@@ -1577,7 +1577,8 @@ export default {
     connectorLastSynced: '最終同期',
     connectorRunningNow: '同期中',
     connectorDisabled: '一時停止中',
-    connectorErrorCount: 'エラー項目'
+    connectorErrorCount: 'エラー項目',
+    connectorNoOrganization: '組織が選択されていないため、コネクタのヘルスを表示できません'
   },
   search: {
     title: 'スマート検索',

@@ -56,12 +56,6 @@ vi.mock('@/api/monitoring', () => ({
   getMonitoringAlerts: vi.fn(),
   getMetrics: vi.fn(),
   getNotificationStatus: vi.fn(),
-  getConnectorHealthOverview: vi.fn(),
-}))
-
-// 批次三十九：非管理员 store → 连接器健康卡片隐藏，不干扰本组响应式用例。
-vi.mock('@/stores/user', () => ({
-  useUserStore: () => ({ isAdmin: false, currentOrgId: 1 }),
 }))
 
 vi.mock('@/api/user', async (importOriginal) => {

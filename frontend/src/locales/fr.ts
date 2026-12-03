@@ -1585,7 +1585,8 @@ export default {
     connectorLastSynced: 'Dernière synchronisation',
     connectorRunningNow: 'Synchronisation',
     connectorDisabled: 'En pause',
-    connectorErrorCount: 'Éléments en erreur'
+    connectorErrorCount: 'Éléments en erreur',
+    connectorNoOrganization: 'Aucune organisation sélectionnée ; la santé des connecteurs est indisponible'
   },
   search: {
     title: 'Recherche Intelligente',

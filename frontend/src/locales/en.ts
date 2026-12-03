@@ -1569,7 +1569,8 @@ export default {
     connectorLastSynced: 'Last synced',
     connectorRunningNow: 'Syncing',
     connectorDisabled: 'Paused',
-    connectorErrorCount: 'Error items'
+    connectorErrorCount: 'Error items',
+    connectorNoOrganization: 'No organization selected; connector health is unavailable'
   },
   search: {
     title: 'Smart Search',
