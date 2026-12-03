@@ -1,7 +1,11 @@
-"""组织级出站 Webhook 服务（批次四十）。
+"""组织级出站 Webhook 服务（批次四十 / 四十四）。
 
-连接器同步失败（终态 failed）后，把有界事件 JSON 异步推送到组织配置的
-webhook 端点。本模块是安全敏感实现点：
+两类终态失败会触发把有界事件 JSON 异步推送到组织配置的 webhook 端点：
+
+- ``connector.sync_failed``：连接器同步终态 failed（批次四十）；
+- ``document.processing_failed``：文档处理终态失败（批次四十四）。
+
+本模块是安全敏感实现点：
 
 - **SSRF**：仅 http/https、拒绝 userinfo；DNS 全解析后逐地址校验，私网/环回/
   链路本地/元数据/NAT64 一律拒绝（``OUTBOUND_WEBHOOK_ALLOW_PRIVATE=true`` 是
@@ -12,9 +16,10 @@ webhook 端点。本模块是安全敏感实现点：
   f"{timestamp}." + body)，``X-DocMind-Timestamp`` 为 Unix 秒；secret 32 字节
   服务端生成，创建/轮换响应仅返回一次，落库只存 Fernet 密文
   （复用 ``WEBHOOK_ENCRYPTION_KEY``），任何日志/审计/GET 响应都不含 secret。
-- **payload 有界且不含敏感内容**：仅 event/occurred_at/organization_id/
-  source{id,name,type}/error_code/run_id；绝不包含 URL、文档内容、token 或
-  错误原文。
+- **payload 有界且不含敏感内容**：连接器事件仅 event/occurred_at/
+  organization_id/source{id,name,type}/error_code/run_id；文档事件仅
+  event/occurred_at/organization_id/document{id,filename,file_type}/error_code/
+  job_id；绝不包含 URL、文档内容、MinIO 路径、token 或错误原文。
 - **可靠投递**：入队只写 DB（不联网）；worker poll 领取，2xx 成功，429/5xx/
   网络错误按 1m/5m 退避重试，3 次后 terminal；其它 4xx/3xx terminal；端点被
   禁用/删除后不再投递。领取用 ``FOR UPDATE SKIP LOCKED`` + ``attempts``
@@ -46,6 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.time_utils import utcnow
+from app.models.document import Document
 from app.models.knowledge_source import KnowledgeSource
 from app.models.outbound_webhook import (
     OutboundWebhookDelivery,
@@ -64,7 +70,8 @@ logger = logging.getLogger(__name__)
 
 # ── 事件闭集 ──────────────────────────────────────────────────────────
 EVENT_CONNECTOR_SYNC_FAILED = "connector.sync_failed"
-ALLOWED_EVENTS = frozenset({EVENT_CONNECTOR_SYNC_FAILED})
+EVENT_DOCUMENT_PROCESSING_FAILED = "document.processing_failed"
+ALLOWED_EVENTS = frozenset({EVENT_CONNECTOR_SYNC_FAILED, EVENT_DOCUMENT_PROCESSING_FAILED})
 
 # ── 边界 ──────────────────────────────────────────────────────────────
 MAX_ENDPOINT_NAME_LENGTH = 100
@@ -73,6 +80,9 @@ MAX_EVENT_TYPE_LENGTH = 64
 MAX_ERROR_CODE_LENGTH = 64
 MAX_SOURCE_NAME_LENGTH = 100
 MAX_SOURCE_TYPE_LENGTH = 32
+MAX_DOCUMENT_ID_LENGTH = 64
+MAX_FILENAME_LENGTH = 255
+MAX_FILE_TYPE_LENGTH = 32
 MAX_PAYLOAD_BYTES = 4096
 MAX_RESPONSE_BYTES = 1024
 MAX_LAST_ERROR_LENGTH = 500
@@ -308,6 +318,41 @@ def build_connector_sync_failed_payload(
         },
         "error_code": _bounded_text(error_code, MAX_ERROR_CODE_LENGTH, fallback="unknown"),
         "run_id": int(run_id) if run_id is not None else None,
+    }
+    if len(serialize_payload(payload)) > MAX_PAYLOAD_BYTES:
+        raise OutboundWebhookValidationError("payload_too_large", "事件载荷超过大小上限")
+    return payload
+
+
+def build_document_processing_failed_payload(
+    *,
+    organization_id: int,
+    document_id: Any,
+    filename: Any,
+    file_type: Any,
+    error_code: Any,
+    job_id: int | None,
+    occurred_at: datetime | None = None,
+) -> dict[str, Any]:
+    """构造文档处理失败的有界事件 JSON。
+
+    仅含稳定标识与元数据：绝不含文档正文、文件路径、MinIO 对象名、URL、
+    token 或异常原文。``filename`` 按 255 截断（DB 列上限）。
+    """
+    moment = occurred_at or utcnow()
+    payload = {
+        "event": EVENT_DOCUMENT_PROCESSING_FAILED,
+        "occurred_at": _iso_utc(moment),
+        "organization_id": int(organization_id),
+        "document": {
+            "id": _bounded_text(document_id, MAX_DOCUMENT_ID_LENGTH),
+            "filename": _bounded_text(
+                filename, MAX_FILENAME_LENGTH, fallback="unknown"
+            ),
+            "file_type": _bounded_text(file_type, MAX_FILE_TYPE_LENGTH, fallback="unknown"),
+        },
+        "error_code": _bounded_text(error_code, MAX_ERROR_CODE_LENGTH, fallback="unknown"),
+        "job_id": int(job_id) if job_id is not None else None,
     }
     if len(serialize_payload(payload)) > MAX_PAYLOAD_BYTES:
         raise OutboundWebhookValidationError("payload_too_large", "事件载荷超过大小上限")
@@ -795,7 +840,7 @@ async def enqueue_event(
 ) -> int:
     """为所有启用且订阅该事件的端点各写一行 ``pending``；返回行数。
 
-    ``OUTBOUND_WEBHOOKS_ENABLED=false`` 时直接 no-op：功能关闭期间连接器失败
+    ``OUTBOUND_WEBHOOKS_ENABLED=false`` 时直接 no-op：功能关闭期间业务失败事件
     不得积累 pending 行（poll 不运行，这些行永远不会被投递，重新开启后会变成
     陈旧事件洪水）。重新开启后只对**新的**失败事件入队。
     """
@@ -869,6 +914,58 @@ async def enqueue_connector_sync_failure(
             db,
             int(source.organization_id),
             EVENT_CONNECTOR_SYNC_FAILED,
+            payload,
+            now=moment,
+        )
+
+
+async def enqueue_document_processing_failure(
+    document_id: str,
+    *,
+    job_id: int | None = None,
+    error_code: str | None = None,
+    now: datetime | None = None,
+    session_factory: Any | None = None,
+) -> int:
+    """文档处理终态失败 → 入队出站事件。**只写 DB，不发起任何网络请求。**
+
+    调用方（``worker.doc_processor._mark_failed``）只在**该 job 第一次**进入
+    终态 FAILED 时调用，因此同一 document/job 的重复投递/重试不会重复入队。
+    功能关闭时直接返回 0（不查询、不写行），避免关闭期间积累永远不会被投递
+    的陈旧事件。调用方必须把本函数放在独立 try/except 中：任何异常只记日志，
+    不得影响文档/任务状态或处理结果。
+    """
+    if not bool(getattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", False)):
+        return 0
+    factory = session_factory or AsyncSessionLocal
+    moment = now or utcnow()
+    async with factory() as db:
+        row = (
+            await db.execute(
+                select(
+                    Document.id,
+                    Document.organization_id,
+                    Document.filename,
+                    Document.file_type,
+                ).where(Document.id == document_id)
+            )
+        ).first()
+        if row is None:
+            return 0
+        file_type = row.file_type.value if hasattr(row.file_type, "value") else row.file_type
+        payload = build_document_processing_failed_payload(
+            organization_id=int(row.organization_id),
+            document_id=row.id,
+            filename=row.filename,
+            file_type=file_type,
+            error_code=error_code,
+            job_id=job_id,
+            occurred_at=moment,
+        )
+        return await enqueue_event(
+            db,
+            int(row.organization_id),
+            EVENT_DOCUMENT_PROCESSING_FAILED,
             payload,
             now=moment,
         )

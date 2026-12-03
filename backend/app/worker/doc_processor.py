@@ -47,6 +47,7 @@ from app.services.index_progress import (
     build_error_detail,
     fallback_code,
 )
+from app.services.outbound_webhook_service import enqueue_document_processing_failure
 
 logger = logging.getLogger(__name__)
 
@@ -922,6 +923,27 @@ class DocumentProcessor:
                     document_id,
                 )
 
+    async def _job_failure_already_recorded(self, job_id: int | None) -> bool:
+        """该 job 是否已经历过终态，因而本次失败属于重复终态处理。
+
+        - job 已 ``SUCCESS``：并发的成功 run 已收尾，晚到的失败不得外发事件；
+        - ``finished_at`` 非空（且非 SUCCESS）：同一 job 的先前处理已进入终态
+          FAILED（consumer 重投/重试会先把它重置为 PROCESSING，但不会清空
+          ``finished_at``），本次是重复终态处理。
+        只有**第一次**进入终态失败才返回 False（允许入队出站事件）。
+        无 job_id / job 行不存在时无法做代次去重：按首次处理对待（调用方
+        consumer 对缺失 job 不重投，见 ``_record_failed_attempt``）。
+        """
+        if not job_id:
+            return False
+        async with AsyncSessionLocal() as session:
+            job = await session.get(KnowledgeProcessingJob, job_id)
+            if job is None:
+                return False
+            if job.status == KnowledgeJobStatus.SUCCESS:
+                return True
+            return job.finished_at is not None
+
     async def _mark_failed(
         self,
         document_id: str,
@@ -930,13 +952,25 @@ class DocumentProcessor:
         *,
         preserve_indexed: bool = False,
     ) -> None:
-        """写入失败终态；符合条件的 ES 前重建失败恢复最后可用版本。"""
+        """写入失败终态；符合条件的 ES 前重建失败恢复最后可用版本。
+
+        批次四十四：仅当本文档**真正落入 FAILED 终态**（``preserve_indexed``
+        为 False）、且该 job 此前未进入过终态时，才入队一次
+        ``document.processing_failed`` 出站事件。入队放在两次终态写入提交
+        之后、独立 try/except 内：任何异常只记日志，绝不改变文档/任务状态。
+        """
         target_status = DocumentStatus.INDEXED if preserve_indexed else DocumentStatus.FAILED
         parse_error = None if preserve_indexed else error
+        # 同一次失败的结构化字段只解析一次（doc/job 共用），并复用它得到稳定
+        # 的 error_code 供出站事件使用（绝不外发异常原文）。
+        structured = _structured_fields()
+        failure_code = structured.get("index_error_code")
+        # 重建失败但保留旧版 INDEXED 不是文档失败；也不可能重复终态通知。
+        already_recorded = False if preserve_indexed else await self._job_failure_already_recorded(job_id)
         # 重建失败但保留旧版 INDEXED 时，不往文档写任何新错误字段：文档仍是旧版
         # 可检索内容，写失败码会误导运维。结构化上下文只在真正 FAILED 时落文档。
-        doc_fields: dict[str, Any] = {} if preserve_indexed else _structured_fields()
-        job_fields = _structured_fields()
+        doc_fields: dict[str, Any] = {} if preserve_indexed else structured
+        job_fields = structured
         async with AsyncSessionLocal() as session:
             result = await session.execute(
                 update(Document)
@@ -955,6 +989,7 @@ class DocumentProcessor:
                     document_id,
                     error,
                 )
+            doc_applied = bool(getattr(result, "rowcount", 0))
 
         if job_id:
             async with AsyncSessionLocal() as session:
@@ -975,6 +1010,22 @@ class DocumentProcessor:
                     .execution_options(synchronize_session=False)
                 )
                 await session.commit()
+
+        if not preserve_indexed and not already_recorded and doc_applied:
+            # 出站 webhook 是旁路通道：只写 outbox，不联网；失败只记日志。
+            try:
+                await enqueue_document_processing_failure(
+                    document_id,
+                    job_id=job_id,
+                    error_code=failure_code,
+                )
+            except Exception:
+                logger.exception(
+                    "[DOC_PROC] 出站 webhook 入队异常 document_id=%s job_id=%s"
+                    "（不影响文档/任务状态）",
+                    document_id,
+                    job_id,
+                )
 
     async def _extract_graph_safely(self, doc: Document, chunks_data: list[dict]) -> None:
         """索引成功后的知识图谱抽取（非阻塞契约）。

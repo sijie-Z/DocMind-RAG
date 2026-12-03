@@ -212,6 +212,11 @@ async def test_mark_failed_writes_document_and_job_failed(monkeypatch):
             executed.append(stmt)
             return _Result()
 
+        async def get(self, model, pk):
+            # 批次四十四：_mark_failed 先读 job 判断是否首次终态失败；
+            # 本用例只关心两次终态写入，job 行不存在按首次处理。
+            return None
+
         async def commit(self):
             commits.append(True)
 
@@ -223,9 +228,13 @@ async def test_mark_failed_writes_document_and_job_failed(monkeypatch):
             return False
 
     monkeypatch.setattr(dp_mod, "AsyncSessionLocal", lambda: _Ctx())
+    enqueue = AsyncMock(return_value=1)
+    monkeypatch.setattr(dp_mod, "enqueue_document_processing_failure", enqueue)
 
     processor = DocumentProcessor()
     await processor._mark_failed("doc-1", "boom", job_id=7)
+
+    assert enqueue.await_count == 1, "首次进入最终 FAILED 应入队一次出站事件"
 
     assert len(executed) == 2, "文档与 job 各一条条件 UPDATE"
     doc_stmt = executed[0].compile()
