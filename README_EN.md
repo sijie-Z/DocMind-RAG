@@ -299,6 +299,19 @@ A background worker delivers: 2xx succeeds; 429/5xx/network errors retry after
 disabled endpoints are never delivered. `OUTBOUND_WEBHOOKS_ENABLED` defaults to
 false (management API 404 and the poll loop stays off).
 
+**Delivery history and manual redelivery (batch 42)**: org admins can expand the
+"deliveries" panel per endpoint to inspect the latest deliveries (time, event,
+status, attempts, response code and a redacted error summary).
+`GET /organizations/{org}/outbound-webhooks/{endpoint_id}/deliveries` returns 20
+rows by default (max 50, closed-set `status` filter), newest first; responses
+never include the payload, secret or target URL. A `failed`/`terminal` delivery
+can be redelivered via `POST .../deliveries/{delivery_id}/redeliver`, which
+clones the stored event payload into a **new** `pending` row (attempts=0, due
+immediately) while leaving the original immutable audit row untouched;
+`pending`/`succeeded` return 409. Terminal deliveries are retained for 30 days
+by default (`OUTBOUND_WEBHOOK_RETENTION_DAYS`, bounded cleanup of at most 100
+rows per worker poll).
+
 **Connector test boundary**: URL/sitemap/GitHub/Notion/S3 connector automation
 validates the sync path with a fake uploader/processor, fake responses, injected
 clients and SQLite/MySQL rows. Since batch 33 the CI integration job provides
@@ -522,24 +535,39 @@ streaming final-chunk `docmind_citations`) with public id / title / score only.
 `finish_reason` is always `stop`; `usage` is a server-side token estimate derived
 from input/output text length, not a value returned by the upstream model.
 
-**Inbound MCP Server (read-only knowledge base, batch 16 / batch 31)**:
+**Inbound MCP Server (read-only knowledge base, batch 16 / batch 31 / batch 41)**:
 `/api/v1/mcp/server` (Streamable HTTP, stateless + JSON responses). Disabled by
 default (`MCP_SERVER_ENABLED=false` returns 404). Accepts only
 `Authorization: Bearer dm_...` (requires the `knowledge:read` scope; the
 organization is always the key-bound organization — JWTs and org-unbound keys
-are rejected). Exposes five read-only tools: `search_knowledge_base`,
-`get_document`, `list_knowledge_bases`, `list_documents` and
-`get_document_metadata`. Retrieval always passes `viewer_user_id` (private
-documents never enter results); document reads, document metadata and both
-listings are constrained by the key-bound organization plus the viewer ACL —
-cross-organization/private documents return the same not-found text while
-listings return an empty page that is identical to an unknown kb_id, and
-listings never return document content. `list_knowledge_bases` counts only
-documents visible to the same viewer. `top_k`/`max_chars`, page size and search
-length are server-capped. Each key has an in-process fixed-window rate limit
-(429 + `Retry-After`), and audit records only tool/org/result count/latency/
-outcome (never query text, filenames, document text or the raw key). Point any
-MCP client's Streamable HTTP URL at this endpoint. Counters are per replica;
+are rejected). Exposes six read-only tools: `search_knowledge_base`,
+`get_document`, `list_knowledge_bases`, `list_documents`,
+`get_document_metadata` and `ask_knowledge_base`. Retrieval always passes
+`viewer_user_id` (private documents never enter results); document reads,
+document metadata and both listings are constrained by the key-bound
+organization plus the viewer ACL — cross-organization/private documents return
+the same not-found text while listings return an empty page that is identical
+to an unknown kb_id, and listings never return document content.
+`list_knowledge_bases` counts only documents visible to the same viewer.
+`top_k`/`max_chars`, page size and search length are server-capped. Each key has
+an in-process fixed-window rate limit (429 + `Retry-After`), and audit records
+only tool/org/result count/latency/outcome (never query text, filenames,
+document text or the raw key). `ask_knowledge_base` retrieves within the
+organization + viewer ACL and generates a single-turn answer with citations
+(reusing the OpenAI-compatible retrieval, masking and runtime-policy chain — no
+second RAG stack): `query` is stripped and must be 1..2000 characters; optional
+`knowledge_base_id` returns the same `Knowledge base not found` text for
+cross-organization and unknown ids; `top_k` defaults to 8 and is clamped to
+`MCP_SERVER_MAX_TOP_K` and the organization runtime policy; `max_answer_chars`
+defaults to 4000, is clamped to the server cap and marks `truncated` when the
+answer is cut. The organization monthly token quota is enforced before any
+retrieval/LLM call; when retrieval finds nothing the tool returns
+`no_context=true` without calling the LLM. Successful calls and failed calls
+that already consumed tokens are recorded with `source=mcp` /
+`feature=mcp_ask`, plus an `mcp_ask_knowledge_base` audit event (never query
+text, answer body or secrets). Citations are deduplicated per document, capped
+at 10, and expose `cite_id` / `document_id` / `title` / `score`. Point any MCP
+client's Streamable HTTP URL at this endpoint. Counters are per replica;
 cross-replica consistency is future work.
 
 Swagger docs: `http://localhost:8000/docs` (OpenAPI: `/api/v1/openapi.json`).

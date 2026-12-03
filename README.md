@@ -295,6 +295,16 @@ secret 32 字节、只在创建/轮换响应返回一次，落库为 Fernet 密�
 终止；禁用的端点不投递。`OUTBOUND_WEBHOOKS_ENABLED` 默认关闭（关闭时管理 API
 404、poll 不启动）。
 
+**投递历史与手动补发（批次四十二）**：组织管理员可在端点行展开「投递记录」，
+查看最近投递的时间、事件、状态、尝试次数、响应码与脱敏错误摘要。
+`GET /organizations/{org}/outbound-webhooks/{endpoint_id}/deliveries` 默认返回
+20 条（上限 50，支持 `status` 闭集过滤），按 `created_at` 倒序；响应绝不含
+payload、secret 或目标 URL。对 `failed`/`terminal` 的投递可调用
+`POST .../deliveries/{delivery_id}/redeliver`：克隆原事件 payload 新建一条
+`pending`（attempts=0、立即到点），**原记录保持不变**（审计事实）；`pending`/
+`succeeded` 返回 409。终态投递默认保留 30 天
+（`OUTBOUND_WEBHOOK_RETENTION_DAYS`，worker 每轮有界清理至多 100 行）。
+
 **连接器测试边界**：URL/Sitemap/GitHub/Notion/S3 连接器的自动化测试用 fake
 uploader/processor、fake 响应与注入客户端、SQLite/MySQL 行验证同步链路。CI 的
 integration job 自批次三十三起提供**真实 MinIO 与 Kafka 服务**：MinIO 存储
@@ -463,22 +473,31 @@ SSE 流式（标准 `chat.completion.chunk` + `[DONE]`）；引用作为非破�
 **不改变**实际生成参数（仍使用服务端默认值）；`finish_reason` 恒为 `stop`；
 `usage` 是服务端按输入/输出文本长度估算的 token 数，不是上游模型返回值。
 
-**入站 MCP Server（只读知识库，批次十六 / 三十一）**：`/api/v1/mcp/server`
+**入站 MCP Server（只读知识库，批次十六 / 三十一 / 四十一）**：`/api/v1/mcp/server`
 （Streamable HTTP，stateless + JSON response）。默认关闭
 （`MCP_SERVER_ENABLED=false` 时一律 404）。只接受
 `Authorization: Bearer dm_...`（要求 `knowledge:read` scope，且 organization
-只取 key 绑定组织；JWT 与 org-unbound key 均拒绝）。提供五个只读工具：
+只取 key 绑定组织；JWT 与 org-unbound key 均拒绝）。提供六个只读工具：
 `search_knowledge_base`、`get_document`、`list_knowledge_bases`、
-`list_documents`、`get_document_metadata`。检索必传 `viewer_user_id`
+`list_documents`、`get_document_metadata`、`ask_knowledge_base`。检索必传 `viewer_user_id`
 （私有文档不进结果）；文档读取、文档元数据与列表均按绑定组织 + viewer ACL
 收敛，跨组织/私有不可见统一返回同一条 not-found 文案（列表返回空页且与
 不存在的 kb_id 同形），列表绝不返回正文；`list_knowledge_bases` 的
 `document_count` 只统计同一 viewer 可见的文档；`top_k` / `max_chars` /
 分页大小与搜索长度有服务端上限。每 key 进程内固定窗口限流（429 +
 `Retry-After`），审计只记 tool/org/结果数/latency/outcome（无查询词、文件名、
-正文或原始 key）。Claude Desktop / Cursor 等 MCP 客户端把该 URL 配成
-Streamable HTTP server 即可接入。多副本部署时各副本独立计数，跨副本一致性
-留后续。
+正文或原始 key）。`ask_knowledge_base` 在组织 + viewer ACL 内检索并生成带引用
+的单轮答案（复用 OpenAI 兼容链路的检索、掩码与运行时策略，不新造 RAG）：
+`query` 去空白后 1..2000 字符；可选 `knowledge_base_id`（跨组织/不存在统一
+`Knowledge base not found`）；`top_k` 默认 8，与 `MCP_SERVER_MAX_TOP_K` 及组织
+运行时策略取较小值；`max_answer_chars` 默认 4000，超出服务端上限截断并标记
+`truncated`。调用前强制组织月度 token 配额（超限时在任何检索/LLM 之前返回安全
+错误）；无检索结果返回 `no_context=true` 且不调用 LLM。成功调用以及失败但已
+产生 token 的调用都以 `source=mcp` / `feature=mcp_ask` 记用量，并写审计事件
+`mcp_ask_knowledge_base`（不含查询词、答案正文或密钥）；引用按文档去重、最多
+10 条，字段为 `cite_id` / `document_id` / `title` / `score`。Claude Desktop /
+Cursor 等 MCP 客户端把该 URL 配成 Streamable HTTP server 即可接入。多副本部署
+时各副本独立计数，跨副本一致性留后续。
 
 Swagger 文档：`http://localhost:8000/docs`（OpenAPI：`/api/v1/openapi.json`）。
 

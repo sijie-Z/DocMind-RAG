@@ -36,7 +36,10 @@ SERVER_INSTRUCTIONS = (
     "DocMind read-only knowledge base. Use list_knowledge_bases and list_documents "
     "to discover available knowledge bases and documents, search_knowledge_base to "
     "find relevant document chunks, then get_document to read a bounded excerpt. "
-    "get_document_metadata returns metadata without content. All access is scoped "
+    "get_document_metadata returns metadata without content. ask_knowledge_base "
+    "answers a single question from the organization's knowledge base with "
+    "citations (subject to the organization's monthly token quota; returns "
+    "no_context=true when nothing relevant is found). All access is scoped "
     "to the organization bound to the presented API key; private documents follow "
     "the document ACL."
 )

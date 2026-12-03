@@ -2,7 +2,7 @@
 
 验收矩阵：
 
-- tools/list 暴露五个工具；三个新工具 annotations 只读、参数有界；
+- tools/list 暴露六个工具；只读工具 annotations 只读、参数有界；
 - list_knowledge_bases：组织隔离、名称搜索、分页、document_count 按 viewer ACL；
 - list_documents：kb/status 过滤、分页、私有/跨组织不可见、跨组织 kb 空页同形、
   不返回正文；
@@ -363,7 +363,7 @@ async def env(monkeypatch):
 # ── tools/list ───────────────────────────────────────────────────────
 
 
-async def test_tools_list_exposes_five_readonly_tools_with_bounded_params(env):
+async def test_tools_list_exposes_six_readonly_tools_with_bounded_params(env):
     raw = await env.make_key()
     async with _sdk_session(env, raw) as session:
         await session.initialize()
@@ -375,8 +375,14 @@ async def test_tools_list_exposes_five_readonly_tools_with_bounded_params(env):
         "list_knowledge_bases",
         "list_documents",
         "get_document_metadata",
+        "ask_knowledge_base",
     }
-    for name in ("list_knowledge_bases", "list_documents", "get_document_metadata"):
+    for name in (
+        "list_knowledge_bases",
+        "list_documents",
+        "get_document_metadata",
+        "ask_knowledge_base",
+    ):
         annotations = by_name[name].annotations
         assert annotations is not None
         assert annotations.read_only_hint is True
