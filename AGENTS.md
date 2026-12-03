@@ -17,7 +17,7 @@ DocMind 是企业级文档问答 + 合同核验 + PER Agent 平台：
 
 - 分支：`develop` 为集成分支；`main` 只在发版时更新
 - 基线：`origin/develop` = `0c246544`（批次二十七合并）
-- 迁移 head：`059_connector_sync_alerts`（Alembic 单 head；新增迁移必须 `down_revision` 指向它）
+- 迁移 head：`064_outbound_webhooks`（Alembic 单 head；新增迁移必须 `down_revision` 指向它）
 - 最近合并（均有独立正确性 + 变异评审 + CI 全绿 + post-merge CI 读回）：
   - #786 Sitemap 网站连接器 → `5fec6018`
   - #787 连接器同步运行历史 → `dc5fe4ce`
@@ -113,6 +113,7 @@ frontend/src/
 - 企业 SSO OIDC（PKCE/state/nonce/JWKS/JIT/角色映射/RP logout）
 - SCIM 2.0 Users（token 供应、禁用保护）+ Groups（组→角色，优先组织级 SCIM 映射，未配置回退 SSO `group_role_mapping`）
 - 连接器：URL 列表、sitemap 发现（页数/文件数/元素数上限、SSRF 安全）、同步运行历史、失败告警、失败项一键重试（`POST /knowledge-sources/{id}/retry-failed`，error→active、单次 ≤500、保留增量游标）、组织级连接器健康概览（`GET /organizations/{org_id}/operations/connectors/overview`，只读聚合、≤100 源/truncated、`VIEW_ORGANIZATION` + 跨组织 404）
+- 组织级出站 Webhook（批次四十）：`/organizations/{org}/outbound-webhooks` CRUD/启停/删除/secret 轮换/同步测试；连接器同步失败终态后为启用且订阅 `connector.sync_failed` 的端点入队，worker 签名投递（2xx 成功，429/5xx/网络错误 1m/5m 退避、3 次后终止，其它 4xx/3xx 立即终止），入队失败不影响告警/同步。
 - 评测：检索 recall@k、rubric、答案质量、bad case 捕获
 
 ## 8. 已知边界 / 残余风险
@@ -125,6 +126,7 @@ frontend/src/
 - 连接器告警：通知服务 1 分钟同 title 去重会让审计计数略高；全部发送失败时冷却已消费；fan-out 在同步锁释放前执行。
 - 连接器失败项重试（批次三十八）：只重置 `status=error` 的 item（单次硬顶 500，重复调用分批），不触碰 `active`/`not_found`，保留 `document_id`/ETag/Last-Modified/`content_sha256` 与增量游标；先提交重置再复用 run-now 排队，暂停/创建者停用/已有同步时返回 `reset_count>0` + `queued=false`（重置不丢、不谎报排队）。若重置时该源已有同步在跑，运行中的同步在收尾时可能用旧的 item 快照覆盖本轮重置状态，下一轮同步会再次尝试；本批不做逐 item 重试、not_found 重置、清空 ETag 强制全量或自动重试策略变更。
 - 连接器健康概览（批次三十九）：只读聚合，不返回 URL/token/secret/知识库 id；`sources` 最多 100 条（失败优先、最近同步在前，超出 `truncated=true`），`totals` 始终覆盖全组织；`failing` = `last_status=failed` 或 `error_count>0`，`running` 以 `last_status=running` 为准（进程内 `_active_sources` 只做单飞，不单独上报），`due_soon` 含已过期未跑；门控/scope 与数据源家族一致（`CONNECTOR_ENABLED=false` → 404，API Key 需 `knowledge:read`）。前端卡片挂在 `/knowledge/sources` 数据源页顶部（该页无 admin 路由门禁，组织管理员可实际到达；仅 `isAdmin` 渲染），复用批次三十八重试入口并在成功后回读概览；组织切换清空旧组织数据，加载失败显示错误态而非旧源列表；不新增页面/路由。
+- 出站 Webhook（批次四十）：secret 只在创建/轮换响应出现一次，GET/审计/日志均不含 secret；URL 默认拒绝私网/环回/元数据（`OUTBOUND_WEBHOOK_ALLOW_PRIVATE=true` 仅本地开发例外），发送连接固定到 DNS 校验后的 IP、不跟随重定向、TLS 校验开启、连接 5s/总 10s、响应最多读 1 KiB；投递为 at-least-once（领取租约 60s，超时重领后旧 worker 的迟到结果按 attempts fencing 丢弃），可能重复投递；`OUTBOUND_WEBHOOKS_ENABLED` 默认关闭，关闭时管理 API 与投递 poll 均不工作；暂无投递历史 UI（仅最近状态）、自定义 headers/模板、Slack/飞书专用格式。
 - 无真实 Okta/Entra/IdP E2E；云上可用测试容器/模拟 IdP 补。
 - 迁移必须在 MySQL 上验证；SQLite 测试不能覆盖行锁/快照语义。
 
