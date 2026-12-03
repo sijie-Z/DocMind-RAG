@@ -346,9 +346,17 @@ async def test_initialize_advertises_resources_capability(env):
     raw = await env.make_key()
     async with _sdk_session(env, raw) as session:
         init = await session.initialize()
+        # mcp 2.3.0 无条件宣告 resources capability（只要处理器存在），因此
+        # 仅断言 capability 抓不住「覆写被删除/改名」。这里必须同时证明
+        # resources/list 真的由我们的覆写产出内容：删掉 DocumentResourceServer
+        # 的 list_resources 覆写后本用例必须红。
+        listed = await session.list_resources()
     assert init.server_info.name == "docmind-knowledge"
     assert init.capabilities.resources is not None
     assert init.capabilities.resources.subscribe is False
+    uris = {resource.uri for resource in listed.resources}
+    assert f"docmind://documents/{DOC_PUBLIC}" in uris
+    assert len(listed.resources) == len(VISIBLE_DOC_IDS)
 
 
 async def test_resources_list_fields_scope_and_order(env):
