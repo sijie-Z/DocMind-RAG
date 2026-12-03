@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **MCP Resources（竞品批次四十三）**：入站 MCP Server 新增只读文档资源
+  `docmind://documents/{id}`。`resources/list` 仅返回 key 绑定组织内 viewer ACL
+  可见文档（≤100、`updated_at` 倒序；含文件名、源类型/大小/更新时间描述与
+  `readOnlyHint`，无正文/存储路径）；列表与读取的 `mimeType` 是载荷类型
+  `text/plain`，源文件 MIME 在 `_meta.sourceMimeType`。`resources/read` 复用
+  `get_document` 的有界读取（默认 `MCP_SERVER_MAX_CHARS`，截断追加
+  `[truncated]`，`_meta.preview_chars` 为预览文本长度），跨组织/无权/不存在
+  统一 `Document not found`，非法 URI 固定 `Unsupported resource URI`（-32602），
+  列表/读取故障固定 -32603 安全文案；每次读取审计 `mcp_resource_read`
+  （document_id/字符数/outcome，不含正文或密钥）。现有六个只读工具行为不变。
+
 ## [1.24.0] - 2026-12-04
 
 ### Added
