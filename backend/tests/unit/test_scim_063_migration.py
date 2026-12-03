@@ -176,3 +176,28 @@ def test_migration_063_single_head_and_round_trip(tmp_path, monkeypatch):
     command.upgrade(cfg, NEW_REV)
     command.upgrade(cfg, NEW_REV)
     assert _column_names(db_path, TABLE) == NEW_COLUMNS
+
+
+def test_org_pk_is_not_autoincrement_for_schema_checker():
+    """MySQL schema checker 不得期待 AUTO_INCREMENT（迁移建表为普通 INTEGER PK）。"""
+    import importlib.util
+
+    from sqlalchemy.dialects import mysql
+
+    from app.models.scim import OrganizationScimSettings
+
+    column = OrganizationScimSettings.__table__.c.organization_id
+    assert column.primary_key is True
+    assert column.autoincrement is False
+    assert column.foreign_keys
+
+    spec = importlib.util.spec_from_file_location(
+        "check_schema_b37", BACKEND_ROOT / "scripts" / "check_schema.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _type, _nullable, _default, extra = module._expected_column_spec(
+        column, OrganizationScimSettings.__table__, mysql.dialect()
+    )
+    assert "auto_increment" not in extra

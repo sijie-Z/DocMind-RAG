@@ -190,6 +190,7 @@ class OrganizationScimSettings(Base):
         Integer,
         ForeignKey("organizations.id", ondelete="CASCADE"),
         primary_key=True,
+        autoincrement=False,  # 组织 ID 由调用方提供，绝不自增（与迁移 063 一致）
         comment="所属组织（同时也是唯一约束；删除组织时级联清理）",
     )
     group_role_mapping: Mapped[str | None] = mapped_column(

@@ -10,7 +10,7 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+import { mount, flushPromises, type DOMWrapper, type VueWrapper } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import naive from 'naive-ui'
 import zh from '@/locales/zh'
@@ -80,10 +80,10 @@ function mountPanel() {
   return mount(SsoSettingsPanel, { global: { plugins: [naive, i18n] } })
 }
 
-function groupValues(wrapper) {
+function groupValues(wrapper: VueWrapper): string[] {
   return wrapper
     .findAll('[data-testid="scim-mapping-group"] input')
-    .map((node) => (node.element as HTMLInputElement).value)
+    .map((node: DOMWrapper<Element>) => (node.element as HTMLInputElement).value)
 }
 
 describe('SsoSettingsPanel · SCIM 组→角色映射', () => {

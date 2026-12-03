@@ -43,6 +43,7 @@ def upgrade() -> None:
             sa.Integer(),
             sa.ForeignKey("organizations.id", ondelete="CASCADE"),
             primary_key=True,
+            autoincrement=False,  # FK 主键由调用方提供；显式关闭 AUTO_INCREMENT
             comment="所属组织（同时也是唯一约束；删除组织时级联清理）",
         ),
         sa.Column(
