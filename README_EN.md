@@ -535,7 +535,7 @@ streaming final-chunk `docmind_citations`) with public id / title / score only.
 `finish_reason` is always `stop`; `usage` is a server-side token estimate derived
 from input/output text length, not a value returned by the upstream model.
 
-**Inbound MCP Server (read-only knowledge base, batch 16 / batch 31 / batch 41)**:
+**Inbound MCP Server (read-only knowledge base, batch 16 / batch 31 / batch 41 / batch 43)**:
 `/api/v1/mcp/server` (Streamable HTTP, stateless + JSON responses). Disabled by
 default (`MCP_SERVER_ENABLED=false` returns 404). Accepts only
 `Authorization: Bearer dm_...` (requires the `knowledge:read` scope; the
@@ -566,7 +566,20 @@ retrieval/LLM call; when retrieval finds nothing the tool returns
 that already consumed tokens are recorded with `source=mcp` /
 `feature=mcp_ask`, plus an `mcp_ask_knowledge_base` audit event (never query
 text, answer body or secrets). Citations are deduplicated per document, capped
-at 10, and expose `cite_id` / `document_id` / `title` / `score`. Point any MCP
+at 10, and expose `cite_id` / `document_id` / `title` / `score`. Under the same
+organization + viewer-ACL boundary the server also exposes read-only **MCP
+Resources**: `resources/list` returns up to the 100 most recently updated
+documents visible to the API key's user (`uri=docmind://documents/{id}`, `name`
+is the filename, `mimeType` follows the document type, `description` carries
+type/size/updated time, `_meta.readOnlyHint=true`) and never returns document
+text, storage paths, cross-organization documents or other users' private
+documents; `resources/read` accepts only `docmind://documents/{id}`, reuses the
+bounded `get_document` reader (default `MCP_SERVER_MAX_CHARS`, with an explicit
+`[truncated]` marker appended when the text is cut), returns the same
+`Document not found` for cross-organization/private/invisible/missing documents,
+returns a fixed safe error for any other URI scheme or path, and writes an
+`mcp_resource_read` audit event (document_id/char count/outcome, never the text
+or secrets). Point any MCP
 client's Streamable HTTP URL at this endpoint. Counters are per replica;
 cross-replica consistency is future work.
 

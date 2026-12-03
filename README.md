@@ -473,7 +473,7 @@ SSE 流式（标准 `chat.completion.chunk` + `[DONE]`）；引用作为非破�
 **不改变**实际生成参数（仍使用服务端默认值）；`finish_reason` 恒为 `stop`；
 `usage` 是服务端按输入/输出文本长度估算的 token 数，不是上游模型返回值。
 
-**入站 MCP Server（只读知识库，批次十六 / 三十一 / 四十一）**：`/api/v1/mcp/server`
+**入站 MCP Server（只读知识库，批次十六 / 三十一 / 四十一 / 四十三）**：`/api/v1/mcp/server`
 （Streamable HTTP，stateless + JSON response）。默认关闭
 （`MCP_SERVER_ENABLED=false` 时一律 404）。只接受
 `Authorization: Bearer dm_...`（要求 `knowledge:read` scope，且 organization
@@ -495,7 +495,16 @@ SSE 流式（标准 `chat.completion.chunk` + `[DONE]`）；引用作为非破�
 错误）；无检索结果返回 `no_context=true` 且不调用 LLM。成功调用以及失败但已
 产生 token 的调用都以 `source=mcp` / `feature=mcp_ask` 记用量，并写审计事件
 `mcp_ask_knowledge_base`（不含查询词、答案正文或密钥）；引用按文档去重、最多
-10 条，字段为 `cite_id` / `document_id` / `title` / `score`。Claude Desktop /
+10 条，字段为 `cite_id` / `document_id` / `title` / `score`。同一组织 + viewer
+ACL 边界下还提供只读 **MCP Resources**：`resources/list` 返回当前 API key 用户
+可见、按 `updated_at` 倒序的最近 100 个文档（`uri=docmind://documents/{id}`，
+`name` 为文件名，`mimeType` 按文档类型，`description` 含类型/大小/更新时间，
+`_meta.readOnlyHint=true`），不返回正文、存储路径或跨组织/他人私有文档；
+`resources/read` 只接受 `docmind://documents/{id}`，复用 `get_document` 的有界
+读取（默认 `MCP_SERVER_MAX_CHARS`，截断时文本尾部追加 `[truncated]`），
+跨组织/私有不可见/不存在统一返回 `Document not found`，其它 URI scheme/路径
+返回固定安全错误；每次读取写 `mcp_resource_read` 审计（document_id/字符数/
+outcome，无正文或密钥）。Claude Desktop /
 Cursor 等 MCP 客户端把该 URL 配成 Streamable HTTP server 即可接入。多副本部署
 时各副本独立计数，跨副本一致性留后续。
 
