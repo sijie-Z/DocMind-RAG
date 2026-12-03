@@ -446,6 +446,30 @@ Gate, edit permission, cross-organization 404 and admin check are identical to
 run-now (`CONNECTOR_ENABLED=false` → 404; org admin + `knowledge:write` +
 `MANAGE_KNOWLEDGE_BASE`).
 
+**Connector health overview (batch 39)**: `GET
+/organizations/{org_id}/operations/connectors/overview` gives the operations
+panel a read-only organization-level aggregate (same gate as the data-source
+family: `CONNECTOR_ENABLED=false` → 404, API keys need `knowledge:read`; org
+admin / platform admin, `VIEW_ORGANIZATION` + organization isolation; a
+non-member of the target organization gets 404 without learning whether it
+exists). `totals` returns `sources` / `enabled` / `failing` (`last_status=failed`
+**or** the source still has `error` items) / `error_items` / `running`
+(`last_status=running`, written atomically when the sync lock is claimed) /
+`due_soon` (`next_sync_at <= now+1h`, including overdue). Each `sources` entry
+only contains id/name/source_type/enabled/last_status/last_error (truncated to
+≤200 chars)/last_synced_at/next_sync_at/item_count/error_count/running, capped
+at 100 rows (failing first, most recently synced first; `truncated=true` when
+there are more, while `totals` still covers the whole organization). Responses
+never contain URLs, tokens, secrets or knowledge-base ids; the endpoint is
+read-only and never triggers a sync. The **knowledge data-source page
+(`/knowledge/sources`) shows a "connector health" card at the top to admins**
+(that page has no admin route guard, so org admins can actually reach it):
+totals, the failing-source list (error tooltip / error count / last sync), and
+the batch-38 "retry failed items" action for sources with `error_count>0`,
+refreshing the overview after a successful retry. Switching organizations
+clears the previous organization's data, and a failed load shows an error state
+instead of the stale source list.
+
 **Sync run history boundary**: each source keeps only the newest
 `CONNECTOR_SYNC_RUN_RETENTION` (default 50) runs; older rows are deleted by id
 after ordering by `(started_at, id)`. Run

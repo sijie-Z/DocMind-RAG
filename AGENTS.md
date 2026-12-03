@@ -112,7 +112,7 @@ frontend/src/
 - 公开知识库只读检索/聊天/iframe 嵌入
 - 企业 SSO OIDC（PKCE/state/nonce/JWKS/JIT/角色映射/RP logout）
 - SCIM 2.0 Users（token 供应、禁用保护）+ Groups（组→角色，优先组织级 SCIM 映射，未配置回退 SSO `group_role_mapping`）
-- 连接器：URL 列表、sitemap 发现（页数/文件数/元素数上限、SSRF 安全）、同步运行历史、失败告警、失败项一键重试（`POST /knowledge-sources/{id}/retry-failed`，error→active、单次 ≤500、保留增量游标）
+- 连接器：URL 列表、sitemap 发现（页数/文件数/元素数上限、SSRF 安全）、同步运行历史、失败告警、失败项一键重试（`POST /knowledge-sources/{id}/retry-failed`，error→active、单次 ≤500、保留增量游标）、组织级连接器健康概览（`GET /organizations/{org_id}/operations/connectors/overview`，只读聚合、≤100 源/truncated、`VIEW_ORGANIZATION` + 跨组织 404）
 - 评测：检索 recall@k、rubric、答案质量、bad case 捕获
 
 ## 8. 已知边界 / 残余风险
@@ -124,6 +124,7 @@ frontend/src/
 - SCIM：Groups 角色映射优先级为组织级 SCIM 设置（`/organizations/{id}/scim/settings`）> SSO `group_role_mapping` > 无映射（只同步成员不改角色）；真实 MySQL RR 并发/死锁只在 SQL 顺序测试与编译守卫层面验证。
 - 连接器告警：通知服务 1 分钟同 title 去重会让审计计数略高；全部发送失败时冷却已消费；fan-out 在同步锁释放前执行。
 - 连接器失败项重试（批次三十八）：只重置 `status=error` 的 item（单次硬顶 500，重复调用分批），不触碰 `active`/`not_found`，保留 `document_id`/ETag/Last-Modified/`content_sha256` 与增量游标；先提交重置再复用 run-now 排队，暂停/创建者停用/已有同步时返回 `reset_count>0` + `queued=false`（重置不丢、不谎报排队）。若重置时该源已有同步在跑，运行中的同步在收尾时可能用旧的 item 快照覆盖本轮重置状态，下一轮同步会再次尝试；本批不做逐 item 重试、not_found 重置、清空 ETag 强制全量或自动重试策略变更。
+- 连接器健康概览（批次三十九）：只读聚合，不返回 URL/token/secret/知识库 id；`sources` 最多 100 条（失败优先、最近同步在前，超出 `truncated=true`），`totals` 始终覆盖全组织；`failing` = `last_status=failed` 或 `error_count>0`，`running` 以 `last_status=running` 为准（进程内 `_active_sources` 只做单飞，不单独上报），`due_soon` 含已过期未跑；门控/scope 与数据源家族一致（`CONNECTOR_ENABLED=false` → 404，API Key 需 `knowledge:read`）。前端卡片挂在 `/knowledge/sources` 数据源页顶部（该页无 admin 路由门禁，组织管理员可实际到达；仅 `isAdmin` 渲染），复用批次三十八重试入口并在成功后回读概览；组织切换清空旧组织数据，加载失败显示错误态而非旧源列表；不新增页面/路由。
 - 无真实 Okta/Entra/IdP E2E；云上可用测试容器/模拟 IdP 补。
 - 迁移必须在 MySQL 上验证；SQLite 测试不能覆盖行锁/快照语义。
 

@@ -33,7 +33,7 @@ from io import BytesIO
 from typing import Awaitable, Callable
 from urllib.parse import urlsplit
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -175,6 +175,12 @@ def _lock_ttl_seconds() -> int:
 # 批次三十八：单次「重试失败项」最多重置的 item 数。硬顶 500，调用方传入更大
 # 的 limit 也会被截断，避免一次清空海量失败条目；重复点击可分批消化。
 MAX_RETRY_FAILED_ITEMS = 500
+
+# 批次三十九：连接器健康概览。sources 列表最多返回 100 条（totals 仍按全组织
+# 聚合）；last_error 出参截断到 200 字符（源侧可存到 2000）；due_soon 窗口 1h。
+HEALTH_OVERVIEW_MAX_SOURCES = 100
+HEALTH_OVERVIEW_ERROR_MAX_CHARS = 200
+HEALTH_OVERVIEW_DUE_SOON = timedelta(hours=1)
 
 
 def _run_retention() -> int:
@@ -668,6 +674,143 @@ class ConnectorService:
             )
         ).scalars()
         return list(rows), int(total)
+
+    async def get_health_overview(
+        self,
+        db: AsyncSession,
+        org_id: int,
+        *,
+        max_sources: int = HEALTH_OVERVIEW_MAX_SOURCES,
+    ) -> dict:
+        """批次三十九：组织级连接器健康概览（只读聚合，不触发同步）。
+
+        口径：
+        - ``failing`` = ``last_status=failed`` 或该源仍有 ``status=error`` item；
+          只用 item 的**计数**，不把 URL/正文带出；
+        - ``error_items`` = 本组织全部 error item 数；
+        - ``running`` = ``last_status=running``（claim 时原子写入，跨进程一致）；
+        - ``due_soon`` = ``next_sync_at <= now + 1h``（含已过期未跑）。
+
+        查询形态：固定两条 SELECT —— 一条对 ``source LEFT JOIN item`` 的分组
+        子查询做 totals 聚合，一条取排序后的前 N 个源（N 默认 100，多取 1 条
+        判定 truncated）。无论源/条目多少都不按源或条目逐条查询（无 N+1），
+        也不读取关系属性（``items`` 的 selectin 加载不会触发）。
+        """
+        limit = max(1, min(int(max_sources), HEALTH_OVERVIEW_MAX_SOURCES))
+        due_cutoff = utcnow() + HEALTH_OVERVIEW_DUE_SOON
+        error_count = func.coalesce(
+            func.sum(case((KnowledgeSourceItem.status == ITEM_ERROR, 1), else_=0)), 0
+        )
+        per_source = (
+            select(
+                KnowledgeSource.id.label("id"),
+                KnowledgeSource.name.label("name"),
+                KnowledgeSource.source_type.label("source_type"),
+                KnowledgeSource.enabled.label("enabled"),
+                KnowledgeSource.last_status.label("last_status"),
+                KnowledgeSource.last_error.label("last_error"),
+                KnowledgeSource.last_synced_at.label("last_synced_at"),
+                KnowledgeSource.next_sync_at.label("next_sync_at"),
+                func.count(KnowledgeSourceItem.id).label("item_count"),
+                error_count.label("error_count"),
+            )
+            .select_from(KnowledgeSource)
+            .outerjoin(KnowledgeSourceItem, KnowledgeSourceItem.source_id == KnowledgeSource.id)
+            .where(KnowledgeSource.organization_id == org_id)
+            .group_by(
+                KnowledgeSource.id,
+                KnowledgeSource.name,
+                KnowledgeSource.source_type,
+                KnowledgeSource.enabled,
+                KnowledgeSource.last_status,
+                KnowledgeSource.last_error,
+                KnowledgeSource.last_synced_at,
+                KnowledgeSource.next_sync_at,
+            )
+            .subquery()
+        )
+        failing = or_(
+            per_source.c.last_status == SOURCE_FAILED,
+            per_source.c.error_count > 0,
+        )
+        totals_row = (
+            await db.execute(
+                select(
+                    func.count(per_source.c.id),
+                    func.coalesce(func.sum(case((per_source.c.enabled.is_(True), 1), else_=0)), 0),
+                    func.coalesce(func.sum(case((failing, 1), else_=0)), 0),
+                    func.coalesce(func.sum(per_source.c.error_count), 0),
+                    func.coalesce(
+                        func.sum(case((per_source.c.last_status == SOURCE_RUNNING, 1), else_=0)),
+                        0,
+                    ),
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    and_(
+                                        per_source.c.next_sync_at.is_not(None),
+                                        per_source.c.next_sync_at <= due_cutoff,
+                                    ),
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ),
+                )
+            )
+        ).one()
+
+        # 失败源优先；同组内最近同步在前（null 最后），再按名称/ID 稳定排序。
+        rows = (
+            await db.execute(
+                select(per_source)
+                .order_by(
+                    case((failing, 1), else_=0).desc(),
+                    per_source.c.last_synced_at.is_(None),
+                    per_source.c.last_synced_at.desc(),
+                    per_source.c.name.asc(),
+                    per_source.c.id.asc(),
+                )
+                .limit(limit + 1)
+            )
+        ).all()
+        truncated = len(rows) > limit
+
+        sources: list[dict] = []
+        for row in rows[:limit]:
+            last_error = row.last_error or None
+            if last_error is not None:
+                last_error = last_error[:HEALTH_OVERVIEW_ERROR_MAX_CHARS]
+            sources.append(
+                {
+                    "id": row.id,
+                    "name": row.name,
+                    "source_type": row.source_type or SOURCE_TYPE_URL,
+                    "enabled": bool(row.enabled),
+                    "last_status": row.last_status,
+                    "last_error": last_error,
+                    "last_synced_at": row.last_synced_at,
+                    "next_sync_at": row.next_sync_at,
+                    "item_count": int(row.item_count or 0),
+                    "error_count": int(row.error_count or 0),
+                    "running": row.last_status == SOURCE_RUNNING,
+                }
+            )
+        return {
+            "totals": {
+                "sources": int(totals_row[0] or 0),
+                "enabled": int(totals_row[1] or 0),
+                "failing": int(totals_row[2] or 0),
+                "error_items": int(totals_row[3] or 0),
+                "running": int(totals_row[4] or 0),
+                "due_soon": int(totals_row[5] or 0),
+            },
+            "sources": sources,
+            "truncated": truncated,
+        }
 
     async def get_source(self, db: AsyncSession, org_id: int, source_id: str) -> KnowledgeSource:
         source = (
