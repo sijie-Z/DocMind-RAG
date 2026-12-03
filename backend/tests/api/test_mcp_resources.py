@@ -9,7 +9,9 @@
 - 读取：``docmind://documents/{id}`` 返回有界文本；超限/预览不完整时文本尾部
   有明确 ``[truncated]`` 标记；私有文档 ACL 生效（本人/授权可读，他人私有不可）；
 - 边界：跨组织 / 无权 / 不存在统一同一条 not-found；非法 URI / 其它 scheme /
-  多路径段安全错误（不含内部信息）；
+  多路径段返回固定 ``Unsupported resource URI`` 且为 -32602（INVALID_PARAMS）；
+- 故障：列表查询/投影与正文读取异常都返回固定 -32603 安全文案，不含
+  DB DSN、MinIO 路径或原始异常文本；
 - 审计：``mcp_resource_read`` 只含 resource/org/document_id/chars/latency/outcome，
   绝不含正文或原始 key；
 - 回归：现有六个工具与 tools/list 行为不变；未注册资源模板时为空列表。
@@ -19,6 +21,8 @@
 - 去掉 viewer ACL → 私有文档列表/读取用例红；
 - 去掉正文上限或截断标记 → 有界读取用例红；
 - 放行非法 URI/scheme → 非法 URI 用例红；
+- 非法 URI 使用通用 ResourceError（-32603）→ 非法 URI code 用例红；
+- 列表/读取故障映射成 code 0 或泄露异常文本 → 故障用例红；
 - 去掉审计 → 审计用例红；
 - 列表投影带正文/路径 → 列表字段用例红；
 - 资源未注册/覆写失效 → capability 与发现用例红。
@@ -389,18 +393,25 @@ async def test_resources_list_fields_scope_and_order(env):
 
     public = by_name["public.pdf"]
     assert public.uri == f"docmind://documents/{DOC_PUBLIC}"
-    assert public.mime_type == "application/pdf"
-    assert public.size == 1024
+    # 读取返回的是解析文本，不是源文件二进制：载荷 mimeType 为 text/plain，
+    # 源文件类型在 _meta.sourceMimeType 与 description 中；size 留空避免
+    # 把源文件字节数误读成资源正文大小。
+    assert public.mime_type == "text/plain"
+    assert public.size is None
     assert "PDF" in public.description
     assert "1.0 KB" in public.description
     assert "updated" in public.description
     assert public.annotations is not None
     assert public.annotations.audience == ["assistant"]
-    assert public.meta == {"readOnlyHint": True}
+    assert public.meta == {
+        "readOnlyHint": True,
+        "sourceMimeType": "application/pdf",
+    }
 
     granted = by_name["granted.txt"]
     assert granted.mime_type == "text/plain"
-    assert granted.size == 512
+    assert granted.size is None
+    assert granted.meta["sourceMimeType"] == "text/plain"
 
     # 列表绝不带正文或存储路径。
     serialized = "\n".join(str(resource) for resource in result.resources)
@@ -462,11 +473,13 @@ async def test_resource_read_returns_bounded_text(env):
     content = result.contents[0]
     assert content.uri == f"docmind://documents/{DOC_PUBLIC}"
     assert content.text == PUBLIC_TEXT
-    assert content.mime_type == "application/pdf"
+    # 载荷是解析文本；源文件 MIME 在 _meta.sourceMimeType。
+    assert content.mime_type == "text/plain"
     assert content.meta == {
         "document_id": DOC_PUBLIC,
         "truncated": False,
-        "total_chars": len(PUBLIC_TEXT),
+        "preview_chars": len(PUBLIC_TEXT),
+        "sourceMimeType": "application/pdf",
     }
 
     calls = _resource_calls(env.audit)
@@ -490,8 +503,10 @@ async def test_resource_read_truncates_and_marks(env, monkeypatch):
     assert content.text.startswith("Hello")
     assert content.text.endswith("\n\n[truncated]")
     assert content.text[:5] == PUBLIC_TEXT[:5]
+    assert content.mime_type == "text/plain"
     assert content.meta["truncated"] is True
-    assert content.meta["total_chars"] == len(PUBLIC_TEXT)
+    assert content.meta["preview_chars"] == len(PUBLIC_TEXT)
+    assert content.meta["sourceMimeType"] == "application/pdf"
 
     calls = _resource_calls(env.audit)
     assert len(calls) == 1
@@ -567,7 +582,8 @@ async def test_resource_read_rejects_malformed_uri(env, uri):
         await session.initialize()
         error = await _expect_mcp_error(session, uri)
     assert error.message == UNSUPPORTED_URI
-    assert error.code == INTERNAL_ERROR
+    # 非法 URI 是客户端参数错误：SDK 把 ResourceNotFoundError 映射为 -32602。
+    assert error.code == INVALID_PARAMS
     assert "Traceback" not in error.message
     assert "File" not in error.message
 
@@ -577,6 +593,71 @@ async def test_resource_read_rejects_malformed_uri(env, uri):
     assert detail["outcome"] == "invalid_uri"
     assert detail["document_id"] is None
     assert detail["chars"] == 0
+
+
+# ── failure paths: fixed safe errors, no leak ───────────────────────
+
+
+class _FailingCatalog:
+    async def list_resource_documents(self, *args, **kwargs):
+        raise RuntimeError("mysql://root:secret@db.internal/prod")
+
+
+async def test_resources_list_query_failure_is_fixed_internal_error(env, monkeypatch):
+    monkeypatch.setattr(mcp_resources, "mcp_catalog_service", _FailingCatalog())
+    raw = await env.make_key()
+    async with _sdk_session(env, raw) as session:
+        await session.initialize()
+        with pytest.raises(MCPError) as excinfo:
+            await session.list_resources()
+
+    error = excinfo.value
+    # legacy dispatcher 对未知异常会给 code=0；这里必须显式 -32603。
+    assert error.code == INTERNAL_ERROR
+    assert error.message == mcp_resources.UNAVAILABLE_MESSAGE
+    assert "secret" not in error.message.lower()
+    assert "mysql" not in error.message.lower()
+
+
+async def test_resources_list_projection_failure_is_fixed_internal_error(env, monkeypatch):
+    def boom(document):
+        raise RuntimeError("minio://bucket/secret-object")
+
+    monkeypatch.setattr(mcp_resources, "_project_resource", boom)
+    raw = await env.make_key()
+    async with _sdk_session(env, raw) as session:
+        await session.initialize()
+        with pytest.raises(MCPError) as excinfo:
+            await session.list_resources()
+
+    error = excinfo.value
+    assert error.code == INTERNAL_ERROR
+    assert error.message == mcp_resources.UNAVAILABLE_MESSAGE
+    assert "minio" not in error.message.lower()
+    assert "secret" not in error.message.lower()
+
+
+async def test_resource_read_content_failure_is_fixed_safe_error(env, monkeypatch):
+    async def boom(db, document_id):
+        raise RuntimeError("minio://bucket/private/object")
+
+    monkeypatch.setattr(mcp_resources, "load_document_preview_text", boom)
+    raw = await env.make_key()
+    async with _sdk_session(env, raw) as session:
+        await session.initialize()
+        error = await _expect_mcp_error(session, f"docmind://documents/{DOC_PUBLIC}")
+
+    assert error.code == INTERNAL_ERROR
+    assert error.message == mcp_resources.CONTENT_UNAVAILABLE_MESSAGE
+    assert "minio" not in error.message.lower()
+    assert "bucket" not in error.message.lower()
+
+    calls = _resource_calls(env.audit)
+    assert len(calls) == 1
+    detail = json.loads(calls[0]["detail"])
+    assert detail["outcome"] == "error"
+    assert detail["chars"] == 0
+    assert PUBLIC_TEXT not in calls[0]["detail"]
 
 
 # ── regression: existing tools unchanged ─────────────────────────────

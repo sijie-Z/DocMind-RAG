@@ -570,14 +570,20 @@ at 10, and expose `cite_id` / `document_id` / `title` / `score`. Under the same
 organization + viewer-ACL boundary the server also exposes read-only **MCP
 Resources**: `resources/list` returns up to the 100 most recently updated
 documents visible to the API key's user (`uri=docmind://documents/{id}`, `name`
-is the filename, `mimeType` follows the document type, `description` carries
-type/size/updated time, `_meta.readOnlyHint=true`) and never returns document
+is the filename, `mimeType` is always `text/plain` because reads return parsed
+text rather than the source binary, the source MIME is in
+`_meta.sourceMimeType`, `description` carries source type/size/updated time,
+`_meta.readOnlyHint=true`) and never returns document
 text, storage paths, cross-organization documents or other users' private
 documents; `resources/read` accepts only `docmind://documents/{id}`, reuses the
 bounded `get_document` reader (default `MCP_SERVER_MAX_CHARS`, with an explicit
-`[truncated]` marker appended when the text is cut), returns the same
+`[truncated]` marker appended when the text is cut; contents
+`_meta.preview_chars` is the preview text length and `_meta.sourceMimeType` the
+source MIME), returns the same
 `Document not found` for cross-organization/private/invisible/missing documents,
-returns a fixed safe error for any other URI scheme or path, and writes an
+returns a fixed `Unsupported resource URI` (-32602) for any other URI scheme or
+path, maps list-query/projection/content-read failures to a fixed -32603 safe
+message (no DSN, MinIO path or exception text), and writes an
 `mcp_resource_read` audit event (document_id/char count/outcome, never the text
 or secrets). Point any MCP
 client's Streamable HTTP URL at this endpoint. Counters are per replica;

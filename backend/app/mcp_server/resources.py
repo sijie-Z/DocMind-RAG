@@ -11,13 +11,19 @@ MCP 客户端除了 tools 还能以 resources 方式发现和读取内容。本�
   （``resources`` capability）与 tools 面仍由 SDK 负责。
 - **列表**：仅 key 绑定组织内、viewer ACL 可见的文档；按 ``updated_at``
   倒序最多 ``MAX_RESOURCE_DOCUMENTS`` 条。每个资源只含 uri / 文件名 /
-  mimeType / 简短描述（类型、大小、更新时间）/ 大小与只读标记；
-  **绝不返回正文、MinIO URL/路径或跨组织文档**。
+  简短描述（源文件类型、大小、更新时间）与只读标记；``mimeType`` 固定为
+  ``text/plain``（读取返回的是解析文本而非源文件二进制），源文件 MIME 放在
+  ``_meta.sourceMimeType``，源文件字节数只出现在描述里，``size`` 留空以避免
+  把「源文件大小」误读成「资源正文大小」；**绝不返回正文、MinIO URL/路径或
+  跨组织文档**。内部查询/投影失败统一映射为 -32603 固定安全文案。
 - **读取**：只接受 ``docmind://documents/{id}``。组织 + viewer ACL 校验，
   跨组织 / 私有不可见 / 不存在统一返回同一条 not-found 文案（不泄露存在性）；
   正文复用 ``get_document`` 的有界读取（``load_document_preview_text``），
   超过 ``MCP_SERVER_MAX_CHARS`` 或预览本身不完整时在文本尾部追加明确
-  ``[truncated]`` 标记。
+  ``[truncated]`` 标记。读取内容的 ``mimeType`` 为 ``text/plain``，源文件
+  MIME 在 contents ``_meta.sourceMimeType``；``_meta.preview_chars`` 是本次
+  实际返回的预览文本长度（截断时不是全文长度），``_meta.truncated`` 显式标注。
+  非法 scheme/路径返回固定 ``Unsupported resource URI``（-32602）。
 - **审计**：每次读取写 ``mcp_resource_read``，只含 resource / organization_id /
   document_id / chars / latency / outcome；绝不含正文、文件名或原始 API key。
 """
@@ -36,7 +42,8 @@ from urllib.parse import quote, unquote
 from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ResourceNotFoundError
-from mcp.types import Annotations
+from mcp.shared.exceptions import MCPError
+from mcp.types import INTERNAL_ERROR, Annotations
 from mcp.types import Resource as MCPResource
 from pydantic import AnyUrl
 
@@ -104,16 +111,19 @@ def parse_document_resource_uri(uri: str) -> str:
     """解析 ``docmind://documents/{id}``；其它 scheme/路径一律安全错误。
 
     只接受恰好一个路径段；百分号编码先解码再用白名单字符集校验（``%2F``
-    解码出的 ``/`` 会被拒绝）。错误文案固定，不包含内部信息。
+    解码出的 ``/`` 会被拒绝）。错误文案固定，不包含内部信息。使用
+    ``ResourceNotFoundError`` 而不是通用 ``ResourceError``：SDK 的
+    ``_handle_read_resource`` 会把前者映射为 -32602（INVALID_PARAMS），
+    把后者映射为 -32603；非法 URI 属于客户端参数错误。
     """
     if not isinstance(uri, str) or not uri.startswith(RESOURCE_URI_PREFIX):
-        raise ResourceError(UNSUPPORTED_URI_MESSAGE)
+        raise ResourceNotFoundError(UNSUPPORTED_URI_MESSAGE)
     raw = uri[len(RESOURCE_URI_PREFIX) :]
     if not raw or "/" in raw or "?" in raw or "#" in raw:
-        raise ResourceError(UNSUPPORTED_URI_MESSAGE)
+        raise ResourceNotFoundError(UNSUPPORTED_URI_MESSAGE)
     document_id = unquote(raw)
     if not is_valid_document_id(document_id):
-        raise ResourceError(UNSUPPORTED_URI_MESSAGE)
+        raise ResourceNotFoundError(UNSUPPORTED_URI_MESSAGE)
     return document_id
 
 
@@ -161,12 +171,17 @@ def _project_resource(document: _ResourceDocument) -> MCPResource:
         uri=document_resource_uri(document.id),
         name=document.filename or document.id,
         description=_resource_description(document),
-        mime_type=resource_mime_type(document.file_type),
-        size=document.file_size if isinstance(document.file_size, int) else None,
+        # 读取返回的是解析文本，不是源文件二进制：mimeType 描述载荷类型，
+        # 源类型/源字节数只在 description 与 _meta.sourceMimeType 中出现。
+        mime_type="text/plain",
+        size=None,
         # MCP annotations 没有 readOnly 字段（audience/priority/lastModified）；
         # 只读语义放在 _meta.readOnlyHint（与 ToolAnnotations 同名），客户端可忽略。
         annotations=Annotations(audience=["assistant"], last_modified=updated),
-        meta={"readOnlyHint": True},
+        meta={
+            "readOnlyHint": True,
+            "sourceMimeType": resource_mime_type(document.file_type),
+        },
     )
 
 
@@ -242,7 +257,10 @@ async def list_document_resources() -> list[MCPResource]:
     """列出 key 绑定组织内 viewer 可见文档；≤100、updated_at 倒序、无正文。"""
     identity = get_mcp_identity()
     if identity is None:
-        raise ResourceError(CONTEXT_UNAVAILABLE_MESSAGE)
+        # resources/list 的 SDK 处理器没有像 resources/read 那样把通用异常
+        # 转成 MCPError；legacy dispatcher 对未知异常固定 code=0。这里直接抛
+        # MCPError，保证客户端拿到固定 -32603 安全文案。
+        raise MCPError(INTERNAL_ERROR, CONTEXT_UNAVAILABLE_MESSAGE)
 
     try:
         async with identity.session_factory() as db:
@@ -252,13 +270,16 @@ async def list_document_resources() -> list[MCPResource]:
                 identity.user_id,
                 limit=MAX_RESOURCE_DOCUMENTS,
             )
+        # 投影也必须在守护范围内：单个文档的字段异常同样不得以 code=0 或
+        # 原始异常文本泄露到客户端。
+        return [
+            _project_resource(document)
+            for document in documents
+            if is_valid_document_id(document.id)
+        ]
     except Exception as exc:  # noqa: BLE001 — 内部状态/堆栈不得外泄
         logger.warning("mcp resource listing failed: %s", type(exc).__name__)
-        raise ResourceError(UNAVAILABLE_MESSAGE) from None
-
-    return [
-        _project_resource(document) for document in documents if is_valid_document_id(document.id)
-    ]
+        raise MCPError(INTERNAL_ERROR, UNAVAILABLE_MESSAGE) from None
 
 
 async def read_document_resource(uri: str) -> list[ReadResourceContents]:
@@ -333,11 +354,15 @@ async def read_document_resource(uri: str) -> list[ReadResourceContents]:
     return [
         ReadResourceContents(
             content=text,
-            mime_type=resource_mime_type(document.file_type),
+            # 载荷是解析后的文本，不是源文件二进制。
+            mime_type="text/plain",
             meta={
                 "document_id": document_id,
                 "truncated": truncated,
-                "total_chars": len(content),
+                # 预览读取到的可用文本长度：全文可能更长；本次实际返回的
+                # 文本还受 MCP_SERVER_MAX_CHARS 限制（见 truncated）。
+                "preview_chars": len(content),
+                "sourceMimeType": resource_mime_type(document.file_type),
             },
         )
     ]

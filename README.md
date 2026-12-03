@@ -498,13 +498,17 @@ SSE 流式（标准 `chat.completion.chunk` + `[DONE]`）；引用作为非破�
 10 条，字段为 `cite_id` / `document_id` / `title` / `score`。同一组织 + viewer
 ACL 边界下还提供只读 **MCP Resources**：`resources/list` 返回当前 API key 用户
 可见、按 `updated_at` 倒序的最近 100 个文档（`uri=docmind://documents/{id}`，
-`name` 为文件名，`mimeType` 按文档类型，`description` 含类型/大小/更新时间，
+`name` 为文件名，`mimeType` 固定 `text/plain`（读取返回解析文本而非源文件），
+源文件 MIME 在 `_meta.sourceMimeType`，`description` 含源类型/大小/更新时间，
 `_meta.readOnlyHint=true`），不返回正文、存储路径或跨组织/他人私有文档；
 `resources/read` 只接受 `docmind://documents/{id}`，复用 `get_document` 的有界
-读取（默认 `MCP_SERVER_MAX_CHARS`，截断时文本尾部追加 `[truncated]`），
+读取（默认 `MCP_SERVER_MAX_CHARS`，截断时文本尾部追加 `[truncated]`，contents
+`_meta.preview_chars` 是预览文本长度、`_meta.sourceMimeType` 是源文件类型），
 跨组织/私有不可见/不存在统一返回 `Document not found`，其它 URI scheme/路径
-返回固定安全错误；每次读取写 `mcp_resource_read` 审计（document_id/字符数/
-outcome，无正文或密钥）。Claude Desktop /
+返回固定 `Unsupported resource URI`（-32602）；列表查询/投影或正文读取故障
+返回固定 -32603 安全文案（不含 DSN、MinIO 路径或异常文本）；每次读取写
+`mcp_resource_read` 审计（document_id/字符数/outcome，无正文或密钥）。
+Claude Desktop /
 Cursor 等 MCP 客户端把该 URL 配成 Streamable HTTP server 即可接入。多副本部署
 时各副本独立计数，跨副本一致性留后续。
 
