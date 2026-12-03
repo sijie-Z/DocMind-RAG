@@ -33,6 +33,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     func,
     text,
@@ -168,6 +169,49 @@ class OrganizationScimGroup(Base):
         return (
             f"<OrganizationScimGroup(id={self.id}, organization_id={self.organization_id}, "
             f"display_name={self.display_name!r})>"
+        )
+
+
+class OrganizationScimSettings(Base):
+    """组织级 SCIM 设置（批次三十七）：独立的 Group → 角色映射。
+
+    与 SSO 配置解耦：没有配置 SSO 的组织也能为 SCIM Groups 配置角色映射。
+    ``group_role_mapping`` 与 SSO 使用同一 JSON 口径（组名 → ``org_admin``/
+    ``user``）；NULL/空对象表示不启用 SCIM 映射，SCIM 同步回退到 SSO 映射，
+    两者都为空时只同步成员关系、不改角色。
+
+    每组织至多一行（``organization_id`` 同时是主键与 ``ON DELETE CASCADE``
+    外键）；``updated_by`` 在用户删除时 ``SET NULL``，仅作审计展示，不参与授权。
+    """
+
+    __tablename__ = "organization_scim_settings"
+
+    organization_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        primary_key=True,
+        autoincrement=False,  # 组织 ID 由调用方提供，绝不自增（与迁移 063 一致）
+        comment="所属组织（同时也是唯一约束；删除组织时级联清理）",
+    )
+    group_role_mapping: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="JSON object：SCIM 组 displayName -> org_admin/user（NULL=不启用 SCIM 映射）",
+    )
+    updated_by: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="最后更新者（用户删除时置 NULL；不参与授权）",
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    def __repr__(self) -> str:  # pragma: no cover - 防御：repr 不含映射内容
+        return (
+            f"<OrganizationScimSettings(organization_id={self.organization_id}, "
+            f"mapping_set={self.group_role_mapping is not None})>"
         )
 
 

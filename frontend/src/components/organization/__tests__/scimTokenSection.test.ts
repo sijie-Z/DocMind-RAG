@@ -40,6 +40,8 @@ const scimApiMock = vi.hoisted(() => ({
   listScimTokens: vi.fn(),
   createScimToken: vi.fn(),
   revokeScimToken: vi.fn(),
+  getScimSettings: vi.fn(),
+  updateScimSettings: vi.fn(),
 }))
 vi.mock('@/api/scim', () => scimApiMock)
 
@@ -105,6 +107,14 @@ describe('SsoSettingsPanel · SCIM 令牌区块', () => {
     vi.clearAllMocks()
     ssoApiMock.getOrganizationSso.mockResolvedValue(ssoDisabled)
     scimApiMock.listScimTokens.mockResolvedValue({ data: { items: [] } })
+    scimApiMock.getScimSettings.mockResolvedValue({
+      data: {
+        organization_id: 7,
+        group_role_mapping: null,
+        updated_at: null,
+        updated_by: null,
+      },
+    })
   })
 
   it('列表只显示前缀/时间/状态，不渲染 token 或 hash', async () => {

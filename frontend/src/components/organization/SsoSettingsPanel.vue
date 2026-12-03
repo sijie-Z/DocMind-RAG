@@ -245,6 +245,85 @@
             </n-table>
           </div>
         </n-spin>
+
+        <n-divider />
+        <section data-testid="scim-settings-section">
+          <h4 class="mb-2 text-sm font-medium">{{ t('scim.mappingTitle') }}</h4>
+          <n-alert
+            v-if="scimSettingsLoadError"
+            type="error"
+            :show-icon="true"
+            data-testid="scim-settings-load-error"
+          >
+            <div class="flex items-center justify-between gap-4">
+              <span>{{ scimSettingsLoadError }}</span>
+              <n-button size="small" data-testid="scim-settings-retry" @click="loadScimSettings">
+                {{ t('common.retry') }}
+              </n-button>
+            </div>
+          </n-alert>
+          <n-spin :show="scimSettingsLoading">
+            <div v-if="scimSettingsLoaded && !scimSettingsLoadError" class="min-h-8">
+              <div
+                v-for="(row, index) in scimMappingRows"
+                :key="index"
+                class="mb-2 flex items-center gap-2"
+                data-testid="scim-mapping-row"
+              >
+                <n-input
+                  v-model:value="row.group"
+                  :placeholder="t('scim.mappingGroupPlaceholder')"
+                  data-testid="scim-mapping-group"
+                />
+                <n-select
+                  v-model:value="row.role"
+                  :options="roleOptions"
+                  class="w-36 shrink-0"
+                  data-testid="scim-mapping-role"
+                />
+                <n-button
+                  quaternary
+                  type="error"
+                  size="small"
+                  data-testid="scim-mapping-remove"
+                  @click="removeScimMappingRow(index)"
+                >
+                  {{ t('common.delete') }}
+                </n-button>
+              </div>
+              <n-button
+                size="small"
+                dashed
+                data-testid="scim-mapping-add"
+                @click="addScimMappingRow"
+              >
+                {{ t('scim.addMapping') }}
+              </n-button>
+              <p class="mt-1 text-xs text-slate-400" data-testid="scim-mapping-fallback-hint">
+                {{ t('scim.mappingFallbackHint') }}
+              </p>
+              <div class="mt-3 flex flex-wrap gap-2">
+                <n-button
+                  type="primary"
+                  size="small"
+                  :loading="scimMappingSaving"
+                  data-testid="scim-mapping-save"
+                  @click="saveScimMapping"
+                >
+                  {{ t('common.save') }}
+                </n-button>
+                <n-button
+                  size="small"
+                  :disabled="scimMappingSaving"
+                  data-testid="scim-mapping-clear"
+                  @click="clearScimMapping"
+                >
+                  {{ t('scim.clearMapping') }}
+                </n-button>
+              </div>
+            </div>
+          </n-spin>
+        </section>
       </template>
     </section>
 
@@ -280,8 +359,11 @@ import {
 } from '@/api/sso'
 import {
   createScimToken as createScimTokenApi,
+  getScimSettings,
   listScimTokens,
   revokeScimToken as revokeScimTokenApi,
+  updateScimSettings,
+  type ScimSettings,
   type ScimToken,
 } from '@/api/scim'
 import { copyToClipboard, formatDateTime } from '@/utils/format'
@@ -490,6 +572,13 @@ const scimName = ref('')
 const scimTokens = ref<ScimToken[]>([])
 const scimPlaintext = ref('')
 
+// 批次三十七：SCIM 组→角色映射（独立于 SSO；未配置时回退 SSO 映射）。
+const scimSettingsLoading = ref(false)
+const scimSettingsLoaded = ref(false)
+const scimSettingsLoadError = ref('')
+const scimMappingSaving = ref(false)
+const scimMappingRows = ref<MappingRow[]>([])
+
 let scimLoadSeq = 0
 
 const scimErrorStatus = (error: unknown): number | undefined =>
@@ -579,6 +668,95 @@ const revokeScimTokenRow = async (token: ScimToken) => {
   }
 }
 
+// ── SCIM 组→角色映射设置（批次三十七）────────────────────────────────
+// 保存时发送全部非空行（组名 trim、角色原样），空列表发送 {}（不启用映射）；
+// 清空发送 null。未配置时后端回退到 SSO 映射。
+const applyScimSettings = (next: ScimSettings) => {
+  scimMappingRows.value = Object.entries(next.group_role_mapping || {}).map(
+    ([group, role]) => ({
+      group,
+      role: role === 'org_admin' ? 'org_admin' : 'user',
+    })
+  )
+  scimSettingsLoaded.value = true
+}
+
+const addScimMappingRow = () => {
+  scimMappingRows.value.push({ group: '', role: 'user' })
+}
+
+const removeScimMappingRow = (index: number) => {
+  scimMappingRows.value.splice(index, 1)
+}
+
+let scimSettingsLoadSeq = 0
+
+const loadScimSettings = async () => {
+  if (!organizationId.value) return
+  const id = organizationId.value
+  const seq = ++scimSettingsLoadSeq
+  scimSettingsLoading.value = true
+  scimSettingsLoaded.value = false
+  scimSettingsLoadError.value = ''
+  scimMappingRows.value = []
+  try {
+    const response = await getScimSettings(id)
+    if (seq !== scimSettingsLoadSeq) return
+    applyScimSettings(response.data)
+  } catch (error: unknown) {
+    if (seq !== scimSettingsLoadSeq) return
+    if (scimErrorStatus(error) === 404) {
+      scimDisabled.value = true
+      return
+    }
+    scimSettingsLoadError.value = t('scim.mappingLoadFailed')
+  } finally {
+    if (seq === scimSettingsLoadSeq) scimSettingsLoading.value = false
+  }
+}
+
+const saveScimMapping = async () => {
+  if (!organizationId.value || !scimSettingsLoaded.value || scimSettingsLoadError.value) return
+  scimMappingSaving.value = true
+  try {
+    const mapping = Object.fromEntries(
+      scimMappingRows.value
+        .map((row) => [row.group.trim(), row.role] as const)
+        .filter(([group]) => Boolean(group))
+    )
+    const response = await updateScimSettings(organizationId.value, mapping)
+    applyScimSettings(response.data)
+    message.success(t('scim.mappingSaved'))
+  } catch (error: unknown) {
+    if (scimErrorStatus(error) === 404) {
+      scimDisabled.value = true
+      return
+    }
+    message.error(t('scim.mappingSaveFailed'))
+  } finally {
+    scimMappingSaving.value = false
+  }
+}
+
+const clearScimMapping = async () => {
+  if (!organizationId.value || !scimSettingsLoaded.value || scimSettingsLoadError.value) return
+  scimMappingSaving.value = true
+  try {
+    const response = await updateScimSettings(organizationId.value, null)
+    applyScimSettings(response.data)
+    message.success(t('scim.mappingCleared'))
+  } catch (error: unknown) {
+    if (scimErrorStatus(error) === 404) {
+      scimDisabled.value = true
+      return
+    }
+    message.error(t('scim.mappingClearFailed'))
+  } finally {
+    scimMappingSaving.value = false
+  }
+}
+
 watch(organizationId, load, { immediate: true })
 watch(organizationId, loadScimTokens, { immediate: true })
+watch(organizationId, loadScimSettings, { immediate: true })
 </script>
