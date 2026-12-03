@@ -254,7 +254,7 @@ DocMind/
 | Chat | `/chat` | Session CRUD, SSE streaming Q&A, strict mode, debug endpoints, OpenAI-compatible `/chat/completions` |
 | Knowledge | `/knowledge` | Knowledge retrieval, statistics, settings, retrieval eval cases and run history (bad case capture) |
 | Knowledge Bases | `/knowledge-bases` | Multi-knowledge-base entity CRUD (organization-scoped) |
-| Data Sources | `/knowledge-sources` | URL/sitemap/GitHub/Notion/S3 connector: source CRUD, sync-now, scheduled incremental fetch; `url` sources fetch configured pages, `sitemap` sources discover the whole site before incremental fetch, `github` sources recursively discover Markdown/text files in a repository + branch and sync by blob SHA, `notion` sources BFS-discover a page tree from root pages and sync by `last_edited_time`, and `s3` sources discover text objects and PDF/DOCX/XLSX/PPTX under a bucket + prefix and sync by object ETag; every run that actually holds the sync lock (including skipped/interrupted) leaves a read-only run-history row at `/runs`; pre-claim locked/in_progress attempts are not recorded (batches 20/23/24/28/29/30, gated by `CONNECTOR_ENABLED`) |
+| Data Sources | `/knowledge-sources` | URL/sitemap/GitHub/Notion/S3 connector: source CRUD, sync-now, failed-item retry (`/retry-failed`), scheduled incremental fetch; `url` sources fetch configured pages, `sitemap` sources discover the whole site before incremental fetch, `github` sources recursively discover Markdown/text files in a repository + branch and sync by blob SHA, `notion` sources BFS-discover a page tree from root pages and sync by `last_edited_time`, and `s3` sources discover text objects and PDF/DOCX/XLSX/PPTX under a bucket + prefix and sync by object ETag; every run that actually holds the sync lock (including skipped/interrupted) leaves a read-only run-history row at `/runs`; pre-claim locked/in_progress attempts are not recorded (batches 20/23/24/28/29/30, gated by `CONNECTOR_ENABLED`) |
 | Rubric Eval | `/eval` | Answer-level rubric specs (weighted yes/no with NEUTRAL/STRICT/LENIENT remapping), immutable versions and read-only diff, judge/fake runs with judge-vs-human-gold calibration (agreement + confusion matrix); scores **answers**, distinct from retrieval recall@k under `/knowledge/eval` |
 | Answer Quality Eval | `/eval/answer-quality` | Immutable run snapshots and trends from fixed-dimension judge scoring; distinct from rubric (user specs) and retrieval recall@k |
 | Contract Review | `/reviews` | Review cases / items / evidence snapshots + deterministic extraction and V1/V2 alignment + per-item decisions and report export (parser-original quotes + version hashes); org template library (immutable versions + read-only diff); inbound counterparty redline fact ledger (DOCX revisions/comments parsed, explicit unparsed rows, append-only, optimistic-locking disposition) |
@@ -428,6 +428,23 @@ are preserved byte-for-byte (never stripped). Legacy .doc/.xls binaries, PPTX
 images/media and speaker notes, XLSX formula evaluation, image OCR (S3 path) and other
 binary formats, S3 event notifications/queues, cross-account AssumeRole and object-deletion
 propagation are out of scope.
+
+**One-click failed-item retry (batch 38)**: `POST /knowledge-sources/{id}/retry-failed`
+resets only `status=error` items to `active` and clears `retry_count`/`error` (at
+most 500 items per call; repeated calls drain the remainder). `active`/`not_found`
+items and all incremental cursors (`document_id`, ETag, Last-Modified,
+`content_sha256`) are left untouched, so the next sync continues incrementally
+instead of forcing a full re-download. The server commits the reset first, then
+reuses run-now's `queue_manual_sync` to enqueue a manual sync; if the source is
+paused, its creator is disabled, or a sync is already running, the reset is
+still kept and the response truthfully reports `{reset_count, queued:false}` —
+only a real enqueue returns `queued:true`, and a failed enqueue is never
+reported as a triggered sync. Zero failed items is a safe no-op (no queue, no
+audit). The `connector_failed_items_retry` audit event contains only the
+organization, source, actor and reset count — never URLs, error text or bodies.
+Gate, edit permission, cross-organization 404 and admin check are identical to
+run-now (`CONNECTOR_ENABLED=false` → 404; org admin + `knowledge:write` +
+`MANAGE_KNOWLEDGE_BASE`).
 
 **Sync run history boundary**: each source keeps only the newest
 `CONNECTOR_SYNC_RUN_RETENTION` (default 50) runs; older rows are deleted by id
