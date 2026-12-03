@@ -416,7 +416,7 @@ async def test_outbound_webhook(
 async def list_outbound_webhook_deliveries(
     organization_id: int,
     endpoint_id: int,
-    limit: int = 20,
+    limit: int = outbound.DEFAULT_DELIVERY_LIST_LIMIT,
     status: str | None = None,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
