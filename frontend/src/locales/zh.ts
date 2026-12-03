@@ -1282,6 +1282,12 @@ export default {
     urlCount: '{count} 个 URL',
     errorCount: '{count} 个异常',
     retryCount: '已重试 {count} 次',
+    retryFailedItems: '重试失败项（{count}）',
+    retryFailedQueued: '已重置 {count} 个失败项并排队同步',
+    retryFailedNotQueued:
+      '已重置 {count} 个失败项，但未排队同步（数据源暂停、创建者停用或已有同步进行中）',
+    retryFailedNone: '没有需要重试的失败项',
+    retryFailedError: '重试失败项失败',
     actions: '操作',
     runNow: '立即同步',
     edit: '编辑',

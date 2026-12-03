@@ -440,6 +440,7 @@ import {
   deleteKnowledgeSource,
   listKnowledgeSourceRuns,
   listKnowledgeSources,
+  retryKnowledgeSourceFailedItems,
   runKnowledgeSourceNow,
   updateKnowledgeSource,
   type KnowledgeSource,
@@ -487,6 +488,8 @@ const editingId = ref<string | null>(null)
 const editingHasToken = ref(false)
 const editingHasNotionToken = ref(false)
 const editingHasS3Credentials = ref(false)
+// 批次三十八：正在调用「重试失败项」的数据源 id（防重复点击；按钮同步禁用）。
+const retryingIds = ref<Set<string>>(new Set())
 
 const form = reactive({
   name: '',
@@ -995,6 +998,40 @@ const runNow = async (source: KnowledgeSource) => {
   }
 }
 
+/**
+ * 批次三十八：一键重试失败项。服务端先重置 error→active，再尝试排队手动同步；
+ * toast 必须区分「已重置并排队」「已重置但未排队」「没有失败项」三种真实状态，
+ * 不能把 queued=false 说成已触发同步。
+ */
+const retryFailed = async (source: KnowledgeSource) => {
+  const sourceId = source.id
+  if (retryingIds.value.has(sourceId)) return
+  retryingIds.value = new Set(retryingIds.value).add(sourceId)
+  try {
+    const result = await retryKnowledgeSourceFailedItems(sourceId)
+    if (result.reset_count === 0) {
+      message.info(t('knowledgeSources.retryFailedNone'))
+    } else if (result.queued) {
+      message.success(
+        t('knowledgeSources.retryFailedQueued', { count: result.reset_count })
+      )
+    } else {
+      message.warning(
+        t('knowledgeSources.retryFailedNotQueued', { count: result.reset_count })
+      )
+    }
+    await loadAll()
+  } catch (e) {
+    message.error(
+      `${t('knowledgeSources.retryFailedError')}: ${e instanceof Error ? e.message : e}`
+    )
+  } finally {
+    const next = new Set(retryingIds.value)
+    next.delete(sourceId)
+    retryingIds.value = next
+  }
+}
+
 const toggleEnabled = async (source: KnowledgeSource) => {
   try {
     await updateKnowledgeSource(source.id, { enabled: !source.enabled })
@@ -1209,6 +1246,26 @@ const columns = computed<DataTableColumns<KnowledgeSource>>(() => [
           },
           { default: () => t('knowledgeSources.runNow') }
         ),
+        // 批次三十八：仅当存在异常条目时出现；同步进行中禁用（避免重置被
+        // 正在运行的同步收尾覆盖），请求在途时也禁用防重复点击。
+        source.error_count > 0
+          ? h(
+              NButton,
+              {
+                size: 'tiny',
+                type: 'warning',
+                secondary: true,
+                disabled:
+                  source.last_status === 'running' || retryingIds.value.has(source.id),
+                'data-test': 'connector-retry-failed',
+                onClick: () => retryFailed(source)
+              },
+              {
+                default: () =>
+                  t('knowledgeSources.retryFailedItems', { count: source.error_count })
+              }
+            )
+          : null,
         h(
           NButton,
           { size: 'tiny', secondary: true, onClick: () => openEdit(source) },
