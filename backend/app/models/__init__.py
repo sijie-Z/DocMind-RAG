@@ -1,36 +1,127 @@
 from app.core.database import Base
 from app.models.agent_task import AgentTask, TaskStatus
-from app.models.chat import ChatMessage, ChatSession
+from app.models.agent_tool_call import AgentToolCall, AgentToolResult, ToolCallStatus
+from app.models.answer_quality_eval import AnswerQualityEvalRun
+from app.models.api_key import ApiKey
+from app.models.artifact import ARTIFACT_KINDS, ARTIFACT_STATUSES, AgentArtifact
+from app.models.artifact_share import AgentArtifactShare
+from app.models.chat import ChatMessage, ChatSession, DeletedChatSession
 from app.models.document import Document
+from app.models.eval_rubric import EvalRubric, EvalRubricRun, EvalRubricVersion
+from app.models.knowledge_base import KnowledgeBase
 from app.models.knowledge_job import KnowledgeJobStatus, KnowledgeProcessingJob
+from app.models.knowledge_source import KnowledgeSource, KnowledgeSourceItem, KnowledgeSourceSyncRun
 from app.models.manual import SystemManual
 from app.models.notification import Notification
+from app.models.org_skill import OrgSkill, OrgSkillVersion
 from app.models.organization import Organization, user_organization
+from app.models.organization_settings import OrganizationSettings
+from app.models.outbound_webhook import (
+    OutboundWebhookDelivery,
+    OutboundWebhookDeliveryStatus,
+    OutboundWebhookEndpoint,
+)
 from app.models.prompt import PromptTemplate
 from app.models.prompt_version import PromptTemplateVersion
+from app.models.public_kb import DocumentPublication, KbPublication
 from app.models.rbac import (
     Permission,
     Role,
     role_permission_association,
     user_organization_role_association,
 )
+from app.models.retrieval_eval import RetrievalEvalCase, RetrievalEvalRun
+from app.models.review import (
+    ReviewCase,
+    ReviewDocumentMeta,
+    ReviewEvidence,
+    ReviewExport,
+    ReviewItem,
+    ReviewRedlineRow,
+    ReviewRedlineSubmission,
+    ReviewRuleSet,
+    ReviewTemplate,
+    ReviewTemplateVersion,
+)
+from app.models.scheduled_task import ScheduledTask, ScheduleRunStatus, ScheduleType
+from app.models.scim import (
+    OrganizationScimGroup,
+    OrganizationScimGroupMember,
+    OrganizationScimSettings,
+    OrganizationScimToken,
+    UserScimLink,
+)
+from app.models.sso import (
+    OrganizationSsoConfig,
+    OrganizationSsoDomain,
+    UserSsoIdentity,
+)
 from app.models.token_usage import TokenUsageRecord
 from app.models.user import User
 from app.models.user_audit import UserActivityLog, UserLoginSession
 from app.models.user_settings import UserSettings
+from app.models.webhook import (
+    WebhookDelivery,
+    WebhookDeliveryStatus,
+    WebhookProvider,
+    WebhookRule,
+    WebhookSessionMode,
+)
 from app.models.workflow import NodeDefinition, Workflow, WorkflowExecution
 
 __all__ = [
     "Base",
     "User",
+    "AgentTask",
+    "TaskStatus",
+    "AgentToolCall",
+    "AgentToolResult",
+    "ToolCallStatus",
+    "AgentArtifact",
+    "ARTIFACT_KINDS",
+    "ARTIFACT_STATUSES",
+    "AgentArtifactShare",
+    "OrgSkill",
+    "OrgSkillVersion",
     "Organization",
+    "OrganizationSettings",
+    "OutboundWebhookEndpoint",
+    "OutboundWebhookDelivery",
+    "OutboundWebhookDeliveryStatus",
+    "OrganizationSsoConfig",
+    "OrganizationSsoDomain",
+    "UserSsoIdentity",
+    "OrganizationScimToken",
+    "UserScimLink",
+    "OrganizationScimGroup",
+    "OrganizationScimGroupMember",
+    "OrganizationScimSettings",
     "user_organization",
     "Document",
     "ChatSession",
     "ChatMessage",
+    "DeletedChatSession",
     "Notification",
     "PromptTemplate",
     "PromptTemplateVersion",
+    "KbPublication",
+    "DocumentPublication",
+    "ReviewDocumentMeta",
+    "ReviewCase",
+    "ReviewItem",
+    "ReviewEvidence",
+    "ReviewExport",
+    "ReviewRedlineSubmission",
+    "ReviewRedlineRow",
+    "ReviewRuleSet",
+    "ReviewTemplate",
+    "ReviewTemplateVersion",
+    "RetrievalEvalCase",
+    "RetrievalEvalRun",
+    "EvalRubric",
+    "EvalRubricVersion",
+    "EvalRubricRun",
+    "AnswerQualityEvalRun",
     "TokenUsageRecord",
     "SystemManual",
     "Permission",
@@ -41,8 +132,20 @@ __all__ = [
     "UserActivityLog",
     "KnowledgeProcessingJob",
     "KnowledgeJobStatus",
+    "KnowledgeSource",
+    "KnowledgeSourceItem",
+    "KnowledgeSourceSyncRun",
+    "KnowledgeBase",
     "UserSettings",
     "Workflow",
     "WorkflowExecution",
-    "NodeDefinition"
+    "NodeDefinition",
+    "ScheduledTask",
+    "ScheduleType",
+    "ScheduleRunStatus",
+    "WebhookRule",
+    "WebhookDelivery",
+    "WebhookProvider",
+    "WebhookSessionMode",
+    "WebhookDeliveryStatus",
 ]

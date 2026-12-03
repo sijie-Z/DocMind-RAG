@@ -36,7 +36,9 @@ jobs:
   backend-tests:
     name: Backend Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 全量后端套件已增长到 ~18 分钟（3.12），20 分钟上限在负载抖动时会误杀；
+    # 放大到 35 分钟，仍保留超时保护。
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -49,6 +51,8 @@ jobs:
 
     env:
       DATABASE_URL: sqlite+aiosqlite:///test.db
+      # UTC 写入/本地展示的时区回归：固定非 UTC 时区才能让 naive/aware 混用暴露
+      TZ: Asia/Shanghai
 
     steps:
       - uses: actions/checkout@v7
@@ -72,7 +76,15 @@ jobs:
 
       - name: Lint with ruff
         working-directory: backend
-        run: ruff check app/ tests/ scripts/
+        # evals/ 从 #208 第⑤步起是 CI 门禁本体（Eval Gate 跑的就是它），一并纳入 lint 口径。
+        run: ruff check app/ tests/ scripts/ evals/
+
+      # issue #216：格式门禁与 pre-commit/requirements 同版本锁定（ruff==0.16.10）。
+      # 之前仓库三处意图信号（pre-commit hook / pyproject [tool.ruff.format] / E501 注释）
+      # 与 CI 实际脱节，导致 366/432 文件未格式化且无人发现。
+      - name: Format check with ruff
+        working-directory: backend
+        run: ruff format --check app/ tests/ scripts/ evals/
 
       # 静态安全扫描前置到 PR：此前只在 nightly 跑，而 nightly 已连续红 ≥11 天，
       # 等于这条门禁事实上不存在。bandit 已在 requirements-dev.txt，无需额外安装。
@@ -92,7 +104,7 @@ jobs:
       # 覆盖率下限**写在这条命令上而不是 pyproject.toml 里**：下限是"针对某个测试子集"的
       # 判断，不是仓库的全局属性。integration job 只跑 tests/integration/（约 32%），
       # 套用同一个 42% 会把一次 179 个测试全过的运行报成失败 —— 这已经真实发生过。
-      - name: Run fast tests (unit + behavior + API security regressions)
+      - name: Run fast tests (unit + api + behavior)
         working-directory: backend
         env:
           COVERAGE: ${{ matrix.coverage }}
@@ -100,7 +112,7 @@ jobs:
           # 用 bash 数组而不是字符串变量：`pytest $ARGS` 会被 shellcheck 判为
           # SC2086（未加引号的变量会做词分割/通配），而 `pytest "$ARGS"` 又会把
           # 整串当成单个参数、pytest 找不到路径。数组是唯一同时满足两者的写法。
-          ARGS=(tests/unit/ tests/behavior/ tests/integration/test_security_regressions.py tests/integration/test_api_auth.py -v --tb=short)
+          ARGS=(tests/unit/ tests/api/ tests/behavior/ -v --tb=short)
           if [ "$COVERAGE" = "true" ]; then
             python -m pytest "${ARGS[@]}" --cov=app --cov-report=xml --cov-report=term --cov-fail-under=42
           else
@@ -200,18 +212,30 @@ jobs:
           python -c "import asyncio; from app.core.database import init_db; asyncio.run(init_db())"
           python scripts/check_schema.py --create-all --report-columns
 
-  # Integration 只在 develop 的推送（即合并）上跑，且必须等快速门禁通过。
+  # Integration 在「push 到 develop」与「PR 指向 develop」时都跑（issue #176），
+  # 且必须等快速门禁通过。
   # 语义：integration 永远验证「一个已通过 PR 门禁的 develop 提交」。
+  #
+  # 此前只在 develop push 触发，导致新增/修改 tests/integration/ 的 PR 在合并前
+  # 永远不执行这些用例 —— #170 的端口文件用例就是这样带着必然失败合入 develop 的
+  # （PR #173 里本 job 是 skipped，CI 全绿，直到 develop 推送才爆）。PR 上本 job
+  # 复用同样的 MySQL/Redis 服务容器，无需额外基础设施；代价是每个指向 develop 的
+  # PR 多一个约 4 分钟的 job（关键路径从 ~78s 到 ~4min，见 issue #176 的取舍记录）。
   #
   # 为什么不用 workflow_run 监听 CI Fast：该触发要求 workflow 文件存在于默认分支
   # （本仓库的 main 只在发版时更新），会让 integration 的定义无法跟随 develop 演进。
   # 用同 workflow 内的 needs + if 表达同一语义，且无此约束。
   integration:
-    name: Integration Tests (MySQL + Redis)
+    name: Integration Tests (MySQL + Redis + ES)
     needs: [backend-tests, migration-mysql]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
+      (github.event_name == 'pull_request' && github.base_ref == 'develop')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 30 → 45：批次三十三加入真实 MinIO/Kafka E2E 后，本 job 在 develop 上
+    # 曾于 30 分钟被 cancel（PR 上约 29m45s，余量过小）。保留完整 tests/ 单进程
+    # 语义，只放宽墙钟预算。
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -250,6 +274,78 @@ jobs:
           --health-interval=10s
           --health-timeout=5s
           --health-retries=5
+      elasticsearch:
+        # 版本与 docker-compose.yml 的 docmind-elasticsearch 保持一致 ——
+        # CI 要验的是生产的**行为**，用别的版本等于测一个生产里不存在的组合。
+        #
+        # 为什么必须加：此前 job 名写着 "(MySQL + Redis)"、services 里也确实没有 ES，
+        # 但 env 里 ELASTICSEARCH_HOSTS 指向 localhost:9200 —— **指向一个不存在的服务**。
+        # 后果是任何依赖真实 ES 的集成测试在 CI 上必然连接失败
+        # （`tests/integration/test_index_*.py` 就是撞在这上面）。
+        #
+        # 单节点 + 关安全：CI 里不需要集群与认证，只验行为。
+        # 堆内存压到 512m，避免这个 job 拖垮 runner。
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: 'false'
+          ES_JAVA_OPTS: -Xms512m -Xmx512m
+        ports:
+          - 9200:9200
+        options: >-
+          --health-cmd="curl -sf http://localhost:9200/_cluster/health"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      # 批次三十三：env 里的 MINIO_ENDPOINT/KAFKA_BOOTSTRAP_SERVERS 此前指向
+      # 不存在的服务（与 ES 曾经的问题同类）。这里补上真实服务并写 E2E。
+      #
+      # 批次三十三修订：MinIO 官方 Docker Hub 仓库已删除（401）、dl.min.io 410。
+      # 改用 Chainguard 签名镜像（cgr.dev 公共镜像，匿名拉取实测 HTTP 200），
+      # 以 digest 固定；非 root（uid 65532）运行，镜像内 /data 为 0777 可写，
+      # 因此无需 root。command 使用 server /data（CI 数据不持久化）。
+      minio:
+        image: cgr.dev/chainguard/minio:latest-dev@sha256:8eab66bc22c945ec72d421773d6d382ed03637fe1f66f604bc3e7d0119fdcec0
+        env:
+          # 必须与 job env 的 MINIO_ACCESS_KEY / MINIO_SECRET_KEY 一致：
+          # 应用侧用 MINIO_* 连接，服务侧用 MINIO_ROOT_* 创建根凭据。
+          MINIO_ROOT_USER: docmind-test-access
+          MINIO_ROOT_PASSWORD: docmind-test-secret-32chars
+        command: "server /data --console-address :9001"
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd="wget -q -O - http://127.0.0.1:9000/minio/health/live"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      # Kafka：Bitnami 公共镜像目录已于 2025-08 清空（bitnami/kafka 已无 tag），
+      # 改用 Apache 官方镜像，KRaft 单节点（controller+broker 合一，无 ZooKeeper）。
+      # 配置取自 apache/kafka 官方 docker/examples 的单节点 plaintext compose。
+      # image 以 index digest 固定；实测 tag 3.9.1 的 manifest sha256 == 该 digest。
+      kafka:
+        image: apache/kafka:3.9.1@sha256:4ceccc577f03f51f6af8dbfda55194d0d892f4fa7913ffbded567ce3895622ed
+        env:
+          KAFKA_NODE_ID: '1'
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: '1'
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: '1'
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: '1'
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: '0'
+          CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+        ports:
+          - 9092:9092
+        options: >-
+          --health-cmd="/opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --list"
+          --health-interval=10s
+          --health-timeout=15s
+          --health-retries=20
 
     env:
       DATABASE_URL: mysql+aiomysql://root:root@127.0.0.1:3306/test_db
@@ -258,6 +354,15 @@ jobs:
       ELASTICSEARCH_HOSTS: '["http://localhost:9200"]'
       KAFKA_BOOTSTRAP_SERVERS: localhost:9092
       MINIO_ENDPOINT: localhost:9000
+      # 批次三十三：真实 MinIO/Kafka E2E。凭据与服务容器的 MINIO_ROOT_* 一致。
+      # CONNECTOR_S3_ALLOW_PRIVATE_ENDPOINTS 刻意不在 workflow 设置：生产默认保持
+      # false，连接器 E2E fixture 仅在进程内 monkeypatch 为 true（测试专用）。
+      MINIO_ACCESS_KEY: docmind-test-access
+      MINIO_SECRET_KEY: docmind-test-secret-32chars
+      MINIO_SECURE: 'false'
+      MINIO_BUCKET_NAME: docmind-test
+      # 哨兵：服务不可达时失败而不是整组静默 skip（只在 CI 设置）。
+      REQUIRE_MINIO_KAFKA: '1'
       # nightly 里这行在工作流级 env，这里下移到 job 级（ci-fast 的其它 job 不需要它）。
       # 不加它，tests/integration 下 3 个带 skipif(RUN_INTEGRATION != "1") 的文件会整组跳过。
       RUN_INTEGRATION: '1'
@@ -292,10 +397,16 @@ jobs:
           alembic upgrade head
           python scripts/check_schema.py
 
-      - name: Run integration tests
+      # 整份 tests/ 一起跑，而不是只跑 tests/integration/（issue #160）：
+      # 「跨套件污染」只有把所有套件放进**同一个进程**才暴露——integration 进程内跑
+      # alembic env.py 时 fileConfig() 默认 disable_existing_loggers=True，会把既有
+      # logger 的 disabled 旗标置 True 并全进程残留，害得后面 unit 用例的日志断言集体
+      # 假红；拆成两个 job 跑时任何一边都看不见这种时序缺陷。该 job 只在 develop 推送
+      # （即合并）上运行，PR 门禁仍由 backend-tests 的 sqlite 快跑负责。
+      - name: Run full test suite (all suites in one process)
         working-directory: backend
         run: |
-          python -m pytest tests/integration/ -v --tb=short --cov=app --cov-report=xml --cov-report=term
+          python -m pytest tests/ -v --tb=short --cov=app --cov-report=xml --cov-report=term
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
@@ -304,10 +415,78 @@ jobs:
           flags: backend,integration
           fail_ci_if_error: false
 
+  # Eval Gate（#208 第⑤步）：把检索评估从「本地工具」固化成 CI 门禁。
+  #
+  # 回归类型：现有 job 全都不测「真实 ES 上的检索质量」——unit/api 用 fake 检索、
+  # integration 只测索引读写行为。检索臂（关键词/向量/RRF/MMR/后处理）的行为回归
+  # 此前没有任何门禁能拦（#208 的五步计划正因一次真实的质量漂移而立）。
+  #
+  # 与 integration 的差异（有意的）：
+  # - 触发同整个 workflow（每个 PR + main/develop push），不采用 integration 的
+  #   develop 限定——评估门禁的语义就是「拦住任何一次合入」，且本 job 无 needs、
+  #   与 Backend Tests 并行起步，不进关键路径；
+  # - 因此它是一个**无条件** job，可以直接接进 CI Pass 汇聚（CI Pass 是分支保护
+  #   要求的必需检查；不接进去的话红点没有任何东西消费它 = 孤儿检查）。
+  #
+  # 确定性设计（消除了「不同 seed 物理状态间 NearMiss 摆动」的评审警告）：
+  # 每次从零「先删后建」专用评估索引 docmind_knowledge_eval_ci_v1、refresh 到
+  # visible、回读 count 断言；嵌入走 evals/deterministic_embedding.py 的确定性
+  # 伪嵌入（无 Ollama/无网络）。跑分与基线比对细节见 backend/docs/eval-gate-phase1.md
+  # 的「CI 门禁」一节；`make eval-ci` 三步任一步非零 = 门禁红。
+  eval-gate:
+    name: Eval Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      elasticsearch:
+        # 与 integration / docker-compose 同版本（8.11.0）——CI 要验的是与
+        # 本地基线相同的行为，换版本等于测一个不存在的组合。
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: 'false'
+          ES_JAVA_OPTS: -Xms512m -Xmx512m
+        ports:
+          - 9200:9200
+        options: >-
+          --health-cmd="curl -sf http://localhost:9200/_cluster/health"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: 'backend/requirements*.txt'
+
+      # 只要 runtime 依赖：评估链不 import tests / scripts 侧的东西。
+      - name: Install dependencies
+        working-directory: backend
+        run: uv pip install --system -r requirements.txt
+
+      # 三步：seed --recreate（先删后建 + 回读断言）→ run（伪嵌入）→ compare
+      # （floor/cap 比对，非零退出码即红）。数字全部打进本 step 的 CI 日志。
+      - name: Eval gate (seed → run → compare)
+        run: make eval-ci
+
   frontend-tests:
     name: Frontend Tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # 时区敏感回归：后端时间是无时区 UTC、前端按本地时区展示；
+      # 固定非 UTC 时区，parseApiDate 一类的偏移问题才能在 CI 被判别。
+      TZ: Asia/Shanghai
     strategy:
       matrix:
         node-version: [22]
@@ -421,7 +600,9 @@ jobs:
   ci-pass:
     name: CI Pass
     if: always()
-    needs: [backend-tests, migration-mysql, frontend-tests, frontend-e2e, workflow-lint]
+    # eval-gate 是无条件 job（每个 PR 都跑），因此直接进汇聚：
+    # 红 = CI Pass 红 = 分支保护拦下（不是孤儿检查）。
+    needs: [backend-tests, migration-mysql, eval-gate, frontend-tests, frontend-e2e, workflow-lint]
     runs-on: ubuntu-latest
     steps:
       - name: Check all jobs
@@ -430,6 +611,7 @@ jobs:
           for r in \
             "backend-tests=${{ needs.backend-tests.result }}" \
             "migration-mysql=${{ needs.migration-mysql.result }}" \
+            "eval-gate=${{ needs.eval-gate.result }}" \
             "frontend-tests=${{ needs.frontend-tests.result }}" \
             "frontend-e2e=${{ needs.frontend-e2e.result }}" \
             "workflow-lint=${{ needs.workflow-lint.result }}"; do

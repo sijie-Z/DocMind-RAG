@@ -2,29 +2,42 @@
 
 import json
 import logging
+import time
 from typing import Any
 
-from app.agent.registry import register_tool
+from app.agent.registry import ToolResult, register_tool
+from app.agent.run_context import RunContext
+from app.agent.usage import ctx_from_run_context, record_llm_call_error, record_llm_usage
 
 logger = logging.getLogger(__name__)
 
 LANG_NAMES = {
-    "zh": "中文", "en": "English", "ja": "日本語", "ko": "한국어",
-    "fr": "Français", "de": "Deutsch", "es": "Español", "pt": "Português",
-    "ru": "Русский", "ar": "العربية", "hi": "हिन्दी", "th": "ไทย",
-    "vi": "Tiếng Việt", "it": "Italiano", "nl": "Nederlands",
-    "pl": "Polski", "tr": "Türkçe", "id": "Bahasa Indonesia",
-    "ms": "Bahasa Melayu", "fil": "Filipino",
+    "zh": "中文",
+    "en": "English",
+    "ja": "日本語",
+    "ko": "한국어",
+    "fr": "Français",
+    "de": "Deutsch",
+    "es": "Español",
+    "pt": "Português",
+    "ru": "Русский",
+    "ar": "العربية",
+    "hi": "हिन्दी",
+    "th": "ไทย",
+    "vi": "Tiếng Việt",
+    "it": "Italiano",
+    "nl": "Nederlands",
+    "pl": "Polski",
+    "tr": "Türkçe",
+    "id": "Bahasa Indonesia",
+    "ms": "Bahasa Melayu",
+    "fil": "Filipino",
 }
 
 
 @register_tool(
     name="translate_text",
-    description=(
-        "Translate text between languages using AI. Supports 30+ languages "
-        "including Chinese, English, Japanese, Korean, French, German, "
-        "Spanish, Russian, Arabic, and more. Provide source language or 'auto' for auto-detection."
-    ),
+    description=("Translate text between languages (30+ languages, auto detect)."),
     parameters={
         "type": "object",
         "properties": {
@@ -34,12 +47,12 @@ LANG_NAMES = {
             },
             "target_language": {
                 "type": "string",
-                "description": "Target language code (zh, en, ja, ko, fr, de, es, etc.) or full name (Chinese, English, etc.)",
+                "description": "Target language code/name (zh, en, ja, ...)",
                 "default": "zh",
             },
             "source_language": {
                 "type": "string",
-                "description": "Source language code or 'auto' for auto-detection",
+                "description": "Source language or auto",
                 "default": "auto",
             },
         },
@@ -51,45 +64,83 @@ async def translate_text(
     text: str,
     target_language: str = "zh",
     source_language: str = "auto",
+    run_context: RunContext | None = None,
     **_: Any,
-) -> str:
+) -> str | ToolResult:
     if not text or len(text) < 2:
-        return "Error: Text too short to translate."
+        return ToolResult.fail(code="validation_error", message="Text too short to translate.")
 
     # Normalize language codes
     target_lang = _normalize_lang(target_language)
     source_lang = _normalize_lang(source_language) if source_language != "auto" else "auto"
 
+    llm_messages: list[dict] | None = None
+    llm_started = time.perf_counter()
+    llm_recorded = False
+    call_attempted = False
+    model_name: str | None = None
     try:
         from app.core.config import settings
         from app.dependencies import get_rag_pipeline
 
         pipeline = get_rag_pipeline()
         if not pipeline.openai_client:
-            return "Translation unavailable: LLM not configured."
+            return ToolResult.fail(
+                code="invalid_configuration", message="Translation unavailable: LLM not configured."
+            )
 
-        source_hint = "" if source_lang == "auto" else f" from {LANG_NAMES.get(source_lang, source_lang)}"
+        source_hint = (
+            "" if source_lang == "auto" else f" from {LANG_NAMES.get(source_lang, source_lang)}"
+        )
         target_name = LANG_NAMES.get(target_lang, target_lang)
 
+        llm_messages = [
+            {
+                "role": "system",
+                "content": (
+                    f"You are a professional translator. "
+                    f"Translate the following text{source_hint} to {target_name} ({target_lang}). "
+                    f"Provide ONLY the translation, no explanations."
+                ),
+            },
+            {"role": "user", "content": text[:4000]},
+        ]
+        llm_started = time.perf_counter()
+        call_attempted = True
+        model_name = settings.DEEPSEEK_MODEL
         resp = await pipeline.openai_client.chat.completions.create(
             model=settings.DEEPSEEK_MODEL,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        f"You are a professional translator. "
-                        f"Translate the following text{source_hint} to {target_name} ({target_lang}). "
-                        f"Provide ONLY the translation, no explanations."
-                    ),
-                },
-                {"role": "user", "content": text[:4000]},
-            ],
+            messages=llm_messages,
             temperature=0.1,
             max_tokens=2000,
         )
-        return resp.choices[0].message.content or "Translation failed."
+        # issue #510：调用级 JSONL（延迟 + 提示词摘要，不落正文）。
+        record_llm_usage(
+            resp,
+            ctx_from_run_context(run_context),
+            latency_ms=(time.perf_counter() - llm_started) * 1000,
+            messages=llm_messages,
+        )  # 工具内记账（#239 minor-2）
+        llm_recorded = True
+        content = resp.choices[0].message.content
+        if not content:
+            return ToolResult.fail(code="empty_response", message="Translation failed.")
+        return content
     except Exception as e:
-        return f"Translation error: {type(e).__name__}: {e}"
+        # issue #510：失败调用留一行（成功记账后的空正文不重复记）。
+        if call_attempted and not llm_recorded:
+            record_llm_call_error(
+                ctx_from_run_context(run_context),
+                model=model_name,
+                error=e,
+                latency_ms=(time.perf_counter() - llm_started) * 1000,
+                messages=llm_messages,
+            )
+        return ToolResult.fail(
+            code="unknown",
+            message=f"Translation error: {type(e).__name__}: {e}",
+            raw=e,
+        )
 
 
 @register_tool(
@@ -109,15 +160,23 @@ async def translate_text(
         "required": ["text"],
     },
     tags=["language"],
+    # issue #509：能力已合并进 utility(operation=detect_language)；保留注册与
+    # handler（不删工具、旧名可用），但不再进 schema。
+    hidden=True,
+    superseded_by="utility",
 )
-async def detect_language(text: str, **_: Any) -> str:
+async def detect_language(text: str, **_: Any) -> str | ToolResult:
     if not text or len(text) < 3:
-        return "Error: Text too short for reliable detection (minimum 3 characters)."
+        return ToolResult.fail(
+            code="validation_error",
+            message="Text too short for reliable detection (minimum 3 characters).",
+        )
 
     try:
         # Try using langdetect library
         try:
             from langdetect import DetectorFactory, detect_langs
+
             DetectorFactory.seed = 0
             results = detect_langs(text[:500])
             langs = []
@@ -133,7 +192,11 @@ async def detect_language(text: str, **_: Any) -> str:
         return _heuristic_detect(text)
 
     except Exception as e:
-        return f"Detection error: {type(e).__name__}: {e}"
+        return ToolResult.fail(
+            code="unknown",
+            message=f"Detection error: {type(e).__name__}: {e}",
+            raw=e,
+        )
 
 
 def _normalize_lang(lang: str) -> str:
@@ -151,10 +214,17 @@ def _normalize_lang(lang: str) -> str:
 
     # Common aliases
     aliases = {
-        "chinese": "zh", "english": "en", "japanese": "ja",
-        "korean": "ko", "french": "fr", "german": "de",
-        "spanish": "es", "portuguese": "pt", "russian": "ru",
-        "arabic": "ar", "hindi": "hi",
+        "chinese": "zh",
+        "english": "en",
+        "japanese": "ja",
+        "korean": "ko",
+        "french": "fr",
+        "german": "de",
+        "spanish": "es",
+        "portuguese": "pt",
+        "russian": "ru",
+        "arabic": "ar",
+        "hindi": "hi",
     }
     if lang_lower in aliases:
         return aliases[lang_lower]
@@ -164,10 +234,10 @@ def _normalize_lang(lang: str) -> str:
 
 def _heuristic_detect(text: str) -> str:
     """Simple heuristic language detection based on character ranges."""
-    cjk_count = sum(1 for c in text if '一' <= c <= '鿿' or '㐀' <= c <= '䶿')
-    hiragana_count = sum(1 for c in text if '぀' <= c <= 'ゟ')
-    katakana_count = sum(1 for c in text if '゠' <= c <= 'ヿ')
-    hangul_count = sum(1 for c in text if '가' <= c <= '힯')
+    cjk_count = sum(1 for c in text if "一" <= c <= "鿿" or "㐀" <= c <= "䶿")
+    hiragana_count = sum(1 for c in text if "぀" <= c <= "ゟ")
+    katakana_count = sum(1 for c in text if "゠" <= c <= "ヿ")
+    hangul_count = sum(1 for c in text if "가" <= c <= "힯")
     latin_count = sum(1 for c in text if c.isascii() and c.isalpha())
 
     total = len(text)

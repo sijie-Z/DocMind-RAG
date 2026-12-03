@@ -1,17 +1,23 @@
 """结构化日志配置模块"""
+
 import contextvars
 import json
 import logging
 import logging.handlers
 import os
+import re
 import time
 
 from app.core.config import settings
+from app.core.request_id import request_id_var
 
-# 请求级上下文变量 — 中间件注入，日志格式化器读取
-request_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar("request_id", default=None)
+# 请求级上下文变量 — 中间件注入，日志格式化器读取。
+# request_id_var 的唯一归属在 app.core.request_id（RequestIDMiddleware 在那里写入），
+# 这里只 re-export，避免出现两个同名 ContextVar、日志永远读不到值。
 trace_id_var: contextvars.ContextVar[str | None] = contextvars.ContextVar("trace_id", default=None)
-user_id_var: contextvars.ContextVar[str | int | None] = contextvars.ContextVar("user_id", default=None)
+user_id_var: contextvars.ContextVar[str | int | None] = contextvars.ContextVar(
+    "user_id", default=None
+)
 
 
 def sanitize_log_value(value: object) -> str:
@@ -26,6 +32,36 @@ def sanitize_log_value(value: object) -> str:
     if value is None:
         return "-"
     return str(value).replace("\r", "\\r").replace("\n", "\\n")
+
+
+class ShareTokenRedactingFilter(logging.Filter):
+    """Strip share tokens from access-log paths before any formatter sees them.
+
+    The public snapshot API carries the capability token in its URL path
+    (``/api/v1/chat/shares/<token>``), which uvicorn would otherwise write
+    verbatim into access logs. Redact the path segment in-place on every
+    record so neither JSON nor plain-text handlers can leak the token.
+    """
+
+    _SHARE_PATH = re.compile(r"(/shares/)[^/\s\"']+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple):
+            record.args = tuple(
+                self._SHARE_PATH.sub(r"\g<1>[REDACTED]", arg) if isinstance(arg, str) else arg
+                for arg in args
+            )
+        elif isinstance(args, dict):
+            record.args = {
+                key: self._SHARE_PATH.sub(r"\g<1>[REDACTED]", value)
+                if isinstance(value, str)
+                else value
+                for key, value in args.items()
+            }
+        if isinstance(record.msg, str):
+            record.msg = self._SHARE_PATH.sub(r"\g<1>[REDACTED]", record.msg)
+        return True
 
 
 class JsonFormatter(logging.Formatter):
@@ -67,11 +103,31 @@ class JsonFormatter(logging.Formatter):
         # Include extra fields passed via extra={} in log calls
         for key, value in record.__dict__.items():
             if key not in (
-                "args", "asctime", "created", "exc_info", "exc_text",
-                "filename", "funcName", "levelname", "levelno", "lineno",
-                "message", "module", "msecs", "msg", "name", "pathname",
-                "process", "processName", "relativeCreated", "stack_info",
-                "thread", "threadName", "service", "request_id", "trace_id",
+                "args",
+                "asctime",
+                "created",
+                "exc_info",
+                "exc_text",
+                "filename",
+                "funcName",
+                "levelname",
+                "levelno",
+                "lineno",
+                "message",
+                "module",
+                "msecs",
+                "msg",
+                "name",
+                "pathname",
+                "process",
+                "processName",
+                "relativeCreated",
+                "stack_info",
+                "thread",
+                "threadName",
+                "service",
+                "request_id",
+                "trace_id",
                 "user_id",
             ) and (isinstance(value, (str, int, float, bool, list, dict)) or value is None):
                 payload[key] = value
@@ -107,6 +163,9 @@ def setup_logging():
 
     console_handler.setFormatter(formatter)
     file_handler.setFormatter(formatter)
+    redactor = ShareTokenRedactingFilter()
+    console_handler.addFilter(redactor)
+    file_handler.addFilter(redactor)
     root_logger.addHandler(console_handler)
     root_logger.addHandler(file_handler)
 
@@ -117,6 +176,10 @@ def setup_logging():
     logging.getLogger("redis").setLevel(logging.WARNING)
 
     logging.getLogger("app.services.permission_service").setLevel(logging.DEBUG)
+
+    # uvicorn access logger keeps its own handlers; attach the same filter so
+    # the token inside the public snapshot URL never lands in access logs.
+    logging.getLogger("uvicorn.access").addFilter(redactor)
 
     logger = logging.getLogger("docmind")
     logger.setLevel(getattr(logging, settings.LOG_LEVEL.upper()))

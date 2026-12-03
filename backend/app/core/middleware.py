@@ -13,6 +13,7 @@ from collections import defaultdict, deque
 from typing import Any
 
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
 
 from app.core.config import settings
 from app.core.redis import redis_client
@@ -83,8 +84,11 @@ class MetricsCollector:
         parts = path.split("/")
         out = []
         for part in parts:
-            if part.isdigit() or len(part) == 36 and part.count("-") == 4 and all(
-                c in "0123456789abcdefABCDEF-" for c in part
+            if (
+                part.isdigit()
+                or len(part) == 36
+                and part.count("-") == 4
+                and all(c in "0123456789abcdefABCDEF-" for c in part)
             ):
                 out.append("{id}")
             else:
@@ -136,14 +140,18 @@ class MetricsCollector:
         await self._persist_snapshot(stats)
 
     async def _get_stats_internal(self) -> dict[str, Any]:
-        avg_time = (self.total_response_time / self.request_count * 1000) if self.request_count > 0 else 0
+        avg_time = (
+            (self.total_response_time / self.request_count * 1000) if self.request_count > 0 else 0
+        )
         return {
             "request_count": self.request_count,
             "error_count": self.error_count,
             "response_time": round(avg_time, 2),
             "active_connections": self.active_connections,
             "slow_request_count": self.slow_request_count,
-            "error_rate_percent": round((self.error_count / self.request_count * 100), 2) if self.request_count > 0 else 0.0,
+            "error_rate_percent": round((self.error_count / self.request_count * 100), 2)
+            if self.request_count > 0
+            else 0.0,
             "p95_response_time_ms": round(_calc_percentile(list(self.duration_samples), 95), 2),
             "p99_response_time_ms": round(_calc_percentile(list(self.duration_samples), 99), 2),
         }
@@ -168,9 +176,7 @@ class MetricsCollector:
         if not redis_client:
             return
         try:
-            await redis_client.lpush(
-                "metrics:snapshots", json.dumps(stats, ensure_ascii=False)
-            )
+            await redis_client.lpush("metrics:snapshots", json.dumps(stats, ensure_ascii=False))
             await redis_client.ltrim(
                 "metrics:snapshots",
                 0,
@@ -275,13 +281,16 @@ class MetricsCollector:
             return
         try:
             async with self.lock:
-                payload = json.dumps({
-                    "request_count": self.request_count,
-                    "error_count": self.error_count,
-                    "slow_request_count": self.slow_request_count,
-                    "total_response_time": self.total_response_time,
-                    "status_counts": dict(self.status_counts),
-                }, ensure_ascii=False)
+                payload = json.dumps(
+                    {
+                        "request_count": self.request_count,
+                        "error_count": self.error_count,
+                        "slow_request_count": self.slow_request_count,
+                        "total_response_time": self.total_response_time,
+                        "status_counts": dict(self.status_counts),
+                    },
+                    ensure_ascii=False,
+                )
             await redis_client.setex(self._live_key, 3600, payload)
         except Exception as e:
             logger.warning(f"Metrics live persist failed: {e}")
@@ -325,6 +334,7 @@ class MetricsCollector:
                     self.status_counts.update(status_totals)
         except Exception as e:
             logger.warning(f"Metrics live load failed: {e}")
+
 
 # 全局单例
 metrics_collector = MetricsCollector()
@@ -377,8 +387,7 @@ class RateLimitASGIMiddleware:
 
     def _get_identifier(self, scope) -> str:
         headers = {
-            k.decode("latin-1").lower(): v.decode("latin-1")
-            for k, v in scope.get("headers", [])
+            k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])
         }
         forwarded = headers.get("x-forwarded-for", "")
         if forwarded:
@@ -448,3 +457,131 @@ class RateLimitASGIMiddleware:
 
         await self.app(scope, receive, send)
 
+
+class PublicKbSecurityHeadersMiddleware:
+    """公开知识库前缀的纯 ASGI 安全头（批次十七）。
+
+    端点体在请求体 Pydantic 校验之后才执行；422 等校验失败响应不会经过
+    ``request.state.public_headers``。这里按路径前缀在 response.start 上直接
+    写入安全头，覆盖成功、404/429/422/500 全部响应，且不缓冲 SSE body。
+    """
+
+    PREFIX = "/api/v1/public/kb"
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if not (path == self.PREFIX or path.startswith(f"{self.PREFIX}/")):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Cache-Control"] = "no-store"
+                headers["Referrer-Policy"] = "no-referrer"
+                headers["X-Robots-Tag"] = "noindex"
+                headers["X-Content-Type-Options"] = "nosniff"
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+class OutboundWebhookGateMiddleware:
+    """``OUTBOUND_WEBHOOKS_ENABLED=false`` 时在路由/请求体校验之前统一 404。
+
+    与 ``ScimGateMiddleware`` 同因：路由级依赖只能挡住「请求体可解析」的请求，
+    非法 JSON 会在依赖之前变成 422，暴露端点形状。本中间件匹配
+    ``/api/v1/organizations/<任意组织段>/outbound-webhooks`` 子路由——**不要求
+    组织段是数字**：关闭时 ``/organizations/abc/outbound-webhooks``（或 ``+1``）
+    的非法 JSON 也必须先 404，不能泄露路由形状。其它路径零影响。
+    """
+
+    ORG_PREFIX = "/api/v1/organizations/"
+
+    def __init__(self, app):
+        self.app = app
+
+    @classmethod
+    def matches(cls, path: str) -> bool:
+        if not path.startswith(cls.ORG_PREFIX):
+            return False
+        parts = path[len(cls.ORG_PREFIX) :].split("/")
+        # parts[0] 是组织段（任意字符串；数字校验留给路由/端点），parts[1] 必须
+        # 正好是 outbound-webhooks。这样畸形/非数字组织段也不能绕过门控。
+        return len(parts) >= 2 and parts[1] == "outbound-webhooks"
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope.get("type") != "http"
+            or bool(getattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", False))
+            or not self.matches(scope.get("path", ""))
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        response = JSONResponse(
+            status_code=404,
+            content={
+                "success": False,
+                "code": 404,
+                "error_code": "NOT_FOUND",
+                "message": "出站 Webhook 未启用",
+                "detail": None,
+                "data": None,
+            },
+        )
+        await response(scope, receive, send)
+
+
+class ScimGateMiddleware:
+    """``SCIM_ENABLED=false`` 时在路由/请求体校验之前统一 404（批次二十五）。
+
+    路由级依赖只能挡住「请求体可解析」的请求：FastAPI 会先做 body/query 校验，
+    非法 JSON 会在依赖之前变成 422，从而暴露端点形状。本中间件只匹配 SCIM
+    协议面与组织 SCIM 令牌 API；关闭时直接返回 404，其它路径零影响。
+    """
+
+    SCIM_ROOT = "/scim/v2"
+    ORG_PREFIX = "/api/v1/organizations/"
+
+    def __init__(self, app):
+        self.app = app
+
+    @classmethod
+    def matches(cls, path: str) -> bool:
+        if path == cls.SCIM_ROOT or path.startswith(f"{cls.SCIM_ROOT}/"):
+            return True
+        if not path.startswith(cls.ORG_PREFIX):
+            return False
+        parts = path[len(cls.ORG_PREFIX) :].split("/")
+        return len(parts) >= 2 and parts[0].isdigit() and parts[1] == "scim"
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope.get("type") != "http"
+            or bool(getattr(settings, "SCIM_ENABLED", False))
+            or not self.matches(scope.get("path", ""))
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if path == self.SCIM_ROOT or path.startswith(f"{self.SCIM_ROOT}/"):
+            response = JSONResponse(
+                status_code=404,
+                content={
+                    "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
+                    "detail": "SCIM 未启用",
+                    "status": "404",
+                },
+                media_type="application/scim+json",
+            )
+        else:
+            response = JSONResponse(status_code=404, content={"detail": "SCIM 未启用"})
+        await response(scope, receive, send)

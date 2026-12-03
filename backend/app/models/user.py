@@ -1,11 +1,11 @@
 """
-派聪明AI知识库系统 - 用户模型
+DocMind 文档问答与合同核验平台 - 用户模型
 """
 
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
@@ -14,28 +14,33 @@ from app.core.database import Base
 
 class User(Base):
     """用户模型"""
+
     __tablename__ = "users"
 
-    id: Mapped[int] = mapped_column(primary_key=True, index=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     username: Mapped[str] = mapped_column(String(50), unique=True, index=True)
     email: Mapped[str] = mapped_column(String(100), unique=True, index=True)
     hashed_password: Mapped[str] = mapped_column(String(255))
     full_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     # 组织关联
-    organization_id: Mapped[int | None] = mapped_column(ForeignKey("organizations.id"), nullable=True)
+    organization_id: Mapped[int | None] = mapped_column(
+        ForeignKey("organizations.id"), nullable=True
+    )
 
     organization: Mapped[Optional["Organization"]] = relationship(
-        "Organization",
-        back_populates="users",
-        foreign_keys=[organization_id],
-        lazy="selectin"
+        "Organization", back_populates="users", foreign_keys=[organization_id], lazy="selectin"
     )
 
     # 用户角色和状态
     role: Mapped[str] = mapped_column(String(20), default="user")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_superuser: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 批次二十五：由 SCIM 创建/接管的账号标记。仅作口径与后续 Groups 使用，
+    # 本批不参与任何本地鉴权判定（禁用仍走 is_active）。
+    scim_managed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
 
     # 时间戳
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
@@ -61,21 +66,18 @@ class User(Base):
         "Organization",
         back_populates="owner",
         foreign_keys="Organization.owner_id",
-        overlaps="owner" # 消除警告
+        overlaps="owner",  # 消除警告
     )
 
     organizations = relationship(
-        "Organization",
-        secondary="user_organization",
-        back_populates="members",
-        lazy="selectin"
+        "Organization", secondary="user_organization", back_populates="members", lazy="selectin"
     )
 
     roles_in_organizations = relationship(
         "Role",
         secondary="user_organization_role_association",
-        overlaps="user_organization_roles", # 消除警告
-        lazy="selectin"
+        overlaps="user_organization_roles",  # 消除警告
+        lazy="selectin",
     )
 
     def __repr__(self):

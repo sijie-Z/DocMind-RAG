@@ -178,6 +178,16 @@
           "expr": "rate(rag_llm_tokens_total{direction=\"output\"}[5m])",
           "legendFormat": "Output Tokens/s",
           "refId": "B"
+        },
+        {
+          "expr": "sum by (model) (rate(agent_tokens_total{direction=\"input\"}[5m]))",
+          "legendFormat": "Agent Input · {{model}}",
+          "refId": "C"
+        },
+        {
+          "expr": "sum by (model) (rate(agent_tokens_total{direction=\"output\"}[5m]))",
+          "legendFormat": "Agent Output · {{model}}",
+          "refId": "D"
         }
       ],
       "fieldConfig": { "defaults": { "unit": "short" } }

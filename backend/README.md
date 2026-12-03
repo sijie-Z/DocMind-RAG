@@ -5,14 +5,14 @@
 ## 🚀 功能特性
 
 ### 📄 文档管理
-- **多格式支持**: PDF、Word、Excel、PPT、TXT、Markdown、CSV
+- **多格式支持**: PDF、Word、Excel、TXT、Markdown、CSV、图片（OCR）
 - **大文件上传**: 支持分块上传和断点续传，最大支持100MB文件
 - **智能解析**: 自动提取文本内容，支持表格和结构化数据
 - **文档分块**: 智能文本分块，支持上下文重叠
 
 ### 🔍 知识检索
 - **混合搜索**: 结合关键词搜索和向量语义搜索
-- **向量嵌入**: 使用OpenAI嵌入模型将文本转换为向量
+- **向量嵌入**: 使用 Ollama `qwen3-embedding` 或 OpenAI 兼容 Embedding 接口将文本转换为向量
 - **相似度匹配**: 基于余弦相似度的语义匹配
 - **权限控制**: 基于组织的知识库访问控制
 
@@ -37,7 +37,7 @@
 - **缓存**: Redis 7.0
 - **搜索引擎**: Elasticsearch 8.11
 - **对象存储**: MinIO
-- **AI模型**: DeepSeek + OpenAI Embeddings
+- **AI模型**: DeepSeek + Ollama/OpenAI 兼容 Embeddings
 - **消息队列**: Kafka (可选)
 - **部署**: Docker + Docker Compose
 
@@ -53,7 +53,7 @@
 ### 1. 克隆项目
 ```bash
 git clone <repository-url>
-cd paicongming/backend
+cd DocMind/backend
 ```
 
 ### 2. 安装依赖
@@ -77,12 +77,53 @@ alembic upgrade head
 python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
+统一入口（issue #479，推荐）：
+
+```bash
+python -m app --profile web
+python -m app --profile worker        # Kafka 消费（无 HTTP）
+python -m app --profile headless --query "ping" --user-id 1 --org-id 1 --json
+python -m app --profile web --dump-config   # 打印合并后配置（secret 打码）
+```
+
+配置目录为 `config/`：`base.yaml` 是公共层；`bundles/{core,rag,agent,observability}.yaml` 按 profile 声明顺序叠加；`profiles/{web,worker,headless,sdk,acp}.yaml` 定义入口、bundle 组合与覆盖项；`--patch FILE` 支持 `replace/insert/delete`（路径必须 `settings.` 开头）。合并优先级：代码默认值 < base < bundles < profile < patch < 环境变量（`.env` 属环境层）。新增 profile：在 `config/profiles/` 下加一个 YAML（entrypoint + bundles + settings），并在 `app/core/config/schema.py` 的 `VALID_PROFILES` 中登记。
+
+```yaml
+# config/patches/local.yaml
+# 用法：python -m app --profile web --patch config/patches/local.yaml
+patch:
+  - op: replace          # 路径必须已存在（web profile 设置了 PORT）
+    path: settings.PORT
+    value: 9000
+  - op: insert           # 路径必须不存在（各 YAML 层都未设置该键）
+    path: settings.ENABLE_WORKFLOW_CODE_NODES
+    value: true
+  - op: delete           # 删除该层的配置项（回落代码默认值；web profile 设置了 DEBUG）
+    path: settings.DEBUG
+```
+
+路径规则：必须以 `settings.` 开头，不得含 `..`、`__`、绝对路径；
+`replace`/`delete` 要求路径存在，`insert` 要求不存在；配置文件与 patch 中
+禁止明文 secret（只允许环境变量或 `${...}` 占位符）。
+
+
 ### 6. 管理员账号（登录 401 时必做）
 若登录提示「用户名或密码错误」，说明库里没有 `admin` 或密码不对。在**后端目录**执行：
 ```bash
 python reset_admin.py
 ```
-会将 `admin` 用户密码重置为 `123456`（若不存在则创建）。然后使用 **admin / 123456** 登录。
+需先设置环境变量 `ADMIN_PASSWORD`（至少 8 位，安全加固后不再有弱口令默认值），它会把 `admin` 用户密码重置为该值（若不存在则创建）。然后使用 **admin / 该密码** 登录（本地现役口令见 `_试用清单.md`）。
+
+> W0-1 起平台管理员只认显式 `users.is_superuser`；`reset_admin.py` 会同时置位该字段。
+
+### 6.1 per-org RBAC 数据迁移（W0-1）
+先发布本版本代码，再按 `scripts/migrations/w0_1_rbac_admin_scope_up.sql` 头部说明执行：
+可先运行 `scripts/migrations/w0_1_rbac_admin_scope_prep.sql` 建立
+`w0_1_rbac_platform_allowlist` 并登记平台管理员用户名（或直接编辑主脚本中的示例
+INSERT），再执行主脚本；执行后复核 `w0_1_rbac_admin_backup` 分类清单。回滚使用
+`scripts/migrations/w0_1_rbac_admin_scope_down.sql`（依据备份表精确恢复）。
+主脚本自带安全阀：存在 `role='admin'` 却没有平台管理员候选时会在事务中中止。
+脚本要求 MySQL 8.0.16+（CHECK 约束生效），执行时不要使用 `--force`。
 
 ### 7. Docker部署（推荐）
 ```bash
@@ -97,15 +138,14 @@ docker-compose up -d
 - `ELASTICSEARCH_HOSTS`: Elasticsearch节点地址
 - `MINIO_ENDPOINT`: MinIO服务器地址
 - `DEEPSEEK_API_KEY`: DeepSeek API密钥
-- `OPENAI_API_KEY`: OpenAI API密钥（用于嵌入）
+- `EMBEDDING_API_URL` / `EMBEDDING_API_KEY`: Embedding 服务地址与密钥（本地 Ollama 默认无需密钥；云端为 OpenAI 兼容接口）
 
 ### 文件上传配置
 - `MAX_FILE_SIZE`: 最大文件大小（默认100MB）
 - `CHUNK_SIZE`: 分块大小（默认5MB）
 
 ### AI配置
-- `VECTOR_DIMENSION`: 向量维度（默认768）
-- `SIMILARITY_THRESHOLD`: 相似度阈值（默认0.7）
+- `VECTOR_DIMENSION`: 向量维度（模板默认 768，对应 nomic-embed-text；未显式配置时可能按硬件档位自动选择；当前本地部署由 `.env` 覆盖为 1024，对应 qwen3-embedding:0.6b）
 - `TOP_K_RESULTS`: 搜索结果数量（默认10）
 
 ## 📚 API文档
@@ -139,6 +179,20 @@ docker-compose up -d
 - `WebSocket /api/v1/chat/ws/chat` - WebSocket聊天
 - `GET /api/v1/chat/sessions` - 会话列表
 
+### 独立 Agent 测试服务（dev-only，端口 8010）
+
+`app/agent_api.py` 是一个**独立于主应用的** FastAPI app（未挂载进 `app.main`），
+用于 Agent 的离线评估与轨迹调试（`/chat` `/trace` `/plan` `/eval`）——**不属于
+生产部署的一部分**（与 trace 链的 dev-only 定性一致，issue #242）。启动方式：
+
+```bash
+cd backend && uvicorn app.agent_api:app --host 0.0.0.0 --port 8010
+```
+
+它经 `os.environ` 直读 `DEEPSEEK_API_KEY` / `DEEPSEEK_API_URL`（必填，缺失即退出）
+与可选的 `AGENT_API_KEY`（未配置则所有业务端点 503 拒绝）、`AGENT_API_MODEL` 等；
+**不加载 `.env`**，宿主直跑需先导出为真实环境变量（样例见 `.env.example` 注释块）。
+
 ## 🧪 测试
 
 ### 运行测试（需在 backend 目录下执行）
@@ -152,7 +206,8 @@ python -m pytest tests/ -v
 |------|----------|--------|
 | `test_auth_service.py` | JWT 创建/验证、密码哈希、Token 黑名单、RBAC | 22 |
 | `test_masking_service.py` | PII 脱敏（手机/邮箱/身份证/IP）、还原 | 11 |
-| `test_circuit_breaker.py` | 熔断器状态机、降级返回值、异步支持 | 10 |
+| `test_circuit_breaker.py` | 熔断器状态机语义 + 装饰器死路径删除回归钉（issue #467） | 10 |
+| `test_circuit_breaker_wiring.py` | 熔断器接线：allow_request/record_* 语义 + executor 快速失败 / 半开恢复 / 被拦不记账 / 门早退 span 收尾 / 生产常量钉 | 8 |
 | `test_semantic_cache.py` | 余弦相似度边界情况 | 7 |
 | `test_rag_service.py` | RRF 融合、查询意图、上下文压缩、长查询优化 | 7 |
 | `test_config.py` | 弱密钥拒绝、连接池、限流配置 | 5 |

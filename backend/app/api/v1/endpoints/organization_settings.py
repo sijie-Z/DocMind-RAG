@@ -1,0 +1,748 @@
+"""组织设置（B4 / D5）：生效值查询、管理端更新与审计读取。
+
+鉴权口径（W0-1 / ADR-001 D3）：
+- GET（生效值）：组织成员即可读——普通成员的聊天隐私开关需要知道组织策略；
+- PUT / 审计读取：仅**本组织**管理员（``user_organization_role_association``
+  中的 OrgAdmin 角色）或平台超管（显式 ``is_superuser``）；
+- 非超管一律要求目标组织 = 当前组织或 ``user_organization`` 成员关系，
+  跨组织 403（不泄露存在性之外的信息）；
+- 所有写入都通过 ``audit_service`` 落 ``user_activity_logs``（action =
+  update_organization_settings，target_type = organization_settings）。
+- 批次二十五：``/{organization_id}/scim/tokens`` 组织管理员令牌管理；
+  ``SCIM_ENABLED=false`` 时整个子路由 404，列表/创建/撤销绝不返回明文或哈希。
+"""
+
+import json
+
+from fastapi import APIRouter, Depends, Request
+from sqlalchemy import desc, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.v1.endpoints.outbound_webhooks import router as outbound_webhooks_router
+from app.core.config import settings
+from app.core.database import get_db
+from app.core.security import (
+    get_bound_api_key_org_id,
+    get_current_user,
+    is_org_admin,
+    is_platform_admin,
+    require_org_admin,
+)
+from app.exceptions import (
+    AuthorizationError,
+    NotFoundError,
+    ServiceUnavailableError,
+    UnprocessableEntityError,
+    ValidationError,
+)
+from app.models.organization import Organization, user_organization
+from app.models.rbac import PermissionType
+from app.models.sso import OrganizationSsoDomain
+from app.models.user import User
+from app.models.user_audit import UserActivityLog
+from app.schemas.organization_settings import (
+    OrganizationSettingsAuditItem,
+    OrganizationSettingsAuditResponse,
+    OrganizationSettingsResponse,
+    OrganizationSettingsUpdate,
+)
+from app.schemas.scim import (
+    ScimSettingsResponse,
+    ScimSettingsUpdate,
+    ScimTokenCreate,
+    ScimTokenCreated,
+    ScimTokenItem,
+    ScimTokenList,
+    ScimTokenRevoked,
+)
+from app.schemas.sso import SsoConfigResponse, SsoConfigUpdate, SsoDomainRequest
+from app.services import scim_service, scim_settings_service, sso_service
+from app.services.audit_service import audit_service
+from app.services.organization_settings_service import (
+    organization_settings_service,
+)
+from app.services.permission_service import permission_service
+
+router = APIRouter()
+
+AUDIT_ACTION = "update_organization_settings"
+AUDIT_TARGET_TYPE = "organization_settings"
+
+
+async def _ensure_membership(db: AsyncSession, current_user: User, organization_id: int) -> None:
+    """超管旁路；其余用户必须是该组织成员（当前组织或成员关系）。"""
+    if getattr(current_user, "is_superuser", False):
+        return
+    # 与 core.security 共用严格 bound-key 识别，MagicMock 不得触发硬绑定；
+    # JWT/unbound key 继续走原多组织成员语义。
+    bound_key_org_id = get_bound_api_key_org_id(current_user)
+    if bound_key_org_id is not None and organization_id != bound_key_org_id:
+        raise AuthorizationError("无权访问该组织的设置")
+    if current_user.organization_id == organization_id:
+        return
+    membership = await db.execute(
+        select(user_organization.c.user_id).where(
+            user_organization.c.user_id == current_user.id,
+            user_organization.c.organization_id == organization_id,
+        )
+    )
+    if membership.scalar_one_or_none() is None:
+        raise AuthorizationError("无权访问该组织的设置")
+
+
+async def _ensure_org_admin(db: AsyncSession, current_user: User, organization_id: int) -> None:
+    """要求调用者是**该组织**的管理员（超管旁路）；users.role 不参与判定。"""
+    await require_org_admin(db, current_user, organization_id)
+
+
+async def _org_or_404(db: AsyncSession, organization_id: int) -> Organization:
+    org = await db.get(Organization, organization_id)
+    if org is None:
+        raise NotFoundError("组织不存在")
+    return org
+
+
+async def _build_response(db: AsyncSession, organization_id: int) -> OrganizationSettingsResponse:
+    settings_map = await organization_settings_service.get_effective_settings(db, organization_id)
+    usage = await organization_settings_service.get_monthly_usage(db, organization_id)
+    quota = settings_map["monthly_token_quota"]["value"]
+    return OrganizationSettingsResponse(
+        organization_id=organization_id,
+        settings=settings_map,
+        usage={"month_tokens": usage, "monthly_token_quota": quota},
+    )
+
+
+@router.get(
+    "/{organization_id}/settings",
+    response_model=OrganizationSettingsResponse,
+    summary="获取组织生效设置（成员可读）",
+)
+async def get_organization_settings(
+    organization_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+    return await _build_response(db, organization_id)
+
+
+@router.put(
+    "/{organization_id}/settings",
+    response_model=OrganizationSettingsResponse,
+    summary="更新组织设置（管理员，审计）",
+)
+async def update_organization_settings(
+    organization_id: int,
+    payload: OrganizationSettingsUpdate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+
+    updates = payload.model_dump(exclude_unset=True)
+    _, changes = await organization_settings_service.update_settings(db, organization_id, updates)
+
+    if changes:
+        await audit_service.log_activity(
+            user_id=current_user.id,
+            action=AUDIT_ACTION,
+            target_type=AUDIT_TARGET_TYPE,
+            target_id=str(organization_id),
+            detail=json.dumps(changes, ensure_ascii=False, default=str),
+            request=request,
+            db=db,
+        )
+
+    return await _build_response(db, organization_id)
+
+
+@router.get(
+    "/{organization_id}/settings/audit",
+    response_model=OrganizationSettingsAuditResponse,
+    summary="组织设置变更审计（管理员）",
+)
+async def get_organization_settings_audit(
+    organization_id: int,
+    limit: int = 50,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+
+    stmt = (
+        select(UserActivityLog, User.username)
+        .outerjoin(User, User.id == UserActivityLog.user_id)
+        .where(
+            UserActivityLog.action == AUDIT_ACTION,
+            UserActivityLog.target_type == AUDIT_TARGET_TYPE,
+            UserActivityLog.target_id == str(organization_id),
+        )
+        .order_by(desc(UserActivityLog.id))
+        .limit(max(1, min(int(limit), 200)))
+    )
+    rows = (await db.execute(stmt)).all()
+    items = [
+        OrganizationSettingsAuditItem(
+            id=log.id,
+            user_id=log.user_id,
+            username=username,
+            action=log.action,
+            target_type=log.target_type,
+            target_id=log.target_id,
+            detail=log.detail,
+            created_at=log.created_at,
+        )
+        for log, username in rows
+    ]
+    return OrganizationSettingsAuditResponse(items=items)
+
+
+# ── 企业 SSO（批次十九）：管理 CRUD + 域名 ────────────────────────────
+# 路径：/api/v1/organizations/{organization_id}/sso[/domains]
+# 鉴权：仅本组织管理员或平台超管；secret 写-only（响应只有 client_secret_set）。
+# 审计：所有写入落 user_activity_logs；detail 绝不包含 secret/密文。
+
+SSO_AUDIT_TARGET = "organization_sso"
+SSO_CONFIG_AUDIT_ACTION = "update_organization_sso"
+SSO_DELETE_AUDIT_ACTION = "delete_organization_sso"
+SSO_DOMAIN_AUDIT_ACTION = "update_organization_sso_domains"
+
+
+def _require_sso_enabled() -> None:
+    """全局关闭时管理面 503（公开面 404），绝不接受 secret 写入。"""
+    if not sso_service.is_enabled():
+        raise ServiceUnavailableError(
+            "企业 SSO 未启用",
+            error_code="SSO_DISABLED",
+        )
+
+
+def _raise_sso_error(exc: sso_service.SsoError) -> None:
+    """把 SSO 领域错误映射为统一错误信封（secret/外部响应不进入 detail）。"""
+    if isinstance(exc, (sso_service.SsoNotFoundError, sso_service.NotFoundDomainError)):
+        raise NotFoundError("SSO 配置不存在") from exc
+    if isinstance(exc, sso_service.SsoValidationError):
+        raise ValidationError("SSO 配置非法", detail=exc.code) from exc
+    if isinstance(exc, sso_service.SsoConfigError):
+        raise ServiceUnavailableError(
+            "企业 SSO 未正确配置",
+            error_code="SSO_MISCONFIGURED",
+            detail=exc.code,
+        ) from exc
+    raise ServiceUnavailableError(
+        "企业 SSO 暂不可用", error_code="SSO_UNAVAILABLE", detail=exc.code
+    ) from exc
+
+
+async def _sso_response(db: AsyncSession, organization_id: int) -> SsoConfigResponse:
+    config = await sso_service.get_config_optional(db, organization_id)
+    if config is None:
+        return SsoConfigResponse(organization_id=organization_id, configured=False)
+    # 重新加载关联，避免同事务内新增域名后 relationship 仍是旧快照。
+    await db.refresh(config, attribute_names=["domains"])
+    return SsoConfigResponse(
+        organization_id=organization_id,
+        configured=True,
+        issuer=config.issuer,
+        client_id=config.client_id,
+        client_secret_set=bool(config.secret_ciphertext),
+        enabled=bool(config.enabled),
+        domains=sorted(domain.domain for domain in config.domains),
+        role_claim=config.role_claim or "groups",
+        group_role_mapping=sso_service.parse_group_role_mapping(config.group_role_mapping),
+        logout_enabled=bool(config.logout_enabled),
+        updated_at=config.updated_at,
+    )
+
+
+async def _replace_domains(db: AsyncSession, config, domains: list[str]) -> list[str]:
+    """全量替换域名；跨配置冲突即 400（全局唯一）。"""
+    desired: list[str] = []
+    for raw in domains:
+        normalized = sso_service.normalize_domain(raw)
+        if normalized not in desired:
+            desired.append(normalized)
+
+    current_rows = (
+        (
+            await db.execute(
+                select(OrganizationSsoDomain).where(OrganizationSsoDomain.config_id == config.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    current = {row.domain: row for row in current_rows}
+    for domain, row in current.items():
+        if domain not in desired:
+            await db.delete(row)
+    for domain in desired:
+        if domain in current:
+            continue
+        elsewhere = (
+            await db.execute(
+                select(OrganizationSsoDomain.id).where(
+                    OrganizationSsoDomain.domain == domain,
+                    OrganizationSsoDomain.config_id != config.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if elsewhere is not None:
+            raise sso_service.SsoValidationError("domain_conflict")
+        db.add(OrganizationSsoDomain(config_id=config.id, domain=domain))
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        # 并发/竞态下的唯一约束冲突：统一映射 400，不冒泡成 500。
+        raise sso_service.SsoValidationError("domain_conflict") from exc
+    return desired
+
+
+@router.get(
+    "/{organization_id}/sso",
+    response_model=SsoConfigResponse,
+    summary="获取组织 SSO 配置（管理员；secret 掩码）",
+)
+async def get_organization_sso(
+    organization_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    # 先做 RBAC/成员/组织存在性校验（全局关闭也不得向非管理员泄露配置态）。
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+    # 全局关闭时读取返回禁用态（200），不回显任何已存配置；写操作仍 503。
+    if not sso_service.is_enabled():
+        return SsoConfigResponse(organization_id=organization_id, available=False, configured=False)
+    return await _sso_response(db, organization_id)
+
+
+@router.put(
+    "/{organization_id}/sso",
+    response_model=SsoConfigResponse,
+    summary="创建/更新组织 SSO 配置（管理员，审计）",
+)
+async def update_organization_sso(
+    organization_id: int,
+    payload: SsoConfigUpdate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sso_enabled()
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+
+    try:
+        config = await sso_service.upsert_config(
+            db,
+            organization_id,
+            issuer=payload.issuer,
+            client_id=payload.client_id,
+            client_secret=payload.client_secret,
+            enabled=payload.enabled,
+            role_claim=payload.role_claim,
+            group_role_mapping=payload.group_role_mapping,
+            logout_enabled=payload.logout_enabled,
+        )
+        domains = None
+        if payload.domains is not None:
+            domains = await _replace_domains(db, config, payload.domains)
+    except sso_service.SsoError as exc:
+        await db.rollback()
+        _raise_sso_error(exc)
+
+    # commit 后 ORM 属性会过期（async 下再访问需 await refresh），先固化审计 detail。
+    detail = {
+        "issuer": config.issuer,
+        "client_id": config.client_id,
+        "enabled": bool(config.enabled),
+        "secret_set": bool(config.secret_ciphertext),
+        "domains": domains,
+        "role_claim": config.role_claim or "groups",
+        "group_role_mapping": sso_service.parse_group_role_mapping(config.group_role_mapping),
+        "logout_enabled": bool(config.logout_enabled),
+    }
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SSO_CONFIG_AUDIT_ACTION,
+        target_type=SSO_AUDIT_TARGET,
+        target_id=str(organization_id),
+        detail=json.dumps(detail, ensure_ascii=False),
+        request=request,
+        db=db,
+    )
+    return await _sso_response(db, organization_id)
+
+
+@router.delete(
+    "/{organization_id}/sso",
+    response_model=dict,
+    summary="删除组织 SSO 配置（管理员，审计）",
+)
+async def delete_organization_sso(
+    organization_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sso_enabled()
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+
+    config = await sso_service.get_config_optional(db, organization_id)
+    if config is None:
+        raise NotFoundError("SSO 配置不存在")
+    await db.delete(config)
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SSO_DELETE_AUDIT_ACTION,
+        target_type=SSO_AUDIT_TARGET,
+        target_id=str(organization_id),
+        detail="删除组织 SSO 配置（域名与身份绑定级联清理）",
+        request=request,
+        db=db,
+    )
+    return {"success": True, "message": "SSO 配置已删除"}
+
+
+@router.post(
+    "/{organization_id}/sso/domains",
+    response_model=SsoConfigResponse,
+    summary="新增 JIT 允许域名（管理员，审计）",
+)
+async def add_organization_sso_domain(
+    organization_id: int,
+    payload: SsoDomainRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sso_enabled()
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+
+    try:
+        config = await sso_service.get_config_optional(db, organization_id)
+        if config is None:
+            raise sso_service.SsoNotFoundError()
+        domain = await sso_service.add_domain(db, config, payload.domain)
+    except sso_service.SsoError as exc:
+        await db.rollback()
+        _raise_sso_error(exc)
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SSO_DOMAIN_AUDIT_ACTION,
+        target_type=SSO_AUDIT_TARGET,
+        target_id=str(organization_id),
+        detail=json.dumps({"added": domain}, ensure_ascii=False),
+        request=request,
+        db=db,
+    )
+    return await _sso_response(db, organization_id)
+
+
+@router.delete(
+    "/{organization_id}/sso/domains/{domain}",
+    response_model=SsoConfigResponse,
+    summary="删除 JIT 允许域名（管理员，审计）",
+)
+async def remove_organization_sso_domain(
+    organization_id: int,
+    domain: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_sso_enabled()
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+
+    try:
+        config = await sso_service.get_config_optional(db, organization_id)
+        if config is None:
+            raise sso_service.SsoNotFoundError()
+        await sso_service.remove_domain(db, config, domain)
+    except sso_service.SsoError as exc:
+        await db.rollback()
+        _raise_sso_error(exc)
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SSO_DOMAIN_AUDIT_ACTION,
+        target_type=SSO_AUDIT_TARGET,
+        target_id=str(organization_id),
+        detail=json.dumps({"removed": domain}, ensure_ascii=False),
+        request=request,
+        db=db,
+    )
+    return await _sso_response(db, organization_id)
+
+
+# ── SCIM 2.0 组织令牌管理（批次二十五）────────────────────────────────
+# 路径：/api/v1/organizations/{organization_id}/scim/tokens[/{token_id}]
+# 门控：SCIM_ENABLED=false → 整个子路由 404（含请求体非法时也先 404）。
+# 鉴权：本组织管理员 + UPDATE_ORGANIZATION；非成员跨组织一律 404（不泄露组织
+# 存在性）。响应/审计不含明文令牌、哈希或 Authorization。
+
+SCIM_TOKEN_AUDIT_TARGET = "scim_token"
+SCIM_TOKEN_CREATE_ACTION = "scim_token_create"
+SCIM_TOKEN_REVOKE_ACTION = "scim_token_revoke"
+
+
+def _scim_enabled() -> bool:
+    return bool(getattr(settings, "SCIM_ENABLED", False))
+
+
+def _require_scim_enabled() -> None:
+    """全局关闭时 SCIM 令牌管理按 404 处理（与 /scim/v2/* 同口径）。"""
+    if not _scim_enabled():
+        raise NotFoundError("SCIM 未启用")
+
+
+async def _require_scim_enabled_dep() -> None:
+    _require_scim_enabled()
+
+
+async def _ensure_scim_admin(db: AsyncSession, current_user: User, organization_id: int) -> None:
+    """组织管理员 + UPDATE_ORGANIZATION；跨组织非成员 404，成员非管理员 403。"""
+    _require_scim_enabled()
+    org = await db.get(Organization, organization_id)
+    if org is None:
+        raise NotFoundError("组织不存在")
+    if is_platform_admin(current_user):
+        return
+    bound_key_org_id = get_bound_api_key_org_id(current_user)
+    if bound_key_org_id is not None and organization_id != bound_key_org_id:
+        raise NotFoundError("组织不存在")
+    is_member = current_user.organization_id == organization_id
+    if not is_member:
+        membership = await db.execute(
+            select(user_organization.c.user_id).where(
+                user_organization.c.user_id == current_user.id,
+                user_organization.c.organization_id == organization_id,
+            )
+        )
+        is_member = membership.scalar_one_or_none() is not None
+    if not is_member:
+        # 跨组织：按「组织不存在」处理，避免成为组织枚举 oracle。
+        raise NotFoundError("组织不存在")
+    if not await is_org_admin(db, current_user, organization_id):
+        raise AuthorizationError("需要组织管理员权限")
+    permissions = await permission_service.get_user_permissions(db, current_user, organization_id)
+    if PermissionType.UPDATE_ORGANIZATION.value not in permissions:
+        raise AuthorizationError("缺少更新组织权限")
+
+
+def _scim_token_item(token) -> ScimTokenItem:
+    """令牌行 → 列表/创建响应项（永不含 token_hash / 明文）。"""
+    return ScimTokenItem(
+        id=token.id,
+        name=token.name,
+        token_prefix=token.token_prefix,
+        created_at=token.created_at,
+        last_used_at=token.last_used_at,
+        revoked_at=token.revoked_at,
+        created_by=token.created_by,
+    )
+
+
+scim_tokens_router = APIRouter(dependencies=[Depends(_require_scim_enabled_dep)])
+
+
+@scim_tokens_router.get(
+    "/tokens",
+    response_model=ScimTokenList,
+    summary="列出组织 SCIM 令牌（管理员；不含明文/哈希）",
+)
+async def list_scim_tokens(
+    organization_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_scim_admin(db, current_user, organization_id)
+    tokens = await scim_service.scim_token_service.list_tokens(db, organization_id)
+    return ScimTokenList(items=[_scim_token_item(token) for token in tokens])
+
+
+@scim_tokens_router.post(
+    "/tokens",
+    response_model=ScimTokenCreated,
+    status_code=201,
+    summary="创建组织 SCIM 令牌（管理员；明文只返回一次）",
+)
+async def create_scim_token(
+    organization_id: int,
+    payload: ScimTokenCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_scim_admin(db, current_user, organization_id)
+    try:
+        token, plaintext = await scim_service.scim_token_service.create_token(
+            db,
+            organization_id=organization_id,
+            created_by=current_user.id,
+            name=payload.name,
+        )
+    except scim_service.ScimTokenValidationError as exc:
+        await db.rollback()
+        raise ValidationError(str(exc)) from exc
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SCIM_TOKEN_CREATE_ACTION,
+        target_type=SCIM_TOKEN_AUDIT_TARGET,
+        target_id=str(token.id),
+        detail=json.dumps(
+            {"name": token.name, "organization_id": organization_id}, ensure_ascii=False
+        ),
+        request=request,
+        db=db,
+    )
+    return ScimTokenCreated(token=plaintext, **_scim_token_item(token).model_dump())
+
+
+@scim_tokens_router.delete(
+    "/tokens/{token_id}",
+    response_model=ScimTokenRevoked,
+    summary="撤销组织 SCIM 令牌（管理员；立即失效）",
+)
+async def revoke_scim_token(
+    organization_id: int,
+    token_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_scim_admin(db, current_user, organization_id)
+    token = await scim_service.scim_token_service.revoke_token(db, organization_id, token_id)
+    if token is None:
+        raise NotFoundError("SCIM 令牌不存在")
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SCIM_TOKEN_REVOKE_ACTION,
+        target_type=SCIM_TOKEN_AUDIT_TARGET,
+        target_id=str(token.id),
+        detail=json.dumps(
+            {"name": token.name, "organization_id": organization_id}, ensure_ascii=False
+        ),
+        request=request,
+        db=db,
+    )
+    return ScimTokenRevoked(success=True, message="令牌已撤销")
+
+
+organization_settings_router = router
+organization_settings_router.include_router(scim_tokens_router, prefix="/{organization_id}/scim")
+
+
+# ── SCIM 2.0 组织设置：组→角色映射（批次三十七）──────────────────────
+# 路径：/api/v1/organizations/{organization_id}/scim/settings
+# 门控：SCIM_ENABLED=false → 404（中间件先拦，路由依赖再兜底）。
+# 鉴权：组织管理员 + UPDATE_ORGANIZATION；跨组织非成员 404（不泄露存在性）。
+# 语义：SCIM 映射非空时优先于 SSO 映射；空对象/None → 清空 SCIM 映射并回退
+# SSO 映射；两者都空 → 只同步成员、不改角色。响应/审计不含映射内容。
+
+SCIM_SETTINGS_AUDIT_TARGET = "scim_settings"
+SCIM_SETTINGS_UPDATE_ACTION = "scim_settings_update"
+
+
+def _scim_settings_response(organization_id: int, row) -> ScimSettingsResponse:
+    raw = row.group_role_mapping if row is not None else None
+    mapping = sso_service.parse_group_role_mapping(raw)
+    return ScimSettingsResponse(
+        organization_id=organization_id,
+        group_role_mapping=mapping or None,
+        updated_at=row.updated_at if row is not None else None,
+        updated_by=row.updated_by if row is not None else None,
+    )
+
+
+scim_settings_router = APIRouter(dependencies=[Depends(_require_scim_enabled_dep)])
+
+
+@scim_settings_router.get(
+    "/settings",
+    response_model=ScimSettingsResponse,
+    summary="获取组织 SCIM 组→角色映射（管理员）",
+)
+async def get_scim_settings(
+    organization_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_scim_admin(db, current_user, organization_id)
+    row = await scim_settings_service.get_settings(db, organization_id)
+    return _scim_settings_response(organization_id, row)
+
+
+@scim_settings_router.put(
+    "/settings",
+    response_model=ScimSettingsResponse,
+    summary="更新组织 SCIM 组→角色映射（管理员，审计）",
+)
+async def update_scim_settings(
+    organization_id: int,
+    payload: ScimSettingsUpdate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_scim_admin(db, current_user, organization_id)
+    try:
+        row = await scim_settings_service.upsert_settings(
+            db,
+            organization_id,
+            payload.group_role_mapping,
+            updated_by=current_user.id,
+        )
+    except sso_service.SsoValidationError as exc:
+        await db.rollback()
+        raise UnprocessableEntityError("SCIM 组映射非法", detail=exc.code) from exc
+
+    # commit 前固化响应与审计计数（映射内容不进审计，只记键数量）。
+    response = _scim_settings_response(organization_id, row)
+    key_count = len(response.group_role_mapping or {})
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SCIM_SETTINGS_UPDATE_ACTION,
+        target_type=SCIM_SETTINGS_AUDIT_TARGET,
+        target_id=str(organization_id),
+        detail=json.dumps(
+            {
+                "organization_id": organization_id,
+                "operator_id": current_user.id,
+                "mapping_key_count": key_count,
+            },
+            ensure_ascii=False,
+        ),
+        request=request,
+        db=db,
+    )
+    return response
+
+
+organization_settings_router.include_router(scim_settings_router, prefix="/{organization_id}/scim")
+
+
+organization_settings_router.include_router(outbound_webhooks_router, prefix="/{organization_id}")

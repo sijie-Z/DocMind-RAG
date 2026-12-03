@@ -4,7 +4,15 @@ import json
 import logging
 from typing import Any
 
-from app.agent.registry import register_tool
+from app.agent.registry import ToolResult, extended_surface_enabled, register_tool
+from app.core.config import settings
+from app.rag.source_provenance import (
+    LEGACY_UNVERIFIED,
+    PARSER_ORIGINAL,
+    STRICT,
+    normalize_mode,
+    original_text_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,15 +36,23 @@ logger = logging.getLogger(__name__)
         "required": ["data"],
     },
     tags=["analysis", "data"],
+    # issue #509：能力已合并进 utility(operation=analyze_data)；保留注册与
+    # handler（不删工具、旧名可用），但不再进 schema。
+    hidden=True,
+    superseded_by="utility",
 )
-async def analyze_data(data: str, **_: Any) -> str:
+async def analyze_data(data: str, **_: Any) -> str | ToolResult:
     try:
         values = json.loads(data)
     except json.JSONDecodeError:
-        return "Error: Invalid JSON. Please provide a JSON array of numbers."
+        return ToolResult.fail(
+            code="validation_error", message="Invalid JSON. Please provide a JSON array of numbers."
+        )
 
     if not isinstance(values, list) or not values:
-        return "Error: Please provide a non-empty JSON array."
+        return ToolResult.fail(
+            code="validation_error", message="Please provide a non-empty JSON array."
+        )
 
     # Handle [label, value] pairs
     if isinstance(values[0], list) and len(values[0]) == 2:
@@ -46,12 +62,16 @@ async def analyze_data(data: str, **_: Any) -> str:
             try:
                 numbers.append(float(v[1]))
             except (TypeError, ValueError):
-                return f"Error: '{v[1]}' is not a valid number."
+                return ToolResult.fail(
+                    code="validation_error", message=f"'{v[1]}' is not a valid number."
+                )
     else:
         try:
             numbers = [float(v) for v in values]
         except (TypeError, ValueError):
-            return "Error: All array elements must be numbers."
+            return ToolResult.fail(
+                code="validation_error", message="All array elements must be numbers."
+            )
 
     try:
         import statistics
@@ -61,8 +81,8 @@ async def analyze_data(data: str, **_: Any) -> str:
         mean = statistics.mean(numbers)
         median = statistics.median(numbers)
         sorted_nums = sorted(numbers)
-        q1 = statistics.median(sorted_nums[:n // 2])
-        q3 = statistics.median(sorted_nums[(n + 1) // 2:])
+        q1 = statistics.median(sorted_nums[: n // 2])
+        q3 = statistics.median(sorted_nums[(n + 1) // 2 :])
 
         result = {
             "count": n,
@@ -83,8 +103,8 @@ async def analyze_data(data: str, **_: Any) -> str:
 
         # Trend detection
         if n >= 3:
-            first_half = statistics.mean(numbers[:n // 2])
-            second_half = statistics.mean(numbers[n // 2:])
+            first_half = statistics.mean(numbers[: n // 2])
+            second_half = statistics.mean(numbers[n // 2 :])
             if second_half > first_half * 1.05:
                 result["trend"] = "上升 ↗"
             elif second_half < first_half * 0.95:
@@ -94,7 +114,11 @@ async def analyze_data(data: str, **_: Any) -> str:
 
         return json.dumps(result, ensure_ascii=False, indent=2)
     except Exception as e:
-        return f"Analysis error: {type(e).__name__}: {e}"
+        return ToolResult.fail(
+            code="unknown",
+            message=f"Analysis error: {type(e).__name__}: {e}",
+            raw=e,
+        )
 
 
 @register_tool(
@@ -121,65 +145,151 @@ async def analyze_data(data: str, **_: Any) -> str:
         "required": ["document_ids"],
     },
     tags=["analysis", "documents"],
+    enabled_predicate=extended_surface_enabled,
 )
 async def compare_documents(
     document_ids: list[str],
     aspect: str = "general",
     organization_id: int | None = None,
+    user_id: int | None = None,
     **_: Any,
-) -> str:
+) -> str | ToolResult:
     if not document_ids or len(document_ids) < 2:
-        return "Error: Please provide at least 2 document IDs to compare."
+        return ToolResult.fail(
+            code="validation_error", message="Please provide at least 2 document IDs to compare."
+        )
     if len(document_ids) > 5:
-        return "Error: Maximum 5 documents can be compared at once."
+        return ToolResult.fail(
+            code="validation_error", message="Maximum 5 documents can be compared at once."
+        )
 
     # 安全加固：与 cross_document_analysis 等工具一致，强制按组织过滤，
     # 防止通过枚举 document_id 跨租户读取其他组织的文档内容。
     if organization_id is None:
-        return "Error: 无法确定组织范围，禁止执行跨组织文档对比。"
+        return ToolResult.fail(
+            code="auth_required", message="无法确定组织范围，禁止执行跨组织文档对比。"
+        )
+
+    from app.agent.core_tools import _ensure_document_readable
+    from app.services.document_acl import with_chunk_enabled_filter
+
+    for did in document_ids:
+        denied = await _ensure_document_readable(did, organization_id, user_id)
+        if denied:
+            return denied
 
     from app.core.elasticsearch import ElasticsearchTools
 
+    strict_mode = normalize_mode(settings.RAG_SOURCE_PROVENANCE_MODE) == STRICT
+    missing_original_docs: list[str] = []
+    query_failed_docs: list[str] = []
     summaries = []
     for doc_id in document_ids:
         es_query = {
             "size": 30,
             "query": {
                 "bool": {
-                    "must": [
-                        {"term": {"document_id": doc_id}},
-                        {"term": {"organization_id": str(organization_id)}},
-                    ]
+                    "must": with_chunk_enabled_filter(
+                        [
+                            {"term": {"document_id": doc_id}},
+                            {"term": {"organization_id": str(organization_id)}},
+                        ]
+                    )
                 }
             },
-            "_source": ["chunk_text", "filename"],
+            "_source": ["chunk_text", "original_text", "text_provenance", "filename"],
         }
         try:
             res = await ElasticsearchTools.search_documents(es_query)
             hits = res.get("hits", {}).get("hits", [])
             if hits:
                 filename = hits[0].get("_source", {}).get("filename", doc_id)
-                text = " ".join(h.get("_source", {}).get("chunk_text", "")[:500] for h in hits[:10])
-                summaries.append({
-                    "id": doc_id,
-                    "filename": filename,
-                    "text": text[:2000],
-                    "chunk_count": len(hits),
-                })
+                original_parts: list[str] = []
+                legacy_parts: list[str] = []
+                for hit in hits[:10]:
+                    source = hit.get("_source", {})
+                    original = original_text_of(source)
+                    if original is not None:
+                        original_parts.append(original[:500])
+                    else:
+                        legacy_parts.append(str(source.get("chunk_text") or "")[:500])
+                if original_parts:
+                    # 预览只纳入 O（legacy 片段被丢弃）：标签按「实际返回内容」标注，
+                    # 丢弃数量如实单列，避免用采样级 mixed 误导机器消费者。
+                    text = " ".join(original_parts)
+                    doc_provenance = PARSER_ORIGINAL
+                    legacy_hits_ignored = len(legacy_parts)
+                elif strict_mode:
+                    # strict：没有任何可验证原文的命中不得以增强文本替代
+                    missing_original_docs.append(doc_id)
+                    text = ""
+                    doc_provenance = LEGACY_UNVERIFIED
+                    legacy_hits_ignored = 0
+                else:
+                    # compat：允许回退检索增强文本，但逐段显式标记未验证
+                    text = " ".join(
+                        f"[{LEGACY_UNVERIFIED}] {part}" for part in legacy_parts if part
+                    )
+                    doc_provenance = LEGACY_UNVERIFIED
+                    legacy_hits_ignored = 0
+                summaries.append(
+                    {
+                        "id": doc_id,
+                        "filename": filename,
+                        "text": text[:2000],
+                        "text_provenance": doc_provenance,
+                        "sampled_hits": len(hits[:10]),
+                        "legacy_hits_ignored": legacy_hits_ignored,
+                        "chunk_count": len(hits),
+                    }
+                )
             else:
-                summaries.append({
-                    "id": doc_id,
-                    "filename": "Not found",
-                    "text": "",
-                    "chunk_count": 0,
-                })
+                summaries.append(
+                    {
+                        "id": doc_id,
+                        "filename": "Not found",
+                        "text": "",
+                        "text_provenance": LEGACY_UNVERIFIED,
+                        "sampled_hits": 0,
+                        "legacy_hits_ignored": 0,
+                        "chunk_count": 0,
+                    }
+                )
         except Exception as e:
-            summaries.append({
-                "id": doc_id,
-                "filename": f"Error: {e}",
-                "text": "",
-                "chunk_count": 0,
-            })
+            if strict_mode:
+                query_failed_docs.append(doc_id)
+            summaries.append(
+                {
+                    "id": doc_id,
+                    "filename": f"Error: {e}",
+                    "text": "",
+                    "text_provenance": LEGACY_UNVERIFIED,
+                    "sampled_hits": 0,
+                    "legacy_hits_ignored": 0,
+                    "chunk_count": 0,
+                }
+            )
+
+    if strict_mode and (missing_original_docs or query_failed_docs):
+        # 复用既有 ToolErrorType 契约：code 用 invalid_configuration，
+        # 机器可读的 provenance 状态放进 raw（与 core_tools._provenance_failure 同口径）。
+        detail_parts = []
+        if missing_original_docs:
+            detail_parts.append(f"缺少可验证原文：{', '.join(sorted(missing_original_docs))}")
+        if query_failed_docs:
+            detail_parts.append(f"查询失败：{', '.join(sorted(query_failed_docs))}")
+        return ToolResult.fail(
+            code="invalid_configuration",
+            message=(
+                "strict 模式不会把检索增强文本当作文档内容；" + "；".join(detail_parts) + "。"
+            ),
+            raw={
+                "code": "source_original_unavailable",
+                "status": "needs_rebuild",
+                "document_ids": sorted(missing_original_docs),
+                "query_failed_document_ids": sorted(query_failed_docs),
+            },
+        )
 
     # Build comparison output
     aspect_prompts = {
@@ -195,14 +305,19 @@ async def compare_documents(
     ]
 
     for s in summaries:
-        output_parts.append(f"\n### {s['filename']} ({s['id'][:8]}...)\n"
-                          f"Chunks: {s['chunk_count']}\n"
-                          f"Preview: {s['text'][:300]}...")
+        output_parts.append(
+            f"\n### {s['filename']} ({s['id'][:8]}...)\n"
+            f"Chunks: {s['chunk_count']}\n"
+            f"Sampled hits: {s['sampled_hits']}\n"
+            f"Provenance: {s['text_provenance']}\n"
+            f"Legacy hits ignored: {s['legacy_hits_ignored']}\n"
+            f"Preview: {s['text'][:300]}..."
+        )
 
     output_parts.append("\n---")
     output_parts.append(
-        "\n请基于以上文档内容进行对比分析。提示：可以进一步使用 summarize_document "
-        "工具获取每个文档的详细摘要。"
+        "\n请基于以上文档内容进行对比分析。提示：可以进一步使用 extract_insights "
+        "（mode=summary）工具获取每个文档的详细摘要。"
     )
 
     return "\n".join(output_parts)

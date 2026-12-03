@@ -1,8 +1,11 @@
 <template>
   <aside
     class="flex-shrink-0 bg-white/80 dark:bg-gray-900/80 backdrop-blur-xl border-r border-gray-200/50 dark:border-gray-800/50 transition-all duration-300 flex flex-col z-20"
+    data-testid="chat-sidebar"
+    :inert="inert"
+    :aria-hidden="inert ? 'true' : undefined"
     :class="[
-      sidebarOpen ? 'w-72 translate-x-0' : 'w-0 -translate-x-full overflow-hidden opacity-0 md:opacity-100 md:w-0 md:translate-x-0'
+      sidebarOpen ? 'w-72 translate-x-0' : 'w-0 -translate-x-full overflow-hidden opacity-0 lg:opacity-100 lg:w-0 lg:translate-x-0'
     ]"
   >
     <!-- Header -->
@@ -18,12 +21,53 @@
       </n-button>
       <n-tooltip trigger="hover">
         <template #trigger>
-          <n-button quaternary circle size="small" @click="$emit('refresh')" :loading="isListLoading" class="hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
+          <n-button quaternary circle size="small" :aria-label="t('common.refresh')" @click="$emit('refresh')" :loading="isListLoading" class="hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
             <template #icon><n-icon><RefreshOutline /></n-icon></template>
           </n-button>
         </template>
         {{ t('common.refresh') }}
       </n-tooltip>
+      <n-button
+        quaternary
+        circle
+        size="small"
+        class="chat-sidebar-close ml-1 lg:hidden"
+        data-testid="chat-sidebar-close"
+        :aria-label="t('chat.closeSidebar')"
+        @click="$emit('close')"
+      >
+        <template #icon><n-icon><CloseOutline /></n-icon></template>
+      </n-button>
+    </div>
+
+    <!-- 会话标题搜索 -->
+    <div class="px-3 pt-3 pb-1">
+      <n-input
+        :value="conversationSearch ?? ''"
+        clearable
+        round
+        size="small"
+        :placeholder="t('chat.conversationSearch.placeholder')"
+        :input-props="{ 'aria-label': t('chat.conversationSearch.placeholder'), 'data-testid': 'chat-conversation-search' }"
+        @update:value="onSearchInput"
+        @clear="onSearchClear"
+      >
+        <template #prefix><n-icon><SearchOutline /></n-icon></template>
+      </n-input>
+    </div>
+
+    <!-- 批次八：会话树 / 分支导航入口（无当前会话时禁用） -->
+    <div class="px-3 pt-2">
+      <button
+        type="button"
+        class="flex w-full items-center justify-center gap-1.5 rounded-lg border border-gray-200 px-2 py-1.5 text-xs text-gray-700 transition-colors hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
+        :disabled="!hasCurrentConversation"
+        data-testid="chat-open-session-tree"
+        @click="$emit('openSessionTree')"
+      >
+        <n-icon size="14"><GitBranchOutline /></n-icon>
+        {{ t('chat.sessionTree.open') }}
+      </button>
     </div>
 
     <!-- Conversation list -->
@@ -48,10 +92,17 @@
         </n-result>
       </div>
 
-      <!-- Empty state -->
-      <div v-else-if="conversations.length === 0" class="text-center text-gray-400 dark:text-gray-500 text-sm py-8 flex flex-col items-center">
-        <n-icon size="48" class="mb-2 opacity-20"><ChatboxOutline /></n-icon>
-        {{ t('chat.noHistory') }}
+      <!-- Empty state：搜索命中为 0 时如实提示，而非误报「无历史会话」 -->
+      <div v-else-if="conversations.length === 0" class="text-center text-gray-400 dark:text-gray-500 text-sm py-8 flex flex-col items-center gap-2">
+        <n-icon size="48" class="mb-1 opacity-20"><ChatboxOutline /></n-icon>
+        <span>{{ hasSearch ? t('chat.conversationSearch.empty') : t('chat.noHistory') }}</span>
+        <n-button
+          v-if="hasSearch"
+          size="tiny"
+          quaternary
+          data-testid="chat-conversation-search-clear"
+          @click="onSearchClear"
+        >{{ t('chat.conversationSearch.clear') }}</n-button>
       </div>
 
       <div
@@ -67,7 +118,7 @@
       >
         <div
           v-if="currentConversationId === conv.id"
-          class="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-6 bg-slate-500 rounded-r-full animate-pulse shadow-[0_0_10px_rgba(99,102,241,0.5)]"
+          class="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-6 bg-slate-500 rounded-r-full animate-pulse shadow-[0_0_10px_rgba(37,99,235,0.5)]"
         ></div>
 
         <div class="flex-shrink-0 mr-3 text-lg opacity-80 transition-transform duration-300 group-hover:scale-110">
@@ -85,12 +136,12 @@
         </div>
 
         <div
-          class="absolute right-2 opacity-0 group-hover:opacity-100 transition-all duration-200 bg-gradient-to-l from-white via-white to-transparent dark:from-gray-800 dark:via-gray-800 pl-4 py-1"
+          class="absolute right-2 sidebar-conv-actions bg-gradient-to-l from-white via-white to-transparent dark:from-gray-800 dark:via-gray-800 pl-4 py-1"
           v-if="currentConversationId !== conv.id"
         >
           <n-popconfirm @positive-click.stop="$emit('deleteConversation', conv.id)">
             <template #trigger>
-              <n-button size="tiny" quaternary circle class="text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors">
+              <n-button size="tiny" quaternary circle :aria-label="t('chat.confirmDelete')" class="text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors">
                 <template #icon><n-icon><TrashOutline /></n-icon></template>
               </n-button>
             </template>
@@ -101,38 +152,91 @@
     </div>
 
     <div class="p-4 border-t border-gray-100 dark:border-gray-800 text-xs text-center text-gray-400 dark:text-gray-600">
-      {{ t('chat.version') }}
+      {{ appVersion ? `DocMind v${appVersion}` : 'DocMind' }}
     </div>
   </aside>
 </template>
 
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
+import { computed } from 'vue'
 import type { Conversation } from '@/api/conversation'
 import { format } from 'date-fns'
+import { parseApiDate } from '@/utils/format'
+import { useAppVersion } from '@/composables/useAppVersion'
 import {
-  AddOutline, RefreshOutline, ChatboxOutline, ChatboxEllipsesOutline, TrashOutline
+  AddOutline, RefreshOutline, ChatboxOutline, ChatboxEllipsesOutline, TrashOutline, CloseOutline, SearchOutline, GitBranchOutline
 } from '@vicons/ionicons5'
 
 const { t } = useI18n()
 
-defineProps<{
+// ISS-2 数字对账：侧栏版本动态读取（后端 APP_VERSION 唯一真源，经 /health）
+const appVersion = useAppVersion()
+
+// 既有测试与调用方可能不传该 prop（旧签名兼容），在模板里统一按空串处理。
+const props = defineProps<{
   sidebarOpen: boolean
   conversations: Conversation[]
   isListLoading: boolean
   convLoadError: boolean
   currentConversationId: string | number | undefined
+  conversationSearch?: string
+  /** 批次八：是否有当前会话（决定「会话树」入口是否可用） */
+  hasCurrentConversation?: boolean
+  /** 关闭（或移动端抽屉未打开）时整体移出 tab 序与可访问性树 */
+  inert?: boolean
 }>()
+const hasSearch = computed(() => !!props.conversationSearch?.trim())
 
-defineEmits<{
+const emit = defineEmits<{
   newConversation: []
   refresh: []
   selectConversation: [conv: Conversation]
   deleteConversation: [id: string]
+  close: []
+  searchChange: [value: string]
+  searchClear: []
+  openSessionTree: []
 }>()
+
+const onSearchInput = (value: string) => emit('searchChange', value)
+const onSearchClear = () => emit('searchClear')
 
 const formatDate = (dateStr: string) => {
   if (!dateStr) return ''
-  try { return format(new Date(dateStr), 'MM-dd HH:mm') } catch { return dateStr }
+  const parsed = parseApiDate(dateStr)
+  return parsed ? format(parsed, 'MM-dd HH:mm') : dateStr
 }
 </script>
+
+<style scoped>
+/* I1 删除入口显隐（键盘 / 触屏可达，鼠标行为不回退，同 ChatMessages T11 模式）：
+   - 默认隐藏；键盘 :has(:focus-visible) 常显（媒体查询之外，任何设备生效）；
+     不用 :focus-within——鼠标点击按钮也会聚焦，移开后操作排会滞留；
+   - hover 显隐只在支持 hover 的设备上生效；
+   - 无 hover 能力的设备（触屏）常显。 */
+.sidebar-conv-actions {
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+.sidebar-conv-actions:has(:focus-visible) {
+  opacity: 1;
+}
+@media (hover: hover) {
+  .group:hover .sidebar-conv-actions {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .sidebar-conv-actions {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 1023.98px) {
+  .chat-sidebar-close.n-button {
+    height: 44px !important;
+    width: 44px !important;
+  }
+}
+</style>

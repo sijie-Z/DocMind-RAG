@@ -11,14 +11,14 @@
 
     <n-spin :show="loading" class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 -mt-24 relative z-10">
       <template #description>
-        <span>加载中...</span>
+        <span>{{ t('common.loading') }}</span>
       </template>
 
       <!-- Error state -->
       <div v-if="loadError" class="flex items-center justify-center min-h-[400px]">
-        <n-result status="error" title="加载失败" :description="loadErrorMsg">
+        <n-result status="error" :title="t('profile.loadErrorTitle')" :description="loadErrorMsg">
           <template #footer>
-            <n-button type="primary" round @click="loadAllData">重试</n-button>
+            <n-button type="primary" round @click="loadAllData">{{ t('common.retry') }}</n-button>
           </template>
         </n-result>
       </div>
@@ -27,14 +27,15 @@
       <div class="flex flex-col lg:flex-row gap-8">
         <!-- 左侧个人信息卡片 -->
         <div class="w-full lg:w-1/3 xl:w-1/4">
-          <n-card class="rounded-2xl shadow-xl border-0 overflow-hidden" content-style="padding: 0;">
+          <n-card class="rounded-2xl border border-[var(--c-border)] shadow-[var(--shadow-2)] overflow-hidden" content-style="padding: 0;">
+            <div class="h-1.5 bg-gradient-to-r from-blue-600 via-sky-500 to-blue-400"></div>
             <div class="p-6 text-center bg-white dark:bg-gray-800">
               <div class="relative inline-block">
                 <n-avatar
                   round
                   :size="120"
                   :src="userInfo.avatar_url || userInfo.avatar || undefined"
-                  class="border-4 border-white dark:border-gray-700 shadow-md bg-gradient-to-br from-blue-400 to-blue-500 text-white text-4xl font-bold"
+                  class="border-4 border-white dark:border-gray-700 shadow-md bg-gradient-to-br from-blue-400 to-blue-500 text-white text-4xl font-bold ring-4 ring-blue-100 dark:ring-blue-500/20 transition-transform duration-300 hover:scale-[1.03]"
                 >
                   <template #default>
                     {{ (userInfo.nickname || userInfo.username || 'U').charAt(0).toUpperCase() }}
@@ -94,10 +95,11 @@
 
         <!-- 右侧主要内容区 -->
         <div class="w-full lg:w-2/3 xl:w-3/4">
-          <n-card class="rounded-2xl shadow-xl border-0 min-h-[600px]">
-            <n-tabs type="line" animated size="large" pane-class="pt-6">
+          <n-card class="rounded-2xl border border-[var(--c-border)] shadow-[var(--shadow-2)] min-h-[600px]">
+            <n-tabs v-model:value="activeTab" type="line" animated size="large" pane-class="pt-6">
               <!-- 概览面板 -->
-              <n-tab-pane name="overview" :tab="t('menu.dashboard')">
+              <!-- T5 命名归一：个人概览 tab 不再借用仪表盘页名，改用本页域键 profile.overview -->
+              <n-tab-pane name="overview" :tab="t('profile.overview')">
                 <!-- 统计卡片 -->
                 <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
                   <div v-for="stat in statItems" :key="stat.label" 
@@ -133,7 +135,7 @@
                     <div>
                       <h3 class="text-lg font-semibold text-gray-800 dark:text-white mb-4 flex items-center gap-2">
                         <n-icon :component="HardwareChipOutline" class="text-blue-500" />
-                        {{ t('profile.storage') || '存储分析' }}
+                        {{ t('profile.storage') }}
                         <span class="text-xs px-2 py-0.5 rounded-full border"
                           :class="storageMetricsSource === 'real' ? 'text-emerald-600 border-emerald-200 dark:text-emerald-400 dark:border-emerald-700' : 'text-amber-600 border-amber-200 dark:text-amber-400 dark:border-amber-700'">
                           {{ storageMetricsSource === 'real' ? t('profile.realData') : t('profile.estimatedData') }}
@@ -144,7 +146,7 @@
                         <div class="space-y-6">
                           <div>
                             <div class="flex justify-between text-sm mb-2">
-                              <span class="text-gray-500 dark:text-gray-400">{{ t('profile.totalProgress') || '总体进度' }}</span>
+                              <span class="text-gray-500 dark:text-gray-400">{{ t('profile.totalProgress') }}</span>
                               <span class="font-bold text-blue-600 dark:text-blue-400">{{ storageUsage }}%</span>
                             </div>
                             <n-progress
@@ -159,11 +161,11 @@
                           </div>
                           <div class="grid grid-cols-2 gap-4">
                             <div class="p-3 bg-slate-50/50 dark:bg-slate-900/10 rounded-lg">
-                              <div class="text-xs text-blue-500 font-semibold mb-1">{{ t('profile.used') || '已用' }}</div>
+                              <div class="text-xs text-blue-500 font-semibold mb-1">{{ t('profile.used') }}</div>
                               <div class="text-lg font-bold text-gray-800 dark:text-gray-200">{{ formatBytes(storageUsedBytes) }}</div>
                             </div>
                             <div class="p-3 bg-emerald-50/50 dark:bg-emerald-900/10 rounded-lg">
-                              <div class="text-xs text-emerald-500 font-semibold mb-1">{{ t('profile.available') || '可用' }}</div>
+                              <div class="text-xs text-emerald-500 font-semibold mb-1">{{ t('profile.available') }}</div>
                               <div class="text-lg font-bold text-gray-800 dark:text-gray-200">{{ formatBytes(storageLimitBytes - storageUsedBytes) }}</div>
                             </div>
                           </div>
@@ -178,7 +180,7 @@
                     <div>
                       <h3 class="text-lg font-semibold text-gray-800 dark:text-white mb-4 flex items-center gap-2">
                         <n-icon :component="StatsChartOutline" class="text-blue-500" />
-                        {{ t('profile.activityTrend') || '活动趋势' }}
+                        {{ t('profile.activityTrend') }}
                       </h3>
                       <div class="bg-white dark:bg-gray-800 p-6 rounded-xl border border-gray-100 dark:border-gray-700 shadow-sm">
                         <div ref="activityChartRef" class="h-64"></div>
@@ -192,7 +194,7 @@
                     <div>
                       <h3 class="text-lg font-semibold text-gray-800 dark:text-white mb-4 flex items-center gap-2">
                         <n-icon :component="TimeOutline" class="text-orange-500" />
-                        {{ t('profile.recentActivity') || '最近动态' }}
+                        {{ t('profile.recentActivity') }}
                       </h3>
                       <div class="p-6 bg-white dark:bg-gray-800 rounded-xl border border-gray-100 dark:border-gray-700 shadow-sm">
                         <n-timeline>
@@ -201,7 +203,7 @@
                             :key="activity.id"
                             :type="activity.type === 'login' ? 'success' : 'info'"
                             :title="activity.content"
-                            :time="activity.time"
+                            :time="formatDate(activity.time)"
                           />
                         </n-timeline>
                       </div>
@@ -236,10 +238,10 @@
                     </div>
 
                     <div class="p-5 bg-gradient-to-br from-blue-500 to-blue-600 rounded-2xl text-white">
-                      <div class="text-xs opacity-80 mb-2">系统活跃度</div>
+                      <div class="text-xs opacity-80 mb-2">{{ t('profile.systemActivityTitle') }}</div>
                       <div class="text-3xl font-bold">{{ workflowCompletion }}%</div>
                       <p class="text-xs mt-2 opacity-90 leading-relaxed">
-                        基于近期会话、消息与知识资产综合计算，建议保持每周持续交互以提升系统使用效率。
+                        {{ t('profile.systemActivityDesc') }}
                       </p>
                       <n-progress
                         class="mt-4"
@@ -327,49 +329,6 @@
                       </n-grid>
                     </n-form>
                   </div>
-
-                  <n-divider />
-
-                  <!-- API Key 管理 -->
-                  <div>
-                    <h3 class="text-lg font-semibold text-gray-800 dark:text-white mb-2 flex items-center gap-2">
-                      <n-icon :component="KeyOutline" class="text-orange-500" />
-                      {{ t('profile.apiKey') }}
-                    </h3>
-                    <p class="text-sm text-gray-500 mb-4">{{ t('profile.apiKeyDesc') }}</p>
-                    
-                    <div class="bg-gray-50 dark:bg-gray-800 p-4 rounded-lg border border-gray-200 dark:border-gray-700">
-                      <div v-if="apiKey" class="flex items-center gap-2">
-                        <code class="flex-1 bg-white dark:bg-gray-900 px-3 py-2 rounded border border-gray-200 dark:border-gray-700 font-mono text-sm break-all">
-                          {{ apiKey }}
-                        </code>
-                        <n-button circle size="small" @click="copyApiKey">
-                          <template #icon><n-icon :component="CopyOutline" /></template>
-                        </n-button>
-                      </div>
-                      <div v-else class="text-gray-400 text-sm italic mb-3">
-                        {{ t('profile.noApiKey') }}
-                      </div>
-                      
-                      <div class="mt-4 flex gap-3">
-                        <n-button v-if="!apiKey" type="primary" ghost size="small" @click="generateApiKey" :loading="generatingApiKey">
-                          {{ t('profile.generateKey') }}
-                        </n-button>
-                        <template v-else>
-                          <n-button type="warning" ghost size="small" @click="generateApiKey" :loading="generatingApiKey">
-                            {{ t('profile.regenerateKey') }}
-                          </n-button>
-                          <n-button type="error" ghost size="small" @click="revokeApiKey" :loading="revokingApiKey">
-                            {{ t('profile.revokeKey') }}
-                          </n-button>
-                        </template>
-                      </div>
-                    </div>
-                    <p class="text-xs text-orange-500 mt-2 flex items-center gap-1">
-                      <n-icon :component="WarningOutline" />
-                      {{ t('profile.apiKeyWarning') }}
-                    </p>
-                  </div>
                 </div>
               </n-tab-pane>
 
@@ -379,7 +338,7 @@
                     <div class="flex items-center justify-between p-4 bg-gray-50 dark:bg-gray-800 rounded-xl">
                       <div>
                         <div class="font-medium text-gray-800 dark:text-white">{{ t('profile.theme') }}</div>
-                        <div class="text-sm text-gray-500 mt-1">{{ t('profile.themeSettingDesc') || '选择界面主题风格' }}</div>
+                        <div class="text-sm text-gray-500 mt-1">{{ t('profile.themeSettingDesc') }}</div>
                       </div>
                       <n-select
                         v-model:value="settingsForm.theme"
@@ -392,34 +351,73 @@
                     <div class="flex items-center justify-between p-4 bg-gray-50 dark:bg-gray-800 rounded-xl">
                       <div>
                         <div class="font-medium text-gray-800 dark:text-white">{{ t('profile.language') }}</div>
-                        <div class="text-sm text-gray-500 mt-1">{{ t('profile.languageSettingDesc') || '选择界面显示语言' }}</div>
+                        <div class="text-sm text-gray-500 mt-1">{{ t('profile.languageSettingDesc') }}</div>
                       </div>
-                      <n-select 
-                        v-model:value="settingsForm.language" 
-                        :options="languageOptions" 
-                        class="w-40" 
+                      <n-select
+                        v-model:value="settingsForm.language"
+                        :options="languageOptions"
+                        class="w-40"
+                        @update:value="handleLanguageChange"
                       />
                     </div>
 
-                    <!-- AI Provider 设置 -->
+                    <!-- AI 模型设置（本批：真实生效——保存后 Chat 与 Agent 的 LLM
+                         调用使用个人 provider/model/key；未配置回退服务端默认） -->
                     <div class="p-4 bg-gray-50 dark:bg-gray-800 rounded-xl space-y-4 mt-4">
-                      <div class="font-medium text-gray-800 dark:text-white">AI 模型设置</div>
+                      <div class="font-medium text-gray-800 dark:text-white">{{ t('profile.aiProviderTitle') }}</div>
+                      <n-alert type="info" :bordered="false" class="text-xs">
+                        {{ t('profile.aiProviderDesc') }}
+                      </n-alert>
+                      <n-alert v-if="providersLoadError" type="error" :bordered="false" class="text-xs">
+                        {{ t('profile.providerLoadFailed') }}
+                      </n-alert>
+                      <n-alert
+                        v-if="providerForm.hasSavedConfig && providerForm.source === 'server'"
+                        type="warning"
+                        :bordered="false"
+                        class="text-xs"
+                        data-testid="provider-fallback-hint"
+                      >
+                        {{ t('profile.aiProviderFallbackHint') }}
+                      </n-alert>
+
+                      <div class="flex items-center justify-between p-3 bg-white dark:bg-gray-900/40 rounded-lg">
+                        <div>
+                          <div class="text-sm font-medium text-gray-700 dark:text-gray-200">{{ t('profile.aiProviderUseServerDefault') }}</div>
+                          <div class="text-xs text-gray-400 mt-0.5">{{ t('profile.aiProviderUseServerDefaultDesc') }}</div>
+                        </div>
+                        <n-switch v-model:value="providerForm.useServerDefault" />
+                      </div>
+
                       <div>
-                        <div class="text-sm text-gray-500 mb-2">提供商</div>
-                        <n-select v-model:value="providerForm.provider" :options="providerOptions" @update:value="onProviderChange" size="small" />
+                        <div class="text-sm text-gray-500 mb-2">{{ t('profile.aiProviderProvider') }}</div>
+                        <n-select v-model:value="providerForm.provider" :options="providerOptions" @update:value="onProviderChange" size="small" :disabled="providerForm.useServerDefault" />
                       </div>
                       <div>
-                        <div class="text-sm text-gray-500 mb-2">模型</div>
-                        <n-select v-model:value="providerForm.model" :options="currentModelOptions" :allow-input="providerForm.provider === 'custom'" filterable size="small" />
+                        <div class="text-sm text-gray-500 mb-2">{{ t('profile.aiProviderModel') }}</div>
+                        <n-select v-model:value="providerForm.model" :options="currentModelOptions" :allow-input="providerForm.provider === 'custom'" filterable size="small" :disabled="providerForm.useServerDefault" />
                       </div>
-                      <div v-if="currentProviderNeedsKey">
+                      <div v-if="currentProviderNeedsKey && !providerForm.useServerDefault">
                         <div class="text-sm text-gray-500 mb-2">API Key</div>
                         <n-input v-model:value="providerForm.api_key" type="password" show-password-on="click" placeholder="sk-..." size="small" />
+                        <div class="text-xs text-gray-400 mt-1">{{ t('profile.aiProviderKeyHint') }}</div>
                       </div>
-                      <div v-if="providerForm.provider === 'custom'">
+                      <div v-if="providerForm.provider === 'custom' && !providerForm.useServerDefault">
                         <div class="text-sm text-gray-500 mb-2">Base URL</div>
                         <n-input v-model:value="providerForm.base_url" placeholder="https://api.example.com/v1" size="small" />
                       </div>
+
+                      <div class="flex flex-wrap items-center gap-3 pt-1">
+                        <n-button type="primary" size="small" @click="handleSaveProviders" :loading="savingProviders">
+                          {{ t('profile.aiProviderSave') }}
+                        </n-button>
+                        <n-text v-if="providerSaveMessage" :type="providerSaveSuccess ? 'success' : 'error'" class="text-sm">
+                          {{ providerSaveMessage }}
+                        </n-text>
+                      </div>
+                      <n-text depth="3" class="text-xs block">
+                        {{ providerForm.source === 'user' ? t('profile.aiProviderSourceUser') : t('profile.aiProviderSourceServer') }}
+                      </n-text>
                     </div>
 
                     <div class="pt-4">
@@ -438,7 +436,7 @@
                  </div>
               </n-tab-pane>
 
-              <n-tab-pane name="sessions" tab="设备管理">
+              <n-tab-pane name="sessions" :tab="t('profile.tabs.sessions')">
                 <n-data-table
                   :columns="sessionColumns"
                   :data="sessions"
@@ -449,7 +447,7 @@
                 />
               </n-tab-pane>
 
-              <n-tab-pane name="audit" tab="操作审计">
+              <n-tab-pane name="audit" :tab="t('profile.tabs.audit')">
                 <n-data-table
                   :columns="auditColumns"
                   :data="auditLogs"
@@ -477,9 +475,6 @@ import {
   CloudUploadOutline,
   BookOutline,
   LockClosedOutline,
-  KeyOutline,
-  CopyOutline,
-  WarningOutline,
   CameraOutline,
   TimeOutline,
   HardwareChipOutline,
@@ -495,20 +490,21 @@ import type { UserSession, UserAuditLog } from '@/api/user'
 
 const {
   getResponseDetail, message, dialog, t, locale, router, userStore, appStore,
-  loading, loadError, loadErrorMsg, userInfo, stats, activities, sessions, auditLogs,
-  sessionPagination, auditPagination, trustedDevices, sessionColumns, toggleTrust,
+  loading, loadError, loadErrorMsg, activeTab, userInfo, stats, activities, sessions, auditLogs,
+  sessionPagination, auditPagination, sessionColumns,
   showSessionDetail, auditColumns, storageUsage, storageUsedBytes, storageLimitBytes,
   storageMetricsSource, formatBytes, statItems, workflowCompletion, quickActions,
   goToRoute, themeOptions, languageOptions, handleLanguageChange, settingsForm,
   savingSettings, settingsSaveMessage, settingsSaveSuccess, providers, providerForm,
   providerOptions, currentProvider, currentModelOptions, currentProviderNeedsKey,
-  onProviderChange, loadProviders, settingsChanged, handleSaveSettings, updatingProfile,
+  providersLoadError, onProviderChange, loadProviders, settingsChanged, handleSaveSettings, updatingProfile,
+  savingProviders, providerSaveMessage, providerSaveSuccess, handleSaveProviders,
   updatingPassword, storageChartRef, activityChartRef, initCharts, handleResize,
-  generatingApiKey, revokingApiKey, editFormRef, passwordFormRef, editForm, passwordForm,
-  apiKey, editFormRules, passwordFormRules, getApiBaseUrl, normalizeAvatarUrl,
+  editFormRef, passwordFormRef, editForm, passwordForm,
+  editFormRules, passwordFormRules, getApiBaseUrl, normalizeAvatarUrl,
   handleAvatarUpload, loadUserProfile, loadUserStats, loadActivities, loadSessions,
   loadAuditLogs, formatAuditAction, handleRevokeSession, handleUpdateProfile,
-  handleChangePassword, generateApiKey, revokeApiKey, copyApiKey, loadAllData, formatDate,
+  handleChangePassword, loadAllData, formatDate,
 } = useProfilePage()
 </script>
 

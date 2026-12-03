@@ -1,8 +1,8 @@
 <template>
   <div class="plan-tree" v-if="steps.length > 0">
     <div class="plan-header">
-      <span class="plan-title">📋 执行计划</span>
-      <span class="plan-stats">{{ completedCount }}/{{ steps.length }} 步</span>
+      <span class="plan-title">{{ t('agent.plan.title') }}</span>
+      <span class="plan-stats">{{ t('agent.plan.stepsCount', { completed: completedCount, total: steps.length }) }}</span>
     </div>
 
     <!-- Progress bar -->
@@ -20,15 +20,28 @@
       >
         <div class="step-indicator">
           <span v-if="step.status === 'completed'" class="step-icon done">✓</span>
-          <span v-else-if="step.status === 'running'" class="step-icon running">⏳</span>
+          <span v-else-if="step.status === 'running'" class="step-icon running">●</span>
           <span v-else-if="step.status === 'failed'" class="step-icon failed">✗</span>
-          <span v-else-if="step.status === 'skipped'" class="step-icon skipped">⬜</span>
+          <span v-else-if="step.status === 'skipped'" class="step-icon skipped">–</span>
           <span v-else class="step-icon pending">○</span>
         </div>
         <div class="step-content">
           <span class="step-description">{{ step.description }}</span>
-          <span v-if="step.tool_hint" class="step-tool-hint">🔧 {{ step.tool_hint }}</span>
-          <span v-if="step.retry_count > 0" class="step-retry">重试 {{ step.retry_count }} 次</span>
+          <span v-if="step.tool_hint" class="step-tool-hint">{{ step.tool_hint }}</span>
+          <!-- 计划语义徽标（issue #289 G7）：plan_step 事件真实携带这些字段
+               （planner 发射、默认值不随载荷带出），此前前端未声明未读。 -->
+          <span v-if="step.parallel_group != null" class="step-parallel">{{ t('agent.plan.parallelGroup', { group: step.parallel_group }) }}</span>
+          <span v-if="step.risk_level === 'high' || step.risk_level === 'medium'" class="step-risk">
+            {{ step.risk_level === 'high' ? t('agent.plan.riskHigh') : t('agent.plan.riskMedium') }}
+          </span>
+          <span
+            v-if="step.retry_strategy && step.retry_strategy !== 'auto_retry'"
+            class="step-retry-strategy"
+          >
+            {{ retryStrategyLabel(step.retry_strategy) }}
+          </span>
+          <span v-if="step.fallback_tool" class="step-fallback">{{ t('agent.plan.fallback', { tool: step.fallback_tool }) }}</span>
+          <span v-if="step.retry_count > 0" class="step-retry">{{ t('agent.plan.retryCount', { count: step.retry_count }) }}</span>
         </div>
       </div>
     </div>
@@ -37,7 +50,10 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useI18n } from 'vue-i18n'
 import type { PlanStep } from '@/types/agent'
+
+const { t } = useI18n()
 
 const props = defineProps<{
   steps: PlanStep[]
@@ -53,6 +69,13 @@ const progressPercent = computed(() => {
   if (props.steps.length === 0) return 0
   return Math.round((completedCount.value / props.steps.length) * 100)
 })
+
+// G7 徽标文案：非 auto_retry 的重试策略（默认值不展示）
+function retryStrategyLabel(strategy: string): string {
+  if (strategy === 'skip') return t('agent.plan.onFailureSkip')
+  if (strategy === 'ask_user') return t('agent.plan.onFailureAsk')
+  return strategy
+}
 </script>
 
 <style scoped>
@@ -111,7 +134,7 @@ const progressPercent = computed(() => {
 
 .progress-fill {
   height: 100%;
-  background: linear-gradient(90deg, #3b82f6, #6366f1);
+  background: linear-gradient(90deg, #3b82f6, #2563eb);
   border-radius: 2px;
   transition: width 0.3s ease;
 }
@@ -184,6 +207,29 @@ const progressPercent = computed(() => {
 .step-tool-hint {
   font-size: 10px;
   color: var(--text-tertiary, #9ca3af);
+  font-family: monospace;
+}
+
+/* 计划语义徽标（issue #289 G7） */
+.step-parallel {
+  font-size: 10px;
+  color: #2563eb;
+}
+
+.step-risk {
+  font-size: 10px;
+  color: #d97706;
+  font-weight: 500;
+}
+
+.step-retry-strategy {
+  font-size: 10px;
+  color: #0891b2;
+}
+
+.step-fallback {
+  font-size: 10px;
+  color: #64748b;
   font-family: monospace;
 }
 

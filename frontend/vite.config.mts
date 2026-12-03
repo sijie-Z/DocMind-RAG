@@ -6,6 +6,7 @@ import { resolve, dirname } from 'path'
 import { readFileSync, existsSync } from 'fs'
 import { fileURLToPath } from 'url'
 import type { Plugin } from 'vite'
+import { PUBLIC_KB_NAVIGATE_DENYLIST } from './src/config/pwa'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -42,12 +43,12 @@ export default defineConfig({
     backendPortPlugin(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'mask-icon.svg'],
+      includeAssets: ['favicon.svg', 'apple-touch-icon.png'],
       manifest: {
-        name: 'DocMind 智能知识库',
+        name: 'DocMind 文档问答与合同核验',
         short_name: 'DocMind',
-        description: '企业级 RAG 知识库系统，支持文档解析、智能问答、语义检索',
-        theme_color: '#3b82f6',
+        description: '上传制度、模板与合同版本，答案带出处，差异逐条给证据',
+        theme_color: '#1d4ed8',
         background_color: '#ffffff',
         display: 'standalone',
         scope: '/',
@@ -56,23 +57,28 @@ export default defineConfig({
           {
             src: 'pwa-192x192.svg',
             sizes: '192x192',
-            type: 'image/svg+xml'
-          },
-          {
-            src: 'pwa-512x512.svg',
-            sizes: '512x512',
-            type: 'image/svg+xml'
+            type: 'image/svg+xml',
+            purpose: 'any'
           },
           {
             src: 'pwa-512x512.svg',
             sizes: '512x512',
             type: 'image/svg+xml',
-            purpose: 'any maskable'
+            purpose: 'any'
+          },
+          {
+            src: 'pwa-maskable-512x512.svg',
+            sizes: '512x512',
+            type: 'image/svg+xml',
+            purpose: 'maskable'
           }
         ]
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+        // 公开知识库必须走网络（nginx 单独下发 embed 头）；预缓存 index.html
+        // 的 SAMEORIGIN 响应会让 iframe 被浏览器拒绝。
+        navigateFallbackDenylist: PUBLIC_KB_NAVIGATE_DENYLIST,
         runtimeCaching: [
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -117,6 +123,11 @@ export default defineConfig({
         target: `ws://127.0.0.1:${getBackendPort()}`,
         ws: true,
       },
+      // issue #477：持久终端 WebSocket（显式 ws:true，且必须排在 '/api' 之前）
+      '/api/v1/terminal/ws': {
+        target: `ws://127.0.0.1:${getBackendPort()}`,
+        ws: true,
+      },
       '/ws': {
         target: `ws://127.0.0.1:${getBackendPort()}`,
         ws: true,
@@ -124,6 +135,10 @@ export default defineConfig({
       },
       '/api': `http://127.0.0.1:${getBackendPort()}`,
       '/static': `http://127.0.0.1:${getBackendPort()}`,
+      // 版本号动态读取（ISS-2 数字对账）：关于页/聊天侧栏经 GET /health 读
+      // 后端 APP_VERSION。根级路由不走 /api 前缀，不代理会落进 SPA 回退
+      // 拿到 index.html。
+      '/health': `http://127.0.0.1:${getBackendPort()}`,
     },
   },
   build: {

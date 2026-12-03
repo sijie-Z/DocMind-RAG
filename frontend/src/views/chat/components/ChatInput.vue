@@ -14,7 +14,7 @@
         </n-button>
       </div>
 
-      <div class="bg-white dark:bg-gray-800 rounded-2xl shadow-[0_8px_30px_rgb(0,0,0,0.08)] border border-gray-200 dark:border-gray-700 p-2 transition-all duration-300 focus-within:shadow-[0_8px_30px_rgb(0,0,0,0.12)] focus-within:border-primary-300 dark:focus-within:border-primary-700">
+      <div class="composer-card bg-white dark:bg-gray-800 rounded-2xl shadow-[0_8px_30px_rgb(0,0,0,0.08)] border border-gray-200 dark:border-gray-700 p-2 transition-all duration-300 focus-within:shadow-[0_8px_30px_rgb(0,0,0,0.12)] focus-within:border-primary-300 dark:focus-within:border-primary-700">
         <!-- Attached files -->
         <div v-if="attachedFiles.length > 0" class="flex flex-wrap gap-2 px-3 pt-2 items-center">
           <div v-for="(file, index) in attachedFiles" :key="index"
@@ -86,35 +86,52 @@
           :disabled="isLoading"
         />
 
-        <div class="flex justify-between items-center mt-2 px-2 pb-1">
-          <div class="flex gap-2 items-center">
+        <!-- issue #475：普通 RAG 通道没有斜杠命令入口（后端仅在 Agent 分支拦截）。
+             非 Agent 模式下如实提示，避免用户以为 /help 会被执行。 -->
+        <div
+          v-if="showSlashAgentHint"
+          class="px-3 pb-1 text-[11px] text-amber-600 dark:text-amber-400"
+          data-testid="slash-agent-only-hint"
+        >
+          {{ t('chat.slashCommandsAgentOnly') }}
+        </div>
+
+        <div class="mt-2 flex items-center justify-between gap-2 px-2 pb-1">
+          <div class="chat-toolbar flex min-w-0 flex-1 flex-wrap items-center gap-1.5 sm:gap-2">
             <n-tooltip trigger="hover">
               <template #trigger>
-                <n-button size="tiny" quaternary circle class="text-gray-400 hover:text-primary-600 dark:hover:text-primary-400" @click="$emit('triggerFileUpload')">
+                <n-button size="tiny" quaternary circle class="text-gray-400 hover:text-primary-600 dark:hover:text-primary-400" :aria-label="t('chat.uploadFile')" @click="$emit('triggerFileUpload')">
                   <template #icon><n-icon size="18"><AttachOutline /></n-icon></template>
                 </n-button>
               </template>
               {{ t('chat.uploadFile') }}
             </n-tooltip>
 
+            <!-- 移动端只留状态点（完整状态走 aria-label / 桌面文字），避免控制条撑破 375px -->
             <span
-              class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border"
+              class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2 py-1 text-xs font-medium sm:px-2.5"
+              data-testid="connection-status"
+              role="status"
+              aria-live="polite"
+              :aria-label="`${useSSE ? 'SSE ' : ''}${connectionStatusText}`"
               :class="connectionStatus === 'connected'
-                ? 'bg-emerald-50 dark:bg-emerald-900/20 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800/50'
+                ? 'bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800/50'
                 : (connectionStatus === 'connecting'
-                ? 'bg-amber-50 dark:bg-amber-900/20 text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-800/50'
-                : 'bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 border-red-200 dark:border-red-800/50')"
+                ? 'bg-amber-50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-800/50'
+                : (connectionStatus === 'error'
+                ? 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400 border-red-200 dark:border-red-800/50'
+                : 'bg-gray-50 dark:bg-gray-900/20 text-gray-600 dark:text-gray-400 border-gray-200 dark:border-gray-700/50'))"
             >
               <span
                 class="w-2 h-2 rounded-full shrink-0"
-                :class="connectionStatus === 'connected' ? 'bg-emerald-500 animate-pulse' : connectionStatus === 'connecting' ? 'bg-amber-500 animate-pulse' : 'bg-red-500'"
+                :class="connectionStatus === 'connected' ? 'bg-emerald-500 animate-pulse' : connectionStatus === 'connecting' ? 'bg-amber-500 animate-pulse' : connectionStatus === 'error' ? 'bg-red-500' : 'bg-gray-400'"
               ></span>
-              {{ useSSE ? 'SSE' : '' }}{{ connectionStatusText }}
+              <span>{{ useSSE ? 'SSE ' : '' }}{{ connectionStatusText }}</span>
             </span>
 
             <n-popover trigger="hover" placement="top">
               <template #trigger>
-                <n-button size="tiny" quaternary circle :class="useStream ? 'text-primary-600 dark:text-primary-400' : 'text-gray-400'">
+                <n-button size="tiny" quaternary circle :aria-label="t('chat.streamResponse')" :aria-pressed="useStream" :class="useStream ? 'text-primary-600 dark:text-primary-400' : 'text-gray-400'">
                   <template #icon><n-icon size="18"><FlashOutline /></n-icon></template>
                 </n-button>
               </template>
@@ -126,54 +143,97 @@
 
             <n-popover trigger="hover" placement="top">
               <template #trigger>
-                <n-button size="tiny" quaternary circle :class="privacyMode ? 'text-green-600 dark:text-green-400' : 'text-gray-400'">
-                  <template #icon><n-icon size="18"><ShieldCheckmarkOutline /></n-icon></template>
-                </n-button>
+                <span data-testid="privacy-lock" :data-disabled="String(!orgPrivacyAllowed)">
+                  <n-button
+                    size="tiny"
+                    quaternary
+                    circle
+                    :aria-label="t('chat.privacyMode')"
+                    :aria-pressed="privacyMode && orgPrivacyAllowed"
+                    :class="privacyMode && orgPrivacyAllowed ? 'text-green-600 dark:text-green-400' : 'text-gray-400'"
+                  >
+                    <template #icon><n-icon size="18"><ShieldCheckmarkOutline /></n-icon></template>
+                  </n-button>
+                </span>
               </template>
-              <div class="flex items-center gap-2">
-                <n-switch v-model:value="privacyMode" size="small" />
-                <span class="text-xs">{{ t('chat.privacyMode') }}</span>
+              <div class="flex flex-col gap-2">
+                <div class="flex items-center gap-2">
+                  <n-switch
+                    v-model:value="privacyMode"
+                    size="small"
+                    :disabled="!orgPrivacyAllowed"
+                    data-testid="privacy-switch"
+                    :data-disabled="String(!orgPrivacyAllowed)"
+                  />
+                  <span class="text-xs">{{ t('chat.privacyMode') }}</span>
+                </div>
+                <span v-if="!orgPrivacyAllowed" class="text-xs text-gray-400" data-testid="privacy-policy-note">
+                  {{ t('chat.orgPrivacyDisabled') }}
+                </span>
               </div>
             </n-popover>
 
+            <!-- issue #508：深度分析迁至 /agent 工作台后，传输开关恢复为纯
+                 SSE/WS 选择——不再与 Agent 模式联动，没有锁定态。 -->
             <n-popover trigger="hover" placement="top">
               <template #trigger>
-                <n-button size="tiny" quaternary circle :class="useSSE ? 'text-amber-600 dark:text-amber-400' : 'text-gray-400'">
-                  <template #icon><n-icon size="18"><RadioButtonOnOutline /></n-icon></template>
-                </n-button>
+                <span data-testid="transport-control">
+                  <n-button
+                    size="tiny"
+                    quaternary
+                    circle
+                    :aria-label="t('chat.sseMode')"
+                    :aria-pressed="useSSE"
+                    :class="useSSE ? 'text-amber-600 dark:text-amber-400' : 'text-gray-400'"
+                  >
+                    <template #icon><n-icon size="18"><RocketOutline /></n-icon></template>
+                  </n-button>
+                </span>
               </template>
               <div class="flex items-center gap-2">
-                <n-switch v-model:value="useSSE" size="small" />
+                <n-switch
+                  v-model:value="useSSE"
+                  size="small"
+                  data-testid="transport-switch"
+                />
                 <span class="text-xs">{{ t('chat.sseMode') }}</span>
               </div>
             </n-popover>
 
-            <!-- Agent mode toggle -->
-            <n-tooltip trigger="hover">
-              <template #trigger>
-                <n-button
-                  size="tiny"
-                  quaternary
-                  circle
-                  :class="useAgent ? 'text-purple-600 dark:text-purple-400 bg-purple-50 dark:bg-purple-900/20' : 'text-gray-400'"
-                  @click="toggleAgent"
-                >
-                  <template #icon><n-icon size="18"><RocketOutline /></n-icon></template>
-                </n-button>
-              </template>
-              <span>{{ useAgent ? 'Agent 模式已开启 (PER)' : '点击开启 Agent 模式' }}</span>
-            </n-tooltip>
+            <!-- issue #508（方案 B）：深度分析不再是 Chat 内的模式开关——Agent/PER
+                 的审批、计划审批、取消与回放只在 /agent 工作台可用。入口保持一键
+                 可达，当前输入由父组件经 ?prompt= 带过去；文案走 i18n
+                 （chat.openAgentWorkbench，四语）。 -->
+            <n-button
+              size="tiny"
+              quaternary
+              class="shrink-0 text-blue-600 dark:text-blue-400"
+              data-testid="agent-workbench-entry"
+              :aria-label="t('chat.openAgentWorkbench')"
+              @click="openAgentWorkbench"
+            >
+              <template #icon><n-icon size="16"><OpenOutline /></n-icon></template>
+              <span class="hidden sm:inline">{{ t('chat.openAgentWorkbench') }}</span>
+            </n-button>
+            <span
+              v-if="!orgPrivacyAllowed"
+              class="hidden max-w-[260px] truncate text-[11px] text-gray-400 md:inline"
+              data-testid="privacy-policy-note-inline"
+            >
+              {{ t('chat.orgPrivacyDisabled') }}
+            </span>
+
           </div>
 
-          <div class="flex items-center gap-3">
+          <div class="flex shrink-0 items-center gap-3">
             <n-button
               type="primary"
               round
               size="small"
+              class="chat-send !px-4"
               :loading="isLoading"
               :disabled="!inputMessage.trim() || isLoading"
               @click="$emit('send')"
-              class="!px-4"
             >
               <template #icon>
                 <n-icon><SendOutline /></n-icon>
@@ -184,7 +244,7 @@
         </div>
       </div>
 
-      <div class="text-center mt-3 text-xs text-gray-400 dark:text-gray-500 hidden sm:block">
+      <div class="text-center mt-3 text-xs text-gray-500 dark:text-gray-400 hidden sm:block">
         {{ t('chat.disclaimer') }}
       </div>
     </div>
@@ -192,12 +252,13 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
-  SendOutline, AttachOutline, FlashOutline, ShieldCheckmarkOutline, RadioButtonOnOutline,
+  SendOutline, AttachOutline, FlashOutline, ShieldCheckmarkOutline,
   StopCircleOutline, DocumentTextOutline, DocumentOutline, CloseOutline,
   CloudUploadOutline, CheckmarkCircleOutline, CloseCircleOutline, ShieldOutline,
-  RocketOutline
+  RocketOutline, OpenOutline
 } from '@vicons/ionicons5'
 import type { AttachedFile } from '@/types/chat'
 
@@ -208,30 +269,56 @@ const strictMode = defineModel<boolean>('strictMode', { default: false })
 const privacyMode = defineModel<boolean>('privacyMode', { default: true })
 const useSSE = defineModel<boolean>('useSSE', { default: false })
 const useStream = defineModel<boolean>('useStream', { default: true })
-const useAgent = defineModel<boolean>('useAgent', { default: false })
 
-const toggleAgent = () => {
-  useAgent.value = !useAgent.value
-  // Agent mode requires SSE
-  if (useAgent.value) useSSE.value = true
-}
+/** issue #475：Chat 没有斜杠命令入口（后端仅在 Agent 分支拦截）——输入即如实提示。 */
+const showSlashAgentHint = computed(
+  () => inputMessage.value.trim().startsWith('/'),
+)
 
-defineProps<{
+withDefaults(defineProps<{
   isLoading: boolean
   attachedFiles: AttachedFile[]
   attachedFileIds: string[]
   connectionStatus: string
   connectionStatusText: string
-}>()
+  /** 组织策略是否允许隐私模式（B4/D5）；默认允许，保持既有行为 */
+  orgPrivacyAllowed?: boolean
+}>(), {
+  orgPrivacyAllowed: true,
+})
 
 const emit = defineEmits<{
   send: []
   stopGeneration: []
   triggerFileUpload: []
   removeAttachment: [index: number]
+  /** issue #508：前往 Agent 工作台（深度分析的新入口，只做导航）。 */
+  openAgentWorkbench: []
 }>()
+
+const openAgentWorkbench = () => emit('openAgentWorkbench')
 
 const onKeydown = (e: KeyboardEvent) => {
   if (!e.shiftKey) emit('send')
 }
 </script>
+
+<style scoped>
+/* 键盘焦点：Naive textarea 内部会吃掉 outline，焦点环画在整张输入卡上 */
+.composer-card:focus-within {
+  outline: 2px solid rgba(37, 99, 235, 0.45);
+  outline-offset: 2px;
+}
+
+/* 移动端触控目标：工具条图标按钮 44×44，发送键加高（视觉密度让位于可点性） */
+@media (max-width: 639.98px) {
+  .chat-toolbar :deep(.n-button) {
+    height: 44px !important;
+    width: 44px !important;
+  }
+  .chat-send.n-button {
+    height: 44px !important;
+    min-width: 88px;
+  }
+}
+</style>

@@ -31,6 +31,7 @@ DocMind 的可观测性是**三层并联 + 两层串联**:**Prometheus 抓业务
 │  Prometheus ► Counter/Histogram/RAG/Agent 指标           │
 │  TraceStore ► Planner/Executor/Reflector 步骤             │
 │  ExecutionContext ► 单 run 全量(Redis 7 天)             │
+│  llm_calls.jsonl ► 调用级元数据(#510，不含正文)          │
 └────────────────────┬─────────────────────────────────────┘
                      │
                      ▼
@@ -145,6 +146,10 @@ scrape_configs:
 
 **位置**:`backend/app/agent/observability.py`(135 行)
 
+> 依赖版本:tracing 目标 **Langfuse v2 API**(`lf.span` / `lf.generation`);`requirements.txt` 已锁
+> `langfuse>=2.55.0,<3`(issue #267 —— 4.x 移除该 API,装到 4.x 时 span 建不起来、观测链静默失效;
+> tracing 默认关闭,不影响默认路径)。
+
 ### 3.1 初始化(懒加载)
 
 ```python
@@ -232,11 +237,54 @@ def setup_opentelemetry(app):
 
 **两套可以共存**:OpenTelemetry 抓基础设施 span,Langfuse 抓 LLM span。
 
+### 4.4 GenAI 语义属性导出(可选,默认关闭)
+
+**位置**:`backend/app/agent/otel_genai.py`(映射层) + `backend/app/agent/llm_call_log.py` 的既有写入点。
+映射快照版本常量:`SEMCONV_VERSION = "genai-semconv-draft-2026-01-19"` —— `gen_ai.*` 规范仍是
+Development/Experimental,所以属性名与语义**钉在该快照**,不随 `opentelemetry-api` 包升级自动漂移。
+升级映射必须显式改常量、白名单、测试与本文档。
+
+启用方式(两个独立维度):
+
+| 开关 | 默认值 | 作用 |
+|---|---|---|
+| `OTEL_GEN_AI_EXPORT_ENABLED` | `false` | 是否在既有 LLM 调用 JSONL 写入点额外创建 GenAI span;默认完全 no-op |
+| `ENABLE_TRACING` / `OTLP_ENDPOINT` | `false` / `http://localhost:4317` | 既有 `app/core/tracing.py` 的 OTLP provider/transport;只开 GenAI 开关不会启动 exporter |
+
+不新增第三方依赖:只复用已安装的 `opentelemetry-api` / `opentelemetry-sdk`。不重写 JSONL、
+层级 reader、prompt 版本 trace,也不另接 OTLP transport。span 名固定 `gen_ai.chat`,
+属性来自既有记录,不读请求正文。
+
+**导出属性白名单**(没有 `gen_ai.prompt` / `gen_ai.completion` / query / `error.message`):
+
+| 属性 | 来源(既有 JSONL 元数据) |
+|---|---|
+| `gen_ai.operation.name` | 固定 `chat` |
+| `gen_ai.provider.name` | 由 `model` 的已知前缀保守推断;无法判定即 `unknown`,**不把配置里的模型名当身份声明** |
+| `gen_ai.request.model` / `gen_ai.response.model` | `model` |
+| `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` / `gen_ai.response.tool_calls` / `gen_ai.response.duration_ms` | `tokens_in` / `tokens_out` / `tool_calls` / `latency_ms` |
+| `error.type` | 错误类名或固定类别(`timeout`/`rate_limit`/`auth`/`connection`/`validation`),**绝不是原始异常文本**。生产记录的 `error` 多为字符串:命中上述类别关键词才映射为对应类别,未命中的字符串一律折叠为固定值 `error`(不回显文本);异常对象则优先取类名(如 `RuntimeError`)与同类闭集类别。 |
+| `gen_ai.conversation.id` / `gen_ai.request.id` | `task_id` / `request_id` |
+| `gen_ai.prompt.id` / `gen_ai.prompt.version` / `gen_ai.prompt.label` / `gen_ai.experiment.id` | 同名可选元数据字段(只含窄化后的标量标识) |
+| `gen_ai.trace.span_id` / `parent_span_id` / `span_type` / `start_time` / `end_time` | 层级 trace 同名可选字段 |
+| `gen_ai.semconv.version` | 固定映射快照版本 |
+
+标识类字段带字符集闸门(拒空格/换行/控制符),数值字段拒 bool/NaN/inf,输出键再做一次
+白名单自检——任何异常都降级为空属性,不进入 span。导出 failure(provider 缺失、exporter
+抛错等)只 debug 留痕:JSONL 仍写入、返回码不变、LLM 调用不受影响。
+
+**与私有 JSONL 的取舍**:JSONL 是默认开启的本地调用事实源(含 `prompt_hash`、层级 span id、
+prompt 版本,便于只读回放与对账);GenAI 属性导出是**默认关闭**的标准互操作层,只把同一份元数据
+投影到企业既有 OTel 后端,便于与基础设施 trace 联动。代价是:属性面受白名单限制,不提供正文与
+本地回放能力;semconv 仍在演进,跨后端查询语法不一致。二者互补,不是替代关系。
+
 ---
 
 ## 5. Agent TraceStore(自建)
 
-**位置**:`backend/app/agent/tracing.py`(382 行)
+**位置**:`backend/app/agent/tracing.py`
+
+**接线状态（#242 核实）**:进程内 ring;**写入者仅评测 harness 路径**;生产 run 不写——运行时轨迹由 Run Report / `execution_context` SSE / ExecutionContext(Redis 7 天)承担。
 
 ### 5.1 数据模型
 
@@ -267,6 +315,8 @@ class ExecutionTrace:
 **亮点**:`planner_tool_hints` vs `executor_tool_calls` 的 diff,这是评估"Planner 推荐的工具准不准"的关键数据。
 
 ### 5.2 TraceStore(进程内 ring buffer)
+
+（#242 核实：仅评测 harness 路径写入;生产不写。）
 
 ```python
 class TraceStore:
@@ -334,6 +384,53 @@ python -m app.agent.replay --diff <task_id_a> <task_id_b>
 ```
 
 **作用**:飞行记录器,能回放任意一次 run 的完整决策 + 执行轨迹。**对比功能支持 A/B diff**。
+
+### 6.4 LLM 调用级 JSONL(issue #510 第一步)
+
+**位置**:`backend/app/agent/llm_call_log.py`(写入者:`ExecutionContext.record_llm_call`,
+由 `app/agent/usage.record_llm_usage` 单一入口调用)。
+
+每次 LLM 调用追加一行(append-only JSONL),默认 `backend/logs/llm_calls.jsonl`:
+
+```json
+{"ts":"2026-10-25T08:00:00.123+00:00","task_id":"run-510","request_id":"req-abc",
+ "model":"deepseek-chat","tokens_in":1200,"tokens_out":300,"latency_ms":842.5,
+ "prompt_hash":"sha256:...","tool_calls":2,"error":null}
+```
+
+- **不写 prompt / completion 正文**——正文可能含 PII/密钥;需要还原提示词时用
+  `prompt_hash` + 调用点日志对账。
+- 写入路径可配置:`LLM_CALL_LOG_FILE`(默认 `logs/llm_calls.jsonl`)、
+  `LLM_CALL_LOG_PER_RUN=true` 时按 run 分文件
+  `llm_calls-run-<sha256(task_id)[:16]>.jsonl`(文件名只含摘要,原始 task_id
+  绝不进入路径)、`LLM_CALL_LOG_ENABLED=false` 可整体关闭。默认单文件长期运行请配
+  外部 logrotate(或开 `PER_RUN`),本模块不自带按天轮转。
+- 观测写入失败(磁盘满/权限)只 debug 留痕、绝不阻断 run。
+- 错误文本会先剔除本次提示词正文片段再截断到 500 字符(部分 provider 报错
+  会回显输入),但仍不保证捕获所有变形——日志内容仍按"可能含敏感片段"管理。
+- 这是替代 Langfuse 调用级记录的第一步;Mining 已于 #539 删除(2026-10-25);
+  Langfuse / OTel / trace_logger / TraceStore 仍保留,待逐项批准,见 issue #510 第三步。
+
+### 6.5 ID 语义(issue #510 第二步)
+
+| id | 语义 | 同源字段 |
+|---|---|---|
+| `task_id` | 一次 Agent run | `ExecutionContext.task_id` == `agent_tasks.id` == SSE 事件 `task_id` == RunReport `task_id` == `llm_calls.jsonl` |
+| `request_id` | 一次 HTTP 请求 | `X-Request-ID` == `request.state.request_id` == 结构化日志 `request_id` == SSE 事件 `request_id` == `llm_calls.jsonl` |
+
+- 同一个 `task_id` 可以被多个请求续跑(resume/审批),每次续跑的
+  `request_id` 属于**当前请求**;`request_id` 刻意不进 checkpoint 快照。
+- **不做假的"统一 trace_id"**:`core/logging.trace_id_var` 全仓无写入者,
+  不在这条链上;需要串联时用 `task_id` / `request_id` 组合。
+- WebSocket 请求没有 `X-Request-ID`(中间件只处理 HTTP),如实为 null——不编造。
+- **已知边界**:子代理子循环(`delegate_subtask` → `subagent`)自建
+  ExecutionContext,暂不继承父 run 的 `task_id`/`request_id`——其 JSONL 行是
+  独立的本地 run id、`request_id=null`,不能直接归因到父 `agent_tasks` 行;
+  打通留待后续 issue(本 PR 不做,避免子循环 checkpoint/replay 覆盖父快照)。
+- **已知边界**:客户端中断/取消(`GeneratorExit`/`CancelledError`)时,在途 LLM
+  调用不会补写 JSONL 行(异常路径不经过调用点的 `except Exception`)。
+- **已知边界**:`enable_checkpoint=false` 时没有 `agent_tasks` 行,`task_id` 是
+  ExecutionContext 生成的本地 run id;`request_id` 仍与 `X-Request-ID` 同源。
 
 ---
 
@@ -504,6 +601,8 @@ def get_langfuse():
 **为什么**:没 API key 时不能强依赖,必须能优雅退化。
 
 ### 11.3 TraceStore 进程内
+
+（#242 核实：本行为 dev-only;下一行的 ExecutionContext 才是生产实写链;原 benchmark/mining 离线消费方已于 #539 删除。）
 
 ```python
 self._traces = deque(maxlen=2000)

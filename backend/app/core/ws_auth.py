@@ -13,6 +13,7 @@ WS 握手没有 HTTP 状态码，认证失败的契约统一为 **close code + r
 握手必须查库：访问令牌有效期默认 24 小时，只验签意味着已删除/已禁用的用户仍能
 建连并持续消耗 LLM 与检索资源。长连接的每一条消息同样要复查用户状态。
 """
+
 from __future__ import annotations
 
 import logging
@@ -22,6 +23,7 @@ from fastapi import WebSocket
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.organization import user_organization
 from app.models.user import User
 from app.services.auth_service import auth_service
 
@@ -37,6 +39,9 @@ WS_REASON_MISSING_USER_ID = "Missing user id"
 WS_REASON_INVALID_TOKEN = "Invalid token"
 WS_REASON_INVALID_TOKEN_TYPE = "Invalid token type"
 WS_REASON_TOKEN_REVOKED = "Token revoked"
+# A2 P0：被移出组织的成员（令牌组织已无成员关系）在 WS 握手层即拒绝，
+# 与 HTTP 侧 auth_service.get_current_user 的 403 同语义（close code 4001）。
+WS_REASON_ORG_MEMBERSHIP = "Organization membership invalid"
 
 # 用户已删除 / 已禁用 / 令牌无效 共用这一组 code+reason（不可区分）
 WS_REASON_USER_INVALID = WS_REASON_INVALID_TOKEN
@@ -49,6 +54,9 @@ class WsUserState:
     id: int
     is_active: bool
     organization_id: int | None
+    # 批次十四 C4：配额超管旁路按**每条消息**的实时角色判定（握手后降权
+    # 不应继续旁路）。默认 False 保持既有构造点/测试替身的安全默认。
+    is_superuser: bool = False
 
 
 def _clean_token(raw: str) -> str:
@@ -56,17 +64,40 @@ def _clean_token(raw: str) -> str:
     return raw.strip().replace('"', "").replace("'", "")
 
 
-def extract_ws_token(websocket: WebSocket) -> str | None:
-    """提取令牌：优先 Sec-WebSocket-Protocol 的 ``auth.<token>``（令牌不落 URL/日志），
-    兼容旧的 ``?token=`` 查询参数。"""
+def _first_auth_subprotocol(websocket: WebSocket) -> str | None:
+    """返回握手中第一个 ``auth.*`` 子协议的**原文**（未清洗、未二次拼接）。
+
+    按客户端原始顺序逐项匹配（浏览器可带多个子协议，逗号分隔），大小写敏感、
+    不带任何改写——鉴权与回显必须选中同一个子协议，故共用这一处解析。
+    """
     protocols = websocket.headers.get("sec-websocket-protocol", "")
     for proto in protocols.split(","):
         proto = proto.strip()
         if proto.startswith("auth."):
-            return _clean_token(proto[5:])
+            return proto
+    return None
+
+
+def extract_ws_token(websocket: WebSocket) -> str | None:
+    """提取令牌：优先 Sec-WebSocket-Protocol 的 ``auth.<token>``（令牌不落 URL/日志），
+    兼容旧的 ``?token=`` 查询参数。"""
+    proto = _first_auth_subprotocol(websocket)
+    if proto is not None:
+        return _clean_token(proto[5:])
 
     token = websocket.query_params.get("token")
     return _clean_token(token) if token else None
+
+
+def extract_ws_subprotocol(websocket: WebSocket) -> str | None:
+    """提取客户端请求的 ``auth.*`` 子协议原文，供 ``accept(subprotocol=...)`` 回显。
+
+    浏览器契约：请求了 ``Sec-WebSocket-Protocol`` 而 101 响应未回显其中之一时，
+    必须判定握手失败（close 1006）。回显串必须与客户端发送的原文逐字符一致
+    （大小写、引号等原样保留），因此返回原始子协议而不是用清洗后的令牌重新拼接。
+    提取不到时返回 ``None``，调用方以裸 ``accept()`` 语义处理。
+    """
+    return _first_auth_subprotocol(websocket)
 
 
 async def _load_user_state(db: AsyncSession, user_id: int) -> WsUserState | None:
@@ -79,7 +110,9 @@ async def _load_user_state(db: AsyncSession, user_id: int) -> WsUserState | None
     """
     row = (
         await db.execute(
-            select(User.id, User.is_active, User.organization_id).where(User.id == user_id)
+            select(User.id, User.is_active, User.organization_id, User.is_superuser).where(
+                User.id == user_id
+            )
         )
     ).first()
     if row is None:
@@ -88,6 +121,7 @@ async def _load_user_state(db: AsyncSession, user_id: int) -> WsUserState | None
         id=int(row.id),
         is_active=bool(row.is_active),
         organization_id=row.organization_id,
+        is_superuser=bool(getattr(row, "is_superuser", False)),
     )
 
 
@@ -149,6 +183,25 @@ async def _authenticate_ws(websocket: WebSocket, db: AsyncSession) -> WsUserStat
         logger.warning("WebSocket 认证失败：用户 %s 不存在或已被禁用", user_id)
         await close_ws(websocket, WS_CLOSE_AUTH_FAILED, WS_REASON_USER_INVALID)
         return None
+
+    # A2 P0（评审 m-3）：与 HTTP 侧同一成员校验——token 组织回退必须回源
+    # user_organization；被移出成员的旧 token 在 WS 握手层即时失效。
+    token_org_id = payload.get("organization_id")
+    if token_org_id is not None and user.organization_id is None:
+        membership = await db.execute(
+            select(user_organization.c.user_id).where(
+                user_organization.c.user_id == user.id,
+                user_organization.c.organization_id == token_org_id,
+            )
+        )
+        if membership.first() is None:
+            logger.warning(
+                "WebSocket 认证失败：用户 %s 的令牌组织 %s 已无成员关系",
+                user_id,
+                token_org_id,
+            )
+            await close_ws(websocket, WS_CLOSE_AUTH_FAILED, WS_REASON_ORG_MEMBERSHIP)
+            return None
 
     return user
 

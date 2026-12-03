@@ -1,6 +1,7 @@
 """
-派聪明AI知识库系统 - 用户设置模型
+DocMind 文档问答与合同核验平台 - 用户设置模型
 """
+
 from datetime import datetime
 
 from sqlalchemy import JSON, Column, DateTime, ForeignKey, Integer, String
@@ -11,9 +12,10 @@ from app.core.database import Base
 
 class UserSettings(Base):
     """用户个性化设置模型"""
+
     __tablename__ = "user_settings"
 
-    id: int = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id: int = Column(Integer, primary_key=True, autoincrement=True)
     user_id: int = Column(Integer, ForeignKey("users.id"), unique=True, nullable=False, index=True)
     language: str = Column(String(10), default="zh")
     theme: str = Column(String(20), default="light")

@@ -126,7 +126,11 @@ def _auth_header(user_id: int) -> dict[str, str]:
 
 
 def _snapshot_as_written_by_login(user: User) -> str:
-    """复刻 `auth.py` 登录路径写进 Redis 的那份快照。
+    """复刻**历史版本**登录路径写进 Redis 的那份快照（issue #103 起登录不再写）。
+
+    保留这个 helper 是因为 `_plant_stale_snapshot` 需要它来构造「陈旧快照」，
+    验证这种快照会被忽略。它现在复刻的是**旧实现的写入格式**，不是当前行为：
+    登录侧已停写 `user:{id}`（该快照没有任何读方）。
 
     关键：它是**精简字典**，没有 `is_active`（也没有 `is_superuser`）。
     这正是当年最危险的一种陈旧快照 —— 读路径用 `.get("is_active", True)` 兜底，
@@ -149,7 +153,9 @@ async def _plant_stale_snapshot(user: User, payload: str | None = None) -> str:
     """往 Redis 里放一个陈旧快照，返回键名。"""
     key = f"user:{user.id}"
     redis = await get_redis()
-    await redis.setex(key, 3600, payload if payload is not None else _snapshot_as_written_by_login(user))
+    await redis.setex(
+        key, 3600, payload if payload is not None else _snapshot_as_written_by_login(user)
+    )
     return key
 
 
@@ -276,11 +282,13 @@ async def test_stale_snapshot_of_deleted_user_is_not_trusted(http_client, make_u
 
 
 @pytest.mark.asyncio
-async def test_redis_outage_does_not_change_the_verdict(http_client, make_user, monkeypatch):
-    """Redis 挂掉不应改变判定结果：DB 才是权威。
+async def test_redis_outage_fails_closed_at_blacklist_check(http_client, make_user, monkeypatch):
+    """Redis 挂掉 → 吊销状态不可核验 → fail-closed（503），不得放行（issue #291）。
 
-    token 黑名单仍依赖 Redis，但它的检查是 fail-open 的（查不到就当没吊销）；
-    身份判定则完全不碰 Redis。
+    token 黑名单依赖 Redis；#291 之前它的检查是 fail-open 的（查不到就当没吊销），
+    于是故障期间「已登出/已轮换」的 token 全部照常通过认证。身份判定仍只认 DB
+    （不碰 Redis），但吊销核验属安全面——判不了即拒绝，且用 503 而不是 401
+    （前端对 401 会清 token 跳登录页，而重登后同样的核验依然不可用）。
     """
     user = await make_user()
     calls: list[str] = []
@@ -295,7 +303,9 @@ async def test_redis_outage_does_not_change_the_verdict(http_client, make_user, 
 
     response = await http_client.get(_ME, headers=_auth_header(user.id))
 
-    assert response.status_code == 200
+    assert response.status_code == 503, (
+        f"Redis 故障时认证路径 fail-open 放行了（应为 503）。实际: {response.status_code}"
+    )
     assert any(key.startswith("blacklist:") for key in calls), (
         f"前提不成立：认证路径没有查过 Redis 黑名单，这次「宕机」是空转（calls={calls}）"
     )
@@ -327,14 +337,15 @@ async def test_db_outage_is_not_disguised_as_401(make_user):
     """数据库抖动不得被伪装成「认证失败」。
 
     PR B 之后 `get_current_user` **每个请求**都要查库，而 PR A 把「用户不存在」
-    统一成了 401。这两件事叠在一起就有一个陷阱：只要用户加载路径经过
-    `AuthService.get_user_by_id`（它 `except Exception: return None`），
+    统一成了 401。这两件事叠在一起就有一个陷阱：用户加载路径一旦经过任何把
+    「查询失败」吞成「查不到」的 helper（历史例：issue #103 前的
+    `AuthService.get_user_by_id`，`except Exception: return None`，同批已删），
     一次 DB 超时/连接中断就会被映射成「用户不存在」→ 401 → 前端清 token 跳登录页。
     用户看到「登录已过期」，真实原因是数据库挂了，而且从此每个请求都中招。
 
     所以这条断言的是：**DB 抛错时不得是 401**（当前实现让它冒泡成 5xx）。
-    它同时是 `get_user_by_id` 那个吞异常 helper 的护栏 —— 谁把加载路径改成走它，
-    这条就会红。
+    它是加载路径的护栏 —— 谁再把 DB 故障吞成 None（新 helper 或改道经过这种
+    helper），这条就会红。
     """
     user = await make_user()
 

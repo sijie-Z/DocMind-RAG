@@ -135,6 +135,10 @@ export interface UploadProgressEvent {
 export interface SSEMessage {
   type: string
   content?: string
+  /** 后端错误码（如 USER_LLM_REQUEST_FAILED）；前端按码映射四语文案。 */
+  code?: string
+  /** 后端结构化错误明细（如配额 429 的 used/quota/reset_at）。 */
+  detail?: Record<string, unknown>
   conversationId?: string | number
   messageId?: string
   sources?: KnowledgeSourceRef[]
@@ -145,6 +149,21 @@ export interface SSEMessage {
   thinkingType?: string
   toolName?: string
   toolDurationMs?: number
+  // ── SSE 载荷的其余字段（issue #289：与 sseService 内部口径收敛为单一
+  //    类型；chat /stream Agent 模式投影为 camelCase）──────────────────
+  is_cached?: boolean
+  toolArgs?: Record<string, unknown>
+  toolCallId?: string
+  planId?: string
+  planStepId?: string
+  planProgress?: number | null
+  toolHint?: string
+  dependencies?: string[]
+  result?: string
+  // 'retry' 为纯客户端事件（sseService 429/503 退避时 emit），非后端事件
+  attempt?: number
+  maxRetries?: number
+  waitTime?: number
 }
 
 export interface KnowledgeSourceRef {

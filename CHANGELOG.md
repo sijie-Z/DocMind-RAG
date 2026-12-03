@@ -5,6 +5,122 @@ All notable changes to DocMind will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.23.0] - 2026-12-03
+
+### Highlights — 竞品批次 8–40
+
+本版收口 2026-11-27 至 2026-12-03 的 33 个竞品批次（8–40），按主题归纳如下。
+
+- **安全与 CI**：合入 main 的依赖安全修复（`dompurify` 3.4.17、`markdown-it` 15.0.3、
+  `vue-i18n` 11.4.14、`happy-dom` 21.0.4、`vite` 8.3.4、`follow-redirects` 1.16.3、
+  `undici` 8.12.4、`handlebars` 4.7.10），并固化 CodeQL / ruff / gitleaks / 发布同步门禁；
+  各批次安全评审修复覆盖 SSRF 与 DNS rebinding、ReDoS、日志注入、跨租户隔离与分享令牌。
+- **身份与企业接入**：OIDC SSO（BFF + PKCE、JIT 最低权限、IdP group→角色映射、
+  RP-initiated logout），SCIM 2.0 用户/组同步与 SCIM group→role 映射设置。
+- **知识连接器**：URL/网站、sitemap（含 `.xml.gz`）、GitHub、Notion、S3/MinIO
+  （含 PDF/DOCX/XLSX/PPTX 二进制文档）连接器；定时增量同步、同步历史、失败告警、
+  失败项重试、健康概览，以及组织配额、原子租约与运营加固。
+- **Agent / API / MCP**：会话树导航与答案质量评测历史、Agent 工件层与只读分享
+  （访问统计/审计）、公开知识库只读检索/匿名聊天/iframe 嵌入、OpenAI 兼容
+  `/api/v1/chat/completions`、MCP Server（只读知识库工具）。
+- **向外通知**：连接器失败出站 Webhook（HMAC 签名、SSRF 防护、失败重试与毒丸隔离）。
+- **运营与可靠性**：组织月度 token 配额与工具白名单运行时强制执行、评审门控组织技能库、
+  分享过期/审计/`no-store`、MinIO/Kafka 与 worker→ES 真实链路 E2E、Office 解析。
+- **文档与测试**：每批执行双轮独立评审与变异测试（存活变异均作为覆盖缺口记录或补测转红），
+  同步 README / README_EN / AGENTS、四语 i18n 与文档事实门禁。
+
+### Added
+
+- **版本化 Agent 工件层 + 右栏预览（竞品批次七）**：工具产出不再只是 500 字符截断的
+  SSE 文本。新增迁移 `041_agent_artifact`（单表 `agent_artifact`：内容寻址 sha256 +
+  确定性 MinIO 对象名 `artifacts/{org}/{sha[:2]}/{sha}.{ext}`，自引用
+  `replaces_artifact_id` 串成版本链；`conversation_id`/`task_id` 刻意不建外键，
+  会话/任务清理后工件仍可读）。服务层 `artifact_service` 提供创建（同调用幂等、
+  同内容不刷版本、正文 ≤512 KiB 显式拒绝）、列表、详情+完整版本链、正文读取，
+  全部按组织 + 用户双重隔离（跨组织/跨用户一律 404，超管按平台口径）。新增
+  `create_artifact` 工具（扩展面 `enabled_predicate`，`risk_level=medium`）与
+  `generate_report` 的显式工件通道（`ToolMeta.extra["artifact"]`）；执行器只对
+  **显式载荷**落库并发 `artifact` 事件（新增第 25 种 SSE 事件），普通工具结果的
+  500 字符截断语义不变。4 个端点（`POST/GET /api/v1/artifacts`、详情、正文）沿用
+  `chat:read|write` scope + `document:read` 权限；正文按入库 MIME 返回，文件名走
+  RFC 5987 `filename*`。前端新增工件右栏（真实 API 列表 / 预览↔源码 / 版本历史 /
+  下载），HTML/SVG **只在 `sandbox="allow-scripts"`（无 same-origin）iframe** 中
+  渲染，并补齐 zh/en/ja/fr 四语词条。
+- **对方红线变更事实台账（竞品批次六）**：合同核验案件详情新增对方 DOCX 红线上传与逐条事实台账
+  （迁移 `040_inbound_redline_ledger`，新增 `review_redline_submission` / `review_redline_row` 两表）。
+  后端用 `zipfile` + `defusedxml` 在内存中确定性解析 `w:ins`/`w:del`/批注，20 MB/2000 行/4000 字硬上限；
+  moves、格式修订、嵌套修订等无法无损表达的结构显式入表为 `unparsed` 并附原因码，超限标 `partial`，绝不静默丢弃。
+  原文 DOCX 按 `{org}/{case}/{submission}.docx` 存 MinIO，无下载端点；每行固定 `text_provenance='counterparty_docx_ooxml'`，
+  哈希覆盖原始字节与精确解析文本。4 个端点（上传/列表/台账/乐观锁 disposition）沿用案件 ACL 与 RBAC，
+  跨租户 404、归档只读、`REVIEW_REDLINE_CONFLICT` 409；台账 append-only，disposition 只写 id/状态到同事务审计，
+  绝不写条款文本或作者姓名。前端在案件详情导出历史下方嵌入台账面板（上传/批次选择/筛选/before→after/关联/处置）
+  与 zh/en/ja/fr 四语词条，永久免责声明：**只记录文本变化事实，不构成法律意见**。
+  台账响应同时回传整批解析告警 `parse_warnings` 与截断标记 `has_truncation`，前端在面板中提示原文解析是否触及上限；
+  乐观锁冲突返回 409 `REVIEW_REDLINE_CONFLICT` 时携带 `current_lock_version`，应重新读取台账再以最新版本号重试。
+- **bad case → 检索评测用例（竞品批次五）**：搜索页结果状态栏新增「保存为评测用例」，
+  把本次 query 与「本该命中的文档」直接存为 `RetrievalEvalCase`（`POST /api/v1/knowledge/eval/cases/capture`）；
+  与 `POST /eval/cases` 共用同一条 `retrieval_eval_service.create_case`，复用组织隔离、
+  viewer ACL 金标校验与审计，只接受本组织、已索引启用且可见的文档。组织内「同 query +
+  同金标集合」去重：重复保存幂等返回既有用例（响应 `created=false`），并发由
+  `(organization_id, dedup_key)` 唯一索引兜底；更新成与另一条重复的内容返回 409
+  `EVAL_CASE_DUPLICATE`。迁移 `038_eval_case_dedup` 只加可空 `dedup_key` 列与唯一索引，
+  不回填/不删除历史行。前端四语词条、弹窗内期望文档勾选 + 组织文档补充。
+- **合同审查模板/Playbook 可编辑库 + 版本 diff（竞品批次五）**：新增组织级
+  `review_template` / `review_template_version`（迁移 `038_review_template`）。
+  模板头可改名/说明/归档；每次保存生成**不可变版本**（`items_json` +
+  `payload_sha256`，编辑=新增版本，旧版本永不改写）；版本支持列表、查看与
+  **只读 diff**（按 item key 对齐、关键词按集合语义）。四个内置核验项（付款
+  期限/起算/验收/例外）由确定性抽取器固定，模板只能追加自定义项 —— 模板编辑
+  不会改变判定算法。建案可选用模板版本（`template_id` / `template_version_no`），
+  规则仍固化为既有不可变 `ReviewRuleSet` 快照；模板后续编辑/归档不影响历史
+  案件。归档是唯一终态（**不提供物理删除**），组织删除守卫已纳入两表。
+  `/reviews/templates` 10 个端点，前端新增模板库列表页、版本历史与只读 diff
+  视图，并在建案弹窗中提供模板版本选择（zh/en/ja/fr）。
+- **会话 Fork / Seed / 谱系（#476）**：新增 `POST /api/v1/sessions/{id}/fork`
+  与 `GET /api/v1/sessions/{id}/lineage`。fork 只能落在已结算轮次（前缀以
+  assistant 结尾或为空；assistant 中间消息 / 开放轮次 409），复制前缀消息并
+  在子会话内重新编号 `seq`；`ChatSession` 增加 `parent_session_id` /
+  `root_session_id` / `fork_point_message_id` / `fork_reason` 谱系字段，
+  `ChatMessage` 增加会话内单调 `seq`（唯一约束，存量按 `created_at,id` 回填）。
+  子会话使用独立记忆命名空间（`session:<id>`，默认不复制母记忆，可选 `seed`
+  种子）；`include_checkpoint` 可深拷最近一个已结算 checkpoint 为新
+  `PAUSED` 任务（可 resume，`run.fork_origin` 记录来源；待审批/执行中工具拒绝）。
+  `Idempotency-Key` 幂等、单次复制 2000 条上限、跨组织/越权 404、操作审计。
+- **首页首屏「开始做事」与注册后 4 步引导（#416）**：首页第一屏改为
+  「新对话 / 上传文档 / 创建 Agent」三入口 + 最近会话列表，统计卡整体下移
+  （不删除）；新用户首页展示 4 步清单（连模型 → 建知识库 → 传文档 → 首次问答），
+  完成态优先由服务端真实数据推导（新增只读端点
+  `GET /api/v1/monitoring/llm-status`），可跳过且跳过不消失——清单折叠为常驻
+  入口，刷新/重登后仍可再次查看。
+
+### Removed
+
+- **死设定清理**：个人设置页移除「API Key 管理」（个人 API Key 无消费方）；
+  工作流编辑器移除「LLM 配置」入口与「使用全局配置」开关（执行引擎从未消费，
+  节点级 → 引擎配置 → `.env` 的回退行为保持不变）；设备管理移除仅写
+  localStorage 的「信任此设备」假开关；聊天请求不再携带后端从未读取的
+  `payload.systemPrompt` 字段。
+
+### Deprecated
+
+- `POST/DELETE /api/v1/users/api-key`：UI 入口已移除，端点保留一个 minor 后删除。
+- `/api/v1/llm-config` 全部操作：工作流全局配置入口已移除，端点待统一
+  Provider 层落地后删除；期间调用方不应新增依赖。
+
+### Changed
+
+- **搜索接口 `search_mode` 真正生效（#225）**：`POST /api/v1/knowledge/search` 的
+  `search_mode`（hybrid/vector/keyword）此前被调用链静默丢弃、实际恒走自动路由，
+  现在**非空时强制本次请求的检索臂组合**（缺省保持自动路由，行为不变）。响应同名字段
+  回显**实际生效**的模式——连带一处行为变更：**缺省请求且查询命中 simple 档时，
+  回显由恒定的 `hybrid` 改为 `keyword`**（与真实路由一致；前端只消费 `results`，不受影响）。
+- 检索缓存按模式分域：显式模式的精确缓存与自动路由互不可见，且不读写语义缓存
+  （「换个模式再试」不会经缓存取到另一模式的结果）。
+- 请求字段 `search_type`（从未在 schema 中存在、一直被解析器忽略）从文档中移除；
+  前端搜索页改用 `search_mode` 并新增「自动」（默认）选项。
+
 ## [1.22.1-rc.1] - 2026-10-05
 
 > **预发布（pre-release）**。本版的主体是**依赖大版本升级与 CI 加固**，没有面向产品的新功能。

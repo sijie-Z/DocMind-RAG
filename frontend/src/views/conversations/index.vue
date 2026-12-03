@@ -5,21 +5,21 @@
       <div class="mb-6">
         <div class="flex items-center justify-between">
           <div>
-            <h1 class="text-2xl font-bold text-gray-800 dark:text-white">{{ t('conversations.title') }}</h1>
-            <p class="text-gray-500 dark:text-gray-400 text-sm mt-1">查看和管理对话记录</p>
+            <h1 class="text-2xl font-bold text-gray-800 dark:text-white">{{ t('menu.conversations') }}</h1>
+            <p class="text-gray-500 dark:text-gray-400 text-sm mt-1">{{ t('conversations.subtitle') }}</p>
           </div>
           <n-button type="primary" @click="startNewChat">
             <template #icon><n-icon><AddOutline /></n-icon></template>
-            新对话
+            {{ t('conversations.newChat') }}
           </n-button>
         </div>
 
         <!-- 搜索 -->
         <div class="mt-4 flex gap-3">
-          <n-input v-model:value="searchText" placeholder="搜索对话..." clearable @clear="loadConversations" @keydown.enter="loadConversations">
+          <n-input v-model:value="searchText" :placeholder="t('conversations.searchPlaceholder')" clearable @clear="loadConversations" @keydown.enter="loadConversations">
             <template #prefix><n-icon><SearchOutline /></n-icon></template>
           </n-input>
-          <n-button @click="loadConversations" :loading="loading">
+          <n-button @click="loadConversations" :loading="loading" :aria-label="t('common.refresh')">
             <template #icon><n-icon><RefreshOutline /></n-icon></template>
           </n-button>
         </div>
@@ -28,7 +28,7 @@
       <!-- 列表 -->
       <n-spin :show="loading">
         <template #description>
-          <span>加载中...</span>
+          <span>{{ t('conversations.loading') }}</span>
         </template>
 
         <!-- Skeleton loading state -->
@@ -50,18 +50,18 @@
 
         <!-- Error state -->
         <div v-if="!loading && loadError" class="py-16 text-center">
-          <n-result status="error" title="加载失败" :description="loadErrorMsg">
+          <n-result status="error" :title="t('conversations.loadFailedShort')" :description="t('conversations.loadFailedShort')">
             <template #footer>
-              <n-button type="primary" @click="loadConversations">重试</n-button>
+              <n-button type="primary" @click="loadConversations">{{ t('conversations.retry') }}</n-button>
             </template>
           </n-result>
         </div>
 
         <!-- Empty state -->
         <div v-else-if="!loadError && conversations.length === 0 && !loading" class="py-16 text-center">
-          <n-empty description="暂无对话记录">
+          <n-empty :description="t('conversations.noData')">
             <template #extra>
-              <n-button type="primary" @click="startNewChat">开始新对话</n-button>
+              <n-button type="primary" @click="startNewChat">{{ t('conversations.startNewBtn') }}</n-button>
             </template>
           </n-empty>
         </div>
@@ -78,17 +78,19 @@
                 <n-icon size="20" class="text-blue-600 dark:text-blue-400"><ChatbubblesOutline /></n-icon>
               </div>
               <div class="flex-1 min-w-0">
-                <h3 class="font-medium text-gray-800 dark:text-gray-100 truncate">{{ item.title || '未命名对话' }}</h3>
+                <h3 class="font-medium text-gray-800 dark:text-gray-100 truncate">{{ item.title || t('conversations.untitled') }}</h3>
                 <div class="flex items-center gap-3 text-xs text-gray-400 mt-1">
-                  <span>{{ formatDate(item.updated_at) }}</span>
-                  <span>{{ item.message_count || 0 }} 条消息</span>
+                  <!-- updated_at 可为空串（chat.py:191 `isoformat() if s.updated_at else ""`），
+                       dayjs('') → "Invalid Date"——空串/非法值不渲染时间（B31） -->
+                  <span v-if="formatDate(item.updated_at)">{{ formatDate(item.updated_at) }}</span>
+                  <span>{{ t('conversations.messages', { count: item.message_count || 0 }, item.message_count || 0) }}</span>
                 </div>
               </div>
             </div>
 
-            <div class="flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
-              <n-button size="small" quaternary @click.stop="viewConversation(item)">继续</n-button>
-              <n-button size="small" quaternary type="error" @click.stop="deleteItem(item)">
+            <div class="flex items-center gap-2 conv-actions">
+              <n-button size="small" quaternary @click.stop="viewConversation(item)">{{ t('conversations.continueBtn') }}</n-button>
+              <n-button size="small" quaternary type="error" @click.stop="deleteItem(item)" :aria-label="t('common.delete')">
                 <template #icon><n-icon><TrashOutline /></n-icon></template>
               </n-button>
             </div>
@@ -117,7 +119,9 @@ import { ref, onMounted, reactive } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { SearchOutline, RefreshOutline, ChatbubblesOutline, TrashOutline, AddOutline } from '@vicons/ionicons5'
-import { getConversations, deleteConversation } from '@/api/conversation'
+import { getConversations, deleteConversation, type ConversationListResponse } from '@/api/conversation'
+import { apiUnwrap } from '@/utils/apiUnwrap'
+import { parseApiDate } from '@/utils/format'
 import { useDialog } from 'naive-ui'
 import { useDedupedMessage } from '@/utils/message'
 import dayjs from 'dayjs'
@@ -137,7 +141,6 @@ const dialog = useDialog()
 const router = useRouter()
 const loading = ref(false)
 const loadError = ref(false)
-const loadErrorMsg = ref('')
 const searchText = ref('')
 const conversations = ref<Conversation[]>([])
 
@@ -152,15 +155,16 @@ const loadConversations = async () => {
   try {
     const params = { page: pagination.page, page_size: pagination.pageSize, search: searchText.value }
     const response = await getConversations(params)
-    if (response.data?.data) {
-      conversations.value = Array.isArray(response.data.data.data) ? response.data.data.data : []
-      pagination.itemCount = response.data.data.total || 0
+    // 宽容解包：真实响应为 {success, data: {data: [...], total, page, page_size}}。
+    const page = apiUnwrap<ConversationListResponse | null>(response)
+    if (page) {
+      conversations.value = Array.isArray(page.data) ? page.data : []
+      pagination.itemCount = page.total || 0
     }
     loadError.value = false
   } catch (error) {
-    message.error('加载失败')
+    message.error(t('conversations.loadFailedShort'))
     loadError.value = true
-    loadErrorMsg.value = '加载失败'
   } finally {
     loading.value = false
   }
@@ -187,27 +191,54 @@ const startNewChat = () => {
 
 const deleteItem = (item: Conversation) => {
   dialog.warning({
-    title: t('common.confirm') || '确认删除',
-    content: t('chat.confirmDelete') || '确定要删除此对话吗？删除后无法恢复。',
+    title: t('common.confirm'),
+    content: t('chat.confirmDelete'),
     positiveText: t('common.confirm'),
     negativeText: t('common.cancel'),
     onPositiveClick: async () => {
       try {
         await deleteConversation(item.id)
-        message.success('删除成功')
+        message.success(t('conversations.deleteSuccess'))
         loadConversations()
       } catch (error) {
-        message.error('删除失败')
+        message.error(t('conversations.deleteFailed'))
       }
     }
   })
 }
 
+// updated_at 后端可为空串（chat.py:191）；空串/非法值返回 ''，由模板 v-if 决定不渲染
 const formatDate = (date: string) => {
-  return dayjs(date).format('MM-DD HH:mm')
+  const parsed = parseApiDate(date)
+  return parsed ? dayjs(parsed).format('MM-DD HH:mm') : ''
 }
 
 onMounted(() => {
   loadConversations()
 })
 </script>
+
+<style scoped>
+/* I1 操作排显隐（键盘 / 触屏可达，鼠标行为不回退，同 ChatMessages T11 模式）：
+   - 默认隐藏；键盘 :has(:focus-visible) 常显（媒体查询之外，任何设备生效）；
+     不用 :focus-within——鼠标点击按钮也会聚焦，移开后操作排会滞留；
+   - hover 显隐只在支持 hover 的设备上生效；
+   - 无 hover 能力的设备（触屏）常显。 */
+.conv-actions {
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+.conv-actions:has(:focus-visible) {
+  opacity: 1;
+}
+@media (hover: hover) {
+  .group:hover .conv-actions {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .conv-actions {
+    opacity: 1;
+  }
+}
+</style>

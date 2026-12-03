@@ -1,7 +1,8 @@
 """
-派聪明AI知识库系统 - 认证服务
+DocMind 文档问答与合同核验平台 - 认证服务
 """
 
+import asyncio
 import logging
 import uuid
 from collections.abc import Callable
@@ -18,14 +19,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.redis import RedisTools
-from app.exceptions import AccountLockedError
+from app.core.time_utils import utcnow
+from app.exceptions import AccountLockedError, ServiceUnavailableError
+from app.models.organization import user_organization
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
 
 # ── 登录暴力破解防护 ─────────────────────────────────────────────
-MAX_LOGIN_FAILURES = 5          # 连续失败次数阈值
-LOGIN_LOCKOUT_SECONDS = 900     # 锁定窗口（15 分钟）
+MAX_LOGIN_FAILURES = 5  # 连续失败次数阈值
+LOGIN_LOCKOUT_SECONDS = 900  # 锁定窗口（15 分钟）
 # 预计算一个 dummy bcrypt 哈希：用户不存在时也执行一次真实 bcrypt 校验，
 # 消除"用户不存在 vs 密码错误"的时序差异，防止用户枚举。
 _DUMMY_HASH = bcrypt.hashpw(b"dummy-password-for-timing", bcrypt.gensalt()).decode("utf-8")
@@ -73,12 +76,14 @@ class AuthService:
             expire = datetime.now(UTC) + expires_delta
         else:
             expire = datetime.now(UTC) + timedelta(minutes=self.access_token_expire_minutes)
-        to_encode.update({
-            "exp": expire,
-            "type": "access",
-            "iat": datetime.now(UTC),
-            "jti": uuid.uuid4().hex,
-        })
+        to_encode.update(
+            {
+                "exp": expire,
+                "type": "access",
+                "iat": datetime.now(UTC),
+                "jti": uuid.uuid4().hex,
+            }
+        )
         return jwt.encode(to_encode, self.secret_key, algorithm=self.algorithm)
 
     def create_refresh_token(self, data: dict, expires_delta: timedelta | None = None) -> str:
@@ -88,12 +93,14 @@ class AuthService:
             expire = datetime.now(UTC) + expires_delta
         else:
             expire = datetime.now(UTC) + timedelta(minutes=self.refresh_token_expire_minutes)
-        to_encode.update({
-            "exp": expire,
-            "type": "refresh",
-            "iat": datetime.now(UTC),
-            "jti": uuid.uuid4().hex,
-        })
+        to_encode.update(
+            {
+                "exp": expire,
+                "type": "refresh",
+                "iat": datetime.now(UTC),
+                "jti": uuid.uuid4().hex,
+            }
+        )
         return jwt.encode(to_encode, self.secret_key, algorithm=self.algorithm)
 
     def verify_token(self, token: str) -> dict[str, Any] | None:
@@ -113,10 +120,20 @@ class AuthService:
     async def get_current_user(
         self,
         credentials: HTTPAuthorizationCredentials = Depends(security),
-        db: AsyncSession = Depends(get_db)
+        db: AsyncSession = Depends(get_db),
     ) -> User:
         """获取当前用户"""
         token = credentials.credentials
+
+        # API Key（issue #480 §5.1）：``dm_`` 前缀走独立分支；JWT 路径行为不变。
+        # 旧 ``users.api_key``（``sk-`` 明文）没有认证消费者，继续拒绝。
+        if token.startswith("dm_"):
+            from app.services.api_key_service import api_key_service
+
+            api_user = await api_key_service.authenticate(token, db)
+            if api_user is None:
+                raise _auth_failed()
+            return api_user
 
         # 验证令牌
         payload = self.verify_token(token)
@@ -128,7 +145,10 @@ class AuthService:
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
-        # 检查令牌是否已被吊销
+        # 检查令牌是否已被吊销（issue #291 fail-closed）：Redis 不可用时
+        # `is_token_blacklisted` 抛 `ServiceUnavailableError` → 503，不降级放行。
+        # 用 503 而不是 401：前端对 401 会清 token 跳登录页，而此时重新登录
+        # 后的每个请求同样过不了这一步——只会制造 token 清空风暴。
         if await self.is_token_blacklisted(token):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -176,7 +196,30 @@ class AuthService:
 
         # 将JWT中的权限信息添加到用户对象
         user.token_role = payload.get("role")
-        user.token_organization_id = payload.get("organization_id")
+        token_org_id = payload.get("organization_id")
+
+        # A2 P0（租户边界）：token 中的 organization_id 只是**回退值**（core/security.py
+        # 的 get_user_org_id 在用户主组织为空时使用它）。回退必须回源成员表校验：
+        # 用户被移出组织后主组织字段清空、成员关系删除，旧 token 里的组织 claim
+        # 立即失效（403），不等待 token 过期。主组织非空时以 DB 为准，不依赖成员表
+        # （历史用户未必都有 user_organization 行，避免过度收紧）。
+        if token_org_id is not None and user.organization_id is None:
+            member_result = await db.execute(
+                select(user_organization.c.user_id).where(
+                    user_organization.c.user_id == user.id,
+                    user_organization.c.organization_id == token_org_id,
+                )
+            )
+            if member_result.first() is None:
+                logger.warning(
+                    f"token_org_membership_missing: 用户 {user_id} 的令牌组织 "
+                    f"{token_org_id} 已无成员关系，拒绝访问"
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="您已不在该组织中，请重新登录",
+                )
+        user.token_organization_id = token_org_id
 
         return user
 
@@ -184,6 +227,7 @@ class AuthService:
         """检查登录失败锁定状态；Redis 不可用时跳过（全局限流仍在）。"""
         try:
             from app.core.redis import redis_client
+
             if not redis_client:
                 return
             key = f"login:fail:{username}"
@@ -201,6 +245,7 @@ class AuthService:
         """记录一次登录失败；达到阈值后抛出 AccountLockedError。"""
         try:
             from app.core.redis import redis_client
+
             if not redis_client:
                 return
             key = f"login:fail:{username}"
@@ -220,12 +265,15 @@ class AuthService:
         """登录成功后清除失败计数。"""
         try:
             from app.core.redis import redis_client
+
             if redis_client:
                 await redis_client.delete(f"login:fail:{username}")
         except Exception as e:
             logger.warning(f"Clear login failures failed (skip): {e}")
 
-    async def authenticate_user(self, db: AsyncSession, username: str, password: str) -> User | None:
+    async def authenticate_user(
+        self, db: AsyncSession, username: str, password: str
+    ) -> User | None:
         """验证用户凭据（含失败锁定与时序侧信道防护）"""
         try:
             # 安全加固：失败锁定检查
@@ -237,14 +285,15 @@ class AuthService:
             user = result.scalar_one_or_none()
 
             if user is None:
-                # 安全加固：用户不存在时也执行一次 bcrypt 校验，消除时序差异（防用户枚举）
-                self.verify_password(password, _DUMMY_HASH)
+                # 安全加固：用户不存在时也执行一次 bcrypt 校验，消除时序差异（防用户枚举）。
+                # bcrypt 是 CPU 密集的同步调用，放入线程池避免阻塞事件循环（issue #500）。
+                await asyncio.to_thread(self.verify_password, password, _DUMMY_HASH)
                 await self._record_login_failure(username)
                 logger.warning(f"Login failed: User {username} not found")
                 return None
 
-            # 验证密码
-            is_valid = self.verify_password(password, user.hashed_password)
+            # 验证密码（bcrypt 在线程池执行，issue #500）
+            is_valid = await asyncio.to_thread(self.verify_password, password, user.hashed_password)
 
             if not is_valid:
                 await self._record_login_failure(username)
@@ -258,6 +307,9 @@ class AuthService:
 
             # 安全加固：登录成功清除失败计数
             await self._clear_login_failures(username)
+            # 管理端「24 小时活跃用户」的真值来源：此前该字段从未写入，指标恒 0。
+            # 由登录端点的会话提交一并持久化；失败不阻塞登录。
+            user.last_login_at = utcnow()
             logger.info(f"Login success for user: {username}")
             return user
 
@@ -285,19 +337,25 @@ class AuthService:
 
     def require_role(self, required_role: str) -> Callable[..., Any]:
         """
-        RBAC角色权限检查装饰器
-        
-        Args:
-            required_role: 需要的角色 ('admin', 'user')
-            
-        Returns:
-            依赖函数，用于FastAPI的Depends
+        RBAC角色权限检查装饰器（遗留 API）。
+
+        W0-1（ADR-001 D3）：``admin`` 不再映射到 ``users.role`` —— 平台管理员
+        只认显式 ``is_superuser``；组织管理员应使用 ``core.security`` 的
+        ``require_org_admin``（per-org 组织角色）。保留本方法仅为兼容既有
+        调用方与测试，不得再用它构建新的管理员门禁。
         """
+
         async def role_checker(current_user: User = Depends(self.get_current_user)):
-            if current_user.role != required_role:
+            if required_role == "admin":
+                if not bool(getattr(current_user, "is_superuser", False)):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="需要平台管理员权限",
+                    )
+                return current_user
+            if (current_user.role or "") != required_role:
                 raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"需要{required_role}权限"
+                    status_code=status.HTTP_403_FORBIDDEN, detail=f"需要{required_role}权限"
                 )
             return current_user
 
@@ -315,69 +373,102 @@ class AuthService:
         """哈希密码"""
         try:
             salt = bcrypt.gensalt()
-            hashed = bcrypt.hashpw(password.encode('utf-8'), salt)
-            return hashed.decode('utf-8')
+            hashed = bcrypt.hashpw(password.encode("utf-8"), salt)
+            return hashed.decode("utf-8")
         except Exception as e:
             logger.error(f"密码哈希失败: {str(e)}")
             raise
 
     async def blacklist_token(self, token: str) -> None:
-        """Blacklist a token using its jti (JWT ID) for precise revocation."""
+        """Blacklist a token using its jti (JWT ID) for precise revocation.
+
+        写入失败**如实上抛** `ServiceUnavailableError`（issue #291）：此前整个
+        异常被吞掉，调用方以为吊销成功——登出端点照常回 200「登出成功」、
+        refresh 轮换默默放行旧 token，而它们实际都没进黑名单。
+
+        过期/无效 token 保持 no-op：本地验签失败说明该 token 不可能再通过
+        `get_current_user`/refresh/WS 的任何一处校验，没有可吊销的东西——
+        这不是失败，调用方不应据此报错误。
+        """
+        payload = self.verify_token(token)
+        if not payload or "exp" not in payload:
+            return
+        exp_timestamp = payload["exp"]
+        current_timestamp = datetime.now(UTC).timestamp()
+        if exp_timestamp <= current_timestamp:
+            return
+        ttl = int(exp_timestamp - current_timestamp)
+        jti = payload.get("jti")
+        if jti:
+            blacklist_key = f"blacklist:jti:{jti}"
+        else:
+            blacklist_key = f"blacklist:{hash(token)}"
         try:
-            payload = self.verify_token(token)
-            if payload and "exp" in payload:
-                exp_timestamp = payload["exp"]
-                current_timestamp = datetime.now(UTC).timestamp()
-                if exp_timestamp > current_timestamp:
-                    ttl = int(exp_timestamp - current_timestamp)
-                    jti = payload.get("jti")
-                    if jti:
-                        blacklist_key = f"blacklist:jti:{jti}"
-                    else:
-                        blacklist_key = f"blacklist:{hash(token)}"
-                    await RedisTools.set_cache(blacklist_key, "1", expire=ttl)
-                    logger.info(f"Token blacklisted (jti={jti}), ttl={ttl}s")
+            await RedisTools.set_cache(blacklist_key, "1", expire=ttl)
         except Exception as e:
             logger.error(f"Token blacklist failed: {e}")
+            raise ServiceUnavailableError(
+                "服务端令牌吊销失败",
+                detail="吊销服务（Redis）暂不可用，令牌未能加入吊销名单，请稍后重试",
+            ) from e
+        logger.info(f"Token blacklisted (jti={jti}), ttl={ttl}s")
 
     async def is_token_blacklisted(self, token: str) -> bool:
-        """Check if a token is blacklisted by its jti."""
+        """Check if a token is blacklisted by its jti.
+
+        查询失败**如实上抛** `ServiceUnavailableError`（issue #291），fail-closed：
+        此前 `except Exception: return False` 把「Redis 查不了」归成「不在黑名单」，
+        与「未吊销」同形——吊销检查形同虚设，已登出/已轮换的 token 在 Redis
+        故障期间全部照常放行。判不了就不放行。
+
+        无效/过期/无 jti 的 token 返回 False（不可能是吊销对象）。
+        """
+        payload = self.verify_token(token)
+        if not payload:
+            return False
+        jti = payload.get("jti")
+        if not jti:
+            return False
         try:
-            payload = self.verify_token(token)
-            if payload:
-                jti = payload.get("jti")
-                if jti:
-                    return await RedisTools.exists(f"blacklist:jti:{jti}")
-            return False
-        except Exception:
-            return False
+            return await RedisTools.exists(f"blacklist:jti:{jti}")
+        except Exception as e:
+            logger.error(f"Token blacklist check failed: {e}")
+            raise ServiceUnavailableError(
+                "令牌吊销状态查询失败",
+                detail="吊销服务（Redis）暂不可用，无法核验令牌，请稍后重试",
+            ) from e
 
     async def get_user_by_username(self, db: AsyncSession, username: str) -> User | None:
-        """根据用户名获取用户"""
-        try:
-            result = await db.execute(select(User).where(User.username == username))
-            return result.scalar_one_or_none()
-        except Exception as e:
-            logger.error(f"根据用户名获取用户失败: {str(e)}")
-            return None
+        """根据用户名获取用户。
+
+        查无此人返回 None；**查询本身失败时异常冒泡**（issue #103 第 2 条，
+        与 `get_user_by_id` 同族）：`except Exception: return None` 会把
+        「DB 故障」伪装成「查不到」，调用方无从区分。username 列有唯一约束，
+        「查不到」永远不会导致重复写入，无需用吞异常来兜底。
+        """
+        result = await db.execute(select(User).where(User.username == username))
+        return result.scalar_one_or_none()
 
     async def get_user_by_email(self, db: AsyncSession, email: str) -> User | None:
-        """根据邮箱获取用户"""
-        try:
-            result = await db.execute(select(User).where(User.email == email))
-            return result.scalar_one_or_none()
-        except Exception as e:
-            logger.error(f"根据邮箱获取用户失败: {str(e)}")
-            return None
+        """根据邮箱获取用户。
+
+        查无此人返回 None；**查询本身失败时异常冒泡**（issue #103 第 2 条，
+        与 `get_user_by_id` 同族）。email 列有唯一约束，理由同上。
+        """
+        result = await db.execute(select(User).where(User.email == email))
+        return result.scalar_one_or_none()
 
     async def get_user_by_id(self, db: AsyncSession, user_id: int) -> User | None:
-        """根据ID获取用户"""
-        try:
-            result = await db.execute(select(User).where(User.id == user_id))
-            return result.scalar_one_or_none()
-        except Exception as e:
-            logger.error(f"根据ID获取用户失败: {str(e)}")
-            return None
+        """根据ID获取用户。
+
+        查无此人返回 None；**查询本身失败时异常冒泡**（issue #103 第 2 条）。
+        此前的 `except Exception: return None` 会把 DB 故障伪装成「用户不存在」，
+        经 /auth/refresh 映射成 401 —— 前端收到后清 token 跳登录页，用户看到
+        「登录已过期」，真实原因是数据库挂了。`scalar_one_or_none()` 对「查无
+        此人」本来就走 None，语义天然可区分，异常必须留给 5xx。
+        """
+        result = await db.execute(select(User).where(User.id == user_id))
+        return result.scalar_one_or_none()
 
     async def create_user(
         self,
@@ -387,10 +478,11 @@ class AuthService:
         password: str,
         full_name: str | None = None,
         organization_id: int | None = None,
-        role: str = "user"
+        role: str = "user",
     ) -> User:
         """创建用户 — 不负责 commit，由调用方管理事务"""
-        hashed_password = self.hash_password(password)
+        # bcrypt 在线程池执行，避免注册路径阻塞事件循环（issue #500）
+        hashed_password = await asyncio.to_thread(self.hash_password, password)
 
         user = User(
             username=username,
@@ -399,7 +491,7 @@ class AuthService:
             full_name=full_name,
             organization_id=organization_id,
             role=role,
-            is_active=True
+            is_active=True,
         )
 
         db.add(user)
@@ -416,7 +508,7 @@ class AuthService:
         username: str | None = None,
         email: str | None = None,
         full_name: str | None = None,
-        organization_id: int | None = None
+        organization_id: int | None = None,
     ) -> User:
         """更新用户信息 — 不负责 commit，由调用方管理事务"""
         result = await db.execute(select(User).where(User.id == user_id))
@@ -450,7 +542,8 @@ class AuthService:
         if not user:
             raise ValueError("用户不存在")
 
-        hashed_password = self.hash_password(new_password)
+        # bcrypt 在线程池执行，避免改密路径阻塞事件循环（issue #500）
+        hashed_password = await asyncio.to_thread(self.hash_password, new_password)
         user.hashed_password = hashed_password
         user.updated_at = datetime.now(UTC)
 
@@ -459,6 +552,7 @@ class AuthService:
 
         logger.info(f"用户密码更新成功: {user.username}")
         return user
+
 
 # 👇👇👇 关键：创建单例实例
 auth_service = AuthService()

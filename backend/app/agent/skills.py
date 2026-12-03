@@ -8,6 +8,7 @@ Inspired by hermes-agent's Curator and skill management system.
 
 Storage: Redis hash with TTL for auto-expiry of stale skills.
 """
+
 import hashlib
 import json
 import logging
@@ -21,6 +22,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class Skill:
     """A learned tool-use pattern."""
+
     id: str
     name: str
     description: str
@@ -60,9 +62,18 @@ class Skill:
 
 
 class SkillManager:
-    """Manages agent skills — creation, matching, and lifecycle."""
+    """Manages agent skills — creation, matching, and lifecycle.
 
-    def __init__(self):
+    ``organization_id`` 决定 Redis 命名空间：学习到的技能不得跨组织复用
+    （竞品对标 P0：此前全局 key 让 A 组织的技能提示注入 B 组织的规划）。
+    None 保留旧 key，仅用于基准脚本/测试等无组织上下文。
+    """
+
+    def __init__(self, organization_id: int | None = None):
+        self.organization_id = organization_id
+        self.redis_key = (
+            "agent:skills" if organization_id is None else f"agent:skills:org:{organization_id}"
+        )
         self._skills: dict[str, Skill] = {}
         self._loaded = False
 
@@ -72,10 +83,11 @@ class SkillManager:
             return
         try:
             from app.core.redis import redis_client
+
             if redis_client is None:
                 self._loaded = True
                 return
-            raw = await redis_client.get("agent:skills")
+            raw = await redis_client.get(self.redis_key)
             if raw:
                 data = json.loads(raw)
                 for skill_data in data:
@@ -84,17 +96,20 @@ class SkillManager:
             self._loaded = True
         except Exception as e:
             logger.warning(f"Failed to load skills: {e}")
-            self._loaded = True
+            # 不置 _loaded：Redis 瞬时故障不应让本进程"永不重试加载"（评审 m2），
+            # 下个 run 会再次尝试（load 本身仍然幂等）。
+            return
 
     async def save(self) -> None:
         """Persist skills to Redis."""
         try:
             from app.core.redis import redis_client
+
             if redis_client is None:
                 return
             data = [s.to_dict() for s in self._skills.values()]
             await redis_client.setex(
-                "agent:skills",
+                self.redis_key,
                 30 * 24 * 3600,  # 30 day TTL
                 json.dumps(data, ensure_ascii=False),
             )
@@ -118,7 +133,7 @@ class SkillManager:
                 if pattern.lower() in query_lower:
                     score += 1.0
             # Weight by success rate
-            score *= (0.5 + 0.5 * skill.success_rate)
+            score *= 0.5 + 0.5 * skill.success_rate
             if score > best_score:
                 best_score = score
                 best_skill = skill
@@ -133,9 +148,9 @@ class SkillManager:
         tool_sequence: list[dict[str, Any]],
     ) -> Skill:
         """Create a new skill from a successful tool sequence."""
-        skill_id = hashlib.md5(
-            f"{name}:{time.time()}".encode(), usedforsecurity=False
-        ).hexdigest()[:12]
+        skill_id = hashlib.md5(f"{name}:{time.time()}".encode(), usedforsecurity=False).hexdigest()[
+            :12
+        ]
         skill = Skill(
             id=skill_id,
             name=name,
@@ -178,17 +193,6 @@ class SkillManager:
         """List all active skills."""
         return [s for s in self._skills.values() if not s.is_stale]
 
-    def get_tool_hints_for_query(self, query: str) -> list[dict[str, Any]]:
-        """Get tool sequence hints from a matching skill for the Planner.
-
-        Returns the tool_sequence from the best matching skill,
-        which can be used to suggest tool hints for plan steps.
-        """
-        skill = self.match(query)
-        if skill and skill.tool_sequence:
-            return skill.tool_sequence
-        return []
-
     async def learn_from_plan_success(
         self,
         query: str,
@@ -206,19 +210,52 @@ class SkillManager:
 
         # Extract keywords as trigger patterns
         import re
-        keywords = re.findall(r'[一-鿿]{2,}', query)  # Chinese bigrams
+
+        keywords = re.findall(r"[一-鿿]{2,}", query)  # Chinese bigrams
         keywords += [w.lower() for w in query.split() if len(w) > 3 and w.isalpha()]
+        # 保序去重止血——纯中文查询同一串被上面两行各记一次触发词
+        # （findall 提整段汉字串 + split 循环 isalpha 再记一遍），冷启动单模式会
+        # 2×0.5=1.0 恰好踩线命中；去重后单串 0.5<1.0（未验证技能不凭一个词命中）。
+        # 只去重，不做分词、不动阈值与其它学习逻辑。
+        keywords = list(dict.fromkeys(keywords))
+        keywords = keywords[:5]
+
+        # 无触发词的技能永远匹配不上：不制造注定无用的记录（评审 B2 配套）。
+        if not keywords:
+            return None
+
+        # 同一 query（触发词列表完全相同）已学过 → 不重复沉淀（评审 m3：
+        # 原先每次全 A 成功都会 create_skill 一条新记录，全 A 常客会堆积重复技能）。
+        for existing in self._skills.values():
+            if existing.trigger_patterns == keywords:
+                logger.info(f"Skill already learned for this query: {existing.id}")
+                return None
 
         return await self.create_skill(
             name=f"Auto: {query[:50]}",
             description=f"Learned from: {query[:80]}",
-            trigger_patterns=keywords[:5],
-            tool_sequence=[{
-                "tool_name": s.get("tool_hint", ""),
-                "description": s.get("description", ""),
-            } for s in tool_steps],
+            trigger_patterns=keywords,
+            tool_sequence=[
+                {
+                    "tool_name": s.get("tool_hint", ""),
+                    "description": s.get("description", ""),
+                }
+                for s in tool_steps
+            ],
         )
 
 
-# Global singleton
+# 无组织上下文的默认实例（仅基准脚本/向后兼容调用方）；面向用户的路径必须
+# 用 get_skill_manager(organization_id) 取组织隔离实例。
 skill_manager = SkillManager()
+
+_skill_managers: dict[int, SkillManager] = {}
+
+
+def get_skill_manager(organization_id: int) -> SkillManager:
+    """按组织返回 SkillManager 实例（学习到的技能不跨租户复用）。"""
+    manager = _skill_managers.get(organization_id)
+    if manager is None:
+        manager = SkillManager(organization_id=organization_id)
+        _skill_managers[organization_id] = manager
+    return manager

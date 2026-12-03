@@ -1,18 +1,27 @@
 """
 Agent 工作流 API 端点
 """
+
 import asyncio
 import json
-from datetime import datetime
+import logging
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.database import AsyncSessionLocal, get_db
+from app.core.security import (
+    get_current_user,
+    get_user_org_id,
+    is_org_admin,
+    is_platform_admin,
+    require_organization,
+)
+from app.core.time_utils import utcnow
 from app.exceptions import AppError, NotFoundError, ValidationError
 from app.models.user import User
 from app.models.workflow import NodeDefinition, Workflow, WorkflowExecution
@@ -20,9 +29,94 @@ from app.schemas.workflow import (
     WorkflowCreate,
     WorkflowUpdate,
 )
+from app.services.organization_settings_service import organization_settings_service
 from app.services.workflow_engine import WorkflowEngine
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+
+async def _apply_workflow_scope(db: AsyncSession, stmt, current_user: User, org_id: int):
+    """租户边界（A2 P0）+ 组织内可见性（W0-1 per-org 管理员）。
+
+    - 平台超管：全局可见（调用方不传 org_id）；
+    - 组织管理员（OrgAdmin 组织角色）：本组织全部工作流；
+    - 普通用户（含仅 users.role='admin' 的账号）：本组织内仅自己创建的工作流。
+    """
+    if is_platform_admin(current_user):
+        return stmt
+    stmt = stmt.where(Workflow.organization_id == org_id)
+    if not await is_org_admin(db, current_user, org_id):
+        stmt = stmt.where(Workflow.created_by == current_user.id)
+    return stmt
+
+
+async def _record_workflow_token_usage(
+    *,
+    engine: WorkflowEngine | None,
+    db: AsyncSession,
+    organization_id: int | None,
+    user_id: int,
+    request: Request | None,
+) -> None:
+    """把本次工作流所有 LLM 节点的真实用量写入 ``token_usage_records``。
+
+    批次十四 B1：否则配额对 workflow 入口空转。只汇总
+    ``NodeResult.tokens_in/out``（provider 未给 usage 的节点为 None，不按字符数
+    估算），按 model 合并为一次记录；失败节点已完成的 LLM 调用同样计入。
+    记账是旁路：任何异常只 warning，绝不影响工作流结果。
+    """
+    if engine is None:
+        return
+    try:
+        node_results = engine.get_node_results()
+    except Exception:  # noqa: BLE001 — 记账旁路
+        # CodeQL：完全固定文案、无参数。
+        logger.warning("工作流 token 记账读取节点结果失败（不影响执行）")
+        return
+
+    totals: dict[str, list[int]] = {}
+    for node_result in node_results:
+        if not str(getattr(node_result, "node_type", "")).startswith("llm_"):
+            continue
+        tokens_in = getattr(node_result, "tokens_in", None)
+        tokens_out = getattr(node_result, "tokens_out", None)
+        if tokens_in is None and tokens_out is None:
+            continue
+        if type(tokens_in) is not int:
+            tokens_in = 0
+        if type(tokens_out) is not int:
+            tokens_out = 0
+        if tokens_in <= 0 and tokens_out <= 0:
+            continue
+        raw_model = getattr(node_result, "model", None)
+        model = raw_model if isinstance(raw_model, str) and raw_model else "unknown"
+        bucket = totals.setdefault(model, [0, 0])
+        bucket[0] += tokens_in
+        bucket[1] += tokens_out
+
+    if not totals:
+        return
+    try:
+        from app.api.v1.endpoints.token_usage import record_token_usage
+        from app.core.error_mapping import resolve_request_id
+
+        request_id = resolve_request_id(request) if request is not None else None
+        for model, (tokens_in, tokens_out) in totals.items():
+            await record_token_usage(
+                db=db,
+                user_id=user_id,
+                organization_id=organization_id,
+                model=model,
+                source="workflow",
+                input_tokens=tokens_in,
+                output_tokens=tokens_out,
+                feature="workflow",
+                request_id=request_id,
+            )
+    except Exception:  # noqa: BLE001 — 记账旁路
+        # CodeQL：完全固定文案、无参数。
+        logger.warning("工作流 token 记账失败（不影响执行结果）")
 
 
 @router.get("/", response_model=dict[str, Any])
@@ -30,12 +124,15 @@ async def list_workflows(
     skip: int = 0,
     limit: int = 20,
     current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     """获取工作流列表"""
     conditions = [Workflow.is_active]
-    if not current_user.is_superuser and current_user.role != "admin":
-        conditions.append(Workflow.created_by == current_user.id)
+    if not current_user.is_superuser:
+        org_id = await require_organization(current_user, db)
+        conditions.append(Workflow.organization_id == org_id)
+        if not await is_org_admin(db, current_user, org_id):
+            conditions.append(Workflow.created_by == current_user.id)
 
     # 统计总数
     count_stmt = select(func.count(Workflow.id)).where(*conditions)
@@ -62,11 +159,12 @@ async def list_workflows(
                     "description": w.description,
                     "is_active": w.is_active,
                     "created_at": w.created_at.isoformat() if w.created_at else None,
-                    "updated_at": w.updated_at.isoformat() if w.updated_at else None
-                } for w in workflows
+                    "updated_at": w.updated_at.isoformat() if w.updated_at else None,
+                }
+                for w in workflows
             ],
-            "total": total
-        }
+            "total": total,
+        },
     }
 
 
@@ -75,14 +173,17 @@ async def create_workflow(
     workflow_in: WorkflowCreate,
     request: Request,
     current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     """创建工作流"""
+    # 租户边界：创建必须落在调用者的组织（无组织的超管按既有约定回源真实组织）。
+    org_id = await require_organization(current_user, db)
     workflow = Workflow(
         name=workflow_in.name,
         description=workflow_in.description,
         flow_data=workflow_in.flow_data.model_dump() if workflow_in.flow_data else None,
-        created_by=current_user.id
+        organization_id=org_id,
+        created_by=current_user.id,
     )
     db.add(workflow)
     await db.commit()
@@ -95,8 +196,63 @@ async def create_workflow(
             "name": workflow.name,
             "description": workflow.description,
             "flow_data": workflow.flow_data,
-            "created_at": workflow.created_at.isoformat()
-        }
+            "created_at": workflow.created_at.isoformat(),
+        },
+    }
+
+
+@router.get("/executions", response_model=dict[str, Any])
+async def list_executions(
+    workflow_id: int | None = None,
+    skip: int = 0,
+    limit: int = 20,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """列出执行历史（按工作流过滤；只返回当前用户可见工作流的记录）。
+
+    必须注册在 /{workflow_id} 之前，否则 "executions" 会被当作 int 路径参数。
+    """
+    stmt = select(WorkflowExecution)
+    if workflow_id is not None:
+        stmt = stmt.where(WorkflowExecution.workflow_id == workflow_id)
+
+    if not current_user.is_superuser:
+        org_id = await require_organization(current_user, db)
+        visible = await _apply_workflow_scope(db, select(Workflow.id), current_user, org_id)
+        # 软删工作流（is_active=False）不在列表/不可执行，其历史也不该从
+        # 已知 workflow_id 直接列出（与 get_workflow/list_workflows 同口径）
+        visible = visible.where(Workflow.is_active.is_(True))
+        stmt = stmt.where(WorkflowExecution.workflow_id.in_(visible))
+
+    total = (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar() or 0
+    rows = (
+        (
+            await db.execute(
+                stmt.order_by(desc(WorkflowExecution.created_at)).offset(skip).limit(limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    return {
+        "success": True,
+        "data": {
+            "items": [
+                {
+                    "id": e.id,
+                    "workflow_id": e.workflow_id,
+                    "status": e.status,
+                    "error_message": e.error_message,
+                    "started_at": e.started_at.isoformat() if e.started_at else None,
+                    "completed_at": e.completed_at.isoformat() if e.completed_at else None,
+                    "created_at": e.created_at.isoformat(),
+                }
+                for e in rows
+            ],
+            "total": total,
+        },
     }
 
 
@@ -104,12 +260,15 @@ async def create_workflow(
 async def get_workflow(
     workflow_id: int,
     current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     """获取工作流详情"""
-    stmt = select(Workflow).where(Workflow.id == workflow_id)
-    if not current_user.is_superuser and current_user.role != "admin":
-        stmt = stmt.where(Workflow.created_by == current_user.id)
+    # A4 生命周期：软删（is_active=False）后的工作流对详情不可见——与列表/执行
+    # 端点同一口径，统一返回 404（不泄露存在性），避免软删后仍可被读取/深链。
+    stmt = select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active)
+    if not current_user.is_superuser:
+        org_id = await require_organization(current_user, db)
+        stmt = await _apply_workflow_scope(db, stmt, current_user, org_id)
     result = await db.execute(stmt)
     workflow = result.scalar_one_or_none()
 
@@ -125,8 +284,8 @@ async def get_workflow(
             "flow_data": workflow.flow_data,
             "is_active": workflow.is_active,
             "created_at": workflow.created_at.isoformat(),
-            "updated_at": workflow.updated_at.isoformat()
-        }
+            "updated_at": workflow.updated_at.isoformat(),
+        },
     }
 
 
@@ -135,12 +294,15 @@ async def update_workflow(
     workflow_id: int,
     workflow_in: WorkflowUpdate,
     current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     """更新工作流"""
-    stmt = select(Workflow).where(Workflow.id == workflow_id)
-    if not current_user.is_superuser and current_user.role != "admin":
-        stmt = stmt.where(Workflow.created_by == current_user.id)
+    # A4 生命周期：软删后的工作流不可再被 PUT 修改——否则「删除」只是从列表
+    # 消失，仍可被写回（is_active 也可被 update_data 直接翻回 True）。
+    stmt = select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active)
+    if not current_user.is_superuser:
+        org_id = await require_organization(current_user, db)
+        stmt = await _apply_workflow_scope(db, stmt, current_user, org_id)
     result = await db.execute(stmt)
     workflow = result.scalar_one_or_none()
 
@@ -155,7 +317,7 @@ async def update_workflow(
     for key, value in update_data.items():
         setattr(workflow, key, value)
 
-    workflow.updated_at = datetime.now()
+    workflow.updated_at = utcnow()
     await db.commit()
     await db.refresh(workflow)
 
@@ -165,8 +327,8 @@ async def update_workflow(
             "id": workflow.id,
             "name": workflow.name,
             "description": workflow.description,
-            "flow_data": workflow.flow_data
-        }
+            "flow_data": workflow.flow_data,
+        },
     }
 
 
@@ -174,12 +336,13 @@ async def update_workflow(
 async def delete_workflow(
     workflow_id: int,
     current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     """删除工作流（软删除）"""
     stmt = select(Workflow).where(Workflow.id == workflow_id)
-    if not current_user.is_superuser and current_user.role != "admin":
-        stmt = stmt.where(Workflow.created_by == current_user.id)
+    if not current_user.is_superuser:
+        org_id = await require_organization(current_user, db)
+        stmt = await _apply_workflow_scope(db, stmt, current_user, org_id)
     result = await db.execute(stmt)
     workflow = result.scalar_one_or_none()
 
@@ -199,12 +362,15 @@ async def execute_workflow(
     body: dict[str, Any] | None = None,
     stream: bool = True,
     current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     """执行工作流 - 支持流式和非流式两种模式"""
     stmt = select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active)
-    if not current_user.is_superuser and current_user.role != "admin":
-        stmt = stmt.where(Workflow.created_by == current_user.id)
+    if current_user.is_superuser:
+        effective_org_id = get_user_org_id(current_user)
+    else:
+        effective_org_id = await require_organization(current_user, db)
+        stmt = await _apply_workflow_scope(db, stmt, current_user, effective_org_id)
     result = await db.execute(stmt)
     workflow = result.scalar_one_or_none()
 
@@ -214,31 +380,125 @@ async def execute_workflow(
     if not workflow.flow_data:
         raise ValidationError(detail="工作流配置为空")
 
+    # 批次十四 C4：工作流执行会真实调用 LLM——配额必须在建执行记录 / 返回
+    # StreamingResponse 之前检查（429 是 HTTP 语义，不能塞进 SSE 首帧）。
+    # 放在 404/400 校验之后：无效请求仍得到原来的状态码，不被配额掩盖。
+    await organization_settings_service.ensure_monthly_quota(
+        db, effective_org_id, user=current_user, request=request
+    )
+
     # 从请求体获取输入数据
     input_data = body if body else {}
 
     # 安全修复（R0）：知识库检索范围由服务端根据认证用户推导（参考 /knowledge/search），
     # 忽略请求体中客户端可传的 organization_id，防止跨租户读取。
-    effective_org_id = current_user.organization_id or 1
+    # 安全加固（issue #268）：不再 `or 1` 兜底——无组织如实传 None（含 token 组织回退，
+    # 与 get_user_org_id 的其它调用方一致）；引擎侧对缺组织的检索节点显式失败，
+    # 绝不静默检索 1 号组织。
+    # A2：非超管走 require_organization（fail-closed），与上面的查询作用域同源。
 
     # 创建执行记录
-    execution = WorkflowExecution(
-        workflow_id=workflow_id,
-        status="pending",
-        input_data=input_data
-    )
+    execution = WorkflowExecution(workflow_id=workflow_id, status="pending", input_data=input_data)
     db.add(execution)
     await db.commit()
     await db.refresh(execution)
 
     if stream:
         # 流式执行 - 使用 SSE
+        # #281：失败收尾助手——执行记录必须落 failed（错误信息 + 完成时间），
+        # 不再因事件序列化等异常永卡 running。rollback 先行：异常可能来自上一次
+        # commit 失败（会话处于 PendingRollback，直接 commit 会再抛）；收尾自身
+        # 失败只记日志、不向上抛——不得掩盖原始错误，也不得吞掉事件流收口。
+        async def mark_execution_failed(error_text: str | None) -> None:
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            try:
+                execution.status = "failed"
+                execution.error_message = error_text
+                execution.completed_at = utcnow()
+                await db.commit()
+            except Exception as finalize_err:
+                logger.warning(f"执行记录（id={execution.id}）failed 收尾失败: {finalize_err}")
+
         async def event_generator():
+            # 批次十四 B1：每次执行只记一次账（成功/失败/异常出口共用此闸）。
+            engine: WorkflowEngine | None = None
+            usage_recorded = False
+            run_task: asyncio.Task | None = None
+
+            async def record_usage_once() -> None:
+                nonlocal usage_recorded
+                if usage_recorded:
+                    return
+                usage_recorded = True
+                await _record_workflow_token_usage(
+                    engine=engine,
+                    db=db,
+                    organization_id=effective_org_id,
+                    user_id=current_user.id,
+                    request=request,
+                )
+
+            async def finalize_stream_abort() -> None:
+                """断连/取消收口：停后台任务 + 独立 session 落终态 + 补记账。
+
+                客户端断开后请求 ``db`` 可能已被关闭，必须用独立
+                ``AsyncSessionLocal``；否则执行记录永卡 running、后台
+                ``run_workflow`` 继续烧 LLM 且 token 不入账（可被反复
+                “启动→断连”无限消耗）。
+                """
+                nonlocal usage_recorded
+                # 1) 先取消并等待后台执行，避免断连后继续消耗 LLM。
+                if run_task is not None:
+                    if not run_task.done():
+                        run_task.cancel()
+                    try:
+                        await asyncio.gather(run_task, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        pass
+
+                # 2) 独立 session 收口（正常完成/已失败的行不覆盖）。
+                try:
+                    async with AsyncSessionLocal() as final_db:
+                        row = await final_db.get(WorkflowExecution, execution.id)
+                        if row is not None and row.status in ("pending", "running"):
+                            row.status = "failed"
+                            row.error_message = "客户端断开或取消，工作流执行已中止"
+                            row.completed_at = utcnow()
+                            if engine is not None:
+                                row.node_results = [
+                                    r.model_dump(mode="json") for r in engine.get_node_results()
+                                ]
+                            await final_db.commit()
+                        # 3) 已发生但尚未记账的 LLM 用量补记（成功路径已记则跳过）。
+                        if not usage_recorded:
+                            usage_recorded = True
+                            await _record_workflow_token_usage(
+                                engine=engine,
+                                db=final_db,
+                                organization_id=effective_org_id,
+                                user_id=current_user.id,
+                                request=request,
+                            )
+                except asyncio.CancelledError:
+                    # shield 内理论上不应被外层取消打断；若仍发生（驱动实现差异），
+                    # 记录后继续让外层取消在 shield 退出后传播，绝不半途主动退出
+                    # 收口（否则 execution 会停在 running、账本为 0）。
+                    logger.warning("流式工作流断连收口期间收到取消，已尽力完成的部分保持不变")
+                except Exception:  # noqa: BLE001 — 收口尽力而为
+                    # CodeQL：完全固定文案、无参数。
+                    logger.warning("流式工作流断连收口失败")
+
             try:
                 from app.schemas.workflow import WorkflowConfig as WConfig
+
                 config = WConfig(**workflow.flow_data)
 
-                engine = WorkflowEngine(config, organization_id=effective_org_id)
+                engine = WorkflowEngine(
+                    config, organization_id=effective_org_id, user_id=current_user.id
+                )
 
                 # 收集所有事件
                 events_queue = asyncio.Queue()
@@ -253,7 +513,7 @@ async def execute_workflow(
 
                 # 更新执行状态
                 execution.status = "running"
-                execution.started_at = datetime.now()
+                execution.started_at = utcnow()
                 await db.commit()
 
                 # 在后台执行工作流
@@ -262,10 +522,12 @@ async def execute_workflow(
                         result = await engine.execute(input_data)
                         await events_queue.put({"event": "workflow_result", "data": result})
                     except Exception as e:
-                        await events_queue.put({"event": "workflow_error", "data": {"error": str(e)}})
+                        await events_queue.put(
+                            {"event": "workflow_error", "data": {"error": str(e)}}
+                        )
 
-                # 启动执行任务
-                task = asyncio.create_task(run_workflow())
+                # 启动执行任务（保存引用：断连时由 finally 取消）
+                run_task = asyncio.create_task(run_workflow())
 
                 # 实时发送事件
                 while True:
@@ -275,47 +537,86 @@ async def execute_workflow(
                         event_data = event["data"]
 
                         if event_type == "workflow_result":
-                            # 执行完成
-                            execution.status = "completed"
-                            execution.completed_at = datetime.now()
+                            # 执行完成（issue #301 批 A #5：按引擎总体结果如实
+                            # 落终态——节点失败时记录 failed + error_message，
+                            # 此前无条件 completed）
+                            result_ok = event_data.get("success") is not False
+                            if result_ok:
+                                execution.status = "completed"
+                            else:
+                                execution.status = "failed"
+                                execution.error_message = (
+                                    event_data.get("error") or "工作流节点执行失败"
+                                )
+                            execution.completed_at = utcnow()
                             execution.output_data = event_data
-                            execution.node_results = [r.model_dump() for r in engine.get_node_results()]
+                            # mode="json"：node_results 含 datetime（started_at/completed_at），
+                            # python 模式的 datetime 对象写不进 JSON 列（StatementError:
+                            # Object of type datetime is not JSON serializable）
+                            execution.node_results = [
+                                r.model_dump(mode="json") for r in engine.get_node_results()
+                            ]
                             await db.commit()
+                            # 成功/节点失败都真实消耗了 LLM token：落账一次。
+                            await record_usage_once()
 
                             # 发送节点结果
                             for node_result in engine.get_node_results():
-                                yield f"event: node_complete\ndata: {json.dumps(node_result.model_dump(), ensure_ascii=False)}\n\n"
+                                yield f"event: node_complete\ndata: {json.dumps(node_result.model_dump(mode='json'), ensure_ascii=False)}\n\n"
 
                             # 发送最终结果
                             yield f"event: complete\ndata: {json.dumps(event_data, ensure_ascii=False)}\n\n"
                             break
                         elif event_type == "workflow_error":
-                            execution.status = "failed"
-                            execution.error_message = event_data.get("error")
-                            execution.completed_at = datetime.now()
-                            await db.commit()
+                            await mark_execution_failed(event_data.get("error"))
+                            # 引擎异常前已完成的 LLM 节点用量同样要记账。
+                            await record_usage_once()
 
                             yield f"event: error\ndata: {json.dumps(event_data, ensure_ascii=False)}\n\n"
+                            # #281：错误路径与 /chat 的 SSE 契约对齐（agent.py 错误路径
+                            # error 事件后照常补发 done，评审 r201p2 实测口径）——工作流
+                            # 的全部失败出口（workflow_error 事件、事件泵异常、外层异常）
+                            # 都是先 error 再 done，客户端始终能等到流终信号。
+                            yield f"event: done\ndata: {json.dumps({'success': False, 'execution_id': execution.id}, ensure_ascii=False)}\n\n"
                             break
                         else:
                             yield f"event: {event_type}\ndata: {json.dumps(event_data, ensure_ascii=False)}\n\n"
                     except TimeoutError:
                         # 发送心跳保持连接
-                        yield f"event: heartbeat\ndata: {json.dumps({'timestamp': datetime.now().isoformat()})}\n\n"
+                        yield f"event: heartbeat\ndata: {json.dumps({'timestamp': utcnow().isoformat()})}\n\n"
                     except Exception as e:
+                        # #281：事件泵内异常（此前实测：node_complete 载荷含
+                        # HumanMessage → json.dumps 抛 TypeError）只发 error 事件便
+                        # break，执行记录永卡 running、node_results 不落库（评审 #280
+                        # §7）。现在统一收尾：落 failed + error 后补 done。
+                        await mark_execution_failed(str(e))
+                        await record_usage_once()
                         yield f"event: error\ndata: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+                        yield f"event: done\ndata: {json.dumps({'success': False, 'execution_id': execution.id}, ensure_ascii=False)}\n\n"
                         break
 
                 # 等待执行任务完成
-                await task
+                await run_task
 
             except Exception as e:
-                execution.status = "failed"
-                execution.error_message = str(e)
-                execution.completed_at = datetime.now()
-                await db.commit()
+                # #281：开流前/开流中的装配类异常同样按"落 failed + error 后补 done"
+                # 收口（与 /chat 错误路径同模式）。
+                await mark_execution_failed(str(e))
+                await record_usage_once()
 
                 yield f"event: error\ndata: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+                yield f"event: done\ndata: {json.dumps({'success': False, 'execution_id': execution.id}, ensure_ascii=False)}\n\n"
+            finally:
+                # 断连（GeneratorExit）/取消/正常结束统一收口。ASGI 2.3 的
+                # http.disconnect 会让 StreamingResponse 在 anyio 已取消的
+                # cancel scope 中关闭生成器：先 cancel 后台任务（取消本身立即
+                # 生效），再用 shield 包住 DB 终态 + 记账的全部 await——
+                # 否则 await AsyncSessionLocal() 会立刻再抛 CancelledError，
+                # execution 永卡 running、账本为 0（复审 blocker）。
+                if run_task is not None and not run_task.done():
+                    run_task.cancel()
+                with anyio.CancelScope(shield=True):
+                    await finalize_stream_abort()
 
         return StreamingResponse(
             event_generator(),
@@ -323,52 +624,74 @@ async def execute_workflow(
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
-                "X-Accel-Buffering": "no"
-            }
+                "X-Accel-Buffering": "no",
+            },
         )
     # 非流式执行
+    engine: WorkflowEngine | None = None
     try:
         from app.schemas.workflow import WorkflowConfig as WConfig
+
         config = WConfig(**workflow.flow_data)
 
-        engine = WorkflowEngine(config, organization_id=effective_org_id)
+        engine = WorkflowEngine(config, organization_id=effective_org_id, user_id=current_user.id)
 
         execution.status = "running"
-        execution.started_at = datetime.now()
+        execution.started_at = utcnow()
         await db.commit()
 
         result = await engine.execute(input_data)
 
-        execution.status = "completed"
-        execution.completed_at = datetime.now()
+        # issue #301（批 A #5）：按引擎总体结果如实落执行记录——节点失败时
+        # status=failed + error_message（此前无条件 completed、error_message=null，
+        # 响应也恒为 success=true）。
+        result_ok = result.get("success") is not False
+        if result_ok:
+            execution.status = "completed"
+        else:
+            execution.status = "failed"
+            execution.error_message = result.get("error") or "工作流节点执行失败"
+        execution.completed_at = utcnow()
         execution.output_data = result
-        execution.node_results = [r.model_dump() for r in engine.get_node_results()]
+        # mode="json"：node_results 含 datetime（started_at/completed_at），python
+        # 模式的 datetime 对象写不进 JSON 列（StatementError: Object of type
+        # datetime is not JSON serializable）
+        execution.node_results = [r.model_dump(mode="json") for r in engine.get_node_results()]
         await db.commit()
 
         return {
-            "success": True,
+            "success": result_ok,
             "data": {
                 "execution_id": execution.id,
                 "status": execution.status,
                 "output": result,
-                "node_results": execution.node_results
-            }
+                "node_results": execution.node_results,
+            },
         }
 
     except Exception as e:
         execution.status = "failed"
         execution.error_message = str(e)
-        execution.completed_at = datetime.now()
+        execution.completed_at = utcnow()
         await db.commit()
 
         raise AppError(detail=str(e))
+    finally:
+        # 批次十四 B1：成功/失败出口都按真实 LLM 节点用量落账一次。
+        await _record_workflow_token_usage(
+            engine=engine,
+            db=db,
+            organization_id=effective_org_id,
+            user_id=current_user.id,
+            request=request,
+        )
 
 
 @router.get("/executions/{execution_id}", response_model=dict[str, Any])
 async def get_execution(
     execution_id: int,
     current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     """获取执行记录详情"""
     result = await db.execute(select(WorkflowExecution).where(WorkflowExecution.id == execution_id))
@@ -377,11 +700,22 @@ async def get_execution(
     if not execution:
         raise NotFoundError(detail="执行记录不存在")
 
-    # 权限校验：仅创建者本人或管理员/超管可查看执行记录（防止 IDOR 越权）
-    if not current_user.is_superuser and current_user.role != "admin":
-        workflow_result = await db.execute(select(Workflow).where(Workflow.id == execution.workflow_id))
+    # 权限校验（A2 租户边界）：非超管必须同时满足「工作流属于本组织」
+    # 与「组织管理员或创建者本人」，否则一律 404（不泄露跨组织记录的存在性）。
+    if not current_user.is_superuser:
+        org_id = await require_organization(current_user, db)
+        workflow_stmt = select(Workflow).where(Workflow.id == execution.workflow_id)
+        workflow_stmt = await _apply_workflow_scope(db, workflow_stmt, current_user, org_id)
+        workflow_result = await db.execute(workflow_stmt)
         workflow = workflow_result.scalar_one_or_none()
-        if not workflow or workflow.created_by != current_user.id:
+        if not workflow:
+            raise NotFoundError(detail="执行记录不存在")
+        # SQL 作用域之外再做一次显式属主校验（防御纵深）：非管理员不得查看
+        # 同组织他人工作流的执行记录。
+        if (
+            not await is_org_admin(db, current_user, org_id)
+            and workflow.created_by != current_user.id
+        ):
             raise NotFoundError(detail="执行记录不存在")
 
     return {
@@ -396,15 +730,14 @@ async def get_execution(
             "error_message": execution.error_message,
             "started_at": execution.started_at.isoformat() if execution.started_at else None,
             "completed_at": execution.completed_at.isoformat() if execution.completed_at else None,
-            "created_at": execution.created_at.isoformat()
-        }
+            "created_at": execution.created_at.isoformat(),
+        },
     }
 
 
 @router.get("/nodes/definitions", response_model=dict[str, Any])
 async def get_node_definitions(
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
 ):
     """获取节点定义列表"""
     result = await db.execute(select(NodeDefinition).where(NodeDefinition.is_active))
@@ -421,7 +754,7 @@ async def get_node_definitions(
                 default_config={"prompt": ""},
                 input_schema={},
                 output_schema={"text": "string"},
-                icon="EditOutlined"
+                icon="EditOutlined",
             ),
             NodeDefinition(
                 node_type="output",
@@ -431,7 +764,7 @@ async def get_node_definitions(
                 default_config={},
                 input_schema={"text": "string"},
                 output_schema={"output": "string"},
-                icon="ExportOutlined"
+                icon="ExportOutlined",
             ),
             NodeDefinition(
                 node_type="llm_openai",
@@ -441,17 +774,21 @@ async def get_node_definitions(
                 default_config={"model": "gpt-4o-mini", "temperature": 0.7, "systemPrompt": ""},
                 input_schema={"text": "string"},
                 output_schema={"content": "string"},
-                icon="RobotOutlined"
+                icon="RobotOutlined",
             ),
             NodeDefinition(
                 node_type="llm_deepseek",
                 name="DeepSeek",
                 category="llm",
                 description="使用 DeepSeek 模型进行文本生成",
-                default_config={"model": "deepseek-v4-flash", "temperature": 0.7, "systemPrompt": ""},
+                default_config={
+                    "model": "deepseek-v4-flash",
+                    "temperature": 0.7,
+                    "systemPrompt": "",
+                },
                 input_schema={"text": "string"},
                 output_schema={"content": "string"},
-                icon="RobotOutlined"
+                icon="RobotOutlined",
             ),
             NodeDefinition(
                 node_type="llm_qwen",
@@ -461,7 +798,7 @@ async def get_node_definitions(
                 default_config={"model": "qwen-plus", "temperature": 0.7, "systemPrompt": ""},
                 input_schema={"text": "string"},
                 output_schema={"content": "string"},
-                icon="RobotOutlined"
+                icon="RobotOutlined",
             ),
             NodeDefinition(
                 node_type="tool_search",
@@ -471,7 +808,7 @@ async def get_node_definitions(
                 default_config={"top_k": 5},
                 input_schema={"query": "string"},
                 output_schema={"context": "string", "sources": "array"},
-                icon="SearchOutlined"
+                icon="SearchOutlined",
             ),
             NodeDefinition(
                 node_type="tool_tts",
@@ -481,7 +818,7 @@ async def get_node_definitions(
                 default_config={"voice": "alloy"},
                 input_schema={"text": "string"},
                 output_schema={"audio_url": "string"},
-                icon="SoundOutlined"
+                icon="SoundOutlined",
             ),
             NodeDefinition(
                 node_type="condition",
@@ -491,7 +828,7 @@ async def get_node_definitions(
                 default_config={"condition": ""},
                 input_schema={"text": "string"},
                 output_schema={"result": "string"},
-                icon="BranchesOutlined"
+                icon="BranchesOutlined",
             ),
             NodeDefinition(
                 node_type="router",
@@ -501,7 +838,7 @@ async def get_node_definitions(
                 default_config={"routes": []},
                 input_schema={"text": "string"},
                 output_schema={"route_result": "string"},
-                icon="CompassOutlined"
+                icon="CompassOutlined",
             ),
             NodeDefinition(
                 node_type="memory",
@@ -511,7 +848,7 @@ async def get_node_definitions(
                 default_config={"memoryType": "short_term", "action": "store"},
                 input_schema={"text": "string"},
                 output_schema={"memory": "object"},
-                icon="DatabaseOutlined"
+                icon="DatabaseOutlined",
             ),
             NodeDefinition(
                 node_type="code",
@@ -521,7 +858,7 @@ async def get_node_definitions(
                 default_config={"language": "python", "code": ""},
                 input_schema={"input": "object"},
                 output_schema={"result": "any"},
-                icon="CodeOutlined"
+                icon="CodeOutlined",
             ),
             NodeDefinition(
                 node_type="api_call",
@@ -531,7 +868,7 @@ async def get_node_definitions(
                 default_config={"method": "GET", "url": "", "timeout": 30},
                 input_schema={"params": "object"},
                 output_schema={"response": "object"},
-                icon="CloudOutlined"
+                icon="CloudOutlined",
             ),
             NodeDefinition(
                 node_type="transform",
@@ -541,7 +878,7 @@ async def get_node_definitions(
                 default_config={"transformType": "json_extract", "jsonPath": "$"},
                 input_schema={"data": "any"},
                 output_schema={"result": "any"},
-                icon="FilterOutlined"
+                icon="FilterOutlined",
             ),
         ]
 
@@ -567,7 +904,8 @@ async def get_node_definitions(
                 "default_config": d.default_config,
                 "input_schema": d.input_schema,
                 "output_schema": d.output_schema,
-                "icon": d.icon
-            } for d in definitions
-        ]
+                "icon": d.icon,
+            }
+            for d in definitions
+        ],
     }

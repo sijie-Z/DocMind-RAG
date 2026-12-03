@@ -6,18 +6,29 @@ interface WebSocketSource {
 }
 
 interface WebSocketMessage {
-  type: 'message' | 'error' | 'connect' | 'disconnect' | 'notification'
+  // issue #289 G5：union 此前含 'notification'，但 chat WS（chat.py drain）
+  // 只发 chunk/message/error，通知走独立的 notificationSocket——幽灵联合成员。
+  // R2（#289 评审残余）：union 此前还漏了运行时实发的 'chunk'（dispatch 走
+  // string key、不受类型面约束）；本次补全，与 drain 实况对齐。
+  // B41：移除 title —— chat.py:520-545 三类载荷（chunk/message/error）均无该键，
+  // 旧声明与旧读点（useChatConnection）同为幽灵字段。
+  type: 'chunk' | 'message' | 'error' | 'connect' | 'disconnect'
   content?: string
+  // 与 SSE 同口径：后端 error 帧可带机器码（如 USER_LLM_REQUEST_FAILED），
+  // 前端据此本地化，不把中文诊断当成用户语言的提示。
+  code?: string
+  /** 后端结构化错误明细（如配额 429 的 used/quota/reset_at）。 */
+  detail?: Record<string, unknown>
   conversationId?: number | string
   messageId?: string
   sources?: WebSocketSource[]
-  title?: string
   fileIds?: string[]
   payload?: Record<string, unknown>
   is_cached?: boolean
 }
 
 import { getToken } from '@/utils/auth'
+import i18n from '@/locales'
 
 class WebSocketService {
   private ws: WebSocket | null = null
@@ -29,12 +40,12 @@ class WebSocketService {
   private connectionStatus: 'connecting' | 'connected' | 'disconnected' | 'error' = 'disconnected'
   private currentUserId: number = 0
   private manualDisconnect = false
+  private connectionSeq = 0
 
   private getWsBaseUrl(): string {
-    if (import.meta.env.DEV) {
-      // Route through Vite proxy (port 5173) so the proxy forwards to backend
-      return `ws://${window.location.hostname}:5173`
-    }
+    // 开发/生产同口径：跟随当前页面的 host（协议 + 主机 + 端口）。
+    // 开发态 Vite 的 '/ws' 代理（ws: true）负责转发到后端；旧实现把端口写死为
+    // 5173，切到 5174/5177 等开发端口（或多 worktree 并行）时 WS 永远连不上。
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     return `${protocol}//${window.location.host}`
   }
@@ -56,9 +67,10 @@ class WebSocketService {
       return
     }
 
-    // 安全修复：手动断开后禁止被遗留的重连定时器悄悄重连
-    if (this.manualDisconnect) return
-
+    // ISS-3：原「手动断开守卫」在函数顶部会误伤聊天页重新挂载时的显式
+    // connect()——复位行（下方 manualDisconnect = false）位于守卫之后、永不
+    // 可达 → 同一 SPA 会话内 WS 永久连不上。守卫改驻重连定时器回调内
+    // （见 attemptReconnect），只拦「遗留定时器悄悄重连」这条自动路径。
     if (this.ws && (this.connectionStatus === 'connected' || this.connectionStatus === 'connecting')) {
       return
     }
@@ -72,7 +84,7 @@ class WebSocketService {
     if (!rawToken) {
         // Connection failed: No token found in any storage
         this.connectionStatus = 'error'
-        this.emit('error', { type: 'error', content: '未找到登录凭证，请重新登录' })
+        this.emit('error', { type: 'error', content: (i18n.global.t as (k: string) => string)('errors.wsNoCredentials') })
         return
     }
 
@@ -84,24 +96,28 @@ class WebSocketService {
 
     try {
       this.manualDisconnect = false
-      this.ws = new WebSocket(wsUrl, [`auth.${cleanToken}`])
-      this.setupEventListeners()
+      const owner = ++this.connectionSeq
+      const socket = new WebSocket(wsUrl, [`auth.${cleanToken}`])
+      this.ws = socket
+      this.setupEventListeners(socket, owner)
     } catch {
       // Exception during connection setup
       this.handleConnectionError()
     }
   }
 
-  private setupEventListeners() {
-    if (!this.ws) return
+  private setupEventListeners(socket: WebSocket, owner: number) {
+    const ownsSocket = () => this.ws === socket && this.connectionSeq === owner
 
-    this.ws.onopen = () => {
+    socket.onopen = () => {
+      if (!ownsSocket()) return
       this.connectionStatus = 'connected'
       this.reconnectAttempts = 0
       this.emit('connect', { type: 'connect' })
     }
 
-    this.ws.onmessage = (event) => {
+    socket.onmessage = (event) => {
+      if (!ownsSocket()) return
       try {
         const data = JSON.parse(event.data) as WebSocketMessage
         this.handleMessage(data)
@@ -110,17 +126,20 @@ class WebSocketService {
       }
     }
 
-    this.ws.onclose = (_event) => {
+    socket.onclose = (_event) => {
+      if (!ownsSocket()) return
+      this.ws = null
       this.connectionStatus = 'disconnected'
       this.emit('disconnect', { type: 'disconnect' })
       if (!this.manualDisconnect) {
-        this.attemptReconnect()
+        this.attemptReconnect(owner)
       }
     }
 
-    this.ws.onerror = () => {
+    socket.onerror = () => {
+      if (!ownsSocket()) return
       this.connectionStatus = 'error'
-      this.emit('error', { type: 'error', content: 'WebSocket连接错误' })
+      this.emit('error', { type: 'error', content: (i18n.global.t as (k: string) => string)('errors.wsConnectFailed') })
     }
   }
 
@@ -179,7 +198,7 @@ class WebSocketService {
     return true
   }
 
-  private attemptReconnect() {
+  private attemptReconnect(owner: number) {
     if (this.reconnectAttempts >= this.maxReconnectAttempts) {
       return
     }
@@ -193,6 +212,9 @@ class WebSocketService {
 
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
+      // ISS-3：守卫自 connect() 顶部迁入此处——「手动断开后禁止被遗留的
+      // 重连定时器悄悄重连」只约束自动重连路径；显式 connect() 不再被拦。
+      if (this.manualDisconnect || this.connectionSeq !== owner) return
       if (this.currentUserId > 0) {
         this.connect(this.currentUserId)
       }
@@ -205,10 +227,12 @@ class WebSocketService {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
-    if (this.ws) {
+    this.connectionSeq += 1
+    const socket = this.ws
+    this.ws = null
+    if (socket) {
       this.manualDisconnect = true
-      this.ws.close()
-      this.ws = null
+      socket.close()
     }
     this.connectionStatus = 'disconnected'
     this.reconnectAttempts = 0

@@ -20,6 +20,7 @@ Plan format (JSON, extracted from LLM response):
 """
 
 import asyncio
+import copy
 import json
 import logging
 import re
@@ -27,13 +28,21 @@ import time
 import uuid
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 from openai import AsyncOpenAI
 
 from app.agent.config import AgentConfig
 from app.agent.events import AgentEvent
-from app.agent.registry import tool_registry
+from app.agent.registry import canonical_tool_name, tool_registry
+from app.agent.usage import record_llm_call_error, record_llm_usage
+from app.core.llm_failures import (
+    USER_LLM_REQUEST_FAILED_MESSAGE,
+    UserLLMRequestError,
+    is_provider_call_error,
+    is_user_llm_client,
+)
 from app.core.prometheus import AGENT_PLANNING_LATENCY, AGENT_PLANNING_TOTAL
 
 logger = logging.getLogger(__name__)
@@ -99,6 +108,7 @@ class PlanStep:
         retry_strategy    — "auto_retry" | "ask_user" | "skip" (failure behaviour)
         fallback_tool     — alternative tool if the primary tool_hint fails
     """
+
     id: str
     description: str
     dependencies: list[str] = field(default_factory=list)
@@ -110,14 +120,95 @@ class PlanStep:
 
     # ── v1 semantic-aware fields ──
     parallel_group: int | None = None  # same number = can parallelize
-    risk_level: str = "low"            # low | medium | high
-    retry_strategy: str = "auto_retry" # auto_retry | ask_user | skip
-    fallback_tool: str | None = None   # alternative tool
+    risk_level: str = "low"  # low | medium | high
+    retry_strategy: str = "auto_retry"  # auto_retry | ask_user | skip
+    fallback_tool: str | None = None  # alternative tool
+
+    # ── 阶段 1 结构化证据（legacy 缺省不写回旧 checkpoint）──
+    evidence: list[dict[str, Any]] = field(default_factory=list)
+    local_synthesis: dict[str, Any] | None = None
+    evidence_schema: str = "legacy"
+
+    # ── Checkpoint（issue #201 最小版）──
+
+    def to_checkpoint_dict(self) -> dict[str, Any]:
+        """快照形状（v1）：= _save_plan 的 payload + result/error_context/retry_count。
+
+        _save_plan 的 payload 缺这三项——对"步骤做没做完"这个问题它答不了，
+        因此 checkpoint 里存的是**全量**步骤状态（result 在 executor 侧已截 [:2000]）。
+        阶段 1 证据只在实际产生时做加法；legacy 步骤的键集保持原样。
+        """
+        payload = {
+            "id": self.id,
+            "description": self.description,
+            "dependencies": list(self.dependencies),
+            "tool_hint": self.tool_hint,
+            "status": self.status,
+            "result": self.result,
+            "error_context": self.error_context,
+            "retry_count": self.retry_count,
+            "parallel_group": self.parallel_group,
+            "risk_level": self.risk_level,
+            "retry_strategy": self.retry_strategy,
+            "fallback_tool": self.fallback_tool,
+            "fallback_chain": getattr(self, "fallback_chain", None),
+        }
+        if self.evidence_schema != "legacy" or self.evidence or self.local_synthesis is not None:
+            payload.update(
+                {
+                    "evidence_schema": self.evidence_schema,
+                    "evidence": copy.deepcopy(self.evidence),
+                    "local_synthesis": copy.deepcopy(self.local_synthesis),
+                }
+            )
+        return payload
+
+    @classmethod
+    def from_checkpoint_dict(cls, data: dict[str, Any]) -> "PlanStep":
+        has_evidence = any(
+            key in data for key in ("evidence_schema", "evidence", "local_synthesis")
+        )
+        raw_evidence = data.get("evidence") or []
+        if not isinstance(raw_evidence, list) or not all(
+            isinstance(item, dict) for item in raw_evidence
+        ):
+            raise ValueError("PlanStep.evidence 必须是对象列表")
+        local_synthesis = data.get("local_synthesis")
+        if local_synthesis is not None and not isinstance(local_synthesis, dict):
+            raise ValueError("PlanStep.local_synthesis 必须是对象")
+        evidence_schema = data.get("evidence_schema")
+        if evidence_schema is None:
+            evidence_schema = "docmind.step_evidence/v1" if has_evidence else "legacy"
+        if not isinstance(evidence_schema, str) or not evidence_schema:
+            raise ValueError("PlanStep.evidence_schema 必须是非空字符串")
+        step = cls(
+            id=data.get("id", ""),
+            description=data.get("description", ""),
+            dependencies=list(data.get("dependencies") or []),
+            tool_hint=data.get("tool_hint"),
+            status=data.get("status", "pending"),
+            result=data.get("result"),
+            error_context=data.get("error_context"),
+            retry_count=int(data.get("retry_count") or 0),
+            parallel_group=data.get("parallel_group"),
+            risk_level=data.get("risk_level", "low"),
+            retry_strategy=data.get("retry_strategy", "auto_retry"),
+            fallback_tool=data.get("fallback_tool"),
+            evidence=copy.deepcopy(raw_evidence),
+            local_synthesis=copy.deepcopy(local_synthesis),
+            evidence_schema=evidence_schema,
+        )
+        # fallback_chain 是 v2 字段（dataclass 未声明、executor 用 getattr 读）：
+        # 只在快照里出现过才回填，保持"没有该属性的步骤"与旧行为一致。
+        if data.get("fallback_chain") is not None:
+            step.fallback_chain = list(data["fallback_chain"])
+        return step
 
 
 @dataclass
 class Plan:
     """A structured execution plan."""
+
     id: str
     goal: str
     reasoning: str = ""
@@ -155,6 +246,36 @@ class Plan:
                 step.status = "skipped"
         return ready
 
+    # ── Checkpoint（issue #201 最小版）──
+
+    def to_checkpoint_dict(self) -> dict[str, Any]:
+        """快照形状（v1）：全量步骤状态 + 轮内计数（completed/failed）。"""
+        return {
+            "v": 1,
+            "id": self.id,
+            "goal": self.goal,
+            "reasoning": self.reasoning,
+            "steps": [s.to_checkpoint_dict() for s in self.steps],
+            "completed_steps": self.completed_steps,
+            "failed_steps": self.failed_steps,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_checkpoint_dict(cls, data: dict[str, Any]) -> "Plan":
+        import uuid as _uuid_mod
+
+        steps = [PlanStep.from_checkpoint_dict(s) for s in (data.get("steps") or [])]
+        return cls(
+            id=data.get("id") or _uuid_mod.uuid4().hex[:12],
+            goal=data.get("goal") or "",
+            reasoning=data.get("reasoning") or "",
+            steps=steps,
+            completed_steps=int(data.get("completed_steps") or 0),
+            failed_steps=int(data.get("failed_steps") or 0),
+            created_at=float(data.get("created_at") or time.time()),
+        )
+
 
 class Planner:
     """Generates structured execution plans from user queries."""
@@ -169,8 +290,15 @@ class Planner:
         history: list[dict[str, str]] | None = None,
         memory_context: str = "",
         ctx: Any = None,  # ExecutionContext (avoid circular import)
+        replan_feedback: str = "",
     ) -> AsyncGenerator[AgentEvent, Plan | None]:
         """Generate a plan, yielding thinking events as reasoning streams.
+
+        Args:
+            replan_feedback: 反思判定 replan 时携带的缺口/质量问题文本
+                （issue #106 §5a）。非空表示这是一次**重新规划**：规则模板
+                只会原样复用上一版计划、修不了缺口，因此跳过模板直接走 LLM
+                规划，并把反馈注入提示词。
 
         Yields: thinking events during plan generation
         Sends back: Plan object when complete (via generator return)
@@ -183,6 +311,7 @@ class Planner:
         span = None
         try:
             from app.agent.observability import get_langfuse
+
             lf = get_langfuse()
             if lf:
                 span = lf.span(name="planning", input={"query": query, "plan_id": plan_id})
@@ -196,23 +325,40 @@ class Planner:
         # Experiments 001-003 proved the LLM-based Planner will not decompose
         # tasks (avg_steps ≈ 1).  When structured planning is enabled, the
         # system classifies the query and builds a template plan directly.
-        structured_plan = self._try_structured_planning(plan_id, query)
+        # 重新规划时跳过模板：同一 query 分类出的模板与上一版完全相同，
+        # 复制一份一模一样的计划无法回应反思指出的缺口。
+        structured_plan = None if replan_feedback else self._try_structured_planning(plan_id, query)
         if structured_plan:
             self._validate_dag(structured_plan)
-            yield AgentEvent(type="plan_start", plan_id=plan_id, content="分析任务类型，制定执行计划...")
+            yield AgentEvent(
+                type="plan_start", plan_id=plan_id, content="分析任务类型，制定执行计划..."
+            )
             for step in structured_plan.steps:
-                yield AgentEvent(type="plan_step", plan_id=plan_id, plan_step_id=step.id,
-                                 content=step.description, dependencies=step.dependencies,
-                                 tool_hint=step.tool_hint or "", plan_progress=0.0,
-                                 parallel_group=step.parallel_group,
-                                 risk_level=step.risk_level,
-                                 retry_strategy=step.retry_strategy,
-                                 fallback_tool=step.fallback_tool)
+                yield AgentEvent(
+                    type="plan_step",
+                    plan_id=plan_id,
+                    plan_step_id=step.id,
+                    content=step.description,
+                    dependencies=step.dependencies,
+                    tool_hint=step.tool_hint or "",
+                    plan_progress=0.0,
+                    parallel_group=step.parallel_group,
+                    risk_level=step.risk_level,
+                    retry_strategy=step.retry_strategy,
+                    fallback_tool=step.fallback_tool,
+                )
                 await asyncio.sleep(0.005)
-            yield AgentEvent(type="plan_complete", plan_id=plan_id, plan_goal=structured_plan.goal,
-                             content=f"计划已生成: {structured_plan.total_steps} 个步骤", plan_progress=0.0)
+            yield AgentEvent(
+                type="plan_complete",
+                plan_id=plan_id,
+                plan_goal=structured_plan.goal,
+                content=f"计划已生成: {structured_plan.total_steps} 个步骤",
+                plan_progress=0.0,
+            )
             if ctx:
-                ctx.record_decision("plan", "structured", f"Generated {len(structured_plan.steps)} steps")
+                ctx.record_decision(
+                    "plan", "structured", f"Generated {len(structured_plan.steps)} steps"
+                )
             AGENT_PLANNING_LATENCY.observe(time.time() - planning_start)
             return
 
@@ -220,7 +366,9 @@ class Planner:
         mode = getattr(self.config, "planning_mode", "normal")
         if mode == "coarse":
             max_steps = 1
-            granularity_instruction = "\n\n**重要**: 请一步完成，不要拆分步骤。直接将用户需求作为一个步骤输出。"
+            granularity_instruction = (
+                "\n\n**重要**: 请一步完成，不要拆分步骤。直接将用户需求作为一个步骤输出。"
+            )
         elif mode == "fine":
             max_steps = 12
             granularity_instruction = (
@@ -245,12 +393,27 @@ class Planner:
         if self.config.enable_experience:
             try:
                 from app.agent.experience import get_experience_store
-                store = get_experience_store()
+
+                # ctx 由 PERAgentLoop 创建，携带服务端组织上下文
+                planner_org_id = getattr(ctx, "organization_id", None)
+                store = get_experience_store(planner_org_id)
                 exp_context = await store.format_for_planner(query, top_k=3)
                 if exp_context:
                     system_prompt += f"\n\n{exp_context}"
             except Exception:
                 pass
+
+        # ── Re-planning feedback (issue #106 §5a) ──
+        # 反思判定 replan 时注入：上一版计划哪里不行、缺什么。让 LLM 据此
+        # 修正计划，而不是重复上一版。
+        if replan_feedback:
+            system_prompt += (
+                "\n\n## 反思反馈（重新规划的依据）\n"
+                "上一轮执行被反思判定为 **计划需要重新制定**，反馈如下：\n"
+                f"{replan_feedback}\n"
+                "\n请针对以上反馈重新制定计划：补齐缺失的信息、更换无效的工具、"
+                "调整步骤拆分。用户目标没有变化；不要原样重复上一版计划。"
+            )
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
@@ -272,6 +435,9 @@ class Planner:
 
         try:
             # Real streaming: tokens flow to frontend as they arrive from the LLM
+            # issue #510：墙钟从发起请求计到流读完（第一次 token 前的等待也计入）。
+            llm_started = time.perf_counter()
+            llm_recorded = False
             stream = await self.client.chat.completions.create(
                 model=self.config.get_deep_model(),
                 messages=messages,
@@ -279,12 +445,25 @@ class Planner:
                 max_tokens=self.config.plan_max_tokens,
                 timeout=30.0,
                 stream=True,
+                # 流式调用默认不带 usage，显式索取（issue #202；DeepSeek 支持）。
+                # 可移植性注（#239 minor-4）：仅 DeepSeek / OpenAI 兼容端点实测；
+                # 目标服务不支持该参数时可能报错或被忽略——被忽略时流式用量将静默
+                # 计 0（服务端行为，非本调用点问题）。
+                stream_options={"include_usage": True},
             )
 
             full_content = ""
+            stream_usage = None  # 最后一个 chunk 携带（include_usage）
+            # 流式 chunk 携带的 model（issue #269 附带项：此前包装只带 usage，
+            # 不带 model → agent_tokens_total 的 model 标签恒为 "unknown"）
+            stream_model = None
             fence_start = -1  # index of opening "```" in full_content, -1 = not found
 
             async for chunk in stream:
+                if isinstance(getattr(chunk, "model", None), str) and chunk.model:
+                    stream_model = chunk.model
+                if getattr(chunk, "usage", None):
+                    stream_usage = chunk.usage
                 delta = chunk.choices[0].delta if chunk.choices else None
                 if not delta or not delta.content:
                     continue
@@ -310,6 +489,16 @@ class Planner:
                             plan_id=plan_id,
                         )
 
+            # 用量记账（issue #202）：流式 usage 统一走单一入口；
+            # issue #510：同入口写调用级 JSONL（延迟 + 提示词摘要，不落正文）。
+            record_llm_usage(
+                SimpleNamespace(usage=stream_usage, model=stream_model),
+                ctx,
+                latency_ms=(time.perf_counter() - llm_started) * 1000,
+                messages=messages,
+            )
+            llm_recorded = True
+
             # Parse the complete response
             plan_json = self._extract_json(full_content)
             plan = self._parse_plan(plan_id, plan_json)
@@ -332,7 +521,9 @@ class Planner:
             self._validate_dag(plan)
 
             if ctx:
-                ctx.record_decision("plan", "complete", f"Generated plan with {len(plan.steps)} steps")
+                ctx.record_decision(
+                    "plan", "complete", f"Generated plan with {len(plan.steps)} steps"
+                )
 
             # Yield plan steps
             for step in plan.steps:
@@ -372,7 +563,21 @@ class Planner:
             return
 
         except Exception as e:
+            if is_user_llm_client(self.client) and is_provider_call_error(e):
+                # 个人模型端点失败：不降级为「单步计划」继续执行（后续调用只会
+                # 同样失败），上抛由 service 发带码 error 事件并终止本次运行。
+                raise UserLLMRequestError(USER_LLM_REQUEST_FAILED_MESSAGE) from e
             logger.error(f"Planning failed: {e}", exc_info=True)
+            # issue #510：失败调用同样留一行（error 字段，无 usage）；已成功
+            # 记账后的下游解析/落盘异常不重复记（避免成功调用被记成失败）。
+            if not llm_recorded:
+                record_llm_call_error(
+                    ctx,
+                    model=self.config.get_deep_model(),
+                    error=e,
+                    latency_ms=(time.perf_counter() - llm_started) * 1000,
+                    messages=messages,
+                )
             if span:
                 span.end(output=f"error: {e}", level="ERROR")
             # Fallback: single-step plan on error
@@ -403,21 +608,77 @@ class Planner:
     # A query is classified into the first matching type.
 
     # Comparison: must have BOTH a comparison word AND multi-entity indicator
-    _CMP_WORDS = ["对比", "比较", "compare", "vs", "versus", "差异", "区别",
-                   "不同之处", "异同", "孰优"]
-    _CMP_ENTITIES = ["和", "与", "、", "两家", "三家", "多个", "分别",
-                      "双方", "各方"]
+    _CMP_WORDS = [
+        "对比",
+        "比较",
+        "compare",
+        "vs",
+        "versus",
+        "差异",
+        "区别",
+        "不同之处",
+        "异同",
+        "孰优",
+    ]
+    _CMP_ENTITIES = ["和", "与", "、", "两家", "三家", "多个", "分别", "双方", "各方"]
 
     # Analysis: typically uses a named framework
-    _ANALYSIS_WORDS = ["swot", "pest", "杜邦", "框架分析", "财务健康",
-                        "健康评估", "风险评估", "合同风险"]
+    _ANALYSIS_WORDS = [
+        "swot",
+        "pest",
+        "杜邦",
+        "框架分析",
+        "财务健康",
+        "健康评估",
+        "风险评估",
+        "合同风险",
+    ]
 
     # Research: broader — tasks that need gather → extract → synthesize
-    _RESEARCH_WORDS = ["总结", "综述", "概述", "概括", "归纳", "研究", "调研",
-                        "趋势", "发展", "行业", "市场", "报告", "分析报告",
-                        "预测", "前景", "竞争格局", "市场份额",
-                        "政策", "变化", "影响", "融资", "新闻",
-                        "消费者", "规模", "竞争"]
+    _RESEARCH_WORDS = [
+        "总结",
+        "综述",
+        "概述",
+        "概括",
+        "归纳",
+        "研究",
+        "调研",
+        "趋势",
+        "发展",
+        "行业",
+        "市场",
+        "报告",
+        "分析报告",
+        "预测",
+        "前景",
+        "竞争格局",
+        "市场份额",
+        "政策",
+        "变化",
+        "影响",
+        "融资",
+        "新闻",
+        "消费者",
+        "规模",
+        "竞争",
+    ]
+
+    # ── Template: knowledge ───────────────────────────────────────────
+    #  知识库类问句必须绑定「检索」或「清单」工具，禁止凭 LLM 直接作答：
+    #  否则用户问「知识库里有哪些文档」时，Agent 会不查就编（零工具调用的静默假成功）。
+    _KNOWLEDGE_WORDS = [
+        "知识库",
+        "文档",
+        "合同",
+        "条款",
+        "资料",
+        "上传",
+        "knowledge base",
+        "document",
+        "contract",
+    ]
+    #  问「有哪些 / 列出」时走清单工具，其余走检索工具
+    _KNOWLEDGE_LIST_HINTS = ["哪些", "列出", "清单", "列表", "有什么", "list", "which"]
 
     def _classify_task_type(self, query: str) -> str | None:
         """Classify query into known task types for template-based planning.
@@ -445,6 +706,11 @@ class Planner:
         if any(kw in q for kw in self._RESEARCH_WORDS):
             return "research"
 
+        # 4. Knowledge — 知识库/文档类问句（必须绑定工具，不允许直接作答）
+        #    放在 research 之后：带「总结/综述」的问句仍走既有 research 模板，行为不变。
+        if any(kw in q for kw in self._KNOWLEDGE_WORDS):
+            return "knowledge"
+
         return None
 
     def _try_structured_planning(self, plan_id: str, query: str) -> Plan | None:
@@ -460,7 +726,50 @@ class Planner:
             return self._build_analysis_plan(plan_id, query)
         if task_type == "research":
             return self._build_research_plan(plan_id, query)
+        if task_type == "knowledge":
+            return self._build_knowledge_plan(plan_id, query)
         return None
+
+    # ── Template: knowledge ───────────────────────────────────────────
+    #  s1 检索/清单（必绑工具）  →  s2 基于结果作答
+    #  关键：s1 一定带 tool_hint。以前这类问句落到 LLM 规划器时 tool_hint 为空，
+    #  执行器无工具可调，直接由 LLM 凭上下文作答 —— 有文档也等于没查。
+
+    def _build_knowledge_plan(self, plan_id: str, query: str) -> Plan:
+        """Template: 知识库问句 → 先查（清单或检索）→ 再作答。"""
+        q = query.lower()
+        is_list = any(kw in q for kw in self._KNOWLEDGE_LIST_HINTS)
+        first_tool = "list_documents" if is_list else "search_knowledge_base"
+        first_desc = (
+            f"列出知识库中的文档清单: {query[:50]}"
+            if is_list
+            else f"在知识库中检索相关内容: {query[:50]}"
+        )
+        steps = [
+            PlanStep(
+                id="s1",
+                description=first_desc,
+                dependencies=[],
+                tool_hint=first_tool,
+                parallel_group=1,
+                risk_level="low",
+                retry_strategy="auto_retry",
+            ),
+            PlanStep(
+                id="s2",
+                description=f"基于检索结果作答；若结果为空则如实说明未检索到: {query[:50]}",
+                dependencies=["s1"],
+                tool_hint=None,
+                risk_level="low",
+                retry_strategy="auto_retry",
+            ),
+        ]
+        return Plan(
+            id=plan_id,
+            goal=query,
+            reasoning=f"knowledge 模板：{'清单' if is_list else '检索'}后作答",
+            steps=steps,
+        )
 
     # ── Template: comparison ──────────────────────────────────────────
     #  Research Entity A (parallel)    \
@@ -471,12 +780,30 @@ class Planner:
     def _build_comparison_plan(self, plan_id: str, query: str) -> Plan:
         """Template: parallel entity research → compare → synthesize."""
         import re as _re
+
         # Extract named entities: split by 和/与/、, then strip known prefixes
-        parts = _re.split(r'\s*(?:和|与|、|vs\.?|versus)\s*', query)
-        strip_words = (self._CMP_WORDS + self._CMP_ENTITIES
-                       + ["搜索", "找", "查", "search", "find", "分析",
-                          "两份", "三份", "两家", "三家", "同行业",
-                          "的", "财务表现", "相关信息", "信息"])
+        parts = _re.split(r"\s*(?:和|与|、|vs\.?|versus)\s*", query)
+        strip_words = (
+            self._CMP_WORDS
+            + self._CMP_ENTITIES
+            + [
+                "搜索",
+                "找",
+                "查",
+                "search",
+                "find",
+                "分析",
+                "两份",
+                "三份",
+                "两家",
+                "三家",
+                "同行业",
+                "的",
+                "财务表现",
+                "相关信息",
+                "信息",
+            ]
+        )
         entities = []
         for p in parts:
             p = p.strip()
@@ -486,9 +813,9 @@ class Planner:
             for kw in strip_words:
                 kw_lower = kw.lower()
                 while p.lower().startswith(kw_lower):
-                    p = p[len(kw):].strip()
+                    p = p[len(kw) :].strip()
                 while p.lower().endswith(kw_lower):
-                    p = p[:-len(kw)].strip()
+                    p = p[: -len(kw)].strip()
             if p and len(p) >= 2 and p not in entities:  # min 2 chars to be a valid entity
                 entities.append(p)
         # Remove duplicates while preserving order
@@ -516,29 +843,37 @@ class Planner:
 
         steps: list[PlanStep] = []
         for i, entity in enumerate(entities):
-            steps.append(PlanStep(
-                id=f"s{i + 1}",
-                description=f"研究{entity}的相关信息，提取关键指标",
-                dependencies=[],
-                tool_hint="search_knowledge_base",
-                parallel_group=1,
-                risk_level="low", retry_strategy="auto_retry",
-            ))
+            steps.append(
+                PlanStep(
+                    id=f"s{i + 1}",
+                    description=f"研究{entity}的相关信息，提取关键指标",
+                    dependencies=[],
+                    tool_hint="search_knowledge_base",
+                    parallel_group=1,
+                    risk_level="low",
+                    retry_strategy="auto_retry",
+                )
+            )
 
         # Compare step
         all_search = [s.id for s in steps]
-        steps.append(PlanStep(
-            id=f"s{len(entities) + 1}",
-            description=f"对比各实体的关键信息，找出差异和共性: {query[:50]}",
-            dependencies=all_search,
-            tool_hint="cross_document_analysis",
-            risk_level="low", retry_strategy="auto_retry",
-        ))
+        steps.append(
+            PlanStep(
+                id=f"s{len(entities) + 1}",
+                description=f"对比各实体的关键信息，找出差异和共性: {query[:50]}",
+                dependencies=all_search,
+                tool_hint="cross_document_analysis",
+                risk_level="low",
+                retry_strategy="auto_retry",
+            )
+        )
 
         return Plan(
-            id=plan_id, goal=query[:80],
+            id=plan_id,
+            goal=query[:80],
             reasoning=f"对比任务: {len(entities)} 个实体并行搜索 → 综合对比",
-            steps=steps)
+            steps=steps,
+        )
 
     # ── Template: analysis ────────────────────────────────────────────
     #  Collect Data (parallel) → Apply Framework → Generate Conclusions
@@ -556,27 +891,38 @@ class Planner:
             framework_name = "杜邦"
 
         steps = [
-            PlanStep(id="s1",
-                     description=f"搜索相关信息: {query[:50]}",
-                     dependencies=[],
-                     tool_hint="search_knowledge_base",
-                     parallel_group=1,
-                     risk_level="low", retry_strategy="auto_retry"),
-            PlanStep(id="s2",
-                     description=f"用{framework_name}框架进行分析: {query[:50]}",
-                     dependencies=["s1"],
-                     tool_hint="extract_insights",
-                     risk_level="low", retry_strategy="auto_retry"),
-            PlanStep(id="s3",
-                     description=f"生成{framework_name}分析结论: {query[:50]}",
-                     dependencies=["s2"],
-                     tool_hint="generate_report",
-                     risk_level="low", retry_strategy="auto_retry"),
+            PlanStep(
+                id="s1",
+                description=f"搜索相关信息: {query[:50]}",
+                dependencies=[],
+                tool_hint="search_knowledge_base",
+                parallel_group=1,
+                risk_level="low",
+                retry_strategy="auto_retry",
+            ),
+            PlanStep(
+                id="s2",
+                description=f"用{framework_name}框架进行分析: {query[:50]}",
+                dependencies=["s1"],
+                tool_hint="extract_insights",
+                risk_level="low",
+                retry_strategy="auto_retry",
+            ),
+            PlanStep(
+                id="s3",
+                description=f"生成{framework_name}分析结论: {query[:50]}",
+                dependencies=["s2"],
+                tool_hint="generate_report",
+                risk_level="low",
+                retry_strategy="auto_retry",
+            ),
         ]
         return Plan(
-            id=plan_id, goal=query[:80],
+            id=plan_id,
+            goal=query[:80],
             reasoning=f"分析任务: 搜索 → {framework_name}分析 → 生成结论",
-            steps=steps)
+            steps=steps,
+        )
 
     # ── Template: research ────────────────────────────────────────────
     #  Gather Sources → Extract Facts → Synthesize
@@ -585,41 +931,53 @@ class Planner:
     def _build_research_plan(self, plan_id: str, query: str) -> Plan:
         """Template: gather sources → extract → synthesize."""
         steps = [
-            PlanStep(id="s1",
-                     description=f"搜集相关资料: {query[:50]}",
-                     dependencies=[],
-                     tool_hint="search_knowledge_base",
-                     parallel_group=1,
-                     risk_level="low", retry_strategy="auto_retry"),
-            PlanStep(id="s2",
-                     description=f"提取关键事实和数据: {query[:50]}",
-                     dependencies=["s1"],
-                     tool_hint="extract_insights",
-                     risk_level="low", retry_strategy="auto_retry"),
-            PlanStep(id="s3",
-                     description=f"综合归纳研究结果: {query[:50]}",
-                     dependencies=["s2"],
-                     tool_hint="summarize_document",
-                     risk_level="low", retry_strategy="auto_retry"),
+            PlanStep(
+                id="s1",
+                description=f"搜集相关资料: {query[:50]}",
+                dependencies=[],
+                tool_hint="search_knowledge_base",
+                parallel_group=1,
+                risk_level="low",
+                retry_strategy="auto_retry",
+            ),
+            PlanStep(
+                id="s2",
+                description=f"提取关键事实和数据: {query[:50]}",
+                dependencies=["s1"],
+                tool_hint="extract_insights",
+                risk_level="low",
+                retry_strategy="auto_retry",
+            ),
+            PlanStep(
+                id="s3",
+                description=f"综合归纳研究结果（使用 extract_insights 的 mode=summary 生成摘要）: {query[:50]}",
+                dependencies=["s2"],
+                tool_hint="extract_insights",
+                risk_level="low",
+                retry_strategy="auto_retry",
+            ),
         ]
 
         # For queries that explicitly mention "对比趋势" or "变化",
         # add a trend-analysis step between extract and synthesize
         if any(kw in query.lower() for kw in ["趋势", "变化", "对比", "多年", "三年"]):
-            steps.insert(2, PlanStep(
-                id="s2b",
-                description=f"分析跨期趋势和变化: {query[:50]}",
-                dependencies=["s2"],
-                tool_hint="cross_document_analysis",
-                risk_level="low", retry_strategy="auto_retry",
-            ))
+            steps.insert(
+                2,
+                PlanStep(
+                    id="s2b",
+                    description=f"分析跨期趋势和变化: {query[:50]}",
+                    dependencies=["s2"],
+                    tool_hint="cross_document_analysis",
+                    risk_level="low",
+                    retry_strategy="auto_retry",
+                ),
+            )
             # Re-wire dependency: trend → synthesize
             steps[-1].dependencies = ["s2b"]
 
         return Plan(
-            id=plan_id, goal=query[:80],
-            reasoning="研究任务: 搜集 → 提取 → 归纳",
-            steps=steps)
+            id=plan_id, goal=query[:80], reasoning="研究任务: 搜集 → 提取 → 归纳", steps=steps
+        )
 
     def _build_tools_description(self) -> str:
         """Build a semantic-aware tool list for the planning prompt.
@@ -628,19 +986,15 @@ class Planner:
         capabilities so the planner can make informed decisions about
         parallelization, retry strategy, and risk level.
         """
-        tools = tool_registry.list_tools(self.config.tool_tags)
+        tools = tool_registry.list_active_tools(self.config)
         if not tools:
-            return "(无可用工具)"
-
-        # Filter disabled tools
-        active = [t for t in tools if t.name not in (self.config.disabled_tools or [])]
-        if not active:
             return "(无可用工具)"
 
         # Group by category
         from collections import defaultdict
+
         groups: dict[str, list] = defaultdict(list)
-        for t in active:
+        for t in tools:
             cat = t.category or "general"
             groups[cat].append(t)
 
@@ -670,7 +1024,7 @@ class Planner:
     def _extract_json(self, text: str) -> dict[str, Any]:
         """Extract JSON from LLM response, handling markdown code fences."""
         # Try to find JSON inside ```json ... ``` blocks
-        json_match = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', text)
+        json_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text)
         if json_match:
             try:
                 return json.loads(json_match.group(1))
@@ -685,7 +1039,7 @@ class Planner:
 
         # Try to find { ... } spanning multiple lines
         try:
-            brace_match = re.search(r'\{[\s\S]*\}', text)
+            brace_match = re.search(r"\{[\s\S]*\}", text)
             if brace_match:
                 return json.loads(brace_match.group(0))
         except json.JSONDecodeError:
@@ -732,17 +1086,23 @@ class Planner:
             if retry not in ("auto_retry", "ask_user", "skip"):
                 retry = "auto_retry"
 
-            steps.append(PlanStep(
-                id=sid,
-                description=s.get("description", f"步骤 {i + 1}"),
-                dependencies=s.get("dependencies", []) or [],
-                tool_hint=s.get("tool_hint") or None,
-                # v1 semantic-aware fields
-                parallel_group=s.get("parallel_group"),
-                risk_level=risk,
-                retry_strategy=retry,
-                fallback_tool=s.get("fallback_tool") or None,
-            ))
+            steps.append(
+                PlanStep(
+                    id=sid,
+                    description=s.get("description", f"步骤 {i + 1}"),
+                    dependencies=s.get("dependencies", []) or [],
+                    # issue #509：模型可能仍输出旧工具名（vector_search 等）——
+                    # 计划阶段先 canonicalize，执行器拿到的是规范名。
+                    tool_hint=(
+                        canonical_tool_name(s.get("tool_hint")) if s.get("tool_hint") else None
+                    ),
+                    # v1 semantic-aware fields
+                    parallel_group=s.get("parallel_group"),
+                    risk_level=risk,
+                    retry_strategy=retry,
+                    fallback_tool=s.get("fallback_tool") or None,
+                )
+            )
 
         return Plan(
             id=plan_id,
@@ -787,6 +1147,7 @@ class Planner:
         """Persist plan to Redis for session recovery."""
         try:
             from app.core.redis import redis_client
+
             if not redis_client:
                 return
             key = f"agent:plan:{plan.id}"
@@ -821,6 +1182,7 @@ class Planner:
         """Load a plan from Redis."""
         try:
             from app.core.redis import redis_client
+
             if not redis_client:
                 return None
             key = f"agent:plan:{plan_id}"

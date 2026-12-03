@@ -1,15 +1,18 @@
 """
 文档解析服务 - 支持PDF、Word、Excel、TXT等多种格式
 """
+
 import asyncio
 import contextlib
 import logging
 import os
+import re
+import shutil
+import tempfile
 import uuid
 import zipfile
-from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import docx2txt
 import pandas as pd
@@ -22,9 +25,102 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
+from app.core.time_utils import utcnow
 from app.models.document import Document, DocumentChunk, DocumentStatus
+from app.rag.source_provenance import LEGACY_UNVERIFIED, PARSER_ORIGINAL
 
 logger = logging.getLogger(__name__)
+
+# ── 受限解析档位（竞品对标 P0：DeepDoc / Docling force_ocr + accurate table）──
+# 只允许三种值；默认 auto 与旧行为逐字一致。不新增依赖：OCR 复用 rapidocr，
+# 精细表格只用 pdfplumber 自带的 table_settings。
+ParseProfile = Literal["auto", "ocr", "table_accurate"]
+PARSE_PROFILES: tuple[str, ...] = ("auto", "ocr", "table_accurate")
+
+_TABLE_ACCURATE_SETTINGS: dict[str, Any] = {
+    "vertical_strategy": "lines",
+    "horizontal_strategy": "lines",
+    "intersection_tolerance": 3,
+    "snap_tolerance": 3,
+    "join_tolerance": 3,
+    "edge_min_length": 3,
+}
+
+# ── PPTX 文本抽取（python-pptx；只取文本框/表格，图片与媒体跳过）────────
+# 有界：group shape 递归深度、metadata 中的逐页明细、跳过计数器全部有上限，
+# 恶意/异常文件不能通过这些维度把内存或栈打爆。
+_PPTX_MAX_GROUP_DEPTH = 5
+_PPTX_MAX_SLIDES_IN_METADATA = 200
+_PPTX_MAX_SKIP_COUNTER = 9999
+_PPTX_MAX_ERROR_CHARS = 300
+
+# 按解码顺序（shape tree）拼接同一页内的多个文本块；页与页之间空行分隔。
+_PPTX_SLIDE_HEADER = "【幻灯片 {number}】"
+
+
+def normalize_parse_profile(value: Any) -> ParseProfile:
+    """把上传入口的可选档位收敛为受限枚举；非法值显式拒绝（不静默跑错档）。
+
+    None / 空白串一律 auto，保证旧调用方不传参时行为完全不变；其它类型（如
+    FastAPI 直接函数调用时的 Form 描述对象）也按未指定处理，避免测试替身被
+    误判为非法值。
+    """
+    if value is None:
+        return "auto"
+    if not isinstance(value, str):
+        return "auto"
+    profile = value.strip().lower()
+    if not profile:
+        return "auto"
+    if profile not in PARSE_PROFILES:
+        raise ValueError(f"非法解析档位: {value!r}；允许值为 {', '.join(PARSE_PROFILES)}")
+    return profile  # type: ignore[return-value]
+
+
+# ── 图片 OCR（位图 → 文本 → 现有 chunk/嵌入/索引管道）────────────────
+# 引擎：rapidocr-onnxruntime（onnxruntime 纯 CPU 推理、零系统依赖，
+# 不需要 tesseract 等外部二进制）。惰性单例：模型只在首次遇到图片时
+# 加载一次，不拖慢其它格式解析与进程启动。
+_OCR_MAX_IMAGE_SIDE = 2000
+"""OCR 前降采样的最长边上限（像素）。
+
+为什么是 2000：引擎检测模型的最优输入短边约 736px，2000px 长边已远超
+其有效分辨率；更大的图只是内存与耗时的黑洞（单张超大扫描件解码可达
+百 MB 级）。该值与引擎内置 max_side_len=2000 对齐，避免二次缩放。
+"""
+
+_ocr_engine = None
+
+
+def _get_ocr_engine():
+    """惰性单例获取 RapidOCR 引擎（首次调用加载模型）。"""
+    global _ocr_engine
+    if _ocr_engine is None:
+        from rapidocr_onnxruntime import RapidOCR
+
+        _ocr_engine = RapidOCR()
+    return _ocr_engine
+
+
+def _ocr_engine_version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("rapidocr-onnxruntime")
+    except Exception:  # 包元数据缺失不影响解析主流程
+        return "unknown"
+
+
+_CJK_CHAR = re.compile(
+    r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]"
+)
+
+
+def _join_ocr_segments(left: str, right: str) -> str:
+    """拼接同一文本行的两段：中文之间直接接、其余用空格分隔。"""
+    if left and right and _CJK_CHAR.search(left[-1]) and _CJK_CHAR.search(right[0]):
+        return left + right
+    return f"{left} {right}"
 
 
 class DocumentParser:
@@ -32,26 +128,43 @@ class DocumentParser:
 
     def __init__(self):
         self.supported_extensions = {
-            '.pdf': self._parse_pdf,
-            '.docx': self._parse_docx,
-            '.xlsx': self._parse_excel,
-            '.xls': self._parse_excel,
-            '.txt': self._parse_txt,
-            '.md': self._parse_txt,
-            '.csv': self._parse_txt,
+            ".pdf": self._parse_pdf,
+            ".docx": self._parse_docx,
+            ".xlsx": self._parse_excel,
+            ".pptx": self._parse_pptx,
+            ".txt": self._parse_txt,
+            ".md": self._parse_txt,
+            ".csv": self._parse_txt,
+            ".html": self._parse_html,
+            ".htm": self._parse_html,
+            # 位图走 OCR（rapidocr-onnxruntime）；GIF 仅识别首帧（动图逐帧
+            # 不在当前范围，帧数在元数据留痕 ocr_gif_frames_total）
+            ".png": self._parse_image,
+            ".jpg": self._parse_image,
+            ".jpeg": self._parse_image,
+            ".webp": self._parse_image,
+            ".bmp": self._parse_image,
+            ".gif": self._parse_image,
         }
 
-    async def parse_document(self, file_path: str, organization_id: str) -> dict[str, Any]:
+    async def parse_document(
+        self,
+        file_path: str,
+        organization_id: str,
+        parse_profile: str | None = None,
+    ) -> dict[str, Any]:
         """
         解析文档
-        
+
         Args:
             file_path: 文件路径 (可以是本地路径，也可以是 MinIO 对象名称或 URL)
             organization_id: 组织ID
-            
+            parse_profile: 可选档位（auto/ocr/table_accurate），默认 auto=旧行为
+
         Returns:
             解析结果，包含内容 and 元数据
         """
+        profile = normalize_parse_profile(parse_profile)
         import tempfile
 
         from app.core.minio_client import minio_client
@@ -59,12 +172,17 @@ class DocumentParser:
         temp_file_path = None
         try:
             # 1. 判断并获取文件本地路径
-            if file_path.startswith('http://') or file_path.startswith('https://') or '/' in file_path:
+            if (
+                file_path.startswith("http://")
+                or file_path.startswith("https://")
+                or "/" in file_path
+            ):
                 # 可能是 URL 或 MinIO 路径，需要先下载到本地临时文件
                 logger.info(f"正在从存储下载文件以供解析: {file_path}")
 
                 # 统一提取对象名（兼容对象名与历史 URL 两种存储格式）
                 from app.core.minio_client import normalize_object_name
+
                 object_name = normalize_object_name(file_path)
 
                 # 创建临时文件
@@ -74,7 +192,12 @@ class DocumentParser:
 
                 # 下载文件
                 try:
-                    await asyncio.to_thread(minio_client.fget_object, settings.MINIO_BUCKET_NAME, object_name, temp_file_path)
+                    await asyncio.to_thread(
+                        minio_client.fget_object,
+                        settings.MINIO_BUCKET_NAME,
+                        object_name,
+                        temp_file_path,
+                    )
                     current_file_path = temp_file_path
                 except Exception as e:
                     logger.error(f"从 MinIO 下载文件失败: {str(e)}")
@@ -94,15 +217,20 @@ class DocumentParser:
             if extension not in self.supported_extensions:
                 raise ValueError(f"不支持的文件格式: {extension}")
 
-            # 调用对应的解析方法
+            # 调用对应的解析方法；只有 PDF 有档位差异（其它格式本来就是
+            # 固定策略，OCR 位图永远走 OCR），避免给所有 handler 加无用形参。
             parse_method = self.supported_extensions[extension]
-            result = await parse_method(current_file_path)
+            if extension == ".pdf" and profile != "auto":
+                result = await self._parse_pdf(current_file_path, profile)
+            else:
+                result = await parse_method(current_file_path)
 
             # 添加通用元数据
             result["file_name"] = path.name
             result["file_size"] = path.stat().st_size
             result["file_extension"] = extension
             result["organization_id"] = organization_id
+            self._stamp_parse_profile(result, profile)
 
             logger.info(f"文档解析成功: {file_path}")
             return result
@@ -116,8 +244,47 @@ class DocumentParser:
                 with contextlib.suppress(OSError):
                     os.remove(temp_file_path)
 
-    async def parse_local_file(self, file_path: str, organization_id: str = "0") -> dict[str, Any]:
-        """解析本地文件，不经过 MinIO 下载逻辑（用于聊天即时解析）"""
+    @staticmethod
+    def _stamp_parse_profile(result: dict[str, Any], profile: ParseProfile) -> None:
+        """把本次实际解析档位写入结果、metadata 与每个 chunk 的 meta_data。
+
+        DocumentChunk.meta_data 是现有 JSON 列（worker / process_document 都从
+        chunk["metadata"] 写入），复用它即可落库留痕，无需 migration；不污染
+        original_text（证据原文）也不改检索文本。
+        """
+        result["parse_profile_used"] = profile
+        metadata = result.setdefault("metadata", {})
+        metadata["parse_profile"] = profile
+        for chunk in result.get("chunks", []):
+            chunk_meta = chunk.get("metadata")
+            if isinstance(chunk_meta, dict):
+                chunk_meta["parse_profile"] = profile
+
+    async def parse_local_file(
+        self,
+        file_path: str,
+        organization_id: str,
+        parse_profile: str | None = None,
+    ) -> dict[str, Any]:
+        """解析本地文件，不经过 MinIO 下载逻辑（用于聊天即时解析）。
+
+        W0-6：organization_id 必填，且必须是正整数组织 ID。旧默认值 ``"0"``
+        会把漏传组织的解析结果标成 0 号组织（fail-open 哨兵），已删除。
+        """
+        profile = normalize_parse_profile(parse_profile)
+        org_raw = "" if organization_id is None else str(organization_id).strip()
+        try:
+            org_id = int(org_raw)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"parse_local_file 的 organization_id 非法: {organization_id!r}，拒绝解析"
+            ) from None
+        if org_id <= 0:
+            raise ValueError(
+                f"parse_local_file 的 organization_id={organization_id!r} 非法："
+                "必须是正整数组织 ID（0/-1 是历史 fail-open 哨兵，已禁用）"
+            )
+
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"文件不存在: {file_path}")
@@ -127,21 +294,82 @@ class DocumentParser:
             raise ValueError(f"不支持的文件格式: {extension}")
 
         parse_method = self.supported_extensions[extension]
-        result = await parse_method(str(path))
+        if extension == ".pdf" and profile != "auto":
+            result = await self._parse_pdf(str(path), profile)
+        else:
+            result = await parse_method(str(path))
         result["file_name"] = path.name
         result["file_size"] = path.stat().st_size
         result["file_extension"] = extension
-        result["organization_id"] = organization_id
+        result["organization_id"] = str(org_id)
+        self._stamp_parse_profile(result, profile)
 
         return result
 
-    async def _parse_pdf(self, file_path: str) -> dict[str, Any]:
+    # 扫描件 PDF 兜底：pypdfium2 渲染当前页 → RapidOCR 识别。
+    _PDF_OCR_DPI = 200
+    _PDF_OCR_MAX_PAGES = 30
+    """最多 OCR 的页数：扫描合同/制度通常 ≤ 30 页；超出部分跳过并在 metadata 留痕，
+    避免整本影印件把单篇解析拖到分钟级。"""
+
+    async def _ocr_pdf_page(self, file_path: str, page_num: int) -> str:
+        """渲染 PDF 指定页并 OCR，返回识别文本；失败或超限返回空串（不抛异常）。
+
+        刻意不抛：单页 OCR 失败不应让整篇 PDF 解析崩掉 —— 其它页仍可能拿到文字。
+        """
+        if page_num > self._PDF_OCR_MAX_PAGES:
+            logger.info(f"📄 页面 {page_num} 超出 OCR 页数上限，跳过")
+            return ""
+        try:
+            import pypdfium2 as pdfium
+
+            engine = _get_ocr_engine()
+
+            def _render_and_ocr() -> str:
+                pdf = pdfium.PdfDocument(file_path)
+                try:
+                    page = pdf[page_num - 1]
+                    bitmap = page.render(scale=self._PDF_OCR_DPI / 72)
+                    pil_img = bitmap.to_pil()
+                finally:
+                    with contextlib.suppress(Exception):
+                        pdf.close()
+
+                # 与图片上传同一降采样上限，避免超大页面把内存吃满
+                long_side = max(pil_img.size)
+                if long_side > _OCR_MAX_IMAGE_SIDE:
+                    ratio = _OCR_MAX_IMAGE_SIDE / long_side
+                    pil_img = pil_img.resize(
+                        (max(1, int(pil_img.width * ratio)), max(1, int(pil_img.height * ratio)))
+                    )
+                ocr_result, _elapse = engine(pil_img)
+                return "\n".join(self._order_ocr_lines(ocr_result)) if ocr_result else ""
+
+            return await asyncio.to_thread(_render_and_ocr)
+        except Exception as e:
+            logger.warning(f"页面 {page_num} OCR 失败: {e}")
+            return ""
+
+    async def _parse_pdf(self, file_path: str, profile: ParseProfile = "auto") -> dict[str, Any]:
         """
         高级 PDF 解析 - 支持文本提取、表格识别与 OCR 兜底
+
+        profile=ocr：每一页都强制 OCR（仍受 30 页上限保护），覆盖"有少量文字
+        但正文在图片里"的扫描合同；auto 只在页面文本 < 50 字时 OCR。
+        profile=table_accurate：表格用 pdfplumber 线框策略 + 容差参数，保留
+        行列结构；auto 保持默认 extract_tables() 参数。
         """
         try:
             text_content = ""
-            metadata: dict[str, Any] = {"pages":[], "tables_count": 0, "ocr_used": False}
+            metadata: dict[str, Any] = {
+                "pages": [],
+                "tables_count": 0,
+                "ocr_used": False,
+                "table_parse_mode": "accurate" if profile == "table_accurate" else "default",
+            }
+            # #197：拼接 text_content 时记录每页的字符区间，供切分器把
+            # chunk 的起始位置映射成页码（页信息不再只停在文档级 metadata）。
+            page_ranges: list[tuple[int, int, int]] = []
 
             with pdfplumber.open(file_path) as pdf:
                 for page_num, page in enumerate(pdf.pages, 1):
@@ -150,30 +378,36 @@ class DocumentParser:
                     page_text: str = str(extracted_text) if extracted_text else ""
 
                     # 2. 如果文本太少，尝试 OCR (扫描件识别)
-                    if len(page_text.strip()) < 50:
-                        try:
-                            import pytesseract
-                            from pdf2image import convert_from_path
-
-                            logger.info(f"📄 页面 {page_num} 文本过少，启动 OCR...")
-                            # 仅转换当前页
-                            images = convert_from_path(file_path, first_page=page_num, last_page=page_num, dpi=200)
-                            if images:
-                                ocr_text = pytesseract.image_to_string(images[0], lang=getattr(settings, "OCR_LANGUAGE", "chi_sim+eng"))
-                                if ocr_text.strip():
-                                    page_text = ocr_text
-                                    metadata["ocr_used"] = True
-                                    logger.info(f"✅ OCR 识别成功，长度: {len(page_text)}")
-                        except Exception as ocr_err:
-                            logger.warning(f"OCR 失败: {ocr_err}")
+                    #    渲染用 pypdfium2（纯 wheel，无 poppler 依赖），识别用
+                    #    项目既有的 RapidOCR —— 与图片上传/DOCX 内嵌图同一条链路。
+                    #    旧分支依赖 pytesseract + pdf2image，两者在生产环境都未安装，
+                    #    等于扫描件 PDF 永远拿不到文字（实测 2026-11-14）。
+                    # ocr 档位对每一页强制 OCR（有上限保护），auto 仍按 <50 字兜底
+                    if profile == "ocr" or len(page_text.strip()) < 50:
+                        ocr_text = await self._ocr_pdf_page(file_path, page_num)
+                        if ocr_text.strip():
+                            if profile == "ocr":
+                                # 强制档：OCR 文本优先，但保留文本层补充（去重拼接）
+                                page_text = (
+                                    ocr_text
+                                    if not page_text.strip()
+                                    else page_text + "\n" + ocr_text
+                                )
+                            else:
+                                page_text = ocr_text
+                            metadata["ocr_used"] = True
+                            logger.info(f"✅ 页面 {page_num} OCR 识别成功，长度: {len(page_text)}")
 
                     # 3. 提取表格并转换为 Markdown
-                    tables = page.extract_tables()
-                    table_mds =[]
+                    if profile == "table_accurate":
+                        tables = page.extract_tables(table_settings=_TABLE_ACCURATE_SETTINGS)
+                    else:
+                        tables = page.extract_tables()
+                    table_mds = []
                     for table in tables:
                         if table:
                             df = pd.DataFrame(table)
-                            df = df.dropna(how='all').fillna('')
+                            df = df.dropna(how="all").fillna("")
                             if not df.empty:
                                 markdown_str = df.to_markdown(index=False)
                                 if markdown_str is not None:
@@ -186,19 +420,35 @@ class DocumentParser:
                     for t_md in table_mds:
                         combined_text += t_md
 
+                    # #197：记录本页在 text_content 中的字符区间（含页尾分隔符）
+                    page_start = len(text_content)
                     text_content += combined_text + "\n\n"
+                    page_ranges.append((page_num, page_start, len(text_content)))
 
-                    metadata["pages"].append({
-                        "page_number": page_num,
-                        "text_length": len(page_text),
-                        "tables_found": len(table_mds)
-                    })
+                    metadata["pages"].append(
+                        {
+                            "page_number": page_num,
+                            "text_length": len(page_text),
+                            "tables_found": len(table_mds),
+                        }
+                    )
+
+            # issue #301 批 D（#28）：全页无有效文本（扫描件 + OCR 依赖缺失是生产
+            # 常见组合）必须显式失败，对齐 _parse_docx 的先例——修前这里返回
+            # content="" + 一个空 chunk，空内容会一路向量化并被写成 INDEXED
+            # （列表"已完成"、内容为空、永远搜不到，parse_error=None）。
+            if not text_content.strip():
+                raise Exception(
+                    "未提取到有效文本内容：可能是扫描件（OCR 依赖 pytesseract/pdf2image 不可用），或文件本身为空"
+                )
 
             return {
                 "content": text_content.strip(),
                 "content_length": len(text_content),
                 "metadata": metadata,
-                "chunks": await self._create_contextual_chunks(text_content, metadata)
+                "chunks": await self._create_contextual_chunks(
+                    text_content, page_ranges=page_ranges
+                ),
             }
         except Exception as e:
             logger.error(f"PDF 解析失败: {str(e)}")
@@ -207,7 +457,7 @@ class DocumentParser:
     async def _parse_docx(self, file_path: str) -> dict[str, Any]:
         """解析Word文档"""
         text_content = ""
-        metadata: dict[str, Any] = {"paragraphs": [], "tables":[]}
+        metadata: dict[str, Any] = {"paragraphs": [], "tables": []}
         try:
             doc = DocxDocument(file_path)
 
@@ -220,7 +470,7 @@ class DocumentParser:
                     para_info = {
                         "paragraph_number": para_num,
                         "text_length": len(paragraph.text),
-                        "style": paragraph.style.name if paragraph.style else "Normal"
+                        "style": paragraph.style.name if paragraph.style else "Normal",
                     }
                     metadata["paragraphs"].append(para_info)
 
@@ -228,7 +478,7 @@ class DocumentParser:
             for table_num, table in enumerate(doc.tables, 1):
                 table_text = ""
                 for row in table.rows:
-                    row_text =[]
+                    row_text = []
                     for cell in row.cells:
                         row_text.append(cell.text.strip())
                     table_text += " | ".join(row_text) + "\n"
@@ -241,19 +491,25 @@ class DocumentParser:
                         "table_number": table_num,
                         "rows": len(table.rows),
                         "columns": len(table.columns) if table.rows else 0,
-                        "text_length": len(table_text)
+                        "text_length": len(table_text),
                     }
                     metadata["tables"].append(table_info)
 
             # 提取文档属性
             if doc.core_properties:
-                metadata.update({
-                    "title": doc.core_properties.title or "",
-                    "author": doc.core_properties.author or "",
-                    "subject": doc.core_properties.subject or "",
-                    "created": str(doc.core_properties.created) if doc.core_properties.created else "",
-                    "modified": str(doc.core_properties.modified) if doc.core_properties.modified else ""
-                })
+                metadata.update(
+                    {
+                        "title": doc.core_properties.title or "",
+                        "author": doc.core_properties.author or "",
+                        "subject": doc.core_properties.subject or "",
+                        "created": str(doc.core_properties.created)
+                        if doc.core_properties.created
+                        else "",
+                        "modified": str(doc.core_properties.modified)
+                        if doc.core_properties.modified
+                        else "",
+                    }
+                )
         except Exception as e:
             logger.warning(f"python-docx 解析失败，尝试回退方案: {str(e)}")
 
@@ -272,14 +528,32 @@ class DocumentParser:
                 text_content = xml_text.strip()
                 metadata["fallback_parser"] = "zip_xml"
 
+        # 扫描件兜底：正文无文字、但文档里嵌了图片 → 对这些图片做 OCR。
+        # 实测（2026-11-14，真实语料）「面试的一些问题.docx」就是纯图片文档，
+        # 三个文本解析器全部拿不到字，旧实现直接 FAILED 且提示不可执行。
         if not text_content.strip():
-            raise Exception("DOCX解析失败：未提取到有效文本内容")
+            ocr_text, ocr_meta = await self._ocr_docx_embedded_images(file_path)
+            if ocr_text.strip():
+                text_content = ocr_text.strip()
+                metadata.update(ocr_meta)
+                metadata["fallback_parser"] = "ocr_docx_images"
+
+        if not text_content.strip():
+            media = self._docx_media_count(file_path)
+            if media:
+                raise Exception(
+                    f"DOCX解析失败：未提取到有效文本内容（文档内嵌 {media} 张图片，"
+                    "OCR 未识别出文字）。可上传文本版，或提供更清晰的扫描件"
+                )
+            raise Exception(
+                "DOCX解析失败：未提取到有效文本内容（文档本身没有文字内容，既非扫描件也无正文）"
+            )
 
         return {
             "content": text_content.strip(),
             "content_length": len(text_content),
             "metadata": metadata,
-            "chunks": await self._create_contextual_chunks(text_content, metadata)
+            "chunks": await self._create_contextual_chunks(text_content),
         }
 
     def _extract_docx_text_from_xml(self, file_path: str) -> str:
@@ -304,7 +578,7 @@ class DocumentParser:
         """解析Excel文件"""
         try:
             text_content = ""
-            metadata: dict[str, Any] = {"sheets":[]}
+            metadata: dict[str, Any] = {"sheets": []}
 
             # 加载工作簿
             workbook = load_workbook(file_path, read_only=True)
@@ -316,7 +590,7 @@ class DocumentParser:
 
                 # 提取表格数据
                 for _row_num, row in enumerate(worksheet.iter_rows(values_only=True), 1):
-                    row_data =[]
+                    row_data = []
                     for cell_value in row:
                         if cell_value is not None:
                             row_data.append(str(cell_value))
@@ -332,7 +606,7 @@ class DocumentParser:
                         "sheet_name": sheet_name,
                         "max_row": worksheet.max_row,
                         "max_column": worksheet.max_column,
-                        "text_length": len(sheet_text)
+                        "text_length": len(sheet_text),
                     }
                     metadata["sheets"].append(sheet_info)
 
@@ -342,17 +616,173 @@ class DocumentParser:
                 "content": text_content.strip(),
                 "content_length": len(text_content),
                 "metadata": metadata,
-                "chunks": await self._create_contextual_chunks(text_content, metadata)
+                "chunks": await self._create_contextual_chunks(text_content),
             }
 
         except Exception as e:
             raise Exception(f"Excel文件解析失败: {str(e)}")
 
+    # ── PPTX（python-pptx）────────────────────────────────────────────
+    @staticmethod
+    def _pptx_bump(counter: dict[str, int], name: str) -> None:
+        """有界计数：恶意文件里媒体/异常 shape 再多也只记到上限。"""
+        counter[name] = min(counter.get(name, 0) + 1, _PPTX_MAX_SKIP_COUNTER)
+
+    def _pptx_shape_texts(
+        self,
+        shape: Any,
+        depth: int,
+        counters: dict[str, int],
+    ) -> list[str]:
+        """递归抽取单个 shape 的文本；图片/媒体/其它无文本 shape 只计数跳过。
+
+        - group shape：深度受限递归（超过上限整棵子树跳过并计数）；
+        - 表格（GraphicFrame.has_table）：按行 ``cell | cell`` 拼接单元格文本；
+        - 文本框/占位符：``text_frame.text``；
+        - 图片、媒体（视频/音频）、图表、连接线等：不产出文本，计入有界计数器。
+        """
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+        shape_type = getattr(shape, "shape_type", None)
+        if shape_type == MSO_SHAPE_TYPE.GROUP:
+            if depth >= _PPTX_MAX_GROUP_DEPTH:
+                self._pptx_bump(counters, "skipped_group_depth")
+                return []
+            texts: list[str] = []
+            for child in shape.shapes:
+                texts.extend(self._pptx_shape_texts(child, depth + 1, counters))
+            return texts
+
+        if getattr(shape, "has_table", False):
+            table_lines: list[str] = []
+            for row in shape.table.rows:
+                cells = [cell.text.strip() for cell in row.cells]
+                if any(cells):
+                    table_lines.append(" | ".join(cells))
+            if table_lines:
+                self._pptx_bump(counters, "tables")
+                return ["\n".join(table_lines)]
+            return []
+
+        # 图片/媒体分类：普通图片与媒体按 shape_type 识别；**已填充图片的占位符**
+        # 在 python-pptx 里 shape_type 仍是 PLACEHOLDER（类为 PlaceholderPicture），
+        # 只能靠公开的 ``image`` 属性与空占位符区分——否则会被误记到
+        # skipped_other_shapes，与 metadata 的“跳过媒体数”语义不符。
+        is_picture_placeholder = shape_type == MSO_SHAPE_TYPE.PLACEHOLDER and hasattr(
+            shape, "image"
+        )
+        if is_picture_placeholder or shape_type in (
+            MSO_SHAPE_TYPE.PICTURE,
+            MSO_SHAPE_TYPE.LINKED_PICTURE,
+            MSO_SHAPE_TYPE.MEDIA,
+            MSO_SHAPE_TYPE.WEB_VIDEO,
+        ):
+            self._pptx_bump(counters, "skipped_media")
+            return []
+
+        if getattr(shape, "has_text_frame", False):
+            text = shape.text_frame.text.strip()
+            if text:
+                return [text]
+            return []
+
+        # 图表/连接线/组合外框等无文本 shape：留计数，便于识别“只有图形”的页。
+        self._pptx_bump(counters, "skipped_other_shapes")
+        return []
+
+    async def _parse_pptx(self, file_path: str) -> dict[str, Any]:
+        """解析 PowerPoint (.pptx)：逐页抽取文本框与表格文本。
+
+        范围边界：只取幻灯片正文（含 group shape 内的文本与表格单元格）；
+        图片/视频/音频（需 OCR/媒体处理）、演讲者备注页、动画均不在本解析器
+        内。空正文（只有图片/空白页）返回空 ``content`` 与零个 chunk，不伪造文本；
+        这与空 ``.xlsx`` **不同**（后者仍输出工作表标题行）——空内容由下游
+        ``doc_processor`` 的 CHUNK_EMPTY 空分块护栏判为处理失败，不会落入 INDEXED。
+        损坏/加密/非 OOXML 文件统一包装成有界 ``PPTX解析失败`` 异常，绝不泄漏
+        原始异常类型或超长正文。
+        """
+        try:
+            # 先做 OOXML 包级预检：python-pptx 对损坏包会抛 PackageNotFoundError，
+            # 预先判断能给调用方更可操作的错误；加密的 PPTX 是 OLE 容器（非 zip）。
+            if not zipfile.is_zipfile(file_path):
+                raise ValueError("不是有效的 PPTX（OOXML zip），可能已损坏、加密或是旧版 .ppt")
+            with zipfile.ZipFile(file_path) as zf:
+                names = set(zf.namelist())
+            if "ppt/presentation.xml" not in names:
+                raise ValueError("不是有效的 PPTX（缺少 ppt/presentation.xml）")
+
+            try:
+                from pptx import Presentation
+            except ImportError as exc:  # 依赖缺失与文件损坏区分开，便于运维定位
+                raise RuntimeError("PPTX 解析依赖 python-pptx 未安装") from exc
+
+            presentation = Presentation(file_path)
+            counters: dict[str, int] = {
+                "tables": 0,
+                "skipped_media": 0,
+                "skipped_group_depth": 0,
+                "skipped_other_shapes": 0,
+            }
+            slide_infos: list[dict[str, Any]] = []
+            text_parts: list[str] = []
+            slide_count = 0
+            text_slide_count = 0
+
+            for slide_number, slide in enumerate(presentation.slides, 1):
+                slide_count = slide_number
+                before = dict(counters)
+                slide_texts: list[str] = []
+                for shape in slide.shapes:
+                    slide_texts.extend(self._pptx_shape_texts(shape, 0, counters))
+                slide_text = "\n".join(part for part in slide_texts if part.strip())
+                if slide_text.strip():
+                    text_parts.append(
+                        f"{_PPTX_SLIDE_HEADER.format(number=slide_number)}\n{slide_text}"
+                    )
+                    text_slide_count += 1
+                if len(slide_infos) < _PPTX_MAX_SLIDES_IN_METADATA:
+                    slide_infos.append(
+                        {
+                            "slide_number": slide_number,
+                            "text_length": len(slide_text),
+                            "tables_found": counters["tables"] - before["tables"],
+                            "media_skipped": counters["skipped_media"] - before["skipped_media"],
+                        }
+                    )
+
+            text_content = "\n\n".join(text_parts)
+            metadata: dict[str, Any] = {
+                "parser": "python-pptx",
+                "slide_count": slide_count,
+                "text_slide_count": text_slide_count,
+                "tables_count": counters["tables"],
+                "skipped_media_count": counters["skipped_media"],
+                "skipped_group_depth_count": counters["skipped_group_depth"],
+                "skipped_other_shape_count": counters["skipped_other_shapes"],
+                "slides": slide_infos,
+            }
+            if slide_count > _PPTX_MAX_SLIDES_IN_METADATA:
+                # 逐页明细有界截断，但页数总量仍如实记录。
+                metadata["slides_truncated"] = True
+
+            return {
+                "content": text_content.strip(),
+                "content_length": len(text_content),
+                "metadata": metadata,
+                "chunks": await self._create_contextual_chunks(text_content),
+            }
+
+        except Exception as e:
+            message = str(e).strip().replace("\n", " ") or type(e).__name__
+            message = message[:_PPTX_MAX_ERROR_CHARS]
+            logger.error(f"PPTX 解析失败: {message}")
+            raise Exception(f"PPTX解析失败: {message}") from e
+
     async def _parse_txt(self, file_path: str) -> dict[str, Any]:
         """解析文本文件"""
         try:
             # 检测文件编码
-            encodings =['utf-8', 'gbk', 'gb2312', 'utf-16']
+            encodings = ["utf-8", "gbk", "gb2312", "utf-16"]
             text_content = None
             encoding_used = "utf-8"
 
@@ -370,19 +800,280 @@ class DocumentParser:
 
             metadata: dict[str, Any] = {
                 "encoding": encoding_used,
-                "line_count": len(text_content.split('\n')),
-                "char_count": len(text_content)
+                "line_count": len(text_content.split("\n")),
+                "char_count": len(text_content),
             }
 
             return {
                 "content": text_content.strip(),
                 "content_length": len(text_content),
                 "metadata": metadata,
-                "chunks": await self._create_contextual_chunks(text_content, metadata)
+                "chunks": await self._create_contextual_chunks(text_content),
             }
 
         except Exception as e:
             raise Exception(f"文本文件解析失败: {str(e)}")
+
+    # 扫描件兜底：DOCX 内嵌图片的 OCR。
+    # 为什么需要：真实语料里「面试的一些问题.docx」正文为空、全是截图，
+    # 三个文本解析器（python-docx / docx2txt / zip-xml）都拿不到字。
+    _DOCX_MEDIA_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
+    _DOCX_OCR_MAX_IMAGES = 20
+    """单文档最多 OCR 的图片数：扫描件常见 1–10 张，20 张足以覆盖且能挡住整本影印件。"""
+
+    def _docx_media_names(self, file_path: str) -> list[str]:
+        """DOCX 包内 word/media/ 下的图片条目名（按包内顺序）。"""
+        try:
+            with zipfile.ZipFile(file_path) as zf:
+                return [
+                    n
+                    for n in zf.namelist()
+                    if n.startswith("word/media/") and n.lower().endswith(self._DOCX_MEDIA_SUFFIXES)
+                ]
+        except Exception as e:
+            logger.warning(f"读取 DOCX 媒体清单失败: {e}")
+            return []
+
+    def _docx_media_count(self, file_path: str) -> int:
+        return len(self._docx_media_names(file_path))
+
+    async def _ocr_docx_embedded_images(self, file_path: str) -> tuple[str, dict[str, Any]]:
+        """对 DOCX 内嵌图片做 OCR，返回 (拼接文本, metadata)；无字时返回 ("", {})。
+
+        复用与图片上传完全相同的链路（`_load_prepared_image` + RapidOCR +
+        `_order_ocr_lines`），因此方向矫正、白底合成、降采样与行序规则保持一致。
+        """
+        names = self._docx_media_names(file_path)[: self._DOCX_OCR_MAX_IMAGES]
+        if not names:
+            return "", {}
+
+        try:
+            with zipfile.ZipFile(file_path) as zf:
+                blobs = [(n, zf.read(n)) for n in names]
+        except Exception as e:
+            logger.warning(f"读取 DOCX 内嵌图片失败: {e}")
+            return "", {}
+
+        engine = _get_ocr_engine()
+        blocks: list[str] = []
+        scores: list[float] = []
+        tmpdir = tempfile.mkdtemp(prefix="docmind-docx-ocr-")
+        try:
+            for idx, (name, blob) in enumerate(blobs):
+                suffix = Path(name).suffix.lower() or ".png"
+                tmp = Path(tmpdir) / f"{idx}{suffix}"
+                try:
+                    tmp.write_bytes(blob)
+                    img, _info = await asyncio.to_thread(self._load_prepared_image, str(tmp))
+                    ocr_result, _elapse = await asyncio.to_thread(engine, img)
+                except Exception as e:
+                    logger.warning(f"内嵌图片 OCR 失败（{name}）: {e}")
+                    continue
+                lines = self._order_ocr_lines(ocr_result) if ocr_result else []
+                if lines:
+                    blocks.append("\n".join(lines))
+                    scores.extend(float(item[2]) for item in ocr_result if str(item[1]).strip())
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+        text = "\n".join(blocks).strip()
+        if not text:
+            return "", {}
+        return text, {
+            "ocr_engine": "rapidocr-onnxruntime",
+            "ocr_engine_version": _ocr_engine_version(),
+            "ocr_images": len(blobs),
+            "ocr_images_with_text": len(blocks),
+            "ocr_avg_score": round(sum(scores) / len(scores), 4) if scores else None,
+        }
+
+    async def _parse_html(self, file_path: str) -> dict[str, Any]:
+        """HTML 解析：抽正文，丢弃脚本/样式/导航/页脚等噪音。
+
+        为什么需要：真实语料里有数百个 .html（博客、Confluence 导出、网页存档），
+        以前上传直接 400「不支持的文件格式」，这类资料完全进不了知识库。
+        优先级：`<article>` > `<main>` > `<body>`，避免把侧边栏/评论一起收进来。
+        """
+
+        def _extract() -> tuple[str, str]:
+            from bs4 import BeautifulSoup
+
+            raw = Path(file_path).read_text(encoding="utf-8", errors="ignore")
+            soup = BeautifulSoup(raw, "lxml")
+            title = soup.title.get_text(strip=True) if soup.title else ""
+            for tag in soup(
+                ["script", "style", "noscript", "nav", "footer", "header", "aside", "form", "svg"]
+            ):
+                tag.decompose()
+            root = soup.find("article") or soup.find("main") or soup.body or soup
+            return title, root.get_text("\n", strip=True)
+
+        try:
+            title, text = await asyncio.to_thread(_extract)
+        except ImportError as e:
+            raise Exception("HTML解析失败：缺少 beautifulsoup4/lxml 依赖") from e
+        except Exception as e:
+            logger.error(f"HTML 解析失败: {e}")
+            raise Exception(f"HTML解析失败: {e}") from e
+
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        if len(text) < 20:
+            raise Exception(
+                "HTML解析失败：未提取到有效正文（页面可能是纯脚本渲染的空壳，"
+                "或正文全部在 iframe 中）"
+            )
+
+        metadata: dict[str, Any] = {
+            "title": title,
+            "parser": "beautifulsoup4+lxml",
+            "content_length": len(text),
+        }
+        return {
+            "content": text,
+            "content_length": len(text),
+            "metadata": metadata,
+            "chunks": await self._create_contextual_chunks(text),
+        }
+
+    async def _parse_image(self, file_path: str) -> dict[str, Any]:
+        """位图 OCR 解析：PNG/JPG/JPEG/WEBP/BMP（GIF 取首帧）。
+
+        链路：PIL 规整（EXIF 方向矫正 / 透明底合成白底 / 大图降采样）→
+        RapidOCR 识别 → 按稳定行序拼接文本。识别不到文字时**显式失败**
+        （issue #301 诚实原则）：照片/图形类图片没有任何产出空内容、
+        却被当成"解析成功"写 INDEXED 的空间。
+        """
+        try:
+            img, img_info = await asyncio.to_thread(self._load_prepared_image, file_path)
+            # 首次调用加载模型（单例）；识别本身是同步 CPU 密集调用，放线程
+            # 池执行，避免阻塞事件循环（worker 心跳与解析共享同一循环，#156）。
+            engine = _get_ocr_engine()
+            ocr_result, _elapse = await asyncio.to_thread(engine, img)
+
+            lines = self._order_ocr_lines(ocr_result) if ocr_result else []
+            if not lines:
+                raise Exception(
+                    "未识别到文字：图片可能不含文字（照片/图形），或文字质量过低"
+                    "（OCR 引擎 rapidocr-onnxruntime，纯 CPU 推理）"
+                )
+
+            scores = [float(item[2]) for item in ocr_result if str(item[1]).strip()]
+            text_content = "\n".join(lines)
+
+            metadata: dict[str, Any] = {
+                "ocr_engine": "rapidocr-onnxruntime",
+                "ocr_engine_version": _ocr_engine_version(),
+                # 防御性：正常路径 lines 非空 ⟹ scores 非空（同一过滤条件）；
+                # 但均值计算不该依赖这条隐性顺序（评审加固点）——空列表给 None
+                "ocr_avg_score": round(sum(scores) / len(scores), 4) if scores else None,
+                "ocr_lines": len(lines),
+                "image_size": list(img_info["original_size"]),
+                "ocr_image_size": list(img_info["prepared_size"]),
+                "ocr_resized": img_info["resized"],
+            }
+            frames = img_info.get("frames", 1)
+            if frames > 1:
+                # 多帧动图只识别首帧：留痕，避免"识别不全"被误读为"识别错"
+                metadata["ocr_gif_frames_total"] = frames
+                logger.warning(f"GIF 动图 {frames} 帧，仅 OCR 首帧（逐帧识别不在当前范围）")
+
+            return {
+                "content": text_content,
+                "content_length": len(text_content),
+                "metadata": metadata,
+                "chunks": await self._create_contextual_chunks(text_content),
+            }
+        except Exception as e:
+            logger.error(f"图片 OCR 解析失败: {str(e)}")
+            raise Exception(f"图片解析失败: {str(e)}") from e
+
+    def _load_prepared_image(self, file_path: str) -> tuple[Any, dict[str, Any]]:
+        """打开图片并做 OCR 前规整；返回（PIL Image, 尺寸/帧数信息）。
+
+        独立成同步方法：调用方用 asyncio.to_thread 跑，解码+缩放的 CPU
+        活在文件句柄关闭前全部完成（返回的图像已 load，与文件解耦）。
+        """
+        from PIL import Image
+
+        with Image.open(file_path) as img:
+            info: dict[str, Any] = {
+                "original_size": (img.width, img.height),
+                "frames": getattr(img, "n_frames", 1),
+            }
+            prepared = self._prepare_image(img)
+            prepared.load()  # 强制在 with 内物化数据
+        info["prepared_size"] = prepared.size
+        info["resized"] = prepared.size != info["original_size"]
+        return prepared, info
+
+    def _prepare_image(self, img):
+        """OCR 前规整：EXIF 方向矫正 → 透明底合成白底 → 大图降采样。"""
+        from PIL import Image, ImageOps
+
+        # 1) EXIF 方向（手机照片常见）：不矫正 = 把画面旋转 90°/镜像后送 OCR
+        img = ImageOps.exif_transpose(img)
+
+        # 2) 透明背景合成到白底（PNG 截图常见）：直接 convert("RGB") 会丢
+        #    alpha，透明像素可能以黑底落地，深色文字在黑底上等于消失
+        if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.split()[-1])
+            img = background
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+
+        # 3) 大图降采样（上限与理由见 _OCR_MAX_IMAGE_SIDE 注释）
+        w, h = img.size
+        if max(w, h) > _OCR_MAX_IMAGE_SIDE:
+            scale = _OCR_MAX_IMAGE_SIDE / max(w, h)
+            img = img.resize(
+                (max(1, round(w * scale)), max(1, round(h * scale))),
+                Image.Resampling.LANCZOS,
+            )
+        return img
+
+    @staticmethod
+    def _order_ocr_lines(ocr_result: list) -> list[str]:
+        """把引擎输出按稳定行序重排、拼接为文本行。
+
+        引擎返回 [box(4 点), text, score] 列表，检测顺序不保证阅读顺序。
+        这里按 y 中心排序、把同一水平行（y 中心差 ≤ 0.6×行高）的框按 x
+        聚拢后拼接：同一输入 → 同一输出，行序不随机。同行的段间用
+        _join_ocr_segments 处理（中文直接接、其余补空格）。
+        """
+        items = []
+        for item in ocr_result:
+            text = str(item[1]).strip()
+            if not text:
+                continue
+            box = item[0]
+            ys = [float(p[1]) for p in box]
+            xs = [float(p[0]) for p in box]
+            items.append(
+                {"text": text, "y": sum(ys) / len(ys), "h": max(ys) - min(ys), "x": min(xs)}
+            )
+        if not items:
+            return []
+
+        items.sort(key=lambda it: (it["y"], it["x"]))
+        lines: list[list[dict]] = []
+        for it in items:
+            if lines:
+                ref = lines[-1][0]
+                if abs(it["y"] - ref["y"]) <= 0.6 * max(ref["h"], it["h"], 1.0):
+                    lines[-1].append(it)
+                    continue
+            lines.append([it])
+
+        result = []
+        for line in lines:
+            line.sort(key=lambda it: it["x"])
+            merged = line[0]["text"]
+            for it in line[1:]:
+                merged = _join_ocr_segments(merged, it["text"])
+            result.append(merged)
+        return result
 
     async def _generate_summary(self, text: str) -> str:
         """生成文档的简短摘要，用于上下文增强检索。"""
@@ -391,6 +1082,7 @@ class DocumentParser:
 
         try:
             from app.services.rag_service import rag_service
+
             if not rag_service.openai_client:
                 return ""
 
@@ -400,26 +1092,41 @@ class DocumentParser:
                 f"文档内容: {text[:3000]}..."
             )
 
-            model = settings.LOCAL_LLM_MODEL if settings.ENABLE_LOCAL_LLM else settings.DEEPSEEK_MODEL
+            model = (
+                settings.LOCAL_LLM_MODEL if settings.ENABLE_LOCAL_LLM else settings.DEEPSEEK_MODEL
+            )
             resp = await rag_service.openai_client.chat.completions.create(
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.3,
-                max_tokens=200
+                max_tokens=200,
             )
             return (resp.choices[0].message.content or "").strip()
         except Exception as e:
             logger.warning(f"Summary generation failed: {e}")
             return ""
 
-    async def _create_contextual_chunks(self, text_content: str, metadata: dict[str, Any]) -> list[dict[str, Any]]:
-        """实现上下文增强分块 (Contextual Retrieval)，融合条款感知切分。"""
+    async def _create_contextual_chunks(
+        self,
+        text_content: str,
+        page_ranges: list[tuple[int, int, int]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """实现上下文增强分块 (Contextual Retrieval)，融合条款感知切分。
+
+        #197：旧签名里的 ``metadata`` 形参从未被使用（页信息只停在文档级
+        ``metadata["pages"]``，chunk 永远拿不到页码）——已删除；PDF 解析期
+        记录的页偏移改由显式 ``page_ranges``（``(页码, 起偏移, 止偏移)``）
+        传入，切分器据此为每个 chunk 产出 ``start_pos``/``end_pos`` 并映射
+        ``page_number``。其它格式没有页概念 → 传 None（页码保持 None，不伪造）。
+        """
         # 1. 生成文档级摘要
         summary = await self._generate_summary(text_content)
 
-        # 2. 执行语义分块（返回 list[dict]，每个含 text + metadata.section_title）
+        # 2. 执行语义分块（返回 list[dict]，每个含 text + metadata：
+        #    section_title / start_pos / end_pos / page_number）
         from app.services.semantic_chunker import semantic_chunker
-        semantic_chunks = await semantic_chunker.split_text(text_content)
+
+        semantic_chunks = await semantic_chunker.split_text(text_content, page_ranges=page_ranges)
 
         chunks = []
         for i, ch in enumerate(semantic_chunks):
@@ -433,26 +1140,37 @@ class DocumentParser:
             else:
                 enhanced_text = chunk_text
 
-            chunks.append({
-                "chunk_index": i,
-                "chunk_text": enhanced_text,
-                "original_text": chunk_text,
-                "chunk_length": len(enhanced_text),
-                "metadata": {
-                    "type": "contextual_semantic_split",
-                    "has_summary": bool(summary),
-                    "section_title": section_title or chunk_meta.get("section_title"),
+            chunks.append(
+                {
+                    "chunk_index": i,
+                    "chunk_text": enhanced_text,
+                    "original_text": chunk_text,
+                    # 解析器即生产者：original_text 由本函数从解析文本直接产出，
+                    # 显式标记 provenance，下游（parse-upload 等）才能按统一口径
+                    # 确认「这是原文」而不是缺标记即 legacy。
+                    "text_provenance": PARSER_ORIGINAL,
+                    "chunk_length": len(enhanced_text),
+                    # #197：块在原文中的字符区间（document_chunks.start_pos/end_pos）
+                    "start_pos": chunk_meta.get("start_pos"),
+                    "end_pos": chunk_meta.get("end_pos"),
+                    "metadata": {
+                        "type": "contextual_semantic_split",
+                        "has_summary": bool(summary),
+                        "section_title": section_title or chunk_meta.get("section_title"),
+                        # #197：PDF 页码；非 PDF 为 None
+                        "page_number": chunk_meta.get("page_number"),
+                    },
                 }
-            })
+            )
         return chunks
 
     async def process_document(self, document_id: str) -> bool:
         """
         处理文档 - 解析内容并创建分块
-        
+
         Args:
             document_id: 文档ID
-            
+
         Returns:
             处理成功返回True，失败返回False
         """
@@ -477,29 +1195,44 @@ class DocumentParser:
                 try:
                     # 解析文档
                     parse_result = await self.parse_document(
-                        document.file_path,
-                        document.organization_id
+                        document.file_path, document.organization_id
                     )
 
                     # 更新文档信息
                     document.status = DocumentStatus.PARSED  # type: ignore
                     document.content_length = parse_result["content_length"]  # type: ignore
                     document.chunk_count = len(parse_result["chunks"])  # type: ignore
-                    document.parsed_at = datetime.now()  # type: ignore
+                    document.parsed_at = utcnow()  # type: ignore
 
-                    # 保存文档分块
+                    # 保存文档分块（与 worker 写 DB 的口径一致：原文列 + 写入方
+                    # provenance 标记；缺标记/空原文一律 legacy，不冒充原文）。
                     for chunk_data in parse_result["chunks"]:
+                        metadata = chunk_data.get("metadata", {}) or {}
+                        original_text = chunk_data.get("original_text")
+                        marker = chunk_data.get("text_provenance")
+                        provenance = (
+                            marker
+                            if marker == PARSER_ORIGINAL
+                            and isinstance(original_text, str)
+                            and original_text.strip()
+                            else LEGACY_UNVERIFIED
+                        )
                         chunk = DocumentChunk(
                             id=str(uuid.uuid4()),
                             document_id=document_id,
                             chunk_index=chunk_data["chunk_index"],
                             chunk_text=chunk_data["chunk_text"],
+                            # 只有被标记证实的原文才入列：与 preview/review 的
+                            # 「列非空 ⟹ 写入方已证实」不变式保持一致。
+                            original_text=(
+                                original_text if provenance == PARSER_ORIGINAL else None
+                            ),
                             chunk_length=chunk_data["chunk_length"],
                             start_pos=chunk_data.get("start_pos"),
                             end_pos=chunk_data.get("end_pos"),
-                            page_number=chunk_data["metadata"].get("page_number"),
-                            section_title=chunk_data["metadata"].get("section_title"),
-                            meta_data=chunk_data["metadata"]
+                            page_number=metadata.get("page_number"),
+                            section_title=metadata.get("section_title"),
+                            meta_data={**metadata, "text_provenance": provenance},
                         )
                         session.add(chunk)
 
@@ -526,10 +1259,10 @@ class DocumentParser:
     async def get_document_chunks(self, document_id: str) -> list[DocumentChunk]:
         """
         获取文档的分块
-        
+
         Args:
             document_id: 文档ID
-            
+
         Returns:
             文档分块列表
         """
@@ -542,7 +1275,9 @@ class DocumentParser:
             # 转为 list 来匹配返回签名 List[DocumentChunk]
             return list(result.scalars().all())
 
-    async def search_similar_chunks(self, query: str, organization_id: str, limit: int = 10) -> list[dict[str, Any]]:
+    async def search_similar_chunks(
+        self, query: str, organization_id: str, limit: int = 10
+    ) -> list[dict[str, Any]]:
         """
         搜索相似的文档分块（待实现 - 需要向量嵌入）
 
@@ -557,5 +1292,6 @@ class DocumentParser:
         # 这里将实现基于向量的相似度搜索
         # 暂时返回空列表，等向量嵌入服务完成后再实现
         return []
+
 
 document_service = DocumentParser()

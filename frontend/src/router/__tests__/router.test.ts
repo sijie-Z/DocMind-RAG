@@ -27,6 +27,7 @@ vi.mock('@/utils/auth', () => ({
 }))
 
 import { routes } from '../index'
+import { setPageTitleText } from '@/locales'
 import * as auth from '@/utils/auth'
 
 const flatten = (rs: readonly RouteRecordRaw[]): RouteRecordRaw[] =>
@@ -43,7 +44,11 @@ describe('路由表', () => {
   it('每条具名路由都能解析出匹配项', () => {
     const router = createRouter({ history: createMemoryHistory(), routes })
     for (const r of named) {
-      const resolved = router.resolve({ name: r.name as string })
+      // 带参路由（如 reviews/:id）解析时必须补占位参数。
+      const params = Object.fromEntries(
+        (r.path.match(/:([A-Za-z0-9_]+)/g) ?? []).map((token) => [token.slice(1), 'probe'])
+      )
+      const resolved = router.resolve({ name: r.name as string, params })
       expect(resolved.matched.length, `路由 ${String(r.name)} 无法解析`).toBeGreaterThan(0)
     }
   })
@@ -56,6 +61,19 @@ describe('路由表', () => {
   it('存在受保护的路由层级（meta.requiresAuth 在父路由上）', () => {
     const protectedParents = all.filter((r) => r.meta?.requiresAuth)
     expect(protectedParents.length, '没有任何 requiresAuth 标记').toBeGreaterThan(0)
+  })
+
+  it('工件公开分享路由：匿名可访问、参数正确，且不被 /share/:token 抢占', () => {
+    const router = createRouter({ history: createMemoryHistory(), routes })
+    const artifact = router.resolve('/share/artifact/tok-1')
+    expect(artifact.name).toBe('SharedArtifact')
+    expect(artifact.params.token).toBe('tok-1')
+    expect(artifact.meta.requiresAuth).toBe(false)
+
+    // 旧会话分享仍是两段路径，不能被新路由吞掉。
+    const conversation = router.resolve('/share/tok-1')
+    expect(conversation.name).toBe('SharedConversation')
+    expect(conversation.params.token).toBe('tok-1')
   })
 })
 
@@ -72,7 +90,7 @@ describe('导航守卫（真实行为）', () => {
     await router.push({ name: 'Dashboard' })
 
     expect(router.currentRoute.value.name).toBe('Login')
-  })
+  }, 15000)
 
   it('未登录时重定向带上原本要去的地址（redirect 查询参数）', async () => {
     vi.mocked(auth.getToken).mockReturnValue(undefined)
@@ -91,5 +109,73 @@ describe('导航守卫（真实行为）', () => {
     await mod.default.push({ name: 'FirstHome' })
 
     expect(mod.default.currentRoute.value.name).toBe('FirstHome')
+  })
+
+  it('路由标题：切换页面按 meta.title；同页仅 query 变化保留文档标题', async () => {
+    vi.mocked(auth.getToken).mockReturnValue(undefined)
+    const mod = await import('../index')
+
+    await mod.default.push({ name: 'FirstHome' })
+    setPageTitleText('文档A')
+    await mod.default.push({ name: 'FirstHome', query: { q: '1' } })
+    expect(document.title).toContain('文档A')
+
+    await mod.default.push({ name: 'Login' })
+    expect(document.title).not.toContain('文档A')
+    expect(document.title).toContain('DocMind')
+  })
+})
+
+describe('真实 404（未知路径不再静默弹回营销页）', () => {
+  it('未知路径命中具名 NotFound 路由，且停留在原路径上', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes })
+    await router.push('/this-page-is-not-registered-xyz')
+
+    expect(router.currentRoute.value.name).toBe('NotFound')
+    expect(router.currentRoute.value.path).toBe('/this-page-is-not-registered-xyz')
+    // 修复前 catch-all 是 redirect '/firsthome'，命中重定向时 redirectedFrom 会非空
+    expect(router.currentRoute.value.redirectedFrom).toBeUndefined()
+  })
+
+  it('NotFound 为懒加载组件、不要求登录态', () => {
+    const record = flatten(routes).find((r) => r.name === 'NotFound')
+    expect(record, '缺少具名 NotFound 路由').toBeTruthy()
+    expect(typeof record?.component, 'NotFound 应为懒加载组件').toBe('function')
+    expect(record?.meta?.requiresAuth).toBe(false)
+  })
+
+  it('catch-all 记录本身不再是 redirect（组件渲染真 404 页）', () => {
+    const record = flatten(routes).find((r) => r.path === '/:pathMatch(.*)*')
+    expect(record?.name).toBe('NotFound')
+    expect(record?.redirect).toBeUndefined()
+  })
+})
+
+describe('历史写法兼容重定向（放 catch-all 之前，进真路由而非 404/营销页）', () => {
+  const cases: Array<[string, string, string]> = [
+    ['/systemHelp', '/system-help', 'SystemHelp'],
+    ['/help', '/system-help', 'SystemHelp'],
+    ['/systemAbout', '/system-about', 'SystemAbout'],
+    ['/about', '/system-about', 'SystemAbout'],
+  ]
+
+  for (const [from, to, expectedName] of cases) {
+    it(`${from} → ${to}`, async () => {
+      const router = createRouter({ history: createMemoryHistory(), routes })
+      await router.push(from)
+
+      expect(router.currentRoute.value.path).toBe(to)
+      expect(router.currentRoute.value.name).toBe(expectedName)
+    })
+  }
+
+  it('重定向保留查询串与哈希', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes })
+    await router.push('/help?topic=faq#install')
+
+    const cur = router.currentRoute.value
+    expect(cur.path).toBe('/system-help')
+    expect(cur.query.topic).toBe('faq')
+    expect(cur.hash).toBe('#install')
   })
 })

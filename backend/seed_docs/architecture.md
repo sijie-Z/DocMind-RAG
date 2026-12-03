@@ -24,7 +24,7 @@
 
 ### 4. AI/LLM 层
 - DeepSeek API 提供大语言模型能力
-- ZhipuAI Embedding 模型用于文本向量化
+- Ollama `qwen3-embedding`（或 OpenAI 兼容 Embedding 接口）用于文本向量化；智谱用于 Rerank（可选）
 - 语义缓存减少重复 LLM 调用
 - 流式输出提供实时响应体验
 
@@ -48,4 +48,4 @@
 1. Plan: 复杂任务自动拆解为可执行步骤
 2. Execute: 按顺序执行工具调用
 3. Reflect: 执行结果自我评估与纠正
-4. 25+ 内置工具: 搜索、分析、翻译、代码执行
+4. 32 个内置工具: 搜索、分析、翻译、代码执行

@@ -2,7 +2,9 @@
 
 ## 概览
 
-DocMind Agent 是一个 **Planning-Execution-Reflection (PER)** 三阶段自主智能体系统，集成了 25 个生产级工具、四层记忆系统和实时 SSE 流式事件协议。架构设计参考了学术界和工业界的主流 Agent 范式，面向企业 RAG 知识库场景深度定制。
+DocMind Agent 是一个 **Planning-Execution-Reflection (PER)** 三阶段自主智能体系统，集成了 32 个生产级工具（默认注入 10 个工具，其余按 settings / 显式 `tool_tags` 门控）、四层记忆系统和实时 SSE 流式事件协议。架构设计参考了学术界和工业界的主流 Agent 范式，面向企业 RAG 知识库场景深度定制。
+
+> 数字口径：本文件引用的工具数、SSE 事件数与测试快照统一登记在 `docs/METRICS.md`（值 / 口径 / 命令 / 日期 / 备注）；本文件只引用同值数字，不另行定义口径。
 
 ## 架构总览
 
@@ -43,7 +45,7 @@ User Query ──► Phase 0: 记忆检索 ──────┘
 | **可靠执行** | 依赖拓扑排序执行，每步自带指数退避重试（最多 3 次） |
 | **自我反思** | 执行后 LLM 自评目标达成度和信息完整性，自主决定重试或重新规划 |
 | **持久记忆** | 四层记忆系统（短期/长期/工作/反思），嵌入向量语义检索 |
-| **流式可见** | 11 种 SSE 事件类型，前端实时展示规划树、思考流、工具调用 |
+| **流式可见** | 25 种 SSE 事件类型，前端实时展示规划树、思考流、工具调用 |
 | **安全沙箱** | Python/SQL 执行默认禁用，DuckDuckGo 搜索限流，子代理工具隔离 |
 | **优雅降级** | LLM 调用失败退回默认 Plan，Redis 不可用时记忆系统跳过，工具异常不阻断流程 |
 
@@ -78,7 +80,7 @@ AgentMemoryBridge
 Planner.plan(query, history, memory_context)
   │
   ├─► LLM 调用 (temperature=0.1)
-  │     System: 任务规划专家提示 + 25 个工具描述
+  │     System: 任务规划专家提示 + 默认注入 10 个工具描述
   │     User: 用户 query
   │
   ├─► 流式 reasoning tokens (thinking events)
@@ -89,7 +91,7 @@ Planner.plan(query, history, memory_context)
   │       "reasoning": "...",
   │       "steps": [
   │         {"id": "s1", "description": "...", "dependencies": [], "tool_hint": "list_documents"},
-  │         {"id": "s2", "description": "...", "dependencies": ["s1"], "tool_hint": "summarize_document"}
+  │         {"id": "s2", "description": "...", "dependencies": ["s1"], "tool_hint": "extract_insights"}
   │       ]
   │     }
   │
@@ -157,39 +159,50 @@ Reflector.reflect(plan, results)
           }
 ```
 
-## 工具生态（25 个）
+## 工具生态（32 个内置 + MCP 动态；默认注入 10 个工具）
 
-### 原始工具 (11) — `core_tools.py`
+### 核心工具 (11) — `core_tools.py`
+
+> 下表为功能示意，非完整清单（完整注册列表见 `GET /api/v1/agent/tools`）。
 
 | 工具 | 描述 | 标签 |
 |------|------|------|
-| `search_knowledge_base` | 混合检索（关键词 + 向量 + RRF 融合 + 重排序） | search, retrieval |
-| `vector_search` | 纯语义向量搜索 | search |
-| `summarize_document` | LLM 文档摘要 | analysis |
-| `extract_keywords` | 关键术语和实体提取 | analysis |
+| `search_knowledge_base` | 混合检索（关键词 + 向量 + RRF 融合）；`mode=vector` 纯语义 | search, retrieval |
+| `extract_insights` | 结构化洞察（实体/指标/断言/结构）；`mode=summary` 文档摘要 | analysis, deep |
+| `extract_keywords` | 关键术语和实体提取（扩展面） | analysis |
+| `cross_document_analysis` | 跨文档主题/差异/趋势分析 | analysis, deep |
+| `generate_report` | 结构化 Markdown 报告生成 | analysis, report |
 | `list_documents` | 列出知识库文档（ID/文件名/状态/日期） | management |
 | `get_document_info` | 文档详情（状态/分块数/大小/元数据） | management |
-| `list_conversations` | 列出用户的聊天会话 | conversation, management |
-| `get_conversation_history` | 获取会话消息历史 | conversation |
-| `list_prompt_templates` | 列出提示词模板 | prompts |
-| `get_prompt_template` | 获取指定模板内容 | prompts |
-| `get_current_time` | 当前日期时间 | utility |
+| `list_conversations` | 列出用户的聊天会话（扩展面） | conversation, management |
+| `get_conversation_history` | 获取会话消息历史（扩展面） | conversation |
+| `list_prompt_templates` | 列出提示词模板（扩展面） | prompts |
+| `get_prompt_template` | 获取指定模板内容（扩展面） | prompts |
 
-### 新增工具 (14) — `tools/` 包
+> 旧名 `vector_search` / `summarize_document` / `get_current_time` 已合并（hidden 保留注册，经 `TOOL_ALIASES` 路由到规范名，不再进 schema）。
+
+### 工具包工具 (21) — `tools/` 包
+
+> 下表为功能示意，非完整清单（完整注册列表见 `GET /api/v1/agent/tools`）。
 
 | 工具 | 描述 | 标签 | 安全 |
 |------|------|------|------|
-| `web_search` | DuckDuckGo 网页搜索（标题+URL+摘要） | web, external, search | 限流 10次/分钟 |
-| `fetch_webpage` | 网页正文提取（≤5000 字符） | web, external | — |
-| `execute_python` | 沙箱化 Python（RestrictedPython + subprocess, 10s 超时） | code, compute | **默认禁用** |
-| `execute_sql` | 组织数据库只读查询（LIMIT 100, 5s 超时） | code, data | **默认禁用** |
-| `analyze_data` | 数值统计分析（均值/方差/中位数/四分位数/趋势） | analysis, data | — |
-| `compare_documents` | 2-5 篇文档对比（相似点/差异/关键主题） | analysis, documents | — |
+| `web_search` | 实时搜索（DuckDuckGo）；`action=fetch` 网页正文提取（≤5000 字符，SSRF 逐跳校验） | web, external, search | 限流 10次/分钟 |
+| `execute_python` | 沙箱化 Python（RestrictedPython + subprocess, 10s 超时） | code, compute | **默认禁用 / 需审批** |
+| `execute_sql` | 组织数据库只读查询（LIMIT 100, 5s 超时） | code, data | **默认禁用 / 需审批** |
+| `utility` | 计算、格式转换、语言检测、数值统计、当前时间（不执行代码） | utility, compute | 低风险 |
+| `compare_documents` | 2-5 篇文档对比（扩展面） | analysis, documents | — |
 | `translate_text` | 30+ 语言翻译 | language, translation | — |
-| `detect_language` | 语言检测（名称/ISO 代码/置信度） | language | — |
-| `calculate` | 安全数学表达式求值 | utility, compute | — |
-| `format_converter` | JSON ↔ YAML ↔ CSV ↔ Markdown 格式互转 | utility, format | — |
-| `get_system_status` | ES 索引统计 + Redis 内存 + DB 表统计 | utility, system | — |
+| `get_system_status` | 本组织已索引 chunk 数 + Redis 内存 + 本组织 DB 统计（扩展面，按 org 过滤，issue #257） | utility, system | 需登录（缺 org 拒答） |
+| `load_skill_reference` | 技能清单/指南/参考文档（`skill_name` 缺省=列出全部） | skill | — |
+| `deep_research` / `document_comparison` / `knowledge_analysis` | 复合技能（扩展面） | skill | — |
+| `delegate_subtask` | 子代理委派（`enable_delegation=true` 时注入） | delegation | 默认关闭 / medium |
+| terminal 六工具 | 持久终端 PTY（`TERMINAL_ENABLED=true` 时注入） | terminal, shell | 默认关闭 / high + 强制审批 |
+| `feishu_bitable_query` | 飞书多维表格只读查询（凭据齐备时注入） | feishu | 默认关闭 |
+
+> 旧名 `fetch_webpage` / `analyze_data` / `detect_language` / `calculate` / `format_converter` / `list_skills` 已合并（hidden 保留注册，经 `TOOL_ALIASES` 路由到规范名，不再进 schema）。
+
+> 兼容口径：`disabled_tools` 中的旧名按**能力粒度**生效（`calculate` 只禁用 `utility(operation=calculate)`，`vector_search` 只禁用 `search_knowledge_base(mode=vector)`，`list_skills` 只禁用无 `skill_name` 的列表调用），不会隐藏整个规范工具；写规范名则禁用整个工具。
 
 ### 工具注册模式
 
@@ -241,7 +254,7 @@ MemoryBridge (app/agent/memory_bridge.py)
 
 ## SSE 事件协议
 
-前端通过 SSE 接收 11 种事件类型：
+前端通过 SSE 接收 25 种事件类型：
 
 ```json
 // 思考流
@@ -264,7 +277,21 @@ MemoryBridge (app/agent/memory_bridge.py)
 {"type":"chunk","content":"..."}
 {"type":"done","plan_progress":1.0}
 {"type":"error","content":"..."}
+
+// User Commands（命令在进入 PER 前执行，不创建模型轮次）
+{"type":"command_start","content":"执行命令 /help","command_name":"help"}
+{"type":"command_result","command_name":"help","content":"## 可用命令（4）...","command_data":{"commands":[...]}}
+{"type":"command_error","command_name":"nope","content":"未知命令：/nope。输入 /help 查看可用命令。","error_type":"unknown_command"}
 ```
+
+### User Commands（服务端命令）
+
+- 入口：`POST /api/v1/commands/execute`（`{line, session_id?}`），或聊天入口的 `/` 前缀短路（`/agent/chat`、`/chat/stream` useAgent）。命令**不写用户消息、不触发模型**——命令文本绝不作为 prompt 漏给模型。
+- 清单：`GET /api/v1/commands?session_id=...`（描述/参数/权限标记/中英描述）。
+- 内置：`/help`、`/status`（会话 + 最近任务）、`/export [markdown|json]`、`/tools`。
+- 作用域：全局 + `session:<id>` agent 作用域；同层重名报错，agent 命令遮蔽全局同名/同别名命令。
+- 扩展：在 `backend/app/agent/commands/builtins.py` 声明 `Command`（name/aliases/description/args/permission/handler），或通过 `backend/commands.json`（`DOCMIND_COMMANDS_CONFIG` 覆盖路径）为指定 agent 作用域启用/禁用命令；关闭 `COMMANDS_ENABLED` 可整体回退到旧行为。
+- 边界：命令与前端提示词模板是两回事——模板只是普通提示词；只有向后端注册的命令才走无模型通道。
 
 ## 前端架构
 
@@ -305,8 +332,8 @@ SSE 客户端 (api/agent.ts)
 | 执行 | Thought→Action→Observe 循环 | 按计划步骤顺序执行 | ReAct 循环 | **步骤级重试 (3x) + 指数退避** |
 | 反思 | 无（Observation 即反馈） | 无 | LLM 自我反思 + 长期记忆 | **目标达成度评估 + pass/retry/replan** |
 | 记忆 | 无 | 无 | 向量数据库长期记忆 | **四层：STM/LTM/Work/Reflective** |
-| 工具 | 预定义工具集 | 预定义工具集 | 预定义工具集 | **25 个自注册工具 + tags 分类 + 安全分级** |
-| 流式 | 取决于实现 | 取决于实现 | 取决于实现 | **11 种 SSE 事件类型, 前端可视化** |
+| 工具 | 预定义工具集 | 预定义工具集 | 预定义工具集 | **32 个自注册工具 + tags 分类 + 安全分级** |
+| 流式 | 取决于实现 | 取决于实现 | 取决于实现 | **25 种 SSE 事件类型, 前端可视化** |
 | 多步依赖 | 不支持 | 线性依赖 | 不支持 | **完整 DAG 依赖管理** |
 | 失败恢复 | 无 | 无 | 基本反思 | **步骤级重试 + 错误上下文传递** |
 
@@ -339,7 +366,7 @@ SSE 客户端 (api/agent.ts)
 
 ```python
 AgentConfig(
-    model="deepseek-chat",
+    model="deepseek-v4-flash",
     temperature=0.1,
     enable_planning=True,       # Phase 1
     enable_reflection=True,     # Phase 3
@@ -376,10 +403,10 @@ PUT    /api/v1/agent/config         更新用户 Agent 配置
 # 健康检查
 curl http://localhost:8000/health
 
-# 登录获取 Token
+# 登录获取 Token（示例占位；现役账号密码见本地 _试用清单.md）
 curl -X POST http://localhost:8000/api/v1/auth/login/json \
   -H "Content-Type: application/json" \
-  -d '{"username":"guest","password":"123456"}'
+  -d '{"username":"tester","password":"<见 _试用清单.md>"}'
 
 # Agent 聊天 (SSE)
 curl -N -X POST http://localhost:8000/api/v1/agent/chat \
@@ -396,7 +423,7 @@ curl http://localhost:8000/api/v1/agent/tools \
 
 ```
 backend/app/agent/
-  ├── events.py          # 11 种 AgentEvent 类型
+  ├── events.py          # 25 种 AgentEvent 类型
   ├── config.py          # AgentConfig 模型 + Redis 持久化
   ├── registry.py        # 自注册工具注册表
   ├── planner.py         # Phase 1: DAG 计划生成
@@ -405,11 +432,11 @@ backend/app/agent/
   ├── loop.py            # PERAgentLoop 主循环
   ├── memory_bridge.py   # 记忆系统桥接
   ├── context.py         # 上下文压缩
-  ├── skills.py          # 技能学习
+  ├── skills.py          # 旧技能模块（仅基准/测试；生产已停用自动学习）
   ├── subagent.py        # 子代理委托
   ├── service.py         # AgentService 入口
-  ├── core_tools.py      # 原始 11 个工具
-  └── tools/             # 新增 14 个工具
+  ├── core_tools.py      # 核心工具（11 个）
+  └── tools/             # 工具包（21 个）
       ├── web_search.py
       ├── code_execution.py
       ├── data_analysis.py

@@ -14,11 +14,15 @@ Tool categories:
 # Import triggers @register_tool for each tool function
 # v2.1: 企业协同工具集
 from app.agent.tools import (
+    artifacts,  # noqa: F401  — 版本化工件（批次七；扩展面 enabled_predicate）
     code_execution,  # noqa: F401
+    curated_skill_tools,  # noqa: F401  — 技能工具（issue #200 接线）
     data_analysis,  # noqa: F401
+    delegation,  # noqa: F401  — 子代理委派（issue #199 接线）
     feishu,  # noqa: F401
     mcp_bridge,  # noqa: F401
     skills,  # noqa: F401
+    terminal,  # noqa: F401  — 持久终端六工具（issue #477）
     translation,  # noqa: F401
     utility,  # noqa: F401
     web_search,  # noqa: F401

@@ -5,6 +5,7 @@
 已按 user_id 过滤）。修复后会话查找按 id + user_id 限定；若 id 已属于他人，
 拒绝写入而不是占用该 id 新建会话。
 """
+
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -23,15 +24,26 @@ class _FakeSessionCtx:
         return False
 
 
-def _result(value):
+def _result(value, scalar=0):
     r = MagicMock()
     r.scalar_one_or_none = MagicMock(return_value=value)
+    # issue #476：seq 分配（next_message_seq）在落库前多一次 max 查询。
+    r.scalar = MagicMock(return_value=scalar)
     return r
 
 
 def _make_session(*execute_results):
     session = MagicMock()
-    session.execute = AsyncMock(side_effect=list(execute_results))
+    results = list(execute_results)
+
+    async def _execute(*args, **kwargs):
+        # issue #499：seq 分配在行锁内读计数器 + MAX 兜底 + UPDATE（多次 execute）。
+        # 未显式编排的后续查询按"无计数/无消息"安全默认应答，避免 mock 序列耗尽。
+        if results:
+            return results.pop(0)
+        return _result(None, scalar=0)
+
+    session.execute = AsyncMock(side_effect=_execute)
     session.add = MagicMock()
     session.commit = AsyncMock()
     return session
@@ -42,6 +54,7 @@ async def test_write_into_foreign_session_refused(monkeypatch):
     """会话属于其他用户时：拒绝写入，不落任何消息。"""
     session = _make_session(
         _result(None),  # id + user_id 查找：不是调用者的会话
+        _result(None),  # 墓碑查找：无
         _result("sess-1"),  # 但该 id 已被他人占用
     )
     monkeypatch.setattr(agent_module, "AsyncSessionLocal", lambda: _FakeSessionCtx(session))
@@ -59,7 +72,9 @@ async def test_owned_session_gets_messages(monkeypatch):
     owned = MagicMock()
     owned.user_id = 1
     owned.title = "Existing session"
-    session = _make_session(_result(owned))
+    # T4：落库新增 org 口径——会话归属组织须与本次有效组织一致。
+    owned.organization_id = 1
+    session = _make_session(_result(owned), _result(None, scalar=0))
     monkeypatch.setattr(agent_module, "AsyncSessionLocal", lambda: _FakeSessionCtx(session))
 
     result = await agent_module._save_session_interaction("sess-1", 1, "q", 1, "answer")
@@ -75,6 +90,7 @@ async def test_new_session_created_for_caller(monkeypatch):
     session = _make_session(
         _result(None),
         _result(None),
+        _result(None, scalar=0),  # issue #476：seq 分配查询
     )
     monkeypatch.setattr(agent_module, "AsyncSessionLocal", lambda: _FakeSessionCtx(session))
 

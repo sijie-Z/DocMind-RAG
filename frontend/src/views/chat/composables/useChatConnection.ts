@@ -7,18 +7,28 @@ import { wsService } from '@/utils/websocket'
 import type { ChatMessage, KnowledgeSource } from '@/types/chat'
 import type { WebSocketMessage } from '@/utils/websocket'
 
+/** 配额重置时间：ISO → 本地可读；坏值原样保留。 */
+const formatQuotaResetAt = (value: unknown): string => {
+  if (typeof value !== 'string' || !value) return '-'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
+}
+
 export function useChatConnection(
   messages: { value: ChatMessage[] },
   scrollToBottom: (_behavior?: ScrollBehavior, _force?: boolean) => void,
-  fetchConversations: () => Promise<void>
+  fetchConversations: () => Promise<void>,
+  getGeneration: () => string = () => '',
 ) {
   const message = useDedupedMessage()
   const { t } = useI18n()
   const chatStore = useChatStore()
   const userStore = useUserStore()
 
-  const connectionStatus = ref<'connected' | 'disconnected' | 'connecting' | 'error'>('disconnected')
-  const sseStatus = ref<'connected' | 'disconnected' | 'connecting' | 'error'>('disconnected')
+  // idle = 就绪但当前没有在途连接（SSE 空闲态、WS 手动断开）；避免把
+  // 「还没开始」渲染成「未连接」告警。error 一旦出现则保持到重新连上为止。
+  const connectionStatus = ref<'idle' | 'connected' | 'disconnected' | 'connecting' | 'error'>('idle')
+  const sseStatus = ref<'idle' | 'connected' | 'disconnected' | 'connecting' | 'error'>('idle')
   const useSSE = ref(true)
   const useStream = ref(true)
   const isLoading = ref(false)
@@ -30,6 +40,8 @@ export function useChatConnection(
   })
 
   const connectWebSocket = async () => {
+    const generation = getGeneration()
+    const ownsGeneration = () => generation === getGeneration()
     if (useSSE.value) return
     if (!userStore.isLoggedIn) return
 
@@ -37,35 +49,69 @@ export function useChatConnection(
     if (!userId || userId <= 0) {
       try {
         await userStore.getUserInfo()
+        if (!ownsGeneration()) return
         userId = userStore.userInfo?.id
         await new Promise(resolve => setTimeout(resolve, 100))
-      } catch (e) { return }
+        if (!ownsGeneration()) return
+      } catch { return }
     }
-    if (!userId || userId <= 0) return
+    if (!userId || userId <= 0 || !ownsGeneration()) return
 
     connectionStatus.value = 'connecting'
 
     wsService.off('connect'); wsService.off('disconnect'); wsService.off('error'); wsService.off('message'); wsService.off('chunk')
 
-    wsService.on('connect', () => { connectionStatus.value = 'connected' })
-    wsService.on('disconnect', () => { connectionStatus.value = 'disconnected' })
+    wsService.on('connect', () => {
+      if (ownsGeneration()) connectionStatus.value = 'connected'
+    })
+    wsService.on('disconnect', () => {
+      // 失败后连接器会继续自动重连：状态保持在 error，直到真正重连成功，
+      // 不把一次失败「降级」成看似正常的未连接。
+      if (!ownsGeneration()) return
+      if (connectionStatus.value !== 'error') connectionStatus.value = 'disconnected'
+    })
     wsService.on('error', (data: WebSocketMessage) => {
+      if (!ownsGeneration()) return
       connectionStatus.value = 'error'
-      if (data.content) message.error(data.content)
+      if (data.code === 'ORG_TOKEN_QUOTA_EXCEEDED') {
+        // 批次十四：WS 配额错误帧（后端 code + detail）按四语文案呈现，
+        // 不回退成后端中文 content，也不当网络错误。
+        const detail = data.detail || {}
+        message.error(
+          t('errors.orgTokenQuotaExceeded', {
+            used: Number(detail.used ?? 0),
+            quota: Number(detail.quota ?? 0),
+            resetAt: formatQuotaResetAt(detail.reset_at),
+          })
+        )
+      } else if (data.code === 'USER_LLM_REQUEST_FAILED') {
+        message.error(t('chat.userLlmRequestFailed'))
+      } else if (data.content) {
+        message.error(data.content)
+      }
       isLoading.value = false
     })
 
     wsService.on('chunk', (data: WebSocketMessage) => {
+      if (!ownsGeneration()) return
       isRetrieving.value = false
       if (data.conversationId && (!chatStore.currentConversation || chatStore.currentConversation.id !== data.conversationId)) {
         chatStore.setCurrentConversation({
           id: data.conversationId,
-          title: data.title || (messages.value.find(m => m.messageType === 'user')?.content?.slice(0, 20) || t('chat.newConversation')),
+          // chat WS 三类载荷（chunk/message/error，chat.py:520-545）均无 title 键——
+          // 旧读点 data.title 恒 undefined（B41）；直接用首条用户消息回退命名
+          title: messages.value.find(m => m.messageType === 'user')?.content?.slice(0, 20) || t('chat.newConversation'),
           userId: userId!,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
         })
         fetchConversations()
+      }
+      // W2-T7 项 4：流式开关关闭时 chunk 不逐字上屏，等待 'message' 终态一次性落屏
+      // （WS 与 SSE 两条传送带同一开关语义）。
+      if (!useStream.value) {
+        scrollToBottom()
+        return
       }
       const lastMsg = messages.value[messages.value.length - 1]
       if (lastMsg && lastMsg.messageType === 'assistant' && lastMsg.id === data.messageId) {
@@ -77,6 +123,7 @@ export function useChatConnection(
     })
 
     wsService.on('message', (data: WebSocketMessage) => {
+      if (!ownsGeneration()) return
       if (data.content) {
         isRetrieving.value = false
         const lastMsg = messages.value[messages.value.length - 1]
@@ -106,7 +153,8 @@ export function useChatConnection(
 
   const disconnectWebSocket = () => {
     if (wsService && typeof wsService.disconnect === 'function') wsService.disconnect()
-    connectionStatus.value = 'disconnected'
+    // 主动断开 = 回到就绪，而不是断线。
+    connectionStatus.value = 'idle'
   }
 
   const stopGeneration = () => {

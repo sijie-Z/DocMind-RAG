@@ -5,11 +5,18 @@ knowledge-base rebuild) should go through ``processor.process()`` so chunk/ES/jo
 stays consistent.
 """
 
+import asyncio
 import logging
+import os
+import socket
+import time
 import uuid
-from datetime import datetime
+from collections.abc import Callable
+from contextlib import suppress
+from contextvars import ContextVar
+from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
@@ -18,15 +25,209 @@ from app.core.elasticsearch import (
     create_index_if_not_exists,
     get_elasticsearch,
 )
+from app.core.log_safety import log_safe
+from app.core.time_utils import utcnow
 from app.models.document import Document, DocumentChunk, DocumentStatus
 from app.models.knowledge_job import KnowledgeJobStatus, KnowledgeProcessingJob
-from app.services.document_parser import document_service
+from app.rag.source_provenance import PARSER_ORIGINAL
+from app.services.clause_refs import extract_clause_fields
+from app.services.document_parser import document_service, normalize_parse_profile
+from app.services.document_status import (
+    require_count_response,
+    require_delete_by_query_response,
+)
+from app.services.document_status import verify_indexed as _verify_indexed
 from app.services.embedding_service import embedding_service
+from app.services.index_progress import (
+    STAGE_PROGRESS,
+    SUCCESS_PROGRESS,
+    IndexErrorCode,
+    IndexPipelineError,
+    IndexStage,
+    build_error_detail,
+    fallback_code,
+)
 
 logger = logging.getLogger(__name__)
 
+# 本次处理 run 的结构化阶段/错误码上下文。processor 是跨并发任务共享的单例，
+# 因此用 ContextVar（每个 asyncio task 独立）而非实例属性，避免串写。
+# 只承载元数据，不改变任何既有状态机或返回值契约。
+_current_stage: ContextVar[IndexStage | None] = ContextVar("index_stage", default=None)
+_current_code: ContextVar[IndexErrorCode | None] = ContextVar("index_error_code", default=None)
+_current_exception: ContextVar[BaseException | None] = ContextVar("index_exception", default=None)
+
+
+def _enter_stage(stage: IndexStage) -> None:
+    """在阶段边界更新上下文；无 I/O，不影响既有 on_progress 心跳回调。"""
+    _current_stage.set(stage)
+
+
+def _set_error_code(code: IndexErrorCode) -> None:
+    """记录本次失败的稳定码；后设置者更具体（如 index 写失败 → 校验失败）。"""
+    _current_code.set(code)
+
+
+def _structured_fields(
+    *, success: bool = False, code: IndexErrorCode | None = None
+) -> dict[str, Any]:
+    """供 DB UPDATE 使用的结构化字段；不触碰 parse_error/error_message。"""
+    stage = _current_stage.get()
+    if success:
+        return {
+            "index_stage": IndexStage.INDEX.value,
+            "index_progress": SUCCESS_PROGRESS,
+            "index_error_code": None,
+            "index_error_detail": None,
+        }
+    resolved = code or _current_code.get() or fallback_code(stage)
+    return {
+        "index_stage": stage.value if stage is not None else None,
+        "index_progress": STAGE_PROGRESS.get(stage, 0),
+        "index_error_code": resolved.value,
+        "index_error_detail": build_error_detail(
+            stage, _current_exception.get(), code=resolved.value
+        ),
+    }
+
+
 # 文档处理并发锁：Redis SETNX + TTL 兜底，防止同一文档被并发重复处理
-_LOCK_TTL_SECONDS = 600
+#
+# 2026-11-15 实测：原先 TTL=600s、心跳 200s。worker 被 kill 后残留的锁会把**整个分区**
+# 头阻塞近 10 分钟（Kafka 不提交偏移 → 同一条消息每 5s 重投 → 其后所有文档停在 PENDING）。
+# 实测：上传 10 份只处理 2 份，其余 20+ 分钟不动。
+#
+# 现在：TTL 180s、心跳 60s，锁值带 **worker 身份**，并维护 worker 存活键 —— 同伴据此判定
+# 持有者已死并当场接管，最坏阻塞从 600s 降到存活键 TTL（≈150s）。
+_WORKER_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+_LOCK_TTL_SECONDS = 180
+# 持锁期间每 1/3 TTL 续期一次：大文档解析/向量化/批量索引可能远超 TTL，
+# 不续期则锁中途过期、第二个 worker 并发处理同一文档（A3-P0）。
+_LOCK_HEARTBEAT_INTERVAL_SECONDS = max(30, _LOCK_TTL_SECONDS // 3)
+# worker 存活键 TTL：2.5 × 心跳 —— 连续错过 2 次续期才判定持有者已死。
+_ALIVE_TTL_SECONDS = int(_LOCK_HEARTBEAT_INTERVAL_SECONDS * 2.5)
+
+# 锁的**绝对最长持有时间**（lease 上限）。
+#
+# 为什么需要：死锁可以由同伴接管（存活键消失），但「活着却卡死」的持有者会一直续期 ——
+# 存活键有效、TTL 也不过期，于是消费端的 DEFERRED 永无终点，整个分区头阻塞且没有尽头
+# （issue #708）。有绝对上限后：到点续期失败 → 持有者在下一个 checkpoint 中止（不再写
+# chunk/ES），同伴可立即 CAS 接管，分区继续推进。
+_LOCK_MAX_HOLD_SECONDS = 1800
+
+
+def _now_ms() -> int:
+    """当前 epoch 毫秒（lease 计算用；与 Redis TTL 同一时钟语义）。"""
+    return int(time.time() * 1000)
+
+
+def _worker_alive_key(worker_id: str | None = None) -> str:
+    """worker 存活键：锁的同伴用它判断持有者是否还活着。"""
+    return f"worker:{worker_id or _WORKER_ID}:alive"
+
+
+def _lock_value(token: str, worker_id: str | None = None, deadline_ms: int | None = None) -> str:
+    """锁值 = `<worker_id>|<token>|<deadline_ms>`。
+
+    - token：只续/只删自己的锁；
+    - worker_id：同伴据此判断持有者是否存活；
+    - deadline_ms：lease 绝对上限，过期即可被接管（无论持有者是否存活）。
+    """
+    stamp = "" if deadline_ms is None else str(deadline_ms)
+    return f"{worker_id or _WORKER_ID}|{token}|{stamp}"
+
+
+def _parse_lock_value(value: str) -> tuple[str, str, int | None]:
+    """解析锁值，兼容旧的两段式（`worker|token`，无 deadline）。"""
+    parts = str(value).split("|")
+    holder = parts[0] if parts else ""
+    token = parts[1] if len(parts) > 1 else ""
+    deadline: int | None = None
+    if len(parts) > 2 and parts[2].strip():
+        with suppress(ValueError):
+            deadline = int(parts[2])
+    return holder, token, deadline
+
+
+# 只续/只删**自己**的锁：值必须等于本 run 的 token。
+# 否则 TTL 过期后新持有者刚拿到的锁会被旧 run 的释放/续期踩掉。
+_LOCK_RENEW_SCRIPT = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('expire', KEYS[1], ARGV[2])
+end
+return 0
+"""
+_LOCK_RELEASE_SCRIPT = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call('del', KEYS[1])
+end
+return 0
+"""
+# 接管死锁：只有当前值仍是「观察到的旧值」时才覆盖（compare-and-swap），
+# 避免两个 worker 同时抢同一条死锁时后者踩掉前者刚拿到的锁。
+_LOCK_STEAL_SCRIPT = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3])
+    return 1
+end
+return 0
+"""
+
+
+class DeferredOutcome:
+    """第三种终局：消息**未了结**，必须延迟重投（不提交偏移、不记失败）。"""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:  # pragma: no cover - 调试辅助
+        return "DEFERRED"
+
+
+DEFERRED = DeferredOutcome()
+
+
+class StaleRunOutcome:
+    """内部哨兵：该消息对应的 job 已完成（SUCCESS）——陈旧重投，不得再触碰文档。"""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:  # pragma: no cover - 调试辅助
+        return "STALE_RUN"
+
+
+STALE_RUN = StaleRunOutcome()
+
+
+def _original_text_and_provenance(chunk_data: dict) -> tuple[str | None, str]:
+    """Return only a real parser original; never promote retrieval text as a fallback."""
+    original_text = chunk_data.get("original_text")
+    if isinstance(original_text, str) and original_text.strip():
+        return original_text, "parser_original"
+    return None, "legacy_unverified"
+
+
+def _graph_chunk_text(chunk_data: dict) -> str:
+    """GraphRAG 抽取输入：只有被 parser_original 标记证实且非空的 O 才算原文。
+
+    与 preview/review/backfill 的读口径一致；无标记、空白或非字符串
+    original_text 一律回退 chunk_text（检索增强文本）。
+    """
+    original_text = chunk_data.get("original_text")
+    if (
+        chunk_data.get("text_provenance") == PARSER_ORIGINAL
+        and isinstance(original_text, str)
+        and original_text.strip()
+    ):
+        return original_text
+    return str(chunk_data.get("chunk_text") or "")
+
+
+class LockLostError(Exception):
+    """持锁 run 在阶段边界发现锁已被接管：立即中止，不再写终态/索引。"""
+
+
+def _noop() -> None:
+    """默认进度回调（不关心进度的调用方）。"""
 
 
 class DocumentProcessor:
@@ -34,112 +235,542 @@ class DocumentProcessor:
 
     def __init__(self):
         self.parser = document_service
+        # document_id -> 本次处理 run 的锁 token（续期/释放时校验归属）
+        self._lock_tokens: dict[str, str] = {}
+        # document_id -> lease 绝对上限（epoch ms）：到点必须停手
+        self._lock_deadlines: dict[str, int] = {}
+        # 心跳续期发现锁已被接管的 document_id 集合：阶段边界据此中止本 run
+        self._lock_lost: set[str] = set()
 
     async def _acquire_processing_lock(self, document_id: str) -> bool | None:
-        """Redis SETNX 并发锁。
+        """Redis SETNX 并发锁（值 = `<worker_id>|<token>|<deadline_ms>`）。
+
+        抢不到锁时按序判断能否接管（都是为了不让一条消息把整个分区堵死）：
+        1. 持有者 **lease 已过期** → 接管（即便它还"活着"：活着但卡死同样必须让路，issue #708）；
+        2. 持有者 worker 的**存活键不存在**（进程已死）→ 接管。
 
         Returns:
-            True  — 成功获取锁（处理完成后需释放）；
-            False — 同一文档已有任务在处理，本次应跳过；
+            True  — 拿到锁（含接管；处理完成后需释放）；
+            False — 同一文档有**活着的、lease 未过期**的处理者在跑，本次**不得**当成功提交；
             None  — Redis 不可用，降级为不加锁直接处理（与现有容错风格一致）。
         """
+        from app.core.redis import get_redis
+
         try:
-            from app.core.redis import get_redis
             client = await get_redis()
-            acquired = await client.set(
-                f"doc:{document_id}:processing", "1", nx=True, ex=_LOCK_TTL_SECONDS
-            )
-            return bool(acquired)
         except Exception as e:
-            logger.warning(
-                "[DOC_PROC] Redis unavailable, processing without lock: %s", e
-            )
+            logger.warning("[DOC_PROC] Redis unavailable, processing without lock: %s", e)
             return None
 
-    async def _release_processing_lock(self, document_id: str) -> None:
-        """释放并发锁；释放失败时由 TTL 兜底过期。"""
+        key = f"doc:{document_id}:processing"
+        token = uuid.uuid4().hex
+        deadline_ms = _now_ms() + _LOCK_MAX_HOLD_SECONDS * 1000
+        value = _lock_value(token, deadline_ms=deadline_ms)
+        try:
+            acquired = await client.set(key, value, nx=True, ex=_LOCK_TTL_SECONDS)
+            if acquired:
+                self._remember_lock(document_id, token, deadline_ms)
+                await self._mark_worker_alive(client)
+                return True
+
+            holder = await client.get(key)
+            if holder and await self._takeover_if_possible(
+                client, key, str(holder), value, document_id
+            ):
+                self._remember_lock(document_id, token, deadline_ms)
+                await self._mark_worker_alive(client)
+                return True
+            return False
+        except Exception as e:
+            logger.warning("[DOC_PROC] Redis lock error, processing without lock: %s", e)
+            return None
+
+    def _remember_lock(self, document_id: str, token: str, deadline_ms: int) -> None:
+        self._lock_tokens[document_id] = token
+        self._lock_deadlines[document_id] = deadline_ms
+
+    async def _mark_worker_alive(self, client) -> None:
+        """刷新本 worker 的存活键（锁的同伴据此判断持有者是否还活着）。"""
+        with suppress(Exception):
+            await client.set(_worker_alive_key(), "1", ex=_ALIVE_TTL_SECONDS)
+
+    async def _takeover_if_possible(
+        self, client, key: str, holder_value: str, new_value: str, document_id: str
+    ) -> bool:
+        """lease 过期 或 持有者已死 → CAS 接管；否则不抢。"""
+        holder_worker, _token, deadline_ms = _parse_lock_value(holder_value)
+        if not holder_worker or holder_worker == _WORKER_ID:
+            # 自己（或无法识别的旧格式值）持有的锁交给 TTL，不做接管
+            return False
+
+        lease_expired = deadline_ms is not None and deadline_ms < _now_ms()
+        if not lease_expired:
+            try:
+                alive = await client.exists(_worker_alive_key(holder_worker))
+            except Exception:
+                return False  # 无法确认存活 → 保守不抢
+            if alive:
+                return False
+
+        stolen = await client.eval(
+            _LOCK_STEAL_SCRIPT,
+            1,
+            key,
+            holder_value,
+            new_value,
+            str(_LOCK_TTL_SECONDS),
+        )
+        if stolen:
+            logger.warning(
+                "[DOC_PROC] took over lock document_id=%s holder=%s reason=%s",
+                document_id,
+                holder_worker,
+                "lease_expired" if lease_expired else "holder_dead",
+            )
+        return bool(stolen)
+
+    async def _renew_processing_lock(self, document_id: str) -> bool:
+        """按 TTL 心跳续期（同时刷新 worker 存活键）；token 不匹配或 lease 到顶返回 False。"""
+        token = self._lock_tokens.get(document_id)
+        if not token:
+            return False
+        deadline_ms = self._lock_deadlines.get(document_id)
+        if deadline_ms is not None and _now_ms() + _LOCK_TTL_SECONDS * 1000 > deadline_ms:
+            # lease 绝对上限到了：不再续期，标记锁已丢 → 下一个 checkpoint 中止本 run，
+            # 让同伴（或本 worker 的下一次投递）接管，避免"活着但卡死"无限阻塞分区（#708）。
+            self._lock_lost.add(document_id)
+            logger.error(
+                "[DOC_PROC] lease limit reached document_id=%s (max hold=%ss): "
+                "stop renewing, abort at next checkpoint",
+                document_id,
+                _LOCK_MAX_HOLD_SECONDS,
+            )
+            return False
         try:
             from app.core.redis import get_redis
-            client = await get_redis()
-            await client.delete(f"doc:{document_id}:processing")
-        except Exception as e:
-            logger.warning(
-                "[DOC_PROC] Redis lock release failed (TTL will expire): %s", e
-            )
 
-    async def process(self, document_id: str, job_id: int | None = None) -> bool:
+            client = await get_redis()
+            renewed = await client.eval(
+                _LOCK_RENEW_SCRIPT,
+                1,
+                f"doc:{document_id}:processing",
+                _lock_value(token, deadline_ms=deadline_ms),
+                str(_LOCK_TTL_SECONDS),
+            )
+            await self._mark_worker_alive(client)
+            if not renewed:
+                # 锁已过期且被他人接管：本 run 必须尽快中止（阶段边界检查），
+                # 否则两个 run 会交替重写 chunk/ES（最后写入者胜）。
+                self._lock_lost.add(document_id)
+                logger.error(
+                    "[DOC_PROC] lock lost during processing document_id=%s: "
+                    "token no longer owns the lock; aborting at next checkpoint",
+                    document_id,
+                )
+            return bool(renewed)
+        except Exception as e:
+            logger.warning("[DOC_PROC] Redis lock renewal failed (TTL will expire): %s", e)
+            return False
+
+    async def _lock_heartbeat_loop(self, document_id: str) -> None:
+        """持锁期间周期续期，直到被 ``process`` 取消。"""
+        while True:
+            await asyncio.sleep(_LOCK_HEARTBEAT_INTERVAL_SECONDS)
+            await self._renew_processing_lock(document_id)
+
+    def _checkpoint(self, document_id: str, notify: Callable[[], None]) -> None:
+        """阶段边界：先刷新进度/心跳，再检查锁归属；丢失则中止本 run。"""
+        notify()
+        if document_id in self._lock_lost:
+            raise LockLostError(document_id)
+
+    async def _release_processing_lock(self, document_id: str) -> None:
+        """释放并发锁（token 匹配才删）；释放失败时由 TTL 兜底过期。"""
+        token = self._lock_tokens.pop(document_id, None)
+        deadline_ms = self._lock_deadlines.pop(document_id, None)
+        try:
+            from app.core.redis import get_redis
+
+            client = await get_redis()
+            if token:
+                await client.eval(
+                    _LOCK_RELEASE_SCRIPT,
+                    1,
+                    f"doc:{document_id}:processing",
+                    _lock_value(token, deadline_ms=deadline_ms),
+                )
+            else:  # 兼容旧路径/测试替身：无 token 时按原语义删除键
+                await client.delete(f"doc:{document_id}:processing")
+        except Exception as e:
+            logger.warning("[DOC_PROC] Redis lock release failed (TTL will expire): %s", e)
+
+    async def process(
+        self,
+        document_id: str,
+        job_id: int | None = None,
+        on_progress: Callable[[], None] | None = None,
+        parse_profile: str | None = None,
+    ) -> bool | DeferredOutcome:
         """Run the full document pipeline once.
 
         Old chunks and ES entries are replaced only after a successful parse, so a
         retry never leaves partial duplicates behind.
+
+        ``on_progress``（可选）在每个阶段边界各调用一次：worker 用它刷新心跳，
+        避免单篇大文档的长耗时解析/向量化被健康检查误判为"卡死"（issue #156）。
+
+        返回值契约（issue #301 批 D / #30 起对 consumer 生效；A3-P0 增加第三种）：
+
+        - ``True``——该消息**已了结**：本进程完成索引，或经判断无需（也不应）重投的
+          跳过（对象已不存在——响亮日志）。consumer 可以安全提交偏移；
+        - ``False``——处理**失败**：文档与任务已尽力如实落 ``FAILED``（含原因），
+          consumer 必须按"未提交偏移"处理（走受限重投，见 ``worker/consumer.py``
+          的 ``MAX_DELIVERY_ATTEMPTS``），绝不允许当成功提交；
+        - ``DEFERRED``——**未了结**（锁被另一处理者持有）：既不是成功也不是失败。
+          consumer 必须不提交偏移、不计失败预算，把消息回卷做延迟重投——持锁者
+          崩溃时这条投递是文档唯一的恢复路径（A3-P0：修前这里返回 True，
+          偏移被提交后文档永久卡 PARSING）。
         """
-        logger.info("[DOC_PROC] start document_id=%s job_id=%s", document_id, job_id)
+        notify = on_progress or _noop
+        # 每次 run 从干净的结构化上下文开始；processor 单例被并发任务共享。
+        _current_stage.set(None)
+        _current_code.set(None)
+        _current_exception.set(None)
+        self._lock_lost.discard(document_id)
         lock_acquired = await self._acquire_processing_lock(document_id)
         if lock_acquired is False:
-            logger.info(
-                "[DOC_PROC] skip document_id=%s job_id=%s: already being processed",
+            # A3-P0：锁竞争不得当成功提交。持锁者自己的投递在成功前不会提交偏移，
+            # 本消息保持未提交 → 崩溃/超时后 Kafka 仍能重投，不会留下永久 PARSING。
+            logger.warning(
+                "[DOC_PROC] defer document_id=%s job_id=%s: another worker holds the "
+                "lock; message stays uncommitted for delayed redelivery",
                 document_id,
                 job_id,
             )
-            return False
+            return DEFERRED
+        notify()
+        heartbeat_task: asyncio.Task | None = None
+        doc = None
+        if lock_acquired is True:
+            heartbeat_task = asyncio.create_task(self._lock_heartbeat_loop(document_id))
         try:
+            try:
+                profile = normalize_parse_profile(parse_profile)
+            except ValueError as exc:
+                # 消息自身的永久缺陷：按终局失败处理（文档/job 落 FAILED，
+                # 返回 True 让 consumer 提交偏移），绝不抛出去变成毒消息重投。
+                # 外层 finally 仍会释放 processing 锁/心跳，不留悬挂状态。
+                _current_stage.set(IndexStage.PARSE)
+                _set_error_code(IndexErrorCode.PARSE_PROFILE_INVALID)
+                logger.error(
+                    "[DOC_PROC] invalid parse_profile, terminal failure document_id=%s "
+                    "job_id=%s error=%s",
+                    document_id,
+                    job_id,
+                    exc,
+                )
+                await self._mark_failed(document_id, str(exc), job_id)
+                return True
+            logger.info(
+                "[DOC_PROC] start document_id=%s job_id=%s parse_profile=%s",
+                document_id,
+                job_id,
+                profile,
+            )
             doc = await self._load_and_mark_parsing(document_id, job_id)
             if doc is None:
-                return False
+                _set_error_code(IndexErrorCode.DOCUMENT_NOT_FOUND)
+            if doc is STALE_RUN:
+                # A3-P0：该 job 已 SUCCESS（INDEXED 与 job 成功同事务提交）。
+                # 这是「成功提交后、偏移提交前」崩溃造成的重投：绝不能再进入
+                # PARSING/FAILED，否则一次重投失败就能把 INDEXED 终态打回 FAILED。
+                logger.info(
+                    "[DOC_PROC] stale redelivery of completed job, keeping terminal "
+                    "state document_id=%s job_id=%s",
+                    document_id,
+                    job_id,
+                )
+                return True
+            if doc is None:
+                # 对象已不存在：重投永远不会成功——响亮记录后视同"已了结"，
+                # 避免 consumer 对毒消息做无意义的重投/重启循环。同时把 job
+                # 收敛为 FAILED，避免启动对账每次重启都重新调度这个孤儿任务。
+                logger.error("[DOC_PROC] document not found, message is terminal: %s", document_id)
+                await self._mark_job_failed(job_id, "文档不存在，任务无法继续（终局）")
+                return True
 
-            parse_result = await self.parser.parse_document(
-                doc.file_path, str(doc.organization_id)
-            )
+            # auto 走原有两参调用，兼容既有 parser 替身/自定义实现；
+            # 非 auto 才传第三参（档位差异仅在 PDF 解析内部生效）。
+            _enter_stage(IndexStage.PARSE)
+            try:
+                if profile == "auto":
+                    parse_result = await self.parser.parse_document(
+                        doc.file_path, str(doc.organization_id)
+                    )
+                else:
+                    parse_result = await self.parser.parse_document(
+                        doc.file_path, str(doc.organization_id), parse_profile=profile
+                    )
+            except Exception as exc:
+                # 保留原异常文本（parse_error 契约不变），只附加稳定码。
+                text = str(exc)
+                code = (
+                    IndexErrorCode.PARSE_UNSUPPORTED_FORMAT
+                    if "不支持的文件格式" in text
+                    else IndexErrorCode.PARSE_FAILED
+                )
+                raise IndexPipelineError(text, code=code) from exc
+            self._checkpoint(document_id, notify)
+            # 分块阶段：parse_document 内部完成语义切分；此处对分块结果做校验
+            # （空白块剔除/空内容护栏），失败归 chunk 阶段。
+            _enter_stage(IndexStage.CHUNK)
+            # 下游 chunk meta_data 来自 chunk["metadata"]：强制把实际档位注入，
+            # 兼容 parser 替身/旧实现不写该字段的情况（无 DB migration）。
+            profile_used = parse_result.get("parse_profile_used", profile)
+            for chunk_info in parse_result.get("chunks", []):
+                chunk_meta = chunk_info.get("metadata")
+                if isinstance(chunk_meta, dict):
+                    chunk_meta.setdefault("parse_profile", profile_used)
             chunks_data = parse_result.get("chunks", [])
+            # issue #301 批 D（#28）：先剔除全空白 chunk 再判空。修前只看"列表非空"，
+            # 而扫描件/OCR 缺失时解析链会产出一个**空文本 chunk**（content="" →
+            # semantic_chunker 返回 [{"text": ""}]）——空内容因此绕过本护栏，
+            # 一路向量化并写 INDEXED（"已完成"的文档永远搜不到）。空内容 = 处理失败。
+            non_empty = [c for c in chunks_data if (c.get("chunk_text") or "").strip()]
+            if len(non_empty) != len(chunks_data):
+                logger.warning(
+                    "[DOC_PROC] dropped %d blank chunk(s) document_id=%s",
+                    len(chunks_data) - len(non_empty),
+                    document_id,
+                )
+            chunks_data = non_empty
             if not chunks_data:
-                raise ValueError("文件解析后无内容，可能为空文件或解析失败。")
+                _set_error_code(IndexErrorCode.CHUNK_EMPTY)
+                raise ValueError(
+                    "文件解析后无有效文本内容：可能为空文件、扫描件（OCR 依赖不可用）或解析失败。"
+                )
 
-            embeddings = await self._get_embeddings(
-                [c["chunk_text"] for c in chunks_data]
-            )
+            # 嵌入阶段：向量化入口即进入 embed，任何失败都归 embed 阶段。
+            _enter_stage(IndexStage.EMBED)
+            embeddings = await self._get_embeddings([c["chunk_text"] for c in chunks_data])
+            self._checkpoint(document_id, notify)
             if len(embeddings) != len(chunks_data):
+                _set_error_code(IndexErrorCode.EMBED_COUNT_MISMATCH)
                 raise ValueError(
                     f"向量生成数量与文本块数量不匹配: {len(embeddings)} vs {len(chunks_data)}"
                 )
 
+            # 索引阶段：DB chunk 替换 + ES delete/bulk/回读校验都在此完成。
+            # 必须先把阶段切到 index，否则这些失败会被误标为 embed 阶段。
+            _enter_stage(IndexStage.INDEX)
             await self._replace_document_state(doc, chunks_data, embeddings)
+            self._checkpoint(document_id, notify)
             await self._mark_success(document_id, chunks_data, job_id)
-            logger.info(
-                "[DOC_PROC] done document_id=%s chunks=%d", document_id, len(chunks_data)
-            )
+            # 注意：这里只刷新进度心跳，不再做锁归属检查——INDEXED/job SUCCESS
+            # 已经提交，锁在成功后被接管不影响终态；若在此抛 DEFERRED，会永久
+            # 跳过下面的图谱抽取（重投会因 job SUCCESS 走 STALE_RUN）。
+            notify()
+            # 图谱抽取（GraphRAG 写链 a8a3d155）：放在 INDEXED 落库之后、独立
+            # try/except 内（见 _extract_graph_safely）——抽取失败/LLM 不可用
+            # 不得把已成功的文档拖成 FAILED。
+            await self._extract_graph_safely(doc, chunks_data)
+            logger.info("[DOC_PROC] done document_id=%s chunks=%d", document_id, len(chunks_data))
             return True
-        except Exception as e:
-            logger.error(
-                "[DOC_PROC] failed document_id=%s: %s", document_id, e, exc_info=True
+        except LockLostError:
+            # 锁被接管：不写 FAILED（文档可能由新持有者正常推进），按未了结处理，
+            # 让 consumer 重投；若新持有者已完成，重投会走 STALE_RUN 跳过。
+            logger.warning(
+                "[DOC_PROC] aborting run on lost lock document_id=%s job_id=%s "
+                "(no terminal state written; message must be redelivered)",
+                document_id,
+                job_id,
             )
-            await self._mark_failed(document_id, str(e), job_id)
+            return DEFERRED
+        except Exception as e:
+            # 包装异常时以原始 cause 的类名写脱敏详情，便于运维定位真实故障源。
+            _current_exception.set(e.__cause__ if isinstance(e, IndexPipelineError) else e)
+            if isinstance(e, IndexPipelineError):
+                _set_error_code(e.index_error_code)
+            logger.error("[DOC_PROC] failed document_id=%s: %s", document_id, e, exc_info=True)
+            preserve_indexed = (
+                getattr(doc, "_reprocess_previous_status", None) == DocumentStatus.INDEXED
+                and not getattr(doc, "_db_chunks_committed", False)
+                and not getattr(doc, "_es_delete_started", False)
+            )
+            if preserve_indexed:
+                logger.info(
+                    "[DOC_PROC] rebuild failed before DB chunk commit and ES delete; "
+                    "restoring INDEXED document_id=%s job_id=%s",
+                    log_safe(document_id),
+                    job_id,
+                )
+                await self._mark_failed(document_id, str(e), job_id, preserve_indexed=True)
+            else:
+                await self._mark_failed(document_id, str(e), job_id)
             return False
         finally:
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await heartbeat_task
             if lock_acquired is True:
                 await self._release_processing_lock(document_id)
 
     async def _load_and_mark_parsing(
         self, document_id: str, job_id: int | None
-    ) -> Document | None:
+    ) -> Document | None | StaleRunOutcome:
+        """加载文档并推进到 PARSING；陈旧重投返回 ``STALE_RUN``（不触碰状态）。
+
+        陈旧判定（A3-P0，独立对抗评审 B2）：该消息携带的 job 已 ``SUCCESS``
+        ——意味着上一 run 已把文档写成 INDEXED（两者同事务提交），本次是
+        「成功提交后、偏移提交前」崩溃造成的重投；或消息没有 job 且文档已
+        INDEXED（无 job 的重复投递）。这两种情况一律跳过，否则重投 run 一旦
+        解析失败，就会把 INDEXED 终态打回 FAILED。
+
+        有意重处理（知识库重建）会创建**新的 QUEUED job**，不命中判定。
+        """
         async with AsyncSessionLocal() as session:
             doc = (
-                await session.execute(
-                    select(Document).where(Document.id == document_id)
-                )
+                await session.execute(select(Document).where(Document.id == document_id))
             ).scalar_one_or_none()
             if not doc:
                 logger.error("[DOC_PROC] document not found: %s", document_id)
                 return None
 
-            doc.status = DocumentStatus.PARSING
-            doc.parse_error = None
+            job = None
+            latest_job_id = None
             if job_id:
                 job = await session.get(KnowledgeProcessingJob, job_id)
-                if job:
-                    job.status = KnowledgeJobStatus.PROCESSING
-                    job.started_at = datetime.now()
+                # 该文档当前最新 job 的代次：比本消息 job 更新的 job 已存在时，
+                # 本消息属于被取代的旧 run（如失败重投期间用户已重建成功），
+                # 不得再进入 PARSING/FAILED（否则会把 INDEXED 终态打回）。
+                latest_job_id = (
+                    await session.execute(
+                        select(KnowledgeProcessingJob.id)
+                        .where(KnowledgeProcessingJob.document_id == document_id)
+                        .order_by(KnowledgeProcessingJob.id.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+            superseded = latest_job_id is not None and job_id is not None and latest_job_id > job_id
+            if (
+                (job is not None and job.status == KnowledgeJobStatus.SUCCESS)
+                or superseded
+                or (job is None and doc.status == DocumentStatus.INDEXED)
+            ):
+                logger.info(
+                    "[DOC_PROC] skip stale run (job SUCCESS / superseded by newer job "
+                    "/ duplicate delivery of INDEXED document) document_id=%s "
+                    "job_id=%s latest_job_id=%s",
+                    document_id,
+                    job_id,
+                    latest_job_id,
+                )
+                return STALE_RUN
+
+            # 仅本次 run 的瞬态上下文，不落库/不改迁移。只有 DB chunk 替换
+            # 尚未提交且 ES delete 尚未开始时，失败才可恢复最后可用版本。
+            doc._reprocess_previous_status = (
+                doc.status if job is not None and job.trigger_type == "reprocess" else None
+            )
+            doc._db_chunks_committed = False
+            doc._es_delete_started = False
+            doc.status = DocumentStatus.PARSING
+            doc.parse_error = None
+            doc.index_stage = IndexStage.PARSE.value
+            doc.index_progress = STAGE_PROGRESS[IndexStage.PARSE]
+            doc.index_error_code = None
+            doc.index_error_detail = None
+            if job:
+                job.status = KnowledgeJobStatus.PROCESSING
+                job.started_at = utcnow()
+                job.index_stage = IndexStage.PARSE.value
+                job.index_progress = STAGE_PROGRESS[IndexStage.PARSE]
+                job.index_error_code = None
+                job.index_error_detail = None
             await session.commit()
             return doc
+
+    async def _mark_job_failed(self, job_id: int | None, error: str) -> None:
+        """把孤儿 job 收敛为 FAILED（不覆盖已 SUCCESS 的任务）。"""
+        if not job_id:
+            return
+        async with AsyncSessionLocal() as session:
+            await session.execute(
+                update(KnowledgeProcessingJob)
+                .where(
+                    KnowledgeProcessingJob.id == job_id,
+                    KnowledgeProcessingJob.status != KnowledgeJobStatus.SUCCESS,
+                )
+                .values(
+                    status=KnowledgeJobStatus.FAILED,
+                    error_message=error,
+                    finished_at=utcnow(),
+                    **_structured_fields(),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await session.commit()
+
+    @staticmethod
+    def _build_es_source(doc: Document, chunk_id: str, chunk_index: int, chunk_data: dict) -> dict:
+        """构造写入 ES 的单条 chunk ``_source``（#188：顶层结构化字段）。
+
+        收口 #188 的三重断链：``section_title`` / ``chunk_index`` / ``chunk_id``
+        此前只存在于 ``metadata``（mapping ``enabled=false``，存而不索引）或缺失，
+        结构检索/boost 永远命中空气。此处把 mapping 已就绪的字段提升到顶层，
+        并新增 ``clause_no`` / ``section_no``（由 ``evals/clauses.py`` 的定义位
+        口径抽取，见 ``app/services/clause_refs.py``）。
+
+        条号从 ``original_text``（未加【文档背景】摘要前缀的原文）抽取——
+        摘要行不得参与「行首定义位」判定，否则上下文增强会污染条号字段。
+
+        #197：``page_number`` 提升为顶层整型字段（mapping 已就绪）。旧实现只写
+        ``metadata.page_number``（``metadata.enabled=false``，存而不索引），而
+        上游一直取不到的 None 值也让它无从救起；解析/切分侧产出页码后才真正生效。
+
+        PR1 只增加持久化：``content/chunk_text`` 仍是检索文本；``original_text``
+        只保存 parser 真实原文。缺原文时写 ``legacy_unverified``，不把检索文本
+        复制成原文。消费者仍沿用原字段，本 PR 不改变 prompt/sources/UI。
+
+        ``embedding`` 由调用方注入（本 helper 不关心向量来源，便于单测）。
+        """
+        metadata = chunk_data.get("metadata", {}) or {}
+        original_text, text_provenance = _original_text_and_provenance(chunk_data)
+        # 条款兼容可以回退到 chunk_text；持久化 original 绝不能使用该 fallback。
+        clause_fields = extract_clause_fields(original_text or chunk_data["chunk_text"])
+        source = {
+            "content": chunk_data["chunk_text"],
+            "chunk_text": chunk_data["chunk_text"],
+            "text_provenance": text_provenance,
+            "organization_id": str(doc.organization_id),
+            "document_id": doc.id,
+            # 文档级启停：检索 filter 读这个字段（旧索引无此字段时按 True 兜底）
+            "is_enabled": bool(getattr(doc, "is_enabled", True)),
+            "filename": doc.filename,
+            "file_type": (
+                doc.file_type.value if hasattr(doc.file_type, "value") else str(doc.file_type)
+            ),
+            "file_size": doc.file_size or 0,
+            "upload_time": (doc.created_at.isoformat() if doc.created_at else None),
+            "user_id": str(doc.uploaded_by),
+            "chunk_id": chunk_id,
+            "chunk_index": chunk_index,
+            "section_title": metadata.get("section_title"),
+            # #197：顶层页码（可检索/可过滤）；非 PDF 格式为 None
+            "page_number": metadata.get("page_number"),
+            "clause_no": clause_fields["clause_no"],
+            "section_no": clause_fields["section_no"],
+            "metadata": {
+                "chunk_index": chunk_index,
+                "chunk_id": chunk_id,
+                "page_number": metadata.get("page_number"),
+                "section_title": metadata.get("section_title"),
+            },
+        }
+        if original_text is not None:
+            source["original_text"] = original_text
+        return source
 
     async def _replace_document_state(
         self, doc: Document, chunks_data: list[dict], embeddings: list[list[float]]
@@ -147,121 +778,245 @@ class DocumentProcessor:
         chunk_rows: list[DocumentChunk] = []
         es_docs: list[dict] = []
 
-        for i, (chunk_data, embedding) in enumerate(
-            zip(chunks_data, embeddings, strict=False)
-        ):
+        for i, (chunk_data, embedding) in enumerate(zip(chunks_data, embeddings, strict=False)):
             chunk_id = str(uuid.uuid4())
             metadata = chunk_data.get("metadata", {}) or {}
+            original_text, text_provenance = _original_text_and_provenance(chunk_data)
+            row_metadata = {**metadata, "text_provenance": text_provenance}
+            chunk_index = chunk_data.get("chunk_index", i)
             chunk_rows.append(
                 DocumentChunk(
                     id=chunk_id,
                     document_id=doc.id,
-                    chunk_index=chunk_data["chunk_index"],
+                    chunk_index=chunk_index,
                     chunk_text=chunk_data["chunk_text"],
+                    original_text=original_text,
                     chunk_length=chunk_data["chunk_length"],
                     start_pos=chunk_data.get("start_pos"),
                     end_pos=chunk_data.get("end_pos"),
                     page_number=metadata.get("page_number"),
                     section_title=metadata.get("section_title"),
-                    meta_data=metadata,
+                    meta_data=row_metadata,
                 )
             )
+            source = self._build_es_source(doc, chunk_id, chunk_index, chunk_data)
+            source["embedding"] = embedding
             es_docs.append(
                 {
                     "_index": settings.ELASTICSEARCH_INDEX_NAME,
                     "_id": f"{doc.id}_{chunk_id}",
-                    "_source": {
-                        "content": chunk_data["chunk_text"],
-                        "chunk_text": chunk_data["chunk_text"],
-                        "embedding": embedding,
-                        "organization_id": str(doc.organization_id),
-                        "document_id": doc.id,
-                        "filename": doc.filename,
-                        "file_type": (
-                            doc.file_type.value
-                            if hasattr(doc.file_type, "value")
-                            else str(doc.file_type)
-                        ),
-                        "file_size": doc.file_size or 0,
-                        "upload_time": (
-                            doc.created_at.isoformat() if doc.created_at else None
-                        ),
-                        "user_id": str(doc.uploaded_by),
-                        "metadata": {
-                            "chunk_index": i,
-                            "chunk_id": chunk_id,
-                            "page_number": metadata.get("page_number"),
-                            "section_title": metadata.get("section_title"),
-                        },
-                    },
+                    "_source": source,
                 }
             )
 
         async with AsyncSessionLocal() as session:
-            await session.execute(
-                delete(DocumentChunk).where(DocumentChunk.document_id == doc.id)
-            )
+            await session.execute(delete(DocumentChunk).where(DocumentChunk.document_id == doc.id))
             session.add_all(chunk_rows)
             await session.commit()
+            # 旧 DB chunks 已不可恢复。此后的任何失败都只能收敛为 FAILED，
+            # 不得把「旧 ES + 新 DB」重新标成代表旧版可检索的 INDEXED。
+            doc._db_chunks_committed = True
 
         await create_index_if_not_exists()
         client = await get_elasticsearch()
-        await client.delete_by_query(
+        # delete 开始后的失败不在本阶段旧版保留承诺内。响应没有异常并不
+        # 等于删除成功：false/空响应、shard failures、超时都必须 fail closed。
+        # 严格解析与知识库删除链共用同一实现（document_status），避免再次漂移。
+        doc._es_delete_started = True
+        delete_response = await client.delete_by_query(
             index=settings.ELASTICSEARCH_INDEX_NAME,
             query={"term": {"document_id": doc.id}},
             refresh=True,
         )
-        await ElasticsearchTools.bulk_index_documents(es_docs)
+        require_delete_by_query_response(
+            delete_response, context=f"ES delete failed for document {doc.id}"
+        )
+
+        # 即使响应看似成功，也必须在 bulk 前回读确认旧 chunk 已清零；否则
+        # 「部分删除 + 部分 bulk」可能碰巧达到预期总数并混入旧版。
+        remaining_response = await client.count(
+            index=settings.ELASTICSEARCH_INDEX_NAME,
+            query={"term": {"document_id": doc.id}},
+        )
+        remaining = require_count_response(
+            remaining_response,
+            context=f"ES delete verification for document {doc.id}",
+        )
+        if remaining:
+            raise RuntimeError(
+                f"ES delete verification failed for document {doc.id}: "
+                f"{remaining} old chunk(s) remain"
+            )
+
+        try:
+            await ElasticsearchTools.bulk_index_documents(es_docs)
+        except Exception:
+            _set_error_code(IndexErrorCode.INDEX_WRITE_FAILED)
+            raise
+        # 回读确认把「INDEXED ⟹ 可检索」变成可执行断言（issue #181；
+        # bulk 的 raise_on_error 只防部分失败，不能代替这条断言——
+        # 完整说明见 document_status.verify_indexed 的 docstring；
+        # 校验范围在 #224 加严：embedding 有效性与 organization_id 一致性）。
+        # 替换成功还必须精确匹配条数且所有 chunk 完整可检索，不能只 warning。
+        try:
+            await _verify_indexed(
+                client,
+                doc.id,
+                len(es_docs),
+                organization_id=str(doc.organization_id),
+                require_complete=True,
+            )
+        except Exception:
+            _set_error_code(IndexErrorCode.INDEX_VERIFICATION_FAILED)
+            raise
 
         # 替换成功后按组织清空 RAG 缓存，避免旧内容仍命中缓存
         from app.rag.cache import RetrievalCache, SemanticCache
+
         await RetrievalCache().clear_for_org(doc.organization_id)
         await SemanticCache().clear_for_org(doc.organization_id)
 
     async def _mark_success(
         self, document_id: str, chunks_data: list[dict], job_id: int | None
     ) -> None:
+        """条件写入 INDEXED：已 INDEXED 的终态不被过期 run 的元数据覆盖（A3-P0）。
+
+        doc 条件更新与 job 终态在**同一事务**提交：避免「文档已 INDEXED、job 仍
+        QUEUED」的中间态（单次 commit 保证两者要么都写、要么都不写）。
+        """
+        now = utcnow()
         async with AsyncSessionLocal() as session:
-            doc = await session.get(Document, document_id)
-            if doc:
-                doc.status = DocumentStatus.INDEXED
-                doc.chunk_count = len(chunks_data)
-                doc.parsed_at = datetime.now()
-                doc.indexed_at = datetime.now()
-                doc.content_length = sum(len(c["chunk_text"]) for c in chunks_data)
-                doc.parse_error = None
+            result = await session.execute(
+                update(Document)
+                .where(
+                    Document.id == document_id,
+                    Document.status != DocumentStatus.INDEXED,
+                )
+                .values(
+                    status=DocumentStatus.INDEXED,
+                    chunk_count=len(chunks_data),
+                    parsed_at=now,
+                    indexed_at=now,
+                    content_length=sum(len(c["chunk_text"]) for c in chunks_data),
+                    parse_error=None,
+                    # 成功终态：结构化进度收敛到 100%，错误码/详情清空。
+                    **_structured_fields(success=True),
+                )
+                .execution_options(synchronize_session=False)
+            )
             if job_id:
                 job = await session.get(KnowledgeProcessingJob, job_id)
                 if job:
                     job.status = KnowledgeJobStatus.SUCCESS
                     job.error_message = None
-                    job.finished_at = datetime.now()
+                    job.finished_at = utcnow()
+                    for key, value in _structured_fields(success=True).items():
+                        setattr(job, key, value)
             await session.commit()
+            if not getattr(result, "rowcount", 0):
+                # SQLAlchemy 的 MySQL 方言启用 CLIENT.FOUND_ROWS，rowcount 为
+                # 「匹配行数」；0 即没有任何行满足 id + status != INDEXED
+                # （文档不存在或已是 INDEXED 终态）。
+                logger.warning(
+                    "[DOC_PROC] INDEXED 写入未生效（文档不存在或已是 INDEXED） document_id=%s",
+                    document_id,
+                )
 
     async def _mark_failed(
-        self, document_id: str, error: str, job_id: int | None
+        self,
+        document_id: str,
+        error: str,
+        job_id: int | None,
+        *,
+        preserve_indexed: bool = False,
     ) -> None:
+        """写入失败终态；符合条件的 ES 前重建失败恢复最后可用版本。"""
+        target_status = DocumentStatus.INDEXED if preserve_indexed else DocumentStatus.FAILED
+        parse_error = None if preserve_indexed else error
+        # 重建失败但保留旧版 INDEXED 时，不往文档写任何新错误字段：文档仍是旧版
+        # 可检索内容，写失败码会误导运维。结构化上下文只在真正 FAILED 时落文档。
+        doc_fields: dict[str, Any] = {} if preserve_indexed else _structured_fields()
+        job_fields = _structured_fields()
         async with AsyncSessionLocal() as session:
-            doc = await session.get(Document, document_id)
-            if doc:
-                doc.status = DocumentStatus.FAILED
-                doc.parse_error = error
+            result = await session.execute(
+                update(Document)
+                .where(
+                    Document.id == document_id,
+                    Document.status != DocumentStatus.INDEXED,
+                )
+                .values(status=target_status, parse_error=parse_error, **doc_fields)
+                .execution_options(synchronize_session=False)
+            )
             await session.commit()
+            if not getattr(result, "rowcount", 0):
+                logger.warning(
+                    "[DOC_PROC] FAILED 写入未生效（文档不存在或已是 INDEXED） "
+                    "document_id=%s error=%s",
+                    document_id,
+                    error,
+                )
 
         if job_id:
             async with AsyncSessionLocal() as session:
-                job = await session.get(KnowledgeProcessingJob, job_id)
-                if job:
-                    job.status = KnowledgeJobStatus.FAILED
-                    job.error_message = error
-                    job.finished_at = datetime.now()
-                    await session.commit()
+                # 条件写：并发成功 run 已把 job 置 SUCCESS 时，晚到的失败
+                # 不得把任务终态回退为 FAILED（预审建议②）。
+                await session.execute(
+                    update(KnowledgeProcessingJob)
+                    .where(
+                        KnowledgeProcessingJob.id == job_id,
+                        KnowledgeProcessingJob.status != KnowledgeJobStatus.SUCCESS,
+                    )
+                    .values(
+                        status=KnowledgeJobStatus.FAILED,
+                        error_message=error,
+                        finished_at=utcnow(),
+                        **job_fields,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                await session.commit()
+
+    async def _extract_graph_safely(self, doc: Document, chunks_data: list[dict]) -> None:
+        """索引成功后的知识图谱抽取（非阻塞契约）。
+
+        - 任何失败（LLM 不可用/超时/Redis 异常）只记 warning，文档保持 INDEXED，
+          绝不进入 ``_mark_failed``；
+        - llm_client 取自 RAG 管线（与 document_parser 摘要生成同口径）；
+        - 幂等由 ``graph_rag_service.ingest_document`` 的文档标记保证——
+          同一文档重复处理不会二次叠加图谱数据。
+        """
+        try:
+            from app.services.graph_rag_service import graph_rag_service
+            from app.services.rag_service import rag_service
+
+            # 图谱实体抽取的输入是原文 O——与 DB/preview 同口径：只有
+            # parser_original 标记证实且非空的 original_text 才算原文，
+            # legacy/无标记/空白一律回退检索增强文本。
+            text = "\n".join(_graph_chunk_text(c) for c in chunks_data)
+            result = await graph_rag_service.ingest_document(
+                document_id=doc.id,
+                organization_id=doc.organization_id,
+                text=text,
+                llm_client=rag_service.openai_client,
+            )
+            if result["status"] == "skipped":
+                logger.info("[DOC_PROC] graph skipped (already ingested) document_id=%s", doc.id)
+            else:
+                logger.info(
+                    "[DOC_PROC] graph extracted document_id=%s entities=%d",
+                    doc.id,
+                    result["entities"],
+                )
+        except Exception as e:
+            logger.warning(
+                "[DOC_PROC] graph extraction failed (non-blocking) document_id=%s: %s",
+                doc.id,
+                e,
+            )
 
     async def _get_embeddings(self, texts: list[str]) -> list[list[float]]:
         """Batch embedding with stable length; empty text becomes a placeholder."""
-        cleaned = [
-            t.replace("\n", " ") if t and t.strip() else " " for t in texts
-        ]
+        cleaned = [t.replace("\n", " ") if t and t.strip() else " " for t in texts]
         return await embedding_service.get_embeddings(cleaned)
 
 

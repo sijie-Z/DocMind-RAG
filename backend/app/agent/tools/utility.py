@@ -4,7 +4,7 @@ import json
 import logging
 from typing import Any
 
-from app.agent.registry import register_tool
+from app.agent.registry import ToolResult, extended_surface_enabled, register_tool
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,10 @@ logger = logging.getLogger(__name__)
         "required": ["expression"],
     },
     tags=["utility", "compute"],
+    # issue #509：能力已合并进 utility(operation=calculate)；保留注册与 handler
+    # （不删工具、旧名可用），但不再进 schema；旧名经 TOOL_ALIASES 路由。
+    hidden=True,
+    superseded_by="utility",
 )
 async def calculate(expression: str, **_: Any) -> str:
     import ast
@@ -36,22 +40,42 @@ async def calculate(expression: str, **_: Any) -> str:
 
     # Safe math functions and constants
     safe_dict = {
-        "sqrt": math.sqrt, "sin": math.sin, "cos": math.cos,
-        "tan": math.tan, "asin": math.asin, "acos": math.acos,
-        "atan": math.atan, "atan2": math.atan2, "log": math.log,
-        "log2": math.log2, "log10": math.log10, "exp": math.exp,
-        "abs": abs, "ceil": math.ceil, "floor": math.floor,
-        "factorial": math.factorial, "gcd": math.gcd,
-        "pi": math.pi, "e": math.e, "tau": math.tau,
-        "degrees": math.degrees, "radians": math.radians,
-        "sinh": math.sinh, "cosh": math.cosh, "tanh": math.tanh,
+        "sqrt": math.sqrt,
+        "sin": math.sin,
+        "cos": math.cos,
+        "tan": math.tan,
+        "asin": math.asin,
+        "acos": math.acos,
+        "atan": math.atan,
+        "atan2": math.atan2,
+        "log": math.log,
+        "log2": math.log2,
+        "log10": math.log10,
+        "exp": math.exp,
+        "abs": abs,
+        "ceil": math.ceil,
+        "floor": math.floor,
+        "factorial": math.factorial,
+        "gcd": math.gcd,
+        "pi": math.pi,
+        "e": math.e,
+        "tau": math.tau,
+        "degrees": math.degrees,
+        "radians": math.radians,
+        "sinh": math.sinh,
+        "cosh": math.cosh,
+        "tanh": math.tanh,
     }
 
     bin_ops = {
-        ast.Add: operator.add, ast.Sub: operator.sub,
-        ast.Mult: operator.mul, ast.Div: operator.truediv,
-        ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
-        ast.Pow: operator.pow, ast.USub: operator.neg,
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
+        ast.Pow: operator.pow,
+        ast.USub: operator.neg,
     }
 
     def _eval(node):
@@ -127,6 +151,10 @@ async def calculate(expression: str, **_: Any) -> str:
         "required": ["data", "output_format"],
     },
     tags=["utility", "format"],
+    # issue #509：能力已合并进 utility(operation=format_converter)；保留注册与
+    # handler（不删工具、旧名可用），但不再进 schema。
+    hidden=True,
+    superseded_by="utility",
 )
 async def format_converter(
     data: str,
@@ -152,6 +180,7 @@ async def format_converter(
         if output_fmt == "yaml":
             try:
                 import yaml
+
                 return yaml.dump(parsed, allow_unicode=True, default_flow_style=False)
             except ImportError:
                 return "YAML output unavailable: pyyaml not installed."
@@ -176,6 +205,7 @@ def _auto_parse(data: str):
     # YAML
     try:
         import yaml
+
         result = yaml.safe_load(data)
         if isinstance(result, (dict, list)):
             return result, "yaml"
@@ -185,6 +215,7 @@ def _auto_parse(data: str):
     try:
         import csv
         import io
+
         reader = csv.reader(io.StringIO(data))
         rows = list(reader)
         if len(rows) > 1:
@@ -248,37 +279,52 @@ def _to_markdown_table(data) -> str:
 @register_tool(
     name="get_system_status",
     description=(
-        "Query the DocMind system status including Elasticsearch document count, "
-        "Redis memory usage, and database statistics. Use this to check system health "
-        "or answer questions about the knowledge base size."
+        "Query the DocMind system status **scoped to the caller's own organization**: "
+        "the number of indexed chunks and document records belonging to this "
+        "organization, plus Redis memory usage. Use this to check system health or "
+        "answer questions about the size of the user's own knowledge base. "
+        "Organization-scoped: it never returns system-wide totals across tenants."
     ),
     parameters={"type": "object", "properties": {}},
     tags=["utility", "system"],
+    requires_auth=True,
+    enabled_predicate=extended_surface_enabled,
 )
-async def get_system_status(**_: Any) -> str:
-    status = {}
+async def get_system_status(organization_id: int | None = None, **_: Any) -> str:
+    # 安全加固（issue #257）：此前签名为 `**_: Any`，注册表按签名过滤掉 org 上下文，
+    # 于是本工具返回全集群/全库的全局计数（ES cat.indices 求和 + 无 where 的
+    # documents/users count），任何租户（哪怕空库）都能看到别人的数据量。现在：
+    #   · `requires_auth=True`——注册表 auth 钩子对缺 org 的调用 fail-closed；
+    #   · 缺 org 直接拒答（防御绕过注册表的直接调用路径，与 compare_documents
+    #     的 fail-closed 风格一致），不触达 ES/DB；
+    #   · 三条查询全部按调用者所在组织过滤（ES 走 organization_id term 硬过滤）。
+    if organization_id is None:
+        return "Error: 无法确定组织范围，拒绝返回系统统计。"
 
-    # ES status
+    status: dict[str, Any] = {"organization_id": organization_id}
+
+    # ES status —— 你所在组织的已索引 chunk 数（共享索引，按 organization_id 过滤）
     try:
+        from app.core.config import settings
         from app.core.elasticsearch import es_client
+
         if es_client:
-            indices = await es_client.cat.indices(format="json")
-            doc_count = sum(int(idx.get("docs.count", 0)) for idx in indices)
-            store_size = sum(int(idx.get("store.size", 0)) for idx in indices)
+            res = await es_client.count(
+                index=settings.ELASTICSEARCH_INDEX_NAME,
+                query={"bool": {"filter": [{"term": {"organization_id": str(organization_id)}}]}},
+            )
             status["elasticsearch"] = {
-                "indices": len(indices),
-                "total_documents": doc_count,
-                "total_size_bytes": store_size,
-                "total_size_mb": round(store_size / (1024 * 1024), 1),
+                "chunks": int(res.get("count", 0)),
             }
         else:
             status["elasticsearch"] = "Not connected"
     except Exception as e:
         status["elasticsearch"] = f"Error: {e}"
 
-    # Redis status
+    # Redis status —— 进程级聚合（内存/连接数/uptime），不含租户数据归属，保持原样
     try:
         from app.core.redis import redis_client
+
         if redis_client:
             info = await redis_client.info("memory")
             status["redis"] = {
@@ -291,7 +337,7 @@ async def get_system_status(**_: Any) -> str:
     except Exception as e:
         status["redis"] = f"Error: {e}"
 
-    # DB status
+    # DB status —— 全部按调用者所在组织过滤（此前无 where，返回全库行数）
     try:
         from sqlalchemy import func, select
 
@@ -300,8 +346,18 @@ async def get_system_status(**_: Any) -> str:
         from app.models.user import User
 
         async with AsyncSessionLocal() as session:
-            doc_count = (await session.execute(select(func.count(Document.id)))).scalar() or 0
-            user_count = (await session.execute(select(func.count(User.id)))).scalar() or 0
+            doc_count = (
+                await session.execute(
+                    select(func.count(Document.id)).where(
+                        Document.organization_id == organization_id
+                    )
+                )
+            ).scalar() or 0
+            user_count = (
+                await session.execute(
+                    select(func.count(User.id)).where(User.organization_id == organization_id)
+                )
+            ).scalar() or 0
             status["database"] = {
                 "documents": doc_count,
                 "users": user_count,
@@ -310,3 +366,107 @@ async def get_system_status(**_: Any) -> str:
         status["database"] = f"Error: {e}"
 
     return json.dumps(status, ensure_ascii=False, indent=2)
+
+
+@register_tool(
+    name="utility",
+    description=("低风险本地工具（不执行代码）：计算/格式转换/时间/语言/数值统计。"),
+    parameters={
+        "type": "object",
+        "properties": {
+            "operation": {
+                "type": "string",
+                "enum": [
+                    "calculate",
+                    "format_converter",
+                    "get_current_time",
+                    "detect_language",
+                    "analyze_data",
+                ],
+                "description": "操作",
+            },
+            "expression": {
+                "type": "string",
+                "description": "calculate: 表达式",
+            },
+            "data": {
+                "type": "string",
+                "description": "analyze_data/format_converter: 数据",
+            },
+            "output_format": {
+                "type": "string",
+                "description": "format_converter: json/yaml/csv/markdown_table",
+                "default": "json",
+            },
+            "input_format": {
+                "type": "string",
+                "description": "format_converter: auto/json/yaml/csv",
+                "default": "auto",
+            },
+            "text": {
+                "type": "string",
+                "description": "detect_language: 文本",
+            },
+        },
+        "required": ["operation"],
+    },
+    # 扩展 tag：受限子代理（search/analysis）仍能看到 utility（含 analyze_data 等）。
+    tags=["utility", "compute", "analysis", "data", "language", "format"],
+    category="utility",
+)
+async def utility(
+    operation: str,
+    expression: str = "",
+    data: str = "",
+    output_format: str = "json",
+    input_format: str = "auto",
+    text: str = "",
+    **_: Any,
+) -> str | ToolResult:
+    """低风险 utility 伞形（issue #509）。
+
+    各 operation 直接调用原有独立 handler，**不经过 execute_python**（沙箱语义
+    不变；这五个工具本来就是 low/免审批/纯进程内）。旧名经 TOOL_ALIASES 注入
+    ``operation`` 默认参数。
+    """
+    op = str(operation or "").strip().lower()
+    if op == "calculate":
+        if not expression:
+            return ToolResult.fail(
+                code="validation_error", message="operation=calculate 需要 expression 参数"
+            )
+        return await calculate(expression)
+    if op == "format_converter":
+        if not data:
+            return ToolResult.fail(
+                code="validation_error", message="operation=format_converter 需要 data 参数"
+            )
+        return await format_converter(data, output_format, input_format)
+    if op == "get_current_time":
+        # 延迟导入：core_tools 末尾会 import tools 包（避免模块级循环）。
+        from app.agent.core_tools import get_current_time as _get_current_time
+
+        return await _get_current_time()
+    if op == "detect_language":
+        if not text:
+            return ToolResult.fail(
+                code="validation_error", message="operation=detect_language 需要 text 参数"
+            )
+        from app.agent.tools.translation import detect_language as _detect_language
+
+        return await _detect_language(text)
+    if op == "analyze_data":
+        if not data:
+            return ToolResult.fail(
+                code="validation_error", message="operation=analyze_data 需要 data 参数"
+            )
+        from app.agent.tools.data_analysis import analyze_data as _analyze_data
+
+        return await _analyze_data(data)
+    return ToolResult.fail(
+        code="validation_error",
+        message=(
+            f"未知 operation: {operation}（支持 calculate/format_converter/"
+            "get_current_time/detect_language/analyze_data）"
+        ),
+    )

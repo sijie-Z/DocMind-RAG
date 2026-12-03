@@ -8,6 +8,13 @@ import { sseService } from '@/utils/sseService'
 import type { ChatMessage, AttachedFile, KnowledgeSource, RetrievalDebugData } from '@/types/chat'
 import type { SSEMessage } from '@/types/api'
 
+/** 配额重置时间：ISO → 本地可读；坏值原样保留。 */
+const formatQuotaResetAt = (value: unknown): string => {
+  if (typeof value !== 'string' || !value) return '-'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
+}
+
 export function useChatSend(
   messages: { value: ChatMessage[] },
   attachedFiles: { value: AttachedFile[] },
@@ -18,9 +25,10 @@ export function useChatSend(
   isRetrieving: { value: boolean },
   sseStatus: { value: string },
   useSSE: { value: boolean },
-  useAgent: { value: boolean },
+  useStream: { value: boolean },
   debugEnabled?: { value: boolean },
   debugData?: { value: RetrievalDebugData | null },
+  getGeneration: () => string = () => '',
 ) {
   const message = useDedupedMessage()
   const { t } = useI18n()
@@ -31,6 +39,45 @@ export function useChatSend(
   const strictMode = ref(false)
   const privacyMode = ref(true)
 
+  // E3：当前活动流的落屏节流器（同一时刻至多一个流）。stopGeneration 时冲刷
+  // 挂起的一帧，组件卸载时取消，避免尾部内容丢失或在卸载后写入状态。
+  let activeStream: { flush: () => void; cancel: () => void } | null = null
+
+  // 重新生成的可恢复状态：旧气泡被临时隐藏，停止/失败/流异常结束时必须恢复。
+  // 放在 composable 作用域（而不是 handleSSESend 闭包）才能被 stopGeneration /
+  // resetSendState 触达——否则点“停止生成”后旧答案永久空白。
+  type RegenerateBackup = {
+    content: string
+    sources?: KnowledgeSource[]
+    isCached?: boolean
+  }
+  let activeRegenerate: {
+    placeholderId: string
+    target: ChatMessage
+    backup: RegenerateBackup
+  } | null = null
+
+  const cleanupActiveRegenerate = (placeholderId?: string) => {
+    const state = activeRegenerate
+    if (!state) return
+    // 带 key 的调用只允许清理本流；停止/重置才允许无条件清理。
+    if (placeholderId !== undefined && state.placeholderId !== placeholderId) return
+    activeRegenerate = null
+    const placeholderIdx = messages.value.findIndex(m => m.id === state.placeholderId)
+    if (placeholderIdx >= 0) messages.value.splice(placeholderIdx, 1)
+    state.target.content = state.backup.content
+    state.target.sources = state.backup.sources
+    state.target.isCached = state.backup.isCached
+  }
+
+  const settleActiveRegenerateSuccess = (placeholderId: string) => {
+    const state = activeRegenerate
+    if (!state || state.placeholderId !== placeholderId) return
+    activeRegenerate = null
+    const targetIdx = messages.value.indexOf(state.target)
+    if (targetIdx >= 0) messages.value.splice(targetIdx, 1)
+  }
+
   const buildFileContext = (files: AttachedFile[]): string | null => {
     const withContent = files.filter(f => f.parsedContent)
     if (!withContent.length) return null
@@ -40,7 +87,14 @@ export function useChatSend(
     return parts.join('\n\n---\n\n')
   }
 
-  const handleSSESend = async (preprocessedMessage?: string) => {
+  const handleSSESend = async (
+    preprocessedMessage?: string,
+    options?: { regenerateTarget?: ChatMessage }
+  ) => {
+    const regenerateTarget = options?.regenerateTarget
+    const isRegenerate = !!regenerateTarget
+    const generation = getGeneration()
+    const ownsGeneration = () => generation === getGeneration()
     let userMessage = preprocessedMessage ?? inputMessage.value.trim()
     const currentFiles = [...attachedFiles.value]
     const hasParsedContent = currentFiles.some(f => f.parsedContent)
@@ -59,20 +113,27 @@ export function useChatSend(
       }
     }
 
-    inputMessage.value = ''
-    attachedFiles.value = []
+    // 重新生成复用已有 user 消息：不清输入框/附件，也不追加 user 气泡。
+    if (!isRegenerate) {
+      inputMessage.value = ''
+      attachedFiles.value = []
+    }
 
     const userMsgId = Date.now()
-    messages.value.push({
-      id: userMsgId,
-      content: userMessage,
-      messageType: 'user',
-      conversationId: chatStore.currentConversation?.id || 0,
-      files: currentFiles.map(f => ({ ...f }))
-    })
+    if (!isRegenerate) {
+      messages.value.push({
+        id: userMsgId,
+        content: userMessage,
+        messageType: 'user',
+        conversationId: chatStore.currentConversation?.id || 0,
+        files: currentFiles.map(f => ({ ...f }))
+      })
+    }
     scrollToBottom()
     isLoading.value = true
     isRetrieving.value = true
+    // SSE 是按请求建立的连接：发送即建连，终态后回到就绪（见 onMessage）。
+    sseStatus.value = 'connecting'
 
     const aiMsgId = 'sse-' + Date.now()
     let fullContent = ''
@@ -83,17 +144,80 @@ export function useChatSend(
       conversationId: chatStore.currentConversation?.id || 0
     })
 
+    // 重新生成：旧回答先隐藏，失败/停止时由 activeRegenerate 原样恢复；
+    // 成功后才移除旧气泡。
+    if (regenerateTarget) {
+      activeRegenerate = {
+        placeholderId: aiMsgId,
+        target: regenerateTarget,
+        backup: {
+          content: regenerateTarget.content,
+          sources: regenerateTarget.sources,
+          isCached: regenerateTarget.isCached,
+        },
+      }
+      regenerateTarget.content = ''
+      regenerateTarget.sources = undefined
+    }
+    let terminalReceived = false
+    // 同一 generation 内也可能存在被 Stop 中止、因重试退避而迟到的旧流；
+    // 只有仍持有当前 regenerate 占位（普通发送恒真）的流可以改 UI。
+    const ownsActiveStream = () =>
+      !isRegenerate || activeRegenerate?.placeholderId === aiMsgId
+
     sseService.off('chunk')
     sseService.off('message')
     sseService.off('error')
+    sseService.off('warning')
     sseService.off('retry')
-    sseService.off('thinking')
-    sseService.off('tool_call')
-    sseService.off('tool_result')
-    sseService.off('tool_error')
     sseService.off('debug')
 
+    // E3 流式渲染性能：chunk 内容只累积进 fullContent，落屏按帧（rAF；无 rAF
+    // 环境回退 33ms）节流合并——每个 chunk 不再触发一次全量 Markdown+DOMPurify
+    // 渲染（原实现累计 O(n²)）。message 终态直达写入最终内容，保证最终一致性。
+    let cancelScheduledFlush: (() => void) | null = null
+
+    const writeStreamContent = () => {
+      cancelScheduledFlush = null
+      if (!ownsGeneration()) return
+      const lastMsg = messages.value[messages.value.length - 1]
+      if (lastMsg && lastMsg.messageType === 'assistant' && lastMsg.id === aiMsgId) {
+        lastMsg.content = fullContent
+      }
+    }
+
+    const scheduleStreamContent = () => {
+      if (cancelScheduledFlush) return
+      if (typeof requestAnimationFrame === 'function') {
+        const frameId = requestAnimationFrame(writeStreamContent)
+        cancelScheduledFlush = () => {
+          cancelAnimationFrame(frameId)
+          cancelScheduledFlush = null
+        }
+      } else {
+        const timerId = setTimeout(writeStreamContent, 33)
+        cancelScheduledFlush = () => {
+          clearTimeout(timerId)
+          cancelScheduledFlush = null
+        }
+      }
+    }
+
+    const flushStreamContent = () => {
+      cancelScheduledFlush?.()
+      writeStreamContent()
+    }
+
+    activeStream = {
+      flush: flushStreamContent,
+      cancel: () => cancelScheduledFlush?.(),
+    }
+
+    // W2-T7 项 4：「流式响应」开关真接线——关闭时只累积 fullContent 不逐字落屏，
+    // 等 message 终态一次性落屏（非流式展示）；开启时按帧节流落屏（默认行为不回归）。
     const onChunk = (data: SSEMessage) => {
+      if (!ownsGeneration()) return
+      if (!ownsActiveStream()) return
       sseStatus.value = 'connected'
       if (data.conversationId && (!chatStore.currentConversation || chatStore.currentConversation.id !== data.conversationId)) {
         chatStore.setCurrentConversation({
@@ -103,116 +227,175 @@ export function useChatSend(
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
         })
-        fetchConversations()
+        // E3：侧栏列表刷新移出 chunk（流式）路径——本地已 setCurrentConversation，
+        // 列表改在流完成（onMessage）或切页时刷新，避免流式期间拉列表干扰渲染。
       }
       isRetrieving.value = false
       const lastMsg = messages.value[messages.value.length - 1]
       if (lastMsg && lastMsg.messageType === 'assistant' && lastMsg.id === aiMsgId) {
         fullContent += data.content || ''
-        lastMsg.content = fullContent
+        if (useStream.value) scheduleStreamContent()
         if (data.sources) lastMsg.sources = data.sources as KnowledgeSource[]
       }
       scrollToBottom()
     }
 
     const onMessage = (data: SSEMessage) => {
+      if (!ownsGeneration()) return
+      if (!ownsActiveStream()) return
+      terminalReceived = true
       isLoading.value = false
       isRetrieving.value = false
       sseStatus.value = 'connected'
+      // B2（D3）：没有 chunk 的冷场回答（空正文/仅终态）也要接管后端生成的
+      // conversationId——否则下一轮会新建会话，上一轮落库的问答成为孤儿。
+      if (data.conversationId && (!chatStore.currentConversation || chatStore.currentConversation.id !== data.conversationId)) {
+        chatStore.setCurrentConversation({
+          id: data.conversationId,
+          title: userMessage.slice(0, 20),
+          userId: userStore.userInfo?.id || 0,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        })
+      }
+      // E3：终态直达——取消挂起的节流落屏，一次性写入最终内容（不丢尾帧、不重复渲染）
+      activeStream?.cancel()
+      activeStream = null
       const lastMsg = messages.value[messages.value.length - 1]
       if (lastMsg && lastMsg.id === aiMsgId) {
         lastMsg.content = data.content || fullContent
         if (data.sources) lastMsg.sources = data.sources as KnowledgeSource[]
-        if ((data as unknown as Record<string, unknown>).is_cached) lastMsg.isCached = true
+        if (data.is_cached) lastMsg.isCached = true
+        // 采用服务端真实消息 id：否则新回答的点赞/点踩会以本地 sse-* id 404。
+        if (data.messageId) lastMsg.id = data.messageId
       }
+      // 重新生成成功：旧回答气泡移除，新回答保留在原来的位置之后。
+      settleActiveRegenerateSuccess(aiMsgId)
+      // 侧栏列表在流完成时刷新（chunk 路径不再触发，见 onChunk）
       fetchConversations()
       scrollToBottom()
-    }
-
-    const onThinking = (data: SSEMessage) => {
-      if (['reasoning', 'planning', 'correction'].includes(data.thinkingType || '')) {
-        const lastMsg = messages.value[messages.value.length - 1]
-        if (lastMsg && lastMsg.messageType === 'assistant' && lastMsg.id === aiMsgId) {
-          lastMsg.thinking = (lastMsg.thinking || '') + data.content
-        }
-      }
-    }
-
-    const onToolCall = (data: SSEMessage) => {
-      const lastMsg = messages.value[messages.value.length - 1]
-      if (lastMsg && lastMsg.messageType === 'assistant' && lastMsg.id === aiMsgId) {
-        const stamp = `\n\n> 🔧 正在调用: **${data.toolName || 'tool'}**...\n`
-        fullContent += stamp
-        lastMsg.content = fullContent
-      }
-      scrollToBottom()
-    }
-
-    const onToolResult = (data: SSEMessage) => {
-      const lastMsg = messages.value[messages.value.length - 1]
-      if (lastMsg && lastMsg.messageType === 'assistant' && lastMsg.id === aiMsgId) {
-        const stamp = `\n> ✅ 工具完成` + (data.toolDurationMs ? ` (${Math.round(data.toolDurationMs)}ms)` : '') + `\n`
-        fullContent += stamp
-        lastMsg.content = fullContent
-      }
-    }
-
-    const onToolError = (data: SSEMessage) => {
-      const lastMsg = messages.value[messages.value.length - 1]
-      if (lastMsg && lastMsg.messageType === 'assistant' && lastMsg.id === aiMsgId) {
-        const stamp = `\n> ⚠️ 工具调用异常: ${data.content || '未知错误'}\n`
-        fullContent += stamp
-        lastMsg.content = fullContent
-      }
+      // 请求结束即无连接；「已连接」只应出现在传输进行中。
+      sseStatus.value = 'idle'
     }
 
     const onError = (data: SSEMessage) => {
+      if (!ownsGeneration()) return
+      if (!ownsActiveStream()) return
+      terminalReceived = true
       isLoading.value = false
       isRetrieving.value = false
       sseStatus.value = 'error'
-      message.error(data.content || t('chat.sseError'))
+      // 重新生成失败：删除新占位气泡，原回答恢复可见（服务端未改旧行）。
+      const wasRegenerate = activeRegenerate !== null
+      cleanupActiveRegenerate(aiMsgId)
+      // E3：出错终止时冲刷挂起的一帧，已到达的部分内容不丢（与旧逐 chunk 落屏观感一致）
+      activeStream?.flush()
+      activeStream = null
+      // 普通发送在收到任何正文前失败（如个人模型 401）：移除空占位气泡，
+      // 否则界面留下一个空回答，而服务端并未落库该轮回答，刷新即消失。
+      if (!wasRegenerate && !fullContent) {
+        const placeholderIdx = messages.value.findIndex(m => m.id === aiMsgId)
+        if (placeholderIdx >= 0) messages.value.splice(placeholderIdx, 1)
+      }
+      // 批次十四：组织配额用尽（WS 错误帧）按四语文案呈现，不当网络错误。
+      if (data.code === 'ORG_TOKEN_QUOTA_EXCEEDED') {
+        const detail = data.detail || {}
+        message.error(
+          t('errors.orgTokenQuotaExceeded', {
+            used: Number(detail.used ?? 0),
+            quota: Number(detail.quota ?? 0),
+            resetAt: formatQuotaResetAt(detail.reset_at),
+          })
+        )
+        return
+      }
+      message.error(
+        data.code === 'USER_LLM_REQUEST_FAILED'
+          ? t('chat.userLlmRequestFailed')
+          : data.content || t('chat.sseError')
+      )
+    }
+
+    // ISS-3：后端 warning 事件（落库失败可见 / Agent 侧降级提示）此前被传输层
+    // 白名单静默丢弃，聊天页无任何提示；补订阅，content 原样提示并带 i18n 兜底。
+    const onWarning = (data: SSEMessage) => {
+      if (!ownsGeneration()) return
+      message.warning(data.content || t('chat.sseWarning'))
     }
 
     const onDebug = (data: SSEMessage) => {
+      if (!ownsGeneration()) return
       if (debugData && debugEnabled?.value) {
         debugData.value = (data as unknown as Record<string, unknown>).data as RetrievalDebugData
       }
     }
 
+    // issue #508（方案 B）：Chat 不再承载深度分析（Agent/PER）。此前的 agent
+    // 事件消费者（thinking / tool_* / plan_* / reflection / run_report /
+    // execution_context / retry_hint）与「半套状态」一并移除——审批/计划审批/
+    // 取消/命令等事件在 Chat 既无卡片也无恢复入口，只会造成同一 run 在两个
+    // 入口 UI 不同构。全部 Agent 事件消费收敛到 /agent 工作台；普通 RAG 聊天
+    // 只消费 chunk/message/error/warning/debug（+ 客户端 retry）。
+    // 覆盖度静态契约见 __tests__/chatEventCoverage.test.ts。
+
+    // issue #289 G4：'retry' 是 sseService 的纯客户端事件（429/503 退避时
+    // emit，sseService.ts），此前 Chat 页只 off 未 on —— 自动退避等待期用户
+    // 毫无提示；现在退避时给出进度提示。
+    const onRetry = (data: SSEMessage) => {
+      if (!ownsGeneration()) return
+      message.info(t('chat.retrying', {
+        attempt: data.attempt ?? 1,
+        maxRetries: data.maxRetries ?? 3,
+      }))
+    }
+
     sseService.on('chunk', onChunk)
     sseService.on('message', onMessage)
     sseService.on('error', onError)
-    sseService.on('thinking', onThinking)
-    sseService.on('tool_call', onToolCall)
-    sseService.on('tool_result', onToolResult)
-    sseService.on('tool_error', onToolError)
+    sseService.on('warning', onWarning)
     sseService.on('debug', onDebug)
-
-    const systemPrompt = localStorage.getItem('activeSystemPrompt')
+    sseService.on('retry', onRetry)
 
     try {
       const sent = await sseService.post('stream', {
         content: userMessage,
         conversationId: chatStore.currentConversation?.id,
         fileIds: currentFiles.filter(f => f.status === 'done' && f.id).map(f => f.id!),
-        useAgent: useAgent.value,
+        // issue #508：Chat 不再发送 useAgent（深度分析已迁至 /agent 工作台）。
+        // 旧客户端若仍发 useAgent=true，后端显式返回 DEEP_ANALYSIS_MOVED_TO_AGENT。
         debug: debugEnabled?.value ?? false,
         payload: {
           strictMode: strictMode.value,
           privacyMode: privacyMode.value,
-          systemPrompt: systemPrompt || undefined
+          // 后端据此原地替换最新 assistant 行、不插入重复 user 消息。
+          ...(isRegenerate ? { regenerate: true } : {})
         }
       })
 
+      if (!ownsGeneration()) return
+      if (!ownsActiveStream()) return
       if (!sent) {
         message.error(t('chat.sendFailed'))
         isLoading.value = false
-        attachedFiles.value = currentFiles
+        sseStatus.value = 'error'
+        cleanupActiveRegenerate(aiMsgId)
+        if (!isRegenerate) attachedFiles.value = currentFiles
+      } else if (isRegenerate && !terminalReceived) {
+        // 流干净结束但没有终态帧（代理/keepalive 截断）：不能留下隐藏的旧答案
+        // 和半截占位气泡；恢复旧答案并结束加载态。
+        cleanupActiveRegenerate(aiMsgId)
+        isLoading.value = false
+        isRetrieving.value = false
+        sseStatus.value = 'idle'
       }
-    } catch (error) {
+    } catch {
+      if (!ownsGeneration()) return
+      if (!ownsActiveStream()) return
       message.error(t('chat.networkError'))
       isLoading.value = false
-      attachedFiles.value = currentFiles
+      sseStatus.value = 'error'
+      cleanupActiveRegenerate(aiMsgId)
+      if (!isRegenerate) attachedFiles.value = currentFiles
     }
   }
 
@@ -253,6 +436,9 @@ export function useChatSend(
       userMessage = `${fileContext}\n\n---\n\n基于以上文件内容，${userMessage}`
     }
 
+    // issue #508：Chat 只保留普通 RAG 通道；深度分析（Agent/PER）已迁至
+    // /agent 工作台（审批/回放 UI 完整）。不再存在「即使 WS 也强制 SSE 的
+    // Agent 分支」——WS 传输开关恢复为纯用户选择。
     if (useSSE.value) {
       await handleSSESend(userMessage)
       return
@@ -290,7 +476,7 @@ export function useChatSend(
         isLoading.value = false
         attachedFiles.value = currentFiles
       }
-    } catch (error) {
+    } catch {
       message.error(t('chat.networkError'))
       isLoading.value = false
       attachedFiles.value = currentFiles
@@ -301,30 +487,73 @@ export function useChatSend(
     if (e.key === 'Enter' && !e.shiftKey) handleSend()
   }
 
-  const regenerateMessage = async (previousUserMessage: string) => {
-    if (!previousUserMessage || isLoading.value) return
-    inputMessage.value = previousUserMessage
-    await handleSend()
+  const regenerateMessage = async (assistantMessage: ChatMessage) => {
+    if (!assistantMessage || isLoading.value) return
+    // 未落库的本地占位（发送失败/停止且未收到终态）没有服务端 id；直接重生成会
+    // 让后端重写更早的一轮。要求先刷新会话拿到真实消息。
+    if (typeof assistantMessage.id === 'string' && assistantMessage.id.startsWith('sse-')) {
+      message.warning(t('chat.regenerateNeedsReload'))
+      return
+    }
+    const assistantIdx = messages.value.indexOf(assistantMessage)
+    if (assistantIdx < 1) return
+    let previousUserMessage = ''
+    for (let i = assistantIdx - 1; i >= 0; i--) {
+      if (messages.value[i].messageType === 'user') {
+        previousUserMessage = messages.value[i].content
+        break
+      }
+    }
+    if (!previousUserMessage) return
+    // 重新生成固定走 SSE：需要确定性的终态与原地替换；WS 传输不支持本契约。
+    await handleSSESend(previousUserMessage, { regenerateTarget: assistantMessage })
+  }
+
+  const resetSendState = () => {
+    // 取消当前页面的落屏帧和网络流；事件回调另有 generation 门，abort 不是唯一防线。
+    activeStream?.cancel()
+    activeStream = null
+    sseService.abort()
+    isLoading.value = false
+    isRetrieving.value = false
+    // 中止/换会话后不能把「连接中」留在徽标上，直到下一次发送才恢复。
+    sseStatus.value = 'idle'
+    cleanupActiveRegenerate()
   }
 
   const stopGeneration = () => {
+    // E3：手动停止时冲刷挂起的一帧（节流窗口内累积的内容不丢），再中止传输
+    activeStream?.flush()
+    activeStream = null
     sseService.abort()
     wsService.sendStop()
+    // E7：仅在实际生成中停止时给最后一条 assistant 消息打「已停止」标记
+    // （停止按钮只在加载态可见；guard 防止空闲/历史加载路径误标历史消息）
+    if (isLoading.value || isRetrieving.value) {
+      const lastMsg = messages.value[messages.value.length - 1]
+      if (lastMsg && lastMsg.messageType === 'assistant') {
+        lastMsg.stopped = true
+      }
+    }
     isLoading.value = false
     isRetrieving.value = false
+    if (useSSE.value) sseStatus.value = 'idle'
+    // abort 会让 sseService.post 正常返回；必须在这里恢复被隐藏的旧答案，
+    // 否则停止生成后旧气泡永久空白。
+    cleanupActiveRegenerate()
   }
 
   // 组件卸载时中止进行中的 SSE 流并清理事件处理器，防止请求悬挂与内存泄漏
   onUnmounted(() => {
+    // E3：取消挂起的节流落屏，避免卸载后写状态
+    activeStream?.cancel()
+    activeStream = null
     sseService.abort()
     sseService.off('chunk')
     sseService.off('message')
     sseService.off('error')
+    sseService.off('warning')
     sseService.off('retry')
-    sseService.off('thinking')
-    sseService.off('tool_call')
-    sseService.off('tool_result')
-    sseService.off('tool_error')
     sseService.off('debug')
   })
 
@@ -336,6 +565,7 @@ export function useChatSend(
     handleSSESend,
     handleKeydown,
     regenerateMessage,
+    resetSendState,
     stopGeneration,
   }
 }

@@ -1,35 +1,42 @@
 """
-派聪明AI知识库系统 - 认证端点
+DocMind 文档问答与合同核验平台 - 认证端点
 """
 
 import hashlib
 import json
 import logging
+import secrets
 from typing import Any
+from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
+from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from pydantic import BaseModel, EmailStr, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import get_current_user, is_org_admin
+from app.core.time_utils import utcnow
 from app.exceptions import (
     AppError,
     AuthenticationError,
     ConflictError,
     NotFoundError,
     RateLimitError,
+    ServiceUnavailableError,
     ValidationError,
 )
 from app.models.user import User
 from app.models.user_audit import UserLoginSession
 from app.schemas.auth import ChangePasswordRequest, UpdateProfileRequest
+from app.services import sso_service
 from app.services.audit_service import audit_service
 from app.services.auth_service import _auth_failed, auth_service
+from app.services.permission_service import permission_service
 
 logger = logging.getLogger(__name__)
 
@@ -44,25 +51,39 @@ class LoginRequest(BaseModel):
     username: str
     password: str
 
+
 class RegisterRequest(BaseModel):
-    username: str
+    # 与 users 表列宽对齐（username VARCHAR(50) / email VARCHAR(100) / full_name VARCHAR(100)）：
+    # 超长输入在 schema 层直接 422，不再落到数据库触发 DataError → 500（并避免 SQL 细节外泄）。
+    username: str = Field(min_length=3, max_length=50)
     email: EmailStr
     password: str
-    full_name: str | None = None
-    # 安全加固：禁止注册时自选组织（防越权加入任意组织读取文档），
-    # 组织归属由管理员分配。
+    full_name: str | None = Field(default=None, max_length=100)
 
-    @field_validator('password')
+    @field_validator("email")
+    @classmethod
+    def validate_email_length(cls, v: EmailStr) -> EmailStr:
+        if len(str(v)) > 100:
+            raise ValueError("邮箱长度不能超过100位")
+        return v
+
+    # 安全加固：禁止注册时自选组织（防越权加入任意组织读取文档）。
+    # 注册成功后由服务端自动创建个人组织（owner=本人，见 /register 端点），
+    # 不并入任何既有组织。
+
+    @field_validator("password")
     @classmethod
     def validate_password(cls, v: str) -> str:
         if len(v) < 8:
-            raise ValueError('密码长度不能少于8位')
+            raise ValueError("密码长度不能少于8位")
         if len(v) > 128:
-            raise ValueError('密码长度不能超过128位')
+            raise ValueError("密码长度不能超过128位")
         return v
+
 
 class RefreshRequest(BaseModel):
     refresh_token: str
+
 
 class TokenData(BaseModel):
     access_token: str
@@ -71,10 +92,12 @@ class TokenData(BaseModel):
     refresh_token: str | None = None
     user_info: dict
 
+
 class TokenResponse(BaseModel):
     success: bool = True
     message: str = "操作成功"
     data: TokenData
+
 
 from app.schemas.user import UserInfoResponse
 
@@ -85,104 +108,113 @@ async def ensure_demo():
     if not settings.ENABLE_ENSURE_DEMO_ENDPOINT:
         raise NotFoundError()
     from app.core.ensure_demo_user import ensure_demo_user
+
     await ensure_demo_user()
     return {"success": True, "message": "演示账号已就绪"}
+
+
+async def _issue_login_tokens(db: AsyncSession, user: User, request: Request) -> dict[str, Any]:
+    """签发登录令牌 + 登录会话 + user_info（密码登录与 SSO 共用）。
+
+    事务由调用方管理：本函数只 flush，不 commit；调用方在审计/一次性 code
+    落库后统一提交。登录会话创建失败与既有行为一致：非致命、回滚后继续签发
+    token（refresh token 将不带 session_id）。
+    """
+    access_token = auth_service.create_access_token(
+        data={
+            "sub": user.username,
+            "user_id": user.id,
+            "role": getattr(user, "role", None) or "user",
+            "organization_id": getattr(user, "organization_id", None),
+        }
+    )
+
+    session_id = None
+    try:
+        token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+        login_session = UserLoginSession(
+            user_id=user.id,
+            token_hash=token_hash,
+            device_name=request.headers.get("sec-ch-ua-platform") or "Web",
+            ip_address=(
+                request.headers.get("x-forwarded-for")
+                or (request.client.host if request.client else None)
+            ),
+            user_agent=request.headers.get("user-agent"),
+            is_active=True,
+        )
+        db.add(login_session)
+        await db.flush()
+        session_id = login_session.id
+    except Exception as db_err:
+        logger.warning(f"Failed to record login session (non-critical): {db_err}")
+        await db.rollback()
+
+    refresh_data: dict[str, Any] = {"sub": user.username, "user_id": user.id}
+    if session_id is not None:
+        refresh_data["session_id"] = session_id
+    refresh_token = auth_service.create_refresh_token(data=refresh_data)
+
+    user_info = {
+        "id": user.id,
+        "username": user.username,
+        "email": user.email or "",
+        "full_name": getattr(user, "full_name", None) or None,
+        "organization_id": getattr(user, "organization_id", None),
+        "role": user.role or "user",
+        # W0-1：平台管理员只认显式 is_superuser（users.role 不再参与鉴权）
+        "is_superuser": bool(getattr(user, "is_superuser", False)),
+        "is_org_admin": await is_org_admin(db, user, user.organization_id),
+        # 前端按 RBAC 显隐入口：登录即下发权限集（见 GET /users/me 同字段）
+        "permissions": sorted(
+            await permission_service.get_user_permissions(db, user, user.organization_id)
+        ),
+        "preferences": getattr(user, "preferences", None),
+    }
+    # 响应体防御：存在不可序列化字段时退回简化结构（与既有密码登录一致）。
+    try:
+        json.dumps(jsonable_encoder(user_info))
+    except Exception as ser_err:
+        logger.warning(f"user_info 序列化失败，使用简化结构: {ser_err}")
+        user_info = {
+            k: v
+            for k, v in user_info.items()
+            if v is not None or k in ("id", "username", "email", "role")
+        }
+        user_info.setdefault("full_name", None)
+        user_info.setdefault("organization_id", None)
+        user_info.setdefault("preferences", None)
+        json.dumps(user_info)
+
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        "refresh_token": refresh_token,
+        "user_info": user_info,
+    }
 
 
 @router.post("/login", response_model=TokenResponse)
 async def login(
     request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     """用户登录 (form-data)"""
     try:
-        logger.info(f"Login attempt - username: {form_data.username!r}, ip: {request.client.host if request.client else 'unknown'}")
-        user = await auth_service.authenticate_user(
-            db, form_data.username, form_data.password
+        logger.info(
+            f"Login attempt - username: {form_data.username!r}, ip: {request.client.host if request.client else 'unknown'}"
         )
+        user = await auth_service.authenticate_user(db, form_data.username, form_data.password)
 
         if not user:
             raise AuthenticationError("用户名或密码错误")
 
         logger.info("Authentication successful. Proceeding to token generation.")
-        # 2. 生成访问令牌
-        access_token = auth_service.create_access_token(
-            data={
-                "sub": user.username,
-                "user_id": user.id,
-                "role": getattr(user, "role", None) or "user",
-                "organization_id": getattr(user, "organization_id", None),
-            }
-        )
-        logger.info("Access token generated.")
+        data = await _issue_login_tokens(db, user, request)
 
-        # 安全加固：先创建登录会话，把 session_id 绑定进 refresh token，
-        # 使"下线设备"能真正吊销对应 refresh token（会话置失效后刷新被拒）。
-        session_id = None
-        try:
-            token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
-            login_session = UserLoginSession(
-                user_id=user.id,
-                token_hash=token_hash,
-                device_name=request.headers.get("sec-ch-ua-platform") or "Web",
-                ip_address=(request.headers.get("x-forwarded-for") or (request.client.host if request.client else None)),
-                user_agent=request.headers.get("user-agent"),
-                is_active=True,
-            )
-            db.add(login_session)
-            await db.flush()
-            session_id = login_session.id
-        except Exception as db_err:
-            logger.warning(f"Failed to record login session (non-critical): {db_err}")
-            await db.rollback()
-
-        # 3. 生成刷新令牌（携带 session_id）
-        refresh_data: dict[str, Any] = {"sub": user.username, "user_id": user.id}
-        if session_id is not None:
-            refresh_data["session_id"] = session_id
-        refresh_token = auth_service.create_refresh_token(data=refresh_data)
-        logger.info("Refresh token generated.")
-
-        # 5. 构建返回用的 user_info（避免 None 或不可序列化类型导致 500）
-        logger.info("Constructing user_info.")
-        user_info = {
-            "id": user.id,
-            "username": user.username,
-            "email": user.email or "",
-            "full_name": getattr(user, "full_name", None) or None,
-            "organization_id": getattr(user, "organization_id", None),
-            "role": user.role or "user",
-            "preferences": getattr(user, "preferences", None),
-        }
-        # 确保可 JSON 序列化
-        try:
-            logger.info("Attempting to JSON serialize user_info.")
-            user_json_str = json.dumps(jsonable_encoder(user_info))
-            logger.info("user_info JSON serialization successful.")
-        except Exception as ser_err:
-            logger.warning(f"user_info 序列化失败，使用简化结构: {ser_err}")
-            user_info = {k: v for k, v in user_info.items() if v is not None or k in ("id", "username", "email", "role")}
-            user_info.setdefault("full_name", None)
-            user_info.setdefault("organization_id", None)
-            user_info.setdefault("preferences", None)
-            user_json_str = json.dumps(user_info)
-            logger.warning("user_info simplified and JSON serialization successful.")
-
-        try:
-            from app.core.redis import redis_client
-            if redis_client:
-                logger.info(f"Attempting to cache user info in Redis for user ID: {user.id}")
-                await redis_client.setex(
-                    f"user:{user.id}",
-                    settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-                    user_json_str,
-                )
-                logger.info("User info cached in Redis successfully.")
-        except Exception as redis_err:
-            logger.warning(f"Redis cache skip (login still success): {redis_err}")
-
-        # 4. 审计登录成功（会话记录已在上方随 token 一起创建）
+        # 审计登录成功（登录会话已随 token 一起 flush；此处统一提交）
         try:
             await audit_service.log_activity(
                 user_id=user.id,
@@ -191,7 +223,7 @@ async def login(
                 target_id=str(user.id),
                 detail="用户登录成功",
                 request=request,
-                db=db
+                db=db,
             )
             await db.commit()
         except Exception as db_err:
@@ -199,25 +231,15 @@ async def login(
             logger.warning(f"Failed to record login audit (non-critical): {db_err}")
             await db.rollback()
 
-        # 6. 返回带 success 的结构
         logger.info("Preparing final successful login response.")
-        return {
-            "success": True,
-            "message": "登录成功",
-            "data": {
-                "access_token": access_token,
-                "token_type": "bearer",
-                "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-                "refresh_token": refresh_token,
-                "user_info": user_info
-            }
-        }
+        return {"success": True, "message": "登录成功", "data": data}
 
     except (AuthenticationError, RateLimitError):
         raise
     except Exception as e:
         logger.exception("登录过程异常")
         raise AppError("登录失败", detail=str(e) if settings.EXPOSE_EXCEPTION_DETAIL else None)
+
 
 from app.models.notification import Notification
 
@@ -234,71 +256,15 @@ async def login_json(
         user = await auth_service.authenticate_user(db, body.username, body.password)
         if not user:
             raise AuthenticationError("用户名或密码错误")
-        access_token = auth_service.create_access_token(
-            data={
-                "sub": user.username,
-                "user_id": user.id,
-                "role": getattr(user, "role", None) or "user",
-                "organization_id": getattr(user, "organization_id", None),
-            }
-        )
-        # 安全加固：与 form login 一致，创建登录会话并绑定 session_id
-        session_id = None
+        data = await _issue_login_tokens(db, user, request)
+        # 提交登录会话：refresh token 绑定了 session_id，会话行必须在返回前落库——
+        # 否则 get_db 关闭时未提交事务被回滚，/auth/refresh 会对刚签发的 token 恒定 401。
         try:
-            token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
-            login_session = UserLoginSession(
-                user_id=user.id,
-                token_hash=token_hash,
-                device_name=request.headers.get("sec-ch-ua-platform") or "Web",
-                ip_address=(request.headers.get("x-forwarded-for") or (request.client.host if request.client else None)),
-                user_agent=request.headers.get("user-agent"),
-                is_active=True,
-            )
-            db.add(login_session)
-            await db.flush()
-            session_id = login_session.id
+            await db.commit()
         except Exception as db_err:
-            logger.warning(f"Failed to record login session (non-critical): {db_err}")
+            logger.warning(f"Failed to commit login session (non-critical): {db_err}")
             await db.rollback()
-        refresh_data: dict[str, Any] = {"sub": user.username, "user_id": user.id}
-        if session_id is not None:
-            refresh_data["session_id"] = session_id
-        refresh_token = auth_service.create_refresh_token(data=refresh_data)
-        user_info = {
-            "id": user.id,
-            "username": user.username,
-            "email": user.email or "",
-            "full_name": getattr(user, "full_name", None) or None,
-            "organization_id": getattr(user, "organization_id", None),
-            "role": getattr(user, "role", None) or "user",
-            "preferences": getattr(user, "preferences", None),
-        }
-        try:
-            user_json_str = json.dumps(jsonable_encoder(user_info))
-        except Exception:
-            user_info = {k: v for k, v in user_info.items() if k in ("id", "username", "email", "role") or v is not None}
-            user_json_str = json.dumps(user_info)
-        try:
-            from app.core.redis import redis_client
-            if redis_client:
-                await redis_client.setex(
-                    f"user:{user.id}",
-                    settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-                    user_json_str,
-                )
-        except Exception as redis_err:
-            logger.warning(f"Redis cache skip: {redis_err}")
-        return {
-            "success": True,
-            "message": "登录成功",
-            "data": {
-                "access_token": access_token,
-                "token_type": "bearer",
-                "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-                "refresh_token": refresh_token,
-                "user_info": user_info,
-            },
-        }
+        return {"success": True, "message": "登录成功", "data": data}
     except (AuthenticationError, RateLimitError):
         raise
     except Exception as e:
@@ -307,29 +273,22 @@ async def login_json(
 
 
 @router.post("/register", response_model=TokenResponse)
-async def register(
-    register_data: RegisterRequest,
-    db: AsyncSession = Depends(get_db)
-):
+async def register(register_data: RegisterRequest, db: AsyncSession = Depends(get_db)):
     """用户注册"""
     try:
         # 检查用户名是否已存在
-        existing_user = await auth_service.get_user_by_username(
-            db, register_data.username
-        )
+        existing_user = await auth_service.get_user_by_username(db, register_data.username)
 
         if existing_user:
             raise ConflictError("用户名已存在")
 
         # 检查邮箱是否已存在
-        existing_email = await auth_service.get_user_by_email(
-            db, register_data.email
-        )
+        existing_email = await auth_service.get_user_by_email(db, register_data.email)
 
         if existing_email:
             raise ConflictError("邮箱已被使用")
 
-        # 创建新用户 + 欢迎通知
+        # 创建新用户 + 个人组织 + 欢迎通知
         # 使用 savepoint 是因为前面的查询已开启隐式事务
         async with db.begin_nested():
             user = await auth_service.create_user(
@@ -338,14 +297,38 @@ async def register(
                 email=register_data.email,
                 password=register_data.password,
                 full_name=register_data.full_name,
-                organization_id=None  # 安全加固：注册用户不归属任何组织，由管理员分配
+                organization_id=None,  # 先置空，个人组织建好后回填（同 ensure_demo_user 的自举顺序）
             )
+
+            # issue #242 收尾（用户面洞口）：开放注册却无任何组织 → 所有组织域功能一律
+            # 403，新用户注册即死路（实测：连 Agent 问答都进不去）。安全加固的本意是
+            # "不自动并入既有组织"（防跨租户数据泄漏），保持不变；改为注册时自动创建
+            # **个人组织**（owner=本人，服务层自动加成员），注册即可用、隔离仍成立。
+            from app.services.organization_service import organization_service
+
+            org_name = f"{user.username} 的空间"
+            if await organization_service.get_organization_by_name(db, org_name):
+                # 同名兜底——该分支真实可达，勿按"不可达"删除：持有建组织权限者
+                # 可先预建同名组织；MySQL utf8mb4_unicode_ci 下名称比较不区分
+                # 大小写/重音，近名也会命中；用户行被 DB 层删除后用户名可复用。
+                org_name = f"{user.username}-{user.id} 的空间"
+                if await organization_service.get_organization_by_name(db, org_name):
+                    # 二级兜底名再被占（同样需预构造该前置条件）时追加随机后缀：
+                    # 组织名有 UNIQUE 约束，绝不因重名抛 IntegrityError → 注册 500
+                    # （issue #254 第 3 条）
+                    org_name = f"{user.username}-{user.id}-{secrets.token_hex(4)} 的空间"
+            org = await organization_service.create_organization(
+                db,
+                {"name": org_name, "description": "注册时自动创建的个人空间", "is_private": True},
+                owner_id=user.id,
+            )
+            user.organization_id = org.id
 
             welcome_notification = Notification(
                 user_id=user.id,
-                title="欢迎加入 DocMind 知识库",
-                content=f"亲爱的 {user.full_name or user.username}，欢迎使用 DocMind 企业级 RAG 知识库。您可以上传文档、构建知识库并开始智能问答。",
-                is_read=False
+                title="欢迎加入 DocMind",
+                content=f"亲爱的 {user.full_name or user.username}，欢迎使用 DocMind。上传制度、模板或合同后即可提问，答案会带上出处；合同版本比对在「合同核验」里做。",
+                is_read=False,
             )
             db.add(welcome_notification)
 
@@ -359,7 +342,7 @@ async def register(
                 "role": user.role,
                 "organization_id": user.organization_id,
                 "username": user.username,
-                "email": user.email
+                "email": user.email,
             }
         )
 
@@ -369,7 +352,7 @@ async def register(
                 "sub": user.username,
                 "user_id": user.id,
                 "role": user.role,
-                "organization_id": user.organization_id
+                "organization_id": user.organization_id,
             }
         )
 
@@ -387,9 +370,9 @@ async def register(
                     "email": user.email,
                     "full_name": user.full_name,
                     "organization_id": user.organization_id,
-                    "role": user.role
-                }
-            }
+                    "role": user.role,
+                },
+            },
         }
 
     except ConflictError:
@@ -398,11 +381,9 @@ async def register(
         logger.error(f"注册失败: {e}", exc_info=True)
         raise AppError("注册失败", detail=str(e) if settings.EXPOSE_EXCEPTION_DETAIL else None)
 
+
 @router.post("/refresh", response_model=TokenResponse)
-async def refresh_token(
-    body: RefreshRequest,
-    db: AsyncSession = Depends(get_db)
-):
+async def refresh_token(body: RefreshRequest, db: AsyncSession = Depends(get_db)):
     """刷新访问令牌（含轮换与吊销校验）"""
     try:
         # 验证刷新令牌
@@ -473,12 +454,18 @@ async def refresh_token(
                     "email": user.email,
                     "full_name": user.full_name,
                     "organization_id": user.organization_id,
-                    "role": user.role
-                }
-            }
+                    "role": user.role,
+                },
+            },
         }
 
     except AuthenticationError:
+        raise
+    except AppError:
+        # 吊销链 fail-closed（issue #291）：`is_token_blacklisted` / `blacklist_token`
+        # 在 Redis 不可用时抛 `ServiceUnavailableError`（自带 503），不得被下面的
+        # `except Exception` 重包成 500。放行其余 AppError 亦符合本仓库「控制流异常
+        # 不被兜底改写」的既有方向（issue #85 / #90 / #98）。
         raise
     except HTTPException:
         # 认证决策（_auth_failed()）必须直接成为响应，不能被下面的
@@ -487,6 +474,7 @@ async def refresh_token(
         raise
     except Exception as e:
         raise AppError("刷新令牌失败", detail=str(e) if settings.EXPOSE_EXCEPTION_DETAIL else None)
+
 
 class LogoutRequest(BaseModel):
     refresh_token: str | None = None
@@ -497,20 +485,30 @@ async def logout(
     body: LogoutRequest | None = None,
     token: str = Depends(oauth2_scheme),
 ):
-    """用户登出：吊销 access token，若携带 refresh_token 一并吊销（防止登出后继续续期）"""
+    """用户登出：吊销 access token，若携带 refresh_token 一并吊销（防止登出后继续续期）
+
+    响应语义（issue #291）：**只有 200 才代表服务端吊销已完成**（含「token
+    已过期/无效、无需吊销」的 no-op）。Redis 写失败时 `blacklist_token` 抛
+    `ServiceUnavailableError` → 503「服务端令牌吊销失败」——此前异常被服务层
+    吞掉，本端点恒 200「登出成功」而 token 实际未进黑名单，仍可继续使用。
+    客户端收到 5xx 时应清除本地凭证；稍后重试登出即可（吊销幂等）。
+    """
     await auth_service.blacklist_token(token)
     if body is not None and body.refresh_token:
         await auth_service.blacklist_token(body.refresh_token)
     return {"message": "登出成功"}
+
 
 class UserInfoWrapper(BaseModel):
     success: bool = True
     message: str = "获取成功"
     data: UserInfoResponse
 
+
 @router.get("/me", response_model=UserInfoWrapper)
 async def get_current_user_info(
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """获取当前用户信息"""
     user_info = UserInfoResponse(
@@ -520,25 +518,25 @@ async def get_current_user_info(
         full_name=current_user.full_name,
         organization_id=current_user.organization_id,
         role=current_user.role,
+        is_superuser=current_user.is_superuser,
+        is_org_admin=await is_org_admin(db, current_user, current_user.organization_id),
         is_active=current_user.is_active,
         created_at=current_user.created_at,
-        preferences=current_user.preferences
+        preferences=current_user.preferences,
     )
     return UserInfoWrapper(data=user_info)
+
 
 @router.put("/me", response_model=UserInfoWrapper)
 async def update_current_user(
     body: UpdateProfileRequest,
     current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     """更新当前用户信息"""
     try:
         updated_user = await auth_service.update_user(
-            db,
-            current_user.id,
-            full_name=body.full_name,
-            email=body.email
+            db, current_user.id, full_name=body.full_name, email=body.email
         )
         await db.commit()
 
@@ -547,13 +545,16 @@ async def update_current_user(
 
     except Exception as e:
         logger.error(f"更新用户信息失败: {e}", exc_info=True)
-        raise AppError("更新用户信息失败", detail=str(e) if settings.EXPOSE_EXCEPTION_DETAIL else None)
+        raise AppError(
+            "更新用户信息失败", detail=str(e) if settings.EXPOSE_EXCEPTION_DETAIL else None
+        )
+
 
 @router.post("/change-password", response_model=dict)
 async def change_password(
     body: ChangePasswordRequest,
     current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
     """修改密码"""
     try:
@@ -566,11 +567,7 @@ async def change_password(
             raise ValidationError("旧密码错误")
 
         # 更新密码
-        await auth_service.update_user_password(
-            db,
-            current_user.id,
-            body.new_password
-        )
+        await auth_service.update_user_password(db, current_user.id, body.new_password)
         # 安全加固：改密后立即对后续请求生效（身份由每次请求回源 DB 决定）
         await db.commit()
 
@@ -582,3 +579,394 @@ async def change_password(
         logger.error(f"修改密码失败: {e}", exc_info=True)
         raise AppError("修改密码失败", detail=str(e) if settings.EXPOSE_EXCEPTION_DETAIL else None)
 
+
+# ── 企业 SSO（OIDC BFF MVP，批次十九 / 二十一）公开端点 ─────────────────
+# /auth/sso/start    —— 302 到 IdP（state/nonce/PKCE；state 绑 cookie）
+# /auth/sso/callback —— IdP 回跳：GETDEL state、换 token、验 ID token、JIT、
+#                       可选角色映射、签发一次性前端 code 后 302 到 SPA
+# /auth/sso/exchange —— SPA 用一次性 code 换 TokenResponse（token 不进 URL）
+# /auth/sso/logout   —— 本地 token 撤销后尽力返回 IdP end_session URL（批次二十一）
+
+
+class SsoExchangeRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=512)
+
+
+class SsoLogoutRequest(BaseModel):
+    # 与 /auth/logout 同语义：携带 refresh_token 一并吊销，防止登出后继续续期。
+    refresh_token: str | None = Field(default=None, max_length=4096)
+    # 可选组织：仅当用户属于该组织时生效；否则只做本地登出。
+    organization_id: int | None = None
+    # 兼容 start 端点的 `org` 命名（body 别名）。
+    org: int | None = None
+
+
+class SsoLogoutResponse(BaseModel):
+    message: str = "登出成功"
+    logout_url: str | None = None
+
+
+def _sso_client_ip(request: Request) -> str:
+    client = request.client
+    return client.host if client is not None and client.host else "unknown"
+
+
+def _sso_error_redirect(code: str) -> RedirectResponse:
+    """回调失败统一跳前端错误页；固定错误码，绝不带 token/code。"""
+    try:
+        target = sso_service.frontend_callback_url(error=code)
+    except sso_service.SsoConfigError as exc:
+        # FRONTEND_URL 缺失（仅关闭态/未配置态可能出现）：按功能不存在处理。
+        raise NotFoundError("企业 SSO 未启用") from exc
+    response = RedirectResponse(target, status_code=302)
+    response.delete_cookie(
+        sso_service.STATE_COOKIE_NAME,
+        path=sso_service.STATE_COOKIE_PATH,
+    )
+    return response
+
+
+def _public_start_error(exc: sso_service.SsoError) -> str:
+    """start 对外错误码：固定枚举，内部细节（如 idp_redirect_rejected）不外泄。"""
+    if isinstance(exc, sso_service.SsoNotFoundError):
+        return "sso_not_configured"
+    if isinstance(exc, sso_service.SsoValidationError):
+        return "sso_invalid_request"
+    if isinstance(exc, sso_service.SsoConfigError):
+        return exc.code if exc.code.startswith("issuer_") else "sso_misconfigured"
+    return "sso_unavailable"
+
+
+def _sso_start_error_redirect(code: str) -> RedirectResponse:
+    """start 是浏览器导航端点：失败也 302 回登录页，绝不把 JSON 错误页留给用户。"""
+    try:
+        target = sso_service.frontend_url("/login")
+    except sso_service.SsoConfigError as exc:
+        raise NotFoundError("企业 SSO 未启用") from exc
+    separator = "&" if "?" in target else "?"
+    return RedirectResponse(f"{target}{separator}{urlencode({'sso_error': code})}", status_code=302)
+
+
+@router.get("/sso/start", summary="发起企业 SSO 登录（OIDC BFF）")
+async def sso_start(
+    request: Request,
+    org: str | None = None,
+    return_to: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """生成 state/nonce/PKCE，302 到 IdP authorization endpoint。"""
+    if not sso_service.is_enabled():
+        # 关闭时回登录页展示禁用提示，不向页面导出一段 JSON。
+        return _sso_start_error_redirect("sso_disabled")
+
+    try:
+        await sso_service.enforce_rate_limit("start", _sso_client_ip(request))
+    except RateLimitError:
+        return _sso_start_error_redirect("sso_rate_limited")
+
+    if not org:
+        return _sso_start_error_redirect("sso_invalid_request")
+    try:
+        org_id = int(org)
+        if org_id <= 0:
+            raise ValueError
+    except ValueError:
+        return _sso_start_error_redirect("sso_invalid_request")
+
+    try:
+        config = await sso_service.get_config_by_org(db, org_id)
+        sanitized_return_to = sso_service.sanitize_return_to(return_to)
+        discovery = await sso_service.discover(config.issuer)
+    except sso_service.SsoError as exc:
+        sso_service.log_failure(exc.code, org_id=org_id)
+        return _sso_start_error_redirect(_public_start_error(exc))
+
+    verifier, challenge = sso_service.make_pkce_pair()
+    state_token = sso_service.new_state_token()
+    nonce = sso_service.new_nonce()
+    try:
+        await sso_service.store_state(
+            sso_service.SsoState(
+                org_id=config.organization_id,
+                config_id=config.id,
+                nonce=nonce,
+                code_verifier=verifier,
+                return_to=sanitized_return_to,
+            ),
+            state_token,
+        )
+    except sso_service.SsoError as exc:
+        sso_service.log_failure(exc.code, org_id=org_id, config_id=config.id)
+        return _sso_start_error_redirect(_public_start_error(exc))
+
+    authorization_url = sso_service.build_authorization_url(
+        discovery,
+        client_id=config.client_id,
+        state=state_token,
+        nonce=nonce,
+        code_challenge=challenge,
+    )
+    response = RedirectResponse(authorization_url, status_code=302)
+    response.set_cookie(
+        sso_service.STATE_COOKIE_NAME,
+        state_token,
+        max_age=sso_service.STATE_TTL_SECONDS,
+        httponly=True,
+        secure=sso_service.cookie_secure(),
+        samesite="lax",
+        path=sso_service.STATE_COOKIE_PATH,
+    )
+    logger.info("sso_start org_id=%s config_id=%s", config.organization_id, config.id)
+    return response
+
+
+@router.get("/sso/callback", summary="企业 SSO 回调（OIDC BFF）")
+async def sso_callback(
+    request: Request,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    db: AsyncSession = Depends(get_db),
+):
+    """IdP 回跳：原子消费 state → 换 token → 验 ID token → JIT → 一次性 code。"""
+    if not sso_service.is_enabled():
+        return _sso_error_redirect("sso_disabled")
+
+    try:
+        await sso_service.enforce_rate_limit("callback", _sso_client_ip(request))
+    except RateLimitError:
+        return _sso_error_redirect("sso_rate_limited")
+
+    if error:
+        sso_service.log_failure("idp_error")
+        return _sso_error_redirect("sso_denied")
+    if not code or not state:
+        sso_service.log_failure("missing_parameters")
+        return _sso_error_redirect("sso_invalid_request")
+    # 先做长度上限：避免攻击者用超长 state 撑大 Redis 键 / Cookie 比对开销。
+    if len(state) > 512 or len(code) > 4096:
+        sso_service.log_failure("parameter_too_long")
+        return _sso_error_redirect("sso_invalid_request")
+
+    cookie_state = request.cookies.get(sso_service.STATE_COOKIE_NAME)
+    try:
+        # 按字节比较：str 版 compare_digest 只支持 ASCII，非 ASCII state 不能 500。
+        state_matches = bool(cookie_state) and secrets.compare_digest(
+            cookie_state.encode("utf-8"), state.encode("utf-8")
+        )
+    except (UnicodeEncodeError, TypeError):
+        state_matches = False
+    if not state_matches:
+        # cookie 与 query state 不一致 = 回调不是本浏览器发起的（登录 CSRF）。
+        sso_service.log_failure("state_cookie_mismatch")
+        return _sso_error_redirect("sso_state_invalid")
+
+    state_data: sso_service.SsoState | None = None
+    try:
+        state_data = await sso_service.consume_state(state)
+        config = await sso_service.get_config_by_id(db, state_data.config_id)
+        if config.organization_id != state_data.org_id:
+            raise sso_service.SsoAuthError("state_invalid")
+
+        discovery = await sso_service.discover(config.issuer)
+        token_payload = await sso_service.exchange_authorization_code(
+            config=config,
+            discovery=discovery,
+            code=code,
+            redirect_uri=sso_service.redirect_uri(),
+            code_verifier=state_data.code_verifier,
+        )
+        id_token = token_payload.get("id_token")
+        if not isinstance(id_token, str) or not id_token:
+            raise sso_service.SsoAuthError("id_token_missing")
+        claims = await sso_service.verify_id_token(
+            id_token,
+            config=config,
+            nonce=state_data.nonce,
+            jwks_uri=str(discovery["jwks_uri"]),
+        )
+        user = await sso_service.jit_resolve_user(db, config, claims)
+        # 批次二十一：映射非空时按 IdP 角色 claim 调整**本组织**成员角色；
+        # 失败只记录，不阻断登录（函数内部吞异常并返回 None）。
+        role_outcome = await sso_service.apply_role_mapping(db, config, user, claims)
+        frontend_code, exchange_binding = await sso_service.store_frontend_code(
+            user.id, state_data.return_to
+        )
+        await db.commit()
+    except RateLimitError:
+        raise
+    except sso_service.SsoError as exc:
+        await db.rollback()
+        sso_service.log_failure(
+            exc.code,
+            org_id=state_data.org_id if state_data else None,
+            config_id=state_data.config_id if state_data else None,
+        )
+        return _sso_error_redirect(exc.code)
+    except Exception:
+        # 浏览器端点：未预期异常也必须给前端一个可读错误页，绝不 500 裸奔。
+        await db.rollback()
+        logger.exception("sso_callback_unexpected")
+        return _sso_error_redirect("sso_failed")
+
+    await audit_service.log_activity(
+        user_id=user.id,
+        action="sso_login",
+        target_type="auth",
+        target_id=str(user.id),
+        detail=f"企业 SSO 登录成功（config_id={config.id}）",
+        request=request,
+        db=db,
+    )
+    if role_outcome is not None and role_outcome.changed:
+        # 审计只含 old/new/source 与配置 id；不含 token/secret/原始 claims。
+        await audit_service.log_activity(
+            user_id=user.id,
+            action="sso_role_mapping",
+            target_type="auth",
+            target_id=str(user.id),
+            detail=json.dumps(
+                {
+                    "source": "idp",
+                    "old": role_outcome.old_role,
+                    "new": role_outcome.new_role,
+                    "config_id": config.id,
+                },
+                ensure_ascii=False,
+            ),
+            request=request,
+            db=db,
+        )
+    response = RedirectResponse(
+        sso_service.frontend_callback_url(code=frontend_code, return_to=state_data.return_to),
+        status_code=302,
+    )
+    response.delete_cookie(
+        sso_service.STATE_COOKIE_NAME,
+        path=sso_service.STATE_COOKIE_PATH,
+    )
+    # 把一次性 code 绑定到本浏览器：只有完成 IdP 回调的浏览器能兑换 token。
+    response.set_cookie(
+        sso_service.EXCHANGE_COOKIE_NAME,
+        exchange_binding,
+        max_age=sso_service.CODE_TTL_SECONDS,
+        httponly=True,
+        secure=sso_service.cookie_secure(),
+        samesite="lax",
+        path=sso_service.STATE_COOKIE_PATH,
+    )
+    return response
+
+
+@router.post("/sso/exchange", response_model=TokenResponse, summary="SSO 一次性 code 换令牌")
+async def sso_exchange(
+    request: Request,
+    body: SsoExchangeRequest,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """前端用回调返回的一次性 code 换 TokenResponse（code 原子 GETDEL）。
+
+    code 还与回调浏览器的 HttpOnly cookie 绑定：只拿到 URL 的第三方无法兑换
+    （防 login CSRF / 账号预劫持）。
+    """
+    if not sso_service.is_enabled():
+        raise NotFoundError("企业 SSO 未启用")
+
+    await sso_service.enforce_rate_limit("exchange", _sso_client_ip(request))
+    cookie_binding = request.cookies.get(sso_service.EXCHANGE_COOKIE_NAME)
+    if not cookie_binding:
+        raise AuthenticationError("SSO 登录代码无效或已过期，请重新登录")
+    try:
+        user_id, _return_to, binding = await sso_service.consume_frontend_code(body.code)
+    except sso_service.SsoAuthError as exc:
+        sso_service.log_failure(exc.code)
+        raise AuthenticationError("SSO 登录代码无效或已过期，请重新登录") from exc
+    except sso_service.SsoError as exc:
+        sso_service.log_failure(exc.code)
+        raise ServiceUnavailableError(
+            "企业 SSO 暂不可用，请稍后重试", error_code="SSO_UNAVAILABLE"
+        ) from exc
+    if not secrets.compare_digest(cookie_binding, binding):
+        sso_service.log_failure("exchange_cookie_mismatch")
+        raise AuthenticationError("SSO 登录代码无效或已过期，请重新登录")
+
+    user = await auth_service.get_user_by_id(db, user_id)
+    if user is None or not user.is_active:
+        sso_service.log_failure("account_disabled")
+        raise AuthenticationError("账号不存在或已被禁用")
+
+    # 与密码登录同口径：成功登录写 last_login_at（管理端活跃用户真值来源）。
+    user.last_login_at = utcnow()
+    data = await _issue_login_tokens(db, user, request)
+    try:
+        await db.commit()
+    except Exception as db_err:
+        logger.warning(f"Failed to commit SSO login session (non-critical): {db_err}")
+        await db.rollback()
+
+    await audit_service.log_activity(
+        user_id=user.id,
+        action="sso_token_exchange",
+        target_type="auth",
+        target_id=str(user.id),
+        detail="企业 SSO 一次性 code 换取令牌成功",
+        request=request,
+        db=db,
+    )
+    response.delete_cookie(
+        sso_service.EXCHANGE_COOKIE_NAME,
+        path=sso_service.STATE_COOKIE_PATH,
+    )
+    return {"success": True, "message": "登录成功", "data": data}
+
+
+@router.post(
+    "/sso/logout",
+    response_model=SsoLogoutResponse,
+    summary="登出并尽力返回 IdP end_session URL（RP-initiated logout）",
+)
+async def sso_logout(
+    body: SsoLogoutRequest | None = None,
+    org: int | None = None,
+    organization_id: int | None = None,
+    token: str = Depends(oauth2_scheme),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """先完成本地 token 撤销，再尽力生成安全的 IdP 登出 URL。
+
+    - 本地吊销与 ``/auth/logout`` 完全同语义：Redis 故障时 503，客户端清本地；
+    - ``logout_enabled=false`` / 未配置 / discovery 无 ``end_session_endpoint``
+      / 端点不安全 / IdP 不可达 → ``logout_url=null``（仍返回 200，登出已完成）；
+    - 显式传入非本人组织 → 只做本地登出，绝不跨租户跳转。
+    """
+    # 1) 本地登出是硬语义：失败如实上报（与 /auth/logout 一致）。
+    await auth_service.blacklist_token(token)
+    if body is not None and body.refresh_token:
+        await auth_service.blacklist_token(body.refresh_token)
+
+    # 2) RP-initiated logout 是尽力而为：任何错误都不得把已完成的本地登出变成失败。
+    logout_url: str | None = None
+    try:
+        if sso_service.is_enabled():
+            requested_org_id = None
+            if body is not None:
+                requested_org_id = (
+                    body.organization_id if body.organization_id is not None else body.org
+                )
+            if requested_org_id is None:
+                requested_org_id = organization_id if organization_id is not None else org
+            org_id = await sso_service.resolve_logout_org_id(
+                db,
+                current_user,
+                requested_org_id,
+            )
+            if org_id is not None:
+                config = await sso_service.get_config_optional(db, org_id)
+                if config is not None:
+                    logout_url = await sso_service.build_end_session_url(config)
+    except Exception as exc:  # noqa: BLE001 - 本地登出已成功，URL 只是增强
+        logger.warning("sso_logout_url_skipped error=%s", type(exc).__name__)
+
+    return {"message": "登出成功", "logout_url": logout_url}

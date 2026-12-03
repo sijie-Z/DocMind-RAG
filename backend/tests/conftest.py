@@ -1,4 +1,5 @@
 """Pytest 配置与公共 fixture。"""
+
 import os
 import sys
 
@@ -17,6 +18,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 # 在导入 app 之前设置测试环境变量，避免 Settings validator 报错
+# tiktoken 的 BPE 缓存（issue #164 起随仓库携带，见 backend/docker/tiktoken_cache/）。
+# 不指过去的话，tiktoken 首次 get_encoding() 会去公网下载：受限网络下拿不到 →
+# 静默降级成启发式计数 → 依赖「精确计数」的用例（如 test_agent_loop_wiring 的
+# 超预算压缩）会随环境时红时绿。指到仓库内的缓存后，测试对网络封闭、结果稳定。
+_TIKTOKEN_CACHE = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "docker", "tiktoken_cache")
+)
+
 _TEST_ENV = {
     "SECRET_KEY": "test-secret-key-for-pytest-only-32chars!",
     "JWT_SECRET_KEY": "test-jwt-secret-key-for-pytest-only!",
@@ -30,17 +39,56 @@ _TEST_ENV = {
     "EMBEDDING_API_KEY": "test-key",
     "ENABLE_RATE_LIMIT": "false",
     "ENABLE_MONITORING": "false",
+    "ENABLE_SCHEDULER": "false",
     "PROMETHEUS_ENABLED": "true",
     "SANDBOX_MODE": "ast",  # force AST sandbox in tests (no Docker dependency)
+    # issue #508：Deep-analysis guard 在测试进程默认关闭——既有用例（#480 续传/
+    # #301 落库/#475 命令等）刻意覆盖 /chat/stream 的 legacy useAgent 分支；
+    # guard 自身的生产语义由 tests/api/test_chat_stream.py 显式开启后钉住。
+    "CHAT_DEEP_ANALYSIS_GUARD": "false",
+    # issue #510：调用级 JSONL 在生产默认开启；测试里默认关闭，避免用例把
+    # backend/logs/llm_calls.jsonl 写成大文件。需要验证 JSONL 的用例自行
+    # monkeypatch settings 打开并指向 tmp_path（见 test_llm_call_jsonl.py）。
+    "LLM_CALL_LOG_ENABLED": "false",
 }
+if os.path.isdir(_TIKTOKEN_CACHE):
+    _TEST_ENV["TIKTOKEN_CACHE_DIR"] = _TIKTOKEN_CACHE
 
 # 应用测试环境变量
 for k, v in _TEST_ENV.items():
     os.environ.setdefault(k, v)
 
 
+@pytest.fixture(autouse=True)
+def _reset_llm_breaker():
+    """隔离全局熔断器（issue #242）：executor 的 `_LLM_BREAKER` 是进程级单例
+    （生产正确：一个进程一份、跨请求累积）。但测试进程里，注入失败的用例会把
+    它打到 OPEN，污染后续用例的 LLM 调用路径——每个用例前后复位，保证用例间
+    行为与接线前一致。"""
+    from app.agent import executor as _ex_mod
+
+    _ex_mod._LLM_BREAKER._reset()
+    yield
+    _ex_mod._LLM_BREAKER._reset()
+
+
+@pytest.fixture(autouse=True)
+def _reset_acl_generation():
+    """隔离 ACL 代次的进程内回退计数，避免换序执行相互污染。"""
+    from app.rag import cache as _cache_mod
+
+    before = dict(_cache_mod._ACL_GENERATION_LOCAL)
+    _cache_mod._ACL_GENERATION_LOCAL.clear()
+    try:
+        yield
+    finally:
+        _cache_mod._ACL_GENERATION_LOCAL.clear()
+        _cache_mod._ACL_GENERATION_LOCAL.update(before)
+
+
 @pytest.fixture(scope="session")
 def client():
     """创建 FastAPI TestClient（session 级别复用）。"""
     from app.main import app
+
     return TestClient(app)
