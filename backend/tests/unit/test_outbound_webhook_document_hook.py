@@ -452,3 +452,49 @@ async def test_preserve_failure_does_not_block_later_genuine_failure(sqlite_env,
     doc_status, job_status = await _db_statuses(sqlite_env)
     assert doc_status == DocumentStatus.FAILED
     assert job_status == KnowledgeJobStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_malformed_parse_profile_redelivery_does_not_reemit(sqlite_env, monkeypatch):
+    """非法 parse_profile 不经过 _load_and_mark_parsing，默认 notify_failure=True。
+
+    第一次处理 PARSING 文档是真正的 FAILED 转换 → 通知一次；同一 malformed
+    消息再次投递时文档已 FAILED，文档 UPDATE 的 ``status != FAILED`` 条件使
+    rowcount=0，不得重复通知。
+    """
+    from sqlalchemy import update
+
+    from app.models.document import Document, DocumentStatus
+
+    processor = DocumentProcessor()
+    enqueue = AsyncMock(return_value=1)
+    monkeypatch.setattr(dp_mod, "enqueue_document_processing_failure", enqueue)
+
+    async def fake_lock(_document_id):
+        return None
+
+    monkeypatch.setattr(processor, "_acquire_processing_lock", fake_lock)
+    monkeypatch.setattr(processor, "_release_processing_lock", fake_lock)
+
+    async with sqlite_env() as db:
+        await db.execute(
+            update(Document).where(Document.id == "doc-1").values(status=DocumentStatus.PARSING)
+        )
+        await db.commit()
+
+    # 第一次 malformed 失败：PARSING → FAILED，恰好一次事件。
+    assert await processor.process("doc-1", 7, parse_profile="magic_ocr") is True
+    enqueue.assert_awaited_once()
+    assert enqueue.await_args.args[0] == "doc-1"
+    assert enqueue.await_args.kwargs["job_id"] == 7
+    assert enqueue.await_args.kwargs["error_code"] == "PARSE_PROFILE_INVALID"
+    doc_status, job_status = await _db_statuses(sqlite_env)
+    assert doc_status == DocumentStatus.FAILED
+    assert job_status == KnowledgeJobStatus.FAILED
+
+    # 同一条 malformed 消息再次投递：文档已 FAILED，不得重复通知。
+    assert await processor.process("doc-1", 7, parse_profile="magic_ocr") is True
+    enqueue.assert_awaited_once()
+    doc_status, job_status = await _db_statuses(sqlite_env)
+    assert doc_status == DocumentStatus.FAILED
+    assert job_status == KnowledgeJobStatus.FAILED

@@ -955,12 +955,15 @@ class DocumentProcessor:
         """写入失败终态；符合条件的 ES 前重建失败恢复最后可用版本。
 
         批次四十四：仅当本文档**真正落入 FAILED 终态**（``preserve_indexed``
-        为 False）、条件 UPDATE 确实生效（``doc_applied``）、且本次 run 不是
-        重复终态处理（``notify_failure``；见 ``_load_and_mark_parsing`` 的
-        ``_document_failed_before_run``）时，才入队一次
+        为 False）、条件 UPDATE 确实生效（``doc_applied``；WHERE 同时排除
+        INDEXED 与 FAILED，因此只有真正的 FAILED 转换 rowcount=1）、且本次
+        run 不是重复终态处理（``notify_failure``；见 ``_load_and_mark_parsing``
+        的 ``_document_failed_before_run``）时，才入队一次
         ``document.processing_failed`` 出站事件。以**文档终态转换**去重，
         不使用 ``job.finished_at``——preserve-INDEXED 失败也会把 job 置 FAILED，
-        但文档恢复 INDEXED，之后真正的 FAILED 转换仍必须通知。
+        但文档恢复 INDEXED，之后真正的 FAILED 转换仍必须通知。排除 FAILED
+        还覆盖不经过 ``_load_and_mark_parsing`` 的路径（如非法 parse_profile）：
+        已 FAILED 文档的重复投递不会再次通知。
         入队放在两次终态写入提交之后、独立 try/except 内：任何异常（含出站
         侧 DB 读取失败）只记日志，绝不改变文档/任务状态或向上抛出。
         """
@@ -980,6 +983,10 @@ class DocumentProcessor:
                 .where(
                     Document.id == document_id,
                     Document.status != DocumentStatus.INDEXED,
+                    # 只有真正的 FAILED 转换才允许 rowcount=1：已 FAILED 的
+                    # 文档（含不经过 _load_and_mark_parsing 的 malformed
+                    # parse_profile 重复投递）不得再次触发终态通知。
+                    Document.status != DocumentStatus.FAILED,
                 )
                 .values(status=target_status, parse_error=parse_error, **doc_fields)
                 .execution_options(synchronize_session=False)
@@ -987,7 +994,7 @@ class DocumentProcessor:
             await session.commit()
             if not getattr(result, "rowcount", 0):
                 logger.warning(
-                    "[DOC_PROC] FAILED 写入未生效（文档不存在或已是 INDEXED） "
+                    "[DOC_PROC] 终态写入未生效（文档不存在或已是 INDEXED/FAILED） "
                     "document_id=%s error=%s",
                     document_id,
                     error,
