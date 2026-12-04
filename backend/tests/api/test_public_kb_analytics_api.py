@@ -368,7 +368,8 @@ def _sse_frames(text: str) -> list[tuple[str, dict]]:
 async def test_metadata_view_counts_only_successful_reads(env, factory):
     async with _Ctx(_user(ORG), factory) as ac:
         ok1 = await ac.get(f"/api/v1/public/kb/{TOKEN}")
-        ok2 = await ac.get(f"/api/v1/public/kb/{TOKEN}")  # iframe/嵌入加载同端点
+        # iframe 嵌入页（?embed=1）与公开页共用同一元数据端点：同样计一次 view。
+        ok2 = await ac.get(f"/api/v1/public/kb/{TOKEN}?embed=1")
         assert ok1.status_code == ok2.status_code == 200
 
         missing = await ac.get("/api/v1/public/kb/does-not-exist")
