@@ -4,18 +4,20 @@ DocMind 文档问答与合同核验平台 - 组织管理端点
 
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import and_, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.endpoints.knowledge_sources import require_connector_enabled
 from app.api.v1.endpoints.notifications import create_notification
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import (
     get_current_user,
     get_user_org_id,
     is_platform_admin,
     permission_required,
+    require_org_admin,
     require_scope,
 )
 from app.exceptions import (
@@ -35,6 +37,8 @@ from app.services.audit_service import audit_service
 from app.services.connector_service import connector_service
 from app.services.organization_service import organization_service
 from app.services.permission_service import permission_service
+from app.services.public_kb_analytics_service import get_series
+from app.services.public_kb_service import PUBLICATION_INVALID, get_publication
 
 router = APIRouter()
 
@@ -689,6 +693,49 @@ async def get_organization_documents(
         return {"success": True, "data": doc_list}
     except Exception as e:
         raise AppError(f"获取关联文档失败: {str(e)}")
+
+
+async def _require_public_kb_enabled() -> None:
+    """公开知识库总开关关闭时，统计接口按不存在处理（404，不回显开关状态）。"""
+    if not settings.PUBLIC_KB_ENABLED:
+        raise NotFoundError(PUBLICATION_INVALID)
+
+
+@router.get(
+    "/{org_id}/publications/{publication_id}/analytics",
+    response_model=dict,
+    summary="公开知识库访问/聊天分析（聚合日统计）",
+    description=(
+        "批次四十六：返回某发布最近 N 天（1–90，默认 30，服务层 clamp）的"
+        "聚合日统计与窗口 totals。只统计成功的公开请求（元数据读取、匿名"
+        "聊天），按 UTC 自然日聚合，仅保留最近 90 天；不含 IP/UA/访客标识/"
+        "query/回答等个人数据。权限：目标组织管理员 + VIEW_ORGANIZATION；"
+        "跨组织非成员统一 404；PUBLIC_KB_ENABLED=false 时 404。"
+    ),
+    dependencies=[
+        # 与公开面一致：功能门控最先执行（关闭即 404）。
+        Depends(_require_public_kb_enabled),
+        # 先做跨组织 404（不泄露组织存在性），再做 per-org 权限判定。
+        Depends(_ensure_org_visible_or_404),
+        Depends(
+            permission_required([PermissionType.VIEW_ORGANIZATION], organization_id_param="org_id")
+        ),
+    ],
+)
+async def get_publication_analytics(
+    org_id: int,
+    publication_id: str,
+    days: int = Query(30, description="统计窗口天数（服务层收敛到 1–90，默认 30）"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """组织管理员读取本组织发布的聚合统计；跨组织/不存在同形 404。"""
+    # 管理员身份与 VIEW_ORGANIZATION 权限是两个独立门：普通成员即使被授予
+    # 只读权限也不能读取发布使用分析。
+    await require_org_admin(db, current_user, org_id)
+    publication = await get_publication(db, publication_id=publication_id, organization_id=org_id)
+    data = await get_series(db, publication_id=publication.id, days=days)
+    return {"success": True, "data": data}
 
 
 @router.get(
