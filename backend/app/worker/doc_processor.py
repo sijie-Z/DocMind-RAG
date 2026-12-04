@@ -996,8 +996,8 @@ class DocumentProcessor:
                 logger.warning(
                     "[DOC_PROC] 终态写入未生效（文档不存在或已是 INDEXED/FAILED） "
                     "document_id=%s error=%s",
-                    document_id,
-                    error,
+                    log_safe(document_id),
+                    log_safe(error),
                 )
             doc_applied = bool(getattr(result, "rowcount", 0))
 
@@ -1029,12 +1029,15 @@ class DocumentProcessor:
                     job_id=job_id,
                     error_code=failure_code,
                 )
-            except Exception:
+            except Exception as exc:
+                # 安全：document_id/job_id 来自 Kafka 消息（用户可控）。本条
+                # 日志不引用任何消息值（含长度/存在性），只记录异常类型与稳定
+                # error_code（闭集），杜绝 CodeQL py/log-injection / 日志伪造。
                 logger.exception(
-                    "[DOC_PROC] 出站 webhook 入队异常 document_id=%s job_id=%s"
+                    "[DOC_PROC] 出站 webhook 入队异常 error_type=%s error_code=%s"
                     "（不影响文档/任务状态）",
-                    document_id,
-                    job_id,
+                    type(exc).__name__,
+                    failure_code,
                 )
 
     async def _extract_graph_safely(self, doc: Document, chunks_data: list[dict]) -> None:
