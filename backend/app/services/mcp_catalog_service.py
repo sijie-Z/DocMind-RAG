@@ -222,6 +222,47 @@ class MCPCatalogService:
         )
         return list(rows), total
 
+    async def list_resource_documents(
+        self,
+        db: AsyncSession,
+        organization_id: int,
+        viewer_user_id: int,
+        *,
+        limit: int = MAX_PAGE_SIZE,
+    ) -> list[Document]:
+        """MCP 资源列表：org + viewer ACL 可见文档，updated_at 倒序，最多 ``limit`` 条。
+
+        只返回文档行供资源投影使用；不读取正文。``limit`` 上限与分页上限一致
+        （100），调用方传更大值直接拒绝而不是静默放大。
+        """
+        org_id = _validate_organization_id(organization_id)
+        viewer_id = _validate_viewer_user_id(viewer_user_id)
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or limit < 1
+            or limit > MAX_PAGE_SIZE
+        ):
+            raise ValueError(f"limit must be an integer between 1 and {MAX_PAGE_SIZE}")
+
+        rows = (
+            (
+                await db.execute(
+                    select(Document)
+                    .where(_visible_document_condition(org_id, viewer_id))
+                    .order_by(
+                        Document.updated_at.desc(),
+                        Document.created_at.desc(),
+                        Document.id.desc(),
+                    )
+                    .limit(limit)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return list(rows)
+
     async def _visible_document_counts(
         self,
         db: AsyncSession,

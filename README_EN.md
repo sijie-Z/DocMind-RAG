@@ -285,9 +285,10 @@ DocMind/
 | Webhooks | `/webhooks` | Inbound webhook rule management, HMAC-verified delivery, outbox processing (issue #478) |
 | Demo Data | `/demo` | Seed demo documents & data |
 
-**Outbound webhooks (batch 40)**: organization admins can register
-`connector.sync_failed` endpoints; a terminal connector sync failure enqueues an
-asynchronous signed delivery. Headers are `X-DocMind-Timestamp` and
+**Outbound webhooks (batch 40 / 44)**: organization admins can register
+`connector.sync_failed` and `document.processing_failed` endpoints (multi-select);
+a terminal failure enqueues an asynchronous signed delivery. Headers are
+`X-DocMind-Timestamp` and
 `X-DocMind-Signature: sha256=<hex(HMAC-SHA256(secret, timestamp + "." + body))>`.
 The 32-byte secret is returned only once on create/rotate and stored as Fernet
 ciphertext under `WEBHOOK_ENCRYPTION_KEY`. URLs use the same SSRF protections as
@@ -298,6 +299,19 @@ A background worker delivers: 2xx succeeds; 429/5xx/network errors retry after
 1m/5m and terminate after 3 attempts; other 4xx/3xx terminate immediately;
 disabled endpoints are never delivered. `OUTBOUND_WEBHOOKS_ENABLED` defaults to
 false (management API 404 and the poll loop stays off).
+
+Document processing failure events (batch 44): when a document first genuinely
+reaches the terminal FAILED state, the worker enqueues exactly one event for
+enabled endpoints subscribed to `document.processing_failed`. Success,
+intermediate states, duplicate terminal processing where the document was
+already FAILED before the run (consumer redelivery/retry) and rebuild failures
+that preserve the previous INDEXED version never enqueue. A preserve-INDEXED
+failure does not consume the notification: a later genuine FAILED transition of
+the same document still enqueues once. The payload contains only `event`/
+`occurred_at`/`organization_id`/`document{id,filename,file_type}`/`error_code`/
+`job_id` (filename ≤255) and never document content, file paths, MinIO URLs or
+exception text. Enqueue failures (including outbound-side read failures) are
+only logged and never change document/job status.
 
 **Delivery history and manual redelivery (batch 42)**: org admins can expand the
 "deliveries" panel per endpoint to inspect the latest deliveries (time, event,
@@ -535,7 +549,7 @@ streaming final-chunk `docmind_citations`) with public id / title / score only.
 `finish_reason` is always `stop`; `usage` is a server-side token estimate derived
 from input/output text length, not a value returned by the upstream model.
 
-**Inbound MCP Server (read-only knowledge base, batch 16 / batch 31 / batch 41)**:
+**Inbound MCP Server (read-only knowledge base, batch 16 / batch 31 / batch 41 / batch 43)**:
 `/api/v1/mcp/server` (Streamable HTTP, stateless + JSON responses). Disabled by
 default (`MCP_SERVER_ENABLED=false` returns 404). Accepts only
 `Authorization: Bearer dm_...` (requires the `knowledge:read` scope; the
@@ -566,7 +580,26 @@ retrieval/LLM call; when retrieval finds nothing the tool returns
 that already consumed tokens are recorded with `source=mcp` /
 `feature=mcp_ask`, plus an `mcp_ask_knowledge_base` audit event (never query
 text, answer body or secrets). Citations are deduplicated per document, capped
-at 10, and expose `cite_id` / `document_id` / `title` / `score`. Point any MCP
+at 10, and expose `cite_id` / `document_id` / `title` / `score`. Under the same
+organization + viewer-ACL boundary the server also exposes read-only **MCP
+Resources**: `resources/list` returns up to the 100 most recently updated
+documents visible to the API key's user (`uri=docmind://documents/{id}`, `name`
+is the filename, `mimeType` is always `text/plain` because reads return parsed
+text rather than the source binary, the source MIME is in
+`_meta.sourceMimeType`, `description` carries source type/size/updated time,
+`_meta.readOnlyHint=true`) and never returns document
+text, storage paths, cross-organization documents or other users' private
+documents; `resources/read` accepts only `docmind://documents/{id}`, reuses the
+bounded `get_document` reader (default `MCP_SERVER_MAX_CHARS`, with an explicit
+`[truncated]` marker appended when the text is cut; contents
+`_meta.preview_chars` is the preview text length and `_meta.sourceMimeType` the
+source MIME), returns the same
+`Document not found` for cross-organization/private/invisible/missing documents,
+returns a fixed `Unsupported resource URI` (-32602) for any other URI scheme or
+path, maps list-query/projection/content-read failures to a fixed -32603 safe
+message (no DSN, MinIO path or exception text), and writes an
+`mcp_resource_read` audit event (document_id/char count/outcome, never the text
+or secrets). Point any MCP
 client's Streamable HTTP URL at this endpoint. Counters are per replica;
 cross-replica consistency is future work.
 

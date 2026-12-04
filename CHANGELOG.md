@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.25.0] - 2026-12-04
+
+### Added
+
+- **MCP Resources（竞品批次四十三）**：入站 MCP Server 新增只读文档资源
+  `docmind://documents/{id}`。`resources/list` 仅返回 key 绑定组织内 viewer ACL
+  可见文档（≤100、`updated_at` 倒序；含文件名、源类型/大小/更新时间描述与
+  `readOnlyHint`，无正文/存储路径）；列表与读取的 `mimeType` 是载荷类型
+  `text/plain`，源文件 MIME 在 `_meta.sourceMimeType`。`resources/read` 复用
+  `get_document` 的有界读取（默认 `MCP_SERVER_MAX_CHARS`，截断追加
+  `[truncated]`，`_meta.preview_chars` 为预览文本长度），跨组织/无权/不存在
+  统一 `Document not found`，非法 URI 固定 `Unsupported resource URI`（-32602），
+  列表/读取故障固定 -32603 安全文案；每次读取审计 `mcp_resource_read`
+  （document_id/字符数/outcome，不含正文或密钥）。现有六个只读工具行为不变。
+- **文档处理失败出站 Webhook（竞品批次四十四）**：出站事件闭集新增
+  `document.processing_failed`，由文档处理的唯一终态 `FAILED` 迁移入队；每个
+  文档/任务仅在首次终态失败时入队一次（重复投递/重试、保留 `INDEXED` 的重建
+  失败均不入队）。payload 仅含 `event`/`occurred_at`/`organization_id`/
+  `document{id,filename,file_type}`/`error_code`/`job_id`（文件名字段有界；
+  不含正文、存储路径、MinIO URL 或异常文本）；仅投递到文档所属组织内订阅该
+  事件且启用的端点，旧版仅订阅连接器事件的端点保持有效；功能开关关闭时无操作
+  且不打开数据库会话，入队错误只记日志、不影响文档/任务状态。设置页事件多选、
+  投递历史标签与 zh/en/ja/fr 四语文案同步。
+
+### Changed
+
+- **CI 测试稳定化（竞品批次四十五）**：公开知识库日预算相关 API/服务测试固定
+  UTC 时钟，消除跨日边界引起的偶发失败；本批仅改测试，无运行时代码变化
+  （后端 CI 超时已在 1.24.x 提升）。
+
 ## [1.24.0] - 2026-12-04
 
 ### Added

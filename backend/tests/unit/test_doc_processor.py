@@ -38,7 +38,9 @@ async def test_invalid_parse_profile_is_terminal_failure_not_redelivered(monkeyp
     async def fake_release(_document_id):
         events.append("release")
 
-    async def fake_mark_failed(document_id, error, job_id):
+    async def fake_mark_failed(
+        document_id, error, job_id, *, preserve_indexed=False, notify_failure=True
+    ):
         events.append(("failed", document_id, job_id))
         assert "非法解析档位" in error
 
@@ -212,6 +214,11 @@ async def test_mark_failed_writes_document_and_job_failed(monkeypatch):
             executed.append(stmt)
             return _Result()
 
+        async def get(self, model, pk):
+            # 批次四十四：_mark_failed 先读 job 判断是否首次终态失败；
+            # 本用例只关心两次终态写入，job 行不存在按首次处理。
+            return None
+
         async def commit(self):
             commits.append(True)
 
@@ -223,9 +230,13 @@ async def test_mark_failed_writes_document_and_job_failed(monkeypatch):
             return False
 
     monkeypatch.setattr(dp_mod, "AsyncSessionLocal", lambda: _Ctx())
+    enqueue = AsyncMock(return_value=1)
+    monkeypatch.setattr(dp_mod, "enqueue_document_processing_failure", enqueue)
 
     processor = DocumentProcessor()
     await processor._mark_failed("doc-1", "boom", job_id=7)
+
+    assert enqueue.await_count == 1, "首次进入最终 FAILED 应入队一次出站事件"
 
     assert len(executed) == 2, "文档与 job 各一条条件 UPDATE"
     doc_stmt = executed[0].compile()
@@ -346,7 +357,7 @@ async def test_process_image_document_zero_text_marks_failed(monkeypatch, tmp_pa
     async def fake_load(_document_id, _job_id):
         return doc
 
-    async def fake_failed(_document_id, error, _job_id):
+    async def fake_failed(_document_id, error, _job_id, **_kwargs):
         failed["error"] = error
 
     async def fake_release(_document_id):
@@ -430,8 +441,11 @@ async def test_empty_pptx_parse_result_is_rejected_by_chunk_empty_guard(monkeypa
     async def fake_parse(_file_path, _organization_id, parse_profile=None):
         return {"chunks": []}
 
-    async def fake_mark_failed(document_id, error, job_id, *, preserve_indexed=False):
+    async def fake_mark_failed(
+        document_id, error, job_id, *, preserve_indexed=False, notify_failure=True
+    ):
         failed["error"] = error
+        failed["notify_failure"] = notify_failure
         failed["fields"] = dp_mod._structured_fields()
 
     async def fake_release(_document_id):

@@ -194,6 +194,30 @@ describe('OutboundWebhookSection 投递历史', () => {
     expect(apiMock.listOutboundWebhooks.mock.calls.length).toBeGreaterThan(endpointLoads)
   })
 
+  it('投递历史显示文档处理失败事件名（非原始值）', async () => {
+    apiMock.listOutboundWebhookDeliveries.mockResolvedValue({
+      data: {
+        items: [
+          delivery({
+            id: 201,
+            event_type: 'document.processing_failed',
+            status: 'succeeded',
+            attempts: 1,
+            last_response_code: 200,
+            last_error: null,
+          }),
+        ],
+      },
+    })
+    const wrapper = mountSection()
+    await flushPromises()
+    await expand(wrapper)
+
+    const text = wrapper.find('[data-testid="outbound-delivery-row"]').text()
+    expect(text).toContain('文档处理失败')
+    expect(text).not.toContain('document.processing_failed')
+  })
+
   it('只渲染已知字段，响应混入 payload/secret/URL 也不显示', async () => {
     apiMock.listOutboundWebhookDeliveries.mockResolvedValue({
       data: {

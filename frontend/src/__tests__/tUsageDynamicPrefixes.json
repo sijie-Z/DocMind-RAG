@@ -19,6 +19,7 @@
     "orgSkills.reviewStatus.",
     "orgSkills.source.",
     "orgSkills.status.",
+    "outboundWebhooks.events.",
     "rubricEval.detail.diffField.",
     "rubricEval.mode.",
     "rubricEval.strictness.",

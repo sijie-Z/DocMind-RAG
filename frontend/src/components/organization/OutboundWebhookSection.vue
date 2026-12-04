@@ -427,14 +427,22 @@ const form = reactive({
   enabled: true,
 })
 
+const EVENT_LABEL_KEYS: Record<string, string> = {
+  'connector.sync_failed': 'syncFailed',
+  'document.processing_failed': 'documentProcessingFailed',
+}
+
 const eventOptions = [
   { label: t('outboundWebhooks.events.syncFailed'), value: 'connector.sync_failed' },
+  {
+    label: t('outboundWebhooks.events.documentProcessingFailed'),
+    value: 'document.processing_failed',
+  },
 ]
 
 function eventLabel(event: string): string {
-  return event === 'connector.sync_failed'
-    ? t('outboundWebhooks.events.syncFailed')
-    : event
+  const key = EVENT_LABEL_KEYS[event]
+  return key ? t(`outboundWebhooks.events.${key}`) : event
 }
 
 function statusLabel(status: string): string {

@@ -2,7 +2,8 @@
 
 - 创建响应里的 ``secret`` 是唯一一次明文展示；列表/更新/GET 永不返回 secret
   或密文。
-- ``events`` 的闭集校验在服务层统一执行（本期仅 ``connector.sync_failed``）。
+- ``events`` 的闭集校验在服务层统一执行（``connector.sync_failed``、
+  ``document.processing_failed``）。
 - 列表项附带最近一次投递状态（只读摘要，不含 payload/错误原文）。
 """
 
