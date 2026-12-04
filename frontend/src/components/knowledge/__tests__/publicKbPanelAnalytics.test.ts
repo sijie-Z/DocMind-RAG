@@ -94,6 +94,18 @@ describe('PublicKbPanel analytics (batch 46)', () => {
     expect(wrapper.find('[data-testid="public-kb-analytics-tokens"]').text()).toBe('190')
     expect(wrapper.find('[data-testid="public-kb-analytics-chart"]').exists()).toBe(true)
     expect(wrapper.findAll('[data-testid="public-kb-analytics-chart"] rect').length).toBe(60)
+    // 钉住已知日期的每个系列值：互换 views / chat_requests 必须红。
+    const lastDay = '2026-11-30'
+    expect(
+      wrapper.find(`[data-series="views"][data-day="${lastDay}"]`).attributes('data-value'),
+    ).toBe('12')
+    expect(
+      wrapper
+        .find(`[data-series="chat_requests"][data-day="${lastDay}"]`)
+        .attributes('data-value'),
+    ).toBe('3')
+    expect(wrapper.findAll('[data-series="views"]').length).toBe(30)
+    expect(wrapper.findAll('[data-series="chat_requests"]').length).toBe(30)
     expect(wrapper.find('[data-testid="public-kb-analytics-empty"]').exists()).toBe(false)
   })
 

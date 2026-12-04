@@ -539,6 +539,9 @@
               <rect
                 v-for="bar in analyticsBars"
                 :key="bar.key"
+                :data-series="bar.series"
+                :data-day="bar.day"
+                :data-value="bar.value"
                 :x="bar.x"
                 :y="bar.y"
                 :width="bar.width"
@@ -958,6 +961,10 @@ const analyticsEmpty = computed(() => {
 
 interface AnalyticsBar {
   key: string
+  /** 稳定系列名：views / chat_requests（测试按此断言，不依赖柱高）。 */
+  series: 'views' | 'chat_requests'
+  day: string
+  value: number
   x: number
   y: number
   width: number
@@ -984,13 +991,13 @@ const analyticsBars = computed<AnalyticsBar[]>(() => {
     const startX = groupX + (groupWidth - barWidth * 2 - 1) / 2
     const entries = [
       {
-        kind: 'views',
+        series: 'views',
         value: point.views,
         fill: '#2563eb',
         label: t('publicKb.analytics.views'),
       },
       {
-        kind: 'chat',
+        series: 'chat_requests',
         value: point.chat_requests,
         fill: '#047857',
         label: t('publicKb.analytics.chatRequests'),
@@ -999,7 +1006,10 @@ const analyticsBars = computed<AnalyticsBar[]>(() => {
     entries.forEach((entry, entryIndex) => {
       const height = entry.value > 0 ? Math.max(1, (entry.value / maxValue) * (bottom - pad)) : 0
       bars.push({
-        key: `${point.day}-${entry.kind}`,
+        key: `${point.day}-${entry.series}`,
+        series: entry.series,
+        day: point.day,
+        value: entry.value,
         x: Number((startX + entryIndex * (barWidth + 1)).toFixed(2)),
         y: Number((bottom - height).toFixed(2)),
         width: Number(barWidth.toFixed(2)),
