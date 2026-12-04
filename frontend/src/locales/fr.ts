@@ -2666,6 +2666,20 @@ export default {
       saving: 'Enregistrement…',
       saved: 'Paramètres de chat mis à jour'
     },
+    analytics: {
+      action: 'Analyse',
+      title: 'Analyse des accès et du chat ({days} derniers jours)',
+      target: 'Publication : {title}',
+      loading: 'Chargement de l’analyse…',
+      loadFailed: 'Échec du chargement de l’analyse',
+      empty: 'Aucune visite ni conversation au cours des 30 derniers jours',
+      views: 'Vues',
+      chatRequests: 'Requêtes de chat',
+      chatMessages: 'Messages de chat',
+      tokens: 'Tokens utilisés',
+      trend: 'Tendance quotidienne',
+      hint: 'Seules les requêtes publiques réussies sont comptées, agrégées par jour UTC ; les 90 derniers jours sont conservés. Aucune adresse IP, information d’appareil, question ou réponse n’est stockée.'
+    },
     embed: {
       title: 'Intégrer à votre site (iframe)',
       hint: 'Intégrez la page publique à votre site ou centre d’aide. La génération du code nécessite le token du lien public (affiché lors de la création ou de la régénération du lien).',

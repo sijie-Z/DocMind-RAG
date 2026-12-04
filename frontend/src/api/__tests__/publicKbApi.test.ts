@@ -311,3 +311,32 @@ describe('publicKb anonymous API token hygiene (batch 18 review M2)', () => {
     )
   })
 })
+
+describe('publicKb analytics API (batch 46)', () => {
+  it('analytics → GET 组织级发布路径，days 透传且 silent', async () => {
+    const payload = {
+      days: 30,
+      totals: { views: 2, chat_requests: 1, chat_messages: 2, tokens: 19 },
+      series: [
+        {
+          day: '2026-12-04',
+          views: 2,
+          chat_requests: 1,
+          chat_messages: 2,
+          tokens: 19,
+        },
+      ],
+    }
+    getMock.mockResolvedValue(response(payload))
+
+    const data = await publicKbApi.analytics(7, 'pub-1', 30)
+
+    expect(getMock).toHaveBeenCalledWith('/organizations/7/publications/pub-1/analytics', {
+      params: { days: 30 },
+      headers: { 'X-Silent-Error': '1' },
+    })
+    expect(data.totals.views).toBe(2)
+    expect(data.series).toHaveLength(1)
+    expect(data.days).toBe(30)
+  })
+})

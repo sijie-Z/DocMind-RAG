@@ -77,6 +77,13 @@
             <td class="public-kb-actions">
               <button
                 class="public-kb-btn"
+                :data-testid="`public-kb-analytics-${item.id}`"
+                @click="openAnalytics(item)"
+              >
+                {{ t('publicKb.analytics.action') }}
+              </button>
+              <button
+                class="public-kb-btn"
                 :data-testid="`public-kb-manage-${item.id}`"
                 @click="openManage(item)"
               >
@@ -430,18 +437,143 @@
         </div>
       </div>
     </div>
+
+    <!-- 批次四十六：访问/聊天分析（聚合日统计；无个人数据） -->
+    <div
+      v-if="analyticsTarget"
+      class="public-kb-overlay"
+      data-testid="public-kb-analytics-dialog"
+      @click.self="closeAnalytics"
+    >
+      <div class="public-kb-dialog public-kb-analytics-dialog" role="dialog" aria-modal="true">
+        <div class="public-kb-dialog-header">
+          <span>{{ t('publicKb.analytics.title', { days: analyticsDays }) }}</span>
+          <button
+            class="public-kb-close"
+            data-testid="public-kb-analytics-close"
+            @click="closeAnalytics"
+          >
+            ×
+          </button>
+        </div>
+        <p class="public-kb-hint">
+          {{ t('publicKb.analytics.target', { title: analyticsTarget.title }) }}
+        </p>
+
+        <div
+          v-if="analyticsLoading"
+          class="public-kb-state"
+          role="status"
+          data-testid="public-kb-analytics-loading"
+        >
+          {{ t('publicKb.analytics.loading') }}
+        </div>
+        <div
+          v-else-if="analyticsError"
+          class="public-kb-error"
+          role="alert"
+          data-testid="public-kb-analytics-error"
+        >
+          <span>{{ t('publicKb.analytics.loadFailed') }}</span>
+          <button
+            class="public-kb-btn"
+            data-testid="public-kb-analytics-retry"
+            @click="retryAnalytics"
+          >
+            {{ t('publicKb.retry') }}
+          </button>
+        </div>
+        <template v-else-if="analyticsData">
+          <div class="public-kb-analytics-totals" data-testid="public-kb-analytics-totals">
+            <div class="public-kb-analytics-total">
+              <span class="public-kb-analytics-label">{{ t('publicKb.analytics.views') }}</span>
+              <span class="public-kb-analytics-value" data-testid="public-kb-analytics-views">
+                {{ analyticsData.totals.views }}
+              </span>
+            </div>
+            <div class="public-kb-analytics-total">
+              <span class="public-kb-analytics-label">
+                {{ t('publicKb.analytics.chatRequests') }}
+              </span>
+              <span
+                class="public-kb-analytics-value"
+                data-testid="public-kb-analytics-chat-requests"
+              >
+                {{ analyticsData.totals.chat_requests }}
+              </span>
+            </div>
+            <div class="public-kb-analytics-total">
+              <span class="public-kb-analytics-label">
+                {{ t('publicKb.analytics.chatMessages') }}
+              </span>
+              <span
+                class="public-kb-analytics-value"
+                data-testid="public-kb-analytics-chat-messages"
+              >
+                {{ analyticsData.totals.chat_messages }}
+              </span>
+            </div>
+            <div class="public-kb-analytics-total">
+              <span class="public-kb-analytics-label">{{ t('publicKb.analytics.tokens') }}</span>
+              <span class="public-kb-analytics-value" data-testid="public-kb-analytics-tokens">
+                {{ analyticsData.totals.tokens }}
+              </span>
+            </div>
+          </div>
+
+          <div
+            v-if="analyticsEmpty"
+            class="public-kb-state"
+            data-testid="public-kb-analytics-empty"
+          >
+            {{ t('publicKb.analytics.empty') }}
+          </div>
+          <div v-else class="public-kb-analytics-chart-wrap" data-testid="public-kb-analytics-chart">
+            <p class="public-kb-label">{{ t('publicKb.analytics.trend') }}</p>
+            <svg
+              class="public-kb-analytics-chart"
+              viewBox="0 0 320 100"
+              role="img"
+              :aria-label="t('publicKb.analytics.trend')"
+            >
+              <rect
+                v-for="bar in analyticsBars"
+                :key="bar.key"
+                :x="bar.x"
+                :y="bar.y"
+                :width="bar.width"
+                :height="bar.height"
+                :fill="bar.fill"
+                rx="1"
+              >
+                <title>{{ bar.label }}</title>
+              </rect>
+            </svg>
+            <div class="public-kb-analytics-legend">
+              <span class="public-kb-analytics-swatch is-views" />
+              {{ t('publicKb.analytics.views') }}
+              <span class="public-kb-analytics-swatch is-chat" />
+              {{ t('publicKb.analytics.chatRequests') }}
+            </div>
+          </div>
+          <p class="public-kb-hint">{{ t('publicKb.analytics.hint') }}</p>
+        </template>
+      </div>
+    </div>
   </section>
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { listKnowledgeBases, type KnowledgeBaseEntity } from '@/api/knowledgeBases'
 import {
   publicKbApi,
+  type KbAnalytics,
   type KbCandidateDocument,
   type KbPublication,
 } from '@/api/publicKb'
+import { useUserStore } from '@/stores/user'
 import PublicKbEmbedCode from './PublicKbEmbedCode.vue'
 
 const { t } = useI18n()
@@ -492,6 +624,14 @@ const rotatedLink = ref('')
 const revokeTarget = ref<KbPublication | null>(null)
 const revokeBusy = ref(false)
 const revokeError = ref('')
+
+// 批次四十六：聚合分析抽屉（最近 30 天；组织管理员上下文）。
+const analyticsTarget = ref<KbPublication | null>(null)
+const analyticsData = ref<KbAnalytics | null>(null)
+const analyticsLoading = ref(false)
+const analyticsError = ref(false)
+const analyticsDays = 30
+let analyticsGeneration = 0
 
 function formatTime(value: string | null): string {
   if (!value) return ''
@@ -805,6 +945,122 @@ async function confirmRevoke() {
   }
 }
 
+const analyticsEmpty = computed(() => {
+  const totals = analyticsData.value?.totals
+  if (!totals) return false
+  return (
+    totals.views === 0 &&
+    totals.chat_requests === 0 &&
+    totals.chat_messages === 0 &&
+    totals.tokens === 0
+  )
+})
+
+interface AnalyticsBar {
+  key: string
+  x: number
+  y: number
+  width: number
+  height: number
+  fill: string
+  label: string
+}
+
+const analyticsBars = computed<AnalyticsBar[]>(() => {
+  const data = analyticsData.value
+  if (!data || data.series.length === 0) return []
+  const chartWidth = 320
+  const bottom = 96
+  const pad = 4
+  const groupWidth = (chartWidth - pad * 2) / data.series.length
+  const barWidth = Math.max(1, Math.min(6, groupWidth / 3))
+  const maxValue = Math.max(
+    1,
+    ...data.series.map((point) => Math.max(point.views, point.chat_requests)),
+  )
+  const bars: AnalyticsBar[] = []
+  data.series.forEach((point, index) => {
+    const groupX = pad + index * groupWidth
+    const startX = groupX + (groupWidth - barWidth * 2 - 1) / 2
+    const entries = [
+      {
+        kind: 'views',
+        value: point.views,
+        fill: '#2563eb',
+        label: t('publicKb.analytics.views'),
+      },
+      {
+        kind: 'chat',
+        value: point.chat_requests,
+        fill: '#047857',
+        label: t('publicKb.analytics.chatRequests'),
+      },
+    ] as const
+    entries.forEach((entry, entryIndex) => {
+      const height = entry.value > 0 ? Math.max(1, (entry.value / maxValue) * (bottom - pad)) : 0
+      bars.push({
+        key: `${point.day}-${entry.kind}`,
+        x: Number((startX + entryIndex * (barWidth + 1)).toFixed(2)),
+        y: Number((bottom - height).toFixed(2)),
+        width: Number(barWidth.toFixed(2)),
+        height: Number(height.toFixed(2)),
+        fill: entry.fill,
+        label: `${point.day} · ${entry.label}: ${entry.value}`,
+      })
+    })
+  })
+  return bars
+})
+
+function currentOrgIdForAnalytics(): number | null {
+  const value = useUserStore().currentOrgId
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+async function loadAnalytics(item: KbPublication) {
+  const generation = ++analyticsGeneration
+  analyticsTarget.value = item
+  analyticsData.value = null
+  analyticsError.value = false
+  analyticsLoading.value = true
+  const orgId = currentOrgIdForAnalytics()
+  if (orgId === null) {
+    // 组织上下文未知：不猜测、不请求，直接展示可重试错误。
+    analyticsLoading.value = false
+    analyticsError.value = true
+    return
+  }
+  try {
+    const data = await publicKbApi.analytics(orgId, item.id, analyticsDays)
+    if (generation !== analyticsGeneration || analyticsTarget.value?.id !== item.id) return
+    analyticsData.value = data
+  } catch {
+    if (generation === analyticsGeneration && analyticsTarget.value?.id === item.id) {
+      analyticsError.value = true
+    }
+  } finally {
+    if (generation === analyticsGeneration && analyticsTarget.value?.id === item.id) {
+      analyticsLoading.value = false
+    }
+  }
+}
+
+function openAnalytics(item: KbPublication) {
+  void loadAnalytics(item)
+}
+
+function retryAnalytics() {
+  if (analyticsTarget.value) void loadAnalytics(analyticsTarget.value)
+}
+
+function closeAnalytics() {
+  analyticsGeneration += 1
+  analyticsTarget.value = null
+  analyticsData.value = null
+  analyticsError.value = false
+  analyticsLoading.value = false
+}
+
 async function copyLink(link: string) {
   if (!link) return
   try {
@@ -1070,5 +1326,83 @@ async function copyLink(link: string) {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 16px;
+}
+.public-kb-analytics-dialog {
+  width: min(720px, 100%);
+}
+.public-kb-analytics-totals {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin: 12px 0;
+}
+.public-kb-analytics-total {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dark .public-kb-analytics-total {
+  border-color: #334155;
+  background: #0f172a;
+}
+.public-kb-analytics-label {
+  font-size: 12px;
+  color: #64748b;
+}
+.dark .public-kb-analytics-label {
+  color: #94a3b8;
+}
+.public-kb-analytics-value {
+  font-size: 20px;
+  font-weight: 600;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+}
+.dark .public-kb-analytics-value {
+  color: #f1f5f9;
+}
+.public-kb-analytics-chart-wrap {
+  margin-top: 12px;
+}
+.public-kb-analytics-chart {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  padding: 4px;
+}
+.dark .public-kb-analytics-chart {
+  border-color: #334155;
+  background: #0f172a;
+}
+.public-kb-analytics-legend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: #475569;
+}
+.dark .public-kb-analytics-legend {
+  color: #cbd5e1;
+}
+.public-kb-analytics-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+.public-kb-analytics-swatch.is-views {
+  background: #2563eb;
+}
+.public-kb-analytics-swatch.is-chat {
+  background: #047857;
+  margin-left: 8px;
 }
 </style>
