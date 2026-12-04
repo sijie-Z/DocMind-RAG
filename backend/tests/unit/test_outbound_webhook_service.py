@@ -129,7 +129,13 @@ async def env(monkeypatch):
 
 
 async def _make_endpoint(
-    env, *, org_id=1, name="hook", url="http://127.0.0.1:9/hook", enabled=True
+    env,
+    *,
+    org_id=1,
+    name="hook",
+    url="http://127.0.0.1:9/hook",
+    enabled=True,
+    events=None,
 ):
     async with env.factory() as db:
         endpoint, secret = await svc.create_endpoint(
@@ -137,7 +143,7 @@ async def _make_endpoint(
             org_id,
             name=name,
             url=url,
-            events=None,
+            events=events,
             enabled=enabled,
             created_by=1,
             allow_private=True,
@@ -773,6 +779,207 @@ async def test_enqueue_is_noop_when_feature_disabled(env, monkeypatch):
         rows = (await db.execute(select(OutboundWebhookDelivery))).scalars().all()
     assert len(rows) == 1
     assert json.loads(rows[0].payload)["run_id"] == 2
+
+
+# ── 文档处理失败事件（批次四十四）────────────────────────────────────
+def test_document_failure_payload_is_bounded_and_secret_free():
+    from app.core.time_utils import utcnow
+
+    payload = svc.build_document_processing_failed_payload(
+        organization_id=1,
+        document_id="doc-1",
+        filename="合同.pdf",
+        file_type="pdf",
+        error_code="PARSE_FAILED",
+        job_id=7,
+        occurred_at=utcnow(),
+    )
+    assert set(payload) == {
+        "event",
+        "occurred_at",
+        "organization_id",
+        "document",
+        "error_code",
+        "job_id",
+    }
+    assert payload["event"] == "document.processing_failed"
+    assert payload["organization_id"] == 1
+    assert payload["document"] == {"id": "doc-1", "filename": "合同.pdf", "file_type": "pdf"}
+    assert payload["error_code"] == "PARSE_FAILED"
+    assert payload["job_id"] == 7
+    # 文档子对象只有稳定标识/元数据：绝不含正文、路径、MinIO 对象名、URL。
+    assert set(payload["document"]) == {"id", "filename", "file_type"}
+    assert "minio" not in json.dumps(payload).lower()
+    assert len(svc.serialize_payload(payload)) <= svc.MAX_PAYLOAD_BYTES
+
+    # filename 有界（≤255），未知字段回退为稳定占位符。
+    bounded = svc.build_document_processing_failed_payload(
+        organization_id=1,
+        document_id="doc-1",
+        filename="x" * 400,
+        file_type=None,
+        error_code=None,
+        job_id=None,
+    )
+    assert len(bounded["document"]["filename"]) == svc.MAX_FILENAME_LENGTH
+    assert bounded["document"]["file_type"] == "unknown"
+    assert bounded["error_code"] == "unknown"
+    assert bounded["job_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_document_failure_enqueue_is_org_scoped_and_event_filtered(env):
+    from app.models.document import Document, DocumentStatus, DocumentType
+
+    async with env.factory() as db:
+        db.add(
+            Document(
+                id="doc-1",
+                filename="合同.pdf",
+                file_path="orgs/1/secret/minio-object.pdf",
+                file_size=123,
+                file_type=DocumentType.PDF,
+                organization_id=1,
+                uploaded_by=1,
+                status=DocumentStatus.FAILED,
+            )
+        )
+        await db.commit()
+
+    connector_only, _ = await _make_endpoint(env, name="connector-only")
+    document_only, _ = await _make_endpoint(
+        env,
+        name="document-only",
+        events=[svc.EVENT_DOCUMENT_PROCESSING_FAILED],
+    )
+    both, _ = await _make_endpoint(
+        env,
+        name="both",
+        events=[svc.EVENT_CONNECTOR_SYNC_FAILED, svc.EVENT_DOCUMENT_PROCESSING_FAILED],
+    )
+    await _make_endpoint(
+        env,
+        name="other-org",
+        org_id=2,
+        events=[svc.EVENT_DOCUMENT_PROCESSING_FAILED],
+    )
+    await _make_endpoint(
+        env,
+        name="disabled",
+        events=[svc.EVENT_DOCUMENT_PROCESSING_FAILED],
+        enabled=False,
+    )
+
+    count = await svc.enqueue_document_processing_failure(
+        "doc-1", job_id=7, error_code="PARSE_FAILED", session_factory=env.factory
+    )
+    assert count == 2
+
+    async with env.factory() as db:
+        rows = (await db.execute(select(OutboundWebhookDelivery))).scalars().all()
+    # 只有本组织启用且订阅 document.processing_failed 的端点各一行。
+    assert {row.endpoint_id for row in rows} == {document_only.id, both.id}
+    assert connector_only.id not in {row.endpoint_id for row in rows}
+    for row in rows:
+        assert row.event_type == svc.EVENT_DOCUMENT_PROCESSING_FAILED
+        assert row.org_id == 1
+        payload = json.loads(row.payload)
+        assert payload["document"] == {"id": "doc-1", "filename": "合同.pdf", "file_type": "pdf"}
+        # 路径/MinIO 对象名/正文绝不进入 payload。
+        assert "minio" not in row.payload.lower()
+        assert "file_path" not in payload
+        assert len(row.payload.encode("utf-8")) <= svc.MAX_PAYLOAD_BYTES
+
+
+@pytest.mark.asyncio
+async def test_connector_event_does_not_deliver_to_document_only_endpoint(env):
+    from app.models.document import Document, DocumentStatus, DocumentType
+
+    async with env.factory() as db:
+        db.add(
+            Document(
+                id="doc-1",
+                filename="合同.pdf",
+                file_path="p.pdf",
+                file_size=1,
+                file_type=DocumentType.PDF,
+                organization_id=1,
+                uploaded_by=1,
+                status=DocumentStatus.FAILED,
+            )
+        )
+        await db.commit()
+
+    connector_only, _ = await _make_endpoint(env, name="connector-only")
+    document_only, _ = await _make_endpoint(
+        env, name="document-only", events=[svc.EVENT_DOCUMENT_PROCESSING_FAILED]
+    )
+
+    assert (
+        await svc.enqueue_connector_sync_failure(
+            "src-1", run_id=1, error_code="http_500", session_factory=env.factory
+        )
+        == 1
+    )
+    async with env.factory() as db:
+        rows = (await db.execute(select(OutboundWebhookDelivery))).scalars().all()
+    assert [row.endpoint_id for row in rows] == [connector_only.id]
+    assert document_only.id not in {row.endpoint_id for row in rows}
+
+
+@pytest.mark.asyncio
+async def test_document_failure_enqueue_unknown_document_is_noop(env):
+    await _make_endpoint(env, events=[svc.EVENT_DOCUMENT_PROCESSING_FAILED])
+    assert (
+        await svc.enqueue_document_processing_failure(
+            "missing-doc", job_id=1, error_code="x", session_factory=env.factory
+        )
+        == 0
+    )
+    async with env.factory() as db:
+        assert (await db.execute(select(OutboundWebhookDelivery))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_document_failure_enqueue_is_noop_when_feature_disabled(env, monkeypatch):
+    from app.core.config import settings
+
+    await _make_endpoint(env, events=[svc.EVENT_DOCUMENT_PROCESSING_FAILED])
+    monkeypatch.setattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", False)
+
+    def _no_session():
+        raise AssertionError("disabled document-failure enqueue must not open a DB session")
+
+    assert (
+        await svc.enqueue_document_processing_failure(
+            "doc-1", job_id=1, error_code="x", session_factory=_no_session
+        )
+        == 0
+    )
+    # 重新开启后只为新失败入队；关闭期间不积累陈旧事件。
+    monkeypatch.setattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", True)
+    async with env.factory() as db:
+        assert (await db.execute(select(OutboundWebhookDelivery))).scalars().all() == []
+
+
+def test_event_closed_set_supports_document_failure_and_rejects_unknown():
+    assert svc.normalize_events(None) == [svc.EVENT_CONNECTOR_SYNC_FAILED]
+    assert svc.normalize_events(
+        [
+            svc.EVENT_DOCUMENT_PROCESSING_FAILED,
+            svc.EVENT_CONNECTOR_SYNC_FAILED,
+            svc.EVENT_DOCUMENT_PROCESSING_FAILED,
+        ]
+    ) == [svc.EVENT_DOCUMENT_PROCESSING_FAILED, svc.EVENT_CONNECTOR_SYNC_FAILED]
+    with pytest.raises(svc.OutboundWebhookValidationError) as exc:
+        svc.normalize_events(["document.processing_succeeded"])
+    assert exc.value.code == "invalid_events"
+
+    # 旧数据（仅 connector）仍可解析；未知事件的遗留行在读取时被安全丢弃。
+    assert svc.parse_events('["connector.sync_failed"]') == [svc.EVENT_CONNECTOR_SYNC_FAILED]
+    assert svc.parse_events(
+        '["connector.sync_failed","document.processing_failed","bogus.event"]'
+    ) == [svc.EVENT_CONNECTOR_SYNC_FAILED, svc.EVENT_DOCUMENT_PROCESSING_FAILED]
 
 
 # ── worker：领取/重试/terminal/禁用/清理/fencing ───────────────────

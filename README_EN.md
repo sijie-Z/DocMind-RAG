@@ -285,9 +285,10 @@ DocMind/
 | Webhooks | `/webhooks` | Inbound webhook rule management, HMAC-verified delivery, outbox processing (issue #478) |
 | Demo Data | `/demo` | Seed demo documents & data |
 
-**Outbound webhooks (batch 40)**: organization admins can register
-`connector.sync_failed` endpoints; a terminal connector sync failure enqueues an
-asynchronous signed delivery. Headers are `X-DocMind-Timestamp` and
+**Outbound webhooks (batch 40 / 44)**: organization admins can register
+`connector.sync_failed` and `document.processing_failed` endpoints (multi-select);
+a terminal failure enqueues an asynchronous signed delivery. Headers are
+`X-DocMind-Timestamp` and
 `X-DocMind-Signature: sha256=<hex(HMAC-SHA256(secret, timestamp + "." + body))>`.
 The 32-byte secret is returned only once on create/rotate and stored as Fernet
 ciphertext under `WEBHOOK_ENCRYPTION_KEY`. URLs use the same SSRF protections as
@@ -298,6 +299,19 @@ A background worker delivers: 2xx succeeds; 429/5xx/network errors retry after
 1m/5m and terminate after 3 attempts; other 4xx/3xx terminate immediately;
 disabled endpoints are never delivered. `OUTBOUND_WEBHOOKS_ENABLED` defaults to
 false (management API 404 and the poll loop stays off).
+
+Document processing failure events (batch 44): when a document first genuinely
+reaches the terminal FAILED state, the worker enqueues exactly one event for
+enabled endpoints subscribed to `document.processing_failed`. Success,
+intermediate states, duplicate terminal processing where the document was
+already FAILED before the run (consumer redelivery/retry) and rebuild failures
+that preserve the previous INDEXED version never enqueue. A preserve-INDEXED
+failure does not consume the notification: a later genuine FAILED transition of
+the same document still enqueues once. The payload contains only `event`/
+`occurred_at`/`organization_id`/`document{id,filename,file_type}`/`error_code`/
+`job_id` (filename ≤255) and never document content, file paths, MinIO URLs or
+exception text. Enqueue failures (including outbound-side read failures) are
+only logged and never change document/job status.
 
 **Delivery history and manual redelivery (batch 42)**: org admins can expand the
 "deliveries" panel per endpoint to inspect the latest deliveries (time, event,

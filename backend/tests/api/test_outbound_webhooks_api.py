@@ -200,6 +200,46 @@ async def test_validation_errors(webhook_api, monkeypatch):
     assert (await webhook_api.client.post(f"{_item_url(99999)}/test")).status_code == 404
 
 
+# ── 事件多选 / 旧端点兼容（批次四十四）──────────────────────────────
+@pytest.mark.asyncio
+async def test_events_support_document_failure_and_legacy_default(webhook_api):
+    _as(webhook_api, 10, 1)
+
+    # 新事件：文档处理失败可单独订阅，也可与连接器事件多选。
+    doc_only = await _create(webhook_api, name="doc-only", events=["document.processing_failed"])
+    assert doc_only.status_code == 201, doc_only.text
+    assert doc_only.json()["events"] == ["document.processing_failed"]
+
+    both = await _create(
+        webhook_api,
+        name="both",
+        events=["connector.sync_failed", "document.processing_failed"],
+    )
+    assert both.status_code == 201, both.text
+    assert both.json()["events"] == ["connector.sync_failed", "document.processing_failed"]
+
+    # 不传 events 的旧请求/旧数据仍按 connector.sync_failed 兼容。
+    legacy = await _create(webhook_api, name="legacy")
+    assert legacy.status_code == 201, legacy.text
+    assert legacy.json()["events"] == ["connector.sync_failed"]
+
+    # PATCH 也支持新事件闭集；未知事件仍 422。
+    patched = await webhook_api.client.patch(
+        _item_url(doc_only.json()["id"]),
+        json={"events": ["connector.sync_failed", "document.processing_failed"]},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["events"] == [
+        "connector.sync_failed",
+        "document.processing_failed",
+    ]
+    unknown = await webhook_api.client.patch(
+        _item_url(doc_only.json()["id"]),
+        json={"events": ["document.processing_failed", "document.processing_succeeded"]},
+    )
+    assert unknown.status_code == 422
+
+
 @pytest.mark.asyncio
 async def test_test_send_returns_status_latency_and_queues_nothing(webhook_api, monkeypatch):
     _as(webhook_api, 10, 1)
