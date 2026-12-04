@@ -37,13 +37,22 @@ from app.models.organization_settings import OrganizationSettings
 from app.models.public_kb import DocumentPublication, KbPublication
 from app.models.token_usage import TokenUsageRecord
 from app.services import openai_compat_service as compat_service
-from app.services import public_kb_service
+from app.services import organization_settings_service, public_kb_service
 
 ORG = 1
 OTHER_ORG = 2
 USER = 1
 KB = "kb-main"
 OTHER_KB = "kb-other"
+
+# 日预算/月配额用例的固定时钟：预算窗口与 usage 行时间戳都钉在同一 UTC 时刻，
+# 不依赖真实当前时间。若依赖 DB CURRENT_TIMESTAMP（秒级，且与进程钟可能跨
+# UTC 日界/月初），全量套件在日界附近会出现 used=0 的假红（批次四十五根因）。
+# 刻意选一个与「今天」不同的过去日期：若 monkeypatch 失效，窗口断言会当场失败
+# 而不是碰巧与真实日期一致而通过。
+FIXED_NOW = datetime(2026, 1, 15, 12, 0, 0, tzinfo=UTC)
+FIXED_DAY_START = datetime(2026, 1, 15, tzinfo=UTC)
+FIXED_RESET_AT = "2026-01-16T00:00:00+00:00"
 
 ANSWER_CHUNKS = ["根据", "制度 A，", "这是回答。"]
 
@@ -252,6 +261,29 @@ def recorded_usage(monkeypatch):
     return calls
 
 
+class _FixedDatetime(datetime):
+    """只固定 ``now()`` 的 datetime 替身（构造/比较语义不变）。"""
+
+    @classmethod
+    def now(cls, tz=None):
+        if tz is None:
+            return FIXED_NOW.replace(tzinfo=None)
+        return FIXED_NOW.astimezone(tz)
+
+
+@pytest.fixture
+def fixed_budget_clock(monkeypatch):
+    """把预算/配额窗口钉在 ``FIXED_NOW``。
+
+    - ``public_kb_service._now``：日预算 ``_utc_day_start/_utc_next_midnight`` 的
+      唯一时钟入口；
+    - ``organization_settings_service.datetime``：组织月配额的月初/下月重置入口。
+    """
+    monkeypatch.setattr(public_kb_service, "_now", lambda: FIXED_NOW)
+    monkeypatch.setattr(organization_settings_service, "datetime", _FixedDatetime)
+    return FIXED_NOW
+
+
 class _Ctx:
     def __init__(self, user, factory):
         self.user = user
@@ -347,7 +379,20 @@ def _sse_frames(text: str) -> list[tuple[str, dict]]:
     return frames
 
 
-async def _insert_usage(factory, *, feature: str, org_id=ORG, input_tokens=5, output_tokens=6):
+async def _insert_usage(
+    factory,
+    *,
+    feature: str,
+    created_at: datetime,
+    org_id=ORG,
+    input_tokens=5,
+    output_tokens=6,
+):
+    """插入一条 usage 行；``created_at`` 必须显式给出。
+
+    预算/配额窗口按行时间戳过滤，若交给数据库 ``CURRENT_TIMESTAMP``（只到秒，
+    且与进程时钟可能在 UTC 日界/月初两侧），窗口断言会偶发失效。
+    """
     async with factory() as db:
         db.add(
             TokenUsageRecord(
@@ -359,6 +404,7 @@ async def _insert_usage(factory, *, feature: str, org_id=ORG, input_tokens=5, ou
                 output_tokens=output_tokens,
                 cost_usd=0.0,
                 feature=feature,
+                created_at=created_at,
             )
         )
         await db.commit()
@@ -567,11 +613,17 @@ async def test_empty_whitelist_never_calls_llm(factory, fake_pipeline, fake_rag)
         assert fake_rag.stream_calls == []
 
 
-async def test_daily_budget_429_before_first_frame(factory, fake_pipeline, fake_rag):
+async def test_daily_budget_429_before_first_frame(
+    factory, fake_pipeline, fake_rag, fixed_budget_clock
+):
     async with _Ctx(_user(), factory) as ac:
         pub, token = await _create_chat_ready(ac, budget=10)
         await _insert_usage(
-            factory, feature=f"public_kb_chat:{pub['id']}", input_tokens=5, output_tokens=6
+            factory,
+            feature=f"public_kb_chat:{pub['id']}",
+            input_tokens=5,
+            output_tokens=6,
+            created_at=fixed_budget_clock,
         )
 
         for stream in (False, True):
@@ -582,7 +634,7 @@ async def test_daily_budget_429_before_first_frame(factory, fake_pipeline, fake_
             assert body["error_code"] == "PUBLIC_KB_CHAT_BUDGET_EXCEEDED"
             assert body["detail"]["used"] == 11
             assert body["detail"]["budget"] == 10
-            assert body["detail"]["reset_at"].endswith("+00:00")
+            assert body["detail"]["reset_at"] == FIXED_RESET_AT
         assert fake_rag.stream_calls == [], "预算超限必须在 LLM/首帧之前拒绝"
 
         # budget=0 显式禁止聊天。
@@ -601,7 +653,9 @@ async def test_daily_budget_429_before_first_frame(factory, fake_pipeline, fake_
         assert default_denied.json()["detail"]["budget"] == 5
 
 
-async def test_org_monthly_quota_429_before_llm(factory, fake_pipeline, fake_rag):
+async def test_org_monthly_quota_429_before_llm(
+    factory, fake_pipeline, fake_rag, fixed_budget_clock
+):
     async with _Ctx(_user(), factory) as ac:
         _pub, token = await _create_chat_ready(ac)
         async with factory() as db:
@@ -612,15 +666,22 @@ async def test_org_monthly_quota_429_before_llm(factory, fake_pipeline, fake_rag
                 )
             )
             await db.commit()
-        await _insert_usage(factory, feature="rag_chat", input_tokens=5, output_tokens=0)
+        await _insert_usage(
+            factory,
+            feature="rag_chat",
+            input_tokens=5,
+            output_tokens=0,
+            created_at=fixed_budget_clock,
+        )
 
         resp = await _chat(ac, token)
         assert resp.status_code == 429, resp.text
         body = resp.json()
         assert body["error_code"] == "ORG_TOKEN_QUOTA_EXCEEDED"
-        assert body["detail"]["used"] >= 1
+        assert body["detail"]["used"] == 5
         assert body["detail"]["quota"] == 1
-        assert body["detail"]["reset_at"]
+        # 固定时钟 2026-01-15 → 下月重置 2026-02-01T00:00:00Z。
+        assert body["detail"]["reset_at"] == "2026-02-01T00:00:00+00:00"
         assert fake_rag.stream_calls == []
 
 
@@ -968,7 +1029,7 @@ async def test_closing_response_wrapper_closes_generator_on_send_failure(
 
 
 async def test_real_usage_recording_feeds_daily_budget(
-    factory, fake_pipeline, fake_rag, monkeypatch
+    factory, fake_pipeline, fake_rag, monkeypatch, fixed_budget_clock
 ):
     """真实 record_token_usage（不 monkeypatch）写入的 feature 必须能驱动日预算。
 
@@ -1000,6 +1061,16 @@ async def test_real_usage_recording_feeds_daily_budget(
         assert rows[0].organization_id == ORG
         assert rows[0].user_id == USER
         assert (rows[0].input_tokens, rows[0].output_tokens) == (12, 7)
+
+        # 真实记账的 created_at 来自 DB server default（真实墙钟），而预算窗口
+        # 已被钉到固定时刻；把行时间对齐到固定时刻，避免两者跨 UTC 日界。
+        async with factory() as db:
+            await db.execute(
+                update(TokenUsageRecord)
+                .where(TokenUsageRecord.feature == f"public_kb_chat:{pub['id']}")
+                .values(created_at=fixed_budget_clock)
+            )
+            await db.commit()
 
         second = await _chat(ac, token)
         assert second.status_code == 429, second.text
@@ -1133,17 +1204,57 @@ async def test_admin_kill_switch_disables_next_chat_and_public_meta(
 
 
 async def test_daily_budget_denies_when_used_equals_budget(
-    factory, fake_pipeline, fake_rag, recorded_usage
+    factory, fake_pipeline, fake_rag, recorded_usage, fixed_budget_clock
 ):
     """M18 边界：used == budget 也必须 429（>= 而非 >）。"""
     async with _Ctx(_user(), factory) as ac:
         pub, token = await _create_chat_ready(ac, budget=19)
         await _insert_usage(
-            factory, feature=f"public_kb_chat:{pub['id']}", input_tokens=12, output_tokens=7
+            factory,
+            feature=f"public_kb_chat:{pub['id']}",
+            input_tokens=12,
+            output_tokens=7,
+            created_at=fixed_budget_clock,
         )
         resp = await _chat(ac, token)
         assert resp.status_code == 429, resp.text
         assert resp.json()["error_code"] == "PUBLIC_KB_CHAT_BUDGET_EXCEEDED"
         assert resp.json()["detail"]["used"] == 19
         assert resp.json()["detail"]["budget"] == 19
+        assert resp.json()["detail"]["reset_at"] == FIXED_RESET_AT
         assert fake_rag.stream_calls == []
+
+
+async def test_daily_budget_window_resets_at_utc_midnight(
+    factory, fake_pipeline, fake_rag, recorded_usage, fixed_budget_clock
+):
+    """日预算只看固定 UTC 当日：昨日用量不计入，当日 00:00:00 起（含）计入。"""
+    async with _Ctx(_user(), factory) as ac:
+        pub, token = await _create_chat_ready(ac, budget=5)
+        feature = f"public_kb_chat:{pub['id']}"
+        await _insert_usage(
+            factory,
+            feature=feature,
+            input_tokens=12,
+            output_tokens=7,
+            created_at=FIXED_DAY_START - timedelta(microseconds=1),
+        )
+        allowed = await _chat(ac, token)
+        assert allowed.status_code == 200, allowed.text
+        assert len(fake_rag.stream_calls) == 1, "昨日用量不得计入今日预算"
+
+        await _insert_usage(
+            factory,
+            feature=feature,
+            input_tokens=5,
+            output_tokens=0,
+            created_at=FIXED_DAY_START,
+        )
+        denied = await _chat(ac, token)
+        assert denied.status_code == 429, denied.text
+        body = denied.json()
+        assert body["error_code"] == "PUBLIC_KB_CHAT_BUDGET_EXCEEDED"
+        assert body["detail"]["used"] == 5, "窗口下界 00:00:00Z 必须包含（>=）"
+        assert body["detail"]["budget"] == 5
+        assert body["detail"]["reset_at"] == FIXED_RESET_AT
+        assert len(fake_rag.stream_calls) == 1, "429 不得调用 LLM"
