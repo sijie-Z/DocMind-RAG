@@ -86,8 +86,7 @@ class OutboundWebhookEndpoint(Base):
         Text,
         nullable=False,
         comment=(
-            "订阅事件 JSON 数组（闭集："
-            '["connector.sync_failed","document.processing_failed"]）'
+            '订阅事件 JSON 数组（闭集：["connector.sync_failed","document.processing_failed"]）'
         ),
     )
     enabled: Mapped[bool] = mapped_column(

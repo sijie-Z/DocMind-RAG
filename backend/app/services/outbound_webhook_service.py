@@ -346,9 +346,7 @@ def build_document_processing_failed_payload(
         "organization_id": int(organization_id),
         "document": {
             "id": _bounded_text(document_id, MAX_DOCUMENT_ID_LENGTH),
-            "filename": _bounded_text(
-                filename, MAX_FILENAME_LENGTH, fallback="unknown"
-            ),
+            "filename": _bounded_text(filename, MAX_FILENAME_LENGTH, fallback="unknown"),
             "file_type": _bounded_text(file_type, MAX_FILE_TYPE_LENGTH, fallback="unknown"),
         },
         "error_code": _bounded_text(error_code, MAX_ERROR_CODE_LENGTH, fallback="unknown"),

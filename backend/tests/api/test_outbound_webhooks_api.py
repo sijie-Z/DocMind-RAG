@@ -206,9 +206,7 @@ async def test_events_support_document_failure_and_legacy_default(webhook_api):
     _as(webhook_api, 10, 1)
 
     # 新事件：文档处理失败可单独订阅，也可与连接器事件多选。
-    doc_only = await _create(
-        webhook_api, name="doc-only", events=["document.processing_failed"]
-    )
+    doc_only = await _create(webhook_api, name="doc-only", events=["document.processing_failed"])
     assert doc_only.status_code == 201, doc_only.text
     assert doc_only.json()["events"] == ["document.processing_failed"]
 
