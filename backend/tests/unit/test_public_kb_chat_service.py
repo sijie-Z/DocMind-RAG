@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -84,6 +84,21 @@ def test_utc_budget_window_helpers_are_midnight_utc():
     now = datetime(2026, 11, 28, 23, 59, 59, tzinfo=UTC)
     assert service._utc_day_start(now) == datetime(2026, 11, 28, tzinfo=UTC)
     assert service._utc_next_midnight(now) == datetime(2026, 11, 29, tzinfo=UTC)
+
+
+def test_utc_budget_window_helpers_at_day_boundaries():
+    """00:00:00 与 23:59:59.999999 都归属同一 UTC 日；naive 按 UTC 解释。"""
+    day_start = datetime(2026, 12, 4, tzinfo=UTC)
+    next_start = day_start + timedelta(days=1)
+    for now in (
+        datetime(2026, 12, 4, 0, 0, 0, tzinfo=UTC),
+        datetime(2026, 12, 4, 0, 0, 0, 1, tzinfo=UTC),
+        datetime(2026, 12, 4, 23, 59, 59, 999999, tzinfo=UTC),
+        # 无时区值按 UTC 解释（SQLite 读回口径）。
+        datetime(2026, 12, 4, 23, 59, 59, 999999),
+    ):
+        assert service._utc_day_start(now) == day_start
+        assert service._utc_next_midnight(now) == next_start
 
 
 def test_public_metadata_projects_only_effective_chat_switch(monkeypatch):
