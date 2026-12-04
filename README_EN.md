@@ -260,9 +260,9 @@ DocMind/
 | Contract Review | `/reviews` | Review cases / items / evidence snapshots + deterministic extraction and V1/V2 alignment + per-item decisions and report export (parser-original quotes + version hashes); org template library (immutable versions + read-only diff); inbound counterparty redline fact ledger (DOCX revisions/comments parsed, explicit unparsed rows, append-only, optimistic-locking disposition) |
 | Agent Artifacts | `/artifacts` | Artifact list / detail / content (content-addressed sha256, version chain, org+user isolation); create/read/revoke read-only share links bound to a specific version (owner-only, token stored as digest); HTML/SVG responses carry a CSP sandbox |
 | Public Artifacts | `/public` | Public face of artifact share links (token-only, no sign-in): metadata and content; field allowlist with no internal identifiers; revoked/expired/disabled all 404, with rate limiting and security headers |
-| Public KB (admin) | `/kb-publications` | Org admins publish/rotate/revoke read-only knowledge-base links with an explicit document allow-list (token stored as digest, shown once; org-deletion protection) |
-| Public KB (anonymous read) | `/public` | Knowledge-base public face at `/kb/{token}` (shares the `/public` prefix with artifacts): token-only read-only search over the explicit allow-list only, returning title/snippet/score with no internal identifiers; revoked/expired/disabled all 404, rate-limited |
-| Organizations | `/organizations` | Org CRUD, member management, role assignment |
+| Public KB (admin) | `/kb-publications` | Org admins publish/rotate/revoke read-only knowledge-base links with an explicit document allow-list (token stored as digest, shown once; org-deletion protection); usage aggregated by UTC day, 90-day retention, no personal data (batch 46) |
+| Public KB (anonymous read) | `/public` | Knowledge-base public face at `/kb/{token}` (shares the `/public` prefix with artifacts): token-only read-only search over the explicit allow-list only, returning title/snippet/score with no internal identifiers; revoked/expired/disabled all 404, rate-limited; each successful metadata read counts one view (iframe/embed shares the same rule) |
+| Organizations | `/organizations` | Org CRUD, member management, role assignment; public knowledge-base access/chat analytics at `GET /{org_id}/publications/{publication_id}/analytics` (org admin + `VIEW_ORGANIZATION`, cross-org 404, days clamped to 1–90) |
 | Organization skills | `/org-skills` | Reviewed org skill library: proposals, review, enable, rollback, archive |
 | Organization Settings | `/organizations` | Org-level settings and audit (shared prefix with Organizations) |
 | Monitoring | `/monitoring` | Performance metrics, health checks, alerts, RAG quality scoring |
@@ -682,6 +682,7 @@ K8s manifests and deployment notes live in [`deploy/`](deploy/). When Kafka is u
 - GraphRAG is not part of the RAG retrieval path; context compression is rule-based, no LLM call; short-term/working memory is in-process while long-term/reflective memory uses Redis.
 - Contract review currently covers four fixed checklist items for Chinese contracts; evidence is chunk-level quotes with clause/page/character anchors, not PDF highlighting.
 - Evaluation `mode=fake` metrics guard regressions; they are not an online-quality claim for a specific model.
+- Public knowledge-base analytics count **successful** anonymous requests only (metadata reads / completed chats), aggregated by UTC day; failures, rate limits, daily-budget denials and disabled chat/feature switches are not counted. Only the last 90 days (today included) are retained, and no IP, User-Agent, visitor identifier, query or answer text is stored. An embedded iframe loads the same metadata endpoint as the public page and therefore uses the same view rule.
 
 ---
 

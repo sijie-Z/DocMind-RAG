@@ -17,7 +17,7 @@ DocMind 是企业级文档问答 + 合同核验 + PER Agent 平台：
 
 - 分支：`develop` 为集成分支；`main` 只在发版时更新
 - 基线：`origin/develop` = `0c246544`（批次二十七合并）
-- 迁移 head：`064_outbound_webhooks`（Alembic 单 head；新增迁移必须 `down_revision` 指向它）
+- 迁移 head：`065_public_kb_analytics`（Alembic 单 head；新增迁移必须 `down_revision` 指向它）
 - 最近合并（均有独立正确性 + 变异评审 + CI 全绿 + post-merge CI 读回）：
   - #786 Sitemap 网站连接器 → `5fec6018`
   - #787 连接器同步运行历史 → `dc5fe4ce`
@@ -88,14 +88,14 @@ npm run check:no-purple
 
 ```
 backend/
-  app/api/v1/endpoints/       # 路由（38 个路由模块 / 37 个端点文件，统一 /api/v1）
-  app/services/               # 业务服务（61 个）
-  app/models/                 # SQLAlchemy 模型（32 个文件）
+  app/api/v1/endpoints/       # 路由（38 个路由模块 / 38 个端点文件，统一 /api/v1）
+  app/services/               # 业务服务（63 个）
+  app/models/                 # SQLAlchemy 模型（33 个文件）
   app/agent/                  # PER Agent、工具、子 Agent、HITL
   app/rag/                    # 检索、缓存、评测、索引
   app/scim/                   # SCIM 2.0 协议层（批次 25/26/37）
   app/mcp_server/             # MCP Server（dm_ API key）
-  alembic/versions/           # 迁移（当前 head 063）
+  alembic/versions/           # 迁移（当前 head 065_public_kb_analytics）
   tests/{unit,api,integration,behavior}
 frontend/src/
   views/                      # 27 个页面模块（51 条路由记录/46 具名）
@@ -109,7 +109,7 @@ frontend/src/
 
 - RAG 检索/缓存/评测、文档上传解析、知识库多租户 RBAC
 - PER Agent、工作流、调度任务、技能学习、HITL、MCP Server、OpenAI 兼容 `/chat/completions`
-- 公开知识库只读检索/聊天/iframe 嵌入
+- 公开知识库只读检索/聊天/iframe 嵌入；聚合日统计（批次四十六）：公开元数据成功读取计 views、成功聊天计 chat_requests/chat_messages/tokens（失败/限流/预算拒绝/开关关闭不计），按 UTC 日聚合、仅保留 90 天、无 IP/UA/访客标识/query/回答；发布管理页分析抽屉，无新路由
 - 企业 SSO OIDC（PKCE/state/nonce/JWKS/JIT/角色映射/RP logout）
 - SCIM 2.0 Users（token 供应、禁用保护）+ Groups（组→角色，优先组织级 SCIM 映射，未配置回退 SSO `group_role_mapping`）
 - 连接器：URL 列表、sitemap 发现（页数/文件数/元素数上限、SSRF 安全）、同步运行历史、失败告警、失败项一键重试（`POST /knowledge-sources/{id}/retry-failed`，error→active、单次 ≤500、保留增量游标）、组织级连接器健康概览（`GET /organizations/{org_id}/operations/connectors/overview`，只读聚合、≤100 源/truncated、`VIEW_ORGANIZATION` + 跨组织 404）
@@ -132,6 +132,7 @@ frontend/src/
 - 入站 MCP `ask_knowledge_base`（批次四十一）：单轮问答，无多轮会话记忆/流式/自定义 system prompt/跨组织；答案按 `max_answer_chars`（默认 4000，服务端上限 `MCP_SERVER_MAX_CHARS`）截断并标记，引用最多 10 条且含 `document_id`（同组织 + viewer ACL 内供客户端继续读文档）；配额是入口检查、不预扣（并发请求可短暂超限）；上游/检索失败只返回固定安全文案，已产生的 token 仍按 `mcp_ask` 入账；审计写入失败不影响答案。
 - 入站 MCP Resources（批次四十三）：只读，无写入/订阅/变更通知；列表不做分页，固定返回最近 100 个 viewer 可见文档；资源 id 仅接受 `[A-Za-z0-9][A-Za-z0-9._:-]{0,63}`（首字符必须字母或数字、总长 ≤64）以免非法 URI，正常 UUID/短 id 不受影响；不通过 resources 提供二进制原文（PDF/图片），读取的始终是解析后的有界文本：列表与读取的 `mimeType` 固定 `text/plain`（源文件 MIME 在 `_meta.sourceMimeType`，列表 `size` 留空避免把源文件字节数误读成正文大小），上限与 `get_document` 共用 `MCP_SERVER_MAX_CHARS`，`_meta.preview_chars` 为预览文本长度（截断时不是全文长度）；列表查询/投影与正文读取故障分别返回固定 -32603 安全文案，非法 URI 返回 -32602；列表只按 `updated_at` 倒序，不提供搜索/过滤。
 - 出站 Webhook 投递历史/手动补发（批次四十二）：列表/重发都复用端点组织归属校验（跨组织统一 404）；重发不修改原投递行、不重新构造 payload（直接克隆已存储的有界 JSON），可能造成一次重复投递（at-least-once）；对 `failed`（仍有自动重试计划）手动重发会与自动重试并存；无批量重发、payload 查看/下载、按组织配置的保留期或幂等键；终态记录默认保留 30 天（`OUTBOUND_WEBHOOK_RETENTION_DAYS`，每轮清理 ≤100 行）；前端无新页面/路由。
+- 公开知识库分析（批次四十六）：只统计成功请求；聊天 analytics 写入使用独立 session（失败只记 warning，不影响公开响应），原子 upsert（MySQL `ON DUPLICATE KEY UPDATE` / SQLite `ON CONFLICT DO UPDATE`）避免并发丢更新；每发布仅保留最近 90 天（写入时按发布清理，不跨发布）；`days` 在服务层 clamp 到 1–90；管理 API 为组织管理员 + `VIEW_ORGANIZATION`，跨组织/不存在/`PUBLIC_KB_ENABLED=false` 统一 404。多副本部署下 views/chat 计数各自写库（无跨副本去重，浏览器重试可能重复计一次成功读取）。
 - 无真实 Okta/Entra/IdP E2E；云上可用测试容器/模拟 IdP 补。
 - 迁移必须在 MySQL 上验证；SQLite 测试不能覆盖行锁/快照语义。
 

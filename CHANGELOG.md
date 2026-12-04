@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **公开知识库访问/聊天分析（竞品批次四十六）**：新增迁移 065
+  `kb_publication_daily_stats`（`(publication_id, day)` 复合主键、`day` 索引、
+  发布删除级联），按 UTC 自然日聚合 views / chat_requests / chat_messages /
+  tokens。公开元数据成功读取计 1 次访问（iframe/嵌入同口径）；成功完成的
+  公开聊天（非流式 200 / 流式 done）计 1 次请求、2 条消息与实际 usage tokens，
+  失败、限流、日预算拒绝、功能/聊天关闭均不计，零上下文成功请求 tokens=0。
+  写入使用原子 upsert（MySQL `ON DUPLICATE KEY UPDATE` / SQLite `ON CONFLICT
+  DO UPDATE`）且失败只记日志、不影响公开响应；每发布仅保留最近 90 天。新增
+  `GET /organizations/{org_id}/publications/{publication_id}/analytics`
+  （组织管理员 + `VIEW_ORGANIZATION`，跨组织/不存在/`PUBLIC_KB_ENABLED=false`
+  统一 404，days 收敛到 1–90，空日补零），发布管理页新增分析抽屉（最近 30 天
+  汇总 + 按日柱状趋势，四语文案）；无新前端路由，无 IP/UA/query/回答等个人数据。
+
 ## [1.25.0] - 2026-12-04
 
 ### Added
