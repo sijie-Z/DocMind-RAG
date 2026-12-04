@@ -6,10 +6,10 @@
   安全校验（http/https、无 userinfo、DNS 解析结果非私网/环回/链路本地/
   元数据，除非显式 ``OUTBOUND_WEBHOOK_ALLOW_PRIVATE=true``）；``secret_encrypted``
   只存 Fernet 密文，明文只在创建/轮换响应出现一次。
-- ``outbound_webhook_deliveries``：可靠投递 outbox。连接器同步失败终态后，
-  为每个启用且订阅 ``connector.sync_failed`` 的端点写一行 ``pending``；
-  后台 poll 循环领取、签名发送、按 1m/5m 退避重试，3 次后 ``terminal``。
-  投递与同步链路解耦：入队失败只记日志，绝不阻塞告警/同步。
+- ``outbound_webhook_deliveries``：可靠投递 outbox。连接器同步失败或文档处理
+  终态失败后，为每个启用且订阅对应事件的端点写一行 ``pending``；后台 poll
+  循环领取、签名发送、按 1m/5m 退避重试，3 次后 ``terminal``。
+  投递与业务链路解耦：入队失败只记日志，绝不阻塞告警/同步/文档处理。
 
 状态机::
 
@@ -85,7 +85,10 @@ class OutboundWebhookEndpoint(Base):
     events: Mapped[str] = mapped_column(
         Text,
         nullable=False,
-        comment='订阅事件 JSON 数组（本期闭集：["connector.sync_failed"]）',
+        comment=(
+            "订阅事件 JSON 数组（闭集："
+            '["connector.sync_failed","document.processing_failed"]）'
+        ),
     )
     enabled: Mapped[bool] = mapped_column(
         Boolean,
