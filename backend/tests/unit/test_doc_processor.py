@@ -355,7 +355,7 @@ async def test_process_image_document_zero_text_marks_failed(monkeypatch, tmp_pa
     async def fake_load(_document_id, _job_id):
         return doc
 
-    async def fake_failed(_document_id, error, _job_id):
+    async def fake_failed(_document_id, error, _job_id, **_kwargs):
         failed["error"] = error
 
     async def fake_release(_document_id):
@@ -439,8 +439,11 @@ async def test_empty_pptx_parse_result_is_rejected_by_chunk_empty_guard(monkeypa
     async def fake_parse(_file_path, _organization_id, parse_profile=None):
         return {"chunks": []}
 
-    async def fake_mark_failed(document_id, error, job_id, *, preserve_indexed=False):
+    async def fake_mark_failed(
+        document_id, error, job_id, *, preserve_indexed=False, notify_failure=True
+    ):
         failed["error"] = error
+        failed["notify_failure"] = notify_failure
         failed["fields"] = dp_mod._structured_fields()
 
     async def fake_release(_document_id):

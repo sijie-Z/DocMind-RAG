@@ -300,15 +300,18 @@ A background worker delivers: 2xx succeeds; 429/5xx/network errors retry after
 disabled endpoints are never delivered. `OUTBOUND_WEBHOOKS_ENABLED` defaults to
 false (management API 404 and the poll loop stays off).
 
-Document processing failure events (batch 44): when a document first reaches the
-terminal FAILED state, the worker enqueues exactly one event for enabled
-endpoints subscribed to `document.processing_failed`. Success, intermediate
-states, duplicate terminal processing of the same document/job (consumer
-redelivery/retry) and rebuild failures that preserve the previous INDEXED
-version never enqueue. The payload contains only `event`/`occurred_at`/
-`organization_id`/`document{id,filename,file_type}`/`error_code`/`job_id`
-(filename ≤255) and never document content, file paths, MinIO URLs or exception
-text. Enqueue failures are only logged and never change document/job status.
+Document processing failure events (batch 44): when a document first genuinely
+reaches the terminal FAILED state, the worker enqueues exactly one event for
+enabled endpoints subscribed to `document.processing_failed`. Success,
+intermediate states, duplicate terminal processing where the document was
+already FAILED before the run (consumer redelivery/retry) and rebuild failures
+that preserve the previous INDEXED version never enqueue. A preserve-INDEXED
+failure does not consume the notification: a later genuine FAILED transition of
+the same document still enqueues once. The payload contains only `event`/
+`occurred_at`/`organization_id`/`document{id,filename,file_type}`/`error_code`/
+`job_id` (filename ≤255) and never document content, file paths, MinIO URLs or
+exception text. Enqueue failures (including outbound-side read failures) are
+only logged and never change document/job status.
 
 **Delivery history and manual redelivery (batch 42)**: org admins can expand the
 "deliveries" panel per endpoint to inspect the latest deliveries (time, event,

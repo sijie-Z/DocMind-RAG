@@ -598,6 +598,11 @@ class DocumentProcessor:
                 and not getattr(doc, "_db_chunks_committed", False)
                 and not getattr(doc, "_es_delete_started", False)
             )
+            # 本次 run 开始前文档已经是 FAILED：这是重复终态处理，不得再次
+            # 外发事件（preserve-INDEXED 失败恢复 INDEXED 的 run 不受影响）。
+            document_was_failed_before_run = bool(
+                doc is not None and getattr(doc, "_document_failed_before_run", False)
+            )
             if preserve_indexed:
                 logger.info(
                     "[DOC_PROC] rebuild failed before DB chunk commit and ES delete; "
@@ -605,9 +610,20 @@ class DocumentProcessor:
                     log_safe(document_id),
                     job_id,
                 )
-                await self._mark_failed(document_id, str(e), job_id, preserve_indexed=True)
+                await self._mark_failed(
+                    document_id,
+                    str(e),
+                    job_id,
+                    preserve_indexed=True,
+                    notify_failure=not document_was_failed_before_run,
+                )
             else:
-                await self._mark_failed(document_id, str(e), job_id)
+                await self._mark_failed(
+                    document_id,
+                    str(e),
+                    job_id,
+                    notify_failure=not document_was_failed_before_run,
+                )
             return False
         finally:
             if heartbeat_task is not None:
@@ -674,6 +690,10 @@ class DocumentProcessor:
             doc._reprocess_previous_status = (
                 doc.status if job is not None and job.trigger_type == "reprocess" else None
             )
+            # 出站失败事件以「文档首次进入 FAILED 终态」为界：本次 run 开始前
+            # 文档已是 FAILED 时，重复终态处理不得再次通知。preserve-INDEXED
+            # 失败会把文档恢复为 INDEXED，因此不会阻断后续真正的 FAILED 转换。
+            doc._document_failed_before_run = doc.status == DocumentStatus.FAILED
             doc._db_chunks_committed = False
             doc._es_delete_started = False
             doc.status = DocumentStatus.PARSING
@@ -923,27 +943,6 @@ class DocumentProcessor:
                     document_id,
                 )
 
-    async def _job_failure_already_recorded(self, job_id: int | None) -> bool:
-        """该 job 是否已经历过终态，因而本次失败属于重复终态处理。
-
-        - job 已 ``SUCCESS``：并发的成功 run 已收尾，晚到的失败不得外发事件；
-        - ``finished_at`` 非空（且非 SUCCESS）：同一 job 的先前处理已进入终态
-          FAILED（consumer 重投/重试会先把它重置为 PROCESSING，但不会清空
-          ``finished_at``），本次是重复终态处理。
-        只有**第一次**进入终态失败才返回 False（允许入队出站事件）。
-        无 job_id / job 行不存在时无法做代次去重：按首次处理对待（调用方
-        consumer 对缺失 job 不重投，见 ``_record_failed_attempt``）。
-        """
-        if not job_id:
-            return False
-        async with AsyncSessionLocal() as session:
-            job = await session.get(KnowledgeProcessingJob, job_id)
-            if job is None:
-                return False
-            if job.status == KnowledgeJobStatus.SUCCESS:
-                return True
-            return job.finished_at is not None
-
     async def _mark_failed(
         self,
         document_id: str,
@@ -951,13 +950,19 @@ class DocumentProcessor:
         job_id: int | None,
         *,
         preserve_indexed: bool = False,
+        notify_failure: bool = True,
     ) -> None:
         """写入失败终态；符合条件的 ES 前重建失败恢复最后可用版本。
 
         批次四十四：仅当本文档**真正落入 FAILED 终态**（``preserve_indexed``
-        为 False）、且该 job 此前未进入过终态时，才入队一次
-        ``document.processing_failed`` 出站事件。入队放在两次终态写入提交
-        之后、独立 try/except 内：任何异常只记日志，绝不改变文档/任务状态。
+        为 False）、条件 UPDATE 确实生效（``doc_applied``）、且本次 run 不是
+        重复终态处理（``notify_failure``；见 ``_load_and_mark_parsing`` 的
+        ``_document_failed_before_run``）时，才入队一次
+        ``document.processing_failed`` 出站事件。以**文档终态转换**去重，
+        不使用 ``job.finished_at``——preserve-INDEXED 失败也会把 job 置 FAILED，
+        但文档恢复 INDEXED，之后真正的 FAILED 转换仍必须通知。
+        入队放在两次终态写入提交之后、独立 try/except 内：任何异常（含出站
+        侧 DB 读取失败）只记日志，绝不改变文档/任务状态或向上抛出。
         """
         target_status = DocumentStatus.INDEXED if preserve_indexed else DocumentStatus.FAILED
         parse_error = None if preserve_indexed else error
@@ -965,8 +970,6 @@ class DocumentProcessor:
         # 的 error_code 供出站事件使用（绝不外发异常原文）。
         structured = _structured_fields()
         failure_code = structured.get("index_error_code")
-        # 重建失败但保留旧版 INDEXED 不是文档失败；也不可能重复终态通知。
-        already_recorded = False if preserve_indexed else await self._job_failure_already_recorded(job_id)
         # 重建失败但保留旧版 INDEXED 时，不往文档写任何新错误字段：文档仍是旧版
         # 可检索内容，写失败码会误导运维。结构化上下文只在真正 FAILED 时落文档。
         doc_fields: dict[str, Any] = {} if preserve_indexed else structured
@@ -1011,7 +1014,7 @@ class DocumentProcessor:
                 )
                 await session.commit()
 
-        if not preserve_indexed and not already_recorded and doc_applied:
+        if not preserve_indexed and notify_failure and doc_applied:
             # 出站 webhook 是旁路通道：只写 outbox，不联网；失败只记日志。
             try:
                 await enqueue_document_processing_failure(

@@ -1,12 +1,14 @@
 """文档处理终态失败 → 出站 webhook 入队的接线与隔离测试（批次四十四）。
 
-钉住 ``DocumentProcessor._mark_failed`` 的行为边界：
+钉住 ``DocumentProcessor._mark_failed`` / ``process`` 的行为边界：
 
-- 只有**首次**真正落入 Document FAILED 终态才入队一次；
+- 只有**文档首次真正落入 FAILED 终态**才入队一次（以文档终态转换为界）；
 - 成功路径（``_mark_success`` / ``process`` 成功）从不入队；
-- 同一 job 的重复终态处理（consumer 重投/重试）不重复入队；
-- 重建失败但保留旧版 INDEXED（``preserve_indexed``）不入队；
-- 入队异常只记日志，绝不改变文档/任务状态、绝不向调用方抛出；
+- 重复终态处理（run 开始前 doc 已是 FAILED）不重复入队；
+- preserve-INDEXED 失败不入队，且**不阻断**之后真正的 FAILED 转换
+  （attempt 1 保留 INDEXED → attempt 2 真正失败 → 恰好一次入队）；
+- 入队异常（含出站侧 DB 读取失败）只记日志，绝不改变文档/任务状态、
+  绝不向调用方抛出；开关关闭时不打开任何出站 session、不做读取；
 - 入队参数只带 document_id/job_id/稳定 error_code（不含异常原文/路径）。
 """
 
@@ -16,6 +18,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
 import app.worker.doc_processor as dp_mod
 from app.models.knowledge_job import KnowledgeJobStatus
@@ -103,12 +107,14 @@ async def test_first_terminal_failure_enqueues_once_with_stable_error_code(monke
 
 @pytest.mark.asyncio
 async def test_duplicate_terminal_processing_does_not_enqueue_again(monkeypatch):
-    """consumer 重投/重试把 job 重置为 PROCESSING，但 finished_at 仍保留：
-    同一 job 的第二次失败是重复终态处理，不得重复外发。"""
-    job = _job(status=KnowledgeJobStatus.PROCESSING, finished_at="2026-12-04T00:00:00Z")
-    sessions, enqueue = _patch(monkeypatch, job)
+    """run 开始前 doc 已是 FAILED：重复终态处理不得再次外发。
 
-    await DocumentProcessor()._mark_failed("doc-1", "boom", job_id=7)
+    ``notify_failure=False`` 由 ``process`` 依据
+    ``_document_failed_before_run`` 传入，对应 consumer 重投同一终态文档。
+    """
+    sessions, enqueue = _patch(monkeypatch, _job())
+
+    await DocumentProcessor()._mark_failed("doc-1", "boom", job_id=7, notify_failure=False)
 
     enqueue.assert_not_awaited()
     # 状态写入仍照常发生（事件去重不得影响文档/job 的 FAILED 收敛）。
@@ -116,12 +122,31 @@ async def test_duplicate_terminal_processing_does_not_enqueue_again(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_concurrent_job_success_suppresses_event(monkeypatch):
-    job = _job(status=KnowledgeJobStatus.SUCCESS, finished_at="2026-12-04T00:00:00Z")
-    sessions, enqueue = _patch(monkeypatch, job)
+async def test_process_duplicate_terminal_failure_does_not_enqueue(monkeypatch):
+    """process 层接线：load 标记 doc 运行前已是 FAILED → 不传通知。"""
+    processor = DocumentProcessor()
+    sessions, enqueue = _patch(monkeypatch, _job())
 
-    await DocumentProcessor()._mark_failed("doc-1", "late failure", job_id=7)
+    async def fake_lock(_document_id):
+        return None
 
+    async def fake_load(_document_id, _job_id):
+        return SimpleNamespace(
+            file_path="f.pdf",
+            organization_id=1,
+            id="doc-1",
+            _document_failed_before_run=True,
+        )
+
+    async def boom(_file_path, _organization_id, parse_profile=None):
+        raise RuntimeError("still failing")
+
+    monkeypatch.setattr(processor, "_acquire_processing_lock", fake_lock)
+    monkeypatch.setattr(processor, "_release_processing_lock", fake_lock)
+    monkeypatch.setattr(processor, "_load_and_mark_parsing", fake_load)
+    monkeypatch.setattr(processor.parser, "parse_document", boom)
+
+    assert await processor.process("doc-1", 7) is False
     enqueue.assert_not_awaited()
     assert sum(session.commits for session in sessions) == 2
 
@@ -166,7 +191,7 @@ async def test_process_success_path_never_enqueues(monkeypatch):
     _, enqueue = _patch(monkeypatch, _job())
 
     async def fake_lock(_document_id):
-        return True
+        return None
 
     async def fake_load(_document_id, _job_id):
         return SimpleNamespace(file_path="f.pdf", organization_id=1, id="doc-1")
@@ -203,7 +228,7 @@ async def test_process_failure_path_enqueues_exactly_once(monkeypatch):
     dp_mod._set_error_code(IndexErrorCode.PARSE_FAILED)
 
     async def fake_lock(_document_id):
-        return True
+        return None
 
     async def fake_load(_document_id, _job_id):
         return SimpleNamespace(file_path="f.pdf", organization_id=1, id="doc-1")
@@ -240,3 +265,190 @@ async def test_enqueue_failure_is_isolated_from_terminal_state(monkeypatch):
 
     enqueue.assert_awaited_once()
     assert sum(session.commits for session in sessions) == 2
+
+
+@pytest.mark.asyncio
+async def test_webhook_read_failure_does_not_escape_or_block_terminal_writes(monkeypatch):
+    """开关开启时出站侧 DB 读取抛错：被 enqueue try/except 吞掉，终态写入已提交。"""
+    import app.services.outbound_webhook_service as ow_mod
+    from app.core.config import settings
+
+    factory, sessions = _factory(_job())
+    monkeypatch.setattr(dp_mod, "AsyncSessionLocal", factory)
+    monkeypatch.setattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", True)
+
+    class _BoomCtx:
+        async def __aenter__(self):
+            raise RuntimeError("webhook read boom")
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(ow_mod, "AsyncSessionLocal", lambda: _BoomCtx())
+
+    # 不替换 enqueue：走真实函数，让其上方的 DB 读取抛错。
+    await DocumentProcessor()._mark_failed("doc-1", "boom", job_id=7)
+
+    assert sum(session.commits for session in sessions) == 2
+
+
+@pytest.mark.asyncio
+async def test_flag_off_skips_webhook_session_and_read(monkeypatch):
+    """开关关闭：真实 enqueue 在打开任何出站 session / 读取前返回。"""
+    import app.services.outbound_webhook_service as ow_mod
+    from app.core.config import settings
+
+    factory, sessions = _factory(_job())
+    monkeypatch.setattr(dp_mod, "AsyncSessionLocal", factory)
+    monkeypatch.setattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", False)
+
+    opened: list[bool] = []
+
+    def _spy():
+        opened.append(True)
+        raise AssertionError("flag off must not open a webhook session")
+
+    monkeypatch.setattr(ow_mod, "AsyncSessionLocal", _spy)
+
+    await DocumentProcessor()._mark_failed("doc-1", "boom", job_id=7)
+
+    assert opened == []
+    assert sum(session.commits for session in sessions) == 2
+
+
+# ── 精确回归：preserve-INDEXED 失败不能毒化后续真正的 FAILED 转换 ──────
+@pytest.fixture
+async def sqlite_env(monkeypatch):
+    """真实 SQLite 内存库：让 _load_and_mark_parsing/_mark_failed 走真实状态机。"""
+    import app.models  # noqa: F401 — 填充 Base.metadata
+    from app.core.database import Base
+    from app.models.document import Document, DocumentStatus, DocumentType
+    from app.models.knowledge_job import KnowledgeProcessingJob
+    from app.models.organization import Organization
+    from app.models.user import User
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    async with factory() as db:
+        db.add_all(
+            [
+                User(
+                    id=1,
+                    username="owner1",
+                    email="owner1@example.com",
+                    hashed_password="h",
+                    organization_id=1,
+                ),
+                Organization(id=1, name="org-a", owner_id=1),
+            ]
+        )
+        await db.flush()
+        db.add(
+            Document(
+                id="doc-1",
+                filename="合同.pdf",
+                file_path="orgs/1/secret.pdf",
+                file_size=10,
+                file_type=DocumentType.PDF,
+                organization_id=1,
+                uploaded_by=1,
+                status=DocumentStatus.INDEXED,
+            )
+        )
+        await db.flush()
+        db.add(
+            KnowledgeProcessingJob(
+                id=7,
+                document_id="doc-1",
+                organization_id=1,
+                trigger_type="reprocess",
+                status=KnowledgeJobStatus.QUEUED,
+                retry_count=0,
+            )
+        )
+        await db.commit()
+    monkeypatch.setattr(dp_mod, "AsyncSessionLocal", factory)
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
+
+
+async def _db_statuses(factory):
+    from sqlalchemy import select
+
+    from app.models.document import Document
+    from app.models.knowledge_job import KnowledgeProcessingJob
+
+    async with factory() as db:
+        doc = (await db.execute(select(Document).where(Document.id == "doc-1"))).scalar_one()
+        job = await db.get(KnowledgeProcessingJob, 7)
+        return doc.status, job.status
+
+
+@pytest.mark.asyncio
+async def test_preserve_failure_does_not_block_later_genuine_failure(sqlite_env, monkeypatch):
+    """attempt 1 preserve-INDEXED（无事件）→ attempt 2 真正 FAILED（恰一次）→
+    attempt 3 重复终态（仍只有一次）。"""
+    from app.models.document import DocumentStatus
+
+    processor = DocumentProcessor()
+    enqueue = AsyncMock(return_value=1)
+    monkeypatch.setattr(dp_mod, "enqueue_document_processing_failure", enqueue)
+
+    async def fake_lock(_document_id):
+        return None
+
+    async def fake_release(_document_id):
+        return None
+
+    async def parser_boom(_file_path, _organization_id, parse_profile=None):
+        raise RuntimeError("attempt 1: parse exploded before chunk commit")
+
+    async def parser_ok(_file_path, _organization_id, parse_profile=None):
+        return {
+            "chunks": [{"chunk_text": "hi", "chunk_index": 0, "chunk_length": 2, "metadata": {}}]
+        }
+
+    async def fake_embeddings(texts):
+        return [[1.0]] * len(texts)
+
+    async def replace_fails_after_es_delete(doc, _chunks, _embeddings):
+        doc._es_delete_started = True
+        raise RuntimeError("attempt N: ES delete failed after old chunks removed")
+
+    monkeypatch.setattr(processor, "_acquire_processing_lock", fake_lock)
+    monkeypatch.setattr(processor, "_release_processing_lock", fake_release)
+    monkeypatch.setattr(processor, "_get_embeddings", fake_embeddings)
+    monkeypatch.setattr(processor, "_replace_document_state", replace_fails_after_es_delete)
+
+    # attempt 1：解析失败发生在 DB chunk 提交/ES 删除之前 → 保留旧版 INDEXED。
+    monkeypatch.setattr(processor.parser, "parse_document", parser_boom)
+    assert await processor.process("doc-1", 7) is False
+    enqueue.assert_not_awaited()
+    doc_status, job_status = await _db_statuses(sqlite_env)
+    assert doc_status == DocumentStatus.INDEXED, "preserve 路径必须恢复旧版可检索终态"
+    assert job_status == KnowledgeJobStatus.FAILED
+
+    # attempt 2（consumer 重投）：解析成功，但 ES 删除后失败 → 真正终态 FAILED。
+    monkeypatch.setattr(processor.parser, "parse_document", parser_ok)
+    assert await processor.process("doc-1", 7) is False
+    enqueue.assert_awaited_once()
+    assert enqueue.await_args.args[0] == "doc-1"
+    assert enqueue.await_args.kwargs["job_id"] == 7
+    doc_status, job_status = await _db_statuses(sqlite_env)
+    assert doc_status == DocumentStatus.FAILED
+    assert job_status == KnowledgeJobStatus.FAILED
+
+    # attempt 3：同一终态文档的重复处理 → 不再入队。
+    assert await processor.process("doc-1", 7) is False
+    enqueue.assert_awaited_once()
+    doc_status, job_status = await _db_statuses(sqlite_env)
+    assert doc_status == DocumentStatus.FAILED
+    assert job_status == KnowledgeJobStatus.FAILED

@@ -296,12 +296,14 @@ secret 32 字节、只在创建/轮换响应返回一次，落库为 Fernet 密�
 终止；禁用的端点不投递。`OUTBOUND_WEBHOOKS_ENABLED` 默认关闭（关闭时管理 API
 404、poll 不启动）。
 
-文档处理失败事件（批次四十四）：worker 在文档**首次**进入终态 FAILED 时为启用
-且订阅 `document.processing_failed` 的端点入队一次；成功、中间态、同一
-document/job 的重复终态处理（consumer 重投/重试）以及保留旧版 INDEXED 的重建
-失败都不入队。payload 仅含 `event`/`occurred_at`/`organization_id`/
+文档处理失败事件（批次四十四）：worker 在文档**首次真正**进入终态 FAILED 时为
+启用且订阅 `document.processing_failed` 的端点入队一次；成功、中间态、run 前
+文档已是 FAILED 的重复终态处理（consumer 重投/重试）以及保留旧版 INDEXED 的
+重建失败都不入队。保留旧版 INDEXED 的失败不占用该通知，之后同一文档真正的
+FAILED 转换仍会入队一次。payload 仅含 `event`/`occurred_at`/`organization_id`/
 `document{id,filename,file_type}`/`error_code`/`job_id`（文件名 ≤255），绝不含
-正文、文件路径、MinIO URL 或异常原文；入队失败只记日志，不影响文档/任务状态。
+正文、文件路径、MinIO URL 或异常原文；入队失败（含出站侧读取失败）只记日志，
+不影响文档/任务状态。
 
 **投递历史与手动补发（批次四十二）**：组织管理员可在端点行展开「投递记录」，
 查看最近投递的时间、事件、状态、尝试次数、响应码与脱敏错误摘要。

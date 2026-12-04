@@ -929,11 +929,14 @@ async def enqueue_document_processing_failure(
 ) -> int:
     """文档处理终态失败 → 入队出站事件。**只写 DB，不发起任何网络请求。**
 
-    调用方（``worker.doc_processor._mark_failed``）只在**该 job 第一次**进入
-    终态 FAILED 时调用，因此同一 document/job 的重复投递/重试不会重复入队。
-    功能关闭时直接返回 0（不查询、不写行），避免关闭期间积累永远不会被投递
-    的陈旧事件。调用方必须把本函数放在独立 try/except 中：任何异常只记日志，
-    不得影响文档/任务状态或处理结果。
+    调用方（``worker.doc_processor._mark_failed``）只在文档**首次真正进入
+    FAILED 终态**时调用（以文档终态转换为界，而不是 job.finished_at），因此
+    重复终态处理不会重复入队；preserve-INDEXED 失败恢复 INDEXED 不占用该
+    转换，之后真正的 FAILED 仍会通知。
+    功能关闭时直接返回 0（不查询、不写行、不打开 session），避免关闭期间
+    积累永远不会被投递的陈旧事件。调用方必须把本函数放在独立 try/except 中：
+    任何异常（含本函数的 DB 读取失败）只记日志，不得影响文档/任务状态或
+    处理结果。
     """
     if not bool(getattr(settings, "OUTBOUND_WEBHOOKS_ENABLED", False)):
         return 0
