@@ -54,7 +54,9 @@ def _harness(monkeypatch):
     async def fake_success(document_id, chunks_data, job_id):
         events.append("success")
 
-    async def fake_failed(document_id, error, job_id):
+    async def fake_failed(
+        document_id, error, job_id, *, preserve_indexed=False, notify_failure=True
+    ):
         events.append(("failed", error))
 
     async def fake_release(document_id):

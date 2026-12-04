@@ -641,4 +641,6 @@ async def test_restore_indexed_log_escapes_document_id(monkeypatch, caplog):
     assert len(messages) == 1
     assert "\n" not in messages[0] and "\r" not in messages[0]
     assert "doc-rebuild-preserve\\n[FORGED] INDEXED" in messages[0]
-    mark_failed.assert_awaited_once_with(hostile_id, "parser exploded", 321, preserve_indexed=True)
+    mark_failed.assert_awaited_once_with(
+        hostile_id, "parser exploded", 321, preserve_indexed=True, notify_failure=True
+    )

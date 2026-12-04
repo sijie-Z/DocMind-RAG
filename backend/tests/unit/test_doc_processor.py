@@ -38,7 +38,9 @@ async def test_invalid_parse_profile_is_terminal_failure_not_redelivered(monkeyp
     async def fake_release(_document_id):
         events.append("release")
 
-    async def fake_mark_failed(document_id, error, job_id):
+    async def fake_mark_failed(
+        document_id, error, job_id, *, preserve_indexed=False, notify_failure=True
+    ):
         events.append(("failed", document_id, job_id))
         assert "非法解析档位" in error
 
