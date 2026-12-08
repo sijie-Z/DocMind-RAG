@@ -276,7 +276,8 @@ class RAGPipeline:
             # 缓存键，旧条目立即不可达（批次四十九）。
             from app.rag.cache import acl_generation
 
-            acl_generation_value = int(await acl_generation(organization_id) or 0)
+            acl_generation_raw = await acl_generation(organization_id)
+            acl_generation_value = int(acl_generation_raw) if acl_generation_raw else 0
 
             # 请求范围快照：document_ids 会在下方被元数据/知识库解析收窄，但缓存键
             # 必须代表「原始请求范围」，否则读键与写键不一致。

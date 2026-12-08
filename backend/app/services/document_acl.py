@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -130,8 +131,6 @@ async def viewer_acl_fingerprint(
     与绕过 API 的直接授权行变更。返回值是不可逆摘要，调用方只把它放进缓存键
     的哈希载荷。
     """
-    from sqlalchemy import func
-
     from app.core.config import settings
     from app.models.document import DocumentAcl
     from app.models.user import User
@@ -160,36 +159,46 @@ async def viewer_acl_fingerprint(
         DocumentAcl.subject_type == "user",
         DocumentAcl.subject_id == viewer_user_id,
     )
-    grant_count = (
-        select(func.count()).select_from(DocumentAcl).where(*grant_conditions).scalar_subquery()
-    )
-    grant_latest = (
-        select(func.max(DocumentAcl.created_at)).where(*grant_conditions).scalar_subquery()
-    )
-    row = (
+    user_row = (
         await db.execute(
-            select(User.role, User.is_superuser, grant_count, grant_latest).where(
+            select(User.role, User.is_superuser).where(
                 User.id == viewer_user_id,
                 User.organization_id == organization_id,
             )
         )
     ).first()
-
-    if row is None:
-        role, is_superuser, count, latest = None, False, 0, None
+    if user_row is None:
+        role, is_superuser = None, False
     else:
-        role, is_superuser, count, latest = row
-    latest_text = (
-        latest.isoformat() if hasattr(latest, "isoformat") else (str(latest) if latest else None)
+        role, is_superuser = user_row
+
+    # 授权摘要必须是集合指纹：count+max(created_at) 无法区分「撤 A 同时授 B」。
+    grant_rows = (
+        await db.execute(
+            select(DocumentAcl.document_id, DocumentAcl.created_at).where(*grant_conditions)
+        )
+    ).all()
+    grant_items: list[list[str]] = []
+    for document_id, created_at in grant_rows:
+        stamp = (
+            created_at.isoformat()
+            if hasattr(created_at, "isoformat")
+            else (str(created_at) if created_at else "")
+        )
+        grant_items.append([str(document_id), stamp])
+    grant_items.sort()
+    grant_digest = cache_module._opaque_token(
+        json.dumps(grant_items, ensure_ascii=False, separators=(",", ":")), 32
     )
+
     fingerprint = build_viewer_acl_fingerprint(
         organization_id=organization_id,
         viewer_user_id=viewer_user_id,
         role=role,
         is_superuser=bool(is_superuser),
         acl_generation=acl_generation,
-        grant_count=int(count or 0),
-        grant_latest=latest_text,
+        grant_count=len(grant_items),
+        grant_digest=grant_digest,
     )
     if memo_ttl > 0 and redis is not None:
         try:

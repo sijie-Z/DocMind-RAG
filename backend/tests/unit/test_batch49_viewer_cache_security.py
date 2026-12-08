@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import fnmatch
 import uuid
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -261,11 +262,23 @@ class _FakeResult:
         return self._row
 
 
-class _FakeSession:
-    def __init__(self, row):
-        self.row = row
+class _FakeGrantsResult:
+    def __init__(self, rows):
+        self._rows = rows
 
-    async def execute(self, _stmt):
+    def all(self):
+        return self._rows
+
+
+class _FakeSession:
+    def __init__(self, row, grants=None):
+        self.row = row
+        self.grants = list(grants or [])
+
+    async def execute(self, stmt):
+        # Two fingerprint queries: users (role/superuser) and document_acl grants.
+        if "document_acl" in str(stmt).lower():
+            return _FakeGrantsResult(self.grants)
         return _FakeResult(self.row)
 
 
@@ -278,11 +291,12 @@ class TestViewerFingerprintMemo:
         monkeypatch.setattr("app.rag.cache._get_redis", lambda: fake)
         monkeypatch.setattr("app.rag.cache.settings.RAG_CACHE_ACL_FP_TTL_SECONDS", 10)
 
-        session = _FakeSession(("admin", False, 2, None))
+        grants = [("doc-a", datetime(2026, 1, 1)), ("doc-b", datetime(2026, 1, 2))]
+        session = _FakeSession(("admin", False), grants)
         fp_admin = await viewer_acl_fingerprint(session, 7, 11, 0)
 
         # 同一代次/同一 viewer：memo 命中（DB 行已变也不重算）。
-        session.row = ("user", False, 0, None)
+        session.row = ("user", False)
         assert await viewer_acl_fingerprint(session, 7, 11, 0) == fp_admin
 
         # 代次 bump：旧 memo 键不可达，重新计算并反映新角色。
@@ -300,11 +314,41 @@ class TestViewerFingerprintMemo:
                 assert secret not in key, f"指纹 memo 键不得含明文身份：{key}"
 
     @pytest.mark.asyncio
+    async def test_same_count_and_max_but_swapped_grant_ids_differ(self, monkeypatch):
+        """M06-follow-up：count+max 无法区分「撤 A 同时授 B」；集合摘要必须能。
+
+        同一个 created_at、同为 1 条授权，只换 document_id → 指纹必须不同。
+        若回退到 grant_count + MAX(created_at) 口径，本用例 RED。
+        """
+        from app.services.document_acl import viewer_acl_fingerprint
+
+        monkeypatch.setattr("app.rag.cache._get_redis", lambda: _FakeRedis())
+        monkeypatch.setattr("app.rag.cache.settings.RAG_CACHE_ACL_FP_TTL_SECONDS", 0)
+        stamp = datetime(2026, 1, 1, 0, 0, 0)
+
+        fp_a = await viewer_acl_fingerprint(
+            _FakeSession(("user", False), [("doc-A", stamp)]), 7, 11, 0
+        )
+        fp_b = await viewer_acl_fingerprint(
+            _FakeSession(("user", False), [("doc-B", stamp)]), 7, 11, 0
+        )
+        assert fp_a != fp_b, "同数量/同时间戳的授权互换必须改变指纹"
+
+        # 集合摘要还必须与顺序无关（数据库返回顺序不应影响指纹）。
+        fp_ab = await viewer_acl_fingerprint(
+            _FakeSession(("user", False), [("doc-A", stamp), ("doc-B", stamp)]), 7, 11, 0
+        )
+        fp_ba = await viewer_acl_fingerprint(
+            _FakeSession(("user", False), [("doc-B", stamp), ("doc-A", stamp)]), 7, 11, 0
+        )
+        assert fp_ab == fp_ba
+
+    @pytest.mark.asyncio
     async def test_memo_failure_falls_back_to_db(self, monkeypatch):
         from app.services.document_acl import viewer_acl_fingerprint
 
         monkeypatch.setattr("app.rag.cache._get_redis", lambda: _BrokenRedis())
-        fp = await viewer_acl_fingerprint(_FakeSession(("user", False, 0, None)), 7, 11, 0)
+        fp = await viewer_acl_fingerprint(_FakeSession(("user", False), []), 7, 11, 0)
         assert len(fp) == 40
 
 

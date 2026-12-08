@@ -129,13 +129,14 @@ def build_viewer_acl_fingerprint(
     is_superuser: bool,
     acl_generation: int,
     grant_count: int | None,
-    grant_latest: str | None,
+    grant_digest: str,
 ) -> str:
     """把 viewer 的授权上下文收敛为不可逆指纹（供缓存键使用）。
 
     可见知识库/文档集合的组织级变化由 ``acl_generation`` 覆盖（文档/授权/知识库
-    变更时 bump）；此处再带上角色、超管标记与该 viewer 的授权行摘要（数量 +
-    最近授权时间），用于捕获绕过 API 的直接授权变更。
+    变更时 bump）；此处再带上角色、超管标记与该 viewer 的授权行摘要。摘要必须是
+    **排序后的 grant 标识 + 时间戳** 的哈希（不是 count/max）：撤掉 A、同时授予 B
+    可能保持数量与最大时间不变，只有集合摘要才能让互换失效。
     """
     payload = {
         "domain": "docmind.rag.cache.viewer-acl.v1",
@@ -145,7 +146,7 @@ def build_viewer_acl_fingerprint(
         "is_superuser": bool(is_superuser),
         "acl_generation": int(acl_generation),
         "grant_count": int(grant_count or 0),
-        "grant_latest": grant_latest,
+        "grant_digest": grant_digest,
     }
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return _opaque_token(canonical, 40)
