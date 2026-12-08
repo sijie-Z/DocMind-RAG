@@ -72,9 +72,7 @@ async def test_malformed_cursor_is_gone_not_replay_all(fake_redis):
 
 
 async def test_heartbeat_is_sse_comment_and_not_a_stream_event(fake_redis):
-    frames = await _collect(
-        follow_run_events("empty", heartbeat_seconds=0.0, max_frames=1)
-    )
+    frames = await _collect(follow_run_events("empty", heartbeat_seconds=0.0, max_frames=1))
     assert len(frames) == 1
     assert frames[0].heartbeat is True
     assert encode_frame(frames[0]) == ": ping\n\n"
@@ -85,9 +83,7 @@ async def test_terminal_probe_closes_trimmed_completed_run(fake_redis):
     async def probe():
         return "completed"
 
-    frames = await _collect(
-        follow_run_events("gone", terminal_probe=probe, heartbeat_seconds=999)
-    )
+    frames = await _collect(follow_run_events("gone", terminal_probe=probe, heartbeat_seconds=999))
     assert len(frames) == 1
     assert frames[0].terminal is True
     assert frames[0].event == "done"
@@ -99,9 +95,7 @@ async def test_malformed_event_payload_is_skipped(fake_redis):
     await fake_redis.xadd(
         keys.events_key("t1"), {"event": "chunk", "data": "{bad", "terminal": "0"}
     )
-    await store.publish_event(
-        "t1", "done", {"type": "done", "task_state": "failed"}, terminal=True
-    )
+    await store.publish_event("t1", "done", {"type": "done", "task_state": "failed"}, terminal=True)
     frames = await _collect(follow_run_events("t1"))
     assert [frame.event for frame in frames] == ["done"]
 

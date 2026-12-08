@@ -61,9 +61,7 @@ async def _reload_status(db, task_id: str) -> AgentTask | None:
     return await _load_row(db, task_id)
 
 
-async def claim_for_execution(
-    task_id: str, *, max_attempts: int
-) -> ClaimOutcome:
+async def claim_for_execution(task_id: str, *, max_attempts: int) -> ClaimOutcome:
     """Try to claim one run for execution.
 
     Returns ``claimed=True`` with ``resume=True`` when the caller must run the
@@ -117,9 +115,7 @@ async def claim_for_execution(
                     return ClaimOutcome.skip("not_found")
                 return ClaimOutcome.skip("state_changed", task.status)
             row = (
-                await db.execute(
-                    select(AgentTask.retry_count).where(AgentTask.id == task_id)
-                )
+                await db.execute(select(AgentTask.retry_count).where(AgentTask.id == task_id))
             ).scalar_one_or_none()
             if row is not None and int(row) >= max_attempts:
                 logger.warning(
@@ -191,9 +187,7 @@ async def read_task_org_id(task_id: str) -> int | None:
     """Organization id for per-org concurrency accounting (None = row gone/absent)."""
     async with AsyncSessionLocal() as db:
         return (
-            await db.execute(
-                select(AgentTask.organization_id).where(AgentTask.id == task_id)
-            )
+            await db.execute(select(AgentTask.organization_id).where(AgentTask.id == task_id))
         ).scalar_one_or_none()
 
 

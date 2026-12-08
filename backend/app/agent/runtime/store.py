@@ -160,11 +160,11 @@ async def store_run_config(
 ) -> dict[str, Any]:
     """Persist the whitelisted run config with a TTL; returns the stored dict."""
     clean = sanitize_run_config(payload)
-    ttl = int(ttl_seconds if ttl_seconds is not None else _s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400))
+    ttl = int(
+        ttl_seconds if ttl_seconds is not None else _s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400)
+    )
     try:
-        await _redis().setex(
-            keys.config_key(task_id), ttl, json.dumps(clean, ensure_ascii=False)
-        )
+        await _redis().setex(keys.config_key(task_id), ttl, json.dumps(clean, ensure_ascii=False))
     except Exception as exc:  # noqa: BLE001 - wrapped into a typed failure
         raise RuntimeUnavailable(f"run config 写入失败: {exc}") from exc
     return clean
@@ -197,9 +197,7 @@ OWNER_MARKER_VALUE = "queue"
 async def mark_queue_owned(task_id: str, *, ttl_seconds: int | None = None) -> None:
     """Mark a run as queue-owned (same retention as its config)."""
     ttl = int(
-        ttl_seconds
-        if ttl_seconds is not None
-        else _s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400)
+        ttl_seconds if ttl_seconds is not None else _s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400)
     )
     try:
         await _redis().setex(keys.owner_key(task_id), ttl, OWNER_MARKER_VALUE)
@@ -283,9 +281,7 @@ async def enqueue_run(task_id: str, *, claim_kind: str = "fresh") -> str:
 async def ensure_group() -> None:
     """Create the consumer group if missing (idempotent)."""
     try:
-        await _redis().xgroup_create(
-            keys.queue_key(), keys.group_name(), "0", mkstream=True
-        )
+        await _redis().xgroup_create(keys.queue_key(), keys.group_name(), "0", mkstream=True)
     except Exception as exc:  # noqa: BLE001 - BUSYGROUP means already created
         if "BUSYGROUP" in str(exc):
             return
@@ -448,9 +444,7 @@ def parse_stream_id(value: str) -> tuple[int, int] | None:
 async def acquire_lease(task_id: str, token: str, *, ttl_ms: int | None = None) -> bool:
     ttl = int(ttl_ms if ttl_ms is not None else _s("AGENT_RUNTIME_LEASE_MS", 30000))
     try:
-        return bool(
-            await _redis().set(keys.lease_key(task_id), token, nx=True, px=ttl)
-        )
+        return bool(await _redis().set(keys.lease_key(task_id), token, nx=True, px=ttl))
     except Exception as exc:  # noqa: BLE001
         raise RuntimeUnavailable(f"租约获取失败: {exc}") from exc
 
@@ -483,9 +477,7 @@ async def renew_lease(task_id: str, token: str, *, ttl_ms: int | None = None) ->
     """Atomically renew only if we still own the lease (Lua compare + PEXPIRE)."""
     ttl = int(ttl_ms if ttl_ms is not None else _s("AGENT_RUNTIME_LEASE_MS", 30000))
     try:
-        result = await _redis().eval(
-            _RENEW_LEASE_LUA, 1, keys.lease_key(task_id), token, ttl
-        )
+        result = await _redis().eval(_RENEW_LEASE_LUA, 1, keys.lease_key(task_id), token, ttl)
         return bool(result)
     except Exception as exc:  # noqa: BLE001 - a lost heartbeat must read as "not owned"
         logger.warning("租约续期失败（按失去租约处理, task=%s）: %s", task_id, exc)
@@ -513,9 +505,7 @@ async def lease_exists(task_id: str) -> bool:
 # ── Per-org execution slots ─────────────────────────────────────────────────
 
 
-async def acquire_org_slot(
-    organization_id: int, limit: int, *, ttl_seconds: int = 120
-) -> bool:
+async def acquire_org_slot(organization_id: int, limit: int, *, ttl_seconds: int = 120) -> bool:
     """INCR + check; over limit rolls back and returns False.
 
     The counter carries a TTL renewed by every acquisition; a crashed worker's
@@ -552,9 +542,7 @@ async def renew_org_slot(organization_id: int, *, ttl_seconds: int) -> bool:
     """Keep a held org slot alive during a long run (heartbeat companion)."""
     try:
         return bool(
-            await _redis().expire(
-                keys.org_running_key(organization_id), max(int(ttl_seconds), 1)
-            )
+            await _redis().expire(keys.org_running_key(organization_id), max(int(ttl_seconds), 1))
         )
     except Exception:  # noqa: BLE001 - renewal failure is covered by TTL safety
         return False

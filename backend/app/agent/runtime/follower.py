@@ -32,9 +32,7 @@ from app.core.sse import format_sse
 
 logger = logging.getLogger(__name__)
 
-TERMINAL_STATES = frozenset(
-    {"completed", "failed", "cancelled", "rejected", "abandoned"}
-)
+TERMINAL_STATES = frozenset({"completed", "failed", "cancelled", "rejected", "abandoned"})
 _PAUSED_STATES = frozenset({"waiting_approval", "waiting_plan_approval"})
 
 _REPLAY_PAGE = 200

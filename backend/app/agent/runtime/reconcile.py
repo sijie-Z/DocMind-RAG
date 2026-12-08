@@ -66,21 +66,18 @@ async def _scan_scope(
             conditions.append(extra_condition)
         async with AsyncSessionLocal() as db:
             rows = (
-                (
-                    await db.execute(
-                        select(
-                            AgentTask.id,
-                            AgentTask.status,
-                            AgentTask.retry_count,
-                            AgentTask.last_error_type,
-                        )
-                        .where(*conditions)
-                        .order_by(AgentTask.id.asc())
-                        .limit(batch)
+                await db.execute(
+                    select(
+                        AgentTask.id,
+                        AgentTask.status,
+                        AgentTask.retry_count,
+                        AgentTask.last_error_type,
                     )
+                    .where(*conditions)
+                    .order_by(AgentTask.id.asc())
+                    .limit(batch)
                 )
-                .all()
-            )
+            ).all()
         if not rows:
             return
         for row in rows:
@@ -147,9 +144,7 @@ async def reconcile_orphans(
     Redis and will retry).
     """
     page = int(batch if batch is not None else _s("AGENT_RUNTIME_RECONCILE_BATCH", 200))
-    limit = int(
-        max_rows if max_rows is not None else _s("AGENT_RUNTIME_RECONCILE_MAX_ROWS", 5000)
-    )
+    limit = int(max_rows if max_rows is not None else _s("AGENT_RUNTIME_RECONCILE_MAX_ROWS", 5000))
     max_attempts = int(_s("AGENT_RUNTIME_MAX_ATTEMPTS", 2))
     counters = {
         "pending": 0,
@@ -204,10 +199,7 @@ async def reconcile_orphans(
         + counters["skipped_ready"]
         + counters["skipped_exhausted"]
     )
-    if any(
-        counters[key]
-        for key in ("pending", "running", "failed", "errors", "skipped_locked")
-    ):
+    if any(counters[key] for key in ("pending", "running", "failed", "errors", "skipped_locked")):
         logger.info("Agent Runtime 对账: %s", counters)
     return counters
 

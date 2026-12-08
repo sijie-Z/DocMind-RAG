@@ -93,9 +93,7 @@ async def _default_resolve_llm(cfg: dict[str, Any]) -> tuple[Any, str | None]:
                     getattr(resolution, "model", None),
                 )
     except Exception as exc:  # noqa: BLE001 - fall back to the server default
-        logger.warning(
-            "worker 解析个人模型设置失败，回退服务端默认: %s", log_safe(exc)
-        )
+        logger.warning("worker 解析个人模型设置失败，回退服务端默认: %s", log_safe(exc))
     return None, None
 
 
@@ -146,9 +144,7 @@ def _sse_task_state(state: str | None) -> str:
         return "failed"
     # REJECTED has no SSE vocabulary; the frontend treats unknown values as
     # completed, so map it to failed honestly (never claim success).
-    return {"rejected": "failed", "abandoned": "cancelled", "running": "failed"}.get(
-        state, state
-    )
+    return {"rejected": "failed", "abandoned": "cancelled", "running": "failed"}.get(state, state)
 
 
 async def _publish(task_id: str, event: AgentEvent) -> None:
@@ -168,9 +164,7 @@ async def _publish(task_id: str, event: AgentEvent) -> None:
 async def _publish_error(task_id: str, exc: BaseException, *, token: str) -> None:
     """Publish an error event only while this worker still owns the lease."""
     if not await store.lease_owned(task_id, token):
-        logger.warning(
-            "租约已丢失，拒绝发布错误事件（task=%s）", log_safe(task_id)
-        )
+        logger.warning("租约已丢失，拒绝发布错误事件（task=%s）", log_safe(task_id))
         return
     message = public_exception_message(exc, None, generic="Agent 执行出错，请稍后重试")
     try:
@@ -217,11 +211,7 @@ async def _seal(
 
 
 async def _requeue(task_id: str, claim_kind: str, delay: float | None) -> None:
-    wait = float(
-        delay
-        if delay is not None
-        else _s("AGENT_RUNTIME_REQUEUE_DELAY_SECONDS", 2.0)
-    )
+    wait = float(delay if delay is not None else _s("AGENT_RUNTIME_REQUEUE_DELAY_SECONDS", 2.0))
     if wait > 0:
         await asyncio.sleep(wait)
     try:
@@ -297,9 +287,7 @@ async def _settle_running(
         await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
         return await runtime_claim.read_task_state(task_id) or "completed"
     if delivery is None:
-        logger.error(
-            "最终提交结果未知，保持 RUNNING 等待读回协调（task=%s）", log_safe(task_id)
-        )
+        logger.error("最终提交结果未知，保持 RUNNING 等待读回协调（task=%s）", log_safe(task_id))
         return "paused"
     await _mark_failed(
         task_id,
@@ -437,17 +425,13 @@ async def execute_run(
             if not await store.config_exists(task_id):
                 return ExecuteResult("skipped_unowned")
             logger.error("run config 损坏（task=%s）: %s", log_safe(task_id), exc)
-            outcome = await runtime_claim.claim_for_execution(
-                task_id, max_attempts=max_attempts
-            )
+            outcome = await runtime_claim.claim_for_execution(task_id, max_attempts=max_attempts)
             if not outcome.claimed:
                 state = await runtime_claim.read_task_state(task_id)
                 if outcome.task_state:
                     await _seal(task_id, outcome.task_state, token=token)
                 return ExecuteResult("skipped", outcome.task_state or state or "")
-            await _mark_failed(
-                task_id, f"运行配置损坏：{exc}", "runtime_config_invalid"
-            )
+            await _mark_failed(task_id, f"运行配置损坏：{exc}", "runtime_config_invalid")
             state = await runtime_claim.read_task_state(task_id)
             await _seal(task_id, state, token=token)
             return ExecuteResult("failed", state or "failed")
@@ -459,9 +443,7 @@ async def execute_run(
             return ExecuteResult("requeued")
 
         # 3c) conditional claim
-        outcome = await runtime_claim.claim_for_execution(
-            task_id, max_attempts=max_attempts
-        )
+        outcome = await runtime_claim.claim_for_execution(task_id, max_attempts=max_attempts)
         if not outcome.claimed:
             if outcome.task_state:
                 await _seal(task_id, outcome.task_state, token=token)
@@ -565,9 +547,7 @@ async def execute_run(
         return ExecuteResult("sealed", state or "")
 
     except LeaseLost:
-        logger.warning(
-            "租约丢失：停止执行并拒绝任何迟到写回（task=%s）", log_safe(task_id)
-        )
+        logger.warning("租约丢失：停止执行并拒绝任何迟到写回（task=%s）", log_safe(task_id))
         return ExecuteResult("lease_lost")
     except asyncio.CancelledError:
         # Worker shutdown: release below; DB stays RUNNING and reconciliation
@@ -638,9 +618,7 @@ async def process_delivery(
         logger.error("协调存储不可用，delivery 未处理（entry=%s）: %s", entry_id, exc)
         return ExecuteResult("runtime_unavailable")
     except Exception as exc:  # noqa: BLE001 - poison message must not kill the loop
-        logger.error(
-            "delivery 处理失败（entry=%s）: %s", entry_id, log_safe(exc), exc_info=True
-        )
+        logger.error("delivery 处理失败（entry=%s）: %s", entry_id, log_safe(exc), exc_info=True)
         return ExecuteResult("failed")
     finally:
         await store.ack_run(entry_id)
@@ -716,9 +694,7 @@ async def _main() -> int:
             await run_worker()
             return 0
         except store.RuntimeUnavailable as exc:
-            logger.error(
-                "Agent Runtime worker 无法连接协调存储，5s 后重试: %s", log_safe(exc)
-            )
+            logger.error("Agent Runtime worker 无法连接协调存储，5s 后重试: %s", log_safe(exc))
             await asyncio.sleep(5)
 
 

@@ -448,8 +448,7 @@ async def _queue_chat_response(
                     except Exception as save_exc:
                         save_error = log_safe(save_exc)
                         logger.error(
-                            "Failed to persist queued agent interaction "
-                            "(session=%s user=%s): %s",
+                            "Failed to persist queued agent interaction (session=%s user=%s): %s",
                             session_id,
                             current_user.id,
                             save_error,
@@ -539,6 +538,7 @@ async def agent_chat(
     # 续读必须用 GET /tasks/{id}/stream——此处如实 GONE，绝不静默从头重跑。
     if _queue_mode_active(body):
         if replay_headers and replay_headers.get("Last-Event-ID"):
+
             async def _queue_chat_gone():
                 yield format_sse("error", {"type": "error", "code": "SSE_RESUME_GONE"})
 

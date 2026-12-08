@@ -889,14 +889,10 @@ class AgentService:
                     event.request_id = request_id
                 yield event
         except GeneratorExit:
-            await self._checkpoint_disconnect(
-                task_id, agent, release_lease=True, fence=fence
-            )
+            await self._checkpoint_disconnect(task_id, agent, release_lease=True, fence=fence)
             raise
         except asyncio.CancelledError:
-            await self._checkpoint_disconnect(
-                task_id, agent, release_lease=True, fence=fence
-            )
+            await self._checkpoint_disconnect(task_id, agent, release_lease=True, fence=fence)
             raise
         except UserLLMRequestError as exc:
             # 续跑同样以带码 error 事件收尾（与 chat 同口径），不落半成品。
@@ -993,9 +989,7 @@ class AgentService:
         if not task_id:
             return
         if not await _fence_allows(fence):
-            logger.warning(
-                "runtime fence: 拒绝过期 worker 的断流收尾 (task=%s)", log_safe(task_id)
-            )
+            logger.warning("runtime fence: 拒绝过期 worker 的断流收尾 (task=%s)", log_safe(task_id))
             return
 
         async def _save_then_release() -> None:
@@ -1071,9 +1065,7 @@ class AgentService:
         if not task_id:
             return
         if not await _fence_allows(fence):
-            logger.warning(
-                "runtime fence: 拒绝过期 worker 的异常收尾 (task=%s)", log_safe(task_id)
-            )
+            logger.warning("runtime fence: 拒绝过期 worker 的异常收尾 (task=%s)", log_safe(task_id))
             return
         readback = await checkpoint.read_final_delivery_state(task_id)
         confirmed_commit = _is_final_ready_live(agent)
@@ -1151,9 +1143,7 @@ class AgentService:
                 await notify_task_terminal(task_id, TaskStatus.COMPLETED)
             return None
         if not await _fence_allows(fence):
-            logger.warning(
-                "runtime fence: 拒绝过期 worker 的终态收尾 (task=%s)", log_safe(task_id)
-            )
+            logger.warning("runtime fence: 拒绝过期 worker 的终态收尾 (task=%s)", log_safe(task_id))
             return None
         if failed_run:
             ok = await checkpoint.mark_terminal(
@@ -1203,9 +1193,7 @@ class AgentService:
         if final_ready and await checkpoint.read_final_delivery_state(task_id) is True:
             return None
         if not await _fence_allows(fence):
-            logger.warning(
-                "runtime fence: 拒绝过期 worker 的取消终态 (task=%s)", log_safe(task_id)
-            )
+            logger.warning("runtime fence: 拒绝过期 worker 的取消终态 (task=%s)", log_safe(task_id))
             return None
         ok = await checkpoint.mark_terminal(
             task_id,

@@ -171,7 +171,8 @@ class FakeRedis:
             entries = [
                 (entry_id, fields)
                 for entry_id, fields in self.streams.get(name, [])
-                if cursor in (">", "0", "0-0") and entry_id not in group["delivered"]
+                if cursor in (">", "0", "0-0")
+                and entry_id not in group["delivered"]
                 or (cursor not in (">", "0", "0-0") and _id_tuple(entry_id) > _id_tuple(cursor))
             ]
             if cursor == ">":

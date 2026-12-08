@@ -59,9 +59,7 @@ async def _make_task(factory, *, status=TaskStatus.PENDING, retry_count=0, org=7
     return task_id
 
 
-async def _make_owned_task(
-    factory, *, status=TaskStatus.PENDING, retry_count=0, org=7
-) -> str:
+async def _make_owned_task(factory, *, status=TaskStatus.PENDING, retry_count=0, org=7) -> str:
     """Queue-created run: explicit ownership marker (review B-1)."""
     task_id = await _make_task(factory, status=status, retry_count=retry_count, org=org)
     await store.mark_queue_owned(task_id)
@@ -69,9 +67,7 @@ async def _make_owned_task(
 
 
 async def _prepare_owned(factory, *, status=TaskStatus.PENDING, retry_count=0, org=7) -> str:
-    task_id = await _make_owned_task(
-        factory, status=status, retry_count=retry_count, org=org
-    )
+    task_id = await _make_owned_task(factory, status=status, retry_count=retry_count, org=org)
     await store.store_run_config(task_id, CFG)
     return task_id
 
@@ -90,9 +86,7 @@ async def _row(factory, task_id: str) -> AgentTask:
 
 async def _stream(fake, task_id: str):
     raw = fake.streams.get(keys.events_key(task_id), [])
-    return [
-        (entry_id, fields, json.loads(fields["data"])) for entry_id, fields in raw
-    ]
+    return [(entry_id, fields, json.loads(fields["data"])) for entry_id, fields in raw]
 
 
 async def _no_llm(_cfg):
@@ -101,9 +95,7 @@ async def _no_llm(_cfg):
 
 def _success_agent(calls, *, final_answer="答案正文", delay: float = 0.0):
     async def run_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
-        calls.append(
-            {"task_id": task_id, "resume": resume_payload, "cfg": cfg, "fence": fence}
-        )
+        calls.append({"task_id": task_id, "resume": resume_payload, "cfg": cfg, "fence": fence})
         yield AgentEvent(type="thinking", content="可用工具: 0 个", task_id=task_id)
         if delay:
             await asyncio.sleep(delay)
@@ -184,12 +176,18 @@ async def test_duplicate_delivery_does_not_double_run(env):
     calls = []
     agent = _success_agent(calls)
     first = await agent_worker.process_delivery(
-        "1-0", {"task_id": task_id, "claim_kind": "fresh"},
-        worker_id="w1", run_agent=agent, resolve_llm=_no_llm,
+        "1-0",
+        {"task_id": task_id, "claim_kind": "fresh"},
+        worker_id="w1",
+        run_agent=agent,
+        resolve_llm=_no_llm,
     )
     second = await agent_worker.process_delivery(
-        "2-0", {"task_id": task_id, "claim_kind": "fresh"},
-        worker_id="w2", run_agent=agent, resolve_llm=_no_llm,
+        "2-0",
+        {"task_id": task_id, "claim_kind": "fresh"},
+        worker_id="w2",
+        run_agent=agent,
+        resolve_llm=_no_llm,
     )
     assert first.outcome == "sealed"
     # Terminal cleanup revoked ownership, so the duplicate is now "not ours";
@@ -240,9 +238,7 @@ async def test_expired_lease_reclaims_stale_running_as_resume(env):
 
 async def test_retry_exhausted_is_skipped_and_sealed_failed(env):
     fake, factory = env
-    task_id = await _prepare_owned(
-        factory, status=TaskStatus.RUNNING, retry_count=2
-    )
+    task_id = await _prepare_owned(factory, status=TaskStatus.RUNNING, retry_count=2)
     calls = []
     result = await agent_worker.execute_run(
         task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm

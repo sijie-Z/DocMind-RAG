@@ -123,9 +123,7 @@ async def test_sanitize_run_config_bounds_history_and_bytes(fake_redis, monkeypa
     clean = store.sanitize_run_config(
         {
             **_payload(),
-            "history": [
-                {"role": "user", "content": "x" * 5_000} for _ in range(10)
-            ],
+            "history": [{"role": "user", "content": "x" * 5_000} for _ in range(10)],
         }
     )
     assert len(clean["history"]) == 3, "only the newest N history messages survive"

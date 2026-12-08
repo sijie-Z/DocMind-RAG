@@ -147,9 +147,7 @@ def set_run_fence(task_id: str, checker: Callable[[], Awaitable[bool]]) -> None:
     _run_fences[task_id] = checker
 
 
-def clear_run_fence(
-    task_id: str, checker: Callable[[], Awaitable[bool]] | None = None
-) -> None:
+def clear_run_fence(task_id: str, checker: Callable[[], Awaitable[bool]] | None = None) -> None:
     """Remove the fence; with ``checker`` given, only if it is still the same one."""
     current = _run_fences.get(task_id)
     if current is None:
@@ -970,9 +968,7 @@ async def converge_disconnected(
     if not task_id:
         return False
     if not await fence_allows(task_id):
-        logger.warning(
-            "runtime fence: 拒绝过期 worker 的断流收敛 (task=%s)", log_safe(task_id)
-        )
+        logger.warning("runtime fence: 拒绝过期 worker 的断流收敛 (task=%s)", log_safe(task_id))
         return False
     try:
         async with AsyncSessionLocal() as db:
@@ -1023,9 +1019,7 @@ async def mark_waiting_approval(task_id: str | None) -> bool:
     if not task_id:
         return False
     if not await fence_allows(task_id):
-        logger.warning(
-            "runtime fence: 拒绝过期 worker 的审批等待写入 (task=%s)", log_safe(task_id)
-        )
+        logger.warning("runtime fence: 拒绝过期 worker 的审批等待写入 (task=%s)", log_safe(task_id))
         return False
     try:
         async with AsyncSessionLocal() as db:

@@ -228,9 +228,7 @@ class BaseAppSettings(BaseSettings):
     # 历史按“丢弃最旧”裁剪到上限；仍超限则拒绝入队（绝不无界写 Redis）。
     AGENT_RUNTIME_CONFIG_MAX_BYTES: int = Field(default=262_144, ge=4_096, le=4_194_304)
     AGENT_RUNTIME_HISTORY_MAX_MESSAGES: int = Field(default=50, ge=0, le=200)
-    AGENT_RUNTIME_HISTORY_MESSAGE_MAX_CHARS: int = Field(
-        default=32_768, ge=1_024, le=131_072
-    )
+    AGENT_RUNTIME_HISTORY_MESSAGE_MAX_CHARS: int = Field(default=32_768, ge=1_024, le=131_072)
     # 租约：SET NX PX 的 TTL 与心跳续期间隔（worker 会把心跳夹到 TTL/3 以内）。
     AGENT_RUNTIME_LEASE_MS: int = Field(default=30_000, ge=1_000, le=600_000)
     AGENT_RUNTIME_HEARTBEAT_SECONDS: int = Field(default=10, ge=1, le=300)

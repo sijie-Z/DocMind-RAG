@@ -124,8 +124,11 @@ async def test_mutation_double_run_is_detected(env, monkeypatch):
     calls = []
     agent = _success_agent(calls)
     await agent_worker.process_delivery(
-        "1-0", {"task_id": task_id, "claim_kind": "fresh"},
-        worker_id="w1", run_agent=agent, resolve_llm=_no_llm,
+        "1-0",
+        {"task_id": task_id, "claim_kind": "fresh"},
+        worker_id="w1",
+        run_agent=agent,
+        resolve_llm=_no_llm,
     )
     assert len(calls) == 1
 
@@ -136,8 +139,11 @@ async def test_mutation_double_run_is_detected(env, monkeypatch):
 
     # Healthy duplicate is skipped.
     await agent_worker.process_delivery(
-        "2-0", {"task_id": task_id, "claim_kind": "fresh"},
-        worker_id="w2", run_agent=agent, resolve_llm=_no_llm,
+        "2-0",
+        {"task_id": task_id, "claim_kind": "fresh"},
+        worker_id="w2",
+        run_agent=agent,
+        resolve_llm=_no_llm,
     )
     assert len(calls) == 1
 
@@ -151,8 +157,11 @@ async def test_mutation_double_run_is_detected(env, monkeypatch):
 
     monkeypatch.setattr(runtime_claim, "claim_for_execution", always_fresh_claim)
     await agent_worker.process_delivery(
-        "3-0", {"task_id": task_id, "claim_kind": "fresh"},
-        worker_id="w3", run_agent=agent, resolve_llm=_no_llm,
+        "3-0",
+        {"task_id": task_id, "claim_kind": "fresh"},
+        worker_id="w3",
+        run_agent=agent,
+        resolve_llm=_no_llm,
     )
     assert len(calls) > 1, "mutation not detected: duplicate delivery ran again"
 
@@ -191,10 +200,7 @@ async def test_mutation_dropped_event_is_detected(env, monkeypatch):
     await agent_worker.execute_run(
         task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
     )
-    events = [
-        json.loads(fields["data"])
-        for _id, fields in fake.streams[keys.events_key(task_id)]
-    ]
+    events = [json.loads(fields["data"]) for _id, fields in fake.streams[keys.events_key(task_id)]]
     assert any(event.get("type") == "chunk" for event in events)
 
     original = store.publish_event
@@ -209,9 +215,7 @@ async def test_mutation_dropped_event_is_detected(env, monkeypatch):
     await agent_worker.execute_run(
         task2, worker_id="w1", run_agent=_success_agent([]), resolve_llm=_no_llm
     )
-    events2 = [
-        json.loads(fields["data"]) for _id, fields in fake.streams[keys.events_key(task2)]
-    ]
+    events2 = [json.loads(fields["data"]) for _id, fields in fake.streams[keys.events_key(task2)]]
     assert not any(event.get("type") == "chunk" for event in events2), (
         "mutation not detected: dropped chunk missing from the stream"
     )
@@ -288,7 +292,9 @@ async def test_mutation_failure_not_terminal_is_detected(env, monkeypatch):
     _, factory = env
     task_id = await _prepare_owned(factory)
 
-    async def failing_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
+    async def failing_agent(
+        *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+    ):
         yield AgentEvent(type="thinking", content="x", task_id=task_id)
         raise RuntimeError("boom")
 

@@ -133,9 +133,7 @@ def test_inline_mode_ignores_queue_flag(client, auth, monkeypatch):
 # ── Queue mode: enqueue + follow ────────────────────────────────────────────
 
 
-def test_queue_mode_creates_pending_task_enqueues_and_follows_stream(
-    client, auth, monkeypatch
-):
+def test_queue_mode_creates_pending_task_enqueues_and_follows_stream(client, auth, monkeypatch):
     import app.api.v1.endpoints.agent as agent_api
 
     captured = {"pending": None, "stored": None, "enqueued": []}
