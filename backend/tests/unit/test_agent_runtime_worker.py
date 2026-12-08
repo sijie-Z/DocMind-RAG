@@ -1,0 +1,478 @@
+"""Batch 48 — Agent Runtime worker: lease, claim, fence, cancel, concurrency, seals.
+
+The agent loop is a test double (``run_agent``) — worker semantics are what is
+under test; real PER-loop behavior is covered by the existing agent suites plus
+the opt-in live probe documented in the batch report.
+"""
+
+import asyncio
+import json
+import uuid
+
+import pytest
+from sqlalchemy import select
+
+from app.agent import checkpoint
+from app.agent.events import AgentEvent
+from app.agent.runtime import claim as runtime_claim
+from app.agent.runtime import keys, store
+from app.agent.runtime.reconcile import reconcile_orphans
+from app.core.config import settings
+from app.models.agent_task import AgentTask, TaskStatus
+from app.worker import agent_worker
+from tests.unit.agent_runtime_fakes import install_runtime_fakes, make_runtime_db
+
+CFG = {
+    "query": "队列任务",
+    "history": [],
+    "session_id": None,
+    "config": {"enable_thinking": False},
+    "referenced_document_ids": [],
+    "request_id": "req-42",
+    "user_id": 1,
+    "organization_id": 7,
+}
+
+
+@pytest.fixture
+async def env(tmp_path, monkeypatch):
+    fake = await install_runtime_fakes(monkeypatch)
+    factory, engine = await make_runtime_db(monkeypatch, tmp_path / "worker.db")
+    yield fake, factory
+    await engine.dispose()
+
+
+async def _make_task(factory, *, status=TaskStatus.PENDING, retry_count=0, org=7) -> str:
+    task_id = uuid.uuid4().hex[:12]
+    async with factory() as db:
+        db.add(
+            AgentTask(
+                id=task_id,
+                user_id=1,
+                organization_id=org,
+                query="队列任务",
+                status=status,
+                retry_count=retry_count,
+            )
+        )
+        await db.commit()
+    return task_id
+
+
+async def _status(factory, task_id: str) -> TaskStatus:
+    async with factory() as db:
+        return (
+            await db.execute(select(AgentTask.status).where(AgentTask.id == task_id))
+        ).scalar_one()
+
+
+async def _row(factory, task_id: str) -> AgentTask:
+    async with factory() as db:
+        return await db.get(AgentTask, task_id)
+
+
+async def _stream(fake, task_id: str):
+    raw = fake.streams.get(keys.events_key(task_id), [])
+    return [
+        (entry_id, fields, json.loads(fields["data"])) for entry_id, fields in raw
+    ]
+
+
+async def _no_llm(_cfg):
+    return None, None
+
+
+def _success_agent(calls, *, final_answer="答案正文", delay: float = 0.0):
+    async def run_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
+        calls.append(
+            {"task_id": task_id, "resume": resume_payload, "cfg": cfg, "fence": fence}
+        )
+        yield AgentEvent(type="thinking", content="可用工具: 0 个", task_id=task_id)
+        if delay:
+            await asyncio.sleep(delay)
+        yield AgentEvent(type="chunk", content=final_answer, task_id=task_id)
+        # Mirrors AgentService.chat's terminal write (the worker does not do it).
+        await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+        yield AgentEvent(
+            type="done",
+            task_state="completed",
+            final_answer=final_answer,
+            task_id=task_id,
+        )
+
+    return run_agent
+
+
+def _no_terminal_agent(calls):
+    async def run_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
+        calls.append(resume_payload)
+        yield AgentEvent(type="chunk", content="没有终态", task_id=task_id)
+
+    return run_agent
+
+
+def _failing_agent(calls, exc=None):
+    async def run_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
+        calls.append(resume_payload)
+        yield AgentEvent(type="thinking", content="即将失败", task_id=task_id)
+        raise exc or RuntimeError("boom")
+
+    return run_agent
+
+
+def _resume_agent(calls):
+    async def run_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
+        calls.append(resume_payload)
+        yield AgentEvent(type="chunk", content="续跑结果", task_id=task_id)
+        await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+
+    return run_agent
+
+
+# ── Happy path / duplicate delivery ─────────────────────────────────────────
+
+
+async def test_happy_path_runs_once_and_seals_completed(env):
+    fake, factory = env
+    task_id = await _make_task(factory)
+    await store.store_run_config(task_id, CFG)
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id,
+        worker_id="w1",
+        run_agent=_success_agent(calls),
+        resolve_llm=_no_llm,
+        semaphore=asyncio.Semaphore(1),
+    )
+    assert result.outcome == "sealed"
+    assert result.task_state == "completed"
+    assert await _status(factory, task_id) == TaskStatus.COMPLETED
+    entries = await _stream(fake, task_id)
+    assert entries[-1][2]["task_state"] == "completed"
+    assert entries[-1][1]["terminal"] == "1"
+    assert entries[-1][2]["final_answer"] == "答案正文"
+    assert entries[-1][2]["task_id"] == task_id
+    assert len(calls) == 1 and calls[0]["resume"] is None
+    assert not await store.lease_owned(task_id, "w1")
+    assert await store.org_slots_in_use(7) == 0
+
+
+async def test_duplicate_delivery_does_not_double_run(env):
+    fake, factory = env
+    task_id = await _make_task(factory)
+    await store.store_run_config(task_id, CFG)
+    calls = []
+    agent = _success_agent(calls)
+    first = await agent_worker.process_delivery(
+        "1-0", {"task_id": task_id, "claim_kind": "fresh"},
+        worker_id="w1", run_agent=agent, resolve_llm=_no_llm,
+    )
+    second = await agent_worker.process_delivery(
+        "2-0", {"task_id": task_id, "claim_kind": "fresh"},
+        worker_id="w2", run_agent=agent, resolve_llm=_no_llm,
+    )
+    assert first.outcome == "sealed"
+    assert second.outcome == "skipped"
+    assert second.task_state == "completed"
+    assert len(calls) == 1, "duplicate delivery must not execute twice"
+    assert await _status(factory, task_id) == TaskStatus.COMPLETED
+
+
+async def test_lease_busy_skips_execution(env):
+    _, factory = env
+    task_id = await _make_task(factory)
+    await store.store_run_config(task_id, CFG)
+    assert await store.acquire_lease(task_id, "someone-else")
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "skipped_lease"
+    assert calls == []
+    assert await _status(factory, task_id) == TaskStatus.PENDING
+
+
+# ── Crash recovery ──────────────────────────────────────────────────────────
+
+
+async def test_expired_lease_reclaims_stale_running_as_resume(env):
+    fake, factory = env
+    task_id = await _make_task(factory, status=TaskStatus.RUNNING)
+    await store.store_run_config(task_id, CFG)
+    async with factory() as db:
+        task = await db.get(AgentTask, task_id)
+        task.context_snapshot = {
+            "v": 1,
+            "ctx": {"query": "队列任务"},
+            "plan": None,
+            "session_id": "",
+        }
+        await db.commit()
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="recovery", run_agent=_resume_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.task_state == "completed"
+    assert calls and calls[0] is not None, "recovery must run the resume path"
+    row = await _row(factory, task_id)
+    assert row.status == TaskStatus.COMPLETED
+    assert row.retry_count == 1
+
+
+async def test_retry_exhausted_is_skipped_and_sealed_failed(env):
+    fake, factory = env
+    task_id = await _make_task(factory, status=TaskStatus.RUNNING, retry_count=2)
+    await store.store_run_config(task_id, CFG)
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "skipped"
+    assert result.task_state == "failed"
+    assert calls == []
+    assert await _status(factory, task_id) == TaskStatus.FAILED
+    entries = await _stream(fake, task_id)
+    assert entries[-1][2]["task_state"] == "failed"
+    assert entries[-1][1]["terminal"] == "1"
+
+
+async def test_heartbeat_lost_lease_cancels_without_write(env, monkeypatch):
+    _, factory = env
+    task_id = await _make_task(factory)
+    await store.store_run_config(task_id, CFG)
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_HEARTBEAT_SECONDS", 0.05)
+
+    async def slow_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
+        while True:
+            await asyncio.sleep(0.01)
+            yield AgentEvent(type="thinking", content="still running", task_id=task_id)
+
+    async def run():
+        return await agent_worker.execute_run(
+            task_id, worker_id="w1", run_agent=slow_agent, resolve_llm=_no_llm
+        )
+
+    task = asyncio.create_task(run())
+    fake, _ = env
+    # Wait for the lease, then simulate expiry/takeover by deleting it.
+    for _ in range(200):
+        if fake_lease_present(env):
+            break
+        await asyncio.sleep(0.01)
+    fake.values.pop(keys.lease_key(task_id), None)
+    result = await asyncio.wait_for(task, timeout=3)
+    assert result.outcome == "lease_lost"
+    assert await _status(factory, task_id) == TaskStatus.RUNNING, (
+        "a stale worker must not write a terminal state"
+    )
+
+
+def fake_lease_present(env) -> bool:
+    fake, _ = env
+    return any(key.startswith("agent:run:") and key.endswith(":lease") for key in fake.values)
+
+
+async def test_stale_fence_rejects_terminal_and_checkpoint_writes(env):
+    _, factory = env
+    task_id = await _make_task(factory)
+
+    async def never_owned():
+        return False
+
+    checkpoint.set_run_fence(task_id, never_owned)
+    try:
+        assert await checkpoint.mark_terminal(task_id, TaskStatus.FAILED) is False
+        assert (
+            await checkpoint.save_checkpoint(task_id=task_id, ctx=None, plan=None, trigger="test")
+            is False
+        )
+    finally:
+        checkpoint.clear_run_fence(task_id, never_owned)
+    assert await _status(factory, task_id) == TaskStatus.PENDING
+
+
+# ── Cancel / failure / invalid config ──────────────────────────────────────
+
+
+async def test_cancel_flag_before_claim_converges_cancelled(env):
+    fake, factory = env
+    task_id = await _make_task(factory)
+    await store.store_run_config(task_id, CFG)
+    assert await checkpoint.request_cancel(task_id)
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "cancelled"
+    assert calls == []
+    assert await _status(factory, task_id) == TaskStatus.CANCELLED
+    entries = await _stream(fake, task_id)
+    assert entries[-1][2]["task_state"] == "cancelled"
+
+
+async def test_worker_failure_is_terminal_and_sealed(env):
+    fake, factory = env
+    task_id = await _make_task(factory)
+    await store.store_run_config(task_id, CFG)
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_failing_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "failed"
+    row = await _row(factory, task_id)
+    assert row.status == TaskStatus.FAILED
+    assert row.last_error_type == "RuntimeError"
+    entries = await _stream(fake, task_id)
+    assert any(entry[2].get("type") == "error" for entry in entries)
+    assert entries[-1][2]["task_state"] == "failed"
+    assert entries[-1][1]["terminal"] == "1"
+
+
+async def test_service_leaving_running_is_marked_failed(env):
+    fake, factory = env
+    task_id = await _make_task(factory)
+    await store.store_run_config(task_id, CFG)
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_no_terminal_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.task_state == "failed"
+    row = await _row(factory, task_id)
+    assert row.status == TaskStatus.FAILED
+    assert row.last_error_type == "runtime_no_terminal_state"
+    entries = await _stream(fake, task_id)
+    assert entries[-1][2]["task_state"] == "failed"
+
+
+async def test_runtime_unavailable_leaves_recoverable_state(env, monkeypatch):
+    _, factory = env
+    task_id = await _make_task(factory)
+    await store.store_run_config(task_id, CFG)
+
+    async def _boom(task_id, token, *, ttl_ms=None):
+        raise store.RuntimeUnavailable("redis down")
+
+    monkeypatch.setattr(store, "acquire_lease", _boom)
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "runtime_unavailable"
+    assert calls == []
+    assert await _status(factory, task_id) == TaskStatus.PENDING, (
+        "a coordination-store outage must not manufacture a terminal state"
+    )
+
+
+async def test_invalid_config_fails_safely(env):
+    fake, factory = env
+    task_id = await _make_task(factory)  # no config stored
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "failed"
+    assert calls == []
+    row = await _row(factory, task_id)
+    assert row.status == TaskStatus.FAILED
+    assert row.last_error_type == "runtime_config_invalid"
+    entries = await _stream(fake, task_id)
+    assert entries[-1][2]["task_state"] == "failed"
+
+
+# ── Per-org concurrency ────────────────────────────────────────────────────
+
+
+async def test_per_org_reject_policy_fails_honestly(env, monkeypatch):
+    _, factory = env
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_ORG_CONCURRENCY", 1)
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_OVER_LIMIT_POLICY", "reject")
+    task_id = await _make_task(factory)
+    await store.store_run_config(task_id, CFG)
+    assert await store.acquire_org_slot(7, 1)
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
+    )
+    await store.release_org_slot(7)
+    assert result.outcome == "failed"
+    assert calls == []
+    row = await _row(factory, task_id)
+    assert row.status == TaskStatus.FAILED
+    assert row.last_error_type == "runtime_org_concurrency_limited"
+
+
+async def test_per_org_wait_policy_requeues_without_claiming(env, monkeypatch):
+    fake, factory = env
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_ORG_CONCURRENCY", 1)
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_OVER_LIMIT_POLICY", "wait")
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_ORG_WAIT_SECONDS", 0.05)
+    task_id = await _make_task(factory)
+    await store.store_run_config(task_id, CFG)
+    assert await store.acquire_org_slot(7, 1)
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id,
+        worker_id="w1",
+        run_agent=_success_agent(calls),
+        resolve_llm=_no_llm,
+        requeue_delay=0,
+    )
+    await store.release_org_slot(7)
+    assert result.outcome == "requeued"
+    assert calls == []
+    assert await _status(factory, task_id) == TaskStatus.PENDING
+    queued = fake.streams[keys.queue_key()]
+    assert [fields["task_id"] for _entry_id, fields in queued] == [task_id]
+    assert queued[-1][1]["claim_kind"] == "fresh"
+
+
+# ── Consumption loop / reconciliation ──────────────────────────────────────
+
+
+async def test_run_worker_consumes_queued_task(env):
+    fake, factory = env
+    task_id = await _make_task(factory)
+    await store.store_run_config(task_id, CFG)
+    calls = []
+    await agent_worker.run_worker(
+        worker_id="loop-worker",
+        run_agent=_success_agent(calls),
+        resolve_llm=_no_llm,
+        max_iterations=1,
+        poll_block_ms=None,
+        reconcile_seconds=999,
+    )
+    assert await _status(factory, task_id) == TaskStatus.COMPLETED
+    assert len(calls) == 1
+
+
+async def test_reconcile_orphans_requeues_pending_and_unleased_running(env):
+    fake, factory = env
+    pending_id = await _make_task(factory)
+    orphan_id = await _make_task(factory, status=TaskStatus.RUNNING)
+    active_id = await _make_task(factory, status=TaskStatus.RUNNING)
+    assert await store.acquire_lease(active_id, "active-worker")
+
+    counters = await reconcile_orphans()
+    assert counters["pending"] == 1
+    assert counters["running"] == 1
+    assert counters["skipped"] == 1
+
+    queued = fake.streams[keys.queue_key()]
+    by_task = {fields["task_id"]: fields["claim_kind"] for _id, fields in queued}
+    assert by_task[pending_id] == "fresh"
+    assert by_task[orphan_id] == "resume"
+    assert active_id not in by_task
+
+
+async def test_reconcile_skips_retry_exhausted_lease_leftover(env):
+    fake, factory = env
+    task_id = await _make_task(factory, status=TaskStatus.FAILED, retry_count=2)
+    async with factory() as db:
+        row = await db.get(AgentTask, task_id)
+        row.last_error_type = runtime_claim.LEASE_EXPIRED_ERROR_TYPE
+        await db.commit()
+    counters = await reconcile_orphans()
+    assert counters["skipped"] == 1
+    assert fake.streams.get(keys.queue_key()) in (None, [])
