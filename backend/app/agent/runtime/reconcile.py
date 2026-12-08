@@ -279,9 +279,7 @@ async def reconcile_orphans(
     Redis and will retry).
     """
     page = int(batch if batch is not None else _s("AGENT_RUNTIME_RECONCILE_BATCH", 200))
-    limit = int(
-        max_rows if max_rows is not None else _s("AGENT_RUNTIME_RECONCILE_MAX_ROWS", 5000)
-    )
+    limit = int(max_rows if max_rows is not None else _s("AGENT_RUNTIME_RECONCILE_MAX_ROWS", 5000))
     max_attempts = int(_s("AGENT_RUNTIME_MAX_ATTEMPTS", 2))
     ttl_seconds = int(_s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400))
     counters = {

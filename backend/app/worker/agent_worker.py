@@ -309,9 +309,7 @@ async def _fail_ownership_expired(task_id: str, state: str) -> ExecuteResult:
     "unowned" forever is the residual this closes.  No tools are replayed.
     """
     if state == "pending" and not await runtime_claim.promote_pending_to_running(task_id):
-        return ExecuteResult(
-            "skipped_unowned", await runtime_claim.read_task_state(task_id) or ""
-        )
+        return ExecuteResult("skipped_unowned", await runtime_claim.read_task_state(task_id) or "")
     ok = await checkpoint.mark_terminal(
         task_id,
         TaskStatus.FAILED,
@@ -319,9 +317,7 @@ async def _fail_ownership_expired(task_id: str, state: str) -> ExecuteResult:
         error_type="runtime_ownership_expired",
     )
     if not ok:
-        return ExecuteResult(
-            "skipped_unowned", await runtime_claim.read_task_state(task_id) or ""
-        )
+        return ExecuteResult("skipped_unowned", await runtime_claim.read_task_state(task_id) or "")
     try:
         await store.publish_event(
             task_id,
@@ -337,9 +333,7 @@ async def _fail_ownership_expired(task_id: str, state: str) -> ExecuteResult:
     except store.RuntimeUnavailable as exc:
         logger.warning("所有权过期终态事件发布失败（task=%s）: %s", task_id, exc)
     await store.cleanup_terminal(task_id)
-    await notify_task_terminal(
-        task_id, TaskStatus.FAILED, error="runtime_ownership_expired"
-    )
+    await notify_task_terminal(task_id, TaskStatus.FAILED, error="runtime_ownership_expired")
     return ExecuteResult("ownership_expired", "failed")
 
 
