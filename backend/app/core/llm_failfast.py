@@ -50,14 +50,52 @@
   ``test_unreachable_mark_short_circuits_next_call`` /
   ``test_unreachable_mark_is_scoped_per_endpoint`` /
   ``test_read_timeout_does_not_mark_endpoint_unreachable`` 红。
+
+LLM 自动故障切换（批次四十七，``LLM_FAILOVER_ENABLED``，默认关闭）：
+- 默认关闭时 ``create_chat_completion`` 仍走上面描述的同一条单调用路径——
+  链不解析、provider 客户端不构造、熔断器不读写（行为与修前一致）。
+- 开启后，主调用（传入的 client/model）先按上述 fast-fail/有限重试语义执行；
+  若失败类别属于 **auth(401) / permission(403) / rate_limit(429) / 5xx /
+  连接不可达 / 建流前超时**，按 ``LLM_FAILOVER_CHAIN`` 顺序尝试备用
+  ``AsyncOpenAI`` 客户端（按 provider 懒构造并缓存）。400/422 等调用方错误
+  **不切换**，原样上抛。
+- 每个备用 provider 成功后按 ``name+base_url`` 清除熔断；失败后在
+  ``LLM_FAILOVER_COOLDOWN_SECONDS`` 内被跳过（按 provider 隔离，互不封锁）。
+  主 provider 的既有端点负缓存（``LLM_UNREACHABLE_COOLDOWN_SECONDS``）保持
+  原语义不变，两者不互相替代。
+- 全部失败（含冷却跳过）→ :class:`LLMFailoverExhaustedError`，只携带
+  ``(provider, 类别)``，**不含密钥、响应体或原始异常文本**（也不链接原始
+  异常，避免 traceback 把上游响应体带进日志）。
+- 实际使用的 provider/model 通过 contextvar
+  (:func:`get_last_llm_attribution`) 暴露，并写结构化 ``llm_failover`` 日志
+  事件（from→to / 原因类别 / 耗时）。现有 usage 结构不携带 provider 字段，
+  归因暂以 contextvar + 日志表达（阅读方：聊天/用量/审计可在同一任务上下文
+  中读取；跨任务不传播）。
+- **流式限制（明确文档化）**：只有**建流前**的失败（``await create(...)``
+  抛出）会切换 provider。一旦返回流对象、开始产出 token，后续中断不会切到
+  别的 provider——跨 provider 的对话中途迁移不在本批范围（重发请求会重复
+  计费并可能产生不一致的半段回答）。调用方应把中途失败当普通流错误处理。
+
+failover 变异点（批次四十七，对应测试转红）：
+- F1：``_failover_category`` 对 400/422 也返回类别 → 不切换矩阵测试红；
+- F2：主调用失败后不尝试链 → 401/403/429/5xx/不可达/超时矩阵红；
+- F3：全部失败直接抛原始异常（或聚合异常链接原始异常）→ 聚合/无密钥泄露
+  测试红；
+- F4：熔断不按 provider 隔离 / 成功不清除 → 熔断跳过/隔离/恢复测试红；
+- F5：备用 provider 沿用主 model 而不覆盖为 provider.model → 归因测试红；
+- F6：``LLM_FAILOVER_ENABLED=false`` 时仍解析链或仍访问 provider 客户端 →
+  默认关闭兼容测试红。
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import json
 import logging
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -177,8 +215,336 @@ def _backoff_seconds(retries_taken: int) -> float:
     return min(backoff, _MAX_BACKOFF_SECONDS)
 
 
-async def create_chat_completion(client, *, read_timeout: float, **kwargs: Any):
-    """调用 ``client.chat.completions.create``，带连接级 fast-fail。
+# ──────────────────────────────────────────────────────────────
+# LLM 自动故障切换（批次四十七）
+# ──────────────────────────────────────────────────────────────
+
+# 触发类别（聚合错误/日志只出现这些固定标签，绝不带原始异常文本）。
+_CATEGORY_UNREACHABLE = "unreachable"
+_CATEGORY_AUTH = "auth"
+_CATEGORY_PERMISSION = "permission"
+_CATEGORY_RATE_LIMIT = "rate_limit"
+_CATEGORY_TIMEOUT = "timeout"
+_CATEGORY_CONNECTION = "connection"
+_CATEGORY_SERVER_ERROR = "server_error"
+_CATEGORY_COOLDOWN = "cooldown"
+_CATEGORY_CONFIG_ERROR = "config_error"
+
+
+@dataclass(frozen=True)
+class FailoverProvider:
+    """链上的一个备用 provider；``api_key`` 是密钥，绝不出现在日志/异常里。"""
+
+    name: str
+    base_url: str
+    # repr=False：防御性，避免将来有人 print/log provider 对象时把密钥带出去。
+    api_key: str = field(repr=False)
+    model: str
+    timeout_seconds: float | None = None
+
+
+@dataclass(frozen=True)
+class LLMAttribution:
+    """一次成功 chat completion 实际使用的 provider/model（批次四十七归因）。"""
+
+    provider: str
+    model: str
+    failover: bool
+
+
+# 实际 provider 归因：contextvar 按任务隔离，聊天请求内同步读取安全。
+_llm_attribution: contextvars.ContextVar[LLMAttribution | None] = contextvars.ContextVar(
+    "llm_attribution", default=None
+)
+
+
+def get_last_llm_attribution() -> LLMAttribution | None:
+    """返回本任务上下文最近一次成功调用实际使用的 provider/model。
+
+    failover 关闭时始终是 ``provider="primary"``。跨任务不传播（contextvar
+    语义）；需要跨任务归因的调用方应在请求内读取后随业务记录落库/落日志。
+    """
+    return _llm_attribution.get()
+
+
+class LLMFailoverExhaustedError(RuntimeError):
+    """主调用与备用链全部失败（或冷却跳过）后的聚合错误（批次四十七）。
+
+    只携带 ``attempts``：``[(provider 标签, 固定类别), ...]``。**消息与属性
+    都不含密钥、响应体或原始异常文本**；也不链接原始异常（避免 traceback
+    把上游响应体带进日志）。类别是 :func:`_failover_category` 的固定标签。
+    """
+
+    error_type = "llm_failover_exhausted"
+
+    def __init__(self, attempts: list[tuple[str, str]]) -> None:
+        self.attempts: tuple[tuple[str, str], ...] = tuple(attempts)
+        detail = ", ".join(f"{name}={category}" for name, category in self.attempts)
+        super().__init__(f"LLM failover exhausted ({detail})")
+
+
+# 链解析结果缓存：key = 原始配置字符串。非法配置每个不同取值只告警一次；
+# 测试改配置后可清空（``_failover_parse_cache.clear()``）。
+_failover_parse_cache: dict[str, tuple[FailoverProvider, ...] | None] = {}
+# 备用 provider 的 AsyncOpenAI 客户端，按 (name, base_url, api_key) 懒构造并缓存。
+_provider_clients: dict[tuple[str, str, str], Any] = {}
+# provider 熔断：key = "name|base_url"；值为 monotonic 截止时间。
+_provider_unavailable_until: dict[str, float] = {}
+
+
+def _failover_chain_config_raw() -> str:
+    value = getattr(settings, "LLM_FAILOVER_CHAIN", "") or ""
+    # 兼容 SecretStr 形态（防御性：当前字段是 str）。
+    get_secret = getattr(value, "get_secret_value", None)
+    if callable(get_secret):
+        value = get_secret()
+    return str(value)
+
+
+def _parse_failover_chain(raw: str) -> tuple[FailoverProvider, ...] | None:
+    """解析并严格校验 ``LLM_FAILOVER_CHAIN``；非法即整链禁用（返回 None）。
+
+    告警/日志只报字段名、条目下标和原因，**绝不回显原始 JSON**——非法内容
+    里可能包含被截断/拼错的密钥。
+    """
+    text = (raw or "").strip()
+    if not text:
+        logger.warning("llm_failover disabled: LLM_FAILOVER_CHAIN is empty")
+        return None
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        logger.warning("llm_failover disabled: LLM_FAILOVER_CHAIN is not valid JSON")
+        return None
+    if not isinstance(data, list) or not data:
+        logger.warning("llm_failover disabled: LLM_FAILOVER_CHAIN must be a non-empty JSON array")
+        return None
+    providers: list[FailoverProvider] = []
+    for index, item in enumerate(data):
+        if not isinstance(item, dict):
+            logger.warning(
+                "llm_failover disabled: LLM_FAILOVER_CHAIN entry #%d must be an object", index
+            )
+            return None
+        name = item.get("name")
+        base_url = item.get("base_url")
+        api_key = item.get("api_key")
+        model = item.get("model")
+        if not all(
+            isinstance(value, str) and value.strip() for value in (name, base_url, api_key, model)
+        ):
+            logger.warning(
+                "llm_failover disabled: LLM_FAILOVER_CHAIN entry #%d requires non-empty "
+                "string name/base_url/api_key/model",
+                index,
+            )
+            return None
+        timeout_raw = item.get("timeout_seconds")
+        if timeout_raw is None:
+            timeout_seconds: float | None = None
+        elif (
+            isinstance(timeout_raw, bool)
+            or not isinstance(timeout_raw, (int, float))
+            or not timeout_raw > 0
+        ):
+            logger.warning(
+                "llm_failover disabled: LLM_FAILOVER_CHAIN entry #%d timeout_seconds "
+                "must be a positive number",
+                index,
+            )
+            return None
+        else:
+            timeout_seconds = float(timeout_raw)
+        if len(name.strip()) > 128:
+            logger.warning(
+                "llm_failover disabled: LLM_FAILOVER_CHAIN entry #%d name too long", index
+            )
+            return None
+        providers.append(
+            FailoverProvider(
+                name=name.strip(),
+                base_url=base_url.strip(),
+                api_key=api_key,
+                model=model.strip(),
+                timeout_seconds=timeout_seconds,
+            )
+        )
+    return tuple(providers)
+
+
+def _failover_chain() -> tuple[FailoverProvider, ...] | None:
+    """当前生效的备用链；关闭/非法/空链一律 None（等价于功能关闭）。"""
+    if not bool(getattr(settings, "LLM_FAILOVER_ENABLED", False)):
+        return None
+    raw = _failover_chain_config_raw()
+    if raw not in _failover_parse_cache:
+        _failover_parse_cache[raw] = _parse_failover_chain(raw)
+    return _failover_parse_cache[raw]
+
+
+def _provider_key(provider: FailoverProvider) -> str:
+    """熔断键：按 provider name + base_url 隔离（同 provider 不同 key 视为同一路由）。"""
+    return f"{provider.name}|{provider.base_url}"
+
+
+def _provider_cooldown_active(key: str) -> bool:
+    return _provider_unavailable_until.get(key, 0.0) > time.monotonic()
+
+
+def _mark_provider_failure(key: str) -> None:
+    cooldown = float(getattr(settings, "LLM_FAILOVER_COOLDOWN_SECONDS", 60.0))
+    if cooldown > 0:
+        _provider_unavailable_until[key] = time.monotonic() + cooldown
+
+
+def _clear_provider_failure(key: str) -> None:
+    _provider_unavailable_until.pop(key, None)
+
+
+def _build_provider_client(provider: FailoverProvider):
+    """构造备用 provider 的 SDK 客户端（测试可 monkeypatch 本函数注入替身）。"""
+    return openai.AsyncOpenAI(api_key=provider.api_key, base_url=provider.base_url)
+
+
+def _get_provider_client(provider: FailoverProvider):
+    key = (provider.name, provider.base_url, provider.api_key)
+    client = _provider_clients.get(key)
+    if client is None:
+        client = _build_provider_client(provider)
+        _provider_clients[key] = client
+    return client
+
+
+def _failover_category(exc: BaseException) -> str | None:
+    """把异常映射为固定类别；None = 调用方错误/未知，**不切换**。
+
+    触发（批次四十七契约）：401、403、429、5xx、连接不可达（含连接阶段
+    超时导致的 ``LLMUnreachableError``）、建流前超时、连接已建立后的传输中断。
+    不触发：400/422 及其它 4xx（请求参数、内容策略等调用方错误）——换
+    provider 只会重复同样的失败，还可能把真实错误信息掩盖成聚合错误。
+    """
+    if isinstance(exc, LLMUnreachableError):
+        return _CATEGORY_UNREACHABLE
+    if isinstance(exc, openai.AuthenticationError):
+        return _CATEGORY_AUTH
+    if isinstance(exc, openai.PermissionDeniedError):
+        return _CATEGORY_PERMISSION
+    if isinstance(exc, openai.RateLimitError):
+        return _CATEGORY_RATE_LIMIT
+    if isinstance(exc, openai.APITimeoutError):
+        return _CATEGORY_TIMEOUT
+    if isinstance(exc, openai.APIConnectionError):
+        return _CATEGORY_CONNECTION
+    if isinstance(exc, openai.APIStatusError):
+        if exc.status_code >= 500:
+            return _CATEGORY_SERVER_ERROR
+        if exc.status_code == 408:
+            return _CATEGORY_TIMEOUT
+    return None
+
+
+def _safe_model_name(kwargs: dict[str, Any]) -> str:
+    model = kwargs.get("model")
+    return model if isinstance(model, str) else ""
+
+
+async def _create_with_failover(client, *, read_timeout: float, chain, **kwargs: Any):
+    """主调用 + 备用链执行器（仅在 failover 开启时进入）。语义见模块 docstring。"""
+    started = time.monotonic()
+    primary_model = _safe_model_name(kwargs)
+    attempts: list[tuple[str, str]] = []
+    _llm_attribution.set(None)
+
+    try:
+        result = await _create_single(client, read_timeout=read_timeout, **kwargs)
+    except Exception as primary_exc:  # noqa: BLE001 - 分类后才决定是否切换
+        category = _failover_category(primary_exc)
+        if category is None:
+            # 调用方错误（400/422 等）：不切换，保持原有异常语义。
+            raise
+        attempts.append(("primary", category))
+        logger.warning(
+            "llm_failover event=primary_failed reason=%s model=%s elapsed_ms=%.1f",
+            category,
+            primary_model,
+            (time.monotonic() - started) * 1000.0,
+        )
+    else:
+        _llm_attribution.set(
+            LLMAttribution(provider="primary", model=primary_model, failover=False)
+        )
+        return result
+
+    for provider in chain:
+        key = _provider_key(provider)
+        if _provider_cooldown_active(key):
+            attempts.append((provider.name, _CATEGORY_COOLDOWN))
+            continue
+        provider_started = time.monotonic()
+        try:
+            provider_client = _get_provider_client(provider)
+        except Exception as exc:  # noqa: BLE001 - 单个 provider 配置错误不中断整链
+            _mark_provider_failure(key)
+            attempts.append((provider.name, _CATEGORY_CONFIG_ERROR))
+            logger.warning(
+                "llm_failover event=provider_failed provider=%s reason=%s error=%s",
+                provider.name,
+                _CATEGORY_CONFIG_ERROR,
+                type(exc).__name__,
+            )
+            continue
+        provider_kwargs = dict(kwargs)
+        provider_kwargs["model"] = provider.model
+        provider_read_timeout = (
+            provider.timeout_seconds if provider.timeout_seconds is not None else read_timeout
+        )
+        try:
+            result = await _create_single(
+                provider_client, read_timeout=provider_read_timeout, **provider_kwargs
+            )
+        except Exception as provider_exc:  # noqa: BLE001 - 分类后决定继续/上抛
+            category = _failover_category(provider_exc)
+            if category is None:
+                # 备用 provider 上的调用方错误：继续换 provider 只会重复同样失败，
+                # 原样上抛（保留调用方可操作的错误语义）。
+                raise
+            _mark_provider_failure(key)
+            attempts.append((provider.name, category))
+            logger.warning(
+                "llm_failover event=provider_failed provider=%s reason=%s model=%s elapsed_ms=%.1f",
+                provider.name,
+                category,
+                provider.model,
+                (time.monotonic() - provider_started) * 1000.0,
+            )
+            continue
+        _clear_provider_failure(key)
+        _llm_attribution.set(
+            LLMAttribution(provider=provider.name, model=provider.model, failover=True)
+        )
+        logger.info(
+            "llm_failover event=switched from=primary to=%s reason=%s from_model=%s "
+            "to_model=%s elapsed_ms=%.1f",
+            provider.name,
+            attempts[0][1],
+            primary_model,
+            provider.model,
+            (time.monotonic() - started) * 1000.0,
+        )
+        return result
+
+    logger.error(
+        "llm_failover event=exhausted attempts=%s elapsed_ms=%.1f",
+        ",".join(f"{name}:{category}" for name, category in attempts),
+        (time.monotonic() - started) * 1000.0,
+    )
+    # 故意不链接原始异常：聚合错误必须只含分类，不能把上游响应体/密钥经
+    # traceback 带出去（要求原文：categories only, no secrets/raw bodies）。
+    raise LLMFailoverExhaustedError(attempts) from None
+
+
+async def _create_single(client, *, read_timeout: float, **kwargs: Any):
+    """单次调用 ``client.chat.completions.create``，带连接级 fast-fail。
 
     ``client`` 需为 openai ``AsyncOpenAI``（或其 ``with_options`` 视图）。
     返回 SDK 的 chat completion 对象；异常语义见模块 docstring。
@@ -230,3 +596,24 @@ async def create_chat_completion(client, *, read_timeout: float, **kwargs: Any):
                 await asyncio.sleep(_backoff_seconds(retries_taken))
                 continue
             raise
+
+
+async def create_chat_completion(client, *, read_timeout: float, **kwargs: Any):
+    """调用 ``client.chat.completions.create``，带连接级 fast-fail 与可选故障切换。
+
+    failover 关闭（默认）时，本函数与修前完全同路径：直接执行
+    :func:`_create_single`，不解析链、不构造备用客户端、不读写熔断器。
+    failover 开启时，主调用仍用传入的 ``client``/``kwargs``（含 ``model``）
+    并保持既有 fast-fail/有限重试语义；仅在触发类别（401/403/429/5xx/不可达/
+    建流前超时）下按链顺序切换，备用 provider 使用自己的 ``model`` 与
+    ``timeout_seconds``（缺省沿用 ``read_timeout``）。流式调用同样适用——
+    只要 ``await`` 尚在建立流对象，失败即可切换；返回流之后的中断不切换。
+    """
+    chain = _failover_chain()
+    if chain is None:
+        result = await _create_single(client, read_timeout=read_timeout, **kwargs)
+        _llm_attribution.set(
+            LLMAttribution(provider="primary", model=_safe_model_name(kwargs), failover=False)
+        )
+        return result
+    return await _create_with_failover(client, read_timeout=read_timeout, chain=chain, **kwargs)
