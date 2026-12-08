@@ -27,6 +27,7 @@ import json
 import logging
 import math
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -126,6 +127,52 @@ class TaskWaitingPlanApprovalError(ConflictError):
 
 def _lock_key(task_id: str) -> str:
     return f"agent:task:lock:{task_id}"
+
+
+# ── Runtime 围栏（批次四十八：queue 模式 worker 租约的写回围栏）──────────────
+#
+# worker 领取 run 时注册一个异步检查器（= "本 token 是否仍持有租约"）；租约
+# 一旦过期/被新 worker 接管，旧 worker 的一切迟到写（快照、终态、等待态、
+# 断流收敛）都必须被拒绝——DB 是最后事实源，不能让双跑的旧进程覆盖新进程。
+#
+# 检查在**每次写之前**执行（check-before-write）：不是原子的 fencing token，
+# 与真正持有者之间的最后毫秒竞争仍在（见批次报告边界），但正常路径上租约
+# 心跳间隔 << TTL，过期即代表持有者已被判定死亡。
+#
+# inline 模式从不注册 fence → 所有写路径行为与基线逐字节一致。
+_run_fences: dict[str, Callable[[], Awaitable[bool]]] = {}
+
+
+def set_run_fence(task_id: str, checker: Callable[[], Awaitable[bool]]) -> None:
+    _run_fences[task_id] = checker
+
+
+def clear_run_fence(
+    task_id: str, checker: Callable[[], Awaitable[bool]] | None = None
+) -> None:
+    """Remove the fence; with ``checker`` given, only if it is still the same one."""
+    current = _run_fences.get(task_id)
+    if current is None:
+        return
+    if checker is None or current is checker:
+        _run_fences.pop(task_id, None)
+
+
+async def fence_allows(task_id: str | None) -> bool:
+    """True when no fence is registered or the registered fence still owns the run.
+
+    Checker failures fail closed: a worker that cannot prove lease ownership
+    must not write.
+    """
+    if not task_id:
+        return True
+    checker = _run_fences.get(task_id)
+    if checker is None:
+        return True
+    try:
+        return bool(await checker())
+    except Exception:  # noqa: BLE001 - fencing must fail closed
+        return False
 
 
 # ── HITL：协作式取消旗（approval.py / 端点 / loop 检查点共用）────────────────
@@ -659,6 +706,38 @@ async def create_task(
         return None
 
 
+async def create_pending_task(
+    *,
+    user_id: int,
+    organization_id: int | None,
+    query: str,
+    session_id: str | None = None,
+) -> str | None:
+    """建一条 **PENDING** 任务行（queue 模式入队前；批次四十八）。
+
+    与 :func:`create_task` 的唯一区别：不把状态推进到 RUNNING——由 worker 在
+    领取时经条件更新（CAS）完成 PENDING→RUNNING。inline 模式仍走 create_task
+    （PENDING→RUNNING 同事务），行为不变。
+    """
+    try:
+        async with AsyncSessionLocal() as db:
+            task = AgentTask(
+                id=uuid.uuid4().hex[:12],
+                user_id=user_id,
+                organization_id=organization_id,
+                session_id=session_id or None,
+                query=query,
+                status=TaskStatus.PENDING,
+                expires_at=datetime.utcnow() + timedelta(days=TASK_EXPIRES_DAYS),
+            )
+            db.add(task)
+            await db.commit()
+            return task.id
+    except Exception as e:
+        logger.warning("checkpoint create_pending_task failed: %s", log_safe(e))
+        return None
+
+
 async def save_checkpoint(
     *,
     task_id: str | None,
@@ -679,6 +758,13 @@ async def save_checkpoint(
     失败返回 False（只记 warning），调用方一律不得因此中断主流程。
     """
     if not task_id:
+        return False
+    if not await fence_allows(task_id):
+        logger.warning(
+            "runtime fence: 拒绝过期 worker 的 checkpoint 写入 (task=%s, trigger=%s)",
+            log_safe(task_id),
+            log_safe(trigger),
+        )
         return False
     try:
         # C3a：build_envelope 里的配对校验（ToolPairingError）也纳入 fail-open
@@ -761,6 +847,13 @@ async def mark_terminal(
     - 终态落定后释放 resume 租约（FAILED 也释放：FAILED→RUNNING 是既有重试边）。
     """
     if not task_id:
+        return False
+    if not await fence_allows(task_id):
+        logger.warning(
+            "runtime fence: 拒绝过期 worker 的终态写入 (task=%s, to=%s)",
+            log_safe(task_id),
+            to.value,
+        )
         return False
     last_exc: Exception | None = None
     for attempt in range(2):
@@ -854,6 +947,11 @@ async def converge_disconnected(
     """
     if not task_id:
         return False
+    if not await fence_allows(task_id):
+        logger.warning(
+            "runtime fence: 拒绝过期 worker 的断流收敛 (task=%s)", log_safe(task_id)
+        )
+        return False
     try:
         async with AsyncSessionLocal() as db:
             task = await _load_task_row(db, task_id)
@@ -901,6 +999,11 @@ async def mark_waiting_approval(task_id: str | None) -> bool:
     调用方（loop 的暂停回调）据此走"审批不可用"降级，绝不悬空。
     """
     if not task_id:
+        return False
+    if not await fence_allows(task_id):
+        logger.warning(
+            "runtime fence: 拒绝过期 worker 的审批等待写入 (task=%s)", log_safe(task_id)
+        )
         return False
     try:
         async with AsyncSessionLocal() as db:
@@ -1183,6 +1286,12 @@ async def mark_waiting_plan_approval(task_id: str | None) -> bool:
     调用方（loop 的暂停点）据此走"无法持久化 → 不制造假暂停"降级。
     """
     if not task_id:
+        return False
+    if not await fence_allows(task_id):
+        logger.warning(
+            "runtime fence: 拒绝过期 worker 的计划审批等待写入 (task=%s)",
+            log_safe(task_id),
+        )
         return False
     try:
         async with AsyncSessionLocal() as db:
