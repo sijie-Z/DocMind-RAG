@@ -3,7 +3,7 @@
 import uuid
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.agent import checkpoint
 from app.agent.runtime import claim as runtime_claim
@@ -56,6 +56,45 @@ async def test_pending_claim_transitions_to_running(env):
     assert outcome.claimed is True
     assert outcome.resume is False
     assert await _status(factory, task_id) == TaskStatus.RUNNING
+
+
+async def test_competing_write_between_read_and_update_is_rejected(env, monkeypatch):
+    """The PENDING predicate in the claim UPDATE is load-bearing.
+
+    Deterministic interleaving: another actor commits a state change between our
+    read (PENDING) and our CAS UPDATE.  Mutating the claim to drop
+    ``WHERE status = PENDING`` would let the CAS overwrite the competing state
+    and report ``claimed=True`` — this test is RED under that mutation.
+    """
+    _, factory = env
+    task_id = await _make_task(factory)
+    original_load = runtime_claim._load_row
+    injected = {"done": False}
+
+    async def _load_then_compete(db, tid):
+        row = await original_load(db, tid)
+        if not injected["done"]:
+            injected["done"] = True
+            # Another actor (cancel/resume/terminal write) wins the row between
+            # our read and our conditional update.  synchronize_session=False
+            # keeps our in-memory row stale, exactly like a competing connection.
+            await db.execute(
+                update(AgentTask)
+                .where(AgentTask.id == tid)
+                .values(status=TaskStatus.CANCELLED)
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+        return row
+
+    monkeypatch.setattr(runtime_claim, "_load_row", _load_then_compete)
+    outcome = await runtime_claim.claim_for_execution(task_id, max_attempts=2)
+
+    assert outcome.claimed is False
+    assert outcome.task_state == "cancelled"
+    assert await _status(factory, task_id) == TaskStatus.CANCELLED, (
+        "a late CAS must never resurrect a task another actor just finished"
+    )
 
 
 async def test_stale_running_is_reclaimed_as_resume_with_retry_bump(env):

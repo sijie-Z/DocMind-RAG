@@ -152,6 +152,11 @@ async def test_happy_path_runs_once_and_seals_completed(env):
     assert entries[-1][1]["terminal"] == "1"
     assert entries[-1][2]["final_answer"] == "答案正文"
     assert entries[-1][2]["task_id"] == task_id
+    # Non-terminal events must actually reach the run stream (dropped-event guard).
+    event_types = [data.get("type") for _entry_id, _fields, data in entries]
+    assert "thinking" in event_types, "thinking event missing from the run stream"
+    assert "chunk" in event_types, "chunk event missing from the run stream"
+    assert event_types[-1] == "done"
     assert len(calls) == 1 and calls[0]["resume"] is None
     assert not await store.lease_owned(task_id, "w1")
     assert await store.org_slots_in_use(7) == 0

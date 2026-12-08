@@ -145,6 +145,22 @@ async def test_lease_is_nx_and_token_owned(fake_redis):
     assert not await store.lease_owned("t1", "worker-a")
 
 
+async def test_lease_exists_fails_closed_when_store_errors(monkeypatch):
+    """Reconciliation must assume "active" when the lease cannot be read.
+
+    A transient Redis error that read as "no lease" would requeue a live run and
+    cause double execution.  Mutating the failure branch to ``return False`` is
+    RED here.
+    """
+
+    class _ExplodingRedis:
+        async def exists(self, key):
+            raise RuntimeError("redis down")
+
+    monkeypatch.setattr(store, "_redis", lambda: _ExplodingRedis())
+    assert await store.lease_exists("t1") is True
+
+
 # ── Org slots ───────────────────────────────────────────────────────────────
 
 
