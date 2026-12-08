@@ -891,11 +891,11 @@ class DocumentProcessor:
             _set_error_code(IndexErrorCode.INDEX_VERIFICATION_FAILED)
             raise
 
-        # 替换成功后按组织清空 RAG 缓存，避免旧内容仍命中缓存
-        from app.rag.cache import RetrievalCache, SemanticCache
+        # 替换成功后按组织清空 RAG 缓存并 bump ACL 代次（viewer 分域键含代次，
+        # 多 worker 的旧条目也必须立即不可达）
+        from app.rag.cache import clear_all_for_org
 
-        await RetrievalCache().clear_for_org(doc.organization_id)
-        await SemanticCache().clear_for_org(doc.organization_id)
+        await clear_all_for_org(doc.organization_id)
 
     async def _mark_success(
         self, document_id: str, chunks_data: list[dict], job_id: int | None

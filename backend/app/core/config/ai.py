@@ -275,11 +275,24 @@ class AISettings(BaseSettings):
     # Elasticsearch
     ELASTICSEARCH_VERIFY_CERTS: bool = False
     ELASTICSEARCH_REPLICAS: int = 0
+    # 批次四十九：向量臂可选 kNN（HNSW）。mapping 已支持 index=true/cosine；
+    # 实测 668 chunks（240/组织）时 kNN 与 script_score 排序一致、延迟无优势
+    # （甚至受过滤选择性影响更慢），故默认关闭，待 10k+ chunks 评测后再启用。
+    # 开启后 mapping 不支持时自动回退 script_score（60s 冷却）。
+    ES_VECTOR_KNN_ENABLED: bool = False
 
     # Retrieval cache + retry
     RAG_ENABLE_CACHE: bool = True
     RAG_CACHE_TTL_SECONDS: int = 600
     RAG_CACHE_MAX_SIZE: int = 1000
+    # 批次四十九：viewer 维度精确缓存（键含 viewer ACL 指纹 + acl_generation）。
+    # 默认开启；置 False 时 viewer 请求恢复「每次重跑」的旧行为（仅应急开关）。
+    RAG_CACHE_VIEWER_SCOPED_ENABLED: bool = True
+    # 正常空结果的短负缓存 TTL（秒）。0 = 不缓存空结果（回到 issue #292 旧口径）。
+    RAG_CACHE_EMPTY_TTL_SECONDS: int = Field(default=30, ge=0)
+    # viewer ACL 指纹 memo TTL（秒）：键含组织/用户/代次，代次 bump 即失效；
+    # 仅消除热路径 DB 查询，0 = 每次重新计算（最保守）。
+    RAG_CACHE_ACL_FP_TTL_SECONDS: int = Field(default=10, ge=0)
     RAG_RETRIEVAL_MAX_RETRIES: int = 2
 
     # Semantic cache（rag/cache.py 的 SemanticCache）。issue #259：此前经

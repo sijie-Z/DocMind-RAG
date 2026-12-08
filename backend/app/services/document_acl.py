@@ -114,3 +114,86 @@ def with_acl_filter(filters: list[dict[str, Any]], blocked_ids: list[str]) -> li
     if not blocked_ids:
         return filters
     return [*filters, {"bool": {"must_not": [{"terms": {"document_id": blocked_ids}}]}}]
+
+
+async def viewer_acl_fingerprint(
+    db: AsyncSession,
+    organization_id: int,
+    viewer_user_id: int,
+    acl_generation: int,
+) -> str:
+    """计算 viewer 维度的 ACL 指纹（供 viewer-scoped 检索缓存键）。
+
+    单次查询读取：账号角色/超管标记 + 该 viewer 的 document_acl 授权摘要
+    （数量 + 最近授权时间）。可见知识库/文档集合的组织级变化由
+    ``acl_generation``（文档/授权/知识库变更时 bump）覆盖；这里再捕获角色变化
+    与绕过 API 的直接授权行变更。返回值是不可逆摘要，调用方只把它放进缓存键
+    的哈希载荷。
+    """
+    from sqlalchemy import func
+
+    from app.core.config import settings
+    from app.models.document import DocumentAcl
+    from app.models.user import User
+    from app.rag import cache as cache_module
+    from app.rag.cache import build_viewer_acl_fingerprint
+
+    # 指纹 memo：键含组织/用户/代次的不透明令牌，代次 bump 后旧键不可达；
+    # 仅用于消除热路径上的 DB 查询，绝不跨 viewer/组织共享。0 = 关闭 memo。
+    memo_ttl = int(getattr(settings, "RAG_CACHE_ACL_FP_TTL_SECONDS", 10) or 0)
+    memo_key = (
+        f"rag:acl_fp:{cache_module._org_cache_token(organization_id)}:"
+        f"{cache_module._opaque_token(f'viewer:{viewer_user_id}', 16)}:{int(acl_generation)}"
+    )
+    redis = None
+    if memo_ttl > 0:
+        try:
+            redis = cache_module._get_redis()
+            if redis is not None:
+                cached = await redis.get(memo_key)
+                if cached:
+                    return str(cached)
+        except Exception:  # noqa: BLE001 — memo 故障退化为直接查 DB
+            redis = None
+
+    grant_conditions = (
+        DocumentAcl.subject_type == "user",
+        DocumentAcl.subject_id == viewer_user_id,
+    )
+    grant_count = (
+        select(func.count()).select_from(DocumentAcl).where(*grant_conditions).scalar_subquery()
+    )
+    grant_latest = (
+        select(func.max(DocumentAcl.created_at)).where(*grant_conditions).scalar_subquery()
+    )
+    row = (
+        await db.execute(
+            select(User.role, User.is_superuser, grant_count, grant_latest).where(
+                User.id == viewer_user_id,
+                User.organization_id == organization_id,
+            )
+        )
+    ).first()
+
+    if row is None:
+        role, is_superuser, count, latest = None, False, 0, None
+    else:
+        role, is_superuser, count, latest = row
+    latest_text = (
+        latest.isoformat() if hasattr(latest, "isoformat") else (str(latest) if latest else None)
+    )
+    fingerprint = build_viewer_acl_fingerprint(
+        organization_id=organization_id,
+        viewer_user_id=viewer_user_id,
+        role=role,
+        is_superuser=bool(is_superuser),
+        acl_generation=acl_generation,
+        grant_count=int(count or 0),
+        grant_latest=latest_text,
+    )
+    if memo_ttl > 0 and redis is not None:
+        try:
+            await redis.setex(memo_key, memo_ttl, fingerprint)
+        except Exception:  # noqa: BLE001 — 写入 memo 失败不影响本次结果
+            pass
+    return fingerprint

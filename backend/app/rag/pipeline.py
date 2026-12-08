@@ -199,6 +199,21 @@ class RAGPipeline:
         except Exception:  # noqa: BLE001 — 观测不得影响检索
             logger.debug("记录召回文档数失败", exc_info=True)
 
+    async def _safe_cache_get(self, *args, **kwargs):
+        """缓存读取失败一律视为 miss：缓存是可选加速层，绝不阻断检索。"""
+        try:
+            return await self.cache.get(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("检索缓存读取失败，回退到正常检索：%s", type(exc).__name__)
+            return None
+
+    async def _safe_cache_set(self, *args, **kwargs) -> None:
+        """缓存写入失败只记日志：不得把正常检索结果变成错误响应。"""
+        try:
+            await self.cache.set(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("检索缓存写入失败（忽略）：%s", type(exc).__name__)
+
     async def _search_knowledge_base_impl(
         self,
         query: str,
@@ -257,19 +272,129 @@ class RAGPipeline:
                 RAG_RETRIEVAL_UNAVAILABLE.labels(state="failed").inc()
                 raise RetrievalUnavailableError(f"知识库索引不可用，检索已拒绝：{index_error}")
 
-            # ACL 代次：无 viewer 的组织级缓存条目在授权变更后必须退出命中。
-            # 有 viewer 时保持原有 bypass（viewer-filtered 结果不写共享缓存）。
+            # ACL 代次：授权/文档/知识库可见性变更会 bump 组织代次；代次进入
+            # 缓存键，旧条目立即不可达（批次四十九）。
             from app.rag.cache import acl_generation
 
-            acl_revision = await acl_generation(organization_id) or None
+            acl_generation_value = int(await acl_generation(organization_id) or 0)
 
-            # 文档级 ACL：viewer 可见集从 DB 解析（授权即时生效）。有 viewer 时
-            # **绕过共享缓存**——缓存按 org 分域，A 与 B 同组织会互相命中结果；
-            # 即使结果随后被 ACL 过滤，缓存命中数与 sources 仍会泄漏存在性。
+            # 请求范围快照：document_ids 会在下方被元数据/知识库解析收窄，但缓存键
+            # 必须代表「原始请求范围」，否则读键与写键不一致。
+            cache_scope_document_ids = list(document_ids) if document_ids else None
+
+            # viewer 维度缓存：键 = 查询 + 检索参数 + viewer ACL 指纹 + 组织代次。
+            # 指纹查询失败时 fail-closed（本次禁用缓存），绝不退回共享键。
+            viewer_cache_enabled = bool(
+                viewer_user_id is not None
+                and getattr(settings, "RAG_CACHE_VIEWER_SCOPED_ENABLED", True)
+            )
+            viewer_fingerprint: str | None = None
+            if viewer_cache_enabled:
+                try:
+                    from app.core.database import AsyncSessionLocal
+                    from app.services.document_acl import viewer_acl_fingerprint
+
+                    async with AsyncSessionLocal() as acl_session:
+                        viewer_fingerprint = await viewer_acl_fingerprint(
+                            acl_session,
+                            organization_id,
+                            viewer_user_id,
+                            acl_generation_value,
+                        )
+                except Exception as exc:  # noqa: BLE001 — 无法证明隔离则不用缓存
+                    logger.warning(
+                        "viewer ACL 指纹计算失败，本次禁用检索缓存：%s", type(exc).__name__
+                    )
+                    viewer_cache_enabled = False
+                    viewer_fingerprint = None
+
+            empty_cache_ttl = int(getattr(settings, "RAG_CACHE_EMPTY_TTL_SECONDS", 30) or 0)
+
+            async def _write_negative_cache() -> None:
+                """正常空结果（元数据/知识库解析为空）写短 TTL 负缓存。"""
+                if empty_cache_ttl <= 0:
+                    return
+                if viewer_user_id is not None and not viewer_cache_enabled:
+                    return
+                await self._safe_cache_set(
+                    query,
+                    organization_id,
+                    top_k,
+                    [],
+                    search_mode=search_mode,
+                    provenance_mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+                    viewer_user_id=viewer_user_id,
+                    acl_revision=acl_generation_value,
+                    acl_generation=acl_generation_value,
+                    viewer_acl_fingerprint=viewer_fingerprint,
+                    document_ids=cache_scope_document_ids,
+                    metadata_filters=metadata_filters,
+                    knowledge_base_id=knowledge_base_id,
+                    ttl_seconds=empty_cache_ttl,
+                )
+
+            # Exact cache（批次四十九：viewer/metadata/KB 范围均分域进键，不再绕过）。
+            # 必须在 ACL 扫描之前：键已含 viewer ACL 指纹 + acl_generation，命中
+            # 时无需解析 blocked_ids；未命中才进入下方 ACL/元数据/知识库解析。
+            if viewer_user_id is None or viewer_cache_enabled:
+                cached = await self._safe_cache_get(
+                    query,
+                    organization_id,
+                    top_k,
+                    search_mode=search_mode,
+                    provenance_mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+                    viewer_user_id=viewer_user_id,
+                    acl_revision=acl_generation_value,
+                    acl_generation=acl_generation_value,
+                    viewer_acl_fingerprint=viewer_fingerprint,
+                    document_ids=cache_scope_document_ids,
+                    metadata_filters=metadata_filters,
+                    knowledge_base_id=knowledge_base_id,
+                )
+                if cached is not None:
+                    # v2 cache still needs the same strict gate as a fresh result.
+                    cached = _gate_source_provenance(cached, query=query)
+                    RAG_CACHE_HITS.labels(cache_type="exact").inc()
+                    self.metrics.inc("cache_hit")
+                    self.metrics.record_event("cache_hit", 1)
+                    if cached:
+                        RAG_RETRIEVAL_HITS.inc()
+                        self.metrics.inc("retrieval_hit")
+                        self.metrics.record_event("retrieval_hit", 1)
+                    elapsed = (time.perf_counter() - start) * 1000
+                    RAG_RETRIEVAL_LATENCY.observe(time.perf_counter() - start)
+                    self.metrics.inc("latency_count")
+                    self.metrics.record_event("latency", elapsed)
+                    if debug and debug_info is not None:
+                        debug_info["cache_hit"] = True
+                        debug_info["cache_type"] = "exact"
+                        # issue #195：键摘要（不含明文 query），便于排查「是不是缓存导致的」。
+                        debug_info["cache"] = {
+                            "cache_type": "exact",
+                            "hit": True,
+                            **self.cache.describe_key(
+                                query,
+                                organization_id,
+                                top_k,
+                                search_mode,
+                                provenance_mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+                                viewer_user_id=viewer_user_id,
+                                acl_revision=acl_generation_value,
+                                acl_generation=acl_generation_value,
+                                viewer_acl_fingerprint=viewer_fingerprint,
+                                document_ids=cache_scope_document_ids,
+                                metadata_filters=metadata_filters,
+                                knowledge_base_id=knowledge_base_id,
+                            ),
+                        }
+                    return cached, debug_info
+                RAG_CACHE_MISSES.inc()
+
+            # 文档级 ACL：仅在精确缓存未命中后解析（缓存键已含 viewer ACL 指纹 +
+            # acl_generation，命中路径无需 DB 扫描）。未命中时解析的 blocked_ids
+            # 只用于本次检索；结果写回 viewer 分域键，绝不进入共享键。
             blocked_ids: list[str] = []
             acl_enabled = viewer_user_id is not None
-            # 知识库范围是文档范围的另一种形态：键里没有 kb id，必须和
-            # document_ids / ACL 一样跳过共享缓存的读与写。
             kb_scoped = bool(knowledge_base_id)
             if acl_enabled or metadata_filters or knowledge_base_id:
                 from app.core.database import AsyncSessionLocal
@@ -298,6 +423,7 @@ class RAGPipeline:
                             # 标签命中为空：返回空结果，绝不退回「不限定」全库检索。
                             if debug and debug_info is not None:
                                 debug_info["metadata_filter"] = {"matched_document_ids": []}
+                            await _write_negative_cache()
                             return [], debug_info
                         document_ids = narrowed
                     if knowledge_base_id:
@@ -312,6 +438,7 @@ class RAGPipeline:
                                     "knowledge_base_id": knowledge_base_id,
                                     "matched_document_ids": [],
                                 }
+                            await _write_negative_cache()
                             return [], debug_info
                         document_ids = narrowed
                         if debug and debug_info is not None:
@@ -326,53 +453,6 @@ class RAGPipeline:
                 self.semantic_cache = SemanticCache.for_retrieval(
                     settings.RAG_SOURCE_PROVENANCE_MODE
                 )
-
-            # Exact cache (skip for document-scoped / KB-scoped / ACL-scoped queries)
-            if not document_ids and not acl_enabled and not kb_scoped:
-                cached = await self.cache.get(
-                    query,
-                    organization_id,
-                    top_k,
-                    search_mode=search_mode,
-                    provenance_mode=settings.RAG_SOURCE_PROVENANCE_MODE,
-                    viewer_user_id=viewer_user_id,
-                    acl_revision=acl_revision,
-                )
-                if cached is not None:
-                    # v2 cache still needs the same strict gate as a fresh result.
-                    cached = _gate_source_provenance(cached, query=query)
-                    RAG_CACHE_HITS.labels(cache_type="exact").inc()
-                    self.metrics.inc("cache_hit")
-                    self.metrics.record_event("cache_hit", 1)
-                    if cached:
-                        RAG_RETRIEVAL_HITS.inc()
-                        self.metrics.inc("retrieval_hit")
-                        self.metrics.record_event("retrieval_hit", 1)
-                    else:
-                        RAG_CACHE_MISSES.inc()
-                    elapsed = (time.perf_counter() - start) * 1000
-                    RAG_RETRIEVAL_LATENCY.observe(time.perf_counter() - start)
-                    self.metrics.inc("latency_count")
-                    self.metrics.record_event("latency", elapsed)
-                    if debug and debug_info is not None:
-                        debug_info["cache_hit"] = True
-                        debug_info["cache_type"] = "exact"
-                        # issue #195：键摘要（不含明文 query），便于排查「是不是缓存导致的」。
-                        debug_info["cache"] = {
-                            "cache_type": "exact",
-                            "hit": True,
-                            **self.cache.describe_key(
-                                query,
-                                organization_id,
-                                top_k,
-                                search_mode,
-                                provenance_mode=settings.RAG_SOURCE_PROVENANCE_MODE,
-                                viewer_user_id=viewer_user_id,
-                                acl_revision=acl_revision,
-                            ),
-                        }
-                    return cached, debug_info
-                RAG_CACHE_MISSES.inc()
 
             # Semantic cache
             # issue #225 决策 7A：显式 search_mode 请求跳过语义缓存（读与写）——
@@ -417,7 +497,7 @@ class RAGPipeline:
                         query=query,
                         hit_info=sem_meta,
                         viewer_user_id=viewer_user_id,
-                        acl_revision=acl_revision,
+                        acl_revision=acl_generation_value,
                     )
                     if sem_cached:
                         cached_sources = _gate_source_provenance(
@@ -434,7 +514,7 @@ class RAGPipeline:
                         self.metrics.inc("latency_count")
                         self.metrics.record_event("latency", elapsed)
                         if not document_ids and cached_sources:
-                            await self.cache.set(
+                            await self._safe_cache_set(
                                 query,
                                 organization_id,
                                 top_k,
@@ -442,7 +522,12 @@ class RAGPipeline:
                                 search_mode=search_mode,
                                 provenance_mode=settings.RAG_SOURCE_PROVENANCE_MODE,
                                 viewer_user_id=viewer_user_id,
-                                acl_revision=acl_revision,
+                                acl_revision=acl_generation_value,
+                                acl_generation=acl_generation_value,
+                                viewer_acl_fingerprint=viewer_fingerprint,
+                                document_ids=cache_scope_document_ids,
+                                metadata_filters=metadata_filters,
+                                knowledge_base_id=knowledge_base_id,
                             )
                         if debug and debug_info is not None:
                             debug_info["cache_hit"] = True
@@ -729,21 +814,20 @@ class RAGPipeline:
                     "legacy_excluded": before_provenance_gate - len(result),
                 }
 
-            # 缓存写入门控（issue #292）：只有「全臂正常 + 有结果」才可写入。
+            # 缓存写入门控（issue #292 + 批次四十九）：
             # - 故障/降级：不写 —— 毒化路径必须断；
-            # - 正常空结果：不写 —— 负缓存把「一次未命中」放大成 TTL 窗口内的持续
-            #   假无结果（如索引/分析器瞬时状态），而重算成本远小于毒化成本。
+            # - 正常空结果：写短 TTL 负缓存（默认 30s；RAG_CACHE_EMPTY_TTL_SECONDS=0
+            #   可关闭）——一次未命中不会被放大成全局 TTL 窗口的假无结果；
+            # - viewer 请求：写入 viewer 分域键（指纹 + acl_generation），绝不跨 viewer。
             # issue #189：重排降级（原始顺序）同样不得冻结进缓存——后续同查询
             # 命中会短路 rerank，且 debug 只剩 cache_hit，降级状态不可见。
             rerank_degraded = bool(
                 rerank_info is not None and rerank_info.get("status") == "degraded"
             )
             cache_safe = not failures and not degraded_reasons and not rerank_degraded
-            # 文档级 ACL：带 viewer 的结果绝不写组织级共享缓存——否则 A 的
-            # 私有文档结果会被 B 的无 viewer 请求命中（读侧已跳过，写侧必须对称）
-            if not document_ids and not acl_enabled and not kb_scoped and result and cache_safe:
-                # issue #225 决策 7A：精确缓存键带模式段（None=自动路由，键与修前逐字节相同）。
-                await self.cache.set(
+            cache_write_enabled = viewer_user_id is None or viewer_cache_enabled
+            if cache_write_enabled and cache_safe and (result or empty_cache_ttl > 0):
+                await self._safe_cache_set(
                     query,
                     organization_id,
                     top_k,
@@ -751,7 +835,13 @@ class RAGPipeline:
                     search_mode=search_mode,
                     provenance_mode=settings.RAG_SOURCE_PROVENANCE_MODE,
                     viewer_user_id=viewer_user_id,
-                    acl_revision=acl_revision,
+                    acl_revision=acl_generation_value,
+                    acl_generation=acl_generation_value,
+                    viewer_acl_fingerprint=viewer_fingerprint,
+                    document_ids=cache_scope_document_ids,
+                    metadata_filters=metadata_filters,
+                    knowledge_base_id=knowledge_base_id,
+                    ttl_seconds=None if result else empty_cache_ttl,
                 )
             # 语义缓存写入与读侧同一原则：显式模式一律不写（`not search_mode` 守卫）。
             # 缺它时 vector/hybrid 臂回传的非空 qv 会经上面回填的 query_vector 让本
@@ -784,7 +874,7 @@ class RAGPipeline:
                     result,
                     organization_id=organization_id,
                     viewer_user_id=viewer_user_id,
-                    acl_revision=acl_revision,
+                    acl_revision=acl_generation_value,
                 )
 
             if result:

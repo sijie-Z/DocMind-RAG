@@ -437,20 +437,20 @@ class TestChainWiring:
 class TestModeScopedCache:
     """覆盖仅作用于该请求：缓存按模式分域（不借位、不污染）。"""
 
-    def test_exact_key_auto_is_v3_compat_and_forced_is_scoped(self):
+    def test_exact_key_auto_is_opaque_and_forced_is_scoped(self):
         from app.rag.cache import RetrievalCache
 
         cache = RetrievalCache()
-        # R2：自动/显式模式统一带 schema 与 provenance mode；v1/v2 不再读取。
-        assert cache._key("Q", 2, 10) == "org=2|topk=10|prov=v3|prov_mode=compat|q=q"
-        assert cache._key("Q", 2, 10, None) == "org=2|topk=10|prov=v3|prov_mode=compat|q=q"
+        # 批次四十九：键为不透明哈希（含 schema + provenance mode + 模式分域），
+        # 不含明文查询/组织 id；v1/v2/v3 旧键不再读取。
+        auto = cache._key("Q", 2, 10)
+        assert auto.startswith("rag:cache:v4:")
+        assert "q=q" not in auto and "org=2" not in auto
+        assert auto == cache._key("Q", 2, 10, None)
         # 显式模式分域且互不相同
-        assert cache._key("Q", 2, 10, "vector") == (
-            "org=2|topk=10|mode=vector|prov=v3|prov_mode=compat|q=q"
-        )
-        keys = {cache._key("Q", 2, 10, m) for m in ("vector", "keyword", "hybrid")} | {
-            cache._key("Q", 2, 10)
-        }
+        vector = cache._key("Q", 2, 10, "vector")
+        assert vector != auto
+        keys = {cache._key("Q", 2, 10, m) for m in ("vector", "keyword", "hybrid")} | {auto}
         assert len(keys) == 4, "自动路由与三种显式模式的缓存键必须两两不同"
 
     @pytest.mark.asyncio

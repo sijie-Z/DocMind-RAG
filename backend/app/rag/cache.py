@@ -87,9 +87,74 @@ def _viewer_segment(
     return ":".join(segments)
 
 
+# ── 批次四十九：viewer 维度精确缓存键 ─────────────────────────────────
+#
+# 缓存键 = SHA-256(规范化 query + 检索参数 + viewer ACL 指纹 + 组织 acl_generation)，
+# Redis key 里只有组织令牌与整键摘要，不出现原始用户 id / 文档 id / 知识库 id /
+# 查询明文。跨 viewer / 跨组织隔离由指纹与组织令牌共同保证；ACL/文档/知识库
+# 可见性变化通过 acl_generation（Redis INCR）使旧键立即不可达。
+_CACHE_KEY_DOMAIN = "docmind.rag.cache.exact.v4"
+_ORG_TOKEN_DOMAIN = "docmind.rag.cache.org-token.v1"
+_CACHE_KEY_PREFIX = "rag:cache:v4"
+
+
+def _opaque_token(text: str, length: int = 20) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:length]
+
+
+def _org_cache_token(organization_id: int) -> str:
+    """组织令牌（不可逆），用于 key 前缀与按组织清理；不含明文组织 id。"""
+    return _opaque_token(f"{_ORG_TOKEN_DOMAIN}:{int(organization_id)}", 16)
+
+
+def _canonical_query(query: str) -> str:
+    """规范化查询：NFKC + 小写 + 连续空白折叠（不改变语义，只收敛键）。"""
+    return " ".join(_normalize_query_text(query).split())
+
+
+def _canonical_filters(metadata_filters: dict[str, list[str]] | None) -> dict[str, list[str]]:
+    if not metadata_filters:
+        return {}
+    return {
+        str(key): sorted(str(value) for value in (values or []))
+        for key, values in sorted(metadata_filters.items(), key=lambda item: str(item[0]))
+    }
+
+
+def build_viewer_acl_fingerprint(
+    *,
+    organization_id: int,
+    viewer_user_id: int,
+    role: str | None,
+    is_superuser: bool,
+    acl_generation: int,
+    grant_count: int | None,
+    grant_latest: str | None,
+) -> str:
+    """把 viewer 的授权上下文收敛为不可逆指纹（供缓存键使用）。
+
+    可见知识库/文档集合的组织级变化由 ``acl_generation`` 覆盖（文档/授权/知识库
+    变更时 bump）；此处再带上角色、超管标记与该 viewer 的授权行摘要（数量 +
+    最近授权时间），用于捕获绕过 API 的直接授权变更。
+    """
+    payload = {
+        "domain": "docmind.rag.cache.viewer-acl.v1",
+        "org": int(organization_id),
+        "viewer": int(viewer_user_id),
+        "role": role,
+        "is_superuser": bool(is_superuser),
+        "acl_generation": int(acl_generation),
+        "grant_count": int(grant_count or 0),
+        "grant_latest": grant_latest,
+    }
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return _opaque_token(canonical, 40)
+
+
 # ACL 变更代次：无 viewer 的组织级缓存条目必须靠显式失效/代次升级退出命中。
 # 代次存 Redis（多 worker 共享）；无 Redis 时 clear_for_org 清理本进程缓存。
-_ACL_GENERATION_KEY_PREFIX = "rag:acl:generation:"
+# 键名按批次四十九任务书：rag:acl_gen:{org_id}。
+_ACL_GENERATION_KEY_PREFIX = "rag:acl_gen:"
 _ACL_GENERATION_LOCK = threading.Lock()
 _ACL_GENERATION_LOCAL: dict[int, int] = {}
 
@@ -449,17 +514,44 @@ class RetrievalCache:
         provenance_mode: str | None = None,
         viewer_user_id: int | None = None,
         acl_revision: str | int | None = None,
+        acl_generation: int | None = None,
+        viewer_acl_fingerprint: str | None = None,
+        document_ids: list[str] | None = None,
+        metadata_filters: dict[str, list[str]] | None = None,
+        knowledge_base_id: str | None = None,
     ) -> str:
-        # issue #225：search_mode 分域；R2 再以 schema + provenance mode 隔离
-        # compat 全集与 strict 子集。旧 v1/v2 key 不读，org 清理前缀不变。
-        mode_seg = f"|mode={search_mode}" if search_mode else ""
+        """构造不透明缓存键（批次四十九）：不含明文用户/文档/知识库 id 或查询。
+
+        组件：规范化查询、top_k、显式检索模式、provenance schema/mode、
+        文档范围/元数据过滤/知识库、viewer ACL 指纹、组织 acl_generation。
+        组织令牌只用于前缀清理，本身也是组织 id 的单向哈希。
+        """
         evidence_mode = normalize_mode(provenance_mode)
-        viewer_seg = _viewer_segment(viewer_user_id, acl_revision)
-        acl_seg = f"|acl={viewer_seg}" if viewer_seg else ""
-        return (
-            f"org={organization_id}|topk={top_k}{mode_seg}"
-            f"|prov={CACHE_SCHEMA_VERSION}|prov_mode={evidence_mode}{acl_seg}|q={query.strip().lower()}"
+        viewer_seg = viewer_acl_fingerprint
+        if viewer_seg is None:
+            # 兼容未传指纹的调用形态：viewer/ACL 段仍进入哈希载荷（键面不可见），
+            # 保证「传了 viewer 就绝不与其它 viewer 共享」。无 viewer 时只保留
+            # acl_revision 段，与历史无 viewer 缓存的隔离语义一致。
+            viewer_seg = _viewer_segment(viewer_user_id, acl_revision) or None
+        payload = {
+            "domain": _CACHE_KEY_DOMAIN,
+            "org": int(organization_id),
+            "query": _canonical_query(query),
+            "top_k": int(top_k),
+            "search_mode": search_mode or None,
+            "provenance": CACHE_SCHEMA_VERSION,
+            "provenance_mode": evidence_mode,
+            "document_ids": sorted(str(doc_id) for doc_id in (document_ids or []) if doc_id),
+            "metadata_filters": _canonical_filters(metadata_filters),
+            "knowledge_base_id": str(knowledge_base_id) if knowledge_base_id else None,
+            "viewer": viewer_seg,
+            "acl_generation": int(acl_generation) if acl_generation is not None else None,
+        }
+        digest = _opaque_token(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
+            40,
         )
+        return f"{_CACHE_KEY_PREFIX}:{_org_cache_token(organization_id)}:{digest}"
 
     def describe_key(
         self,
@@ -471,8 +563,13 @@ class RetrievalCache:
         provenance_mode: str | None = None,
         viewer_user_id: int | None = None,
         acl_revision: str | int | None = None,
+        acl_generation: int | None = None,
+        viewer_acl_fingerprint: str | None = None,
+        document_ids: list[str] | None = None,
+        metadata_filters: dict[str, list[str]] | None = None,
+        knowledge_base_id: str | None = None,
     ) -> dict[str, Any]:
-        """issue #195：debug 用的键摘要（含分域信息，不含明文查询）。"""
+        """issue #195：debug 用的键摘要（含分域信息，不含明文查询/身份）。"""
         return {
             "key_digest": _key_digest(
                 self._key(
@@ -483,11 +580,17 @@ class RetrievalCache:
                     provenance_mode=provenance_mode,
                     viewer_user_id=viewer_user_id,
                     acl_revision=acl_revision,
+                    acl_generation=acl_generation,
+                    viewer_acl_fingerprint=viewer_acl_fingerprint,
+                    document_ids=document_ids,
+                    metadata_filters=metadata_filters,
+                    knowledge_base_id=knowledge_base_id,
                 )
             ),
             "organization_id": organization_id,
             "top_k": top_k,
             "search_mode": search_mode,
+            "viewer_scoped": viewer_user_id is not None or viewer_acl_fingerprint is not None,
         }
 
     async def get(
@@ -500,6 +603,11 @@ class RetrievalCache:
         provenance_mode: str | None = None,
         viewer_user_id: int | None = None,
         acl_revision: str | int | None = None,
+        acl_generation: int | None = None,
+        viewer_acl_fingerprint: str | None = None,
+        document_ids: list[str] | None = None,
+        metadata_filters: dict[str, list[str]] | None = None,
+        knowledge_base_id: str | None = None,
     ) -> list[dict[str, Any]] | None:
         if not settings.RAG_ENABLE_CACHE:
             return None
@@ -511,12 +619,17 @@ class RetrievalCache:
             provenance_mode=provenance_mode,
             viewer_user_id=viewer_user_id,
             acl_revision=acl_revision,
+            acl_generation=acl_generation,
+            viewer_acl_fingerprint=viewer_acl_fingerprint,
+            document_ids=document_ids,
+            metadata_filters=metadata_filters,
+            knowledge_base_id=knowledge_base_id,
         )
         # Try Redis first
         try:
             rc = _get_redis()
             if rc is not None:
-                raw = await rc.get(f"rag:cache:{key}")
+                raw = await rc.get(key)
                 if raw:
                     return json.loads(raw)
         except Exception:
@@ -525,7 +638,8 @@ class RetrievalCache:
         row = self._memory.get(key)
         if not row:
             return None
-        ttl = max(1, int(settings.RAG_CACHE_TTL_SECONDS or 120))
+        # 每条目自带 TTL（空结果使用短 TTL）；旧条目无 ttl 字段时回落全局值。
+        ttl = max(1, int(row.get("ttl") or settings.RAG_CACHE_TTL_SECONDS or 120))
         if time.time() - row["ts"] > ttl:
             self._memory.pop(key)
             return None
@@ -542,6 +656,12 @@ class RetrievalCache:
         provenance_mode: str | None = None,
         viewer_user_id: int | None = None,
         acl_revision: str | int | None = None,
+        acl_generation: int | None = None,
+        viewer_acl_fingerprint: str | None = None,
+        document_ids: list[str] | None = None,
+        metadata_filters: dict[str, list[str]] | None = None,
+        knowledge_base_id: str | None = None,
+        ttl_seconds: int | None = None,
     ) -> None:
         if not settings.RAG_ENABLE_CACHE:
             return
@@ -553,31 +673,49 @@ class RetrievalCache:
             provenance_mode=provenance_mode,
             viewer_user_id=viewer_user_id,
             acl_revision=acl_revision,
+            acl_generation=acl_generation,
+            viewer_acl_fingerprint=viewer_acl_fingerprint,
+            document_ids=document_ids,
+            metadata_filters=metadata_filters,
+            knowledge_base_id=knowledge_base_id,
+        )
+        ttl = max(
+            1,
+            int(
+                ttl_seconds if ttl_seconds is not None else (settings.RAG_CACHE_TTL_SECONDS or 120)
+            ),
         )
         # Try Redis
         try:
             rc = _get_redis()
             if rc is not None:
-                ttl = max(1, int(settings.RAG_CACHE_TTL_SECONDS or 120))
-                await rc.setex(f"rag:cache:{key}", ttl, json.dumps(value, ensure_ascii=False))
+                await rc.setex(key, ttl, json.dumps(value, ensure_ascii=False))
                 return
         except Exception:
             pass
         # Fallback to memory (bounded LRU)
-        self._memory.set(key, {"ts": time.time(), "value": value})
+        self._memory.set(key, {"ts": time.time(), "ttl": ttl, "value": value})
 
     async def clear_for_org(self, organization_id: int) -> None:
-        """Invalidate all exact-match cache entries for an organization."""
-        # ACL 变更必须同时让进程内（含多 worker 共享）缓存失效：检索缓存的
-        # key 在无 viewer 时保持历史字节格式，不能只靠 key 维度发现撤权。
+        """Invalidate all exact-match cache entries for an organization.
+
+        v4 键包含组织令牌（哈希）与 acl_generation；代次 bump 后旧键已不可达，
+        这里额外按前缀清理内存/Redis 仅是存储卫生。旧 v1/v3 明文前缀同样清理，
+        避免升级窗口内遗留条目。
+        """
+        token = _org_cache_token(organization_id)
+        self._memory.clear_matching(f"{_CACHE_KEY_PREFIX}:{token}:")
         self._memory.clear_matching(f"org={organization_id}|")
         # Redis 中按 SCAN 匹配删除（无 Redis 时静默跳过）
         try:
             rc = _get_redis()
             if rc is not None:
-                pattern = f"rag:cache:org={organization_id}|*"
-                async for key in rc.scan_iter(match=pattern, count=100):
-                    await rc.delete(key)
+                for pattern in (
+                    f"{_CACHE_KEY_PREFIX}:{token}:*",
+                    f"rag:cache:org={organization_id}|*",
+                ):
+                    async for key in rc.scan_iter(match=pattern, count=100):
+                        await rc.delete(key)
         except Exception:
             pass
 

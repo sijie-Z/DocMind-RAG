@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime
 
@@ -17,6 +18,8 @@ from app.exceptions import AppError, NotFoundError, ValidationError
 from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 from app.models.public_kb import DocumentPublication, KbPublication
+
+logger = logging.getLogger(__name__)
 
 MAX_PAGE_SIZE = 100
 MAX_NAME_LENGTH = 200
@@ -185,6 +188,14 @@ class KnowledgeBaseService:
             )
             await db.delete(kb)
             await db.commit()
+            # 批次四十九：知识库删除会解除文档归属（可见范围变化），推进组织
+            # ACL 代次，使按知识库范围缓存的旧结果立即不可达。
+            try:
+                from app.rag.cache import clear_all_for_org
+
+                await clear_all_for_org(organization_id)
+            except Exception:
+                logger.warning("知识库删除后推进 ACL 代次失败", exc_info=True)
         except AppError:
             await db.rollback()
             raise

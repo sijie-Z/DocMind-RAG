@@ -333,17 +333,21 @@ class TestDegradedArmSemantics:
 # ══════════════════════════════════════════════════════════════════════════
 class TestNormalEmptyAndHitRegression:
     @pytest.mark.asyncio
-    async def test_normal_empty_returns_empty_without_exception_and_no_negative_cache(
-        self, monkeypatch
-    ):
-        """全臂正常、确实无命中：仍是正常空结果（不抛异常），但不写负缓存。
+    async def test_normal_empty_returns_empty_and_caches_with_short_ttl(self, monkeypatch):
+        """全臂正常、确实无命中：正常空结果（不抛异常），写短 TTL 负缓存。
 
-        决策（issue #292）：空结果不写缓存。负缓存把「一次未命中」放大成
-        TTL 窗口（600s）内的持续假无结果，而重算成本远小于毒化成本。
+        批次四十九决策：正常空结果默认缓存 ``RAG_CACHE_EMPTY_TTL_SECONDS``（30s），
+        只覆盖「瞬时未命中」而不像全局 600s TTL 那样把一次抖动放大成长期假无结果；
+        置 0 可完全关闭负缓存（issue #292 旧口径）。
 
-        变异验证：恢复 `cache.set(...)` 无条件调用 → 第三个断言红。
+        变异验证：故障/降级路径写缓存 → 本文件其余用例红；删除负缓存写入 → 本用例红。
         """
         monkeypatch.setattr("app.rag.cache._get_redis", lambda: None)
+
+        async def _generation(_org):
+            return 0
+
+        monkeypatch.setattr("app.rag.cache.acl_generation", _generation)
         q = f"issue292-正常空-{uuid.uuid4().hex}"
 
         pipeline = RAGPipeline()
@@ -354,7 +358,26 @@ class TestNormalEmptyAndHitRegression:
         results, _ = await pipeline.search_knowledge_base(q, 1, top_k=5)
 
         assert results == [], "正常空结果语义不变（不抛异常）"
-        assert await pipeline.cache.get(q, 1, 5) is None, "空结果不得写负缓存"
+        assert await pipeline.cache.get(q, 1, 5, acl_generation=0) == [], (
+            "正常空结果必须写入短 TTL 负缓存"
+        )
+
+    @pytest.mark.asyncio
+    async def test_empty_ttl_zero_keeps_legacy_no_negative_cache(self, monkeypatch):
+        """RAG_CACHE_EMPTY_TTL_SECONDS=0 时恢复 issue #292 的「空结果不缓存」口径。"""
+        monkeypatch.setattr("app.rag.cache._get_redis", lambda: None)
+        monkeypatch.setattr("app.rag.cache.settings.RAG_CACHE_EMPTY_TTL_SECONDS", 0)
+        q = f"issue292-空不缓存-{uuid.uuid4().hex}"
+
+        pipeline = RAGPipeline()
+        pipeline.retriever = MagicMock()
+        pipeline.retriever.get_embedding = AsyncMock(return_value=[])
+        pipeline.retriever.retrieve = AsyncMock(return_value=([], [], None, []))
+
+        results, _ = await pipeline.search_knowledge_base(q, 1, top_k=5)
+
+        assert results == []
+        assert await pipeline.cache.get(q, 1, 5) is None, "TTL=0 时不得写负缓存"
 
     @pytest.mark.asyncio
     async def test_normal_hit_is_cached_and_served_from_cache_next_time(self, monkeypatch):

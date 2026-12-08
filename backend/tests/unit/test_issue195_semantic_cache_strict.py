@@ -571,7 +571,9 @@ class TestPipelineDebug:
         _fake_redis(monkeypatch)
         q = f"pipeline精确命中探针-{uuid.uuid4().hex}"
         p = _make_pipeline(monkeypatch, _VEC_A)
-        await p.cache.set(q, 1, 5, [{"chunk_id": "exact_cached"}])
+        # 批次四十九：key 含组织 acl_generation；预置条目必须与 pipeline 读取
+        # 时的代次一致（fake Redis 无代次键 → 0）。
+        await p.cache.set(q, 1, 5, [{"chunk_id": "exact_cached"}], acl_generation=0)
 
         results, debug_info = await p.search_knowledge_base(q, 1, top_k=5, debug=True)
 
@@ -1165,10 +1167,11 @@ class TestCacheAclIsolation:
         ]
 
     @pytest.mark.asyncio
-    async def test_no_viewer_legacy_key_unchanged(self):
-        """无 viewer 的精确缓存 key 必须与历史字节格式一致。"""
+    async def test_no_viewer_key_is_opaque_and_normalized(self):
+        """批次四十九：无 viewer 的精确缓存键也改为不透明哈希（不再含明文）。"""
         from app.rag.cache import RetrievalCache
 
-        assert RetrievalCache()._key("MiXed Query", 7, 5) == (
-            "org=7|topk=5|prov=v3|prov_mode=compat|q=mixed query"
-        )
+        key = RetrievalCache()._key("MiXed Query", 7, 5)
+        assert key.startswith("rag:cache:v4:")
+        assert "mixed query" not in key and "org=7" not in key
+        assert key == RetrievalCache()._key("mixed query", 7, 5)

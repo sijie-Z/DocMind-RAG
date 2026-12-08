@@ -653,11 +653,10 @@ async def rebuild_document_knowledge(
             # 进程在任务完成前退出时由启动对账回收。
             schedule_local = True
 
-        # 重建时按组织清空 RAG 缓存，避免旧内容仍命中缓存
-        from app.rag.cache import RetrievalCache, SemanticCache
+        # 重建时按组织清空 RAG 缓存并 bump ACL 代次（viewer 分域键含代次）
+        from app.rag.cache import clear_all_for_org
 
-        await RetrievalCache().clear_for_org(doc.organization_id)
-        await SemanticCache().clear_for_org(doc.organization_id)
+        await clear_all_for_org(doc.organization_id)
 
         if schedule_local:
             try:

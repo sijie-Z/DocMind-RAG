@@ -542,11 +542,11 @@ class KnowledgeService:
                             log_safe(file_path),
                         )
 
-                # 删除文档后按组织清空 RAG 缓存，避免旧缓存仍被命中
-                from app.rag.cache import RetrievalCache, SemanticCache
+                # 删除文档后按组织清空 RAG 缓存并 bump ACL 代次（批次四十九：
+                # viewer 分域键含代次，旧条目必须立即不可达）
+                from app.rag.cache import clear_all_for_org
 
-                await RetrievalCache().clear_for_org(doc.organization_id)
-                await SemanticCache().clear_for_org(doc.organization_id)
+                await clear_all_for_org(doc.organization_id)
                 return DeleteOutcome(success=True, file_cleanup_pending=file_cleanup_pending)
         except AppError:
             raise
