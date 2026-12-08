@@ -30,6 +30,7 @@ from typing import Any
 
 from app.agent.runtime import keys
 from app.core.config import settings
+from app.core.log_safety import log_safe
 from app.core.redis import redis_client
 
 logger = logging.getLogger(__name__)
@@ -210,7 +211,9 @@ async def is_queue_owned(task_id: str) -> bool:
     try:
         return (await _redis().get(keys.owner_key(task_id))) == OWNER_MARKER_VALUE
     except Exception as exc:  # noqa: BLE001 - cannot verify ⇒ never claim
-        logger.warning("队列所有权读取失败，按非队列任务处理（task=%s）: %s", task_id, exc)
+        logger.warning(
+            "队列所有权读取失败，按非队列任务处理（task=%s）: %s", log_safe(task_id), log_safe(exc)
+        )
         return False
 
 
@@ -219,7 +222,7 @@ async def revoke_queue_ownership(task_id: str) -> None:
     try:
         await _redis().delete(keys.owner_key(task_id), keys.config_key(task_id))
     except Exception as exc:  # noqa: BLE001 - TTL is the backstop
-        logger.debug("撤销队列所有权失败（task=%s）: %s", task_id, exc)
+        logger.debug("撤销队列所有权失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
 
 
 async def config_exists(task_id: str) -> bool:
@@ -407,7 +410,7 @@ async def publish_event(
                 int(_s("AGENT_RUNTIME_EVENT_TTL_SECONDS", 86400)),
             )
         except Exception as exc:  # noqa: BLE001 - event is already durable
-            logger.warning("事件流 TTL 设置失败（task=%s）: %s", task_id, exc)
+            logger.warning("事件流 TTL 设置失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
     except Exception as exc:  # noqa: BLE001
         raise RuntimeUnavailable(f"事件写入失败: {exc}") from exc
     return str(entry_id)
