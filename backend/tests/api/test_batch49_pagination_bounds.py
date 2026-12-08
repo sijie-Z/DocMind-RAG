@@ -34,6 +34,14 @@ INVALID_PAGINATION = [
     ("/api/v1/workflows/executions", {"skip": -1}),
     ("/api/v1/workflows/executions", {"limit": 0}),
     ("/api/v1/workflows/executions", {"limit": 101}),
+    ("/api/v1/workflows/", {"skip": -1}),
+    ("/api/v1/workflows/", {"limit": 0}),
+    ("/api/v1/workflows/", {"limit": 101}),
+    ("/api/v1/knowledge/", {"page": 0}),
+    ("/api/v1/knowledge/", {"page_size": 0}),
+    ("/api/v1/knowledge/", {"page_size": 101}),
+    ("/api/v1/knowledge/jobs", {"page": 0}),
+    ("/api/v1/knowledge/jobs", {"page_size": 101}),
     ("/api/v1/prompts/", {"skip": -1}),
 ]
 

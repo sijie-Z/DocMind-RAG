@@ -173,8 +173,8 @@ _background_tasks: set[asyncio.Task] = set()
     ],
 )
 async def list_knowledge_bases(
-    page: int = 1,
-    page_size: int = 10,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
     search: str | None = None,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -773,8 +773,8 @@ async def rebuild_document_knowledge(
 )
 async def list_knowledge_jobs(
     status: str | None = None,
-    page: int = 1,
-    page_size: int = 20,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
