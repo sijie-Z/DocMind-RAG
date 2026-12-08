@@ -26,6 +26,10 @@ VALID_PROFILES: tuple[str, ...] = ("web", "worker", "headless", "sdk", "acp")
 VALID_BUNDLES: tuple[str, ...] = ("core", "rag", "agent", "observability")
 
 _SECRET_SUFFIXES: tuple[str, ...] = ("_KEY", "_SECRET", "_PASSWORD", "_TOKEN")
+# 键名不以 secret 后缀结尾、但值内嵌密钥的字段（批次四十七：failover 链的
+# 每个 provider 都带 api_key）。YAML/patch 层只允许 ${...} 占位符；真实密钥
+# 必须走环境变量/.env（环境层不经过本校验）。
+_JSON_SECRET_FIELDS: frozenset[str] = frozenset({"LLM_FAILOVER_CHAIN"})
 _SECRET_PLACEHOLDER_PREFIX = "${"
 
 
@@ -39,8 +43,8 @@ class ConfigError(Exception):
 
 
 def is_secret_field(name: str) -> bool:
-    """字段名是否属于 secret 类别（``*_KEY/*_SECRET/*_PASSWORD/*_TOKEN``）。"""
-    return name.endswith(_SECRET_SUFFIXES)
+    """字段名是否属于 secret 类别（``*_KEY/*_SECRET/*_PASSWORD/*_TOKEN`` 或内嵌密钥字段）。"""
+    return name.endswith(_SECRET_SUFFIXES) or name in _JSON_SECRET_FIELDS
 
 
 def is_plaintext_secret(value: Any) -> bool:

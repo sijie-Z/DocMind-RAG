@@ -46,6 +46,10 @@ CONFIG_DIR = BACKEND_DIR / "config"
 
 _SECRET_SUFFIXES = ("_KEY", "_SECRET", "_PASSWORD", "_TOKEN")
 _URL_SECRET_FIELDS = ("DATABASE_URL", "REDIS_URL")
+# 值本身是 JSON 且内嵌密钥的字段：整体打码（键名不以 secret 后缀结尾，
+# 不能依赖上面的后缀规则）。批次四十七：LLM_FAILOVER_CHAIN 的每个 provider
+# 都带 api_key，--dump-config / config_hash 绝不能输出原文。
+_JSON_SECRET_FIELDS = ("LLM_FAILOVER_CHAIN",)
 _URL_PASSWORD_RE = re.compile(r"(://[^:/@\s]+:)([^@/\s]+)(@)")
 
 _settings: Settings | None = None
@@ -382,9 +386,10 @@ def mask_secrets(values: dict[str, Any]) -> dict[str, Any]:
     """返回打码后的新映射：secret 字段 → ``***``；URL 密码段 → ``***``。"""
     masked: dict[str, Any] = {}
     for key, value in values.items():
-        if key.endswith(_SECRET_SUFFIXES) and isinstance(value, str) and value:
+        is_nonempty_str = isinstance(value, str) and bool(value)
+        if is_nonempty_str and (key.endswith(_SECRET_SUFFIXES) or key in _JSON_SECRET_FIELDS):
             masked[key] = "***"
-        elif key in _URL_SECRET_FIELDS and isinstance(value, str) and value:
+        elif key in _URL_SECRET_FIELDS and is_nonempty_str:
             masked[key] = _mask_url_password(value)
         else:
             masked[key] = value

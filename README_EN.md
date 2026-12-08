@@ -633,6 +633,11 @@ Swagger docs: `http://localhost:8000/docs` (OpenAPI: `/api/v1/openapi.json`).
 | `ENABLE_TRACING` | OpenTelemetry | `false` |
 | `ENABLE_DEMO_ACCOUNT` | demo account | `false` |
 | `ENABLE_WORKFLOW_CODE_NODES` | allow workflow code nodes (security risk, off by default) | `false` |
+| `LLM_FAILOVER_ENABLED` | automatic LLM failover (401/403/429/5xx/unreachable/pre-stream timeout) | `false` |
+| `LLM_FAILOVER_CHAIN` | JSON array of backup providers (`name/base_url/api_key/model[/timeout_seconds]`); keys belong in env only | empty |
+| `LLM_FAILOVER_COOLDOWN_SECONDS` | per-provider breaker cooldown after a failure (seconds) | `60` |
+
+LLM failover is off by default; when off, the call path is unchanged. When enabled, the shared `create_chat_completion` (query rewrite, rerank LLM fallback, streaming generation) tries `LLM_FAILOVER_CHAIN` in order on auth/permission/rate-limit/5xx/unreachable/pre-stream-timeout failures; caller errors such as 400/422 are never retried on another provider. Exhausting the whole chain raises an aggregate error carrying category labels only (no keys or upstream bodies). **Streaming limitation**: only failures before the stream object is created can fail over; an interruption after tokens start is never migrated to another provider. Invalid or empty JSON logs a warning and keeps the feature disabled; `LLM_FAILOVER_CHAIN` is fully masked by `--dump-config`.
 
 See `backend/.env.example` and `backend/.env.docker.example`; model/vector defaults are sourced from `backend/app/core/config/ai.py` (CPU/8G/16G auto tiers; explicit config wins).
 
