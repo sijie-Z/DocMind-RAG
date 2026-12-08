@@ -99,22 +99,45 @@ async def kb_db():
 
 
 class _MemoryExactCache:
-    """Minimal shared exact-cache stand-in: keys are the observable scope."""
+    """Minimal shared exact-cache stand-in: the full scope is the observable key."""
 
     def __init__(self):
         self.store: dict[tuple, list] = {}
         self.get_calls: list[tuple] = []
         self.set_calls: list[tuple] = []
 
+    @staticmethod
+    def _key(query, organization_id, top_k, kwargs):
+        return (
+            query,
+            organization_id,
+            top_k,
+            kwargs.get("search_mode"),
+            tuple(kwargs.get("document_ids") or ()),
+            repr(kwargs.get("metadata_filters") or {}),
+            kwargs.get("knowledge_base_id"),
+            kwargs.get("viewer_acl_fingerprint"),
+            kwargs.get("acl_generation"),
+        )
+
     async def get(self, query, organization_id, top_k, **kwargs):
-        key = (query, organization_id, top_k, kwargs.get("search_mode"))
+        key = self._key(query, organization_id, top_k, kwargs)
         self.get_calls.append(key)
         return self.store.get(key)
 
     async def set(self, query, organization_id, top_k, result, **kwargs):
-        key = (query, organization_id, top_k, kwargs.get("search_mode"))
+        key = self._key(query, organization_id, top_k, kwargs)
         self.set_calls.append((key, [r.get("document_id") for r in result]))
         self.store[key] = result
+
+    def describe_key(self, query, organization_id, top_k, search_mode=None, **kwargs):
+        return {
+            "key_digest": "memory-fake",
+            "organization_id": organization_id,
+            "top_k": top_k,
+            "search_mode": search_mode,
+            "viewer_scoped": kwargs.get("viewer_user_id") is not None,
+        }
 
 
 def _approval_hit(doc_id: str) -> dict:
@@ -208,34 +231,42 @@ class TestUploadKnowledgeBaseAssociation:
 
 class TestExactCacheGateForKbScope:
     @pytest.mark.asyncio
-    async def test_kb_scoped_narrowing_skips_exact_cache(self):
-        """Mutation: remove `kb_scoped` from the read-side exact-cache gate
-        (pipeline.py:312) -> cache.get is awaited and any org-wide entry is
-        readable by a KB-scoped query; `cache.get.assert_not_awaited()` turns red.
-        No viewer => acl_enabled False, isolating the KB part of the gate.
+    async def test_kb_scoped_read_is_scoped_and_does_not_borrow_org_wide(self, monkeypatch):
+        """Mutations: drop `knowledge_base_id` from the exact-cache read or write
+        scope -> the KB query hits the pre-seeded org-wide entry (retriever not
+        called, wrong document) or the unfiltered query reads the KB entry;
+        assertions on results/retrieval count turn red.
+
+        No viewer => acl_enabled False, isolating the KB scope.
         """
+        monkeypatch.setattr(settings, "RAG_ENABLE_RERANKER", False)
         pipeline = RAGPipeline()
+        pipeline.cache = _MemoryExactCache()
         session = MagicMock()
         session.__aenter__ = AsyncMock(return_value=session)
         session.__aexit__ = AsyncMock(return_value=False)
-        pipeline.cache.get = AsyncMock(side_effect=AssertionError("exact cache must be skipped"))
-        pipeline.cache.set = AsyncMock(side_effect=AssertionError("exact cache must be skipped"))
         seen: dict = {}
 
         async def _fake_resolve(db, org_id, kb_id):
-            # Isolate the kb_scoped gate: document_ids stays None, so only
-            # `kb_scoped` can keep this query out of the shared exact cache.
             seen["args"] = (org_id, kb_id)
-            return
+            return ["doc-kb"]
 
         async def _fake_retrieve(*args, **kwargs):
             seen["document_ids"] = args[3] if len(args) > 3 else kwargs.get("document_ids")
-            # 非空且通过 provenance gate 的结果才会触达写缓存门控。
             return [_approval_hit("doc-kb")], [0.1, 0.2], {}, []
 
         pipeline.retriever.retrieve = AsyncMock(side_effect=_fake_retrieve)
         pipeline.semantic_cache = MagicMock()
         pipeline.semantic_cache.enabled = False
+
+        query = "kb-scope-q"
+        org_wide = [_approval_hit("doc-org-wide")]
+        from app.rag.cache import acl_generation
+
+        generation = await acl_generation(1)
+        await pipeline.cache.set(query, 1, 5, org_wide, acl_generation=generation)
+        assert await pipeline.cache.get(query, 1, 5, acl_generation=generation) == org_wide
+
         with (
             patch("app.core.database.AsyncSessionLocal", return_value=session),
             patch(
@@ -243,22 +274,36 @@ class TestExactCacheGateForKbScope:
                 new=_fake_resolve,
             ),
         ):
-            await pipeline.search_knowledge_base("q", 1, top_k=5, knowledge_base_id="kb-org1")
+            result_kb, _ = await pipeline.search_knowledge_base(
+                query, 1, top_k=5, knowledge_base_id="kb-org1"
+            )
+            result_all, _ = await pipeline.search_knowledge_base(query, 1, top_k=5)
+            result_kb_again, debug = await pipeline.search_knowledge_base(
+                query, 1, top_k=5, knowledge_base_id="kb-org1", debug=True
+            )
 
         assert seen["args"] == (1, "kb-org1")
-        assert seen["document_ids"] is None
-        pipeline.cache.get.assert_not_awaited()
+        assert seen["document_ids"] == ["doc-kb"]
+        assert [r["document_id"] for r in result_kb] == ["doc-kb"], (
+            "KB 查询不得借用 org-wide 缓存条目"
+        )
+        assert [r["document_id"] for r in result_all] == ["doc-org-wide"], (
+            "无过滤查询不得借到 KB 条目"
+        )
+        assert [r["document_id"] for r in result_kb_again] == ["doc-kb"]
+        assert debug["cache_hit"] is True and debug["cache_type"] == "exact"
+        assert pipeline.retriever.retrieve.await_count == 1, (
+            "KB 首次 miss 后同 scope 重复查询必须命中缓存"
+        )
+        kb_set_keys = [key for key, _ in pipeline.cache.set_calls if key[6] == "kb-org1"]
+        assert len(kb_set_keys) == 1, "KB 结果必须写回自己的 scope"
 
     @pytest.mark.asyncio
     async def test_kb_scoped_result_is_not_shared_with_unfiltered_or_other_kb(self, monkeypatch):
-        """Mutations:
-        - remove `kb_scoped` from the exact WRITE gate (pipeline.py:717) ->
-          the KB-A result is stored under an org-wide key; with the read gate
-          also removed, the unfiltered / KB-B callers get A's result;
-        - remove `kb_scoped` from either READ gate (exact line 312 or semantic
-          line 367) -> cache.get / semantic_cache.get is awaited for KB queries.
-        Assertions on `cache.get_calls`, `cache.set_calls`, `retrieval_calls`
-        and the per-scope document ids all discriminate the mutations.
+        """批次四十九：KB-A / KB-B / 无过滤各自独立的精确缓存 scope。
+
+        同 scope 重复查询命中缓存（retrieval_calls 不增长）；任一 scope 维度
+        从 key/写侧丢失 → A/B/unfiltered 互相借位，结果或 retrieval_calls 断言红。
         """
         monkeypatch.setattr(settings, "RAG_ENABLE_RERANKER", False)
         pipeline = RAGPipeline()
@@ -297,30 +342,35 @@ class TestExactCacheGateForKbScope:
             result_b, _ = await pipeline.search_knowledge_base(
                 "shared q", 1, top_k=5, knowledge_base_id="kb-org2"
             )
-            # The unfiltered call may cache its own result; KB calls must not.
-            assert pipeline.cache.set_calls == []
-            # KB-A/KB-B must never touch the shared cache; snapshot before the
-            # unfiltered call, which is allowed to use it.
-            get_calls_at_kb_b = list(pipeline.cache.get_calls)
-            set_calls_at_kb_b = list(pipeline.cache.set_calls)
             result_all, _ = await pipeline.search_knowledge_base("shared q", 1, top_k=5)
+            result_a_again, debug_a = await pipeline.search_knowledge_base(
+                "shared q", 1, top_k=5, knowledge_base_id="kb-org1", debug=True
+            )
+            result_b_again, _ = await pipeline.search_knowledge_base(
+                "shared q", 1, top_k=5, knowledge_base_id="kb-org2"
+            )
+            result_all_again, _ = await pipeline.search_knowledge_base("shared q", 1, top_k=5)
 
         assert [r["document_id"] for r in result_a] == ["doc-org1"]
-        assert [r["document_id"] for r in result_all] == ["doc-org1"]
         assert [r["document_id"] for r in result_b] == ["doc-org2"]
-        assert retrieval_calls == 3
+        assert [r["document_id"] for r in result_all] == ["doc-org1"]
+        assert [r["document_id"] for r in result_a_again] == ["doc-org1"]
+        assert [r["document_id"] for r in result_b_again] == ["doc-org2"]
+        assert [r["document_id"] for r in result_all_again] == ["doc-org1"]
+        assert retrieval_calls == 3, "三个 scope 各检索一次；重复查询必须命中各自缓存"
         assert scope_seen == [["doc-org1"], ["doc-org2"], None]
-        # Only the final unfiltered call may touch the exact cache.
-        assert get_calls_at_kb_b == []
-        assert set_calls_at_kb_b == []
+        assert len(pipeline.cache.set_calls) == 3
+        assert len(pipeline.cache.get_calls) == 6
+        assert debug_a["cache_hit"] is True and debug_a["cache_type"] == "exact"
 
     @pytest.mark.asyncio
     async def test_kb_scoped_skips_semantic_cache_read_and_write(self, monkeypatch):
-        """Mutation: remove `kb_scoped` from the semantic read gate
-        (pipeline.py:367) or the semantic write gate (pipeline.py:750) ->
+        """Mutation: remove `kb_scoped` from the semantic read/write gate ->
         semantic_cache.get / set is awaited; assertions turn red.
-        A MagicMock semantic cache exposes `enabled=True` so the namespace is
-        active, and skips on document_ids/kb_scoped must be explicit.
+
+        批次四十九：精确缓存对 KB scope 正常读写（命中不重复检索），语义缓存
+        仍按 kb_scoped 跳过。A MagicMock semantic cache exposes `enabled=True`
+        so the namespace is active, and skips must be explicit.
         """
         monkeypatch.setattr(settings, "RAG_ENABLE_RERANKER", False)
         pipeline = RAGPipeline()
@@ -345,19 +395,24 @@ class TestExactCacheGateForKbScope:
             patch("app.core.database.AsyncSessionLocal", return_value=session),
             patch(
                 "app.rag.knowledge_base_filter.resolve_knowledge_base_document_ids",
-                # Keep document_ids None: only kb_scoped can skip the cache.
                 new=AsyncMock(return_value=None),
             ),
         ):
             result, _ = await pipeline.search_knowledge_base(
                 "semantic q", 1, top_k=5, knowledge_base_id="kb-org1"
             )
+            result_again, debug = await pipeline.search_knowledge_base(
+                "semantic q", 1, top_k=5, knowledge_base_id="kb-org1", debug=True
+            )
 
         assert [r["document_id"] for r in result] == ["doc-org1"]
+        assert [r["document_id"] for r in result_again] == ["doc-org1"]
         pipeline.semantic_cache.get.assert_not_awaited()
         pipeline.semantic_cache.set.assert_not_awaited()
-        assert pipeline.cache.get_calls == []
-        assert pipeline.cache.set_calls == []
+        assert len(pipeline.cache.get_calls) == 2
+        assert len(pipeline.cache.set_calls) == 1
+        assert debug["cache_hit"] is True
+        assert pipeline.retriever.retrieve.await_count == 1, "同 KB scope 重复查询命中精确缓存"
 
 
 class TestOrganizationDeletionGuardsKnowledgeBases:
@@ -550,12 +605,14 @@ class TestViewerZeroWithKbFilter:
     async def test_viewer_zero_remains_scoped_with_kb_filter(self, kb_db, monkeypatch):
         """Mutation A: `acl_enabled = bool(viewer_user_id)` -> 0 treated as no
         viewer, `get_blocked_document_ids` never called; assertion on blocked
-        turns red. Mutation B: cache gate omits `not acl_enabled` -> cache.get
-        called with viewer=0; `assert_not_awaited` turns red.
+        turns red. Mutation B: cache key drops the viewer fingerprint -> viewer 0
+        shares the no-viewer scope; the fingerprint assertion turns red.
         """
         assert _viewer_segment(0, "r1") != _viewer_segment(None, "r1")
 
+        monkeypatch.setattr(settings, "RAG_ENABLE_RERANKER", False)
         pipeline = RAGPipeline()
+        pipeline.cache = _MemoryExactCache()
         session = MagicMock()
         session.__aenter__ = AsyncMock(return_value=session)
         session.__aexit__ = AsyncMock(return_value=False)
@@ -565,7 +622,14 @@ class TestViewerZeroWithKbFilter:
             blocked_calls.append((org_id, viewer_id))
             return []
 
-        pipeline.cache.get = AsyncMock(side_effect=AssertionError("ACL-scoped must skip cache"))
+        async def _fake_fingerprint(_db, _org, _viewer, _generation):
+            return "fp-viewer-0"
+
+        async def _fake_generation(_org):
+            return 0
+
+        monkeypatch.setattr("app.services.document_acl.viewer_acl_fingerprint", _fake_fingerprint)
+        monkeypatch.setattr("app.rag.cache.acl_generation", _fake_generation)
         seen: dict = {}
 
         async def _fake_retrieve(*args, **kwargs):
@@ -592,4 +656,8 @@ class TestViewerZeroWithKbFilter:
         assert blocked_calls == [(1, 0)]
         assert seen["blocked_document_ids"] == []
         assert seen["document_ids"] == ["doc-org1"]
-        pipeline.cache.get.assert_not_awaited()
+        assert pipeline.cache.get_calls, "viewer 0 的 scoped 查询要走 reader cache"
+        assert pipeline.cache.set_calls
+        # _MemoryExactCache key index 7 = viewer_acl_fingerprint.
+        assert all(key[7] == "fp-viewer-0" for key, _ in pipeline.cache.set_calls)
+        assert all(key[7] is not None for key in pipeline.cache.get_calls)

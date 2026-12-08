@@ -164,9 +164,11 @@ class TestTagPrefilter:
 
     @pytest.mark.asyncio
     async def test_zero_intersection_never_falls_back_to_org_wide(self):
-        """显式 doc-old + 标签只命中 doc-annual → 早退空结果，ES 不执行、缓存不写。
+        """显式 doc-old + 标签只命中 doc-annual → 早退空结果，retriever 不执行。
 
-        变异点（CRITICAL）：intersect_document_ids 把零交集返回 [] → 本条红。
+        批次四十九：scoped 查询先查 reader cache（未命中），零命中写短 TTL
+        negative cache；语义缓存仍零写入。变异点（CRITICAL）：
+        intersect_document_ids 把零交集返回 [] → retriever 被调用 → 本条红。
         """
         from app.rag.pipeline import RAGPipeline
 
@@ -181,9 +183,11 @@ class TestTagPrefilter:
         session.execute = db.execute
 
         pipeline.retriever.retrieve = AsyncMock(side_effect=AssertionError("must not retrieve"))
-        pipeline.cache.get = AsyncMock(side_effect=AssertionError("must not read cache"))
-        pipeline.cache.set = AsyncMock(side_effect=AssertionError("must not write cache"))
-        pipeline.semantic_cache.set = AsyncMock(side_effect=AssertionError("must not write cache"))
+        cache_get = AsyncMock(return_value=None)
+        cache_set = AsyncMock()
+        pipeline.cache.get = cache_get
+        pipeline.cache.set = cache_set
+        pipeline.semantic_cache.set = AsyncMock()
 
         with patch("app.core.database.AsyncSessionLocal", return_value=session):
             results, _ = await pipeline.search_knowledge_base(
@@ -196,7 +200,11 @@ class TestTagPrefilter:
 
         assert results == []
         pipeline.retriever.retrieve.assert_not_awaited()
-        pipeline.cache.set.assert_not_awaited()
+        cache_get.assert_awaited_once()
+        cache_set.assert_awaited_once()
+        assert cache_set.await_args.args[3] == [], "零命中只写空结果负缓存"
+        assert cache_set.await_args.kwargs["ttl_seconds"] > 0
+        pipeline.semantic_cache.set.assert_not_awaited()
         # 直接断言零交集不是可被 retriever 忽略的空列表。
         assert intersect_document_ids(["doc-old"], ["doc-annual"]) is _NO_MATCH
         # ES filter 在零交集路径上根本没有生成，绝不退化成仅 org/is_enabled。
