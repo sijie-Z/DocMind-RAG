@@ -24,8 +24,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -46,6 +48,10 @@ from app.agent.config import DEFAULT_DISABLED_TOOLS, AgentConfig
 from app.agent.events import AgentEvent, FinalAnswerAccumulator
 from app.agent.registry import tool_registry
 from app.agent.replay.engine import ReplayEngine
+from app.agent.runtime import claim as runtime_claim
+from app.agent.runtime import follower as runtime_follower
+from app.agent.runtime import runtime_mode
+from app.agent.runtime import store as runtime_store
 from app.agent.service import agent_service, notify_task_terminal
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, get_db
@@ -278,6 +284,208 @@ async def _build_agent_config(body: AgentChatRequest, user_id: int) -> AgentConf
     return config
 
 
+async def _resolve_chat_history(
+    body: AgentChatRequest, current_user: User, effective_org_id: int | None
+) -> list[dict[str, str]]:
+    """会话历史解析（inline 与 queue 两条入口共用；T4 组织口径不变）。"""
+    history = body.history or []
+    if body.session_id and not body.history:
+        # T4：历史加载与详情/落库同一 org 口径——不得把其他组织的
+        # 会话历史喂给本轮运行。超管保持旁路（与列表一致）。
+        history_scope = SessionAccessScope(
+            bypass_org=bool(getattr(current_user, "is_superuser", False)),
+            org_id=effective_org_id,
+        )
+        loaded_history = await _load_session_messages(
+            body.session_id, current_user.id, history_scope
+        )
+        if loaded_history:
+            history = loaded_history
+    return history
+
+
+# ── Durable Agent Runtime（批次四十八：queue 模式的 API 面）──────────────────
+
+
+def _queue_mode_active(body: AgentChatRequest) -> bool:
+    """queue 模式判定：用户命令保持内联命令通道（不建行、不入队）。"""
+    if runtime_mode() != "queue":
+        return False
+    return not (settings.COMMANDS_ENABLED and body.query.strip().startswith("/"))
+
+
+async def _queue_chat_response(
+    *,
+    body: AgentChatRequest,
+    request: Request,
+    current_user: User,
+    effective_org_id: int | None,
+):
+    """queue 模式：建 PENDING 任务 → 存配置 → 入队 → SSE 跟随事件流。
+
+    入队失败是**开流前**的 503（绝不给客户端一个永远等不到任务的 200 空流）；
+    任务行按现有语义如实置 FAILED（可经 resume 收敛）。
+    """
+    config = await _build_agent_config(body, current_user.id)
+    history = await _resolve_chat_history(body, current_user, effective_org_id)
+    task_id = await checkpoint.create_pending_task(
+        user_id=current_user.id,
+        organization_id=effective_org_id,
+        query=body.query,
+        session_id=body.session_id,
+    )
+    if task_id is None:
+        raise ServiceUnavailableError("任务创建失败，请稍后重试")
+    payload = {
+        "query": body.query,
+        "history": history,
+        "session_id": body.session_id,
+        "config": config.to_dict(),
+        "referenced_document_ids": body.referenced_document_ids,
+        "request_id": resolve_request_id(request),
+        "user_id": current_user.id,
+        "organization_id": effective_org_id,
+    }
+    try:
+        await runtime_store.store_run_config(task_id, payload)
+        await runtime_store.enqueue_run(task_id)
+    except runtime_store.RuntimeUnavailable as exc:
+        logger.error("queue 模式入队失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+        # PENDING→FAILED 不是合法状态机边：先条件领取（PENDING→RUNNING）再如实置
+        # FAILED。抢不到说明并发取消/领取已发生——绝不覆盖。
+        if await runtime_claim.promote_pending_to_running(task_id):
+            await checkpoint.mark_terminal(
+                task_id,
+                TaskStatus.FAILED,
+                error="入队失败（协调存储不可用）",
+                error_type="runtime_enqueue_failed",
+            )
+        raise ServiceUnavailableError("任务入队失败（协调存储不可用），请稍后重试")
+
+    async def event_stream():
+        run_started_at = datetime.now(UTC)
+        session_id = body.session_id
+        answers = FinalAnswerAccumulator()
+        last_event_type = ""
+        assistant_message_id = None
+        save_error: str | None = None
+        # 首个帧立即把 task_id 交给客户端（断线后经 GET /tasks/{id}/stream 续读）。
+        yield format_sse(
+            "thinking",
+            {
+                "type": "thinking",
+                "content": "任务已入队，等待执行…",
+                "thinking_type": "reasoning",
+                "task_id": task_id,
+                "timestamp": time.time(),
+            },
+        )
+
+        async def _probe_task_state() -> str | None:
+            return await runtime_claim.read_task_state(task_id)
+
+        try:
+            async for frame in runtime_follower.follow_run_events(
+                task_id,
+                last_event_id=(getattr(request, "headers", None) or {}).get("Last-Event-ID"),
+                terminal_probe=_probe_task_state,
+            ):
+                if frame.heartbeat:
+                    yield runtime_follower.encode_frame(frame)
+                    continue
+                data = frame.data
+                view = SimpleNamespace(
+                    type=str(data.get("type") or frame.event or ""),
+                    content=str(data.get("content") or ""),
+                    task_id=str(data.get("task_id") or task_id),
+                    task_state=str(data.get("task_state") or ""),
+                    final_answer=str(data.get("final_answer") or ""),
+                )
+                answers.add(view)
+                last_event_type = view.type
+                if not frame.terminal:
+                    yield format_sse(frame.event, data, frame.id)
+                    continue
+
+                # ── 终态：落库（与 inline 同一规则/同一包装）→ 装饰 done → 结束 ──
+                terminal_payload = dict(data)
+                terminal_payload.setdefault("task_id", task_id)
+                done_request_id = resolve_request_id(request)
+                if done_request_id:
+                    terminal_payload["request_id"] = done_request_id
+                if session_id and _final_save_allowed(last_event_type, answers):
+                    try:
+                        assistant_message_id = await _save_session_interaction(
+                            session_id,
+                            current_user.id,
+                            body.query,
+                            effective_org_id,
+                            answers.answer,
+                            bypass_org=bool(getattr(current_user, "is_superuser", False)),
+                            agent_task_id=task_id,
+                            create_if_missing=True,
+                            run_started_at=run_started_at,
+                        )
+                        if answers.answer and assistant_message_id is None:
+                            save_error = "session_save_rejected"
+                    except Exception as save_exc:
+                        save_error = log_safe(save_exc)
+                        logger.error(
+                            "Failed to persist queued agent interaction "
+                            "(session=%s user=%s): %s",
+                            session_id,
+                            current_user.id,
+                            save_error,
+                            exc_info=True,
+                        )
+                if session_id:
+                    terminal_payload["saved"] = save_error is None and _final_save_allowed(
+                        last_event_type, answers
+                    )
+                if assistant_message_id:
+                    terminal_payload["message_id"] = assistant_message_id
+                if (
+                    answers.terminal_answer
+                    and answers.task_state != "failed"
+                    and last_event_type
+                    not in ("approval_required", "plan_approval_required", "run_cancelled", "error")
+                ):
+                    terminal_payload["final_answer"] = answers.terminal_answer
+                if save_error is not None:
+                    yield format_sse(
+                        "warning",
+                        {
+                            "type": "warning",
+                            "content": "回答已生成，但会话记录保存失败，刷新后本轮对话可能不可见",
+                        },
+                    )
+                yield format_sse(frame.event, terminal_payload, frame.id)
+                return
+        except Exception as e:  # noqa: BLE001 - 与 inline 同口径的安全兜底
+            request_id = resolve_request_id(request)
+            logger.error(
+                "Queued agent stream error (request_id=%s org=%s user=%s task=%s): %s",
+                log_safe(request_id),
+                effective_org_id,
+                current_user.id,
+                log_safe(task_id),
+                log_safe(e),
+                exc_info=True,
+            )
+            yield format_sse(
+                "error",
+                {
+                    "type": "error",
+                    "content": public_exception_message(
+                        e, request_id, generic="Agent 执行出错，请稍后重试"
+                    ),
+                },
+            )
+            return
+
+    return _sse_response(event_stream())
+
+
 # ── Agent Chat (SSE) ─────────────────────────────────────────────────────────
 
 
@@ -307,6 +515,22 @@ async def agent_chat(
     if not (replay_headers.get("Last-Event-ID") if replay_headers else None):
         await organization_settings_service.ensure_monthly_quota(
             db, effective_org_id, user=current_user, request=request
+        )
+
+    # 批次四十八：queue 模式走持久化 Runtime（默认 inline 不进入本分支，行为
+    # 逐字节不变）。/chat 的 Last-Event-ID 无法定位 run 流（请求里没有 task_id），
+    # 续读必须用 GET /tasks/{id}/stream——此处如实 GONE，绝不静默从头重跑。
+    if _queue_mode_active(body):
+        if replay_headers and replay_headers.get("Last-Event-ID"):
+            async def _queue_chat_gone():
+                yield format_sse("error", {"type": "error", "code": "SSE_RESUME_GONE"})
+
+            return _sse_response(_queue_chat_gone())
+        return await _queue_chat_response(
+            body=body,
+            request=request,
+            current_user=current_user,
+            effective_org_id=effective_org_id,
         )
 
     async def event_stream():
@@ -399,20 +623,8 @@ async def agent_chat(
             # 此前基底被整体忽略——设置页旋钮保存成功也永不生效。
             config = await _build_agent_config(body, current_user.id)
 
-            # Load history from session if provided
-            history = body.history or []
-            if body.session_id and not body.history:
-                # T4：历史加载与详情/落库同一 org 口径——不得把其他组织的
-                # 会话历史喂给本轮运行。超管保持旁路（与列表一致）。
-                history_scope = SessionAccessScope(
-                    bypass_org=bool(getattr(current_user, "is_superuser", False)),
-                    org_id=effective_org_id,
-                )
-                loaded_history = await _load_session_messages(
-                    body.session_id, current_user.id, history_scope
-                )
-                if loaded_history:
-                    history = loaded_history
+            # Load history from session if provided（inline/queue 共用解析，T4 口径）
+            history = await _resolve_chat_history(body, current_user, effective_org_id)
 
             # Run agent
             answers = FinalAnswerAccumulator()
@@ -626,6 +838,47 @@ async def get_agent_task(
     return {"success": True, "data": data}
 
 
+@router.get("/tasks/{task_id}/stream")
+async def stream_agent_task(
+    task_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """批次四十八：跟随/续读 queue 模式 run 的事件流（SSE）。
+
+    - 归属闸门与 GET /tasks/{id} 完全一致（403 无组织 / 404 非本人或跨组织）；
+    - 无 ``Last-Event-ID``：从事件流起点回放并继续 tail（close enqueue/follow
+      竞态）；
+    - ``Last-Event-ID``：Redis Stream 条目 id（即 SSE ``id:``）——从该条之后
+      回放，再转 live；游标已被 MAXLEN 裁剪或流不存在 → ``SSE_RESUME_GONE``；
+    - 心跳是 SSE 注释帧（``: ping``），不写入事件流；
+    - 终态条目（transport 标记 terminal=1）发出后流结束。
+    - DB 已终态但事件流缺失（过期/从未产生）时，经 DB 读回补一帧诚实的 done。
+    """
+    effective_org_id = await require_organization(current_user, db)
+    await checkpoint.load_task(
+        task_id=task_id,
+        user_id=current_user.id,
+        organization_id=effective_org_id,
+    )
+    headers = getattr(request, "headers", None)
+    last_event_id = headers.get("Last-Event-ID") if headers else None
+
+    async def _probe_task_state() -> str | None:
+        return await runtime_claim.read_task_state(task_id)
+
+    async def event_stream():
+        async for frame in runtime_follower.follow_run_events(
+            task_id,
+            last_event_id=last_event_id,
+            terminal_probe=_probe_task_state,
+        ):
+            yield runtime_follower.encode_frame(frame)
+
+    return _sse_response(event_stream())
+
+
 @router.get("/tasks/{task_id}/replay")
 async def get_agent_task_replay(
     task_id: str,
@@ -703,6 +956,20 @@ async def resume_agent_task(
     await organization_settings_service.ensure_monthly_quota(
         db, effective_org_id, user=current_user, request=request
     )
+    # 批次四十八：queue 模式下 RUNNING + 活跃 runtime 租约 = worker 正在执行；
+    # 此时走 inline resume 会与 worker 双跑。409 拒绝（租约过期/暂停态无租约时
+    # 照常放行——审批恢复的目标任务在暂停时已释放 worker 租约）。
+    if runtime_mode() == "queue":
+        gate_task = await checkpoint.load_task(
+            task_id=task_id,
+            user_id=current_user.id,
+            organization_id=effective_org_id,
+        )
+        if gate_task.status == TaskStatus.RUNNING and await runtime_store.lease_exists(task_id):
+            raise checkpoint.TaskBusyError(
+                "任务正由 Agent Runtime worker 执行，请稍后重试或先取消",
+                detail={"task_id": task_id, "state": "running"},
+            )
     task, payload = await agent_service.prepare_resume(
         task_id,
         user_id=current_user.id,
@@ -1339,6 +1606,37 @@ async def cancel_agent_task(
             raise ServiceUnavailableError("取消失败：任务状态未能落库，请重试")
         await checkpoint.request_cancel(task_id)
         # 终态站内通知（best-effort 旁路；通知失败绝不影响刚落的 cancelled 终态）。
+        await notify_task_terminal(task_id, TaskStatus.CANCELLED)
+        return {"success": True, "data": {"task_id": task_id, "state": "cancelled"}}
+    if task.status == TaskStatus.PENDING and runtime_mode() == "queue":
+        # 批次四十八：队列中尚未执行的任务——没有活跃 run 去消费取消旗，必须
+        # DB 态权威收敛（否则 202 永远不落地）；取消旗作为围栏拦住并发领取，
+        # 并向事件流补终态帧（已有 follower 在等时立即结束；失败不影响取消）。
+        ok = await checkpoint.mark_terminal(
+            task_id,
+            TaskStatus.CANCELLED,
+            error="用户取消（队列中尚未执行）",
+            error_type="user_cancelled",
+        )
+        if not ok:
+            raise ServiceUnavailableError("取消失败：任务状态未能落库，请重试")
+        await checkpoint.request_cancel(task_id)
+        try:
+            await runtime_store.publish_event(
+                task_id,
+                "done",
+                {
+                    "type": "done",
+                    "content": "",
+                    "task_id": task_id,
+                    "task_state": "cancelled",
+                },
+                terminal=True,
+            )
+        except runtime_store.RuntimeUnavailable:
+            # 事件流不可达时取消仍然成立（DB 已是终态）；follower 会在下一次
+            # DB 探测时收到诚实 done。
+            pass
         await notify_task_terminal(task_id, TaskStatus.CANCELLED)
         return {"success": True, "data": {"task_id": task_id, "state": "cancelled"}}
     # 活跃运行期：置旗，等 run 在检查点收敛（202 = 已受理，未完成）。
