@@ -572,7 +572,8 @@ async def renew_org_slot(organization_id: int, *, ttl_seconds: int) -> bool:
 
 async def org_slots_in_use(organization_id: int) -> int:
     try:
-        return int(await _redis().get(keys.org_running_key(organization_id)) or 0)
+        raw = await _redis().get(keys.org_running_key(organization_id))
+        return int(raw) if raw is not None else 0
     except Exception as exc:  # noqa: BLE001
         raise RuntimeUnavailable(f"组织并发计数读取失败: {exc}") from exc
 
