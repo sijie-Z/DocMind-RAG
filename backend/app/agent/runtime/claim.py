@@ -191,11 +191,24 @@ async def read_task_org_id(task_id: str) -> int | None:
         ).scalar_one_or_none()
 
 
+async def read_task_created_at(task_id: str):
+    """Row creation time (naive UTC) or None when the row is gone.
+
+    Used by the ownership-expiry sweep/delivery path to distinguish a genuinely
+    expired queue task from a fresh spurious delivery.
+    """
+    async with AsyncSessionLocal() as db:
+        return (
+            await db.execute(select(AgentTask.created_at).where(AgentTask.id == task_id))
+        ).scalar_one_or_none()
+
+
 __all__ = [
     "ClaimOutcome",
     "claim_for_execution",
     "promote_pending_to_running",
     "read_task_state",
+    "read_task_created_at",
     "read_task_org_id",
     "LEASE_EXPIRED_ERROR_TYPE",
 ]

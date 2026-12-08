@@ -236,7 +236,9 @@ class BaseAppSettings(BaseSettings):
     AGENT_RUNTIME_WORKER_CONCURRENCY: int = Field(default=2, ge=1, le=64)
     AGENT_RUNTIME_ORG_CONCURRENCY: int = Field(default=4, ge=1, le=1_000)
     # 超过组织并发时的策略：wait=有界等待后重新入队；reject=如实失败并收尾。
-    AGENT_RUNTIME_OVER_LIMIT_POLICY: Literal["wait", "reject"] = "wait"
+    # 与 AGENT_RUNTIME_MODE 同口径：声明为 str，非法值由
+    # app.agent.runtime.over_limit_policy() warning 后回退 wait（不阻断启动）。
+    AGENT_RUNTIME_OVER_LIMIT_POLICY: str = "wait"
     AGENT_RUNTIME_ORG_WAIT_SECONDS: int = Field(default=60, ge=0, le=3_600)
     # 等待超限后重新入队前的延迟（避免热循环）。
     AGENT_RUNTIME_REQUEUE_DELAY_SECONDS: float = Field(default=2.0, ge=0, le=300)

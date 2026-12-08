@@ -26,14 +26,15 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 VALID_RUNTIME_MODES = ("inline", "queue")
+VALID_OVER_LIMIT_POLICIES = ("wait", "reject")
 
 
 def runtime_mode() -> str:
     """Effective runtime mode; unknown/invalid values safely fall back to inline.
 
-    The settings field is a ``Literal``, but env patches/tests and older config
-    files can still surface arbitrary strings.  A typo must never silently move
-    production traffic onto the queue path.
+    The settings field is a plain string (see config/base.py), but env patches
+    and older config files can still surface arbitrary values.  A typo must never
+    silently move production traffic onto the queue path.
     """
     raw = getattr(settings, "AGENT_RUNTIME_MODE", "inline")
     mode = str(raw or "inline").strip().lower()
@@ -43,4 +44,19 @@ def runtime_mode() -> str:
     return "inline"
 
 
-__all__ = ["runtime_mode", "VALID_RUNTIME_MODES"]
+def over_limit_policy() -> str:
+    """Effective per-org over-limit policy (invalid ⇒ wait, with a warning)."""
+    raw = getattr(settings, "AGENT_RUNTIME_OVER_LIMIT_POLICY", "wait")
+    policy = str(raw or "wait").strip().lower()
+    if policy in VALID_OVER_LIMIT_POLICIES:
+        return policy
+    logger.warning("AGENT_RUNTIME_OVER_LIMIT_POLICY 非法值 %r，安全回退 wait", raw)
+    return "wait"
+
+
+__all__ = [
+    "runtime_mode",
+    "over_limit_policy",
+    "VALID_RUNTIME_MODES",
+    "VALID_OVER_LIMIT_POLICIES",
+]

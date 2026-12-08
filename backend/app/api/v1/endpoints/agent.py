@@ -329,14 +329,10 @@ async def _queue_chat_response(
     """
     config = await _build_agent_config(body, current_user.id)
     history = await _resolve_chat_history(body, current_user, effective_org_id)
-    task_id = await checkpoint.create_pending_task(
-        user_id=current_user.id,
-        organization_id=effective_org_id,
-        query=body.query,
-        session_id=body.session_id,
-    )
-    if task_id is None:
-        raise ServiceUnavailableError("任务创建失败，请稍后重试")
+    # Ownership/config are written with a pre-generated id BEFORE the DB row is
+    # committed: a crash can then only leave orphan Redis keys (TTL-cleaned), not
+    # a PENDING row that looks unowned forever (batch 48 reliability residual 1).
+    task_id = uuid.uuid4().hex[:12]
     payload = {
         "query": body.query,
         "history": history,
@@ -352,18 +348,28 @@ async def _queue_chat_response(
         # Explicit ownership marker: only queue-created runs are claimable by the
         # worker/reconciler (review B-1). Inline/HITL/resume rows never get it.
         await runtime_store.mark_queue_owned(task_id)
-        await runtime_store.enqueue_run(task_id)
     except runtime_store.RuntimeConfigError as exc:
         logger.warning("queue 模式运行配置无效（task=%s）: %s", log_safe(task_id), log_safe(exc))
         await runtime_store.revoke_queue_ownership(task_id)
-        if await runtime_claim.promote_pending_to_running(task_id):
-            await checkpoint.mark_terminal(
-                task_id,
-                TaskStatus.FAILED,
-                error=f"运行配置无效：{exc}"[:2000],
-                error_type="runtime_config_invalid",
-            )
         raise UnprocessableEntityError("请求内容过大或配置无效，无法进入队列执行")
+    except runtime_store.RuntimeUnavailable as exc:
+        logger.error("queue 模式运行配置写入失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+        await runtime_store.revoke_queue_ownership(task_id)
+        raise ServiceUnavailableError("任务入队失败（协调存储不可用），请稍后重试")
+
+    created = await checkpoint.create_pending_task(
+        task_id=task_id,
+        user_id=current_user.id,
+        organization_id=effective_org_id,
+        query=body.query,
+        session_id=body.session_id,
+    )
+    if created is None:
+        await runtime_store.revoke_queue_ownership(task_id)
+        raise ServiceUnavailableError("任务创建失败，请稍后重试")
+
+    try:
+        await runtime_store.enqueue_run(task_id)
     except runtime_store.RuntimeUnavailable as exc:
         logger.error("queue 模式入队失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
         # PENDING→FAILED 不是合法状态机边：先条件领取（PENDING→RUNNING）再如实置

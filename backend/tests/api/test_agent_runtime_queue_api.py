@@ -136,25 +136,37 @@ def test_inline_mode_ignores_queue_flag(client, auth, monkeypatch):
 def test_queue_mode_creates_pending_task_enqueues_and_follows_stream(client, auth, monkeypatch):
     import app.api.v1.endpoints.agent as agent_api
 
-    captured = {"pending": None, "stored": None, "enqueued": []}
+    captured = {
+        "pending": None,
+        "stored": None,
+        "enqueued": [],
+        "order": [],
+        "task_id": None,
+    }
 
     async def _pending(**kwargs):
+        captured["order"].append("db")
         captured["pending"] = kwargs
-        return "task-queue-1"
+        return kwargs["task_id"]
 
     async def _store(task_id, payload):
+        captured["order"].append("config")
+        captured["task_id"] = task_id
         captured["stored"] = payload
         return payload
 
+    async def _own(task_id):
+        captured["order"].append("owner")
+
     async def _enqueue(task_id, claim_kind="fresh"):
+        captured["order"].append("enqueue")
         captured["enqueued"].append((task_id, claim_kind))
         return "1-0"
 
-    own = AsyncMock(return_value=None)
     monkeypatch.setattr(settings, "AGENT_RUNTIME_MODE", "queue")
     monkeypatch.setattr(agent_api.checkpoint, "create_pending_task", _pending)
     monkeypatch.setattr(agent_api.runtime_store, "store_run_config", _store)
-    monkeypatch.setattr(agent_api.runtime_store, "mark_queue_owned", own)
+    monkeypatch.setattr(agent_api.runtime_store, "mark_queue_owned", _own)
     monkeypatch.setattr(agent_api.runtime_store, "enqueue_run", _enqueue)
     monkeypatch.setattr(
         agent_api.runtime_follower,
@@ -189,10 +201,14 @@ def test_queue_mode_creates_pending_task_enqueues_and_follows_stream(client, aut
     assert captured["pending"]["organization_id"] == 1
     assert captured["stored"]["query"] == "队列问题"
     assert captured["stored"]["user_id"] == 1
-    assert captured["enqueued"] == [("task-queue-1", "fresh")]
-    own.assert_awaited_once_with("task-queue-1")
+    # Residual 1: Redis config + owner are written BEFORE the DB row, and every
+    # step uses the same pre-generated task id.
+    assert captured["order"] == ["config", "owner", "db", "enqueue"]
+    assert captured["pending"]["task_id"] == captured["task_id"]
+    assert captured["enqueued"] == [(captured["task_id"], "fresh")]
     body = response.text
     assert "任务已入队" in body
+    assert captured["task_id"] in body
     assert "task-queue-1" in body
     assert "event: done" in body
     assert "id: 3-0" in body
@@ -202,8 +218,11 @@ def test_queue_mode_creates_pending_task_enqueues_and_follows_stream(client, aut
 def test_queue_enqueue_failure_is_http_503_and_fails_task(client, auth, monkeypatch):
     import app.api.v1.endpoints.agent as agent_api
 
+    captured = {"task_id": None}
+
     async def _pending(**kwargs):
-        return "task-queue-2"
+        captured["task_id"] = kwargs["task_id"]
+        return kwargs["task_id"]
 
     async def _store(task_id, payload):
         return payload
@@ -228,29 +247,30 @@ def test_queue_enqueue_failure_is_http_503_and_fails_task(client, auth, monkeypa
     response = client.post("/api/v1/agent/chat", json={"query": "队列问题"})
 
     assert response.status_code == 503
-    revoke.assert_awaited_once_with("task-queue-2")
-    promote.assert_awaited_once_with("task-queue-2")
+    revoke.assert_awaited_once_with(captured["task_id"])
+    promote.assert_awaited_once_with(captured["task_id"])
     mark.assert_awaited_once()
     assert mark.await_args.args[1] == TaskStatus.FAILED
 
 
-def test_queue_config_invalid_is_http_422_and_fails_task(client, auth, monkeypatch):
+def test_queue_config_invalid_is_http_422_without_db_row(client, auth, monkeypatch):
     import app.api.v1.endpoints.agent as agent_api
 
+    captured = {"task_id": None}
+
     async def _pending(**kwargs):
-        return "task-queue-3"
+        raise AssertionError("config must be written before the DB row exists")
 
     async def _store(task_id, payload):
+        captured["task_id"] = task_id
         from app.agent.runtime.store import RuntimeConfigError
 
         raise RuntimeConfigError("too big")
 
     promote = AsyncMock(return_value=True)
-    mark = AsyncMock(return_value=False)
     revoke = AsyncMock(return_value=None)
     monkeypatch.setattr(settings, "AGENT_RUNTIME_MODE", "queue")
     monkeypatch.setattr(agent_api.checkpoint, "create_pending_task", _pending)
-    monkeypatch.setattr(agent_api.checkpoint, "mark_terminal", mark)
     monkeypatch.setattr(agent_api.runtime_claim, "promote_pending_to_running", promote)
     monkeypatch.setattr(agent_api.runtime_store, "store_run_config", _store)
     monkeypatch.setattr(agent_api.runtime_store, "revoke_queue_ownership", revoke)
@@ -258,9 +278,8 @@ def test_queue_config_invalid_is_http_422_and_fails_task(client, auth, monkeypat
     response = client.post("/api/v1/agent/chat", json={"query": "队列问题"})
 
     assert response.status_code == 422
-    revoke.assert_awaited_once_with("task-queue-3")
-    promote.assert_awaited_once_with("task-queue-3")
-    assert mark.await_args.args[1] == TaskStatus.FAILED
+    revoke.assert_awaited_once_with(captured["task_id"])
+    promote.assert_not_awaited()
 
 
 def test_queue_chat_with_last_event_id_is_gone(client, auth, monkeypatch):

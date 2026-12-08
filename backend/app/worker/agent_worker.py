@@ -34,15 +34,16 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 from app.agent import checkpoint
 from app.agent.config import AgentConfig
 from app.agent.events import AgentEvent, FinalAnswerAccumulator
 from app.agent.runtime import claim as runtime_claim
-from app.agent.runtime import keys, store
+from app.agent.runtime import keys, over_limit_policy, store
 from app.agent.runtime.reconcile import reconcile_orphans
-from app.agent.service import agent_service
+from app.agent.service import agent_service, notify_task_terminal
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.error_mapping import public_agent_event_data, public_exception_message
@@ -241,7 +242,7 @@ async def _acquire_org_slot(
     if organization_id is None:
         return True, ""
     limit = int(_s("AGENT_RUNTIME_ORG_CONCURRENCY", 4))
-    policy = str(_s("AGENT_RUNTIME_OVER_LIMIT_POLICY", "wait"))
+    policy = over_limit_policy()
     wait_seconds = float(_s("AGENT_RUNTIME_ORG_WAIT_SECONDS", 60))
     lease_seconds = max(int(_s("AGENT_RUNTIME_LEASE_MS", 30000)) // 1000, 1)
     deadline = time.monotonic() + max(wait_seconds, 0.0)
@@ -285,6 +286,8 @@ async def _settle_running(
     delivery = await checkpoint.read_final_delivery_state(task_id)
     if delivery is True:
         await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+        # Ready-snapshot completion is a real terminal outcome: notify (best-effort).
+        await notify_task_terminal(task_id, TaskStatus.COMPLETED)
         return await runtime_claim.read_task_state(task_id) or "completed"
     if delivery is None:
         logger.error("最终提交结果未知，保持 RUNNING 等待读回协调（task=%s）", log_safe(task_id))
@@ -297,6 +300,47 @@ async def _settle_running(
     state = await runtime_claim.read_task_state(task_id)
     # If the fenced write was refused, do not claim a terminal frame.
     return state if state and state != "running" else "paused"
+
+
+async def _fail_ownership_expired(task_id: str, state: str) -> ExecuteResult:
+    """Honest convergence for a queue delivery whose ownership TTL expired.
+
+    Both marker and config are gone and the row is old; leaving it skipped as
+    "unowned" forever is the residual this closes.  No tools are replayed.
+    """
+    if state == "pending" and not await runtime_claim.promote_pending_to_running(task_id):
+        return ExecuteResult(
+            "skipped_unowned", await runtime_claim.read_task_state(task_id) or ""
+        )
+    ok = await checkpoint.mark_terminal(
+        task_id,
+        TaskStatus.FAILED,
+        error="运行所有权已过期（config/owner TTL），任务无法继续执行",
+        error_type="runtime_ownership_expired",
+    )
+    if not ok:
+        return ExecuteResult(
+            "skipped_unowned", await runtime_claim.read_task_state(task_id) or ""
+        )
+    try:
+        await store.publish_event(
+            task_id,
+            "done",
+            {
+                "type": "done",
+                "content": "",
+                "task_id": task_id,
+                "task_state": "failed",
+            },
+            terminal=True,
+        )
+    except store.RuntimeUnavailable as exc:
+        logger.warning("所有权过期终态事件发布失败（task=%s）: %s", task_id, exc)
+    await store.cleanup_terminal(task_id)
+    await notify_task_terminal(
+        task_id, TaskStatus.FAILED, error="runtime_ownership_expired"
+    )
+    return ExecuteResult("ownership_expired", "failed")
 
 
 async def execute_run(
@@ -333,8 +377,21 @@ async def execute_run(
 
     try:
         # 0) Queue ownership (review B-1): inline/HITL/resume/scheduler/fork rows
-        #    have no marker.  Skip them without touching the DB (never FAILED).
+        #    have no marker.  Skip them without touching the DB (never FAILED),
+        #    except a delivery for an old row whose owner+config TTL expired:
+        #    that is converged honestly to runtime_ownership_expired.
         if not await store.is_queue_owned(task_id):
+            state = await runtime_claim.read_task_state(task_id)
+            if state in ("pending", "running"):
+                created = await runtime_claim.read_task_created_at(task_id)
+                ttl_seconds = int(_s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400))
+                if (
+                    created is not None
+                    and created < datetime.utcnow() - timedelta(seconds=ttl_seconds)
+                    and not await store.inline_lock_exists(task_id)
+                    and not await store.config_exists(task_id)
+                ):
+                    return await _fail_ownership_expired(task_id, state)
             return ExecuteResult("skipped_unowned")
         if await store.inline_lock_exists(task_id):
             return ExecuteResult("skipped_inline")
@@ -538,12 +595,16 @@ async def execute_run(
         state = await runtime_claim.read_task_state(task_id)
         if state == "running":
             state = await _settle_running(task_id)
-        await _seal(
+        published = await _seal(
             task_id,
             state,
             token=token,
             acc=acc if state == "completed" else None,
         )
+        if not published:
+            # Lease stolen before the terminal frame: report honestly, never
+            # claim "sealed".
+            return ExecuteResult("seal_refused", state or "")
         return ExecuteResult("sealed", state or "")
 
     except LeaseLost:
@@ -575,7 +636,9 @@ async def execute_run(
                 error_type=type(exc).__name__,
             )
         await _publish_error(task_id, exc, token=token)
-        await _seal(task_id, state, token=token)
+        published = await _seal(task_id, state, token=token)
+        if not published:
+            return ExecuteResult("lease_lost", state or "failed")
         return ExecuteResult("failed", state or "failed")
     finally:
         if checker is not None:

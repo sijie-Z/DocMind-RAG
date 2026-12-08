@@ -8,6 +8,8 @@ the opt-in live probe documented in the batch report.
 import asyncio
 import json
 import uuid
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
@@ -53,6 +55,26 @@ async def _make_task(factory, *, status=TaskStatus.PENDING, retry_count=0, org=7
                 query="队列任务",
                 status=status,
                 retry_count=retry_count,
+            )
+        )
+        await db.commit()
+    return task_id
+
+
+async def _make_old_task(
+    factory, *, status=TaskStatus.PENDING, age_seconds: int = 120, org=7
+) -> str:
+    """Row with an explicitly old created_at (ownership-TTL sweep tests)."""
+    task_id = uuid.uuid4().hex[:12]
+    async with factory() as db:
+        db.add(
+            AgentTask(
+                id=task_id,
+                user_id=1,
+                organization_id=org,
+                query="过期任务",
+                status=status,
+                created_at=datetime.utcnow() - timedelta(seconds=age_seconds),
             )
         )
         await db.commit()
@@ -671,3 +693,161 @@ async def test_terminal_cleanup_revokes_ownership_and_sets_event_ttl(env):
     assert not await store.is_queue_owned(task_id)
     assert not await store.config_exists(task_id)
     assert fake.expires.get(keys.events_key(task_id), 0) > 0
+
+
+# ── Reliability residuals (round 3) ────────────────────────────────────────
+
+
+async def test_reconcile_recovers_pending_crash_window_from_config_evidence(env):
+    """Residual 1: PENDING + config but no owner marker is recoverable."""
+    fake, factory = env
+    task_id = await _make_task(factory)  # no marker (legacy crash window)
+    await store.store_run_config(task_id, CFG)
+    counters = await reconcile_orphans()
+    assert counters["recovered_ownership"] == 1
+    assert counters["pending"] == 1
+    assert await store.is_queue_owned(task_id)
+    queued = {fields["task_id"] for _entry, fields in fake.streams[keys.queue_key()]}
+    assert task_id in queued
+
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "sealed"
+    assert await _status(factory, task_id) == TaskStatus.COMPLETED
+
+
+async def test_reconcile_converges_ready_running_to_completed(env, monkeypatch):
+    """Residual 2: ready final snapshot is completed, never left RUNNING."""
+    from app.agent import service as service_module
+
+    fake, factory = env
+    task_id = await _prepare_owned(factory, status=TaskStatus.RUNNING)
+
+    async def _ready(_task_id: str):
+        return True
+
+    notify = AsyncMock()
+    monkeypatch.setattr(checkpoint, "read_final_delivery_state", _ready)
+    monkeypatch.setattr(service_module, "notify_task_terminal", notify)
+
+    counters = await reconcile_orphans()
+    assert counters["completed_ready"] == 1
+    assert counters["running"] == 0
+    assert await _status(factory, task_id) == TaskStatus.COMPLETED
+    assert fake.streams.get(keys.queue_key()) in (None, [])
+    entries = await _stream(fake, task_id)
+    assert entries[-1][2]["task_state"] == "completed"
+    assert entries[-1][1]["terminal"] == "1"
+    notify.assert_awaited_once()
+    assert notify.await_args.args[1] == TaskStatus.COMPLETED
+
+
+async def test_reconcile_sweeps_expired_ownership(env, monkeypatch):
+    """Residual 3: old PENDING/RUNNING rows with expired ownership fail honestly."""
+    from app.agent import service as service_module
+
+    fake, factory = env
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_CONFIG_TTL_SECONDS", 60)
+    expired_pending = await _make_old_task(factory, status=TaskStatus.PENDING)
+    expired_running = await _make_old_task(factory, status=TaskStatus.RUNNING)
+    locked_old = await _make_old_task(factory, status=TaskStatus.PENDING)
+    await fake.setex(keys.inline_lock_key(locked_old), 60, "1")
+    notify = AsyncMock()
+    monkeypatch.setattr(service_module, "notify_task_terminal", notify)
+
+    counters = await reconcile_orphans()
+    assert counters["ownership_expired"] == 2
+    assert counters["sweep_skipped_locked"] == 1
+    for task_id in (expired_pending, expired_running):
+        row = await _row(factory, task_id)
+        assert row.status == TaskStatus.FAILED
+        assert row.last_error_type == "runtime_ownership_expired"
+        entries = await _stream(fake, task_id)
+        assert entries[-1][2]["task_state"] == "failed"
+        assert entries[-1][1]["terminal"] == "1"
+    assert await _status(factory, locked_old) == TaskStatus.PENDING
+    assert notify.await_count == 2
+
+
+async def test_worker_fails_expired_ownership_delivery(env, monkeypatch):
+    """Residual 3 (delivery path): old unowned+configless delivery fails honestly."""
+    fake, factory = env
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_CONFIG_TTL_SECONDS", 60)
+    task_id = await _make_old_task(factory, status=TaskStatus.RUNNING)
+    notify = AsyncMock()
+    monkeypatch.setattr(agent_worker, "notify_task_terminal", notify)
+    calls = []
+
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "ownership_expired"
+    assert calls == []
+    row = await _row(factory, task_id)
+    assert row.status == TaskStatus.FAILED
+    assert row.last_error_type == "runtime_ownership_expired"
+    entries = await _stream(fake, task_id)
+    assert entries[-1][2]["task_state"] == "failed"
+    assert entries[-1][1]["terminal"] == "1"
+    notify.assert_awaited_once()
+
+
+async def test_worker_does_not_fail_fresh_unowned_delivery(env):
+    """A fresh unowned delivery (no marker/config) is skipped, not failed."""
+    _, factory = env
+    task_id = await _make_task(factory)
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "skipped_unowned"
+    assert calls == []
+    assert await _status(factory, task_id) == TaskStatus.PENDING
+
+
+async def test_ready_snapshot_worker_completes_and_notifies(env, monkeypatch):
+    """Residual 4: ready-snapshot completion emits a terminal notification."""
+    _, factory = env
+    task_id = await _prepare_owned(factory)
+
+    async def _ready(_task_id: str):
+        return True
+
+    notify = AsyncMock()
+    monkeypatch.setattr(checkpoint, "read_final_delivery_state", _ready)
+    monkeypatch.setattr(agent_worker, "notify_task_terminal", notify)
+
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_no_terminal_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "sealed"
+    assert result.task_state == "completed"
+    assert await _status(factory, task_id) == TaskStatus.COMPLETED
+    notify.assert_awaited_once()
+    assert notify.await_args.args[1] == TaskStatus.COMPLETED
+
+
+async def test_lease_lost_before_seal_is_not_reported_as_sealed(env):
+    """Residual 4: a refused terminal publish must not claim "sealed"."""
+    _, factory = env
+    task_id = await _prepare_owned(factory)
+
+    async def stealing_agent(
+        *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+    ):
+        yield AgentEvent(type="chunk", content="x", task_id=task_id)
+        await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+        await store.release_lease(task_id, "w1:tok")
+        assert await store.acquire_lease(task_id, "thief")
+
+    result = await agent_worker.execute_run(
+        task_id,
+        worker_id="w1",
+        token="w1:tok",
+        run_agent=stealing_agent,
+        resolve_llm=_no_llm,
+    )
+    assert result.outcome == "seal_refused"

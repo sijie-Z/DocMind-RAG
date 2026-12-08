@@ -19,10 +19,16 @@ of the scan.  Each scope walks every page up to ``RECONCILE_MAX_ROWS``.
 Recovery sources (no double execution):
 
 - ``PENDING`` queue-owned rows — enqueue was lost (API crash, Redis failover).
+  Rows with config but no marker are a legacy crash window; config is treated as
+  queue-creation evidence and ownership is re-established before enqueueing.
 - ``RUNNING`` queue-owned rows without a lease — worker died; requeued as
   ``claim_kind=resume`` (claim moves RUNNING→FAILED→RUNNING, then checkpoint
-  resume continues).
+  resume continues).  A ready final snapshot is converged to COMPLETED (with a
+  terminal event + notification) instead of leaving the row RUNNING forever.
 - ``FAILED(runtime_lease_expired)`` — crash between the claim's two CAS steps.
+- Ownership expiry sweep — old PENDING/RUNNING rows whose config **and** owner
+  TTL expired are failed with ``runtime_ownership_expired`` (bounded, id-keyed,
+  skips inline-locked rows), instead of being skipped as "unowned" forever.
 
 Leases are checked fail-closed (Redis unreadable ⇒ assume active).
 """
@@ -31,7 +37,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import and_, or_, select
@@ -92,6 +98,114 @@ async def _scan_scope(
     )
 
 
+async def _publish_terminal(task_id: str, state: str) -> None:
+    try:
+        await store.publish_event(
+            task_id,
+            "done",
+            {
+                "type": "done",
+                "content": "",
+                "task_id": task_id,
+                "task_state": state,
+            },
+            terminal=True,
+        )
+    except store.RuntimeUnavailable as exc:
+        logger.warning("对账终态事件发布失败（task=%s）: %s", task_id, exc)
+    await store.cleanup_terminal(task_id)
+
+
+async def _notify_terminal(task_id: str, state: TaskStatus, *, error: str | None = None) -> None:
+    try:
+        from app.agent.service import notify_task_terminal
+
+        await notify_task_terminal(task_id, state, error=error)
+    except Exception as exc:  # noqa: BLE001 - notification is best-effort
+        logger.debug("对账终态通知失败（task=%s）: %s", task_id, exc)
+
+
+async def _converge_ready(task_id: str, counters: dict[str, int]) -> None:
+    """RUNNING + ready final snapshot: complete it without replaying tools.
+
+    The answer is already durably committed; leaving the row RUNNING forever
+    (previous ``skipped_ready``) is a lie.  Mark COMPLETED, publish one terminal
+    event (so any follower ends) and notify.
+    """
+    ok = await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+    if not ok:
+        counters["skipped_ready"] += 1
+        return
+    await _publish_terminal(task_id, "completed")
+    await _notify_terminal(task_id, TaskStatus.COMPLETED)
+    counters["completed_ready"] += 1
+
+
+async def _fail_ownership_expired(
+    task_id: str, status: TaskStatus, counters: dict[str, int]
+) -> None:
+    """Old PENDING/RUNNING row with no owner/config and no inline lock.
+
+    Ownership TTL expiry used to leave these rows skipped as "unowned" forever.
+    Converge honestly to FAILED (``runtime_ownership_expired``) + terminal event.
+    """
+    if status == TaskStatus.PENDING:
+        # PENDING→FAILED is not a legal edge; acquire the row first.
+        if not await runtime_claim.promote_pending_to_running(task_id):
+            counters["sweep_skipped_changed"] += 1
+            return
+    ok = await checkpoint.mark_terminal(
+        task_id,
+        TaskStatus.FAILED,
+        error="运行所有权已过期（config/owner TTL），任务无法继续执行",
+        error_type="runtime_ownership_expired",
+    )
+    if not ok:
+        counters["sweep_skipped_changed"] += 1
+        return
+    await _publish_terminal(task_id, "failed")
+    await _notify_terminal(task_id, TaskStatus.FAILED, error="runtime_ownership_expired")
+    counters["ownership_expired"] += 1
+
+
+async def _sweep_expired_ownership(
+    counters: dict[str, int],
+    *,
+    batch: int,
+    max_rows: int,
+    ttl_seconds: int,
+    now: datetime,
+) -> None:
+    """Fail queue-owned rows whose config/owner TTL expired (bounded)."""
+    cutoff = now - timedelta(seconds=max(int(ttl_seconds), 0))
+    not_expired = or_(AgentTask.expires_at.is_(None), AgentTask.expires_at > now)
+    condition = and_(AgentTask.created_at < cutoff, not_expired)
+    async for task_id, status, _retry_count, _error_type in _scan_scope(
+        [TaskStatus.PENDING, TaskStatus.RUNNING],
+        batch=batch,
+        max_rows=max_rows,
+        extra_condition=condition,
+    ):
+        try:
+            if await store.inline_lock_exists(task_id):
+                counters["sweep_skipped_locked"] += 1
+                continue
+            if await store.is_queue_owned(task_id):
+                continue  # active owner; the requeue scope handles it
+            if await store.config_exists(task_id):
+                continue  # config is queue-creation evidence; recovery scope handles it
+            if await checkpoint.read_final_delivery_state(task_id) is True:
+                # A ready answer outranks expired ownership: complete, don't fail.
+                await _converge_ready(task_id, counters)
+                continue
+            await _fail_ownership_expired(task_id, status, counters)
+        except store.RuntimeUnavailable:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one bad row must not stop the sweep
+            counters["errors"] += 1
+            logger.warning("所有权过期清扫失败（task=%s）: %s", task_id, exc)
+
+
 async def _requeue_owned_row(
     task_id: str,
     status: TaskStatus,
@@ -104,28 +218,49 @@ async def _requeue_owned_row(
     if await store.inline_lock_exists(task_id):
         counters["skipped_locked"] += 1
         return
-    if not await store.is_queue_owned(task_id):
-        counters["skipped_unowned"] += 1
-        return
-    if not await store.config_exists(task_id):
-        counters["skipped_config"] += 1
-        return
+    owned = await store.is_queue_owned(task_id)
+    config_present = await store.config_exists(task_id)
 
     if status == TaskStatus.PENDING:
+        if not owned and config_present:
+            # Crash-window recovery (residual 1): the queue API writes config +
+            # owner before the DB row, but rows created by older builds could
+            # still have config without a marker.  Config is queue-creation
+            # evidence for PENDING rows (inline never persists PENDING), so
+            # re-establish ownership and enqueue.
+            try:
+                await store.mark_queue_owned(task_id)
+            except store.RuntimeUnavailable:
+                raise
+            owned = True
+            counters["recovered_ownership"] += 1
+        if not owned:
+            counters["skipped_unowned"] += 1
+            return
+        if not config_present:
+            counters["skipped_config"] += 1
+            return
         await store.enqueue_run(task_id, claim_kind="fresh")
         counters["pending"] += 1
         return
+
     if status == TaskStatus.RUNNING:
+        if not owned:
+            counters["skipped_unowned"] += 1
+            return
+        if not config_present:
+            counters["skipped_config"] += 1
+            return
         if await store.lease_exists(task_id):
             counters["skipped_active"] += 1
             return
         if await checkpoint.read_final_delivery_state(task_id) is True:
-            # Answer already committed (ready snapshot); never replay tools.
-            counters["skipped_ready"] += 1
+            await _converge_ready(task_id, counters)
             return
         await store.enqueue_run(task_id, claim_kind="resume")
         counters["running"] += 1
         return
+
     # FAILED(lease-expired) crash leftovers.
     if int(retry_count or 0) >= max_attempts:
         counters["skipped_exhausted"] += 1
@@ -137,19 +272,25 @@ async def _requeue_owned_row(
 async def reconcile_orphans(
     *, batch: int | None = None, max_rows: int | None = None
 ) -> dict[str, int]:
-    """Scan both bounded scopes and re-enqueue queue-owned orphaned runs.
+    """Sweep expired ownership, then requeue queue-owned orphaned runs.
 
     Returns counters for logs/tests.  Raises :class:`store.RuntimeUnavailable`
     if the queue/ownership store is unusable (the worker cannot operate without
     Redis and will retry).
     """
     page = int(batch if batch is not None else _s("AGENT_RUNTIME_RECONCILE_BATCH", 200))
-    limit = int(max_rows if max_rows is not None else _s("AGENT_RUNTIME_RECONCILE_MAX_ROWS", 5000))
+    limit = int(
+        max_rows if max_rows is not None else _s("AGENT_RUNTIME_RECONCILE_MAX_ROWS", 5000)
+    )
     max_attempts = int(_s("AGENT_RUNTIME_MAX_ATTEMPTS", 2))
+    ttl_seconds = int(_s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400))
     counters = {
         "pending": 0,
         "running": 0,
         "failed": 0,
+        "completed_ready": 0,
+        "ownership_expired": 0,
+        "recovered_ownership": 0,
         "skipped": 0,
         "skipped_locked": 0,
         "skipped_unowned": 0,
@@ -157,11 +298,23 @@ async def reconcile_orphans(
         "skipped_active": 0,
         "skipped_ready": 0,
         "skipped_exhausted": 0,
+        "sweep_skipped_locked": 0,
+        "sweep_skipped_changed": 0,
         "errors": 0,
     }
     # The DB expiry filter requires a naive UTC boundary (column is naive UTC).
     now = datetime.utcnow()
     not_expired = or_(AgentTask.expires_at.is_(None), AgentTask.expires_at > now)
+
+    # Residual 3 first: fail rows whose ownership evidence expired, so the
+    # requeue scopes no longer see them as "unowned" leftovers.
+    await _sweep_expired_ownership(
+        counters,
+        batch=page,
+        max_rows=limit,
+        ttl_seconds=ttl_seconds,
+        now=now,
+    )
 
     scopes = [
         ([TaskStatus.PENDING, TaskStatus.RUNNING], not_expired),
@@ -199,7 +352,19 @@ async def reconcile_orphans(
         + counters["skipped_ready"]
         + counters["skipped_exhausted"]
     )
-    if any(counters[key] for key in ("pending", "running", "failed", "errors", "skipped_locked")):
+    if any(
+        counters[key]
+        for key in (
+            "pending",
+            "running",
+            "failed",
+            "completed_ready",
+            "ownership_expired",
+            "recovered_ownership",
+            "errors",
+            "skipped_locked",
+        )
+    ):
         logger.info("Agent Runtime 对账: %s", counters)
     return counters
 

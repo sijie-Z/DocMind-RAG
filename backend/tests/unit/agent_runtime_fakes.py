@@ -274,6 +274,7 @@ async def make_runtime_db(monkeypatch, path):
 
     import app.models  # noqa: F401 — register all tables
     from app.agent import checkpoint as checkpoint_module
+    from app.agent import service as service_module
     from app.agent import tool_ledger as tool_ledger_module
     from app.agent.runtime import claim as claim_module
     from app.agent.runtime import reconcile as reconcile_module
@@ -285,6 +286,7 @@ async def make_runtime_db(monkeypatch, path):
         await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(checkpoint_module, "AsyncSessionLocal", factory)
+    monkeypatch.setattr(service_module, "AsyncSessionLocal", factory)
     monkeypatch.setattr(tool_ledger_module, "AsyncSessionLocal", factory)
     monkeypatch.setattr(claim_module, "AsyncSessionLocal", factory)
     monkeypatch.setattr(reconcile_module, "AsyncSessionLocal", factory)

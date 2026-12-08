@@ -730,17 +730,21 @@ async def create_pending_task(
     organization_id: int | None,
     query: str,
     session_id: str | None = None,
+    task_id: str | None = None,
 ) -> str | None:
     """建一条 **PENDING** 任务行（queue 模式入队前；批次四十八）。
 
     与 :func:`create_task` 的唯一区别：不把状态推进到 RUNNING——由 worker 在
     领取时经条件更新（CAS）完成 PENDING→RUNNING。inline 模式仍走 create_task
     （PENDING→RUNNING 同事务），行为不变。
+
+    ``task_id``：queue API 先写 Redis config/owner 再落 DB 行时使用同一个 id
+    （消除"DB 已提交、所有权尚未写入"的崩溃窗口）。
     """
     try:
         async with AsyncSessionLocal() as db:
             task = AgentTask(
-                id=uuid.uuid4().hex[:12],
+                id=task_id or uuid.uuid4().hex[:12],
                 user_id=user_id,
                 organization_id=organization_id,
                 session_id=session_id or None,

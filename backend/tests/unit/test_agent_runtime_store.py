@@ -388,3 +388,13 @@ def test_invalid_runtime_mode_does_not_fail_settings_and_falls_back(monkeypatch)
         Settings(AGENT_RUNTIME_STREAM_MAXLEN=0)
     with pytest.raises(PydanticValidationError):
         Settings(AGENT_RUNTIME_WORKER_CONCURRENCY=0)
+
+
+def test_invalid_over_limit_policy_does_not_fail_settings_and_falls_back(monkeypatch):
+    from app.agent.runtime import over_limit_policy
+    from app.core.config import Settings
+
+    constructed = Settings(AGENT_RUNTIME_OVER_LIMIT_POLICY="queue-but-typo")
+    assert constructed.AGENT_RUNTIME_OVER_LIMIT_POLICY == "queue-but-typo"
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_OVER_LIMIT_POLICY", "queue-but-typo")
+    assert over_limit_policy() == "wait"

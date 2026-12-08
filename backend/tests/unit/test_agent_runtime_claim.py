@@ -180,6 +180,21 @@ async def test_create_pending_task_stays_pending_while_inline_create_runs(env):
     assert await _status(factory, inline_id) == TaskStatus.RUNNING
 
 
+async def test_create_pending_task_accepts_pre_generated_id(env):
+    """Residual 1: Redis config/owner are written under this id before the DB row."""
+    _, factory = env
+    task_id = "pregen123456"
+    created = await checkpoint.create_pending_task(
+        user_id=1,
+        organization_id=7,
+        query="队列",
+        session_id=None,
+        task_id=task_id,
+    )
+    assert created == task_id
+    assert await _status(factory, task_id) == TaskStatus.PENDING
+
+
 async def test_read_task_state_and_org(env):
     _, factory = env
     task_id = await _make_task(factory)
