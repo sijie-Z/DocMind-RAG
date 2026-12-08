@@ -851,3 +851,113 @@ async def test_lease_lost_before_seal_is_not_reported_as_sealed(env):
         resolve_llm=_no_llm,
     )
     assert result.outcome == "seal_refused"
+
+
+# ── R-3 re-review: expiry sweep over-reach guards ──────────────────────────
+
+
+async def test_sweep_skips_active_lease_even_if_old(env, monkeypatch):
+    """R-3: a >TTL run still holding an active lease must not be failed."""
+    from app.agent import service as service_module
+
+    fake, factory = env
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_CONFIG_TTL_SECONDS", 60)
+    task_id = await _make_old_task(factory, status=TaskStatus.RUNNING)
+    assert await store.acquire_lease(task_id, "active-worker")
+    notify = AsyncMock()
+    monkeypatch.setattr(service_module, "notify_task_terminal", notify)
+
+    counters = await reconcile_orphans()
+    assert counters["ownership_expired"] == 0
+    assert counters["sweep_skipped_lease"] == 1
+    assert await _status(factory, task_id) == TaskStatus.RUNNING
+    notify.assert_not_awaited()
+
+
+async def test_worker_expiry_skips_active_lease(env, monkeypatch):
+    """R-3: the worker delivery expiry branch also respects an active lease."""
+    fake, factory = env
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_CONFIG_TTL_SECONDS", 60)
+    task_id = await _make_old_task(factory, status=TaskStatus.RUNNING)
+    assert await store.acquire_lease(task_id, "active-worker")
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent([]), resolve_llm=_no_llm
+    )
+    assert result.outcome == "skipped_active_lease"
+    assert await _status(factory, task_id) == TaskStatus.RUNNING
+
+
+async def test_sweep_skips_fork_clone(env, monkeypatch):
+    """R-3: issue #499 fork clones are legitimate PENDING rows without ownership."""
+    from app.agent import service as service_module
+
+    fake, factory = env
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_CONFIG_TTL_SECONDS", 60)
+    task_id = await _make_old_task(factory, status=TaskStatus.PENDING)
+    async with factory() as db:
+        row = await db.get(AgentTask, task_id)
+        row.context_snapshot = {
+            "v": 1,
+            "ctx": {"query": "fork"},
+            "plan": None,
+            "run": {"fork_origin": {"source_task_id": "src-task"}},
+        }
+        await db.commit()
+    notify = AsyncMock()
+    monkeypatch.setattr(service_module, "notify_task_terminal", notify)
+
+    counters = await reconcile_orphans()
+    assert counters["ownership_expired"] == 0
+    assert counters["sweep_skipped_fork"] == 1
+    assert await _status(factory, task_id) == TaskStatus.PENDING
+    notify.assert_not_awaited()
+
+    # A queue delivery for the same fork clone must also skip untouched.
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent([]), resolve_llm=_no_llm
+    )
+    assert result.outcome == "skipped_unowned"
+    assert await _status(factory, task_id) == TaskStatus.PENDING
+
+
+async def test_worker_heartbeat_refreshes_ownership_ttl(env, monkeypatch):
+    """R-3: a live run extends owner/config TTL instead of aging out."""
+    fake, factory = env
+    task_id = await _prepare_owned(factory)
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_CONFIG_TTL_SECONDS", 3600)
+    # Age the keys down: only the heartbeat can restore the long TTL.
+    fake.expires[keys.owner_key(task_id)] = 1
+    fake.expires[keys.config_key(task_id)] = 1
+    observed: dict[str, int | None] = {}
+
+    async def slow_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
+        for _ in range(3):
+            await asyncio.sleep(0.08)
+            observed["owner"] = fake.expires.get(keys.owner_key(task_id))
+            observed["config"] = fake.expires.get(keys.config_key(task_id))
+            yield AgentEvent(type="thinking", content="tick", task_id=task_id)
+        await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=slow_agent, resolve_llm=_no_llm
+    )
+    assert result.outcome == "sealed"
+    assert observed["owner"] == 3600
+    assert observed["config"] == 3600
+
+
+async def test_reconcile_failed_scope_requires_ownership(env):
+    """R-3: unowned FAILED(lease_expired) rows are not re-enqueued."""
+    fake, factory = env
+    task_id = await _make_old_task(factory, status=TaskStatus.FAILED)
+    async with factory() as db:
+        row = await db.get(AgentTask, task_id)
+        row.last_error_type = runtime_claim.LEASE_EXPIRED_ERROR_TYPE
+        await db.commit()
+
+    counters = await reconcile_orphans()
+    assert counters["failed"] == 0
+    assert counters["skipped_unowned"] == 1
+    assert fake.streams.get(keys.queue_key()) in (None, [])
+    assert await _status(factory, task_id) == TaskStatus.FAILED

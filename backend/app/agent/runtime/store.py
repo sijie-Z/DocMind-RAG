@@ -254,6 +254,30 @@ async def cleanup_terminal(task_id: str) -> None:
         logger.debug("终态事件流 TTL 刷新失败（task=%s）: %s", task_id, exc)
 
 
+async def refresh_ownership_ttl(task_id: str, *, ttl_seconds: int | None = None) -> bool:
+    """Refresh the owner/config TTLs for a live run (heartbeat companion).
+
+    A run longer than ``AGENT_RUNTIME_CONFIG_TTL_SECONDS`` must not age out while
+    executing; the worker heartbeat extends both keys.  Returns False when
+    neither key exists (ownership already gone).
+    """
+    ttl = int(
+        ttl_seconds
+        if ttl_seconds is not None
+        else _s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400)
+    )
+    try:
+        client = _redis()
+        refreshed = False
+        for key in (keys.owner_key(task_id), keys.config_key(task_id)):
+            if await client.expire(key, ttl):
+                refreshed = True
+        return refreshed
+    except Exception as exc:  # noqa: BLE001 - heartbeat must not crash the run
+        logger.debug("所有权 TTL 续期失败（task=%s）: %s", task_id, exc)
+        return False
+
+
 # ── Queue（agent:runs + consumer group）─────────────────────────────────────
 
 
@@ -569,6 +593,7 @@ __all__ = [
     "config_exists",
     "inline_lock_exists",
     "cleanup_terminal",
+    "refresh_ownership_ttl",
     "enqueue_run",
     "ensure_group",
     "read_run",

@@ -193,6 +193,41 @@ async def revoke_runtime_ownership(task_id: str | None) -> None:
         )
 
 
+async def is_fork_clone(task_id: str | None) -> bool:
+    """True when the task snapshot carries ``run.fork_origin`` (issue #499).
+
+    Fork clones legitimately sit in PENDING with **no** queue marker/config and
+    live up to ``TASK_EXPIRES_DAYS``; ownership-expiry sweeps must not fail them
+    or notify the user.  Corrupt/unparseable snapshots are treated as
+    non-clones (same conservative precedent as session fork's active-task scan).
+    """
+    if not task_id:
+        return False
+    try:
+        async with AsyncSessionLocal() as db:
+            raw_snapshot: Any | None = None
+            try:
+                cursor = await db.execute(
+                    select(AgentTask.context_snapshot).where(AgentTask.id == task_id)
+                )
+                raw_snapshot = cursor.scalar_one_or_none()
+            except (TypeError, ValueError) as e:
+                logger.warning(
+                    "checkpoint 快照列反序列化失败（task=%s，fork 判定）：按非克隆处理：%s",
+                    log_safe(task_id),
+                    log_safe(e),
+                )
+                return False
+    except Exception as exc:  # noqa: BLE001 - unreadable row: do not fail it
+        logger.debug("fork 克隆判定读取失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+        return True
+    envelope = parse_snapshot(raw_snapshot)
+    if envelope is None:
+        return False
+    run_state = envelope.get("run")
+    return isinstance(run_state, dict) and isinstance(run_state.get("fork_origin"), dict)
+
+
 # ── HITL：协作式取消旗（approval.py / 端点 / loop 检查点共用）────────────────
 
 # 取消旗 TTL：够穿越"用户点取消 → 活跃 run 在检查点观察到"的窗口；留 24h 让

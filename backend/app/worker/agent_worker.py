@@ -377,6 +377,12 @@ async def execute_run(
         if not await store.is_queue_owned(task_id):
             state = await runtime_claim.read_task_state(task_id)
             if state in ("pending", "running"):
+                if await store.lease_exists(task_id):
+                    # A live worker owns this run (possibly >TTL); never fail it.
+                    return ExecuteResult("skipped_active_lease", state)
+                if await checkpoint.is_fork_clone(task_id):
+                    # issue #499 fork clones are legitimately PENDING/unowned.
+                    return ExecuteResult("skipped_unowned", state)
                 created = await runtime_claim.read_task_created_at(task_id)
                 ttl_seconds = int(_s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400))
                 if (
@@ -552,6 +558,7 @@ async def execute_run(
 
         async def _heartbeat() -> None:
             slot_ttl = max(int(_s("AGENT_RUNTIME_LEASE_MS", 30000)) // 1000 * 2, 60)
+            config_ttl = int(_s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400))
             while True:
                 await asyncio.sleep(heartbeat)
                 if not await store.renew_lease(task_id, token):
@@ -559,6 +566,8 @@ async def execute_run(
                     if not producer.done():
                         producer.cancel()
                     return
+                # A live run must not age out of its owner/config TTL.
+                await store.refresh_ownership_ttl(task_id, ttl_seconds=config_ttl)
                 # A long run must not lose its per-org slot to the TTL safety net.
                 if org_id is not None:
                     await store.renew_org_slot(org_id, ttl_seconds=slot_ttl)

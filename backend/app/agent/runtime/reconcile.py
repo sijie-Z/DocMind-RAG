@@ -190,6 +190,16 @@ async def _sweep_expired_ownership(
             if await store.inline_lock_exists(task_id):
                 counters["sweep_skipped_locked"] += 1
                 continue
+            if await store.lease_exists(task_id):
+                # An active worker lease outranks age: a >TTL live run must not
+                # be failed while it is still executing (fail-closed read).
+                counters["sweep_skipped_lease"] += 1
+                continue
+            if await checkpoint.is_fork_clone(task_id):
+                # issue #499 fork clones: PENDING without queue ownership is
+                # legitimate and can live for TASK_EXPIRES_DAYS.
+                counters["sweep_skipped_fork"] += 1
+                continue
             if await store.is_queue_owned(task_id):
                 continue  # active owner; the requeue scope handles it
             if await store.config_exists(task_id):
@@ -261,7 +271,15 @@ async def _requeue_owned_row(
         counters["running"] += 1
         return
 
-    # FAILED(lease-expired) crash leftovers.
+    # FAILED(lease-expired) crash leftovers.  Ownership evidence is mandatory
+    # here too: unowned FAILED rows must not be re-enqueued (the worker delivery
+    # path would otherwise run the expiry branch on them).
+    if not owned:
+        counters["skipped_unowned"] += 1
+        return
+    if not config_present:
+        counters["skipped_config"] += 1
+        return
     if int(retry_count or 0) >= max_attempts:
         counters["skipped_exhausted"] += 1
         return
@@ -297,6 +315,8 @@ async def reconcile_orphans(
         "skipped_ready": 0,
         "skipped_exhausted": 0,
         "sweep_skipped_locked": 0,
+        "sweep_skipped_lease": 0,
+        "sweep_skipped_fork": 0,
         "sweep_skipped_changed": 0,
         "errors": 0,
     }
