@@ -147,6 +147,22 @@ class AISettings(BaseSettings):
     # 不同端点互不封锁。0 = 关闭负缓存。
     LLM_UNREACHABLE_COOLDOWN_SECONDS: float = Field(default=5.0, ge=0.0)
 
+    # ── LLM 自动故障切换（批次四十七）────────────────────────────────────
+    # 默认关闭：关闭时 ``create_chat_completion`` 走与修前逐字节相同的单调用
+    # 路径（不解析链、不建 provider 客户端、不触碰熔断器）。开启后，主调用在
+    # 401/403/429/5xx/连接不可达/建流前超时时，按 ``LLM_FAILOVER_CHAIN`` 顺序
+    # 尝试备用 provider；400/422 等调用方错误不切换。**密钥只来自环境变量**，
+    # 不进日志/审计/响应；进程级熔断按 provider（name+base_url）隔离。
+    LLM_FAILOVER_ENABLED: bool = False
+    # JSON 数组，元素 {name, base_url, api_key, model, timeout_seconds?}。
+    # 用 str 而非结构化字段是刻意的：非法 JSON / 空数组 / 缺字段必须在运行时
+    # 「告警并保持关闭」，不能在 Settings 构造期抛 ValidationError 让进程起不来。
+    # 该字段含明文密钥，``mask_secrets`` 会整体打码（--dump-config 不泄露）。
+    LLM_FAILOVER_CHAIN: str = ""
+    # 备用 provider 失败后的熔断冷却（秒）；窗口内该 provider 被跳过。
+    # 任一成功清除。0 = 关闭熔断（每次仍尝试）。
+    LLM_FAILOVER_COOLDOWN_SECONDS: float = Field(default=60.0, ge=0.0)
+
     # 多模态输入（图片）：默认关闭 → 图片一律走 OCR 降级路径，行为与现状完全一致。
     # 只有 MULTIMODAL_ENABLED=true 且模型名命中 VISION_MODEL_ALLOWLIST 时，
     # 才把图片作为 image_url content part 直接交给视觉模型（见 core/multimodal.py）。
