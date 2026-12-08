@@ -54,6 +54,7 @@ from app.schemas.public_kb import (
     PublicKbSearchRequest,
 )
 from app.services import openai_compat_service as compat
+from app.services import public_kb_analytics_service as analytics
 from app.services import public_kb_service as service
 from app.services.audit_service import audit_service
 from app.services.organization_settings_service import organization_settings_service
@@ -153,6 +154,18 @@ async def _audit(
         )
     except Exception as e:  # noqa: BLE001 — 审计是旁路
         logger.warning("Write kb publication audit failed: %s", type(e).__name__)
+
+
+async def _record_view_analytics(publication_id: str) -> None:
+    """公开元数据成功读取 → 当日 views +1（iframe/嵌入同用本端点，同口径）。
+
+    统计是旁路：服务层已自行捕获异常，这里再包一层，保证任何统计故障都
+    不会把成功的公开请求变成 500。
+    """
+    try:
+        await analytics.record_view(publication_id)
+    except Exception as e:  # noqa: BLE001 — 统计是旁路
+        logger.warning("Record public kb view failed: %s", type(e).__name__)
 
 
 async def _view_for(
@@ -493,7 +506,15 @@ async def get_public_kb(
             raise
         _check_link_rate_limit(token)
         _set_public_headers(response)
-        return {"success": True, "data": service.public_metadata(publication)}
+        data = service.public_metadata(publication)
+        # 只有成功解析 token 且通过限流的元数据读取才计数；404/429/开关关闭
+        # 都在此之前返回，不会产生浏览数。iframe 嵌入页同样走本端点。
+        # 响应已构造完毕，本路径不再需要请求 DB：先释放请求连接，再由统计
+        # 服务打开自己的 session。否则每个元数据请求会同时占用两条池连接，
+        # 小池/高并发下互相等待到 pool_timeout，拖垮公开与其它 API。
+        await db.close()
+        await _record_view_analytics(publication.id)
+        return {"success": True, "data": data}
     except NotFoundError:
         raise
     except AppError:
@@ -591,6 +612,23 @@ def _chat_usage_pair(usage: tuple[int, int] | None) -> tuple[int, int]:
         return 0, 0
 
 
+async def _record_chat_analytics(publication, usage: tuple[int, int] | None) -> None:
+    """成功完成的公开聊天 → chat_requests +1、消息 +2、实际 tokens 累加。
+
+    调用点只在成功路径（非流式 200 / 流式 done）；失败、限流、预算拒绝、
+    开关关闭、生成错误均不得调用。统计失败只 warning，不反噬回答。
+    """
+    input_tokens, output_tokens = _chat_usage_pair(usage)
+    try:
+        await analytics.record_chat(
+            publication.id,
+            messages=analytics.CHAT_MESSAGES_PER_REQUEST,
+            tokens=input_tokens + output_tokens,
+        )
+    except Exception as e:  # noqa: BLE001 — 统计是旁路
+        logger.warning("Record public kb chat analytics failed: %s", type(e).__name__)
+
+
 async def _finalize_chat(
     *,
     db: AsyncSession,
@@ -664,10 +702,15 @@ async def _stream_chat(
     """
     completion: AsyncGenerator[str, None] | None = None
     usage: tuple[int, int] | None = None
+    # 只有「完整生成并发出 done」的成功请求才计入分析；生成错误/中途断连不计
+    # （token 成本仍按既有口径记账）。零上下文同样是一次成功响应，但 tokens=0。
+    completed = False
+    generated = False
     try:
         yield _sse_event("sources", {"sources": citations})
         if not context:
             # 零白名单/零命中：不调用 LLM（不产生可被幻觉利用的空上下文回答）。
+            completed = True
             yield _sse_event("done", {"done": True, "source_count": 0})
             return
         try:
@@ -684,11 +727,13 @@ async def _stream_chat(
                 if text:
                     yield _sse_event("delta", {"delta": text})
             usage = compat.current_token_usage()
+            generated = True
         except Exception as exc:  # noqa: BLE001 — 生成错误必须落成 SSE error
             _status, code, message_text = _chat_error(exc)
             logger.warning("Public kb chat stream failed: %s", type(exc).__name__)
             yield _sse_event("error", {"error_code": code, "message": message_text})
             return
+        completed = True
         yield _sse_event("done", {"done": True, "source_count": len(citations)})
     finally:
         with anyio.CancelScope(shield=True):
@@ -705,6 +750,9 @@ async def _stream_chat(
                 stream=True,
                 source_count=len(citations),
             )
+            if completed:
+                # 零上下文路径没有真实 LLM 调用，不能拿进程里的旧 usage 充数。
+                await _record_chat_analytics(publication, final_usage if generated else None)
 
 
 async def _non_stream_chat(
@@ -726,6 +774,8 @@ async def _non_stream_chat(
             stream=False,
             source_count=0,
         )
+        # 零上下文也是一次成功响应（200 + 空回答）：计一次聊天请求，tokens=0。
+        await _record_chat_analytics(publication, None)
         return {"answer": "", "sources": []}
     try:
         answer = await compat.collect_completion(
@@ -748,13 +798,16 @@ async def _non_stream_chat(
         )
         logger.warning("Public kb chat completion failed: %s", type(exc).__name__)
         raise _chat_app_error(exc) from exc
+    usage = compat.current_token_usage()
     await _finalize_chat(
         db=db,
         publication=publication,
-        usage=compat.current_token_usage(),
+        usage=usage,
         stream=False,
         source_count=len(citations),
     )
+    # 只有完整生成（200）才计聊天分析；失败路径已在上面提前 raise。
+    await _record_chat_analytics(publication, usage)
     return {"answer": answer, "sources": citations}
 
 

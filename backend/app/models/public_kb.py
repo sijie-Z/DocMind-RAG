@@ -19,9 +19,20 @@ documents 删除链路保持一致：删除文档时由 ``_DOCUMENT_CHILD_MODELS
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint, text
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
@@ -141,4 +152,62 @@ class DocumentPublication(Base):
         server_default=func.now(),
         nullable=False,
         comment="加入白名单时间",
+    )
+
+
+class KbPublicationDailyStats(Base):
+    """公开知识库按日聚合统计（批次四十六）。
+
+    一行 = 一个发布在一个 UTC 自然日的聚合计数，**不含任何个人数据**
+    （无 IP / UA / 访客标识 / query / 回答 / token 明文），只保留可安全展示的
+    汇总值。``(publication_id, day)`` 为复合主键，写入走原子 upsert
+    （MySQL ``ON DUPLICATE KEY UPDATE`` / SQLite ``ON CONFLICT DO UPDATE``），
+    并发请求不会互相覆盖。发布删除时由外键级联清理；服务层按发布保留最近
+    90 天（见 ``public_kb_analytics_service.RETENTION_DAYS``）。
+    """
+
+    __tablename__ = "kb_publication_daily_stats"
+    __table_args__ = (
+        # 清理/按日扫描的支撑索引；主键已覆盖 (publication_id, day) 查询。
+        Index("ix_kb_publication_daily_stats_day", "day"),
+    )
+
+    publication_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("kb_publication.id", ondelete="CASCADE"),
+        primary_key=True,
+        comment="所属发布 id（发布删除时级联清理）",
+    )
+    day: Mapped[date] = mapped_column(
+        Date,
+        primary_key=True,
+        comment="UTC 自然日（DATE；跨日边界固定为 UTC 00:00）",
+    )
+    views: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+        comment="成功的公开元数据读取次数（含 iframe/嵌入加载）",
+    )
+    chat_requests: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+        comment="成功的公开聊天请求次数（失败/限流/预算拒绝不计）",
+    )
+    chat_messages: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+        comment="成功问答交换的消息条数（访客 1 + 回答 1）",
+    )
+    tokens: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+        comment="成功聊天实际消耗的 token（input + output）",
     )
