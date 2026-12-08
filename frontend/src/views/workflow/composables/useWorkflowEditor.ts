@@ -24,6 +24,7 @@ import { agentApi } from '@/api/agent'
 import { apiUnwrap } from '@/utils/apiUnwrap'
 import type { SkillInfo } from '@/types/agent'
 import { useDedupedMessage } from '@/utils/message'
+import { resolveNodeOverlaps } from '../utils/nodeLayout'
 // 画布根组件（VueFlow/Background/Controls/MiniMap）的 import 归 editor.vue
 // ——模板作用域解析要求绑定在编辑器文件本身（W1 修复）；此处仅保留样式副作用
 import '@vue-flow/core/dist/style.css'
@@ -411,8 +412,10 @@ const loadTemplate = (type: string) => {
   const template = templates[type]
   if (template) {
     workflowStore.workflowName = template.name
-    workflowStore.setNodes(template.nodes as unknown as WorkflowNode[])
+    workflowStore.setNodes(resolveNodeOverlaps(template.nodes as unknown as WorkflowNode[], true))
     workflowStore.setEdges(template.edges as unknown as WorkflowEdge[])
+    // 重新排布后视口回到能看见全部节点的范围，避免节点被推到画布右侧看不见。
+    setTimeout(() => doFitView({ padding: 0.2 }), 150)
     message.success('模板加载成功')
   }
 }
@@ -521,7 +524,7 @@ const buildNode = (
     skillName: '', skillId: '',           // Skill 选择器
   }
   return {
-    id: `${type}_${Date.now()}`,
+    id: `${type}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     type,
     position,
     data: { label: label || type, type, ...defaultData }
@@ -1009,6 +1012,9 @@ async function loadWorkflowById(id: number) {
     const workflow = apiUnwrap<Workflow>(res)
     if (workflow) {
       workflowStore.loadWorkflow(workflow)
+      // 旧存档可能因旧模板间距（200×100）导致节点重叠；仅在检测到重叠时
+      // 做最小位移，未重叠的既有布局保持不变。
+      workflowStore.setNodes(resolveNodeOverlaps(workflowStore.nodes.value, false))
       // 记录已持久化版本的节点数：空画布保护的「source 非空」判定依据
       lastPersistedNodeCount = workflow.flow_data?.nodes?.length ?? 0
       // B8：加载到的就是服务端已保存版本。等深度 watcher 先消化掉加载引发的

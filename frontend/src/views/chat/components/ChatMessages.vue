@@ -239,7 +239,7 @@
 
               <!-- T11：键盘/触屏可达的操作排——hover 显隐只在支持 hover 的设备上生效，
                    键盘 :focus-visible 与无 hover 设备常显（样式见 scoped CSS） -->
-              <div v-if="message.messageType === 'assistant'" class="msg-actions flex items-center gap-1 mt-2" data-testid="message-actions">
+              <div v-if="message.messageType === 'assistant' && !(isLoading && index === messages.length - 1)" class="msg-actions flex items-center gap-1 mt-2" data-testid="message-actions">
                 <n-tooltip trigger="hover">
                   <template #trigger>
                     <n-button size="tiny" quaternary circle
@@ -280,8 +280,10 @@
         </DynamicScrollerItem>
       </DynamicScroller>
 
-      <!-- Loading indicator（E7：生成态专用，历史加载走上方 history-loading） -->
-      <div v-if="isLoading" data-testid="generation-loading" class="flex gap-4 animate-pulse">
+      <!-- Loading indicator（E7：生成态专用，历史加载走上方 history-loading）。
+           已有流式 assistant 占位消息时不再重复显示（否则会出现「气泡内光标 +
+           全局 sparkles 三点」两套等待指示）。 -->
+      <div v-if="showGenerationLoading" data-testid="generation-loading" class="flex gap-4 animate-pulse">
         <div class="w-10 h-10 bg-white dark:bg-gray-800 rounded-2xl border border-gray-200 dark:border-gray-700 flex items-center justify-center shadow-sm">
           <n-icon size="20" class="text-primary-600 dark:text-primary-400 animate-spin-slow"><SparklesOutline /></n-icon>
         </div>
@@ -313,7 +315,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { SparklesOutline, ArrowForwardOutline, ArrowDownOutline, ThumbsUpOutline, ThumbsDownOutline, CopyOutline, DocumentTextOutline, RefreshOutline, ChevronDownOutline, ChevronForwardOutline, StopCircleOutline } from '@vicons/ionicons5'
 import DocMindMark from '@/components/brand/DocMindMark.vue'
@@ -337,7 +339,7 @@ const chatContainer = ref<HTMLElement>()
 
 defineExpose({ scrollEl: chatContainer })
 
-defineProps<{
+const props = defineProps<{
   messages: ChatMessage[]
   isLoading: boolean
   /** E7：历史加载态（与生成态 isLoading 分离，二者互斥出现） */
@@ -346,6 +348,14 @@ defineProps<{
   userAvatar?: string
   suggestions: { title: string; desc: string }[]
 }>()
+
+// 流式 assistant 占位气泡已经承担等待指示（光标），全局 sparkles 三点仅在
+// 还没有占位消息时显示，避免双等待指示。
+const showGenerationLoading = computed(() => {
+  if (!props.isLoading) return false
+  const last = props.messages[props.messages.length - 1]
+  return !last || last.messageType !== 'assistant'
+})
 
 // E7：thinking 折叠区展开状态（按消息 id 记忆；无 id 时回退索引）
 const expandedThinking = ref<Record<string, boolean>>({})
@@ -423,7 +433,7 @@ const handleCitation = (message: ChatMessage, index: number) => {
    - hover 显隐只在支持 hover 的设备上生效，触屏不依赖它；
    - 无 hover 能力的设备（触屏）常显，保证可点可达。 */
 .msg-actions {
-  opacity: 0;
+  opacity: 0.55;
   transition: opacity 0.2s ease;
 }
 .msg-actions:has(:focus-visible) {
