@@ -509,6 +509,10 @@ async def get_public_kb(
         data = service.public_metadata(publication)
         # 只有成功解析 token 且通过限流的元数据读取才计数；404/429/开关关闭
         # 都在此之前返回，不会产生浏览数。iframe 嵌入页同样走本端点。
+        # 响应已构造完毕，本路径不再需要请求 DB：先释放请求连接，再由统计
+        # 服务打开自己的 session。否则每个元数据请求会同时占用两条池连接，
+        # 小池/高并发下互相等待到 pool_timeout，拖垮公开与其它 API。
+        await db.close()
         await _record_view_analytics(publication.id)
         return {"success": True, "data": data}
     except NotFoundError:

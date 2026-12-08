@@ -12,13 +12,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 import app.models  # noqa: F401
 from app.api.v1.endpoints import public_kb as pb_endpoints
@@ -587,3 +590,74 @@ async def test_admin_analytics_gate_and_days_clamp(env, factory):
             f"/api/v1/organizations/{ORG}/publications/no-such-publication/analytics"
         )
         assert missing.status_code == 404
+
+
+async def test_metadata_view_recording_does_not_starve_tiny_connection_pool(
+    env, monkeypatch, tmp_path
+):
+    """F1 回归：元数据请求必须先释放请求 session，再做旁路统计。
+
+    小池 size=1 / max_overflow=0 / timeout=1s，6 个并发元数据 GET：
+    - 修复前每个请求先占住唯一连接，再开第二个 session → 必然 pool timeout；
+      统计异常被服务层吞掉（views=0），部分请求还会在取连接时 500；
+    - 修复后请求连接先关闭，统计复用同一连接 → 6 个请求 200、views=6，
+      总耗时远低于 6×pool_timeout（不会出现 30s 级等待）。
+    """
+    import app.core.database as database
+
+    pool_timeout = 1
+    request_count = 6
+    tiny_engine = create_async_engine(
+        f"sqlite+aiosqlite:///{(tmp_path / 'tiny-pool.db').as_posix()}",
+        poolclass=AsyncAdaptedQueuePool,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=pool_timeout,
+        connect_args={"timeout": 30},
+    )
+    tiny_maker = async_sessionmaker(tiny_engine, expire_on_commit=False)
+    try:
+        async with tiny_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with tiny_maker() as db:
+            db.add(Organization(id=ORG, name="Tiny Pool Org", owner_id=ADMIN))
+            await db.flush()
+            db.add(
+                KbPublication(
+                    id=PUB,
+                    organization_id=ORG,
+                    knowledge_base_id=KB,
+                    token_hash=share_token_digest(TOKEN),
+                    title="Tiny public",
+                    enabled=True,
+                    chat_enabled=False,
+                    created_by=ADMIN,
+                )
+            )
+            await db.commit()
+
+        # 统计服务与请求依赖必须共用同一个小池，才能复现 F1。
+        monkeypatch.setattr(database, "AsyncSessionLocal", tiny_maker)
+        started = time.perf_counter()
+        async with _Ctx(_user(ORG), tiny_maker) as ac:
+            responses = await asyncio.gather(
+                *(ac.get(f"/api/v1/public/kb/{TOKEN}") for _ in range(request_count))
+            )
+        elapsed = time.perf_counter() - started
+        async with tiny_maker() as db:
+            row = (
+                await db.execute(
+                    select(KbPublicationDailyStats).where(
+                        KbPublicationDailyStats.publication_id == PUB
+                    )
+                )
+            ).scalar_one_or_none()
+    finally:
+        await tiny_engine.dispose()
+
+    assert [response.status_code for response in responses] == [200] * request_count
+    assert row is not None, "统计行缺失：统计 session 在请求连接释放前无法入池"
+    assert row.views == request_count, "并发元数据请求出现 pool timeout，views 丢失"
+    # 生产 pool_timeout=30s：若每请求串行等 30s，6 个请求约 180s。这里 60s 上界
+    # 足以证明没有落到生产级 pool timeout；正常主机上本段为毫秒级。
+    assert elapsed < 60.0, f"并发元数据请求疑似等待 pool timeout: {elapsed:.2f}s"
