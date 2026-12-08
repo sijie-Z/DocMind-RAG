@@ -14,7 +14,7 @@ import dataclasses
 import functools
 import json
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
 
 from openai import AsyncOpenAI
@@ -328,6 +328,21 @@ def _is_final_ready_live(agent: PERAgentLoop) -> bool:
     return bool(getattr(agent, "_final_commit_persisted", False))
 
 
+async def _fence_allows(fence: Callable[[], Awaitable[bool]] | None) -> bool:
+    """Evaluate an optional runtime lease fence (batch 48).
+
+    ``None`` (inline mode / plain resume) always allows — existing behavior is
+    untouched.  A raising fence fails closed: a worker that cannot prove lease
+    ownership must not write terminal/checkpoint state.
+    """
+    if fence is None:
+        return True
+    try:
+        return bool(await fence())
+    except Exception:  # noqa: BLE001 - fencing must fail closed
+        return False
+
+
 def _validate_ready_delivery(task: AgentTask, payload: dict[str, Any]) -> None:
     if task.status not in (TaskStatus.RUNNING, TaskStatus.COMPLETED):
         raise checkpoint.TaskNotResumableError(
@@ -442,6 +457,8 @@ class AgentService:
         llm_client: AsyncOpenAI | None = None,
         llm_model: str | None = None,
         db: AsyncSession | None = None,
+        existing_task_id: str | None = None,
+        fence: Callable[[], Awaitable[bool]] | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run the PER agent loop and yield events.
 
@@ -467,6 +484,12 @@ class AgentService:
                 （个人设置 > Agent 会话配置默认值）。
             db: 调用方请求会话（可选）。给出时复用读取组织工具白名单；未给出
                 （后台/RPC/scheduler 等）时自建短会话，保证组织策略仍然生效。
+            existing_task_id: 批次四十八：queue 模式 worker 已创建并已条件领取
+                （PENDING→RUNNING）的任务行。给出时**跳过** create_task，直接用该
+                行作为 checkpoint 载体；默认 None = 现行 chat 自建任务行行为。
+            fence: 批次四十八：worker 租约围栏（异步检查器）。给出时所有终态/
+                断流/异常写入前都会校验；失效返回 False 时跳过写入（旧 worker 的
+                迟到写被拒绝）。默认 None = inline 模式行为不变。
         """
         # issue #510：request_id 是"这次请求"的属性。端点显式传入优先；直接调用
         # 本服务（测试 / 后台）时回退到 RequestIDMiddleware 的 contextvar。
@@ -524,8 +547,10 @@ class AgentService:
 
         # 任务行（issue #201 最小版）：一次 run 一行，checkpoint 的快照载体。
         # 建行失败不影响聊天（fail-open：整个 checkpoint 面静默缺席）。
-        task_id: str | None = None
-        if agent_config.enable_checkpoint:
+        # 批次四十八：queue 模式由 API 预建 PENDING、worker 条件领取后传入
+        # existing_task_id——此处不再重复建行。
+        task_id: str | None = existing_task_id
+        if task_id is None and agent_config.enable_checkpoint:
             task_id = await checkpoint.create_task(
                 user_id=user_id,
                 organization_id=organization_id,
@@ -630,16 +655,16 @@ class AgentService:
             # T7：pre-run 段（@引用解析 await / warning 与 meta yield）同样
             # 纳入此语义——此时 agent 可能尚未构造：快照无内容可落，
             # 状态收敛照常执行（任务行不得悬挂）。
-            await self._checkpoint_disconnect(task_id, agent)
+            await self._checkpoint_disconnect(task_id, agent, fence=fence)
             raise
         except asyncio.CancelledError:
             # 请求被取消（uvicorn 断连取消任务）：同断流语义（快照 + 收敛）。
-            await self._checkpoint_disconnect(task_id, agent)
+            await self._checkpoint_disconnect(task_id, agent, fence=fence)
             raise
         except UserLLMRequestError as exc:
             # 个人模型上游失败：以带错误码的 error 事件收尾（前端四语化），
             # 任务置 FAILED；不进入 done/completed，回答不得落库。
-            await self._checkpoint_error(task_id, agent, exc)
+            await self._checkpoint_error(task_id, agent, exc, fence=fence)
             err_event = AgentEvent(
                 type="error",
                 content=USER_LLM_REQUEST_FAILED_MESSAGE,
@@ -653,7 +678,7 @@ class AgentService:
             return
         except BaseException as exc:
             # run 内异常：快照 + 置 FAILED（FAILED→RUNNING 是既有重试边，可 resume）。
-            await self._checkpoint_error(task_id, agent, exc)
+            await self._checkpoint_error(task_id, agent, exc, fence=fence)
             raise
         else:
             if task_id:
@@ -671,7 +696,7 @@ class AgentService:
                     pass
                 elif getattr(agent, "run_cancelled", False):
                     cancel_event = await self._finalize_task_cancelled(
-                        task_id, final_ready=_is_final_ready_live(agent)
+                        task_id, final_ready=_is_final_ready_live(agent), fence=fence
                     )
                     if cancel_event is not None:
                         cancel_event.task_id = task_id
@@ -684,6 +709,7 @@ class AgentService:
                         failed_run=bool(getattr(agent, "run_failed", False)),
                         failure_text=getattr(agent, "run_failure", None),
                         final_ready=_is_final_ready_live(agent),
+                        fence=fence,
                     )
                     if finalize_event is not None:
                         finalize_event.task_id = task_id
@@ -724,7 +750,9 @@ class AgentService:
         if checkpoint.is_ready_final_snapshot(payload):
             _validate_ready_delivery(task, payload)
             # Ready resume is a read-only delivery replay: no lease, state
-            # transition, planner, executor or LLM call is necessary.
+            # transition, planner, executor or LLM call is necessary.  It is
+            # inline-owned from here on, so the queue must never reclaim it.
+            await checkpoint.revoke_runtime_ownership(task_id)
             return task, payload
         if task.is_terminal:
             raise checkpoint.TaskNotResumableError(
@@ -753,6 +781,7 @@ class AgentService:
         request_id: str | None = None,
         llm_client: AsyncOpenAI | None = None,
         llm_model: str | None = None,
+        fence: Callable[[], Awaitable[bool]] | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
         """从 checkpoint 恢复一个未终态任务（issue #201 最小版）。
 
@@ -860,14 +889,18 @@ class AgentService:
                     event.request_id = request_id
                 yield event
         except GeneratorExit:
-            await self._checkpoint_disconnect(task_id, agent, release_lease=True)
+            await self._checkpoint_disconnect(
+                task_id, agent, release_lease=True, fence=fence
+            )
             raise
         except asyncio.CancelledError:
-            await self._checkpoint_disconnect(task_id, agent, release_lease=True)
+            await self._checkpoint_disconnect(
+                task_id, agent, release_lease=True, fence=fence
+            )
             raise
         except UserLLMRequestError as exc:
             # 续跑同样以带码 error 事件收尾（与 chat 同口径），不落半成品。
-            await self._checkpoint_error(task_id, agent, exc)
+            await self._checkpoint_error(task_id, agent, exc, fence=fence)
             err_event = AgentEvent(
                 type="error",
                 content=USER_LLM_REQUEST_FAILED_MESSAGE,
@@ -879,7 +912,7 @@ class AgentService:
             yield err_event
             return
         except BaseException as exc:
-            await self._checkpoint_error(task_id, agent, exc)
+            await self._checkpoint_error(task_id, agent, exc, fence=fence)
             raise
         else:
             # issue #301 批 A #10/#11：同 chat 路径——消费 mark_terminal 返回值，
@@ -891,7 +924,7 @@ class AgentService:
             ):
                 pass
             elif getattr(agent, "run_cancelled", False):
-                cancel_event = await self._finalize_task_cancelled(task_id)
+                cancel_event = await self._finalize_task_cancelled(task_id, fence=fence)
                 if cancel_event is not None:
                     cancel_event.task_id = task_id
                     if request_id:
@@ -902,6 +935,7 @@ class AgentService:
                     task_id,
                     failed_run=bool(getattr(agent, "run_failed", False)),
                     failure_text=getattr(agent, "run_failure", None),
+                    fence=fence,
                 )
                 if finalize_event is not None:
                     finalize_event.task_id = task_id
@@ -920,6 +954,7 @@ class AgentService:
         agent: PERAgentLoop | None,
         *,
         release_lease: bool = False,
+        fence: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         """断流兜底（best-effort）：存一份"到此为止"的快照 + 把状态从"正在跑"系
         收敛为 FAILED（可恢复的中断态）——不动等待审批类挂起态。
@@ -956,6 +991,11 @@ class AgentService:
         且 save 内部还会续租，与"刚释放"打架。
         """
         if not task_id:
+            return
+        if not await _fence_allows(fence):
+            logger.warning(
+                "runtime fence: 拒绝过期 worker 的断流收尾 (task=%s)", log_safe(task_id)
+            )
             return
 
         async def _save_then_release() -> None:
@@ -1018,6 +1058,8 @@ class AgentService:
         task_id: str | None,
         agent: PERAgentLoop | None,
         exc: BaseException,
+        *,
+        fence: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         """run 内异常：快照 + 标记 FAILED（写 last_error）；从不吞掉原异常。
 
@@ -1027,6 +1069,11 @@ class AgentService:
         终态落库成功才发通知（best-effort，旁路绝不影响异常传播与任务状态）。
         """
         if not task_id:
+            return
+        if not await _fence_allows(fence):
+            logger.warning(
+                "runtime fence: 拒绝过期 worker 的异常收尾 (task=%s)", log_safe(task_id)
+            )
             return
         readback = await checkpoint.read_final_delivery_state(task_id)
         confirmed_commit = _is_final_ready_live(agent)
@@ -1079,6 +1126,7 @@ class AgentService:
         failed_run: bool,
         failure_text: str | None = None,
         final_ready: bool = False,
+        fence: Callable[[], Awaitable[bool]] | None = None,
     ) -> AgentEvent | None:
         """run 正常结束后置任务终态，并**消费** mark_terminal 的返回值
         （issue #301 批 A #10/#11；此前返回值被丢弃——DB 写失败时任务永远
@@ -1092,9 +1140,20 @@ class AgentService:
           返回 None（零扰动，成功路径旧行为不变）。
         """
         if final_ready and await checkpoint.read_final_delivery_state(task_id) is True:
+            if not await _fence_allows(fence):
+                logger.warning(
+                    "runtime fence: 拒绝过期 worker 的终态收尾 (task=%s)",
+                    log_safe(task_id),
+                )
+                return None
             ok = await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
             if ok:
                 await notify_task_terminal(task_id, TaskStatus.COMPLETED)
+            return None
+        if not await _fence_allows(fence):
+            logger.warning(
+                "runtime fence: 拒绝过期 worker 的终态收尾 (task=%s)", log_safe(task_id)
+            )
             return None
         if failed_run:
             ok = await checkpoint.mark_terminal(
@@ -1132,12 +1191,21 @@ class AgentService:
         return AgentEvent(type="error", content=content)
 
     async def _finalize_task_cancelled(
-        self, task_id: str, *, final_ready: bool = False
+        self,
+        task_id: str,
+        *,
+        final_ready: bool = False,
+        fence: Callable[[], Awaitable[bool]] | None = None,
     ) -> AgentEvent | None:
         """取消收敛：置 CANCELLED 终态（**诚实终态**：不伪装 completed）；
         写失败同样消费返回值并响亮留痕（#301 批 A 同纪律）。
         终态落库成功 → 站内通知（best-effort 旁路）。"""
         if final_ready and await checkpoint.read_final_delivery_state(task_id) is True:
+            return None
+        if not await _fence_allows(fence):
+            logger.warning(
+                "runtime fence: 拒绝过期 worker 的取消终态 (task=%s)", log_safe(task_id)
+            )
             return None
         ok = await checkpoint.mark_terminal(
             task_id,

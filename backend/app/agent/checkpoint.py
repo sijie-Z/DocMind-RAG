@@ -27,6 +27,7 @@ import json
 import logging
 import math
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -126,6 +127,72 @@ class TaskWaitingPlanApprovalError(ConflictError):
 
 def _lock_key(task_id: str) -> str:
     return f"agent:task:lock:{task_id}"
+
+
+# ── Runtime 围栏（批次四十八：queue 模式 worker 租约的写回围栏）──────────────
+#
+# worker 领取 run 时注册一个异步检查器（= "本 token 是否仍持有租约"）；租约
+# 一旦过期/被新 worker 接管，旧 worker 的一切迟到写（快照、终态、等待态、
+# 断流收敛）都必须被拒绝——DB 是最后事实源，不能让双跑的旧进程覆盖新进程。
+#
+# 检查在**每次写之前**执行（check-before-write）：不是原子的 fencing token，
+# 与真正持有者之间的最后毫秒竞争仍在（见批次报告边界），但正常路径上租约
+# 心跳间隔 << TTL，过期即代表持有者已被判定死亡。
+#
+# inline 模式从不注册 fence → 所有写路径行为与基线逐字节一致。
+_run_fences: dict[str, Callable[[], Awaitable[bool]]] = {}
+
+
+def set_run_fence(task_id: str, checker: Callable[[], Awaitable[bool]]) -> None:
+    _run_fences[task_id] = checker
+
+
+def clear_run_fence(
+    task_id: str, checker: Callable[[], Awaitable[bool]] | None = None
+) -> None:
+    """Remove the fence; with ``checker`` given, only if it is still the same one."""
+    current = _run_fences.get(task_id)
+    if current is None:
+        return
+    if checker is None or current is checker:
+        _run_fences.pop(task_id, None)
+
+
+async def fence_allows(task_id: str | None) -> bool:
+    """True when no fence is registered or the registered fence still owns the run.
+
+    Checker failures fail closed: a worker that cannot prove lease ownership
+    must not write.
+    """
+    if not task_id:
+        return True
+    checker = _run_fences.get(task_id)
+    if checker is None:
+        return True
+    try:
+        return bool(await checker())
+    except Exception:  # noqa: BLE001 - fencing must fail closed
+        return False
+
+
+async def revoke_runtime_ownership(task_id: str | None) -> None:
+    """Give up queue ownership (batch 48 B-1).
+
+    Called when a run becomes inline-owned (approval/resume) or terminal.  The
+    worker/reconciler require the explicit queue marker, so deleting it makes a
+    later reclaim impossible.  Best-effort: Redis TTL is the backstop and a
+    failed revocation must never break the state write.
+    """
+    if not task_id:
+        return
+    try:
+        from app.agent.runtime import store as runtime_store
+
+        await runtime_store.revoke_queue_ownership(task_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(
+            "撤销队列所有权失败（TTL 兜底）(task=%s): %s", log_safe(task_id), log_safe(exc)
+        )
 
 
 # ── HITL：协作式取消旗（approval.py / 端点 / loop 检查点共用）────────────────
@@ -659,6 +726,38 @@ async def create_task(
         return None
 
 
+async def create_pending_task(
+    *,
+    user_id: int,
+    organization_id: int | None,
+    query: str,
+    session_id: str | None = None,
+) -> str | None:
+    """建一条 **PENDING** 任务行（queue 模式入队前；批次四十八）。
+
+    与 :func:`create_task` 的唯一区别：不把状态推进到 RUNNING——由 worker 在
+    领取时经条件更新（CAS）完成 PENDING→RUNNING。inline 模式仍走 create_task
+    （PENDING→RUNNING 同事务），行为不变。
+    """
+    try:
+        async with AsyncSessionLocal() as db:
+            task = AgentTask(
+                id=uuid.uuid4().hex[:12],
+                user_id=user_id,
+                organization_id=organization_id,
+                session_id=session_id or None,
+                query=query,
+                status=TaskStatus.PENDING,
+                expires_at=datetime.utcnow() + timedelta(days=TASK_EXPIRES_DAYS),
+            )
+            db.add(task)
+            await db.commit()
+            return task.id
+    except Exception as e:
+        logger.warning("checkpoint create_pending_task failed: %s", log_safe(e))
+        return None
+
+
 async def save_checkpoint(
     *,
     task_id: str | None,
@@ -679,6 +778,13 @@ async def save_checkpoint(
     失败返回 False（只记 warning），调用方一律不得因此中断主流程。
     """
     if not task_id:
+        return False
+    if not await fence_allows(task_id):
+        logger.warning(
+            "runtime fence: 拒绝过期 worker 的 checkpoint 写入 (task=%s, trigger=%s)",
+            log_safe(task_id),
+            log_safe(trigger),
+        )
         return False
     try:
         # C3a：build_envelope 里的配对校验（ToolPairingError）也纳入 fail-open
@@ -762,6 +868,13 @@ async def mark_terminal(
     """
     if not task_id:
         return False
+    if not await fence_allows(task_id):
+        logger.warning(
+            "runtime fence: 拒绝过期 worker 的终态写入 (task=%s, to=%s)",
+            log_safe(task_id),
+            to.value,
+        )
+        return False
     last_exc: Exception | None = None
     for attempt in range(2):
         try:
@@ -777,6 +890,7 @@ async def mark_terminal(
                         reason="cancel" if to == TaskStatus.CANCELLED else "interrupt",
                     )
                     await steering.clear_steers(task_id)
+                    await revoke_runtime_ownership(task_id)
                     return True
                 try:
                     task.transition(to)
@@ -789,6 +903,7 @@ async def mark_terminal(
                     task.last_error = str(error)[:2000]
                     task.last_error_type = (error_type or "")[:50] or None
                 await db.commit()
+                await revoke_runtime_ownership(task_id)
         except Exception as e:
             last_exc = e
             if attempt == 0:
@@ -854,6 +969,11 @@ async def converge_disconnected(
     """
     if not task_id:
         return False
+    if not await fence_allows(task_id):
+        logger.warning(
+            "runtime fence: 拒绝过期 worker 的断流收敛 (task=%s)", log_safe(task_id)
+        )
+        return False
     try:
         async with AsyncSessionLocal() as db:
             task = await _load_task_row(db, task_id)
@@ -901,6 +1021,11 @@ async def mark_waiting_approval(task_id: str | None) -> bool:
     调用方（loop 的暂停回调）据此走"审批不可用"降级，绝不悬空。
     """
     if not task_id:
+        return False
+    if not await fence_allows(task_id):
+        logger.warning(
+            "runtime fence: 拒绝过期 worker 的审批等待写入 (task=%s)", log_safe(task_id)
+        )
         return False
     try:
         async with AsyncSessionLocal() as db:
@@ -1082,6 +1207,8 @@ async def apply_approval_decision(
                 task.transition(TaskStatus.RUNNING)
                 task.retry_count += 1
                 await db.commit()
+                # 批次四十八 B-1：审批应答由 inline resume 接管，撤销队列所有权。
+                await revoke_runtime_ownership(task_id)
                 return task, envelope, record
 
         # ── 超时分支（会话已退出，避免嵌套会话写）──
@@ -1183,6 +1310,12 @@ async def mark_waiting_plan_approval(task_id: str | None) -> bool:
     调用方（loop 的暂停点）据此走"无法持久化 → 不制造假暂停"降级。
     """
     if not task_id:
+        return False
+    if not await fence_allows(task_id):
+        logger.warning(
+            "runtime fence: 拒绝过期 worker 的计划审批等待写入 (task=%s)",
+            log_safe(task_id),
+        )
         return False
     try:
         async with AsyncSessionLocal() as db:
@@ -1352,6 +1485,8 @@ async def apply_plan_approval_decision(
                 task.transition(TaskStatus.RUNNING)
                 task.retry_count += 1
                 await db.commit()
+                # 批次四十八 B-1：计划审批后的续跑由 inline 端点执行，撤销队列所有权。
+                await revoke_runtime_ownership(task_id)
                 return task, envelope, record
 
             # ── reject ──
@@ -1379,6 +1514,7 @@ async def apply_plan_approval_decision(
                     }
                 )
                 # 终态收尾纪律与 mark_terminal 一致：释放租约 + 清转向缓冲。
+                await revoke_runtime_ownership(task_id)
                 await release_task(task_id)
                 await steering.clear_steers(task_id)
                 return task, envelope, record
@@ -1397,6 +1533,7 @@ async def apply_plan_approval_decision(
             task.retry_count += 1
             await db.commit()
             record.update({"rejections": rejections, "replan": True})
+            await revoke_runtime_ownership(task_id)
             return task, envelope, record
     except Exception:
         await release_task(task_id)
@@ -1624,6 +1761,7 @@ async def begin_resume(task_id: str, lease_seconds: int = LEASE_SECONDS) -> Agen
                     task.last_error = "用户取消（resume 前观察到取消旗）"
                     task.last_error_type = "user_cancelled"
                     await db.commit()
+                    await revoke_runtime_ownership(task_id)
                     # C3a：取消收敛——未完成 call 按取消语义补写合成终态。
                     await tool_ledger.synthesize_terminal(task_id, reason="cancel")
                 except ValueError:
@@ -1643,6 +1781,9 @@ async def begin_resume(task_id: str, lease_seconds: int = LEASE_SECONDS) -> Agen
                 task.transition(TaskStatus.RUNNING)
             task.retry_count += 1
             await db.commit()
+            # 批次四十八 B-1：转入 inline resume = 明确放弃队列所有权，
+            # worker/对账不得再领取本任务。
+            await revoke_runtime_ownership(task_id)
             # C3a：resume 前收敛上一个 run 的遗留账目——已派发无结果 →
             # TOOL_OUTCOME_UNKNOWN（执行中失联）；已登记未派发 → TOOL_NOT_STARTED。
             await tool_ledger.synthesize_terminal(task_id, reason="interrupt")

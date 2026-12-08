@@ -2,6 +2,7 @@
 
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -204,6 +205,53 @@ class BaseAppSettings(BaseSettings):
     # 每会话 Redis ring buffer 条数上限 / TTL。
     SSE_BUFFER_MAXLEN: int = 1000
     SSE_BUFFER_TTL_SECONDS: int = 3600
+
+    # ── Agent Runtime（批次四十八：队列 + worker + 租约 + 事件重放）──────────
+    # inline（默认）= 现行行为不变：PER loop 在 SSE 请求内联执行。
+    # queue = API 建 PENDING 任务 + 入队，worker 领取执行，SSE 跟随事件流。
+    # 刻意声明为 str 而不是 Literal：非法值由 app.agent.runtime.runtime_mode()
+    # 安全回退 inline 并 warning，**不得**因环境变量拼写错误让整个进程起不来。
+    AGENT_RUNTIME_MODE: str = "inline"
+    # 队列 Stream / consumer group / 有界长度。
+    AGENT_RUNTIME_QUEUE_KEY: str = "agent:runs"
+    AGENT_RUNTIME_GROUP: str = "agent-workers"
+    AGENT_RUNTIME_QUEUE_MAXLEN: int = Field(default=10_000, ge=100, le=1_000_000)
+    # 每 Run 事件流有界长度（MAXLEN 近似裁剪）与 SSE 重放窗口。
+    AGENT_RUNTIME_STREAM_MAXLEN: int = Field(default=2_000, ge=100, le=1_000_000)
+    # Run 配置（JSON）TTL：worker 必须在 TTL 内领取；配置/所有权标记/事件流
+    # 共用该保留口径（事件流另有独立 TTL 旋钮）。到期即不可执行（诚实失败边界）。
+    AGENT_RUNTIME_CONFIG_TTL_SECONDS: int = Field(default=86_400, ge=60, le=604_800)
+    # 每 Run 事件流 TTL（秒）：XADD 只做 MAXLEN，必须显式 EXPIRE，否则终态
+    # 事件流永久占内存。
+    AGENT_RUNTIME_EVENT_TTL_SECONDS: int = Field(default=86_400, ge=60, le=604_800)
+    # Run 配置入 Redis 前的大小上限（JSON 字节）与历史条数/单条字符上限。
+    # 历史按“丢弃最旧”裁剪到上限；仍超限则拒绝入队（绝不无界写 Redis）。
+    AGENT_RUNTIME_CONFIG_MAX_BYTES: int = Field(default=262_144, ge=4_096, le=4_194_304)
+    AGENT_RUNTIME_HISTORY_MAX_MESSAGES: int = Field(default=50, ge=0, le=200)
+    AGENT_RUNTIME_HISTORY_MESSAGE_MAX_CHARS: int = Field(
+        default=32_768, ge=1_024, le=131_072
+    )
+    # 租约：SET NX PX 的 TTL 与心跳续期间隔（worker 会把心跳夹到 TTL/3 以内）。
+    AGENT_RUNTIME_LEASE_MS: int = Field(default=30_000, ge=1_000, le=600_000)
+    AGENT_RUNTIME_HEARTBEAT_SECONDS: int = Field(default=10, ge=1, le=300)
+    # 单 worker 并发执行数 / 单组织并发执行数（Redis 计数器）。
+    AGENT_RUNTIME_WORKER_CONCURRENCY: int = Field(default=2, ge=1, le=64)
+    AGENT_RUNTIME_ORG_CONCURRENCY: int = Field(default=4, ge=1, le=1_000)
+    # 超过组织并发时的策略：wait=有界等待后重新入队；reject=如实失败并收尾。
+    AGENT_RUNTIME_OVER_LIMIT_POLICY: Literal["wait", "reject"] = "wait"
+    AGENT_RUNTIME_ORG_WAIT_SECONDS: int = Field(default=60, ge=0, le=3_600)
+    # 等待超限后重新入队前的延迟（避免热循环）。
+    AGENT_RUNTIME_REQUEUE_DELAY_SECONDS: float = Field(default=2.0, ge=0, le=300)
+    # 总执行次数上限（首次 + 租约过期重领）。达到后停留 FAILED（可经 resume 收敛）。
+    AGENT_RUNTIME_MAX_ATTEMPTS: int = Field(default=2, ge=1, le=10)
+    # 启动/周期对账：把「队列自有 + 无租约」的 RUNNING / 无人领取的 PENDING
+    # 重新入队。对账按 id 键集分页扫描全部范围内行（不受旧 FAILED 行挤压）。
+    AGENT_RUNTIME_RECONCILE_SECONDS: int = Field(default=60, ge=5, le=3_600)
+    AGENT_RUNTIME_RECONCILE_BATCH: int = Field(default=200, ge=10, le=5_000)
+    AGENT_RUNTIME_RECONCILE_MAX_ROWS: int = Field(default=5_000, ge=100, le=100_000)
+    # SSE 跟随事件流的 XREAD 阻塞窗口与心跳间隔（注释帧 ``: ping``）。
+    AGENT_RUNTIME_SSE_BLOCK_MS: int = Field(default=15_000, ge=100, le=300_000)
+    AGENT_RUNTIME_SSE_HEARTBEAT_SECONDS: int = Field(default=15, ge=1, le=300)
 
     # API Key 默认 scope（新建 key 未显式指定时使用）。
     API_KEY_DEFAULT_SCOPES: list[str] = [
