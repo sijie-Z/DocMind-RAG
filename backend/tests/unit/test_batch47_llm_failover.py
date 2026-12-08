@@ -372,6 +372,41 @@ async def test_caller_errors_do_not_fail_over(monkeypatch, primary_error):
     assert primary.attempts == 1
 
 
+@pytest.mark.parametrize(
+    "caller_error",
+    [
+        pytest.param(_error_cls(400, "bad request"), id="400"),
+        pytest.param(_error_cls(422, "unprocessable"), id="422"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_chain_provider_caller_error_is_terminal(monkeypatch, caller_error):
+    """S1 判别：链上任一备用 provider 的调用方错误都是终态。
+
+    主调用先以可切换错误（503）失败后尝试 A；A 返回 400/422 时必须原样上抛，
+    **不得继续尝试 B**——继续只会重复同样的失败，并把真实错误掩盖成聚合错误。
+    """
+    chain = [
+        _provider(name="a", base_url="http://provider-a.invalid/v1"),
+        _provider(name="b", base_url="http://provider-b.invalid/v1"),
+    ]
+    _configure(monkeypatch, chain)
+    primary = _FakeClient([_status_error(503)], base_url="http://primary.invalid/v1")
+    a = _FakeClient([caller_error], base_url="http://provider-a.invalid/v1")
+    b = _FakeClient([_ok("must-not-be-called")], base_url="http://provider-b.invalid/v1")
+    _install_provider_clients(
+        monkeypatch,
+        {"http://provider-a.invalid/v1": a, "http://provider-b.invalid/v1": b},
+    )
+
+    with pytest.raises(type(caller_error)):
+        await create_chat_completion(primary, read_timeout=5.0, model="primary-model", messages=[])
+
+    assert a.attempts == 1, "A 的调用方错误必须原样暴露"
+    assert b.attempts == 0, "链上 provider 的调用方错误必须终止整链，不得尝试后续 provider"
+    assert get_last_llm_attribution() is None, "失败调用不得留下成功归因"
+
+
 # ── 全链失败：聚合错误，只含类别，不含密钥/正文 ────────────────────────
 
 

@@ -58,7 +58,9 @@ LLM 自动故障切换（批次四十七，``LLM_FAILOVER_ENABLED``，默认关�
   若失败类别属于 **auth(401) / permission(403) / rate_limit(429) / 5xx /
   连接不可达 / 建流前超时**，按 ``LLM_FAILOVER_CHAIN`` 顺序尝试备用
   ``AsyncOpenAI`` 客户端（按 provider 懒构造并缓存）。400/422 等调用方错误
-  **不切换**，原样上抛。
+  **不切换**：无论出现在主调用还是任一备用 provider 上，都立即原样上抛，
+  不再尝试后续 provider（链上调用方错误的终态语义由
+  ``test_chain_provider_caller_error_is_terminal`` 钉住）。
 - 每个备用 provider 成功后按 ``name+base_url`` 清除熔断；失败后在
   ``LLM_FAILOVER_COOLDOWN_SECONDS`` 内被跳过（按 provider 隔离，互不封锁）。
   主 provider 的既有端点负缓存（``LLM_UNREACHABLE_COOLDOWN_SECONDS``）保持
@@ -505,8 +507,9 @@ async def _create_with_failover(client, *, read_timeout: float, chain, **kwargs:
         except Exception as provider_exc:  # noqa: BLE001 - 分类后决定继续/上抛
             category = _failover_category(provider_exc)
             if category is None:
-                # 备用 provider 上的调用方错误：继续换 provider 只会重复同样失败，
-                # 原样上抛（保留调用方可操作的错误语义）。
+                # 调用方错误（400/422 等）在链上同样是终态：继续换 provider 只会
+                # 重复同样的失败并掩盖真实错误。立即原样上抛，**不尝试后续
+                # provider**——主调用与所有备用 provider 同一语义（评审 S1）。
                 raise
             _mark_provider_failure(key)
             attempts.append((provider.name, category))
