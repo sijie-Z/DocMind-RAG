@@ -208,7 +208,11 @@ async def _requeue(task_id: str, claim_kind: str, delay: float | None) -> None:
         logger.error("重新入队失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
 
 
-async def _acquire_org_slot(organization_id: int | None) -> tuple[bool, str]:
+async def _acquire_org_slot(
+    organization_id: int | None,
+    *,
+    renew: Callable[[], Awaitable[bool]] | None = None,
+) -> tuple[bool, str]:
     """Acquire an org execution slot; returns (ok, reason)."""
     if organization_id is None:
         return True, ""
@@ -228,6 +232,10 @@ async def _acquire_org_slot(organization_id: int | None) -> tuple[bool, str]:
         if time.monotonic() >= deadline:
             return False, "timeout"
         await asyncio.sleep(min(0.5, max(wait_seconds, 0.01)))
+        # We hold the run lease while waiting for an org slot; keep it alive so
+        # a long wait cannot hand the run to a second worker.
+        if renew is not None and not await renew():
+            return False, "lease_lost"
 
 
 async def _mark_failed(task_id: str, error: str, error_type: str) -> bool:
@@ -274,12 +282,24 @@ async def execute_run(
                 await _requeue(task_id, claim_kind, requeue_delay)
                 return ExecuteResult("requeued")
 
-        # 2) row must still exist (org id needed for the per-org counter)
+        # 2) row must still exist (org id needed for the per-org counter), then
+        #    take the run lease **before** any claim/policy decision.  The lease
+        #    is renewed while waiting for an org slot, so pre-claim decisions
+        #    (including reject) are always lease-protected.
         state = await runtime_claim.read_task_state(task_id)
         if state is None:
             return ExecuteResult("skipped", "")
         org_id = await runtime_claim.read_task_org_id(task_id)
-        ok, reason = await _acquire_org_slot(org_id)
+        lease = await store.acquire_lease(task_id, token)
+        if not lease:
+            return ExecuteResult("skipped_lease")
+        # Every write from here on is lease-fenced (org reject FAILED, config
+        # errors, cancel convergence, checkpoints, terminal state).
+        checker = functools.partial(store.lease_owned, task_id, token)
+        checkpoint.set_run_fence(task_id, checker)
+        ok, reason = await _acquire_org_slot(
+            org_id, renew=functools.partial(store.renew_lease, task_id, token)
+        )
         if not ok:
             if reason == "reject":
                 # PENDING→FAILED is not a legal edge: acquire the row first.
@@ -295,14 +315,13 @@ async def execute_run(
                 # Another actor won the row (e.g. concurrent claim/cancel): do
                 # not overwrite it; seal the authoritative state only.
                 return ExecuteResult("skipped", await runtime_claim.read_task_state(task_id) or "")
+            if reason == "lease_lost":
+                return ExecuteResult("lease_lost")
             await _requeue(task_id, claim_kind, requeue_delay)
             return ExecuteResult("requeued")
         org_slot = True
 
-        # 3) lease, then cancel pre-check, then CAS claim
-        lease = await store.acquire_lease(task_id, token)
-        if not lease:
-            return ExecuteResult("skipped_lease")
+        # 3) cancel pre-check, then CAS claim
         if await checkpoint.is_cancel_requested(task_id):
             await checkpoint.mark_terminal(
                 task_id,
@@ -350,9 +369,7 @@ async def execute_run(
                 await _seal(task_id, await runtime_claim.read_task_state(task_id))
                 return ExecuteResult("failed", "failed")
 
-        # 5) fence + execute
-        checker = functools.partial(store.lease_owned, task_id, token)
-        checkpoint.set_run_fence(task_id, checker)
+        # 5) resolve the user's model and execute
         try:
             llm_client, llm_model = await resolve_llm(cfg)
         except Exception as exc:  # noqa: BLE001 - injection/DB failures degrade
