@@ -170,7 +170,11 @@ async def test_switch_updates_context_and_list_filters_follow_it():
             assert user.organization_id == 2
             docs = await list_knowledge_bases(current_user=user, db=s)
             assert {d["id"] for d in docs["data"]["data"]} == {"doc-b"}
-            conversations = await get_conversations(search=None, current_user=user, db=s)
+            # 批次四十九：page/page_size 改为 Query(..., ge/le) 后，直接调用必须显式传值
+            # （默认值在直接调用时是 Query 对象，不是 int）。
+            conversations = await get_conversations(
+                page=1, page_size=20, search=None, current_user=user, db=s
+            )
             assert {c["id"] for c in conversations["data"]["data"]} == {"sess-b"}
     finally:
         await engine.dispose()

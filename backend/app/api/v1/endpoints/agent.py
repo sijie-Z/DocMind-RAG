@@ -1957,13 +1957,22 @@ async def list_sessions(
         )
         sessions = (await db.execute(stmt)).scalars().all()
 
+        # 批次四十九：消息计数改为一次分组查询，避免每个会话一条 COUNT 的 N+1。
+        # 与 /chat/conversations 既有实现同口径；无会话时不发这条查询。
+        msg_counts: dict[str, int] = {}
+        if sessions:
+            count_stmt = (
+                select(ChatMessage.session_id, func.count(ChatMessage.id))
+                .where(ChatMessage.session_id.in_([s.id for s in sessions]))
+                .group_by(ChatMessage.session_id)
+            )
+            msg_counts = {
+                session_id: count for session_id, count in (await db.execute(count_stmt)).all()
+            }
+
         data = []
         for s in sessions:
-            # Count messages
-            msg_count_stmt = select(func.count(ChatMessage.id)).where(
-                ChatMessage.session_id == s.id
-            )
-            msg_count = (await db.execute(msg_count_stmt)).scalar() or 0
+            msg_count = msg_counts.get(s.id, 0)
 
             data.append(
                 {

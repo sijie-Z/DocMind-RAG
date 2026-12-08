@@ -426,7 +426,18 @@ def test_018_migration_single_head_nullable_data_and_constraints_roundtrip(tmp_p
             "SELECT original_text FROM document_chunks WHERE id = 'legacy-chunk'"
         ).fetchone() == (None,)
     assert _legacy_chunk_snapshot(db_path) == before
-    assert _constraints(db_path) == constraints
+    # 批次四十九的迁移 066 在 head 上为 document_chunks 增加复合索引
+    # (document_id, chunk_index)；018 的结构契约其余部分必须逐字不变。
+    after = _constraints(db_path)
+    assert set(after["indexes"]) - set(constraints["indexes"]) == {
+        "ix_document_chunks_document_chunk_index"
+    }
+    assert after["foreign_keys"] == constraints["foreign_keys"]
+    assert {
+        name: definition
+        for name, definition in after["indexes"].items()
+        if name in constraints["indexes"]
+    } == constraints["indexes"]
 
     command.downgrade(cfg, PREV_REV)
     assert "original_text" not in _columns(db_path)
@@ -436,7 +447,16 @@ def test_018_migration_single_head_nullable_data_and_constraints_roundtrip(tmp_p
     command.upgrade(cfg, "head")
     assert "original_text" in _columns(db_path)
     assert _legacy_chunk_snapshot(db_path) == before
-    assert _constraints(db_path) == constraints
+    after = _constraints(db_path)
+    assert set(after["indexes"]) - set(constraints["indexes"]) == {
+        "ix_document_chunks_document_chunk_index"
+    }
+    assert after["foreign_keys"] == constraints["foreign_keys"]
+    assert {
+        name: definition
+        for name, definition in after["indexes"].items()
+        if name in constraints["indexes"]
+    } == constraints["indexes"]
 
 
 # ── PR2：E 只检索，O 只作证据；legacy/cache 必须诚实分离 ──────────────────

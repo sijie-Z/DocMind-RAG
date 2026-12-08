@@ -10,7 +10,7 @@ import secrets
 from datetime import datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 logger = logging.getLogger(__name__)
 from fastapi.responses import StreamingResponse
@@ -374,8 +374,8 @@ async def reset_user_password_admin(
     dependencies=[Depends(permission_required([PermissionType.VIEW_SYSTEM_HEALTH]))],
 )
 async def get_audit_logs(
-    skip: int = 0,
-    limit: int = 50,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
     user_id: int | None = None,
     action: str | None = None,
     search: str | None = None,
@@ -494,7 +494,18 @@ async def export_audit_logs(
 ):
     """导出审计日志为 CSV 文件"""
     try:
-        stmt = select(UserActivityLog).join(User)
+        # 批次四十九：只取导出需要的列 + 一次 JOIN 取用户名，避免 1 万条
+        # ORM 实体水合（以及 user 关系的 selectin 二次加载）。
+        stmt = select(
+            UserActivityLog.created_at,
+            UserActivityLog.user_id,
+            User.username,
+            UserActivityLog.action,
+            UserActivityLog.target_type,
+            UserActivityLog.target_id,
+            UserActivityLog.detail,
+            UserActivityLog.ip_address,
+        ).join(User)
 
         # 安全加固：与 get_audit_logs 列表接口一致，非超管只能导出自己组织的日志
         if not current_user.is_superuser:
@@ -510,8 +521,7 @@ async def export_audit_logs(
             stmt = stmt.where(UserActivityLog.created_at <= datetime.fromisoformat(end_date))
 
         stmt = stmt.order_by(UserActivityLog.created_at.desc()).limit(10000)
-        result = await db.execute(stmt)
-        logs = result.scalars().all()
+        rows = (await db.execute(stmt)).all()
 
         output = io.StringIO()
         writer = csv.writer(output)
@@ -528,17 +538,26 @@ async def export_audit_logs(
             ]
         )
 
-        for log in logs:
+        for (
+            created_at,
+            log_user_id,
+            username,
+            action_value,
+            target_type,
+            target_id,
+            detail,
+            ip_address,
+        ) in rows:
             writer.writerow(
                 [
-                    log.created_at.isoformat() if log.created_at else "",
-                    log.user_id,
-                    log.user.username if log.user else "Unknown",
-                    log.action or "",
-                    log.target_type or "",
-                    log.target_id or "",
-                    log.detail or "",
-                    log.ip_address or "",
+                    created_at.isoformat() if created_at else "",
+                    log_user_id,
+                    username or "Unknown",
+                    action_value or "",
+                    target_type or "",
+                    target_id or "",
+                    detail or "",
+                    ip_address or "",
                 ]
             )
 
@@ -1099,8 +1118,8 @@ async def get_user_stats(
 
 @router.get("/", response_model=dict, summary="获取用户列表")
 async def get_users(
-    skip: int = 0,
-    limit: int = 100,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=200),
     current_user: User = Depends(get_current_user),
     has_permission: bool = Depends(permission_required([PermissionType.VIEW_USER_DETAIL])),
     db: AsyncSession = Depends(get_db),
