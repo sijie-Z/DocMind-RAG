@@ -23,7 +23,7 @@ from app.models.outbound_webhook import (
 )
 from app.models.prompt import PromptTemplate
 from app.models.prompt_version import PromptTemplateVersion
-from app.models.public_kb import DocumentPublication, KbPublication
+from app.models.public_kb import DocumentPublication, KbPublication, KbPublicationDailyStats
 from app.models.rbac import (
     Permission,
     Role,
@@ -106,6 +106,7 @@ __all__ = [
     "PromptTemplateVersion",
     "KbPublication",
     "DocumentPublication",
+    "KbPublicationDailyStats",
     "ReviewDocumentMeta",
     "ReviewCase",
     "ReviewItem",

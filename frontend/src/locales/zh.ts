@@ -2677,6 +2677,20 @@ export default {
       saving: '保存中…',
       saved: '聊天设置已更新'
     },
+    analytics: {
+      action: '分析',
+      title: '访问与聊天分析（最近 {days} 天）',
+      target: '发布：{title}',
+      loading: '加载分析数据…',
+      loadFailed: '加载分析数据失败',
+      empty: '最近 30 天暂无访问或聊天记录',
+      views: '访问量',
+      chatRequests: '聊天请求',
+      chatMessages: '聊天消息',
+      tokens: '消耗 tokens',
+      trend: '按日趋势',
+      hint: '只统计成功的公开请求，按 UTC 自然日聚合；保留最近 90 天。不包含访客 IP、设备信息、提问或回答内容。'
+    },
     embed: {
       title: '嵌入网站（iframe）',
       hint: '将公开页嵌入你的官网或帮助中心。生成代码需要公开链接中的 token（创建或重新生成链接时可见）。',

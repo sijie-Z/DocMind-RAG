@@ -125,6 +125,27 @@ export interface KbChatSettingsPayload {
   daily_token_budget: number | null
 }
 
+/** 批次四十六：公开知识库聚合分析（无个人数据，按 UTC 日）。 */
+export interface KbAnalyticsTotals {
+  views: number
+  chat_requests: number
+  chat_messages: number
+  tokens: number
+}
+
+export interface KbAnalyticsPoint extends KbAnalyticsTotals {
+  /** YYYY-MM-DD（UTC 自然日）。 */
+  day: string
+}
+
+export interface KbAnalytics {
+  /** 服务端 clamp 后的窗口天数（1–90）。 */
+  days: number
+  totals: KbAnalyticsTotals
+  /** 长度恒等于 days，空日补零；最后一天是今天（UTC）。 */
+  series: KbAnalyticsPoint[]
+}
+
 const SILENT_HEADERS = { headers: { 'X-Silent-Error': '1' } } as const
 
 export const publicKbApi = {
@@ -208,6 +229,18 @@ export const publicKbApi = {
       SILENT_HEADERS,
     )
     return apiUnwrap<KbPublication>(res)
+  },
+
+  /**
+   * 批次四十六：发布聚合分析（最近 N 天，服务端 clamp 到 1–90）。
+   * 路径按组织收口；调用方必须传当前组织 id（组织设置页上下文）。
+   */
+  async analytics(orgId: number, id: string, days = 30): Promise<KbAnalytics> {
+    const res = await request.get(
+      `/organizations/${encodeURIComponent(String(orgId))}/publications/${encodeURIComponent(id)}/analytics`,
+      { params: { days }, ...SILENT_HEADERS },
+    )
+    return apiUnwrap<KbAnalytics>(res)
   },
 }
 
