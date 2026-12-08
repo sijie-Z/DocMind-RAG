@@ -9,13 +9,32 @@ import app.core.sse as sse_module
 from app.core.sse import SSEStream, format_sse, keepalive_stream
 
 
+class _FakePipeline:
+    def __init__(self, redis: "FakeRedis") -> None:
+        self._redis = redis
+        self._calls: list[tuple[str, tuple]] = []
+
+    def lrange(self, *args):
+        self._calls.append(("lrange", args))
+        return self
+
+    def get(self, *args):
+        self._calls.append(("get", args))
+        return self
+
+    async def execute(self):
+        return [await getattr(self._redis, name)(*args) for name, args in self._calls]
+
+
 class FakeRedis:
-    """SSE 所需最小 Redis 面（incr/get/lpush/ltrim/expire/lrange）。"""
+    """SSE 所需最小 Redis 面（eval/pipeline/get/lrange + 旧单命令兜底）。"""
 
     def __init__(self) -> None:
         self.kv: dict[str, str] = {}
         self.lists: dict[str, list[str]] = {}
         self.expires: dict[str, int] = {}
+        self.eval_calls = 0
+        self.pipeline_calls = 0
 
     async def incr(self, key: str) -> int:
         self.kv[key] = str(int(self.kv.get(key, "0")) + 1)
@@ -38,6 +57,26 @@ class FakeRedis:
 
     async def expire(self, key: str, ttl: int) -> None:
         self.expires[key] = ttl
+
+    def pipeline(self, transaction: bool = False):
+        self.pipeline_calls += 1
+        return _FakePipeline(self)
+
+    async def eval(self, script: str, numkeys: int, *args):
+        """模拟 `_EMIT_SCRIPT` 的原子语义（单测不加载真实 Lua 运行时）。"""
+        assert numkeys == 2
+        seq_key, buf_key, stream_id, event, data_json, maxlen, ttl = args
+        self.eval_calls += 1
+        seq = await self.incr(seq_key)
+        record = json.dumps(
+            {"id": f"{stream_id}:{seq}", "event": event, "data": json.loads(data_json)},
+            ensure_ascii=False,
+        )
+        await self.lpush(buf_key, record)
+        await self.ltrim(buf_key, 0, int(maxlen))
+        await self.expire(seq_key, int(ttl))
+        await self.expire(buf_key, int(ttl))
+        return seq
 
 
 @pytest.fixture
@@ -151,6 +190,38 @@ async def test_replay_rejected_for_unbound_stream_and_future_seq(fake_redis):
     stream = SSEStream("s", scope="u7")
     await stream.emit("chunk", {"content": "0"})
     assert await stream.replay("s:5") == ([], True)
+
+
+@pytest.mark.asyncio
+async def test_emit_uses_one_redis_round_trip_and_replay_stays_ordered(fake_redis):
+    """批次四十九：每 token 一次 EVAL（而非 5 次串行命令），回放顺序/id 不变。"""
+    stream = SSEStream("sess-1")
+    for i in range(5):
+        await stream.emit("chunk", {"content": str(i)})
+
+    assert fake_redis.eval_calls == 5, "每个事件只允许一次 Redis EVAL 往返"
+    frames, gone = await stream.replay("sess-1:2")
+    assert gone is False
+    assert [f.split("\n")[1] for f in frames] == [
+        "id: sess-1:3",
+        "id: sess-1:4",
+        "id: sess-1:5",
+    ]
+    assert fake_redis.pipeline_calls >= 1, "回放读取必须走 pipeline（LRANGE+GET 合并）"
+
+
+@pytest.mark.asyncio
+async def test_emit_degrades_to_no_id_when_redis_eval_fails(fake_redis, monkeypatch):
+    """Redis/EVAL 故障时事件照常输出（仅无 id），不得打断流。"""
+
+    async def _boom(*args, **kwargs):
+        raise RuntimeError("redis down")
+
+    monkeypatch.setattr(fake_redis, "eval", _boom)
+    stream = SSEStream("sess-1")
+    frame = await stream.emit("chunk", {"content": "x"})
+    assert "id: " not in frame
+    assert frame == 'event: chunk\ndata: {"content": "x"}\n\n'
 
 
 @pytest.mark.asyncio

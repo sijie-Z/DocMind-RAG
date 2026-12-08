@@ -33,11 +33,30 @@ OWNER_ID = 7
 ATTACKER_ID = 8
 
 
+class _FakePipeline:
+    def __init__(self, redis: "FakeRedis") -> None:
+        self._redis = redis
+        self._calls: list[tuple[str, tuple]] = []
+
+    def lrange(self, *args):
+        self._calls.append(("lrange", args))
+        return self
+
+    def get(self, *args):
+        self._calls.append(("get", args))
+        return self
+
+    async def execute(self):
+        return [await getattr(self._redis, name)(*args) for name, args in self._calls]
+
+
 class FakeRedis:
     def __init__(self) -> None:
         self.kv: dict[str, str] = {}
         self.lists: dict[str, list[str]] = {}
         self.expires: dict[str, int] = {}
+        self.eval_calls = 0
+        self.pipeline_calls = 0
 
     def __bool__(self) -> bool:
         return True
@@ -69,6 +88,26 @@ class FakeRedis:
 
     async def expire(self, key: str, ttl: int) -> None:
         self.expires[key] = ttl
+
+    def pipeline(self, transaction: bool = False):
+        self.pipeline_calls += 1
+        return _FakePipeline(self)
+
+    async def eval(self, script: str, numkeys: int, *args):
+        """模拟 SSE `_EMIT_SCRIPT` 的原子语义。"""
+        assert numkeys == 2
+        seq_key, buf_key, stream_id, event, data_json, maxlen, ttl = args
+        self.eval_calls += 1
+        seq = await self.incr(seq_key)
+        record = json.dumps(
+            {"id": f"{stream_id}:{seq}", "event": event, "data": json.loads(data_json)},
+            ensure_ascii=False,
+        )
+        await self.lpush(buf_key, record)
+        await self.ltrim(buf_key, 0, int(maxlen))
+        await self.expire(seq_key, int(ttl))
+        await self.expire(buf_key, int(ttl))
+        return seq
 
 
 def _parse_frames(text: str) -> list[dict]:
