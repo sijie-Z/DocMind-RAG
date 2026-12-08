@@ -117,11 +117,13 @@ def test_unknown_profile_exits_2_with_config_error_json():
     assert payload["path"] == "profile.nope"
 
 
-def _mounted_prefixes(router) -> set[str]:
+def _mounted_prefixes(router, expected: set[str] | None = None) -> set[str]:
     """收集 APIRouter 挂载的路径前缀（兼容 FastAPI 新旧 include 实现）。
 
     FastAPI ≥0.142 把 include_router 记为惰性 ``_IncludedRouter``（带
     ``include_context.prefix``）；旧版本直接展开为带完整 path 的路由记录。
+    后者需要 ``expected`` 才能从完整 path 还原多段前缀（如
+    ``/eval/answer-quality``）；缺省时保持旧行为（取首段）。
     """
     prefixes: set[str] = set()
     for route in router.routes:
@@ -131,8 +133,18 @@ def _mounted_prefixes(router) -> set[str]:
             prefixes.add(prefix)
             continue
         path = getattr(route, "path", "")
-        if path and path.startswith("/"):
-            prefixes.add("/" + path.split("/")[1])
+        if not path or not path.startswith("/"):
+            continue
+        if expected:
+            matches = [
+                candidate
+                for candidate in expected
+                if path == candidate or path.startswith(candidate + "/")
+            ]
+            if matches:
+                prefixes.add(max(matches, key=len))
+                continue
+        prefixes.add("/" + path.split("/")[1])
     return prefixes
 
 
@@ -169,7 +181,7 @@ def test_build_router_all_bundles_covers_every_router_spec():
     assert len(ROUTER_SPECS) == 38
     all_router = build_router(ALL_BUNDLES)
     expected_prefixes = {prefix for _, prefix, _, _ in ROUTER_SPECS.values()}
-    assert _mounted_prefixes(all_router) == expected_prefixes
+    assert _mounted_prefixes(all_router, expected_prefixes) == expected_prefixes
 
     lazy_nodes = [route for route in all_router.routes if hasattr(route, "include_context")]
     if lazy_nodes:  # FastAPI ≥0.142 惰性 include：每个模块一个节点
