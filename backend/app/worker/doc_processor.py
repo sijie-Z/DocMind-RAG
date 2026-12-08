@@ -838,6 +838,17 @@ class DocumentProcessor:
             # 不得把「旧 ES + 新 DB」重新标成代表旧版可检索的 INDEXED。
             doc._db_chunks_committed = True
 
+        # 批次四十九：旧 ES 删除一旦开始，后续任一失败都可能留下「新旧混合 /
+        # 无内容」的索引状态；先 bump 代次，让旧检索结果立即不可达（不 SCAN）。
+        try:
+            from app.rag.cache import bump_acl_generation
+
+            await bump_acl_generation(doc.organization_id)
+        except Exception as cache_err:  # noqa: BLE001 — 失效失败不得阻断重建主流程
+            logger.warning(
+                "重建开始后推进 ACL 代次失败（org=%s）: %s", doc.organization_id, cache_err
+            )
+
         await create_index_if_not_exists()
         client = await get_elasticsearch()
         # delete 开始后的失败不在本阶段旧版保留承诺内。响应没有异常并不
@@ -891,11 +902,11 @@ class DocumentProcessor:
             _set_error_code(IndexErrorCode.INDEX_VERIFICATION_FAILED)
             raise
 
-        # 替换成功后按组织清空 RAG 缓存并 bump ACL 代次（viewer 分域键含代次，
-        # 多 worker 的旧条目也必须立即不可达）
-        from app.rag.cache import clear_all_for_org
+        # 新内容已校验可检索：再 bump 一次代次，使重建窗口内可能写入的
+        # 空/部分结果也立即退出（依旧不 SCAN，旧键随 TTL 自然过期）。
+        from app.rag.cache import bump_acl_generation
 
-        await clear_all_for_org(doc.organization_id)
+        await bump_acl_generation(doc.organization_id)
 
     async def _mark_success(
         self, document_id: str, chunks_data: list[dict], job_id: int | None

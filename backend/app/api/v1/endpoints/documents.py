@@ -333,11 +333,12 @@ async def upload_document(
         await db.commit()
 
         # 批次四十九：文档创建即推进组织 ACL 代次，使任何在途/既有检索缓存键
-        # 立即退出（可见文档集合变了）。失败不阻断上传（代次由 Redis 承担）。
+        # 立即退出（可见文档集合变了）。这里**只 bump 代次、不 SCAN 缓存**：
+        # v4 键含代次，旧键物理残留也不可达，按 TTL 自然过期即可。
         try:
-            from app.rag.cache import clear_all_for_org
+            from app.rag.cache import bump_acl_generation
 
-            await clear_all_for_org(org_id)
+            await bump_acl_generation(org_id)
         except Exception as cache_err:
             logger.warning("文档创建后推进 ACL 代次失败（org=%s）: %s", org_id, cache_err)
 

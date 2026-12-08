@@ -399,6 +399,15 @@ async def seed_demo_data(
 
         await db.commit()
 
+        # 批次四十九：示例文档写入 ES 后推进组织 ACL 代次，使创建前缓存的
+        # 「组织无此文档」结果立即不可达（不 SCAN，旧键随代次/TTL 退出）。
+        try:
+            from app.rag.cache import bump_acl_generation
+
+            await bump_acl_generation(org_id)
+        except Exception as cache_err:
+            logger.warning("示例数据创建后推进 ACL 代次失败（org=%s）: %s", org_id, cache_err)
+
         documents_failed_count = len(documents_failed)
         if documents_failed_count == 0:
             message = "示例数据加载成功"
@@ -542,7 +551,19 @@ async def clear_demo_data(
                 )
             )
 
+        demo_org_ids = {doc.organization_id for doc in docs if doc.organization_id is not None}
         await db.commit()
+
+        # 批次四十九：示例文档删除后推进组织 ACL 代次（旧缓存键立即不可达）。
+        for demo_org_id in demo_org_ids:
+            try:
+                from app.rag.cache import bump_acl_generation
+
+                await bump_acl_generation(demo_org_id)
+            except Exception as cache_err:
+                logger.warning(
+                    "示例数据清除后推进 ACL 代次失败（org=%s）: %s", demo_org_id, cache_err
+                )
 
         deleted_count = len(docs) - len(skipped_referenced)
         if skipped_referenced and deleted_count == 0:
