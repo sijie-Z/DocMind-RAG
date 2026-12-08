@@ -68,6 +68,7 @@ from app.exceptions import (
     AuthorizationError,
     NotFoundError,
     ServiceUnavailableError,
+    UnprocessableEntityError,
     ValidationError,
 )
 from app.models.agent_task import TaskStatus
@@ -348,11 +349,27 @@ async def _queue_chat_response(
     }
     try:
         await runtime_store.store_run_config(task_id, payload)
+        # Explicit ownership marker: only queue-created runs are claimable by the
+        # worker/reconciler (review B-1). Inline/HITL/resume rows never get it.
+        await runtime_store.mark_queue_owned(task_id)
         await runtime_store.enqueue_run(task_id)
+    except runtime_store.RuntimeConfigError as exc:
+        logger.warning("queue 模式运行配置无效（task=%s）: %s", log_safe(task_id), log_safe(exc))
+        await runtime_store.revoke_queue_ownership(task_id)
+        if await runtime_claim.promote_pending_to_running(task_id):
+            await checkpoint.mark_terminal(
+                task_id,
+                TaskStatus.FAILED,
+                error=f"运行配置无效：{exc}"[:2000],
+                error_type="runtime_config_invalid",
+            )
+        raise UnprocessableEntityError("请求内容过大或配置无效，无法进入队列执行")
     except runtime_store.RuntimeUnavailable as exc:
         logger.error("queue 模式入队失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
         # PENDING→FAILED 不是合法状态机边：先条件领取（PENDING→RUNNING）再如实置
-        # FAILED。抢不到说明并发取消/领取已发生——绝不覆盖。
+        # FAILED。抢不到说明并发取消/领取已发生——绝不覆盖；所有权先撤销，
+        # 防止对账把半入队任务重新投递。
+        await runtime_store.revoke_queue_ownership(task_id)
         if await runtime_claim.promote_pending_to_running(task_id):
             await checkpoint.mark_terminal(
                 task_id,

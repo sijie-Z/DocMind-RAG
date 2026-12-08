@@ -750,7 +750,9 @@ class AgentService:
         if checkpoint.is_ready_final_snapshot(payload):
             _validate_ready_delivery(task, payload)
             # Ready resume is a read-only delivery replay: no lease, state
-            # transition, planner, executor or LLM call is necessary.
+            # transition, planner, executor or LLM call is necessary.  It is
+            # inline-owned from here on, so the queue must never reclaim it.
+            await checkpoint.revoke_runtime_ownership(task_id)
             return task, payload
         if task.is_terminal:
             raise checkpoint.TaskNotResumableError(

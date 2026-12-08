@@ -70,13 +70,19 @@ _RUN_CONFIG_KEYS = (
 
 
 def sanitize_run_config(payload: Any) -> dict[str, Any]:
-    """Validate + whitelist a run config payload.
+    """Validate + whitelist + bound a run config payload.
 
     Only keys in ``_RUN_CONFIG_KEYS`` survive.  This is deliberate: the API must
     not accidentally persist provider API keys or any future secret field that
     happens to live next to the request.  Required: non-empty query, positive
     user id, integer organization id.  Malformed optional values degrade to
     safe defaults (empty history etc.).
+
+    Bounds (retention/DoS): history keeps the newest
+    ``AGENT_RUNTIME_HISTORY_MAX_MESSAGES`` messages, each content truncated to
+    ``AGENT_RUNTIME_HISTORY_MESSAGE_MAX_CHARS``; the JSON payload is then trimmed
+    from the oldest history until it fits ``AGENT_RUNTIME_CONFIG_MAX_BYTES``.
+    If it still does not fit, the run is refused (never an unbounded write).
     """
     if not isinstance(payload, dict):
         raise RuntimeConfigError("run config 必须是 JSON 对象")
@@ -96,17 +102,23 @@ def sanitize_run_config(payload: Any) -> dict[str, Any]:
     if not isinstance(raw_config, dict):
         raise RuntimeConfigError("run config.config 必须是对象")
 
+    max_messages = int(_s("AGENT_RUNTIME_HISTORY_MAX_MESSAGES", 50))
+    max_chars = int(_s("AGENT_RUNTIME_HISTORY_MESSAGE_MAX_CHARS", 32_768))
     raw_history = payload.get("history")
     history: list[dict[str, str]] = []
-    if isinstance(raw_history, list):
-        for message in raw_history:
+    if isinstance(raw_history, list) and max_messages > 0:
+        # Keep the newest window first, then filter malformed entries.
+        for message in raw_history[-max_messages:]:
             if (
                 isinstance(message, dict)
                 and message.get("role") in ("user", "assistant", "system")
                 and isinstance(message.get("content"), str)
             ):
                 history.append(
-                    {"role": str(message["role"]), "content": str(message["content"])}
+                    {
+                        "role": str(message["role"]),
+                        "content": str(message["content"])[:max_chars],
+                    }
                 )
 
     session_id = payload.get("session_id")
@@ -120,7 +132,7 @@ def sanitize_run_config(payload: Any) -> dict[str, Any]:
     request_id = payload.get("request_id")
     request_id = request_id if isinstance(request_id, str) and request_id else None
 
-    return {
+    clean: dict[str, Any] = {
         "query": query,
         "history": history,
         "session_id": session_id,
@@ -130,6 +142,17 @@ def sanitize_run_config(payload: Any) -> dict[str, Any]:
         "user_id": user_id,
         "organization_id": organization_id,
     }
+
+    max_bytes = int(_s("AGENT_RUNTIME_CONFIG_MAX_BYTES", 262_144))
+    encoded = json.dumps(clean, ensure_ascii=False).encode("utf-8")
+    while len(encoded) > max_bytes and clean["history"]:
+        clean["history"].pop(0)
+        encoded = json.dumps(clean, ensure_ascii=False).encode("utf-8")
+    if len(encoded) > max_bytes:
+        raise RuntimeConfigError(
+            "run config 超过大小上限（AGENT_RUNTIME_CONFIG_MAX_BYTES），拒绝入队"
+        )
+    return clean
 
 
 async def store_run_config(
@@ -160,6 +183,77 @@ async def load_run_config(task_id: str) -> dict[str, Any]:
     except (TypeError, ValueError) as exc:
         raise RuntimeConfigError("run config 不是合法 JSON") from exc
     return sanitize_run_config(payload)
+
+
+# ── Queue ownership（批次四十八 B-1：只有队列创建的 run 可被领取/对账）──────
+#
+# marker 与 config 同时存在才算 queue-owned。inline / HITL / resume / scheduler /
+# fork 创建的任务行没有 marker：worker 与对账必须**跳过且不改 DB**。审批/恢复
+# 转入 inline 时显式撤销（删除 marker + config），worker 永远无法再领取。
+
+OWNER_MARKER_VALUE = "queue"
+
+
+async def mark_queue_owned(task_id: str, *, ttl_seconds: int | None = None) -> None:
+    """Mark a run as queue-owned (same retention as its config)."""
+    ttl = int(
+        ttl_seconds
+        if ttl_seconds is not None
+        else _s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400)
+    )
+    try:
+        await _redis().setex(keys.owner_key(task_id), ttl, OWNER_MARKER_VALUE)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeUnavailable(f"队列所有权标记写入失败: {exc}") from exc
+
+
+async def is_queue_owned(task_id: str) -> bool:
+    """True only when the explicit queue marker exists (unreadable ⇒ False)."""
+    try:
+        return (await _redis().get(keys.owner_key(task_id))) == OWNER_MARKER_VALUE
+    except Exception as exc:  # noqa: BLE001 - cannot verify ⇒ never claim
+        logger.warning("队列所有权读取失败，按非队列任务处理（task=%s）: %s", task_id, exc)
+        return False
+
+
+async def revoke_queue_ownership(task_id: str) -> None:
+    """Remove queue ownership + run config (inline takeover / terminal cleanup)."""
+    try:
+        await _redis().delete(keys.owner_key(task_id), keys.config_key(task_id))
+    except Exception as exc:  # noqa: BLE001 - TTL is the backstop
+        logger.debug("撤销队列所有权失败（task=%s）: %s", task_id, exc)
+
+
+async def config_exists(task_id: str) -> bool:
+    try:
+        return bool(await _redis().exists(keys.config_key(task_id)))
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeUnavailable(f"run config 存在性读取失败: {exc}") from exc
+
+
+async def inline_lock_exists(task_id: str) -> bool:
+    """Whether an inline resume/approval currently holds the checkpoint lock.
+
+    Fail closed (True): if the lock cannot be read, the worker/reconciler must
+    not touch the run.
+    """
+    try:
+        return bool(await _redis().exists(keys.inline_lock_key(task_id)))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("inline 锁读取失败，按已持有处理（task=%s）: %s", task_id, exc)
+        return True
+
+
+async def cleanup_terminal(task_id: str) -> None:
+    """Terminal cleanup: drop ownership/config, keep the event stream until TTL."""
+    await revoke_queue_ownership(task_id)
+    try:
+        await _redis().expire(
+            keys.events_key(task_id),
+            int(_s("AGENT_RUNTIME_EVENT_TTL_SECONDS", 86400)),
+        )
+    except Exception as exc:  # noqa: BLE001 - publish path already set the TTL
+        logger.debug("终态事件流 TTL 刷新失败（task=%s）: %s", task_id, exc)
 
 
 # ── Queue（agent:runs + consumer group）─────────────────────────────────────
@@ -274,19 +368,28 @@ async def publish_event(
     *,
     terminal: bool = False,
 ) -> str:
-    """Append one event to the run stream (bounded MAXLEN)."""
+    """Append one event to the run stream (bounded MAXLEN + explicit TTL)."""
     fields = {
         "event": str(event_type),
         "data": json.dumps(data or {}, ensure_ascii=False, default=str),
         TERMINAL_FIELD: "1" if terminal else "0",
     }
     try:
-        entry_id = await _redis().xadd(
+        client = _redis()
+        entry_id = await client.xadd(
             keys.events_key(task_id),
             fields,
             maxlen=int(_s("AGENT_RUNTIME_STREAM_MAXLEN", 2000)),
             approximate=True,
         )
+        # MAXLEN alone never frees an idle stream; EXPIRE bounds retention.
+        try:
+            await client.expire(
+                keys.events_key(task_id),
+                int(_s("AGENT_RUNTIME_EVENT_TTL_SECONDS", 86400)),
+            )
+        except Exception as exc:  # noqa: BLE001 - event is already durable
+            logger.warning("事件流 TTL 设置失败（task=%s）: %s", task_id, exc)
     except Exception as exc:  # noqa: BLE001
         raise RuntimeUnavailable(f"事件写入失败: {exc}") from exc
     return str(entry_id)
@@ -359,24 +462,40 @@ async def lease_owned(task_id: str, token: str) -> bool:
         return False
 
 
+# Compare-and-renew / compare-and-delete are single Lua round-trips: a GET then
+# PEXPIRE/DELETE window could renew or delete a lease another worker just stole.
+_RENEW_LEASE_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return 0
+"""
+
+_RELEASE_LEASE_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
 async def renew_lease(task_id: str, token: str, *, ttl_ms: int | None = None) -> bool:
-    """Renew only if we still own the lease (token comparison)."""
+    """Atomically renew only if we still own the lease (Lua compare + PEXPIRE)."""
     ttl = int(ttl_ms if ttl_ms is not None else _s("AGENT_RUNTIME_LEASE_MS", 30000))
     try:
-        client = _redis()
-        if (await client.get(keys.lease_key(task_id))) != token:
-            return False
-        return bool(await client.pexpire(keys.lease_key(task_id), ttl))
-    except Exception:  # noqa: BLE001 - a lost heartbeat must read as "not owned"
+        result = await _redis().eval(
+            _RENEW_LEASE_LUA, 1, keys.lease_key(task_id), token, ttl
+        )
+        return bool(result)
+    except Exception as exc:  # noqa: BLE001 - a lost heartbeat must read as "not owned"
+        logger.warning("租约续期失败（按失去租约处理, task=%s）: %s", task_id, exc)
         return False
 
 
 async def release_lease(task_id: str, token: str) -> None:
-    """Delete the lease only if this token still owns it."""
+    """Atomically delete the lease only if this token still owns it (Lua)."""
     try:
-        client = _redis()
-        if (await client.get(keys.lease_key(task_id))) == token:
-            await client.delete(keys.lease_key(task_id))
+        await _redis().eval(_RELEASE_LEASE_LUA, 1, keys.lease_key(task_id), token)
     except Exception as exc:  # noqa: BLE001
         logger.debug("租约释放失败（TTL 兜底）: %s", exc)
 
@@ -452,9 +571,16 @@ __all__ = [
     "RuntimeUnavailable",
     "RuntimeConfigError",
     "TERMINAL_FIELD",
+    "OWNER_MARKER_VALUE",
     "sanitize_run_config",
     "store_run_config",
     "load_run_config",
+    "mark_queue_owned",
+    "is_queue_owned",
+    "revoke_queue_ownership",
+    "config_exists",
+    "inline_lock_exists",
+    "cleanup_terminal",
     "enqueue_run",
     "ensure_group",
     "read_run",

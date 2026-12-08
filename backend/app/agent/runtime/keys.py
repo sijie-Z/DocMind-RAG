@@ -27,8 +27,18 @@ def config_key(task_id: str) -> str:
     return f"agent:run:{task_id}:config"
 
 
+def owner_key(task_id: str) -> str:
+    """Explicit queue-ownership marker (only queue-created runs have it)."""
+    return f"agent:run:{task_id}:owner"
+
+
 def lease_key(task_id: str) -> str:
     return f"agent:run:{task_id}:lease"
+
+
+def inline_lock_key(task_id: str) -> str:
+    """Checkpoint resume lock (inline/HITL ownership), owned by checkpoint.py."""
+    return f"agent:task:lock:{task_id}"
 
 
 def org_running_key(organization_id: int) -> str:
@@ -44,7 +54,9 @@ __all__ = [
     "group_name",
     "events_key",
     "config_key",
+    "owner_key",
     "lease_key",
+    "inline_lock_key",
     "org_running_key",
     "consumer_name",
 ]

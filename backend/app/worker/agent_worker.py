@@ -165,7 +165,13 @@ async def _publish(task_id: str, event: AgentEvent) -> None:
         )
 
 
-async def _publish_error(task_id: str, exc: BaseException) -> None:
+async def _publish_error(task_id: str, exc: BaseException, *, token: str) -> None:
+    """Publish an error event only while this worker still owns the lease."""
+    if not await store.lease_owned(task_id, token):
+        logger.warning(
+            "租约已丢失，拒绝发布错误事件（task=%s）", log_safe(task_id)
+        )
+        return
     message = public_exception_message(exc, None, generic="Agent 执行出错，请稍后重试")
     try:
         await store.publish_event(task_id, "error", {"type": "error", "content": message})
@@ -174,9 +180,21 @@ async def _publish_error(task_id: str, exc: BaseException) -> None:
 
 
 async def _seal(
-    task_id: str, state: str | None, *, acc: FinalAnswerAccumulator | None = None
-) -> None:
-    """Publish the single terminal-marked event that ends the SSE follower."""
+    task_id: str,
+    state: str | None,
+    *,
+    token: str,
+    acc: FinalAnswerAccumulator | None = None,
+) -> bool:
+    """Publish the terminal-marked event iff this worker still owns the lease.
+
+    A stale worker (lease stolen/expired) must never publish a false terminal
+    frame; the new owner seals.  Successful seals also hand ownership back by
+    deleting the queue marker/config (the event stream stays until its TTL).
+    """
+    if not await store.lease_owned(task_id, token):
+        logger.warning("租约已丢失，拒绝发布终态事件（task=%s）", log_safe(task_id))
+        return False
     sse_state = _sse_task_state(state)
     data: dict[str, Any] = {
         "type": "done",
@@ -192,6 +210,10 @@ async def _seal(
         await store.publish_event(task_id, "done", data, terminal=True)
     except store.RuntimeUnavailable as exc:
         logger.warning("终态事件发布失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+        # Still drop ownership: the DB state is authoritative and a later
+        # duplicate must not re-run a finished/queued-away task.
+    await store.cleanup_terminal(task_id)
+    return True
 
 
 async def _requeue(task_id: str, claim_kind: str, delay: float | None) -> None:
@@ -206,6 +228,18 @@ async def _requeue(task_id: str, claim_kind: str, delay: float | None) -> None:
         await store.enqueue_run(task_id, claim_kind=claim_kind)
     except store.RuntimeUnavailable as exc:
         logger.error("重新入队失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+
+
+async def _release_then_requeue(
+    task_id: str, token: str, claim_kind: str, delay: float | None
+) -> None:
+    """Release the lease **before** XADD, so the next delivery is claimable.
+
+    Requeue-before-release lets another worker pick the entry while we still own
+    the lease; it then skips as lease-busy and XACKs the entry — swallowed.
+    """
+    await store.release_lease(task_id, token)
+    await _requeue(task_id, claim_kind, delay)
 
 
 async def _acquire_org_slot(
@@ -247,6 +281,36 @@ async def _mark_failed(task_id: str, error: str, error_type: str) -> bool:
     )
 
 
+async def _settle_running(
+    task_id: str, *, error: str | None = None, error_type: str | None = None
+) -> str:
+    """Resolve a task the loop left in RUNNING after the generator ended.
+
+    Preserves the loop invariant for ``paused_for_final_commit``: when the final
+    write outcome is *unknown* (``read_final_delivery_state`` is None), the task
+    must stay RUNNING for readback coordination — never FAILED.  A genuinely
+    missing terminal state (delivery False) is failed honestly.  A committed
+    ready answer (delivery True) is completed without replaying tools.
+    """
+    delivery = await checkpoint.read_final_delivery_state(task_id)
+    if delivery is True:
+        await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+        return await runtime_claim.read_task_state(task_id) or "completed"
+    if delivery is None:
+        logger.error(
+            "最终提交结果未知，保持 RUNNING 等待读回协调（task=%s）", log_safe(task_id)
+        )
+        return "paused"
+    await _mark_failed(
+        task_id,
+        error or "worker 执行结束但未产生终态（runtime_no_terminal_state）",
+        error_type or "runtime_no_terminal_state",
+    )
+    state = await runtime_claim.read_task_state(task_id)
+    # If the fenced write was refused, do not claim a terminal frame.
+    return state if state and state != "running" else "paused"
+
+
 async def execute_run(
     task_id: str,
     *,
@@ -264,6 +328,13 @@ async def execute_run(
     resolve_llm = resolve_llm or _default_resolve_llm
     wait_seconds = float(_s("AGENT_RUNTIME_ORG_WAIT_SECONDS", 60))
     heartbeat = max(float(_s("AGENT_RUNTIME_HEARTBEAT_SECONDS", 10)), 0.05)
+    # A misconfigured heartbeat >= lease would make renewal always late; clamp
+    # it to at most a third of the lease (invalid numeric settings still fail
+    # fast at config load via field bounds).
+    heartbeat = min(
+        heartbeat,
+        max(int(_s("AGENT_RUNTIME_LEASE_MS", 30000)) / 3000.0, 0.05),
+    )
     max_attempts = int(_s("AGENT_RUNTIME_MAX_ATTEMPTS", 2))
 
     acquired_sem = False
@@ -273,6 +344,13 @@ async def execute_run(
     checker: Callable[[], Awaitable[bool]] | None = None
 
     try:
+        # 0) Queue ownership (review B-1): inline/HITL/resume/scheduler/fork rows
+        #    have no marker.  Skip them without touching the DB (never FAILED).
+        if not await store.is_queue_owned(task_id):
+            return ExecuteResult("skipped_unowned")
+        if await store.inline_lock_exists(task_id):
+            return ExecuteResult("skipped_inline")
+
         # 1) per-worker capacity
         if semaphore is not None:
             try:
@@ -297,6 +375,15 @@ async def execute_run(
         # errors, cancel convergence, checkpoints, terminal state).
         checker = functools.partial(store.lease_owned, task_id, token)
         checkpoint.set_run_fence(task_id, checker)
+
+        # 2b) ownership may have been revoked while waiting for capacity.
+        if not await store.is_queue_owned(task_id) or await store.inline_lock_exists(task_id):
+            return ExecuteResult("skipped_unowned")
+        # 2c) require the config before claiming: missing config/ownership is
+        #     "not ours" (skip without DB change), never a fabricated FAILED.
+        if not await store.config_exists(task_id):
+            return ExecuteResult("skipped_unowned")
+
         ok, reason = await _acquire_org_slot(
             org_id, renew=functools.partial(store.renew_lease, task_id, token)
         )
@@ -310,14 +397,20 @@ async def execute_run(
                         "runtime_org_concurrency_limited",
                     )
                     state = await runtime_claim.read_task_state(task_id)
-                    await _seal(task_id, state)
+                    await _seal(task_id, state, token=token)
                     return ExecuteResult("failed", state or "failed")
                 # Another actor won the row (e.g. concurrent claim/cancel): do
-                # not overwrite it; seal the authoritative state only.
-                return ExecuteResult("skipped", await runtime_claim.read_task_state(task_id) or "")
+                # not overwrite it; seal only if it is a reportable end state.
+                state = await runtime_claim.read_task_state(task_id)
+                if state and state not in ("running", "pending"):
+                    await _seal(task_id, state, token=token)
+                return ExecuteResult("skipped", state or "")
             if reason == "lease_lost":
                 return ExecuteResult("lease_lost")
-            await _requeue(task_id, claim_kind, requeue_delay)
+            # Release before XADD: otherwise the next delivery can be skipped as
+            # lease-busy and XACKed (swallowed).
+            await _release_then_requeue(task_id, token, claim_kind, requeue_delay)
+            lease = False
             return ExecuteResult("requeued")
         org_slot = True
 
@@ -329,32 +422,50 @@ async def execute_run(
                 error="用户取消（worker 领取前观察到取消旗）",
                 error_type="user_cancelled",
             )
-            await _seal(task_id, "cancelled")
+            state = await runtime_claim.read_task_state(task_id)
+            await _seal(task_id, state or "cancelled", token=token)
             return ExecuteResult("cancelled", "cancelled")
 
+        # 3b) load the run config before claiming.  Missing config was already
+        #     skipped above; a *corrupt* present config is a claimed failure.
+        try:
+            cfg = await store.load_run_config(task_id)
+        except store.RuntimeConfigError as exc:
+            # A config that vanished between the exists-check and the read is
+            # "not ours" (expiry) — skip without a DB change.  A present but
+            # corrupt config is a claimed failure.
+            if not await store.config_exists(task_id):
+                return ExecuteResult("skipped_unowned")
+            logger.error("run config 损坏（task=%s）: %s", log_safe(task_id), exc)
+            outcome = await runtime_claim.claim_for_execution(
+                task_id, max_attempts=max_attempts
+            )
+            if not outcome.claimed:
+                state = await runtime_claim.read_task_state(task_id)
+                if outcome.task_state:
+                    await _seal(task_id, outcome.task_state, token=token)
+                return ExecuteResult("skipped", outcome.task_state or state or "")
+            await _mark_failed(
+                task_id, f"运行配置损坏：{exc}", "runtime_config_invalid"
+            )
+            state = await runtime_claim.read_task_state(task_id)
+            await _seal(task_id, state, token=token)
+            return ExecuteResult("failed", state or "failed")
+        except store.RuntimeUnavailable:
+            # Do not manufacture FAILED on a transient Redis outage; the DB row
+            # stays PENDING and reconciliation requeues it later.
+            await _release_then_requeue(task_id, token, claim_kind, requeue_delay)
+            lease = False
+            return ExecuteResult("requeued")
+
+        # 3c) conditional claim
         outcome = await runtime_claim.claim_for_execution(
             task_id, max_attempts=max_attempts
         )
         if not outcome.claimed:
             if outcome.task_state:
-                await _seal(task_id, outcome.task_state)
+                await _seal(task_id, outcome.task_state, token=token)
             return ExecuteResult("skipped", outcome.task_state)
-
-        # 4) run config (whitelisted; secrets never stored)
-        try:
-            cfg = await store.load_run_config(task_id)
-        except store.RuntimeConfigError as exc:
-            logger.error("run config 无效（task=%s）: %s", log_safe(task_id), exc)
-            await _mark_failed(
-                task_id, f"运行配置缺失或损坏：{exc}", "runtime_config_invalid"
-            )
-            await _seal(task_id, await runtime_claim.read_task_state(task_id))
-            return ExecuteResult("failed", "failed")
-        except store.RuntimeUnavailable:
-            # Do not manufacture FAILED on a transient Redis outage; the DB row
-            # stays RUNNING and reconciliation requeues it later.
-            await _requeue(task_id, "resume", requeue_delay)
-            return ExecuteResult("requeued")
 
         resume_payload: dict[str, Any] | None = None
         if outcome.resume:
@@ -366,10 +477,11 @@ async def execute_run(
                 )
             except checkpoint.TaskNotFoundError:
                 await _mark_failed(task_id, "任务归属校验失败", "runtime_resume_forbidden")
-                await _seal(task_id, await runtime_claim.read_task_state(task_id))
+                state = await runtime_claim.read_task_state(task_id)
+                await _seal(task_id, state, token=token)
                 return ExecuteResult("failed", "failed")
 
-        # 5) resolve the user's model and execute
+        # 4) resolve the user's model and execute
         try:
             llm_client, llm_model = await resolve_llm(cfg)
         except Exception as exc:  # noqa: BLE001 - injection/DB failures degrade
@@ -377,7 +489,7 @@ async def execute_run(
             llm_client, llm_model = None, None
 
         acc = FinalAnswerAccumulator()
-        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=1024)
+        run_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=1024)
         agen = run_agent(
             task_id=task_id,
             cfg=cfg,
@@ -391,17 +503,17 @@ async def execute_run(
         async def _produce() -> None:
             try:
                 async for event in agen:
-                    await queue.put(("event", event))
+                    await run_queue.put(("event", event))
             except asyncio.CancelledError:
                 with contextlib.suppress(Exception):
-                    queue.put_nowait(("cancelled", None))
+                    run_queue.put_nowait(("cancelled", None))
                 raise
             except Exception as exc:  # noqa: BLE001 - surfaced to the consumer
                 with contextlib.suppress(Exception):
-                    queue.put_nowait(("error", exc))
+                    run_queue.put_nowait(("error", exc))
             else:
                 with contextlib.suppress(Exception):
-                    queue.put_nowait(("done", None))
+                    run_queue.put_nowait(("done", None))
 
         producer = asyncio.create_task(_produce())
 
@@ -421,7 +533,7 @@ async def execute_run(
         beat_task = asyncio.create_task(_heartbeat())
         try:
             while True:
-                kind, payload = await queue.get()
+                kind, payload = await run_queue.get()
                 if kind == "event":
                     acc.add(payload)
                     await _publish(task_id, payload)
@@ -440,19 +552,16 @@ async def execute_run(
             with contextlib.suppress(BaseException):
                 await producer
 
-        # 6) seal with the authoritative DB state
+        # 5) seal with the authoritative DB state (final-commit pause preserved)
         state = await runtime_claim.read_task_state(task_id)
         if state == "running":
-            logger.error(
-                "worker 结束但任务仍为 RUNNING（task=%s）：如实置 FAILED", log_safe(task_id)
-            )
-            await _mark_failed(
-                task_id,
-                "worker 执行结束但未产生终态（runtime_no_terminal_state）",
-                "runtime_no_terminal_state",
-            )
-            state = await runtime_claim.read_task_state(task_id)
-        await _seal(task_id, state, acc=acc if state == "completed" else None)
+            state = await _settle_running(task_id)
+        await _seal(
+            task_id,
+            state,
+            token=token,
+            acc=acc if state == "completed" else None,
+        )
         return ExecuteResult("sealed", state or "")
 
     except LeaseLost:
@@ -480,14 +589,13 @@ async def execute_run(
             return ExecuteResult("lease_lost")
         state = await runtime_claim.read_task_state(task_id)
         if state == "running":
-            await _mark_failed(
+            state = await _settle_running(
                 task_id,
-                f"{type(exc).__name__}: {exc}",
-                type(exc).__name__,
+                error=f"{type(exc).__name__}: {exc}",
+                error_type=type(exc).__name__,
             )
-            state = await runtime_claim.read_task_state(task_id)
-        await _publish_error(task_id, exc)
-        await _seal(task_id, state)
+        await _publish_error(task_id, exc, token=token)
+        await _seal(task_id, state, token=token)
         return ExecuteResult("failed", state or "failed")
     finally:
         if checker is not None:

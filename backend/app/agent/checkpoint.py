@@ -175,6 +175,26 @@ async def fence_allows(task_id: str | None) -> bool:
         return False
 
 
+async def revoke_runtime_ownership(task_id: str | None) -> None:
+    """Give up queue ownership (batch 48 B-1).
+
+    Called when a run becomes inline-owned (approval/resume) or terminal.  The
+    worker/reconciler require the explicit queue marker, so deleting it makes a
+    later reclaim impossible.  Best-effort: Redis TTL is the backstop and a
+    failed revocation must never break the state write.
+    """
+    if not task_id:
+        return
+    try:
+        from app.agent.runtime import store as runtime_store
+
+        await runtime_store.revoke_queue_ownership(task_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(
+            "撤销队列所有权失败（TTL 兜底）(task=%s): %s", log_safe(task_id), log_safe(exc)
+        )
+
+
 # ── HITL：协作式取消旗（approval.py / 端点 / loop 检查点共用）────────────────
 
 # 取消旗 TTL：够穿越"用户点取消 → 活跃 run 在检查点观察到"的窗口；留 24h 让
@@ -870,6 +890,7 @@ async def mark_terminal(
                         reason="cancel" if to == TaskStatus.CANCELLED else "interrupt",
                     )
                     await steering.clear_steers(task_id)
+                    await revoke_runtime_ownership(task_id)
                     return True
                 try:
                     task.transition(to)
@@ -882,6 +903,7 @@ async def mark_terminal(
                     task.last_error = str(error)[:2000]
                     task.last_error_type = (error_type or "")[:50] or None
                 await db.commit()
+                await revoke_runtime_ownership(task_id)
         except Exception as e:
             last_exc = e
             if attempt == 0:
@@ -1185,6 +1207,8 @@ async def apply_approval_decision(
                 task.transition(TaskStatus.RUNNING)
                 task.retry_count += 1
                 await db.commit()
+                # 批次四十八 B-1：审批应答由 inline resume 接管，撤销队列所有权。
+                await revoke_runtime_ownership(task_id)
                 return task, envelope, record
 
         # ── 超时分支（会话已退出，避免嵌套会话写）──
@@ -1461,6 +1485,8 @@ async def apply_plan_approval_decision(
                 task.transition(TaskStatus.RUNNING)
                 task.retry_count += 1
                 await db.commit()
+                # 批次四十八 B-1：计划审批后的续跑由 inline 端点执行，撤销队列所有权。
+                await revoke_runtime_ownership(task_id)
                 return task, envelope, record
 
             # ── reject ──
@@ -1488,6 +1514,7 @@ async def apply_plan_approval_decision(
                     }
                 )
                 # 终态收尾纪律与 mark_terminal 一致：释放租约 + 清转向缓冲。
+                await revoke_runtime_ownership(task_id)
                 await release_task(task_id)
                 await steering.clear_steers(task_id)
                 return task, envelope, record
@@ -1506,6 +1533,7 @@ async def apply_plan_approval_decision(
             task.retry_count += 1
             await db.commit()
             record.update({"rejections": rejections, "replan": True})
+            await revoke_runtime_ownership(task_id)
             return task, envelope, record
     except Exception:
         await release_task(task_id)
@@ -1733,6 +1761,7 @@ async def begin_resume(task_id: str, lease_seconds: int = LEASE_SECONDS) -> Agen
                     task.last_error = "用户取消（resume 前观察到取消旗）"
                     task.last_error_type = "user_cancelled"
                     await db.commit()
+                    await revoke_runtime_ownership(task_id)
                     # C3a：取消收敛——未完成 call 按取消语义补写合成终态。
                     await tool_ledger.synthesize_terminal(task_id, reason="cancel")
                 except ValueError:
@@ -1752,6 +1781,9 @@ async def begin_resume(task_id: str, lease_seconds: int = LEASE_SECONDS) -> Agen
                 task.transition(TaskStatus.RUNNING)
             task.retry_count += 1
             await db.commit()
+            # 批次四十八 B-1：转入 inline resume = 明确放弃队列所有权，
+            # worker/对账不得再领取本任务。
+            await revoke_runtime_ownership(task_id)
             # C3a：resume 前收敛上一个 run 的遗留账目——已派发无结果 →
             # TOOL_OUTCOME_UNKNOWN（执行中失联）；已登记未派发 → TOOL_NOT_STARTED。
             await tool_ledger.synthesize_terminal(task_id, reason="interrupt")
