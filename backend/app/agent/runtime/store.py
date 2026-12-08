@@ -262,9 +262,7 @@ async def refresh_ownership_ttl(task_id: str, *, ttl_seconds: int | None = None)
     neither key exists (ownership already gone).
     """
     ttl = int(
-        ttl_seconds
-        if ttl_seconds is not None
-        else _s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400)
+        ttl_seconds if ttl_seconds is not None else _s("AGENT_RUNTIME_CONFIG_TTL_SECONDS", 86400)
     )
     try:
         client = _redis()
