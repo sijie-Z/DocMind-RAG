@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import fnmatch
+import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -455,3 +456,59 @@ class TestPipelineViewerCache:
             await pipeline.search_knowledge_base("跨 viewer", 1, top_k=5, viewer_user_id=12)
 
         assert retrieve.await_count == 2, "不同 viewer 的结果绝不可互相命中"
+
+    @pytest.mark.asyncio
+    async def test_fingerprint_failure_disables_viewer_cache(self, monkeypatch):
+        """M06 变异守卫：指纹计算抛错必须 fail-closed（本次禁用缓存）。
+
+        去掉 `viewer_cache_enabled = False` 后，viewer 缓存会继续读写：
+        第一次写缓存、第二次命中，retrieve 只调用 1 次 → 本用例 RED。
+        """
+
+        async def _boom(*args, **kwargs):
+            raise RuntimeError("ACL fingerprint backend down")
+
+        async def _generation(_org):
+            return 0
+
+        async def _blocked(_session, _org, _viewer):
+            return []
+
+        monkeypatch.setattr("app.services.document_acl.viewer_acl_fingerprint", _boom)
+        monkeypatch.setattr("app.services.document_acl.get_blocked_document_ids", _blocked)
+        monkeypatch.setattr("app.rag.cache.acl_generation", _generation)
+        monkeypatch.setattr("app.core.database.AsyncSessionLocal", lambda: _DummySession())
+        monkeypatch.setattr("app.rag.cache._get_redis", lambda: None)
+        monkeypatch.setattr("app.rag.cache.settings.RAG_CACHE_VIEWER_SCOPED_ENABLED", True)
+
+        retrieve = AsyncMock(
+            return_value=(
+                [
+                    {
+                        "chunk_id": "c1",
+                        "content": "资料",
+                        "filename": "a.pdf",
+                        "score": 0.9,
+                        "document_id": "d1",
+                    }
+                ],
+                [],
+                None,
+                [],
+            )
+        )
+        pipeline = _make_viewer_pipeline(retrieve)
+        query = f"指纹失败查询-{uuid.uuid4().hex}"
+
+        with _patch_rerank():
+            first, _ = await pipeline.search_knowledge_base(query, 1, top_k=5, viewer_user_id=11)
+            second, _ = await pipeline.search_knowledge_base(query, 1, top_k=5, viewer_user_id=11)
+
+        assert first and second
+        assert retrieve.await_count == 2, (
+            "指纹失败后必须禁用 viewer 缓存：第二次仍要真实检索（变异去掉 "
+            "viewer_cache_enabled=False 时这里为 1）"
+        )
+        assert await pipeline.cache.get(query, 1, 5, viewer_user_id=11, acl_generation=0) is None, (
+            "指纹失败时不得写入 viewer 缓存"
+        )

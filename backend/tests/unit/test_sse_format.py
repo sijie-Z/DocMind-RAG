@@ -6,7 +6,7 @@ import json
 import pytest
 
 import app.core.sse as sse_module
-from app.core.sse import SSEStream, format_sse, keepalive_stream
+from app.core.sse import _EMIT_SCRIPT, SSEStream, format_sse, keepalive_stream
 
 
 class _FakePipeline:
@@ -222,6 +222,51 @@ async def test_emit_degrades_to_no_id_when_redis_eval_fails(fake_redis, monkeypa
     frame = await stream.emit("chunk", {"content": "x"})
     assert "id: " not in frame
     assert frame == 'event: chunk\ndata: {"content": "x"}\n\n'
+
+
+def test_emit_script_is_atomic_and_keeps_trim_and_both_ttls():
+    """M09a/M09b 变异守卫：Lua 脚本必须原子包含 LPUSH/LTRIM/两条 EXPIRE。
+
+    FakeRedis.eval 是脚本语义的内存替身，不执行真实 Lua；因此这里直接钉住
+    脚本形状与命令数。删掉 LTRIM 或任一 EXPIRE → 本用例 RED。
+    """
+    assert _EMIT_SCRIPT.count("redis.call('INCR'") == 1
+    assert "redis.call('LPUSH', KEYS[2], record)" in _EMIT_SCRIPT
+    assert "redis.call('LTRIM', KEYS[2], 0, tonumber(ARGV[4]))" in _EMIT_SCRIPT
+    assert _EMIT_SCRIPT.count("redis.call('EXPIRE'") == 2, "seq/buf 两个键都必须刷新 TTL"
+    assert "redis.call('EXPIRE', KEYS[1], tonumber(ARGV[5]))" in _EMIT_SCRIPT
+    assert "redis.call('EXPIRE', KEYS[2], tonumber(ARGV[5]))" in _EMIT_SCRIPT
+    assert _EMIT_SCRIPT.count("redis.call(") == 5, "INCR+LPUSH+LTRIM+2x EXPIRE 恰好五条"
+
+
+@pytest.mark.asyncio
+async def test_emit_passes_maxlen_and_ttl_to_atomic_script(fake_redis, monkeypatch):
+    """参数顺序契约：ARGV[4]=LTRIM end（maxlen-1），ARGV[5]=TTL。"""
+    monkeypatch.setattr(sse_module.settings, "SSE_BUFFER_MAXLEN", 3, raising=False)
+    monkeypatch.setattr(sse_module.settings, "SSE_BUFFER_TTL_SECONDS", 42, raising=False)
+    calls: list[tuple[str, int, tuple]] = []
+
+    async def _eval(script, numkeys, *args):
+        calls.append((script, numkeys, args))
+        return 7
+
+    monkeypatch.setattr(fake_redis, "eval", _eval)
+    frame = await SSEStream("sess-1").emit("chunk", {"content": "x"})
+
+    assert len(calls) == 1
+    script, numkeys, args = calls[0]
+    assert script == _EMIT_SCRIPT
+    assert numkeys == 2
+    assert args == (
+        "sse:seq:sess-1",
+        "sse:buf:sess-1",
+        "sess-1",
+        "chunk",
+        '{"content": "x"}',
+        2,
+        42,
+    )
+    assert "id: sess-1:7" in frame
 
 
 @pytest.mark.asyncio
