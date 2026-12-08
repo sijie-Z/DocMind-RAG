@@ -487,11 +487,13 @@ class ElasticsearchTools:
     @staticmethod
     async def search_documents(query: dict):
         client = await get_elasticsearch()
-        search_params = {
-            "index": settings.ELASTICSEARCH_INDEX_NAME,
-            "query": query.get("query", {"match_all": {}}),
-        }
+        # ES 缺省查询即 match_all；不再无条件注入 `query`——批次四十九的 kNN 臂
+        # 需要「只有 knn 子句」的形状，否则 match_all 的 1.0 分会与 knn 分相加，
+        # 破坏与 script_score 臂（cosine+1）可比的分数量纲。
+        search_params: dict = {"index": settings.ELASTICSEARCH_INDEX_NAME}
         for key in [
+            "query",
+            "knn",
             "size",
             "from",
             "sort",
@@ -505,6 +507,34 @@ class ElasticsearchTools:
             if key in query:
                 search_params[key] = query[key]
         return await client.search(**search_params)
+
+    @staticmethod
+    async def get_embeddings(document_ids: list[str]) -> dict[str, list[float]]:
+        """按需读取命中向量的 mget（批次四十九：`_source` 裁剪后供 MMR 使用）。
+
+        只请求 `embedding` 字段；缺失/失败返回空字典，由调用方按「无向量候选」
+        降级（绝不因向量补取失败而丢掉关键词候选）。
+        """
+        ids = [str(doc_id) for doc_id in document_ids if doc_id]
+        if not ids:
+            return {}
+        try:
+            client = await get_elasticsearch()
+            result = await client.mget(
+                index=settings.ELASTICSEARCH_INDEX_NAME,
+                ids=ids,
+                source_includes=["embedding"],
+            )
+        except Exception:  # noqa: BLE001 — 向量补取是 MMR 的可选增强，失败即降级
+            return {}
+        embeddings: dict[str, list[float]] = {}
+        for doc in result.get("docs", []) or []:
+            if not isinstance(doc, dict) or not doc.get("found"):
+                continue
+            vector = (doc.get("_source") or {}).get("embedding")
+            if isinstance(vector, list) and vector:
+                embeddings[str(doc.get("_id"))] = vector
+        return embeddings
 
     @staticmethod
     async def vector_search(embedding: list, size: int = 10, min_score: float = 0.7):

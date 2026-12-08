@@ -347,6 +347,10 @@ def apply_doc_cap(hits: list[dict], doc_cap: int | None) -> list[dict]:
 
 # 检索命中需要携带的结构化字段白名单：section_title / clause_no / section_no 是
 # #188 打通的顶层字段；chunk_id / chunk_index 供稳定标识与调试展示。
+#
+# 批次四十九（性能 P0）：`embedding` 不再随每个命中返回（1024 维 × 80 命中 ≈
+# 1.8 MB/臂）。只有 MMR 需要窗口内命中向量，改由 `_attach_embeddings` 按需
+# `_mget`；关键词/结构化/引用/重排链路均不使用命中向量。
 _HIT_SOURCE_FIELDS = [
     "content",
     "original_text",
@@ -355,7 +359,6 @@ _HIT_SOURCE_FIELDS = [
     "filename",
     "organization_id",
     "document_id",
-    "embedding",
     "upload_time",
     "chunk_id",
     "chunk_index",
@@ -364,6 +367,14 @@ _HIT_SOURCE_FIELDS = [
     "section_no",
     "page_number",
 ]
+
+# kNN 臂失败后的进程内冷却（秒）：旧索引未启用 HNSW / mapping 缺 index=true 时，
+# 避免每次检索都先付一次失败请求再回退 script_score。
+_KNN_FALLBACK_COOLDOWN_SECONDS = 60.0
+_knn_fallback_until = 0.0
+
+# 向量臂最小分（script_score 的 cosine+1 量纲；kNN 分归一化到同一量纲后过滤）。
+_VECTOR_MIN_SCORE = 1.15
 
 
 # 查询侧条号目标的上界：clause_no 是 ES integer 字段（int32），且真实制度文档
@@ -735,9 +746,47 @@ class HybridRetriever:
         if not embedding_to_search:
             return [], query_vector, None
 
+        # 批次四十九：优先 kNN（HNSW，非全量线性扫描），映射不满足条件时回退
+        # script_score。两条臂的分数量纲统一为 cosine+1（ES 8 kNN 的 _score 是
+        # (1+cos)/2，乘 2 即 cosine+1），下游 min_score/阈值语义不变。
+        global _knn_fallback_until
+        if bool(getattr(settings, "ES_VECTOR_KNN_ENABLED", True)) and (
+            time.time() >= _knn_fallback_until
+        ):
+            k = max(1, int(candidate_size))
+            knn_query = {
+                "size": k,
+                "knn": {
+                    "field": "embedding",
+                    "query_vector": embedding_to_search,
+                    "k": k,
+                    "num_candidates": min(max(k * 4, 100), 10_000),
+                    "filter": {"bool": {"filter": filters}},
+                },
+                "_source": _HIT_SOURCE_FIELDS,
+            }
+            try:
+                res = await ElasticsearchTools.search_documents(knn_query)
+                hits: list[dict] = []
+                for hit in res.get("hits", {}).get("hits", []) or []:
+                    score = float(hit.get("_score") or 0.0) * 2.0
+                    if score < _VECTOR_MIN_SCORE:
+                        continue
+                    row = dict(hit)
+                    row["_score"] = score
+                    hits.append(row)
+                return hits, query_vector, None
+            except Exception as exc:  # noqa: BLE001 — kNN 不可用时回退既有线性臂
+                _knn_fallback_until = time.time() + _KNN_FALLBACK_COOLDOWN_SECONDS
+                logger.warning(
+                    "ES kNN 向量臂不可用，回退 script_score（冷却 %.0fs）：%s",
+                    _KNN_FALLBACK_COOLDOWN_SECONDS,
+                    type(exc).__name__,
+                )
+
         es_query = {
             "size": candidate_size,
-            "min_score": 1.15,
+            "min_score": _VECTOR_MIN_SCORE,
             "query": {
                 "script_score": {
                     "query": {"bool": {"filter": [*filters, {"exists": {"field": "embedding"}}]}},
@@ -824,6 +873,35 @@ class HybridRetriever:
         if na == 0 or nb == 0:
             return 0.0
         return dot / (na * nb)
+
+    @staticmethod
+    async def _attach_embeddings(hits: list[dict]) -> None:
+        """按需为 MMR 窗口补取命中向量（批次四十九）。
+
+        检索臂的 `_source` 已不含 `embedding`；只有 MMR 的候选窗口需要向量。
+        逐个命中先读 `_source.embedding`（兼容旧调用方/测试替身），缺向量者
+        批量 `mget` 一次。补取失败只让这些命中按「无向量候选」处理，绝不影响
+        关键词臂召回与最终响应。
+        """
+        missing: list[dict] = []
+        for hit in hits:
+            if hit.get("_embedding"):
+                continue
+            vector = (hit.get("_source") or {}).get("embedding")
+            if vector:
+                hit["_embedding"] = vector
+            else:
+                missing.append(hit)
+        ids = [str(hit.get("_id") or "") for hit in missing if hit.get("_id")]
+        if not ids:
+            return
+        vectors = await ElasticsearchTools.get_embeddings(ids)
+        if not vectors:
+            return
+        for hit in missing:
+            vector = vectors.get(str(hit.get("_id") or ""))
+            if vector:
+                hit["_embedding"] = vector
 
     @staticmethod
     def _mmr_select(
@@ -1326,12 +1404,11 @@ class HybridRetriever:
         clause_lookup = _is_clause_lookup_query(query)
         if settings.RAG_ENABLE_MMR and query_vector and not clause_lookup:
             window = fused[:candidate_size]
-            embedded_cands = [
-                {**h, "_embedding": h.get("_source", {}).get("embedding", [])}
-                for h in window
-                if h.get("_source", {}).get("embedding")
-            ]
-            no_embedding = [h for h in window if not h.get("_source", {}).get("embedding")]
+            # 批次四十九：命中 `_source` 已裁剪掉 embedding；只为 MMR 窗口
+            # 按需 mget 向量（候选窗口 ≪ 全部命中），其余候选保持无向量降级语义。
+            await self._attach_embeddings(window)
+            embedded_cands = [h for h in window if h.get("_embedding")]
+            no_embedding = [h for h in window if not h.get("_embedding")]
             lambda_mult = max(0, min(1, settings.RAG_MMR_LAMBDA))
             if embedded_cands and top_k > 0:
                 selected = self._mmr_select(embedded_cands, query_vector, top_k, lambda_mult)
