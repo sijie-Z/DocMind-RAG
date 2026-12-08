@@ -552,6 +552,11 @@ Swagger 文档：`http://localhost:8000/docs`（OpenAPI：`/api/v1/openapi.json`
 | `ENABLE_TRACING` | OpenTelemetry 开关 | `false` |
 | `ENABLE_DEMO_ACCOUNT` | 启用演示账号 | `false` |
 | `ENABLE_WORKFLOW_CODE_NODES` | 允许工作流代码节点（安全风险，默认关闭） | `false` |
+| `LLM_FAILOVER_ENABLED` | LLM 自动故障切换（401/403/429/5xx/不可达/建流前超时按链切换） | `false` |
+| `LLM_FAILOVER_CHAIN` | 备用 provider JSON 数组（`name/base_url/api_key/model[/timeout_seconds]`），密钥只放环境变量 | 空 |
+| `LLM_FAILOVER_COOLDOWN_SECONDS` | 备用 provider 失败后的熔断冷却（秒，按 provider 隔离） | `60` |
+
+LLM 自动故障切换默认关闭，关闭时调用路径与修前一致。开启后，查询改写、重排 LLM 兜底、流式生成共用的 `create_chat_completion` 会在主模型认证/权限/限流/5xx/连接不可达/建流前超时时按 `LLM_FAILOVER_CHAIN` 顺序切换；400/422 等调用方错误不切换。全链失败返回只含类别（不含密钥/上游正文）的聚合错误。**流式限制**：只有建流前的失败可切换，已开始输出后的中断不会迁移到其它 provider。配置非法或空数组时告警并保持关闭；`LLM_FAILOVER_CHAIN` 在 `--dump-config` 中整体打码。
 
 完整配置见 `backend/.env.example` 与 `backend/.env.docker.example`；模型/向量维度默认值以 `backend/app/core/config/ai.py` 为真源（CPU/8G/16G 显存自动档位，显式配置优先）。
 
