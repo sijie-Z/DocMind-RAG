@@ -1014,7 +1014,7 @@ async function loadWorkflowById(id: number) {
       workflowStore.loadWorkflow(workflow)
       // 旧存档可能因旧模板间距（200×100）导致节点重叠；仅在检测到重叠时
       // 做最小位移，未重叠的既有布局保持不变。
-      workflowStore.setNodes(resolveNodeOverlaps(workflowStore.nodes.value, false))
+      workflowStore.setNodes(resolveNodeOverlaps(workflowStore.nodes, false))
       // 记录已持久化版本的节点数：空画布保护的「source 非空」判定依据
       lastPersistedNodeCount = workflow.flow_data?.nodes?.length ?? 0
       // B8：加载到的就是服务端已保存版本。等深度 watcher 先消化掉加载引发的

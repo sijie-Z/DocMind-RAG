@@ -10,7 +10,6 @@ export const NODE_GRID_Y = 300
 
 export interface PositionedNode {
   position?: { x?: unknown; y?: unknown }
-  [key: string]: unknown
 }
 
 export function resolveNodeOverlaps<T extends PositionedNode>(nodes: T[], relayout = false): T[] {
@@ -43,6 +42,6 @@ export function resolveNodeOverlaps<T extends PositionedNode>(nodes: T[], relayo
       }
     }
     placed.push({ x, y })
-    return { ...node, position: { x, y } }
+    return { ...node, position: { x, y } } as T
   })
 }
