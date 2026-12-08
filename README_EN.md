@@ -641,6 +641,22 @@ LLM failover is off by default; when off, the call path is unchanged. When enabl
 
 See `backend/.env.example` and `backend/.env.docker.example`; model/vector defaults are sourced from `backend/app/core/config/ai.py` (CPU/8G/16G auto tiers; explicit config wins).
 
+### Durable Agent Runtime (batch 48, optional)
+
+The default `AGENT_RUNTIME_MODE=inline` keeps the PER loop inside the SSE request (no behavior change). With `queue`, ordinary agent runs are hosted by a separate worker (reuses `agent_tasks`, **no migration**):
+
+```bash
+AGENT_RUNTIME_MODE=queue
+cd backend && python start_agent_worker.py   # Redis Streams consumer; independent of the Kafka document worker
+```
+
+- **Queue/storage**: `agent:runs` Stream (consumer group `agent-workers`), per-run event stream `agent:run:{id}:events` (bounded MAXLEN + explicit EXPIRE, 24h default), run config `agent:run:{id}:config` (24h TTL, explicit whitelist, no secrets; history bounded by count/per-message/bytes), ownership marker `agent:run:{id}:owner`, lease `agent:run:{id}:lease` (SET NX PX + Lua compare-and-renew/release).
+- **Ownership (critical)**: only queue-API-created runs carry the owner marker + config. Inline chat, HITL, manual resume, scheduler and fork rows have none: the worker and reconciler **skip them without touching the DB**. Approval/resume moving a run inline (or any terminal state) explicitly revokes the marker, so the worker can never reclaim it. Rows holding `agent:task:lock:{id}` (inline resume) are skipped too.
+- **Reliability**: conditional DB claim (PENDING→RUNNING CAS, no double execution); expired leases recover through the existing FAILED→RUNNING retry edge (bounded by `AGENT_RUNTIME_MAX_ATTEMPTS`); startup/periodic reconciliation scans PENDING/RUNNING and `runtime_lease_expired` FAILED scopes separately with **id-keyed pagination** (old FAILED rows cannot starve newer orphans); stale workers' late writes are rejected and a worker whose lease was stolen never publishes terminal/error frames. Enqueue writes config/owner before the DB row (a crash cannot leave an ownerless PENDING row); legacy PENDING+config rows recover ownership; a RUNNING row with a ready final snapshot converges to COMPLETED; ownership-TTL-expired rows (owner+config gone, older than the TTL) are failed honestly as `runtime_ownership_expired` with a terminal event by a bounded sweep; the sweep skips runs holding an active lease and issue #499 fork clones, and the worker heartbeat refreshes owner/config TTL so a live run never ages out.
+- **SSE**: queue-mode `POST /agent/chat` follows the stream; `GET /agent/tasks/{id}/stream` supports `Last-Event-ID` (Redis Stream id) replay; trimmed/unknown cursors yield `SSE_RESUME_GONE`; idle connections get `: ping` comments; existing event types are unchanged. Terminal event streams are retained until their TTL (24h default) for replay.
+- **Cancel/concurrency**: cancelling a PENDING task converges to CANCELLED (DB authoritative) with a cancel-flag fence; running tasks keep cooperative cancellation. Per-worker semaphore + per-org Redis counter; over-limit policy `wait` (release the lease **before** requeueing) or `reject` (honest failure).
+- **Boundaries**: HITL approval / plan-approval pauses set `waiting_*` and the worker exits (ownership revoked); approval/resume continue through the existing inline endpoints (queue does not re-claim post-approval runs this batch). An unknown final-commit outcome keeps the task RUNNING (never a fabricated FAILED). Personal LLM settings are re-resolved inside the worker from the DB (API keys never enter Redis); tool side effects are at-least-once across hard crashes; the frontend does not yet send `Last-Event-ID` automatically. Invalid `AGENT_RUNTIME_MODE` warns and falls back to inline (startup never fails on a typo); numeric knobs are bounded.
+
 ---
 
 ## Tests and evaluation
@@ -687,6 +703,7 @@ K8s manifests and deployment notes live in [`deploy/`](deploy/). When Kafka is u
 - GraphRAG is not part of the RAG retrieval path; context compression is rule-based, no LLM call; short-term/working memory is in-process while long-term/reflective memory uses Redis.
 - Contract review currently covers four fixed checklist items for Chinese contracts; evidence is chunk-level quotes with clause/page/character anchors, not PDF highlighting.
 - Evaluation `mode=fake` metrics guard regressions; they are not an online-quality claim for a specific model.
+- Agent Runtime (batch 48): queue-mode HITL pauses resume through the existing inline endpoints; queue does not re-claim post-approval runs. Tool side effects are at-least-once across hard crashes; the lease fence is check-before-write, not a distributed transaction; unknown final-commit outcomes keep RUNNING; config/event streams are TTL-bounded (24h default) and size-capped; the frontend does not auto-reconnect with `Last-Event-ID` yet.
 - Public knowledge-base analytics count **successful** anonymous requests only (metadata reads / completed chats), aggregated by UTC day; failures, rate limits, daily-budget denials and disabled chat/feature switches are not counted. Only the last 90 days (today included) are retained, and no IP, User-Agent, visitor identifier, query or answer text is stored. An embedded iframe loads the same metadata endpoint as the public page and therefore uses the same view rule.
 
 ---

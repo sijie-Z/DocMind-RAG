@@ -92,6 +92,8 @@ backend/
   app/services/               # 业务服务（63 个）
   app/models/                 # SQLAlchemy 模型（33 个文件）
   app/agent/                  # PER Agent、工具、子 Agent、HITL
+  app/agent/runtime/          # 持久化 Agent Runtime（批次 48：队列/租约/事件重放）
+  app/worker/                 # Kafka 文档 worker + agent_worker.py（Redis Streams）
   app/rag/                    # 检索、缓存、评测、索引
   app/scim/                   # SCIM 2.0 协议层（批次 25/26/37）
   app/mcp_server/             # MCP Server（dm_ API key）
@@ -109,6 +111,7 @@ frontend/src/
 
 - RAG 检索/缓存/评测、文档上传解析、知识库多租户 RBAC
 - PER Agent、工作流、调度任务、技能学习、HITL、MCP Server、OpenAI 兼容 `/chat/completions`
+- 持久化 Agent Runtime（批次四十八，`AGENT_RUNTIME_MODE=queue` 时启用）：复用 `agent_tasks`（无迁移）+ Redis Streams。`agent:runs` 队列 / 每 run 事件流（MAXLEN + EXPIRE）/ config TTL + 大小裁剪 / owner 标记 / SET NX PX 租约（Lua 原子续期/释放）；**只有 queue API 创建的任务可被领取/对账**，inline/HITL/resume/scheduler/fork 行无标记一律跳过且不改 DB，审批/恢复/终态显式撤销所有权；worker 条件领取（PENDING→RUNNING CAS）、租约过期按 FAILED→RUNNING 重试边恢复、对账按 id 键集分页（PENDING/RUNNING 与 FAILED 两范围，旧行不饿死新孤儿）、旧 worker 迟到写/终态事件被围栏拒绝；SSE 支持 `Last-Event-ID` 从 Redis Stream id 续读、`: ping` 心跳、终态 done。启动：`python start_agent_worker.py`。HITL 暂停后 worker 退出，审批/恢复仍走现有 inline 端点（本批边界）。
 - 公开知识库只读检索/聊天/iframe 嵌入；聚合日统计（批次四十六）：公开元数据成功读取计 views、成功聊天计 chat_requests/chat_messages/tokens（失败/限流/预算拒绝/开关关闭不计），按 UTC 日聚合、仅保留 90 天、无 IP/UA/访客标识/query/回答；发布管理页分析抽屉，无新路由
 - 企业 SSO OIDC（PKCE/state/nonce/JWKS/JIT/角色映射/RP logout）
 - SCIM 2.0 Users（token 供应、禁用保护）+ Groups（组→角色，优先组织级 SCIM 映射，未配置回退 SSO `group_role_mapping`）
@@ -122,6 +125,7 @@ frontend/src/
 ## 8. 已知边界 / 残余风险
 
 - LLM 自动故障切换（批次四十七）：只对 401/403/429/5xx/连接不可达/建流前超时切换，400/422 等调用方错误不切换；流式仅在**建流前**失败时切换，已开始输出后的中断不迁移（不做跨 provider 对话中途迁移）；熔断是进程内状态（按 provider name+base_url），多 worker 各持一份；实际 provider/model 目前只经 contextvar + 结构化日志归因，既有 usage/审计结构没有 provider 字段（跨任务不传播）；备用链密钥只来自环境变量，`LLM_FAILOVER_CHAIN` 已纳入 `mask_secrets` 整体打码，日志/异常只出现 provider 名与类别。
+- Agent Runtime（批次四十八）：queue 模式 HITL 审批/计划审批暂停后由现有 inline 端点恢复，队列不重新领取；硬崩溃下工具副作用 at-least-once；租约围栏为写前检查而非分布式事务；最终提交结果未知（paused_for_final_commit）保持 RUNNING，绝不伪造成 FAILED；config/事件流 TTL 保留（默认 24h）且写入有大小上限；入队先写 config/owner 再落 DB 行，所有权 TTL 过期由有界清扫如实置 FAILED（`runtime_ownership_expired`），清扫跳过活跃租约与 fork 克隆，worker 心跳续 owner/config TTL；RUNNING+ready 快照收敛 COMPLETED；非法 `AGENT_RUNTIME_MODE` / `AGENT_RUNTIME_OVER_LIMIT_POLICY` 回退 inline/wait；前端尚未自动 `Last-Event-ID` 重连（续读面向 SDK/手动）。
 - 真实 MinIO/Kafka E2E 已覆盖（批次三十三）：MinIO 存储往返（put/get/stat/presign/remove + bucket 懒创建）、S3 连接器真实同步（首次/ETag 未变不重下/单对象变化只重抓/删除标记 `not_in_s3` 且保留文档）、Kafka producer→consumer 往返；批次三十五补齐 **Kafka → worker → ES 文档处理链**真实 E2E（生产消息 → 真实 consumer/`run_consume_loop` → 真实 processor → MinIO 下载/解析/分块 → 真实 ES 索引 → 文档 INDEXED/job SUCCESS；嵌入为确定性本地替身，记录调用/维度）。CI integration 与 nightly 均带 MySQL+Redis+ES+MinIO+Kafka service，`REQUIRE_MINIO_KAFKA=1` 哨兵防止静默 skip。仍未 E2E：外部 embedding 供应商调用（CI 无凭据，始终替身）与 MinIO 多部件/权限策略。
 - sitemap 支持 `.xml.gz`（有界 gzip：wire 10MB、解压后 20MB、仅单 member；wire 超限 `too_large`，解压超限 `sitemap_too_large`）；索引嵌套 >1 层失败；裁剪不删除文档（只标记下线）。
 - S3 连接器（批次三十四/三十六）：`.pdf`/`.docx`/`.xlsx`/`.pptx` 原样上传（sha256 命名对象）+ 真实 PDF/WORD/EXCEL/PPT Document 类型/MIME + 现有解析管线任务；单个二进制 ≤ `CONNECTOR_S3_MAX_BINARY_BYTES`（默认 20MB，超限 `s3_file_too_large`，空对象 `s3_empty_content`），文本对象仍 2MB 且路径不变；旧版 `.doc/.xls`、PPTX 图片/媒体与演讲者备注、XLSX 公式求值、图片 OCR 仍不同步。对象正文 GET 200 的响应体上限放宽到二进制上限，ListObjects/错误 XML 仍 4MB；二进制读取超限（含 HTTP 有界 reader 触发）统一 `s3_file_too_large`。

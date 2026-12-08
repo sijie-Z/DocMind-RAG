@@ -560,6 +560,22 @@ LLM 自动故障切换默认关闭，关闭时调用路径与修前一致。开�
 
 完整配置见 `backend/.env.example` 与 `backend/.env.docker.example`；模型/向量维度默认值以 `backend/app/core/config/ai.py` 为真源（CPU/8G/16G 显存自动档位，显式配置优先）。
 
+### 持久化 Agent Runtime（批次四十八，可选）
+
+默认 `AGENT_RUNTIME_MODE=inline`：PER loop 仍在 SSE 请求内联执行，旧行为零变化。切换 `queue` 后普通 Agent run 由独立 worker 托管（复用 `agent_tasks`，**无迁移**）：
+
+```bash
+AGENT_RUNTIME_MODE=queue
+cd backend && python start_agent_worker.py   # 消费 Redis Streams；与文档处理 worker（Kafka）独立
+```
+
+- **队列/存储**：`agent:runs` Stream（consumer group `agent-workers`）、每 run 事件流 `agent:run:{id}:events`（MAXLEN 有界 + 显式 EXPIRE，默认 24h）、运行配置 `agent:run:{id}:config`（TTL 24h，显式白名单，密钥不入 Redis；历史按条数/单条字符/总字节裁剪）、所有权标记 `agent:run:{id}:owner`、租约 `agent:run:{id}:lease`（SET NX PX + Lua 原子续期/释放）。
+- **所有权（关键）**：只有 queue API 创建的任务带 owner 标记 + config；inline 聊天、HITL、手动 resume、scheduler、fork 任务没有标记，worker 与对账**跳过且不改 DB**。审批/恢复转入 inline 或任务终态时显式撤销标记，worker 永不重新领取。行持有 `agent:task:lock:{id}`（inline resume）时同样跳过。
+- **可靠性**：DB 条件更新领取（PENDING→RUNNING，CAS 防双跑）；租约过期后按既有 FAILED→RUNNING 重试边恢复（上限 `AGENT_RUNTIME_MAX_ATTEMPTS`）；启动/周期对账按 **id 键集分页**分别扫描 PENDING/RUNNING 与 `runtime_lease_expired` 的 FAILED（旧 FAILED 不会饿死新孤儿）；旧 worker 的迟到写被围栏拒绝，租约被抢后不再发布终态/错误事件。入队先写 config/owner 再落 DB 行（崩溃窗口不会留下无主 PENDING）；历史 PENDING+config 行可由对账恢复所有权；RUNNING+ready 快照收敛为 COMPLETED；所有权 TTL 过期（marker/config 双缺失且超龄）由有界清扫如实置 FAILED（`runtime_ownership_expired`）并发终态事件；清扫会跳过持有活跃租约的运行与 issue #499 fork 克隆，worker 心跳同时续 owner/config TTL，长跑不会老化过期。
+- **SSE**：queue 模式的 `POST /agent/chat` 跟随事件流；`GET /agent/tasks/{id}/stream` 支持 `Last-Event-ID`（Redis Stream id）续读，裁剪/未知游标 → `SSE_RESUME_GONE`，空闲发 `: ping` 注释帧；既有事件类型不变。终态事件流保留到 TTL（默认 24h）供回放。
+- **取消/并发**：PENDING 任务取消直接落 CANCELLED + 取消旗围栏；运行中任务沿用协作式取消旗。单 worker 信号量 + 单组织 Redis 计数，超限策略 `wait`（有界等待后**先释放租约再重投**）或 `reject`（如实失败）。
+- **边界**：HITL 审批/计划审批暂停后 worker 置 `waiting_*` 并退出（撤销队列所有权），审批与恢复仍走现有 inline 端点（本批不做审批后的队列再领取）；最终提交结果未知（paused_for_final_commit）时保持 RUNNING，绝不伪造成 FAILED；个人模型设置在 worker 内从 DB 重新解析（API key 不落 Redis）；工具副作用在硬崩溃下为 at-least-once；当前前端未自动发送 `Last-Event-ID`，续读能力面向 SDK/手动重连。`AGENT_RUNTIME_MODE` 非法值会 warning 后回退 inline（不影响启动），数值旋钮有上下界。
+
 ---
 
 ## 测试与评测
@@ -606,6 +622,7 @@ K8s manifests 与部署说明见 [`deploy/`](deploy/)；Kafka 不可用时 `/doc
 - GraphRAG 图谱不参与 RAG 检索链路；上下文压缩为规则式，无 LLM 调用；Agent 的短期/工作记忆为进程内，长期/反思记忆走 Redis。
 - 合同核验当前覆盖 4 类固定核验项的中文合同；证据引用是 chunk 级 quote + 条款/页码/字符区间，不是 PDF 高亮。
 - 评测 `mode=fake` 的指标用于门禁回归，不代表真实模型在线效果。
+- Agent Runtime（批次四十八）：queue 模式的 HITL 审批/计划审批暂停后由现有 inline 端点恢复，队列不重新领取；硬崩溃下工具副作用 at-least-once；租约围栏是写前检查（check-before-write），不是分布式事务；最终提交结果未知时保持 RUNNING 等待读回；配置/事件流按 TTL 保留（默认 24h，可配置）并限量写入；前端尚未自动 `Last-Event-ID` 重连。
 - 公开知识库分析只统计**成功**的匿名公开请求（元数据读取 / 聊天完成），按 UTC 自然日聚合；失败、限流、日预算拒绝、聊天/功能开关关闭均不计。仅保留最近 90 天（含当天），没有 IP、User-Agent、访客标识、提问或回答内容等个人数据；嵌入 iframe 加载与公开页共用同一元数据端点，计同一口径的访问。
 
 ---
