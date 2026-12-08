@@ -111,7 +111,7 @@ frontend/src/
 
 - RAG 检索/缓存/评测、文档上传解析、知识库多租户 RBAC
 - PER Agent、工作流、调度任务、技能学习、HITL、MCP Server、OpenAI 兼容 `/chat/completions`
-- 持久化 Agent Runtime（批次四十八，`AGENT_RUNTIME_MODE=queue` 时启用）：复用 `agent_tasks`（无迁移）+ Redis Streams。`agent:runs` 队列 / 每 run 事件流（MAXLEN）/ config TTL / SET NX PX 租约；worker 条件领取（PENDING→RUNNING CAS）、租约过期按 FAILED→RUNNING 重试边恢复、启动/周期对账重投、旧 worker 迟到写被围栏拒绝；SSE 支持 `Last-Event-ID` 从 Redis Stream id 续读、`: ping` 心跳、终态 done。启动：`python start_agent_worker.py`。HITL 暂停后 worker 退出，审批/恢复仍走现有 inline 端点（本批边界）。
+- 持久化 Agent Runtime（批次四十八，`AGENT_RUNTIME_MODE=queue` 时启用）：复用 `agent_tasks`（无迁移）+ Redis Streams。`agent:runs` 队列 / 每 run 事件流（MAXLEN + EXPIRE）/ config TTL + 大小裁剪 / owner 标记 / SET NX PX 租约（Lua 原子续期/释放）；**只有 queue API 创建的任务可被领取/对账**，inline/HITL/resume/scheduler/fork 行无标记一律跳过且不改 DB，审批/恢复/终态显式撤销所有权；worker 条件领取（PENDING→RUNNING CAS）、租约过期按 FAILED→RUNNING 重试边恢复、对账按 id 键集分页（PENDING/RUNNING 与 FAILED 两范围，旧行不饿死新孤儿）、旧 worker 迟到写/终态事件被围栏拒绝；SSE 支持 `Last-Event-ID` 从 Redis Stream id 续读、`: ping` 心跳、终态 done。启动：`python start_agent_worker.py`。HITL 暂停后 worker 退出，审批/恢复仍走现有 inline 端点（本批边界）。
 - 公开知识库只读检索/聊天/iframe 嵌入
 - 企业 SSO OIDC（PKCE/state/nonce/JWKS/JIT/角色映射/RP logout）
 - SCIM 2.0 Users（token 供应、禁用保护）+ Groups（组→角色，优先组织级 SCIM 映射，未配置回退 SSO `group_role_mapping`）
@@ -123,7 +123,7 @@ frontend/src/
 
 ## 8. 已知边界 / 残余风险
 
-- Agent Runtime（批次四十八）：queue 模式 HITL 审批/计划审批暂停后由现有 inline 端点恢复，队列不重新领取；硬崩溃下工具副作用 at-least-once；租约围栏为写前检查而非分布式事务；前端尚未自动 `Last-Event-ID` 重连（续读面向 SDK/手动）。
+- Agent Runtime（批次四十八）：queue 模式 HITL 审批/计划审批暂停后由现有 inline 端点恢复，队列不重新领取；硬崩溃下工具副作用 at-least-once；租约围栏为写前检查而非分布式事务；最终提交结果未知（paused_for_final_commit）保持 RUNNING，绝不伪造成 FAILED；config/事件流 TTL 保留（默认 24h）且写入有大小上限；非法 `AGENT_RUNTIME_MODE` 回退 inline；前端尚未自动 `Last-Event-ID` 重连（续读面向 SDK/手动）。
 
 - 真实 MinIO/Kafka E2E 已覆盖（批次三十三）：MinIO 存储往返（put/get/stat/presign/remove + bucket 懒创建）、S3 连接器真实同步（首次/ETag 未变不重下/单对象变化只重抓/删除标记 `not_in_s3` 且保留文档）、Kafka producer→consumer 往返；批次三十五补齐 **Kafka → worker → ES 文档处理链**真实 E2E（生产消息 → 真实 consumer/`run_consume_loop` → 真实 processor → MinIO 下载/解析/分块 → 真实 ES 索引 → 文档 INDEXED/job SUCCESS；嵌入为确定性本地替身，记录调用/维度）。CI integration 与 nightly 均带 MySQL+Redis+ES+MinIO+Kafka service，`REQUIRE_MINIO_KAFKA=1` 哨兵防止静默 skip。仍未 E2E：外部 embedding 供应商调用（CI 无凭据，始终替身）与 MinIO 多部件/权限策略。
 - sitemap 支持 `.xml.gz`（有界 gzip：wire 10MB、解压后 20MB、仅单 member；wire 超限 `too_large`，解压超限 `sitemap_too_large`）；索引嵌套 >1 层失败；裁剪不删除文档（只标记下线）。
