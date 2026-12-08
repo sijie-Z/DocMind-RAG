@@ -2658,6 +2658,20 @@ export default {
       saving: '保存中…',
       saved: 'チャット設定を更新しました'
     },
+    analytics: {
+      action: '分析',
+      title: 'アクセス・チャット分析（直近 {days} 日）',
+      target: '公開設定: {title}',
+      loading: '分析データを読み込み中…',
+      loadFailed: '分析データの読み込みに失敗しました',
+      empty: '直近 30 日間のアクセス・チャットはありません',
+      views: '閲覧数',
+      chatRequests: 'チャットリクエスト',
+      chatMessages: 'チャットメッセージ',
+      tokens: '使用 tokens',
+      trend: '日別推移',
+      hint: '成功した公開リクエストのみを UTC 日単位で集計し、直近 90 日分を保持します。訪問者の IP、端末情報、質問・回答の内容は保存しません。'
+    },
     embed: {
       title: 'サイトに埋め込む（iframe）',
       hint: '公開ページを自社サイトやヘルプセンターに埋め込みます。コードの生成には公開リンクの token が必要です（リンク作成時または再生成時に表示されます）。',

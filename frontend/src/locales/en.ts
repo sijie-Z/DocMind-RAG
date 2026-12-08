@@ -2670,6 +2670,20 @@ export default {
       saving: 'Saving…',
       saved: 'Chat settings updated'
     },
+    analytics: {
+      action: 'Analytics',
+      title: 'Access and chat analytics (last {days} days)',
+      target: 'Publication: {title}',
+      loading: 'Loading analytics…',
+      loadFailed: 'Failed to load analytics',
+      empty: 'No visits or chats in the last 30 days',
+      views: 'Views',
+      chatRequests: 'Chat requests',
+      chatMessages: 'Chat messages',
+      tokens: 'Tokens used',
+      trend: 'Daily trend',
+      hint: 'Only successful public requests are counted, aggregated by UTC day; the last 90 days are retained. No visitor IP, device information, questions, or answers are stored.'
+    },
     embed: {
       title: 'Embed on your site (iframe)',
       hint: 'Embed the public page in your website or help center. Generating the code needs the token from the public link (shown when the link is created or rotated).',

@@ -224,7 +224,7 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 38 个模块）
 │   │   │   └── endpoints/           # 端点实现（38 个文件）
-│   │   ├── services/                # 业务服务层（62 个服务）
+│   │   ├── services/                # 业务服务层（63 个服务）
 │   │   ├── models/                  # ORM 模型（33 个模型文件）
 │   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
@@ -259,9 +259,9 @@ DocMind/
 | 合同核验 | `/reviews` | 核验案件/核验项/证据快照 + 确定性抽取与 V1/V2 对齐 + 逐项决策与核验单导出（原文证据 + 版本哈希）；组织级模板库（不可变版本 + 只读 diff）；对方红线事实台账（DOCX 修订/批注解析、显式 unparsed、append-only、乐观锁 disposition） |
 | Agent 工件 | `/artifacts` | 工件列举/详情/内容流（内容寻址 sha256、版本链、组织+用户隔离）；创建/查询/撤销只读分享链接（绑定具体版本、owner-only，token 只存摘要）；HTML/SVG 内容响应带 CSP sandbox，仅允许在无同源沙箱中渲染 |
 | 公开工件 | `/public` | 工件只读分享的公开面（凭 token 免登录）：元数据与正文；字段白名单不含内部标识；撤销/过期/开关关闭一律 404，带限流与安全响应头 |
-| 公开知识库（管理） | `/kb-publications` | 组织管理员发布/轮换/撤销知识库只读链接与显式文档白名单（token 只存摘要、一次性展示；组织删除保护） |
-| 公开知识库（公开检索） | `/public` | 知识库公开面 `/kb/{token}`（与公开工件共用前缀）：匿名凭 token 的只读检索，只查显式白名单文档，返回 title/snippet/score，不含内部标识；撤销/过期/开关关闭一律 404，带限流 |
-| 组织管理 | `/organizations` | 组织 CRUD、成员管理、角色分配 |
+| 公开知识库（管理） | `/kb-publications` | 组织管理员发布/轮换/撤销知识库只读链接与显式文档白名单（token 只存摘要、一次性展示；组织删除保护）；使用情况按 UTC 日聚合、仅保留 90 天、无个人数据（批次四十六） |
+| 公开知识库（公开检索） | `/public` | 知识库公开面 `/kb/{token}`（与公开工件共用前缀）：匿名凭 token 的只读检索，只查显式白名单文档，返回 title/snippet/score，不含内部标识；撤销/过期/开关关闭一律 404，带限流；成功元数据读取计一次访问（iframe/嵌入同口径） |
+| 组织管理 | `/organizations` | 组织 CRUD、成员管理、角色分配；公开知识库访问/聊天聚合分析 `GET /{org_id}/publications/{publication_id}/analytics`（组织管理员 + `VIEW_ORGANIZATION`，跨组织 404，days clamp 1–90） |
 | 组织设置 | `/organizations` | 组织级设置读写与审计（与组织管理共用前缀） |
 | 组织技能 | `/org-skills` | 评审门控的组织技能库：提议 / 审核 / 启用 / 回滚 / 归档 |
 | 系统监控 | `/monitoring` | 性能指标、健康检查、告警、RAG 质量评估 |
@@ -623,6 +623,7 @@ K8s manifests 与部署说明见 [`deploy/`](deploy/)；Kafka 不可用时 `/doc
 - 合同核验当前覆盖 4 类固定核验项的中文合同；证据引用是 chunk 级 quote + 条款/页码/字符区间，不是 PDF 高亮。
 - 评测 `mode=fake` 的指标用于门禁回归，不代表真实模型在线效果。
 - Agent Runtime（批次四十八）：queue 模式的 HITL 审批/计划审批暂停后由现有 inline 端点恢复，队列不重新领取；硬崩溃下工具副作用 at-least-once；租约围栏是写前检查（check-before-write），不是分布式事务；最终提交结果未知时保持 RUNNING 等待读回；配置/事件流按 TTL 保留（默认 24h，可配置）并限量写入；前端尚未自动 `Last-Event-ID` 重连。
+- 公开知识库分析只统计**成功**的匿名公开请求（元数据读取 / 聊天完成），按 UTC 自然日聚合；失败、限流、日预算拒绝、聊天/功能开关关闭均不计。仅保留最近 90 天（含当天），没有 IP、User-Agent、访客标识、提问或回答内容等个人数据；嵌入 iframe 加载与公开页共用同一元数据端点，计同一口径的访问。
 
 ---
 
