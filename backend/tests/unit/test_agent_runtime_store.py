@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from app.agent.runtime import store
+from app.agent.runtime import keys, store
 from app.core.config import settings
 from tests.unit.agent_runtime_fakes import install_runtime_fakes
 
@@ -77,7 +77,66 @@ async def test_store_and_load_run_config_roundtrip(fake_redis):
     stored = await store.store_run_config("t1", _payload(), ttl_seconds=60)
     loaded = await store.load_run_config("t1")
     assert loaded == stored
-    assert fake_redis.values  # config lives under a TTL'd string key
+    assert fake_redis.expires[keys.config_key("t1")] == 60
+
+
+async def test_sanitize_run_config_bounds_history_and_bytes(fake_redis, monkeypatch):
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_HISTORY_MAX_MESSAGES", 3)
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_HISTORY_MESSAGE_MAX_CHARS", 100)
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_CONFIG_MAX_BYTES", 10_000)
+    clean = store.sanitize_run_config(
+        {
+            **_payload(),
+            "history": [
+                {"role": "user", "content": "x" * 5_000} for _ in range(10)
+            ],
+        }
+    )
+    assert len(clean["history"]) == 3, "only the newest N history messages survive"
+    assert all(len(item["content"]) <= 100 for item in clean["history"])
+    assert len(json.dumps(clean, ensure_ascii=False).encode("utf-8")) <= 10_000
+
+    # The total-byte cap trims older history first; a payload that still does
+    # not fit is refused instead of being written unbounded.
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_CONFIG_MAX_BYTES", 1_000)
+    clean = store.sanitize_run_config(
+        {
+            **_payload(),
+            "history": [{"role": "user", "content": "y" * 100} for _ in range(50)],
+        }
+    )
+    assert len(json.dumps(clean, ensure_ascii=False).encode("utf-8")) <= 1_000
+    assert len(clean["history"]) < 50
+
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_CONFIG_MAX_BYTES", 100)
+    with pytest.raises(store.RuntimeConfigError):
+        store.sanitize_run_config({**_payload(), "query": "q" * 500})
+
+
+async def test_queue_ownership_marker_lifecycle(fake_redis, monkeypatch):
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_CONFIG_TTL_SECONDS", 123)
+    assert not await store.is_queue_owned("t1")
+    await store.mark_queue_owned("t1")
+    assert await store.is_queue_owned("t1")
+    assert fake_redis.expires[keys.owner_key("t1")] == 123
+    await store.store_run_config("t1", _payload())
+    assert await store.config_exists("t1")
+    await store.revoke_queue_ownership("t1")
+    assert not await store.is_queue_owned("t1")
+    assert not await store.config_exists("t1")
+
+
+async def test_inline_lock_exists_and_fail_closed(fake_redis, monkeypatch):
+    assert not await store.inline_lock_exists("t1")
+    await fake_redis.setex(keys.inline_lock_key("t1"), 60, "1")
+    assert await store.inline_lock_exists("t1")
+
+    class _ExplodingRedis:
+        async def exists(self, key):
+            raise RuntimeError("redis down")
+
+    monkeypatch.setattr(store, "_redis", lambda: _ExplodingRedis())
+    assert await store.inline_lock_exists("t1") is True, "unreadable lock must fail closed"
 
 
 async def test_load_run_config_missing_or_corrupt_is_typed(fake_redis):
@@ -202,6 +261,14 @@ async def test_terminal_flag_roundtrip(fake_redis):
     assert not await store.stream_exists("missing")
 
 
+async def test_event_publish_sets_stream_ttl(fake_redis, monkeypatch):
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_EVENT_TTL_SECONDS", 456)
+    await store.publish_event("t1", "chunk", {"type": "chunk"})
+    assert fake_redis.expires[keys.events_key("t1")] == 456, (
+        "MAXLEN alone never frees an idle stream; EXPIRE must be set"
+    )
+
+
 def test_parse_stream_id():
     assert store.parse_stream_id("1700000000000-3") == (1_700_000_000_000, 3)
     assert store.parse_stream_id("s:1") is None
@@ -220,3 +287,25 @@ async def test_store_operations_fail_typed_without_redis(monkeypatch):
         await store.enqueue_run("t1")
     with pytest.raises(store.RuntimeUnavailable):
         await store.store_run_config("t1", _payload())
+
+
+# ── Configuration safety ────────────────────────────────────────────────────
+
+
+def test_invalid_runtime_mode_does_not_fail_settings_and_falls_back(monkeypatch):
+    from pydantic import ValidationError as PydanticValidationError
+
+    from app.agent.runtime import runtime_mode
+    from app.core.config import Settings
+
+    # Startup must not fail on a typo'd mode; runtime_mode() warns and goes inline.
+    constructed = Settings(AGENT_RUNTIME_MODE="queue-but-typo")
+    assert constructed.AGENT_RUNTIME_MODE == "queue-but-typo"
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_MODE", "queue-but-typo")
+    assert runtime_mode() == "inline"
+
+    # Numeric knobs are bounded at config load (bad values fail fast).
+    with pytest.raises(PydanticValidationError):
+        Settings(AGENT_RUNTIME_STREAM_MAXLEN=0)
+    with pytest.raises(PydanticValidationError):
+        Settings(AGENT_RUNTIME_WORKER_CONCURRENCY=0)

@@ -31,6 +31,7 @@ class FakeRedis:
         self.values: dict[str, str] = {}
         self.streams: dict[str, list[tuple[str, dict[str, str]]]] = {}
         self.groups: dict[str, dict[str, Any]] = {}
+        self.expires: dict[str, int] = {}
         self._clock = 1_700_000_000_000
 
     def __bool__(self) -> bool:  # noqa: D401 - mirror redis proxy truthiness
@@ -53,19 +54,28 @@ class FakeRedis:
         if nx and key in self.values:
             return None
         self.values[key] = str(value)
+        if px is not None:
+            self.expires[key] = int(px)
+        elif ex is not None:
+            self.expires[key] = int(ex)
         return True
 
     async def get(self, key: str) -> str | None:
         return self.values.get(key)
 
-    async def delete(self, key: str) -> int:
-        had = key in self.values or key in self.streams
-        self.values.pop(key, None)
-        self.streams.pop(key, None)
-        return 1 if had else 0
+    async def delete(self, *keys: str) -> int:
+        deleted = 0
+        for key in keys:
+            had = key in self.values or key in self.streams
+            self.values.pop(key, None)
+            self.streams.pop(key, None)
+            self.expires.pop(key, None)
+            deleted += 1 if had else 0
+        return deleted
 
     async def setex(self, key: str, ttl: int, value: Any) -> bool:
         self.values[key] = str(value)
+        self.expires[key] = int(ttl)
         return True
 
     async def incr(self, key: str) -> int:
@@ -79,13 +89,38 @@ class FakeRedis:
         return value
 
     async def pexpire(self, key: str, ttl: int) -> bool:
-        return key in self.values
+        if key in self.values or key in self.streams:
+            self.expires[key] = int(ttl)
+            return True
+        return False
 
     async def expire(self, key: str, ttl: int) -> bool:
-        return key in self.values or key in self.streams
+        if key in self.values or key in self.streams:
+            self.expires[key] = int(ttl)
+            return True
+        return False
 
     async def exists(self, key: str) -> int:
         return 1 if key in self.values or key in self.streams else 0
+
+    # ── Lua (compare-and-renew / compare-and-delete lease scripts) ──
+    async def eval(self, script: str, numkeys: int, *args: Any) -> int:
+        keys = args[:numkeys]
+        argv = args[numkeys:]
+        if "PEXPIRE" in script:
+            key, token, ttl = keys[0], str(argv[0]), int(argv[1])
+            if self.values.get(key) == token:
+                self.expires[key] = ttl
+                return 1
+            return 0
+        if "DEL" in script:
+            key, token = keys[0], str(argv[0])
+            if self.values.get(key) == token:
+                self.values.pop(key, None)
+                self.expires.pop(key, None)
+                return 1
+            return 0
+        raise NotImplementedError(f"unexpected Lua script in fake: {script!r}")
 
     # ── streams ──
     async def xadd(

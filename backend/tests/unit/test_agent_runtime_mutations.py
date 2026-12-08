@@ -65,6 +65,14 @@ async def _make_task(factory, *, status=TaskStatus.PENDING, retry_count=0) -> st
     return task_id
 
 
+async def _prepare_owned(factory, *, status=TaskStatus.PENDING, retry_count=0) -> str:
+    """Queue-created run: ownership marker + config (review B-1)."""
+    task_id = await _make_task(factory, status=status, retry_count=retry_count)
+    await store.mark_queue_owned(task_id)
+    await store.store_run_config(task_id, CFG)
+    return task_id
+
+
 async def _status(factory, task_id: str) -> TaskStatus:
     async with factory() as db:
         return (
@@ -88,8 +96,7 @@ def _success_agent(calls):
 async def test_mutation_skip_lease_is_detected(env, monkeypatch):
     """Guard: a busy lease prevents a second worker from resuming a live run."""
     _, factory = env
-    task_id = await _make_task(factory, status=TaskStatus.RUNNING)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory, status=TaskStatus.RUNNING)
     assert await store.acquire_lease(task_id, "worker-a")
 
     # Healthy: lease guard skips execution.
@@ -113,8 +120,7 @@ async def test_mutation_skip_lease_is_detected(env, monkeypatch):
 async def test_mutation_double_run_is_detected(env, monkeypatch):
     """Guard: duplicate deliveries lose the DB claim CAS."""
     _, factory = env
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     calls = []
     agent = _success_agent(calls)
     await agent_worker.process_delivery(
@@ -123,12 +129,22 @@ async def test_mutation_double_run_is_detected(env, monkeypatch):
     )
     assert len(calls) == 1
 
+    # Simulate the crash window where terminal cleanup did not run: ownership
+    # and config survive, so the DB claim CAS is the remaining guard.
+    await store.mark_queue_owned(task_id)
+    await store.store_run_config(task_id, CFG)
+
     # Healthy duplicate is skipped.
     await agent_worker.process_delivery(
         "2-0", {"task_id": task_id, "claim_kind": "fresh"},
         worker_id="w2", run_agent=agent, resolve_llm=_no_llm,
     )
     assert len(calls) == 1
+
+    # The healthy skip also cleans ownership; restore it so the third delivery
+    # reaches the claim CAS (the guard under test).
+    await store.mark_queue_owned(task_id)
+    await store.store_run_config(task_id, CFG)
 
     async def always_fresh_claim(task_id, *, max_attempts):
         return runtime_claim.ClaimOutcome(claimed=True, resume=False)
@@ -170,8 +186,7 @@ async def test_mutation_stale_write_accepted_is_detected(env, monkeypatch):
 async def test_mutation_dropped_event_is_detected(env, monkeypatch):
     """Guard: every agent event reaches the run stream."""
     fake, factory = env
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     calls = []
     await agent_worker.execute_run(
         task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
@@ -189,8 +204,7 @@ async def test_mutation_dropped_event_is_detected(env, monkeypatch):
             return "dropped"
         return await original(task_id, event_type, data, terminal=terminal)
 
-    task2 = await _make_task(factory)
-    await store.store_run_config(task2, CFG)
+    task2 = await _prepare_owned(factory)
     monkeypatch.setattr(store, "publish_event", drop_chunks)
     await agent_worker.execute_run(
         task2, worker_id="w1", run_agent=_success_agent([]), resolve_llm=_no_llm
@@ -248,8 +262,7 @@ async def test_mutation_concurrency_ignored_is_detected(env, monkeypatch):
     _, factory = env
     monkeypatch.setattr(settings, "AGENT_RUNTIME_ORG_CONCURRENCY", 1)
     monkeypatch.setattr(settings, "AGENT_RUNTIME_OVER_LIMIT_POLICY", "reject")
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     assert await store.acquire_org_slot(7, 1)
     calls = []
     await agent_worker.execute_run(
@@ -261,8 +274,7 @@ async def test_mutation_concurrency_ignored_is_detected(env, monkeypatch):
     async def always_slot(org_id, limit, *, ttl_seconds=120):
         return True
 
-    task2 = await _make_task(factory)
-    await store.store_run_config(task2, CFG)
+    task2 = await _prepare_owned(factory)
     monkeypatch.setattr(store, "acquire_org_slot", always_slot)
     calls = []
     await agent_worker.execute_run(
@@ -274,8 +286,7 @@ async def test_mutation_concurrency_ignored_is_detected(env, monkeypatch):
 async def test_mutation_failure_not_terminal_is_detected(env, monkeypatch):
     """Guard: a failed run ends FAILED, never silently RUNNING."""
     _, factory = env
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
 
     async def failing_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
         yield AgentEvent(type="thinking", content="x", task_id=task_id)
@@ -289,8 +300,7 @@ async def test_mutation_failure_not_terminal_is_detected(env, monkeypatch):
     async def no_fail(task_id, error, error_type):
         return False
 
-    task2 = await _make_task(factory)
-    await store.store_run_config(task2, CFG)
+    task2 = await _prepare_owned(factory)
     monkeypatch.setattr(agent_worker, "_mark_failed", no_fail)
     await agent_worker.execute_run(
         task2, worker_id="w1", run_agent=failing_agent, resolve_llm=_no_llm

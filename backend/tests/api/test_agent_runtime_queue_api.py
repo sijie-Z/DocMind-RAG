@@ -152,9 +152,11 @@ def test_queue_mode_creates_pending_task_enqueues_and_follows_stream(
         captured["enqueued"].append((task_id, claim_kind))
         return "1-0"
 
+    own = AsyncMock(return_value=None)
     monkeypatch.setattr(settings, "AGENT_RUNTIME_MODE", "queue")
     monkeypatch.setattr(agent_api.checkpoint, "create_pending_task", _pending)
     monkeypatch.setattr(agent_api.runtime_store, "store_run_config", _store)
+    monkeypatch.setattr(agent_api.runtime_store, "mark_queue_owned", own)
     monkeypatch.setattr(agent_api.runtime_store, "enqueue_run", _enqueue)
     monkeypatch.setattr(
         agent_api.runtime_follower,
@@ -190,6 +192,7 @@ def test_queue_mode_creates_pending_task_enqueues_and_follows_stream(
     assert captured["stored"]["query"] == "队列问题"
     assert captured["stored"]["user_id"] == 1
     assert captured["enqueued"] == [("task-queue-1", "fresh")]
+    own.assert_awaited_once_with("task-queue-1")
     body = response.text
     assert "任务已入队" in body
     assert "task-queue-1" in body
@@ -214,18 +217,51 @@ def test_queue_enqueue_failure_is_http_503_and_fails_task(client, auth, monkeypa
 
     mark = AsyncMock(return_value=False)
     promote = AsyncMock(return_value=True)
+    revoke = AsyncMock(return_value=None)
     monkeypatch.setattr(settings, "AGENT_RUNTIME_MODE", "queue")
     monkeypatch.setattr(agent_api.checkpoint, "create_pending_task", _pending)
     monkeypatch.setattr(agent_api.checkpoint, "mark_terminal", mark)
     monkeypatch.setattr(agent_api.runtime_claim, "promote_pending_to_running", promote)
     monkeypatch.setattr(agent_api.runtime_store, "store_run_config", _store)
+    monkeypatch.setattr(agent_api.runtime_store, "mark_queue_owned", AsyncMock(return_value=None))
+    monkeypatch.setattr(agent_api.runtime_store, "revoke_queue_ownership", revoke)
     monkeypatch.setattr(agent_api.runtime_store, "enqueue_run", _enqueue)
 
     response = client.post("/api/v1/agent/chat", json={"query": "队列问题"})
 
     assert response.status_code == 503
+    revoke.assert_awaited_once_with("task-queue-2")
     promote.assert_awaited_once_with("task-queue-2")
     mark.assert_awaited_once()
+    assert mark.await_args.args[1] == TaskStatus.FAILED
+
+
+def test_queue_config_invalid_is_http_422_and_fails_task(client, auth, monkeypatch):
+    import app.api.v1.endpoints.agent as agent_api
+
+    async def _pending(**kwargs):
+        return "task-queue-3"
+
+    async def _store(task_id, payload):
+        from app.agent.runtime.store import RuntimeConfigError
+
+        raise RuntimeConfigError("too big")
+
+    promote = AsyncMock(return_value=True)
+    mark = AsyncMock(return_value=False)
+    revoke = AsyncMock(return_value=None)
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_MODE", "queue")
+    monkeypatch.setattr(agent_api.checkpoint, "create_pending_task", _pending)
+    monkeypatch.setattr(agent_api.checkpoint, "mark_terminal", mark)
+    monkeypatch.setattr(agent_api.runtime_claim, "promote_pending_to_running", promote)
+    monkeypatch.setattr(agent_api.runtime_store, "store_run_config", _store)
+    monkeypatch.setattr(agent_api.runtime_store, "revoke_queue_ownership", revoke)
+
+    response = client.post("/api/v1/agent/chat", json={"query": "队列问题"})
+
+    assert response.status_code == 422
+    revoke.assert_awaited_once_with("task-queue-3")
+    promote.assert_awaited_once_with("task-queue-3")
     assert mark.await_args.args[1] == TaskStatus.FAILED
 
 

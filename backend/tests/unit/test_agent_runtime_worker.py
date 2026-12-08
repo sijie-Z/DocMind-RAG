@@ -59,6 +59,23 @@ async def _make_task(factory, *, status=TaskStatus.PENDING, retry_count=0, org=7
     return task_id
 
 
+async def _make_owned_task(
+    factory, *, status=TaskStatus.PENDING, retry_count=0, org=7
+) -> str:
+    """Queue-created run: explicit ownership marker (review B-1)."""
+    task_id = await _make_task(factory, status=status, retry_count=retry_count, org=org)
+    await store.mark_queue_owned(task_id)
+    return task_id
+
+
+async def _prepare_owned(factory, *, status=TaskStatus.PENDING, retry_count=0, org=7) -> str:
+    task_id = await _make_owned_task(
+        factory, status=status, retry_count=retry_count, org=org
+    )
+    await store.store_run_config(task_id, CFG)
+    return task_id
+
+
 async def _status(factory, task_id: str) -> TaskStatus:
     async with factory() as db:
         return (
@@ -134,8 +151,7 @@ def _resume_agent(calls):
 
 async def test_happy_path_runs_once_and_seals_completed(env):
     fake, factory = env
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     calls = []
     result = await agent_worker.execute_run(
         task_id,
@@ -164,8 +180,7 @@ async def test_happy_path_runs_once_and_seals_completed(env):
 
 async def test_duplicate_delivery_does_not_double_run(env):
     fake, factory = env
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     calls = []
     agent = _success_agent(calls)
     first = await agent_worker.process_delivery(
@@ -177,16 +192,16 @@ async def test_duplicate_delivery_does_not_double_run(env):
         worker_id="w2", run_agent=agent, resolve_llm=_no_llm,
     )
     assert first.outcome == "sealed"
-    assert second.outcome == "skipped"
-    assert second.task_state == "completed"
+    # Terminal cleanup revoked ownership, so the duplicate is now "not ours";
+    # either ordering must skip without a second execution.
+    assert second.outcome in ("skipped", "skipped_unowned")
     assert len(calls) == 1, "duplicate delivery must not execute twice"
     assert await _status(factory, task_id) == TaskStatus.COMPLETED
 
 
 async def test_lease_busy_skips_execution(env):
     _, factory = env
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     assert await store.acquire_lease(task_id, "someone-else")
     calls = []
     result = await agent_worker.execute_run(
@@ -202,8 +217,7 @@ async def test_lease_busy_skips_execution(env):
 
 async def test_expired_lease_reclaims_stale_running_as_resume(env):
     fake, factory = env
-    task_id = await _make_task(factory, status=TaskStatus.RUNNING)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory, status=TaskStatus.RUNNING)
     async with factory() as db:
         task = await db.get(AgentTask, task_id)
         task.context_snapshot = {
@@ -226,8 +240,9 @@ async def test_expired_lease_reclaims_stale_running_as_resume(env):
 
 async def test_retry_exhausted_is_skipped_and_sealed_failed(env):
     fake, factory = env
-    task_id = await _make_task(factory, status=TaskStatus.RUNNING, retry_count=2)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(
+        factory, status=TaskStatus.RUNNING, retry_count=2
+    )
     calls = []
     result = await agent_worker.execute_run(
         task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
@@ -243,8 +258,7 @@ async def test_retry_exhausted_is_skipped_and_sealed_failed(env):
 
 async def test_heartbeat_lost_lease_cancels_without_write(env, monkeypatch):
     _, factory = env
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     monkeypatch.setattr(settings, "AGENT_RUNTIME_HEARTBEAT_SECONDS", 0.05)
 
     async def slow_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
@@ -301,8 +315,7 @@ async def test_stale_fence_rejects_terminal_and_checkpoint_writes(env):
 
 async def test_cancel_flag_before_claim_converges_cancelled(env):
     fake, factory = env
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     assert await checkpoint.request_cancel(task_id)
     calls = []
     result = await agent_worker.execute_run(
@@ -317,8 +330,7 @@ async def test_cancel_flag_before_claim_converges_cancelled(env):
 
 async def test_worker_failure_is_terminal_and_sealed(env):
     fake, factory = env
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     calls = []
     result = await agent_worker.execute_run(
         task_id, worker_id="w1", run_agent=_failing_agent(calls), resolve_llm=_no_llm
@@ -335,8 +347,7 @@ async def test_worker_failure_is_terminal_and_sealed(env):
 
 async def test_service_leaving_running_is_marked_failed(env):
     fake, factory = env
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     calls = []
     result = await agent_worker.execute_run(
         task_id, worker_id="w1", run_agent=_no_terminal_agent(calls), resolve_llm=_no_llm
@@ -351,8 +362,7 @@ async def test_service_leaving_running_is_marked_failed(env):
 
 async def test_runtime_unavailable_leaves_recoverable_state(env, monkeypatch):
     _, factory = env
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
 
     async def _boom(task_id, token, *, ttl_ms=None):
         raise store.RuntimeUnavailable("redis down")
@@ -371,7 +381,8 @@ async def test_runtime_unavailable_leaves_recoverable_state(env, monkeypatch):
 
 async def test_invalid_config_fails_safely(env):
     fake, factory = env
-    task_id = await _make_task(factory)  # no config stored
+    task_id = await _make_owned_task(factory)  # marker present, config corrupt
+    await fake.setex(keys.config_key(task_id), 60, "{not-json")
     calls = []
     result = await agent_worker.execute_run(
         task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
@@ -385,6 +396,48 @@ async def test_invalid_config_fails_safely(env):
     assert entries[-1][2]["task_state"] == "failed"
 
 
+async def test_worker_skips_unowned_task_without_db_change(env):
+    """Review B-1: a config without the queue marker is not ours (inline row)."""
+    fake, factory = env
+    task_id = await _make_task(factory)
+    await store.store_run_config(task_id, CFG)  # config but no ownership marker
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "skipped_unowned"
+    assert calls == []
+    assert await _status(factory, task_id) == TaskStatus.PENDING
+    assert not await store.lease_owned(task_id, "w1")
+
+
+async def test_worker_skips_owned_task_without_config_without_db_change(env):
+    """Review B-1: marker without config is half-enqueued; skip, never FAILED."""
+    fake, factory = env
+    task_id = await _make_owned_task(factory)
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "skipped_unowned"
+    assert calls == []
+    assert await _status(factory, task_id) == TaskStatus.PENDING
+    assert fake.streams.get(keys.events_key(task_id)) in (None, [])
+
+
+async def test_worker_skips_inline_locked_task(env):
+    fake, factory = env
+    task_id = await _prepare_owned(factory)
+    await fake.setex(keys.inline_lock_key(task_id), 60, "1")
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.outcome == "skipped_inline"
+    assert calls == []
+    assert await _status(factory, task_id) == TaskStatus.PENDING
+
+
 # ── Per-org concurrency ────────────────────────────────────────────────────
 
 
@@ -392,8 +445,7 @@ async def test_per_org_reject_policy_fails_honestly(env, monkeypatch):
     _, factory = env
     monkeypatch.setattr(settings, "AGENT_RUNTIME_ORG_CONCURRENCY", 1)
     monkeypatch.setattr(settings, "AGENT_RUNTIME_OVER_LIMIT_POLICY", "reject")
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     assert await store.acquire_org_slot(7, 1)
     calls = []
     result = await agent_worker.execute_run(
@@ -412,8 +464,7 @@ async def test_per_org_wait_policy_requeues_without_claiming(env, monkeypatch):
     monkeypatch.setattr(settings, "AGENT_RUNTIME_ORG_CONCURRENCY", 1)
     monkeypatch.setattr(settings, "AGENT_RUNTIME_OVER_LIMIT_POLICY", "wait")
     monkeypatch.setattr(settings, "AGENT_RUNTIME_ORG_WAIT_SECONDS", 0.05)
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     assert await store.acquire_org_slot(7, 1)
     calls = []
     result = await agent_worker.execute_run(
@@ -437,8 +488,7 @@ async def test_per_org_wait_policy_requeues_without_claiming(env, monkeypatch):
 
 async def test_run_worker_consumes_queued_task(env):
     fake, factory = env
-    task_id = await _make_task(factory)
-    await store.store_run_config(task_id, CFG)
+    task_id = await _prepare_owned(factory)
     calls = []
     await agent_worker.run_worker(
         worker_id="loop-worker",
@@ -452,32 +502,176 @@ async def test_run_worker_consumes_queued_task(env):
     assert len(calls) == 1
 
 
-async def test_reconcile_orphans_requeues_pending_and_unleased_running(env):
+async def test_reconcile_orphans_requeues_owned_pending_and_unleased_running(env):
     fake, factory = env
-    pending_id = await _make_task(factory)
-    orphan_id = await _make_task(factory, status=TaskStatus.RUNNING)
-    active_id = await _make_task(factory, status=TaskStatus.RUNNING)
+    pending_id = await _prepare_owned(factory)
+    orphan_id = await _prepare_owned(factory, status=TaskStatus.RUNNING)
+    active_id = await _prepare_owned(factory, status=TaskStatus.RUNNING)
     assert await store.acquire_lease(active_id, "active-worker")
+    unowned_id = await _make_task(factory)  # inline row, no marker
+    locked_id = await _prepare_owned(factory)
+    await fake.setex(keys.inline_lock_key(locked_id), 60, "1")
+    no_config_id = await _make_owned_task(factory)  # marker only (half enqueue)
 
     counters = await reconcile_orphans()
     assert counters["pending"] == 1
     assert counters["running"] == 1
-    assert counters["skipped"] == 1
+    assert counters["skipped_active"] == 1
+    assert counters["skipped_unowned"] == 1
+    assert counters["skipped_locked"] == 1
+    assert counters["skipped_config"] == 1
 
     queued = fake.streams[keys.queue_key()]
     by_task = {fields["task_id"]: fields["claim_kind"] for _id, fields in queued}
     assert by_task[pending_id] == "fresh"
     assert by_task[orphan_id] == "resume"
-    assert active_id not in by_task
+    for absent in (active_id, unowned_id, locked_id, no_config_id):
+        assert absent not in by_task
 
 
 async def test_reconcile_skips_retry_exhausted_lease_leftover(env):
     fake, factory = env
-    task_id = await _make_task(factory, status=TaskStatus.FAILED, retry_count=2)
+    task_id = await _prepare_owned(factory, status=TaskStatus.FAILED, retry_count=2)
     async with factory() as db:
         row = await db.get(AgentTask, task_id)
         row.last_error_type = runtime_claim.LEASE_EXPIRED_ERROR_TYPE
         await db.commit()
     counters = await reconcile_orphans()
-    assert counters["skipped"] == 1
+    assert counters["skipped_exhausted"] == 1
     assert fake.streams.get(keys.queue_key()) in (None, [])
+
+
+async def test_reconcile_not_starved_by_old_failed_rows(env):
+    """Review B-2: 205 older FAILED leftovers must not hide a newer orphan."""
+    fake, factory = env
+    for _ in range(205):
+        old_id = await _prepare_owned(factory, status=TaskStatus.FAILED)
+        async with factory() as db:
+            row = await db.get(AgentTask, old_id)
+            row.last_error_type = runtime_claim.LEASE_EXPIRED_ERROR_TYPE
+            await db.commit()
+    orphan_id = await _prepare_owned(factory)  # PENDING, created last
+
+    counters = await reconcile_orphans(batch=50)
+    assert counters["pending"] == 1
+    assert counters["failed"] == 205, "FAILED scope must paginate past the batch size"
+    queued = fake.streams[keys.queue_key()]
+    by_task = {fields["task_id"]: fields["claim_kind"] for _id, fields in queued}
+    assert by_task[orphan_id] == "fresh"
+
+
+async def test_queue_run_resumed_inline_is_never_reclaimed(env, monkeypatch):
+    """Review B-1: inline resume revokes ownership; worker/reconcile never touch it."""
+    fake, factory = env
+    task_id = await _prepare_owned(factory, status=TaskStatus.WAITING_APPROVAL)
+    resumed = await checkpoint.begin_resume(task_id)
+    assert resumed.status == TaskStatus.RUNNING
+    assert not await store.is_queue_owned(task_id)
+    assert not await store.config_exists(task_id)
+
+    counters = await reconcile_orphans()
+    assert counters["pending"] == 0 and counters["running"] == 0
+    # begin_resume holds the checkpoint lock (inline owner) and revokes the queue
+    # marker; either reason must skip the row.
+    assert counters["skipped_locked"] >= 1 or counters["skipped_unowned"] >= 1
+    assert fake.streams.get(keys.queue_key()) in (None, [])
+
+    for attempts in (2, 3):
+        monkeypatch.setattr(settings, "AGENT_RUNTIME_MAX_ATTEMPTS", attempts)
+        calls = []
+        result = await agent_worker.execute_run(
+            task_id, worker_id=f"w{attempts}", run_agent=_success_agent(calls), resolve_llm=_no_llm
+        )
+        assert result.outcome == "skipped_unowned"
+        assert calls == []
+        assert await _status(factory, task_id) == TaskStatus.RUNNING
+    row = await _row(factory, task_id)
+    assert row.last_error_type is None
+
+
+async def test_paused_final_commit_is_not_converted_to_failed(env, monkeypatch):
+    """Loop invariant: unknown final-commit outcome keeps RUNNING (paused seal)."""
+    fake, factory = env
+    task_id = await _prepare_owned(factory)
+
+    async def _unknown(_task_id: str):
+        return None
+
+    monkeypatch.setattr(checkpoint, "read_final_delivery_state", _unknown)
+    calls = []
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_no_terminal_agent(calls), resolve_llm=_no_llm
+    )
+    assert result.task_state == "paused"
+    row = await _row(factory, task_id)
+    assert row.status == TaskStatus.RUNNING
+    assert row.last_error_type is None
+    entries = await _stream(fake, task_id)
+    assert entries[-1][2]["task_state"] == "paused"
+    assert entries[-1][1]["terminal"] == "1"
+
+
+async def test_hitl_pause_seal_revokes_queue_ownership(env):
+    fake, factory = env
+    task_id = await _prepare_owned(factory)
+
+    async def paused_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
+        await checkpoint.mark_waiting_approval(task_id)
+        yield AgentEvent(type="approval_required", content="need approval", task_id=task_id)
+
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=paused_agent, resolve_llm=_no_llm
+    )
+    assert result.task_state == "waiting_approval"
+    assert await _status(factory, task_id) == TaskStatus.WAITING_APPROVAL
+    assert not await store.is_queue_owned(task_id)
+    assert not await store.config_exists(task_id)
+
+
+async def test_stale_worker_cannot_publish_terminal_after_lease_steal(env):
+    fake, factory = env
+    task_id = await _prepare_owned(factory)
+    assert await store.acquire_lease(task_id, "new-owner")
+    published = await agent_worker._seal(task_id, "completed", token="old-owner")
+    assert published is False
+    assert fake.streams.get(keys.events_key(task_id)) in (None, [])
+
+
+async def test_org_wait_requeue_releases_lease_before_enqueue(env, monkeypatch):
+    """Requeue-before-release would let the next worker skip as lease-busy."""
+    fake, factory = env
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_ORG_CONCURRENCY", 1)
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_OVER_LIMIT_POLICY", "wait")
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_ORG_WAIT_SECONDS", 0.05)
+    task_id = await _prepare_owned(factory)
+    assert await store.acquire_org_slot(7, 1)
+    observed: dict[str, bool] = {}
+    original_enqueue = store.enqueue_run
+
+    async def _enqueue(tid, *, claim_kind="fresh"):
+        observed["lease_held"] = await store.lease_owned(tid, "w1:probe")
+        return await original_enqueue(tid, claim_kind=claim_kind)
+
+    monkeypatch.setattr(store, "enqueue_run", _enqueue)
+    result = await agent_worker.execute_run(
+        task_id,
+        worker_id="w1",
+        token="w1:probe",
+        run_agent=_success_agent([]),
+        resolve_llm=_no_llm,
+        requeue_delay=0,
+    )
+    await store.release_org_slot(7)
+    assert result.outcome == "requeued"
+    assert observed["lease_held"] is False
+
+
+async def test_terminal_cleanup_revokes_ownership_and_sets_event_ttl(env):
+    fake, factory = env
+    task_id = await _prepare_owned(factory)
+    await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=_success_agent([]), resolve_llm=_no_llm
+    )
+    assert not await store.is_queue_owned(task_id)
+    assert not await store.config_exists(task_id)
+    assert fake.expires.get(keys.events_key(task_id), 0) > 0
