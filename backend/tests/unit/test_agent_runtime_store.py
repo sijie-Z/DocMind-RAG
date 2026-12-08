@@ -9,7 +9,43 @@ import pytest
 
 from app.agent.runtime import keys, store
 from app.core.config import settings
-from tests.unit.agent_runtime_fakes import install_runtime_fakes
+from tests.unit.agent_runtime_fakes import FakeRedis, install_runtime_fakes
+
+
+class _LeaseSpyRedis(FakeRedis):
+    """FakeRedis that records lease command shapes and can simulate a steal.
+
+    ``steal_on_get`` models a competing worker taking the lease *between* a
+    naive GET and the follow-up PEXPIRE/DELETE: the GET returns the old token
+    but the stored owner has already changed.  Correct (Lua) implementations
+    never trigger it because they perform exactly one server-side script.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[str] = []
+        self.steal_on_get = False
+        self.stolen = 0
+
+    async def eval(self, script: str, numkeys: int, *args):
+        self.calls.append("eval")
+        return await super().eval(script, numkeys, *args)
+
+    async def get(self, key: str):
+        value = await super().get(key)
+        self.calls.append("get")
+        if self.steal_on_get and key.endswith(":lease") and value == "tok-a":
+            await super().set(key, "tok-b", px=99_999)
+            self.stolen += 1
+        return value
+
+    async def pexpire(self, key: str, ttl: int) -> bool:
+        self.calls.append("pexpire")
+        return await super().pexpire(key, ttl)
+
+    async def delete(self, *key_names: str) -> int:
+        self.calls.append("delete")
+        return await super().delete(*key_names)
 
 
 @pytest.fixture
@@ -218,6 +254,51 @@ async def test_lease_exists_fails_closed_when_store_errors(monkeypatch):
 
     monkeypatch.setattr(store, "_redis", lambda: _ExplodingRedis())
     assert await store.lease_exists("t1") is True
+
+
+async def test_lease_renew_and_release_are_single_server_side_scripts(monkeypatch):
+    """Mutation guard (P6): renew/release are one Lua call, never GET+action."""
+    spy = _LeaseSpyRedis()
+    monkeypatch.setattr(store, "redis_client", spy)
+    assert await store.acquire_lease("t1", "tok-a", ttl_ms=1_000)
+
+    spy.calls.clear()
+    assert await store.renew_lease("t1", "tok-a", ttl_ms=2_000) is True
+    assert spy.calls == ["eval"], "renew must be a single server-side script"
+    assert spy.values[keys.lease_key("t1")] == "tok-a"
+
+    spy.calls.clear()
+    await store.release_lease("t1", "tok-a")
+    assert spy.calls == ["eval"], "release must be a single server-side script"
+    assert keys.lease_key("t1") not in spy.values
+
+
+async def test_lease_atomicity_survives_steal_between_get_and_action(monkeypatch):
+    """Mutation guard (P6): a naive GET→PEXPIRE/DELETE corrupts a stolen lease.
+
+    The fake steals the lease when someone *reads* it and then acts; Lua
+    compare-and-act never reads separately, so ownership stays intact.  Mutating
+    the implementation to GET+action is RED on both assertions.
+    """
+    spy = _LeaseSpyRedis()
+    monkeypatch.setattr(store, "redis_client", spy)
+    lease_key = keys.lease_key("t1")
+    assert await store.acquire_lease("t1", "tok-a", ttl_ms=1_000)
+
+    spy.calls.clear()
+    spy.steal_on_get = True
+    assert await store.renew_lease("t1", "tok-a", ttl_ms=2_000) is True
+    assert spy.stolen == 0, "Lua renewal must not read-then-write a stolen lease"
+    assert spy.values[lease_key] == "tok-a"
+    assert spy.calls == ["eval"]
+
+    assert await store.acquire_lease("t2", "tok-a", ttl_ms=1_000)
+    spy.calls.clear()
+    spy.stolen = 0
+    await store.release_lease("t2", "tok-a")
+    assert spy.stolen == 0, "Lua release must not delete a lease stolen mid-read"
+    assert keys.lease_key("t2") not in spy.values
+    assert spy.calls == ["eval"]
 
 
 # ── Org slots ───────────────────────────────────────────────────────────────
