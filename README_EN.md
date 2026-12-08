@@ -636,6 +636,21 @@ Swagger docs: `http://localhost:8000/docs` (OpenAPI: `/api/v1/openapi.json`).
 
 See `backend/.env.example` and `backend/.env.docker.example`; model/vector defaults are sourced from `backend/app/core/config/ai.py` (CPU/8G/16G auto tiers; explicit config wins).
 
+### Durable Agent Runtime (batch 48, optional)
+
+The default `AGENT_RUNTIME_MODE=inline` keeps the PER loop inside the SSE request (no behavior change). With `queue`, ordinary agent runs are hosted by a separate worker (reuses `agent_tasks`, **no migration**):
+
+```bash
+AGENT_RUNTIME_MODE=queue
+cd backend && python start_agent_worker.py   # Redis Streams consumer; independent of the Kafka document worker
+```
+
+- **Queue/storage**: `agent:runs` Stream (consumer group `agent-workers`), per-run event stream `agent:run:{id}:events` (bounded MAXLEN), run config `agent:run:{id}:config` (24h TTL, explicit whitelist, no secrets), lease `agent:run:{id}:lease` (SET NX PX + heartbeat renewal).
+- **Reliability**: conditional DB claim (PENDING→RUNNING CAS, no double execution); expired leases recover through the existing FAILED→RUNNING retry edge (bounded by `AGENT_RUNTIME_MAX_ATTEMPTS`); startup/periodic reconciliation requeues unleased RUNNING and unclaimed PENDING rows; stale workers' late writes are rejected by a lease fence (snapshots/terminal/waiting states).
+- **SSE**: queue-mode `POST /agent/chat` follows the stream; `GET /agent/tasks/{id}/stream` supports `Last-Event-ID` (Redis Stream id) replay; trimmed/unknown cursors yield `SSE_RESUME_GONE`; idle connections get `: ping` comments; existing event types are unchanged.
+- **Cancel/concurrency**: cancelling a PENDING task converges to CANCELLED (DB authoritative) with a cancel-flag fence; running tasks keep cooperative cancellation. Per-worker semaphore + per-org Redis counter; over-limit policy `wait` (bounded wait then requeue) or `reject` (honest failure).
+- **Boundaries**: HITL approval / plan-approval pauses set `waiting_*`, the worker exits, and approval/resume continue through the existing inline endpoints (queue does not re-claim post-approval runs this batch); personal LLM settings are re-resolved inside the worker from the DB (API keys never enter Redis); tool side effects are at-least-once across hard crashes; the frontend does not yet send `Last-Event-ID` automatically (replay is available to SDKs/manual reconnects).
+
 ---
 
 ## Tests and evaluation
@@ -682,6 +697,7 @@ K8s manifests and deployment notes live in [`deploy/`](deploy/). When Kafka is u
 - GraphRAG is not part of the RAG retrieval path; context compression is rule-based, no LLM call; short-term/working memory is in-process while long-term/reflective memory uses Redis.
 - Contract review currently covers four fixed checklist items for Chinese contracts; evidence is chunk-level quotes with clause/page/character anchors, not PDF highlighting.
 - Evaluation `mode=fake` metrics guard regressions; they are not an online-quality claim for a specific model.
+- Agent Runtime (batch 48): queue-mode HITL pauses resume through the existing inline endpoints; queue does not re-claim post-approval runs. Tool side effects are at-least-once across hard crashes; the lease fence is check-before-write, not a distributed transaction; the frontend does not auto-reconnect with `Last-Event-ID` yet.
 
 ---
 

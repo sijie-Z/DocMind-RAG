@@ -92,6 +92,8 @@ backend/
   app/services/               # 业务服务（61 个）
   app/models/                 # SQLAlchemy 模型（32 个文件）
   app/agent/                  # PER Agent、工具、子 Agent、HITL
+  app/agent/runtime/          # 持久化 Agent Runtime（批次 48：队列/租约/事件重放）
+  app/worker/                 # Kafka 文档 worker + agent_worker.py（Redis Streams）
   app/rag/                    # 检索、缓存、评测、索引
   app/scim/                   # SCIM 2.0 协议层（批次 25/26/37）
   app/mcp_server/             # MCP Server（dm_ API key）
@@ -109,6 +111,7 @@ frontend/src/
 
 - RAG 检索/缓存/评测、文档上传解析、知识库多租户 RBAC
 - PER Agent、工作流、调度任务、技能学习、HITL、MCP Server、OpenAI 兼容 `/chat/completions`
+- 持久化 Agent Runtime（批次四十八，`AGENT_RUNTIME_MODE=queue` 时启用）：复用 `agent_tasks`（无迁移）+ Redis Streams。`agent:runs` 队列 / 每 run 事件流（MAXLEN）/ config TTL / SET NX PX 租约；worker 条件领取（PENDING→RUNNING CAS）、租约过期按 FAILED→RUNNING 重试边恢复、启动/周期对账重投、旧 worker 迟到写被围栏拒绝；SSE 支持 `Last-Event-ID` 从 Redis Stream id 续读、`: ping` 心跳、终态 done。启动：`python start_agent_worker.py`。HITL 暂停后 worker 退出，审批/恢复仍走现有 inline 端点（本批边界）。
 - 公开知识库只读检索/聊天/iframe 嵌入
 - 企业 SSO OIDC（PKCE/state/nonce/JWKS/JIT/角色映射/RP logout）
 - SCIM 2.0 Users（token 供应、禁用保护）+ Groups（组→角色，优先组织级 SCIM 映射，未配置回退 SSO `group_role_mapping`）
@@ -119,6 +122,8 @@ frontend/src/
 - 入站 MCP Server（批次十六/三十一/四十一/四十三）：`/api/v1/mcp/server` 六个只读工具（search/get/list×2/metadata/ask），另有只读资源 `docmind://documents/{id}`（`resources/list` 仅本组织 viewer 可见、≤100、`updated_at` 倒序、无正文/路径；`resources/read` 复用有界读取并追加 `[truncated]`，跨组织/无权/不存在统一 `Document not found`，非法 URI 固定 `Unsupported resource URI`（-32602）、列表/读取故障固定 -32603 安全文案，审计 `mcp_resource_read` 不含正文/密钥）；`ask_knowledge_base` 在 key 绑定组织 + viewer ACL 内单轮问答，复用 OpenAI 兼容链路的检索/掩码/配额/用量与审计：`query` 去空白后 1..2000 字符、`top_k` 默认 8（与 `MCP_SERVER_MAX_TOP_K`、组织 `retrieval_top_k` 取最小）、`max_answer_chars` 默认 4000（服务端上限截断 + `truncated`）；组织月度 token 配额在检索/LLM 前强制；无检索结果不调用 LLM（`no_context=true`）；引用按文档去重且最多 10 条（`cite_id`/`document_id`/`title`/`score`）；成功及失败但有 token 的调用记 `source=mcp`/`feature=mcp_ask`，审计 `mcp_ask_knowledge_base`（不含查询词/正文/密钥）。
 
 ## 8. 已知边界 / 残余风险
+
+- Agent Runtime（批次四十八）：queue 模式 HITL 审批/计划审批暂停后由现有 inline 端点恢复，队列不重新领取；硬崩溃下工具副作用 at-least-once；租约围栏为写前检查而非分布式事务；前端尚未自动 `Last-Event-ID` 重连（续读面向 SDK/手动）。
 
 - 真实 MinIO/Kafka E2E 已覆盖（批次三十三）：MinIO 存储往返（put/get/stat/presign/remove + bucket 懒创建）、S3 连接器真实同步（首次/ETag 未变不重下/单对象变化只重抓/删除标记 `not_in_s3` 且保留文档）、Kafka producer→consumer 往返；批次三十五补齐 **Kafka → worker → ES 文档处理链**真实 E2E（生产消息 → 真实 consumer/`run_consume_loop` → 真实 processor → MinIO 下载/解析/分块 → 真实 ES 索引 → 文档 INDEXED/job SUCCESS；嵌入为确定性本地替身，记录调用/维度）。CI integration 与 nightly 均带 MySQL+Redis+ES+MinIO+Kafka service，`REQUIRE_MINIO_KAFKA=1` 哨兵防止静默 skip。仍未 E2E：外部 embedding 供应商调用（CI 无凭据，始终替身）与 MinIO 多部件/权限策略。
 - sitemap 支持 `.xml.gz`（有界 gzip：wire 10MB、解压后 20MB、仅单 member；wire 超限 `too_large`，解压超限 `sitemap_too_large`）；索引嵌套 >1 层失败；裁剪不删除文档（只标记下线）。

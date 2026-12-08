@@ -555,6 +555,21 @@ Swagger 文档：`http://localhost:8000/docs`（OpenAPI：`/api/v1/openapi.json`
 
 完整配置见 `backend/.env.example` 与 `backend/.env.docker.example`；模型/向量维度默认值以 `backend/app/core/config/ai.py` 为真源（CPU/8G/16G 显存自动档位，显式配置优先）。
 
+### 持久化 Agent Runtime（批次四十八，可选）
+
+默认 `AGENT_RUNTIME_MODE=inline`：PER loop 仍在 SSE 请求内联执行，旧行为零变化。切换 `queue` 后普通 Agent run 由独立 worker 托管（复用 `agent_tasks`，**无迁移**）：
+
+```bash
+AGENT_RUNTIME_MODE=queue
+cd backend && python start_agent_worker.py   # 消费 Redis Streams；与文档处理 worker（Kafka）独立
+```
+
+- **队列/存储**：`agent:runs` Stream（consumer group `agent-workers`）、每 run 事件流 `agent:run:{id}:events`（MAXLEN 有界）、运行配置 `agent:run:{id}:config`（TTL 24h，显式白名单，密钥不入 Redis）、租约 `agent:run:{id}:lease`（SET NX PX + 心跳续期）。
+- **可靠性**：DB 条件更新领取（PENDING→RUNNING，CAS 防双跑）；租约过期后按既有 FAILED→RUNNING 重试边恢复（上限 `AGENT_RUNTIME_MAX_ATTEMPTS`）；启动/周期对账把无租约的 RUNNING 与无人领取的 PENDING 重新入队；旧 worker 的迟到写被围栏拒绝（快照/终态/等待态均校验租约）。
+- **SSE**：queue 模式的 `POST /agent/chat` 跟随事件流；`GET /agent/tasks/{id}/stream` 支持 `Last-Event-ID`（Redis Stream id）续读，裁剪/未知游标 → `SSE_RESUME_GONE`，空闲发 `: ping` 注释帧；既有事件类型不变。
+- **取消/并发**：PENDING 任务取消直接落 CANCELLED + 取消旗围栏；运行中任务沿用协作式取消旗。单 worker 信号量 + 单组织 Redis 计数，超限策略 `wait`（有界等待后重投）或 `reject`（如实失败）。
+- **边界**：HITL 审批/计划审批暂停后 worker 置 `waiting_*` 并退出，审批与恢复仍走现有 inline 端点（本批不做审批后的队列再领取）；个人模型设置在 worker 内从 DB 重新解析（API key 不落 Redis）；工具副作用在硬崩溃下为 at-least-once；当前前端未自动发送 `Last-Event-ID`，续读能力面向 SDK/手动重连。
+
 ---
 
 ## 测试与评测
@@ -601,6 +616,7 @@ K8s manifests 与部署说明见 [`deploy/`](deploy/)；Kafka 不可用时 `/doc
 - GraphRAG 图谱不参与 RAG 检索链路；上下文压缩为规则式，无 LLM 调用；Agent 的短期/工作记忆为进程内，长期/反思记忆走 Redis。
 - 合同核验当前覆盖 4 类固定核验项的中文合同；证据引用是 chunk 级 quote + 条款/页码/字符区间，不是 PDF 高亮。
 - 评测 `mode=fake` 的指标用于门禁回归，不代表真实模型在线效果。
+- Agent Runtime（批次四十八）：queue 模式的 HITL 审批/计划审批暂停后由现有 inline 端点恢复，队列不重新领取；硬崩溃下工具副作用 at-least-once；租约围栏是写前检查（check-before-write），不是分布式事务；前端尚未自动 `Last-Event-ID` 重连。
 
 ---
 
