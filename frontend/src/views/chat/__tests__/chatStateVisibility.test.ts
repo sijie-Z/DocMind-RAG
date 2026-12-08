@@ -169,6 +169,10 @@ const assistantMsg = (patch: Partial<ChatMessage> = {}): ChatMessage => ({
   id: 1, content: '答案', messageType: 'assistant', conversationId: 1, ...patch,
 })
 
+const userMsg = (patch: Partial<ChatMessage> = {}): ChatMessage => ({
+  id: 2, content: '问题', messageType: 'user', conversationId: 1, ...patch,
+})
+
 function mountMessages(messages: ChatMessage[], extra: Record<string, unknown> = {}) {
   return mount(ChatMessages, {
     props: { messages, isLoading: false, showBackToBottom: false, userAvatar: '', suggestions: [], ...extra },
@@ -198,11 +202,19 @@ describe('E7 · ChatMessages 三态可见性（历史加载 / 生成中 / 已停
     wrapper.unmount()
   })
 
-  it('生成态：只有生成 loading，不出现历史加载指示；消息区为停止按钮预留空间', () => {
+  it('生成态：有 assistant 占位气泡时只用气泡光标，不重复全局 loading；消息区为停止按钮预留空间', () => {
     const wrapper = mountMessages([assistantMsg()], { isLoading: true, isLoadingHistory: false })
     // 停止按钮浮在消息区上方 48px：生成期间增加底部留白，避免压住最后一条消息。
     const scroller = wrapper.find('[class*="pt-20"]').element as HTMLElement
     expect(scroller.style.paddingBottom).toBe('216px')
+    expect(wrapper.find('[data-testid="generation-loading"]').exists()).toBe(false)
+    expect(wrapper.find('.animate-blink').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="history-loading"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('生成态：还没有 assistant 占位消息时显示全局生成 loading', () => {
+    const wrapper = mountMessages([userMsg()], { isLoading: true, isLoadingHistory: false })
     expect(wrapper.find('[data-testid="generation-loading"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="history-loading"]').exists()).toBe(false)
     wrapper.unmount()
