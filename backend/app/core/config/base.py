@@ -205,6 +205,40 @@ class BaseAppSettings(BaseSettings):
     SSE_BUFFER_MAXLEN: int = 1000
     SSE_BUFFER_TTL_SECONDS: int = 3600
 
+    # ── Agent Runtime（批次四十八：队列 + worker + 租约 + 事件重放）──────────
+    # inline（默认）= 现行行为不变：PER loop 在 SSE 请求内联执行。
+    # queue = API 建 PENDING 任务 + 入队，worker 领取执行，SSE 跟随事件流。
+    # 非法值由 app.agent.runtime.runtime_mode() 安全回退 inline（不因配置拼写
+    # 错误把线上切到未验证的执行模式）。
+    AGENT_RUNTIME_MODE: Literal["inline", "queue"] = "inline"
+    # 队列 Stream / consumer group / 有界长度。
+    AGENT_RUNTIME_QUEUE_KEY: str = "agent:runs"
+    AGENT_RUNTIME_GROUP: str = "agent-workers"
+    AGENT_RUNTIME_QUEUE_MAXLEN: int = 10_000
+    # 每 Run 事件流有界长度（MAXLEN 近似裁剪）与 SSE 重放窗口。
+    AGENT_RUNTIME_STREAM_MAXLEN: int = 2_000
+    # Run 配置（JSON）TTL：worker 必须在 TTL 内领取；过期按配置失效诚实失败。
+    AGENT_RUNTIME_CONFIG_TTL_SECONDS: int = 86_400
+    # 租约：SET NX PX 的 TTL 与心跳续期间隔（心跳必须显著小于 TTL）。
+    AGENT_RUNTIME_LEASE_MS: int = 30_000
+    AGENT_RUNTIME_HEARTBEAT_SECONDS: int = 10
+    # 单 worker 并发执行数 / 单组织并发执行数（Redis 计数器）。
+    AGENT_RUNTIME_WORKER_CONCURRENCY: int = 2
+    AGENT_RUNTIME_ORG_CONCURRENCY: int = 4
+    # 超过组织并发时的策略：wait=有界等待后重新入队；reject=如实失败并收尾。
+    AGENT_RUNTIME_OVER_LIMIT_POLICY: Literal["wait", "reject"] = "wait"
+    AGENT_RUNTIME_ORG_WAIT_SECONDS: int = 60
+    # 等待超限后重新入队前的延迟（避免热循环）。
+    AGENT_RUNTIME_REQUEUE_DELAY_SECONDS: float = 2.0
+    # 总执行次数上限（首次 + 租约过期重领）。达到后停留 FAILED（可经 resume 收敛）。
+    AGENT_RUNTIME_MAX_ATTEMPTS: int = 2
+    # 启动/周期对账：把无租约的 RUNNING / 无人领取的 PENDING 重新入队。
+    AGENT_RUNTIME_RECONCILE_SECONDS: int = 60
+    AGENT_RUNTIME_RECONCILE_BATCH: int = 200
+    # SSE 跟随事件流的 XREAD 阻塞窗口与心跳间隔（注释帧 ``: ping``）。
+    AGENT_RUNTIME_SSE_BLOCK_MS: int = 15_000
+    AGENT_RUNTIME_SSE_HEARTBEAT_SECONDS: int = 15
+
     # API Key 默认 scope（新建 key 未显式指定时使用）。
     API_KEY_DEFAULT_SCOPES: list[str] = [
         "chat:read",
