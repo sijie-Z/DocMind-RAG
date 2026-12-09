@@ -10,12 +10,18 @@
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
+import { defineComponent, h } from 'vue'
 import { NUpload } from 'naive-ui'
 
 import UploadPanel from '../components/KnowledgeUploadPanel.vue'
 import zh from '@/locales/zh'
 
 const i18n = createI18n({ legacy: false, locale: 'zh', messages: { zh } })
+
+// 批次 52：naive-ui 改为 SFC 本地导入后，真实 NDrawer 会把内容 teleport 到 body，
+// wrapper 作用域查询不到；用直通 stub 让弹层内容保持内联（只影响本用例的 DOM 查询）。
+const InlineStub = (name: string) =>
+  defineComponent({ name, setup(_, { slots }) { return () => h('div', slots.default?.()) } })
 
 function mountPanel() {
   return mount(UploadPanel, {
@@ -33,6 +39,11 @@ function mountPanel() {
       plugins: [i18n],
       // n-upload 生产由 app.use(naive) 全局注册；注册真组件以渲染 accept 输入框
       components: { NUpload },
+      stubs: {
+        Modal: InlineStub('Modal'),
+        Drawer: InlineStub('Drawer'),
+        DrawerContent: InlineStub('DrawerContent'),
+      },
     },
   })
 }

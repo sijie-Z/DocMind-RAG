@@ -11,6 +11,16 @@
  * 这是**测试环境的缺口，不是产品缺陷** —— 所以修在测试侧，不动产品代码。
  */
 import { afterEach, vi } from 'vitest'
+import { config } from '@vue/test-utils'
+
+/**
+ * 批次 52：naive-ui 改为各 SFC 本地导入后，`stubs: { Spin: true }` 之类的
+ * 简写 stub 开始真正命中组件（此前未解析的标签按自定义元素渲染子节点）。
+ * @vue/test-utils 默认不渲染简写 stub 的 default slot，会让「组件包裹内容」的
+ * 断言凭空丢失（如 n-spin 包裹的知识库卡片）。开启全局渲染 default slot，
+ * 与改造前的实际行为保持一致。
+ */
+config.global.renderStubDefaultSlot = true
 
 // AgentInput 挂载即 GET /commands（issue #475）。未显式 mock 该模块的测试文件
 // 不应触发真实 XHR：jsdom 下请求会卡在 axios 超时/重试链上，拖垮整个套件。

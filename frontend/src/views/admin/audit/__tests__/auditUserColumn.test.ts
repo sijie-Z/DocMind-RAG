@@ -86,9 +86,10 @@ function mountView() {
   return mount(Host, {
     global: {
       plugins: [i18n],
-      // n-data-table 在生产由 app.use(naive) 全局注册；测试里注册轻量桩
-      components: { NDataTable: DataTableStub },
+      // 批次 52：SFC 本地导入 NDataTable 后，按组件 name（'DataTable'）stub 才生效；
+      // 旧的 components: { NDataTable: … } 全局注册会被本地导入覆盖。
       stubs: {
+        DataTable: DataTableStub,
         Tag: SlotStub('Tag'),
         Button: true,
         Icon: true,

@@ -339,7 +339,21 @@ import { useNotificationStore } from '@/stores/notification'
 import { formatDate } from '@/utils/format'
 import { notificationTargetLocation } from '@/utils/notificationTarget'
 import type { MenuOption, MenuGroupOption, DropdownOption, DropdownGroupOption, DropdownDividerOption } from 'naive-ui'
-import { NMenu, NIcon, NInput, NButton, NBadge, NPopover, NList, NListItem, NDropdown, NAvatar } from 'naive-ui'
+import {
+  NMenu,
+  NIcon,
+  NInput,
+  NButton,
+  NBadge,
+  NPopover,
+  NList,
+  NListItem,
+  NDropdown,
+  NAvatar,
+  NSpin,
+  NTag,
+  NTooltip
+} from 'naive-ui'
 import { useDedupedMessage } from '@/utils/message'
 import { SIDEBAR_MENU_GROUPS, USER_MENU_ITEMS, type MenuItemDef } from '@/config/menu'
 import OrgSwitcher from '@/components/layout/OrgSwitcher.vue'

@@ -75,7 +75,40 @@ export default defineConfig({
         ]
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+        // 批次 52：只预缓存应用外壳（index.html、入口 JS/CSS、图标、manifest），
+        // 不再把全部路由 chunk 与重资产（图表/编辑器/katex 字体等）塞进 precache。
+        // 白名单是主闸门；globIgnores 再显式排除已知的路由/重库 chunk（纵深防御）。
+        globPatterns: [
+          'index.html',
+          'manifest.webmanifest',
+          'registerSW.js',
+          'favicon.svg',
+          'apple-touch-icon.png',
+          'pwa-*.svg',
+          // 入口及首屏静态闭包中的壳层 chunk（名称前缀来自 Vite/Rolldown 默认命名）
+          'assets/js/index-*.js',
+          'assets/js/rolldown-runtime-*.js',
+          'assets/js/vue-*.js',
+          'assets/js/vue-i18n-*.js',
+          'assets/js/axios-*.js',
+          'assets/js/lodash-*.js',
+          'assets/js/app-*.js',
+          'assets/js/locales-*.js',
+          'assets/js/Button-*.js',
+          'assets/js/light-*.js',
+          'assets/js/flatten-*.js',
+          'assets/js/startOfWeek-*.js',
+          'assets/css/index-*.css',
+        ],
+        globIgnores: [
+          'assets/js/{chat,knowledge,workflow,editor,dashboard,login,agent,reviews,prompts,search,notifications,organizations,settings,scheduled-tasks,systemHelp,systemAbout,users,conversations,mcp-servers,monitoring,firsthome,artifacts,legal,public}-*.js',
+          // vue-*.js 通配会覆盖以下两个路由级 chunk，显式排除；
+          // charts/katex/... 为重资产，一律不进 precache。
+          'assets/js/{vue-flow,vueuse,virtual-scroller,charts,katex,highlight,markdown,qrcode}-*.js',
+          'assets/css/{chat,knowledge,workflow,editor,dashboard,login,agent,reviews,prompts,search,notifications,organizations,settings,scheduled-tasks,systemHelp,systemAbout,users,conversations,mcp-servers,monitoring,firsthome,artifacts,legal,public}-*.css',
+          'assets/css/{vue-flow,virtual-scroller,charts,katex,highlight,markdown,qrcode}-*.css',
+        ],
+        maximumFileSizeToCacheInBytes: 512 * 1024,
         // 公开知识库必须走网络（nginx 单独下发 embed 头）；预缓存 index.html
         // 的 SAMEORIGIN 响应会让 iframe 被浏览器拒绝。
         navigateFallbackDenylist: PUBLIC_KB_NAVIGATE_DENYLIST,
@@ -145,8 +178,11 @@ export default defineConfig({
     outDir: 'dist',
     assetsDir: 'assets',
     sourcemap: false,
-    // naive-ui is intentionally a single heavy vendor chunk; other libs are split below 800KB.
-    chunkSizeWarningLimit: 1400,
+    // 批次 52：生成构建清单，供 scripts/bundle-report.mjs 计算首屏静态闭包与预算。
+    manifest: true,
+    // naive-ui 不再强制单 chunk：按组件使用情况由路由/入口自然切分，
+    // 未用到的组件不进入首屏（等价按需 tree-shake）。
+    chunkSizeWarningLimit: 800,
     minify: 'terser',
     terserOptions: {
       compress: {
@@ -161,16 +197,25 @@ export default defineConfig({
         assetFileNames: 'assets/[ext]/[name]-[hash].[ext]',
         manualChunks(id) {
             if (!id.includes('node_modules')) return
-            const segment = id.split('node_modules/')[1] ?? ''
-            const pkg = segment.split('/')[0] ?? ''
-            if (pkg === 'vue' || pkg === 'vue-router' || pkg === 'pinia' || pkg.startsWith('@vue')) {
+            // 批次 52：id 可能是 Windows 反斜杠路径，且 scoped 包必须取
+            // scope/name 完整包名（@vue/runtime-dom），否则 @vue/* 会漏配、
+            // 被并进其它 manual chunk（首屏误载工作流图库）。
+            const normalized = id.replace(/\\/g, '/')
+            const marker = 'node_modules/'
+            const markerIndex = normalized.lastIndexOf(marker)
+            if (markerIndex === -1) return
+            const rest = normalized.slice(markerIndex + marker.length)
+            const segments = rest.split('/')
+            const scope = segments[0] ?? ''
+            const pkg = scope.startsWith('@') ? `${scope}/${segments[1] ?? ''}` : scope
+            if (pkg.startsWith('@vue-flow/')) {
+                return 'vue-flow'
+            }
+            if (pkg === 'vue' || pkg === 'vue-router' || pkg === 'pinia' || pkg.startsWith('@vue/')) {
                 return 'vue'
             }
-            if (pkg === 'naive-ui') {
-                return 'naive-ui'
-            }
-            if (pkg === '@css-render' || pkg === 'vooks' || pkg === 'treemate' || pkg === 'seemly' || pkg === 'vdirs' || pkg === 'date-fns') {
-                return 'naive-ui-deps'
+            if (pkg.startsWith('@vueuse/')) {
+                return 'vueuse'
             }
             if (pkg === 'echarts' || pkg === 'zrender') {
                 return 'charts'
@@ -184,21 +229,16 @@ export default defineConfig({
             if (pkg === 'katex') {
                 return 'katex'
             }
-            if (pkg === '@vueuse' || pkg === '@vueuse/core') {
-                return 'vueuse'
-            }
             if (pkg === 'dayjs') {
                 return 'dayjs'
             }
             if (pkg === 'lodash' || pkg === 'lodash-es') {
                 return 'lodash'
             }
-            if (pkg === 'vue-virtual-scroller' || pkg === 'vue-observe-visibility' || pkg === 'vue-resize') {
-                return 'virtual-scroller'
-            }
-            if (pkg === '@vue-flow' || pkg.startsWith('@vue-flow/')) {
-                return 'vue-flow'
-            }
+            // 批次 52：vue-virtual-scroller 不再手工分组——在本 Rolldown 版本下，
+            // 给它建 manual chunk 会把共享的 Vue runtime 一并并进该 chunk，导致
+            // 工作流/聊天专用代码进入首屏闭包。交给默认 code splitting 后，
+            // scroller 只在 Chat 路由 chunk 内按需加载。
             if (pkg === 'axios') {
                 return 'axios'
             }

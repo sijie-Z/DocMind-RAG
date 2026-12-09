@@ -491,7 +491,16 @@
 import { ref, computed, onMounted, onUnmounted, h, nextTick, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useIsDark } from '@/composables/useIsDark'
-import { NTag } from 'naive-ui'
+import {
+  NTag,
+  NButton,
+  NDataTable,
+  NEmpty,
+  NIcon,
+  NProgress,
+  NSkeleton,
+  type DataTableColumns
+} from 'naive-ui'
 import { getAuditLogs, type AuditLogEntry } from '@/api/user'
 import { getLLMStats, getRAGStats, getAdminSummary, getOrgSummary, getMonitoringHealth, type OrgSummary } from '@/api/monitoring'
 import { FIRST_SCREEN_REQUEST_CONFIG } from '@/utils/request'
@@ -668,7 +677,7 @@ let ragChart: EChartsType | null = null
 
 const SENSITIVE_ACTIONS = ['delete_user', 'delete_document', 'reset_password', 'update_role', 'delete_organization', 'api_key_revoked']
 
-const auditColumns = computed(() => [
+const auditColumns = computed<DataTableColumns<AuditLogEntry>>(() => [
   {
     title: t('dashboard.time'),
     key: 'created_at',

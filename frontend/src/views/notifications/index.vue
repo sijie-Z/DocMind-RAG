@@ -41,7 +41,7 @@
         <div class="p-4 border-b border-gray-200 dark:border-gray-800 flex flex-col md:flex-row gap-3">
           <n-input v-model:value="filters.q" :placeholder="t('notifications.searchPlaceholder')" clearable class="md:w-64" />
           <n-select v-model:value="filters.type" :options="typeOptions" :placeholder="t('notifications.typePlaceholder')" clearable class="md:w-40" />
-          <n-select v-model:value="filters.unread_only" :options="readOptions" :placeholder="t('notifications.statusPlaceholder')" clearable class="md:w-40" />
+          <n-select v-model:value="unreadSelectValue" :options="readOptions" :placeholder="t('notifications.statusPlaceholder')" clearable class="md:w-40" />
           <n-button type="primary" @click="handleSearch">{{ t('notifications.filter') }}</n-button>
         </div>
 
@@ -87,7 +87,17 @@
 
 <script setup lang="ts">
 import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { NButton, } from 'naive-ui'
+import {
+  NButton,
+  NCard,
+  NDataTable,
+  NEmpty,
+  NInput,
+  NResult,
+  NSelect,
+  NSpin,
+  type DataTableColumns
+} from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { formatDateTime } from '@/utils/format'
@@ -146,9 +156,18 @@ const typeOptions = computed(() => [
 ])
 
 const readOptions = computed(() => [
-  { label: t('notifications.unread'), value: true },
-  { label: t('notifications.all'), value: undefined }
+  { label: t('notifications.unread'), value: 'unread' },
+  { label: t('notifications.all'), value: 'all' }
 ])
+
+// NSelect 的 value 类型不接受 boolean/undefined；用字符串选项承接，
+// 写回时仍映射到 API 需要的 boolean 过滤语义（true=只看未读，undefined=全部）。
+const unreadSelectValue = computed<string | null>({
+  get: () => (filters.unread_only ? 'unread' : 'all'),
+  set: (value) => {
+    filters.unread_only = value === 'unread' ? true : undefined
+  },
+})
 
 // 汇总「类型分布」里的后端类型码 → 本地化名称（未知类型原样显示）
 const typeLabel = (key: string) => {
@@ -179,7 +198,7 @@ const jumpToNotificationTarget = async (row: Notification) => {
   await router.push(notificationTargetLocation(row))
 }
 
-const columns = computed(() => [
+const columns = computed<DataTableColumns<Notification>>(() => [
   {
     type: 'selection',
     multiple: true,

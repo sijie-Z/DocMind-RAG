@@ -210,7 +210,25 @@
 import { ref, computed, onMounted, h } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { NIcon, NButton, NSpin, NTag, NInput, NDropdown, NDrawer, NDrawerContent, NTimeline, NTimelineItem, NDataTable, NDescriptions, NDescriptionsItem, useDialog } from 'naive-ui'
+import {
+  NIcon,
+  NButton,
+  NSpin,
+  NTag,
+  NInput,
+  NDropdown,
+  NDrawer,
+  NDrawerContent,
+  NTimeline,
+  NTimelineItem,
+  NDataTable,
+  NDescriptions,
+  NDescriptionsItem,
+  useDialog,
+  NEmpty,
+  NResult,
+  NSkeleton
+} from 'naive-ui'
 import { useDedupedMessage } from '@/utils/message'
 import { getErrorMessage } from '@/utils/apiError'
 import { formatDateTime, parseApiDate } from '@/utils/format'

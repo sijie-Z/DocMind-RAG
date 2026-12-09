@@ -58,6 +58,7 @@ import { useI18n } from 'vue-i18n'
 import { createConversationShare, getConversationShareStatus, revokeConversationShare } from '@/api/share'
 import { useDedupedMessage } from '@/utils/message'
 import { useConfirmDangerousAction } from '@/utils/confirm'
+import { NButton, NCard, NModal } from 'naive-ui'
 
 const props = defineProps<{ show: boolean; conversationId: string }>()
 const emit = defineEmits<{ 'update:show': [value: boolean]; revoked: [] }>()

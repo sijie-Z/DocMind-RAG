@@ -184,6 +184,7 @@ import { ChatSidebar, ChatMessages, ChatInput, ChatHeader, DocumentPreviewModal,
 import { citationRank } from './utils/citations'
 import { parseTrustedDownloadUrl } from './utils/downloadUrl'
 import { useChatAttachments, useChatMessages, useChatSessions, useChatConnection, useChatSend } from './composables'
+import { NButton, NIcon } from 'naive-ui'
 
 const message = useDedupedMessage()
 const { t } = useI18n()

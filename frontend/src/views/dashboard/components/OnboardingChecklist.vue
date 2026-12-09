@@ -118,6 +118,7 @@ import {
   RocketOutline,
 } from '@vicons/ionicons5'
 import { getLLMStatus } from '@/api/monitoring'
+import { NButton, NIcon, NSpin } from 'naive-ui'
 
 /**
  * B5 · 注册后 4 步清单（连模型 → 建知识库 → 传文档 → 首次问答）。

@@ -606,6 +606,15 @@ import TerminalPanel from '@/components/agent/TerminalPanel.vue'
 import CommandResultCard from '@/components/agent/CommandResultCard.vue'
 import ArtifactRail from '@/components/agent/ArtifactRail.vue'
 import Markdown from '@/components/common/Markdown.vue'
+import {
+  NButton,
+  NDrawer,
+  NDrawerContent,
+  NIcon,
+  NPopover,
+  NSpin,
+  NTooltip
+} from 'naive-ui'
 
 const agentStore = useAgentStore()
 const { t } = useI18n()

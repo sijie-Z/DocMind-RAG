@@ -122,7 +122,7 @@ function mountView() {
         RadioGroup: true,
         RadioButton: true,
         Grid: SlotStub('Grid'),
-        Gi: SlotStub('Gi'),
+        GridItem: SlotStub('GridItem'),
         Spin: SlotStub('Spin'),
         Tag: SlotStub('Tag'),
       },

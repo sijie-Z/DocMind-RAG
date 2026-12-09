@@ -159,7 +159,7 @@ const stubs = {
   NButton: true,
   NTooltip: true,
   NIcon: true,
-  'n-popover': PassthroughStub,
+  Popover: PassthroughStub,
 }
 
 const Host = defineComponent({

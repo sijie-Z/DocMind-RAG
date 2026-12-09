@@ -379,11 +379,35 @@
 import { ref, reactive, computed, onMounted, watch, h } from 'vue'
 import { useDedupedMessage } from '@/utils/message'
 import {
-  NSpace, NInput, NIcon, NButton, NSpin, NDataTable,
-  NModal, NForm, NFormItem, NColorPicker, NTreeSelect, NInputNumber,
-  NPopconfirm, NTooltip, NTree, NDrawer, NDrawerContent,
-  NTabs, NTabPane, NDescriptions, NDescriptionsItem, NList, NListItem,
-  NAvatar, NThing, NTag, NResult, NSelect
+  NSpace,
+  NInput,
+  NIcon,
+  NButton,
+  NSpin,
+  NDataTable,
+  NModal,
+  NForm,
+  NFormItem,
+  NColorPicker,
+  NTreeSelect,
+  NInputNumber,
+  NPopconfirm,
+  NTooltip,
+  NTree,
+  NDrawer,
+  NDrawerContent,
+  NTabs,
+  NTabPane,
+  NDescriptions,
+  NDescriptionsItem,
+  NList,
+  NListItem,
+  NAvatar,
+  NThing,
+  NTag,
+  NResult,
+  NSelect,
+  NEmpty
 } from 'naive-ui'
 import {
   SearchOutline, RefreshOutline, CreateOutline,

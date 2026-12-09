@@ -101,11 +101,11 @@ function mountChatMessages(sources: KnowledgeSource[], content: string) {
       stubs: {
         Markdown: MarkdownStub,
         Popover: NPopoverPassthrough,
-        'n-tag': NTagPassthrough,
-        'n-icon': true,
-        'n-avatar': true,
-        'n-button': true,
-        'n-tooltip': true,
+        Tag: NTagPassthrough,
+        Icon: true,
+        Avatar: true,
+        Button: true,
+        Tooltip: true,
       },
     },
   })

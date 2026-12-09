@@ -116,6 +116,17 @@ import { RefreshOutline } from '@vicons/ionicons5'
 import { getMcpServers, type McpServersData, type McpServerState } from '@/api/mcp'
 import { extractApiError } from '@/utils/apiError'
 import { apiUnwrap } from '@/utils/apiUnwrap'
+import {
+  NAlert,
+  NButton,
+  NCollapse,
+  NCollapseItem,
+  NEmpty,
+  NIcon,
+  NResult,
+  NSpin,
+  NTag
+} from 'naive-ui'
 
 const { t, te } = useI18n()
 

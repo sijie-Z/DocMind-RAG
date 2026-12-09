@@ -45,12 +45,12 @@ function mountInput(props: Record<string, unknown> = {}) {
     global: {
       plugins: [i18n],
       stubs: {
-        'n-button': NButtonStub,
-        'n-input': PassthroughStub,
-        'n-tooltip': PassthroughStub,
-        'n-popover': PassthroughStub,
-        'n-switch': PassthroughStub,
-        'n-icon': true,
+        Button: NButtonStub,
+        Input: PassthroughStub,
+        Tooltip: PassthroughStub,
+        Popover: PassthroughStub,
+        Switch: PassthroughStub,
+        Icon: true,
       },
     },
   })

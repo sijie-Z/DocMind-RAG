@@ -51,7 +51,7 @@
                 filterable
                 tag
                 :placeholder="t('knowledge.addTags')"
-                :options="tagOptions"
+                :options="[...tagOptions]"
                 round
                 @update:value="(v: string[]) => updateForm({ tags: v })"
               />
@@ -159,7 +159,7 @@
               <n-progress
                 type="line"
                 :percentage="task.progress"
-                :status="task.status === 'error' ? 'error' : task.status === 'completed' ? 'success' : 'active'"
+                :status="task.status === 'error' ? 'error' : task.status === 'completed' ? 'success' : 'default'"
                 :show-indicator="false"
                 processing
                 border-radius="4px"
@@ -217,6 +217,25 @@ import {
   ListOutline,
   RefreshOutline,
 } from '@vicons/ionicons5'
+import {
+  NBadge,
+  NButton,
+  NDrawer,
+  NDrawerContent,
+  NFormItem,
+  NIcon,
+  NInput,
+  NModal,
+  NP,
+  NProgress,
+  NRadio,
+  NRadioGroup,
+  NSelect,
+  NSpin,
+  NText,
+  NUpload,
+  NUploadDragger
+} from 'naive-ui'
 
 interface UploadForm {
   title: string

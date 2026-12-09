@@ -50,6 +50,7 @@ import {
   type TerminalConnectionStatus,
   type TerminalServerMessage,
 } from '@/utils/terminalSocket'
+import { NButton } from 'naive-ui'
 
 const props = withDefaults(
   defineProps<{

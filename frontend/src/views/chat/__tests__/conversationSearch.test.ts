@@ -255,13 +255,13 @@ function mountSidebar(search = '', titles: string[] = []) {
     global: {
       plugins: [i18n],
       stubs: {
-        'n-input': NInputStub,
-        'n-button': true,
-        'n-popconfirm': true,
-        'n-tooltip': true,
-        'n-icon': true,
-        'n-skeleton': true,
-        'n-result': true,
+        Input: NInputStub,
+        Button: true,
+        Popconfirm: true,
+        Tooltip: true,
+        Icon: true,
+        Skeleton: true,
+        Result: true,
       },
     },
   })

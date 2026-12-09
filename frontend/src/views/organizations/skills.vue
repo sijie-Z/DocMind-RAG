@@ -413,6 +413,16 @@ import {
   type OrgSkillSummary,
   type OrgSkillVersion,
 } from '@/api/orgSkills'
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NModal,
+  NPagination,
+  NSelect,
+  NSpin,
+  NTag
+} from 'naive-ui'
 
 const { t, locale } = useI18n()
 const userStore = useUserStore()
