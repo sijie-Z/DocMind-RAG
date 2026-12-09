@@ -169,6 +169,40 @@ class BaseAppSettings(BaseSettings):
     # get_document 单次返回的字符上限；调用方传更大值会被钳制到该值。
     MCP_SERVER_MAX_CHARS: int = 20_000
 
+    # ── 出站 MCP client 生命周期与安全（批次五十五）────────────────────
+    # 与上面的入站 MCP Server 完全独立：这里治理 ``/mcp/servers`` 管理的、
+    # 供 Agent 动态接入的外部 MCP server（DB 为真源，迁移 070）。
+    #
+    # http:// 端点仅开发开关：默认 false 只允许 https。开启后仍受 SSRF 校验
+    # （私网/回环/元数据默认拒绝），生产部署不得开启。
+    MCP_ALLOW_HTTP: bool = False
+    # TLS 证书校验默认开启；仅当本开关为 true 时平台管理员才能把单个 server
+    # 标记为 verify_tls=false（本地自签证书开发用）。不支持自定义 CA。
+    MCP_ALLOW_INSECURE_TLS: bool = False
+    # stdio transport 的命令 allowlist（默认空 = 一律拒绝 stdio）。比较的是
+    # 命令的 basename（大小写不敏感），例如 ["npx", "uvx"]。绝不经过 shell。
+    MCP_STDIO_COMMAND_ALLOWLIST: list[str] = []
+    # DB 配置里 ${VAR} 展开的 allowlist（默认空 = 不展开）；敏感变量名
+    # （TOKEN/SECRET/KEY/PASSWORD/CREDENTIAL）即使登记也拒绝展开。
+    MCP_ENV_EXPANSION_ALLOWLIST: list[str] = []
+    # DB 配置导入后，首次启动是否把旧 backend/mcp_servers.json 一次性导入为
+    # 平台全局 server（仅当 DB 里一条配置都没有时）。旧文件不删除；DB 有记录
+    # 后以 DB 为唯一真源。
+    MCP_LEGACY_JSON_IMPORT: bool = True
+    # 单组织/全局 server 数量上限与单 server 工具数上限（发现分页有界）。
+    MCP_MAX_SERVERS: int = 50
+    MCP_MAX_TOOLS_PER_SERVER: int = 200
+    # 首次连接失败的有界重试次数与退避基数（秒，指数退避）。
+    MCP_CONNECT_RETRIES: int = 2
+    MCP_RETRY_BACKOFF_SECONDS: float = 0.2
+    # 单次连接/工具发现的总超时上限（秒）与每工具默认 QPS。
+    MCP_CONNECT_TIMEOUT_SECONDS: float = 10.0
+    MCP_DEFAULT_RATE_LIMIT: int = 10
+    # MCP 工具结果字符上限（与 mapping 的 100k 兜底同口径，可配置收紧）。
+    MCP_MAX_RESULT_CHARS: int = 100_000
+    # 出站调用审计保留天数（0 = 不清理；清理由显式运维脚本/后续批次执行）。
+    MCP_AUDIT_RETENTION_DAYS: int = 30
+
     # User Commands（issue #475）kill-switch：关闭后命令通道整体回退——
     # GET /commands 返回 enabled=false + 空清单（前端回退本地模板），
     # POST /commands/execute 返回 503 SERVICE_UNAVAILABLE，聊天入口不再拦截 "/"

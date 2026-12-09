@@ -13,6 +13,7 @@ from app.models.knowledge_base import KnowledgeBase
 from app.models.knowledge_job import KnowledgeJobStatus, KnowledgeProcessingJob
 from app.models.knowledge_source import KnowledgeSource, KnowledgeSourceItem, KnowledgeSourceSyncRun
 from app.models.manual import SystemManual
+from app.models.mcp import MCPOrgEnablement, MCPOutboundAudit, MCPServerConfig
 from app.models.notification import Notification
 from app.models.org_skill import OrgSkill, OrgSkillVersion
 from app.models.organization import Organization, user_organization
@@ -154,4 +155,7 @@ __all__ = [
     "GraphEntity",
     "GraphEntityMention",
     "GraphRelation",
+    "MCPServerConfig",
+    "MCPOrgEnablement",
+    "MCPOutboundAudit",
 ]

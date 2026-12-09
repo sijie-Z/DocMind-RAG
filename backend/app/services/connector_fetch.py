@@ -241,10 +241,10 @@ class _PinnedNetworkBackend(httpcore.AnyIOBackend):
 class _PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
     """httpx 传输层：用 ``_PinnedNetworkBackend`` 替换默认 DNS 解析连接。"""
 
-    def __init__(self, backend: _PinnedNetworkBackend) -> None:
+    def __init__(self, backend: _PinnedNetworkBackend, *, verify: bool = True) -> None:
         # trust_env=True 只用于让 httpx 构造尊重 SSL_CERT_FILE 等证书环境；
         # 下面会用直连 pool 替换掉可能由 HTTP_PROXY 产生的 proxy pool。
-        super().__init__(verify=True, trust_env=True)
+        super().__init__(verify=verify, trust_env=True)
         old_pool = self._pool
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=old_pool._ssl_context,
