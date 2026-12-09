@@ -4,13 +4,7 @@
   "zhLeafKeys": 3176,
   "locales": {
     "en": [],
-    "ja": [
-      "agentTasks.statePaused",
-      "agentTasks.stateRejected"
-    ],
-    "fr": [
-      "agentTasks.statePaused",
-      "agentTasks.stateRejected"
-    ]
+    "ja": [],
+    "fr": []
   }
 }

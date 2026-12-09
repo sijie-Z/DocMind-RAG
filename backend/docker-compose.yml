@@ -183,6 +183,8 @@ services:
       - "host.docker.internal:host-gateway"
     networks:
       - docmind-network
+    # 优雅停机宽限：必须大于 worker 的在飞宽限（默认 25s），留出释放租约/退出时间。
+    stop_grace_period: 45s
     restart: unless-stopped
 
   # MySQL 8 with UTF8MB4

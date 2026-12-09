@@ -74,6 +74,9 @@ def test_compose_agent_worker_service_is_complete():
     healthcheck = worker["healthcheck"]
     assert healthcheck["test"] == ["CMD", "python", "scripts/check_agent_worker_health.py"]
 
+    # Compose's stop grace must outlast the worker's in-flight grace (25s).
+    assert worker.get("stop_grace_period") == "45s"
+
     resources = worker["deploy"]["resources"]
     assert resources["limits"]["cpus"]
     assert resources["limits"]["memory"]
