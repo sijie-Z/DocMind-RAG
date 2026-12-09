@@ -1,48 +1,45 @@
 # MCP client（动态外部工具接入）
 
-> 配置驱动把外部 MCP server 的工具注册进 Agent 工具面（`mcp__<server>__<tool>`）。
-> 常驻会话 + 崩溃检测 + 惰性重连；服务器起不来只告警不阻塞启动。
-> 代码：`backend/app/agent/mcp/`（config / client / mapping / manager）。
+> 配置真源 = DB（迁移 070）；`/api/v1/mcp/servers` + 前端 `/mcp-servers` 做在线
+> 生命周期管理；旧 `backend/mcp_servers.json` 仅在 DB 为空时一次性导入。
+> 安全边界：SSRF/DNS rebinding、TLS、stdio allowlist、密钥加密/掩码、出站审计。
+> 代码：`backend/app/agent/mcp/`（config / client / mapping / manager / security / store）。
 
 ---
 
-## 1. 怎么接一个 server（3 步）
+## 1. 怎么接一个 server
 
-1. 在 `backend/mcp_servers.json` 的 `servers` 里加一条（或复制 `servers` 里现成示例）：
+**推荐：** 登录后进入「MCP 服务器」页（或直接调 `/api/v1/mcp/servers`）：
+
+- 平台管理员：可管理平台全局 server（`organization_id=NULL`）与任意组织；
+- 组织管理员：只能管理本组织 server，以及全局 server 的**本组织策略**
+  （启用/禁用 + 工具 allowlist，只能收窄）；
+- 普通成员：只读看到可用 server 与工具名。
+
+请求示例（HTTP streamable）：
 
 ```jsonc
+POST /api/v1/mcp/servers
 {
-  "servers": {
-    "weather": {
-      "transport": "stdio",              // stdio | http | sse
-      "command": "npx",                  // stdio：可执行文件（PATH 解析，Windows 下也支持 npx）
-      "args": ["-y", "mcp-server-weather"],
-      "env": { "API_KEY": "${WEATHER_KEY}" },   // ${VAR} 会做环境变量展开
-      "enabled": true,                   // 缺省 false：配置存在 ≠ 主动接入
-      "timeout": 30                      // 单次请求秒数，缺省 30
-    }
-  }
-}
-```
-
-2. 重启后端（lifespan 里 `mcp_manager.initialize()`）。启动日志出现
-   `MCP server 'weather' 已连接（stdio），注册工具 N 个` 即成功。
-
-3. Agent 即可调用 `mcp__weather__<工具名>`。不确定工具名时看启动日志或
-   `mcp_manager.get_status()`。
-
-HTTP（streamable HTTP，MCP 现代规范）：
-
-```jsonc
-"remote": {
-  "transport": "http",
+  "name": "weather",
+  "transport": "http",              // stdio | http | sse
   "url": "https://example.com/mcp",
-  "headers": { "Authorization": "Bearer ${TOKEN}" },
-  "enabled": true
+  "headers": { "Authorization": "Bearer ..." },  // 只写：响应仅返回 {字段名: "••••"}
+  "enabled": true,
+  "timeout": 30,
+  "rate_limit": 10
 }
 ```
 
-环境变量 `DOCMIND_MCP_SERVERS_CONFIG` 可覆盖配置文件路径；文件缺失 = MCP 不启用（零行为变化）。
+创建/更新成功后 Manager 会在线建连并原子交换工具注册（无需重启 API）。
+`POST /mcp/servers/{id}/test` 做一次有界连接 + 工具发现（错误脱敏）；
+`POST /mcp/servers/{id}/reload` 重建单个连接，冲突 409、失败保留旧注册。
+
+**旧 JSON 兼容：** `backend/mcp_servers.json` 不再删除；启动时仅当
+`mcp_server_configs` 一条记录都没有才一次性导入为平台全局配置
+（`MCP_LEGACY_JSON_IMPORT=true`，默认开）。DB 一旦有记录即为唯一真源。
+`${VAR}` 只解析 `MCP_ENV_EXPANSION_ALLOWLIST` 内的非敏感部署变量；敏感值必须
+写入加密 headers/env。
 
 ## 2. 传输覆盖度
 
@@ -62,7 +59,11 @@ HTTP（streamable HTTP，MCP 现代规范）：
 | 服务器返回 isError / JSON-RPC error | `api_error` 失败，附原文；**绝不伪装成功**（#301 诚实原则） |
 | 参数不符合工具 inputSchema | 本地 `validation_error` 直接拒绝，不发远端 |
 | tools/list_changed 通知 | 防抖后重拉列表，增量注册/摘除；刷新失败保留现状 |
-| 命名冲突（与其他 server 或既有工具撞名） | 首个注册者保留，后来者 warning 跳过 |
+| 命名冲突（与其他 server 或既有工具撞名） | 启动/刷新：首个注册者保留，后来者 warning 跳过；在线 reload：409，旧注册回滚保留 |
+| 首次连接失败 | 有界重试（`MCP_CONNECT_RETRIES`，指数退避）；仍失败则状态 `not_connected` + 脱敏 `last_error` |
+| 平台禁用后组织尝试启用 | 409 `platform_disabled`（组织只能收窄，不能扩大平台启用面） |
+| 目标命中私网/回环/元数据 | 创建/连接前拒绝（平台管理员可对全局 server 显式 `allow_private_network`，元数据仍拒绝） |
+| 出站调用 | 每次 `tools/call` 写 `mcp_outbound_audit`（server/tool/status/latency/error_code；不含参数/结果/密钥） |
 | 后端关闭 | `mcp_manager.shutdown()`：先摘动态工具再关连接（含子进程树） |
 
 ## 4. 实现要点（改代码前先读）
@@ -74,10 +75,24 @@ HTTP（streamable HTTP，MCP 现代规范）：
   -32001 → 超时；其余 code 是服务器真实响应（服务器活着）。
 - **stdio 编码**：`encoding_error_handler="replace"` 防止 server 用 GBK 等本地编码写 stdout
   时整个会话以“无响应超时”暴死（本机踩过：`UnicodeDecodeError` 打断读取流）。
-- **注册表侧**：工具名为 `mcp__<server>__<tool>`（非法字符归一为 `_`，>64 字符用 sha1 尾缀）；
-  tags=`["mcp","external","mcp:<server>"]`——主代理 `tool_tags=None` 可见，子代理
-  （search/analysis 白名单）不可见；默认**不**加入 `DEFAULT_DISABLED_TOOLS`（enabled=true
-  即主动暴露）；`tool_registry.unregister()` 为其生命周期服务。
+- **注册表侧**：全局 server 工具名为 `mcp__<server>__<tool>`；组织私有 server
+  为 `mcp__o<org>_<server>__<tool>`（避免跨租户撞名）。非法字符归一为 `_`，
+  >64 字符用 sha1 尾缀。tags=`["mcp","external","mcp:<server>"]`。
+  **动态工具默认 `risk_level="high"`**（仅 MCP 注解 `readOnlyHint=true` 降为
+  medium）——risky 审批模式必须覆盖外部工具；每工具 QPS（`rate_limit`）与
+  超时（`timeout`）由配置约束，结果按 `MCP_MAX_RESULT_CHARS` 截断。
+- **租户可见性**：组织私有工具经 `enabled_predicate` 绑定当前运行组织
+  （`app/agent/mcp/runtime.py` 的 ContextVar 由 `PERAgentLoop` 注入）；
+  全局 server 的组织策略（enabled/allowlist）在谓词里收窄。无组织上下文时
+  组织私有工具 fail closed（不注入 schema / 执行层同样拒绝）。
+- **密钥**：headers/env 用既有 `encrypt_secret`（Fernet，复用
+  `WEBHOOK_ENCRYPTION_KEY`）加密落库；API 只返回字段名 + 固定掩码；日志、
+  审计、错误文本统一经 `security.sanitize_text` 脱敏。缺少密钥时创建/更新
+  返回 503 `MCP_KEY_MISSING`，绝不落明文。
+- **SSRF/传输**：DNS 全解析后逐地址校验，连接固定到已校验 IP（httpcore2
+  pinned backend，HTTPS SNI/证书校验仍用原 hostname）；不跟随重定向；
+  TLS 默认 verify；http 仅 `MCP_ALLOW_HTTP` 开发开关；stdio 仅平台管理员 +
+  `MCP_STDIO_COMMAND_ALLOWLIST`（默认空 = 全拒），命令不走 shell。
 - **老 `mcp_call` 工具**（tools/mcp_bridge.py）保持原样（默认禁用、硬编码 2 server），
   属历史通道；新接入一律走本模块。
 
@@ -90,9 +105,19 @@ HTTP（streamable HTTP，MCP 现代规范）：
 
 全部不依赖网络与真实 server。假 server 支持 `--silent`（初始化不响应）等故障注入。
 
-## 6. 已知边界
+## 6. 已知边界（多 worker 必读）
 
-- HTTP 的 server→client GET 流未消费（只走请求-响应 + SSE 响应流）；sampling / elicitation /
-  roots 能力未声明（server 不会向我们发起这些请求；万一发起，一律回 method-not-found）。
-- 暂未做 API/前端的管理面（服务器状态目前看日志或代码侧 `get_status()`）。
-- 每个后端进程各自拉起一份 server 子进程（多 worker 部署 = 多份；未做中心化复用）。
+- **多 worker 各自一份运行态**：每个 API/worker 进程独立建连并持有自己的
+  ToolRegistry 视图。管理 API 的写入只对处理该请求的进程立即生效；其它副本
+  要到各自重启或收到 reload 才更新。当前不做配置版本广播/跨进程 pubsub。
+  多副本部署请把 MCP 管理收敛到单副本、或在变更后对每个副本调用
+  `POST /mcp/servers/{id}/reload`；同一 server 在每个进程各拉起一份连接（含
+  stdio 子进程），资源按进程数线性增长。
+- HTTP 的 server→client GET 流未消费（只走请求-响应 + SSE 响应流）；sampling /
+  elicitation / roots 能力未声明。
+- 不支持 OAuth 动态注册/刷新；不支持自定义 CA（`ca_cert` 显式 422）。
+- 审计保留期由 `MCP_AUDIT_RETENTION_DAYS` 配置，但本批未接入自动清理任务；
+  表已建 `(organization_id, created_at)` / `(created_at)` 索引供后续有界清理。
+- 组织私有 server 的连接/工具在每个进程都注册（谓词按 ContextVar 隔离）；
+  单组织 server 数受 `MCP_MAX_SERVERS` 约束，单 server 工具数受
+  `MCP_MAX_TOOLS_PER_SERVER` 约束。
