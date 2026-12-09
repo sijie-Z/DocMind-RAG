@@ -2063,6 +2063,8 @@ export default {
     stateCancelled: '已取消',
     stateRunning: '进行中',
     stateWaitingApproval: '待审批',
+    stateRejected: '已拒绝',
+    statePaused: '已暂停',
     statePending: '排队中'
   },
   agentRuns: {

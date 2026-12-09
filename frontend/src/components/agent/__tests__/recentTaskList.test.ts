@@ -72,6 +72,19 @@ describe('RecentTaskList · 任务记录', () => {
     w.unmount()
   })
 
+  it('批次 53：waiting_plan_approval / rejected / paused 有可读状态标签', () => {
+    const w = mountC([
+      task({ task_id: 't-wp', state: 'waiting_plan_approval' }),
+      task({ task_id: 't-rej', state: 'rejected' }),
+      task({ task_id: 't-paused', state: 'paused' }),
+    ])
+    const rows = w.findAll('.task-row')
+    expect(rows[0].text()).toContain('待审批')
+    expect(rows[1].text()).toContain('已拒绝')
+    expect(rows[2].text()).toContain('已暂停')
+    w.unmount()
+  })
+
   it('空列表 / 加载中：诚实状态文案', () => {
     const empty = mountC([])
     expect(empty.text()).toContain('暂无任务记录')

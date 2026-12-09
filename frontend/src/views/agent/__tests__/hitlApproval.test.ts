@@ -131,6 +131,7 @@ describe('AgentView · HITL 接线', () => {
       tool_args: { code: 'print(2)' },
       risk_level: 'high',
       reason: '高风险工具执行前需人工审批',
+      args_hash: 'hash-xyz',
     })
 
     const wrapper = await mountView(pinia)
@@ -144,7 +145,12 @@ describe('AgentView · HITL 接线', () => {
     expect(apiMocks.decideApproval).toHaveBeenCalledTimes(1)
     const [calledTask, calledInput] = apiMocks.decideApproval.mock.calls[0]
     expect(calledTask).toBe('task-2')
-    expect(calledInput).toMatchObject({ decision: 'approve', modified_instruction: '只读查询' })
+    expect(calledInput).toMatchObject({
+      decision: 'approve',
+      // 批次 53 动作绑定：待审批参数指纹随决策回传
+      approval_id: 'hash-xyz',
+      modified_instruction: '只读查询',
+    })
     wrapper.unmount()
   })
 

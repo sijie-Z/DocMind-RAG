@@ -117,6 +117,24 @@ describe('agentApi.decidePlanApproval（真实 api 链，只 mock fetch）', () 
     expect(outcome.streamed).toBe(true)
   })
 
+  it('批次 53：plan_id 随计划审批请求体上送（动作绑定）；缺省时省略', async () => {
+    fetchMock.mockResolvedValue(
+      stubResponse(sseBody([{ type: 'done', content: '' }]), 'text/event-stream'),
+    )
+    await agentApi.decidePlanApproval(
+      't-bound',
+      { decision: 'approve', plan_id: 'plan-9' },
+      () => {},
+    )
+    const [, init] = fetchMock.mock.calls[0]
+    expect(JSON.parse(init.body)).toEqual({ decision: 'approve', plan_id: 'plan-9' })
+
+    // 未携带 plan_id：请求体保持旧形状（undefined 被 JSON.stringify 省略）
+    await agentApi.decidePlanApproval('t-legacy', { decision: 'approve' }, () => {})
+    const [, legacyInit] = fetchMock.mock.calls[1]
+    expect(JSON.parse(legacyInit.body)).toEqual({ decision: 'approve' })
+  })
+
   it('reject#2：JSON 终态 rejected —— streamed=false 且字段解包（无流可续）', async () => {
     fetchMock.mockResolvedValue(
       stubResponse(
@@ -164,5 +182,53 @@ describe('agentApi.decidePlanApproval（真实 api 链，只 mock fetch）', () 
     expect(err).toBeInstanceOf(Error)
     expect(err.status).toBe(422)
     expect(String(err.detail)).toContain('description')
+  })
+})
+
+describe('agentApi.decideApproval（真实 api 链，只 mock fetch）', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('批次 53：approval_id（参数指纹）随审批请求体上送，续跑流照常消费', async () => {
+    fetchMock.mockResolvedValue(
+      stubResponse(
+        sseBody([{ type: 'done', content: '', task_state: 'waiting_approval' }]),
+        'text/event-stream',
+      ),
+    )
+    const events: any[] = []
+    const stream = await agentApi.decideApproval(
+      't-bound',
+      { decision: 'approve', approval_id: 'hash-abc' },
+      (e) => events.push(e),
+    )
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(String(url)).toMatch(/\/agent\/tasks\/t-bound\/approval$/)
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(init.body)).toEqual({ decision: 'approve', approval_id: 'hash-abc' })
+    expect(events.map((e) => e.type)).toEqual(['done'])
+    expect(typeof stream.abort).toBe('function')
+  })
+
+  it('未携带 approval_id：请求体保持旧形状（undefined 被 JSON.stringify 省略）', async () => {
+    fetchMock.mockResolvedValue(
+      stubResponse(sseBody([{ type: 'done', content: '' }]), 'text/event-stream'),
+    )
+    await agentApi.decideApproval(
+      't-legacy',
+      { decision: 'deny', note: '不要执行' },
+      () => {},
+    )
+    const [, init] = fetchMock.mock.calls[0]
+    expect(JSON.parse(init.body)).toEqual({ decision: 'deny', note: '不要执行' })
   })
 })

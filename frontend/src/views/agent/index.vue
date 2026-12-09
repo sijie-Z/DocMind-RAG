@@ -1359,10 +1359,18 @@ async function handleApprovalDecide(payload: {
   const taskId = agentStore.taskId
   if (!taskId || approvalBusy.value) return
   const runEpoch = agentStore.identityEpoch
+  // 批次 53 动作绑定：待审批参数指纹必须在乐观清卡前捕获（应答随 approval_id 回传）。
+  const approvalId = agentStore.pendingApproval?.args_hash
   approvalBusy.value = true
   const controller = new AbortController()
   currentChatController = controller
-  agentStore.setTaskState('running')
+  // 队列模式：审批受理即由 worker 接管执行——乐观切 running（仅限等待态）。
+  if (
+    agentStore.taskState === 'waiting_approval' ||
+    agentStore.taskState === 'waiting_plan_approval'
+  ) {
+    agentStore.setTaskState('running')
+  }
   agentStore.setLoading(true)
   // 乐观清除卡片：续跑若再次暂停，approval_required 事件会重建；失败则由刷新恢复。
   agentStore.setPendingApproval(null)
@@ -1371,6 +1379,7 @@ async function handleApprovalDecide(payload: {
       taskId,
       {
         decision: payload.decision,
+        approval_id: approvalId || undefined,
         modified_instruction: payload.modifiedInstruction,
         note: payload.note,
       },
@@ -1447,10 +1456,18 @@ async function handlePlanApprovalDecide(payload: {
   const taskId = agentStore.taskId
   if (!taskId || planApprovalBusy.value) return
   const runEpoch = agentStore.identityEpoch
+  // 批次 53 动作绑定：待审批计划 id 必须在乐观清卡前捕获（应答随 plan_id 回传）。
+  const planId = agentStore.pendingPlanApproval?.plan_id
   planApprovalBusy.value = true
   const controller = new AbortController()
   currentChatController = controller
-  agentStore.setTaskState('running')
+  // 队列模式：审批受理即由 worker 接管执行——乐观切 running（仅限等待态）。
+  if (
+    agentStore.taskState === 'waiting_approval' ||
+    agentStore.taskState === 'waiting_plan_approval'
+  ) {
+    agentStore.setTaskState('running')
+  }
   agentStore.setLoading(true)
   // 乐观清卡：续跑若再次暂停（reject#1 重规划后 / 下一版计划），
   // plan_approval_required 事件会重建；失败则由刷新恢复。
@@ -1460,6 +1477,7 @@ async function handlePlanApprovalDecide(payload: {
       taskId,
       {
         decision: payload.decision,
+        plan_id: planId || undefined,
         edited_steps: payload.edited_steps,
         note: payload.note,
       },
