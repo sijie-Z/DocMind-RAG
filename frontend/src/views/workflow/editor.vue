@@ -268,6 +268,61 @@
             <template #icon><n-icon><SaveOutline /></n-icon></template>
             保存
           </n-button>
+          <n-tooltip v-if="workflowStore.currentVersionNumber" trigger="hover">
+            <template #trigger>
+              <div class="flex items-center gap-1">
+                <n-tag
+                  size="small"
+                  :bordered="false"
+                  data-testid="workflow-current-version"
+                >
+                  {{ t('workflow.editor.version', { version: workflowStore.currentVersionNumber }) }}
+                </n-tag>
+                <n-tag
+                  v-if="workflowStore.publishedVersionNumber"
+                  size="small"
+                  :bordered="false"
+                  type="success"
+                  data-testid="workflow-published-version"
+                >
+                  {{
+                    t('workflow.editor.publishedVersion', {
+                      version: workflowStore.publishedVersionNumber,
+                    })
+                  }}
+                </n-tag>
+                <n-tag
+                  v-else
+                  size="small"
+                  :bordered="false"
+                  data-testid="workflow-unpublished"
+                >
+                  {{ t('workflow.versions.neverPublished') }}
+                </n-tag>
+              </div>
+            </template>
+            {{ t('workflow.editor.versionHint') }}
+          </n-tooltip>
+          <n-button
+            quaternary
+            data-testid="workflow-version-history"
+            :disabled="!workflowStore.currentWorkflowId"
+            @click="openVersionHistory"
+          >
+            <template #icon><n-icon><TimeOutline /></n-icon></template>
+            {{ t('workflow.editor.versionHistory') }}
+          </n-button>
+          <n-button
+            v-if="canManageVersions"
+            type="primary"
+            secondary
+            data-testid="workflow-publish-current"
+            :disabled="publishCurrentDisabled"
+            @click="confirmPublishCurrent"
+          >
+            <template #icon><n-icon><RocketOutline /></n-icon></template>
+            {{ t('workflow.editor.publishCurrent') }}
+          </n-button>
           <n-button quaternary @click="handleCreateNew">
             <template #icon><n-icon><AddOutline /></n-icon></template>
             新建
@@ -909,12 +964,39 @@
         </div>
       </template>
     </n-modal>
+
+    <!-- 版本历史 / 发布 / 回滚（批次五十一） -->
+    <VersionHistoryModal
+      v-model:show="showVersionHistory"
+      :versions="versions"
+      :total="versionsTotal"
+      :loading="versionHistoryLoading"
+      :loading-more="versionsLoadingMore"
+      :error="versionHistoryError"
+      :current-version-number="workflowStore.currentVersionNumber"
+      :published-version-number="workflowStore.publishedVersionNumber"
+      :can-manage="canManageVersions"
+      :action-loading-version="versionActionLoading"
+      @refresh="loadVersions"
+      @load-more="loadMoreVersions"
+      @publish="confirmPublish"
+      @rollback="confirmRollback"
+      @diff="openVersionDiff"
+    />
+    <VersionDiffModal
+      v-model:show="showVersionDiff"
+      :diff="versionDiff"
+      :loading="versionDiffLoading"
+      :error="versionDiffError"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
 import { useWorkflowEditor } from './composables/useWorkflowEditor'
 import PageBreadcrumb from '@/components/common/PageBreadcrumb.vue'
+import VersionHistoryModal from './components/VersionHistoryModal.vue'
+import VersionDiffModal from './components/VersionDiffModal.vue'
 // 画布根组件（4 个）——必须在本文件 import 注册：
 // 此前 VueFlow/Background/Controls/MiniMap 只存在于 useWorkflowEditor.ts 的
 // 死引用里（未 return、editor.vue 解构不到），模板解析失败 → 整块画布渲染为
@@ -931,7 +1013,7 @@ import {
   HardwareChipOutline, ChatbubbleEllipsesOutline, SearchOutline, VolumeHighOutline,
   EnterOutline, ExitOutline, GitBranchOutline, CompassOutline, ServerOutline,
   CodeSlashOutline, GlobeOutline, SyncOutline, RocketOutline, FlashOutline,
-  FolderOpenOutline, AddOutline, CloseOutline, OptionsOutline
+  FolderOpenOutline, AddOutline, CloseOutline, OptionsOutline, TimeOutline
 } from '@vicons/ionicons5'
 // VueFlow 自定义节点组件（9 个）——必须在本文件 import 注册：
 // 此前这 9 个组件只以「未使用 import」的形态躺在 useWorkflowEditor.ts 里，
@@ -992,6 +1074,27 @@ const {
   saveStatusText,
   saveRetryText,
   saveStatusHint,
+  showVersionHistory,
+  versionHistoryLoading,
+  versionHistoryError,
+  versions,
+  versionsTotal,
+  versionsLoadingMore,
+  versionActionLoading,
+  showVersionDiff,
+  versionDiffLoading,
+  versionDiffError,
+  versionDiff,
+  canManageVersions,
+  publishCurrentDisabled,
+  loadVersions,
+  loadMoreVersions,
+  openVersionHistory,
+  publishVersion,
+  confirmPublish,
+  confirmPublishCurrent,
+  confirmRollback,
+  openVersionDiff,
   isNarrow,
   propertyPanelOpen,
   togglePropertyPanel,

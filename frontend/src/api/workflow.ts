@@ -53,6 +53,78 @@ export interface Workflow {
   is_active: boolean
   created_at: string
   updated_at: string
+  // 批次五十一：版本指针（创建/保存/详情响应返回）
+  current_version_id?: number | null
+  current_version_number?: number | null
+  published_version_id?: number | null
+  published_version_number?: number | null
+}
+
+export interface WorkflowVersionSummary {
+  id: number
+  workflow_id: number
+  version_number: number
+  name: string
+  description?: string | null
+  created_by?: number | null
+  created_at: string
+  published_at?: string | null
+  is_current: boolean
+  is_published: boolean
+}
+
+export interface WorkflowVersionDetail extends WorkflowVersionSummary {
+  flow_data?: WorkflowConfig | null
+}
+
+export interface WorkflowDiffNode {
+  id: string
+  type?: string | null
+  fields?: string[]
+  data_keys?: string[]
+}
+
+export interface WorkflowDiffEdge {
+  id: string
+  source?: string | null
+  target?: string | null
+  fields?: string[]
+}
+
+export interface WorkflowDiffConfigChange {
+  field: string
+  before: unknown
+  after: unknown
+}
+
+export interface WorkflowVersionDiff {
+  from: WorkflowVersionSummary
+  to: WorkflowVersionSummary
+  name_changed: boolean
+  description_changed: boolean
+  nodes: {
+    added: WorkflowDiffNode[]
+    removed: WorkflowDiffNode[]
+    modified: WorkflowDiffNode[]
+  }
+  edges: {
+    added: WorkflowDiffEdge[]
+    removed: WorkflowDiffEdge[]
+    modified: WorkflowDiffEdge[]
+  }
+  config: {
+    changed: WorkflowDiffConfigChange[]
+  }
+  summary: {
+    nodes_added: number
+    nodes_removed: number
+    nodes_modified: number
+    edges_added: number
+    edges_removed: number
+    edges_modified: number
+    config_changed: number
+  }
+  truncated: boolean
 }
 
 export interface NodeDefinition {
@@ -86,6 +158,9 @@ export interface NodeResultItem {
 export interface ExecutionSummary {
   id: number
   workflow_id: number
+  // 批次五十一：执行绑定版本；迁移前历史执行为 null（前端显示「未知版本」）。
+  workflow_version_id?: number | null
+  version_number?: number | null
   status: string
   error_message?: string | null
   started_at?: string | null
@@ -297,4 +372,53 @@ export const getExecutions = async (params: {
   limit?: number
 } = {}) => {
   return request.get('/workflows/executions', { params })
+}
+
+// ── 版本（批次五十一）──────────────────────────────────────────────────
+
+/** 版本历史（只读；按 version_number 倒序分页，项不含 flow_data）。 */
+export const getWorkflowVersions = async (
+  workflowId: number,
+  params: { skip?: number; limit?: number } = {},
+  options?: SilentRequestOptions,
+) => {
+  return request.get(`/workflows/${workflowId}/versions`, {
+    params,
+    ...(options?.silent ? SILENT_HEADERS : {}),
+  })
+}
+
+/** 版本详情（含不可变 flow_data 快照）。 */
+export const getWorkflowVersion = async (
+  workflowId: number,
+  versionNumber: number,
+  options?: SilentRequestOptions,
+) => {
+  return request.get(
+    `/workflows/${workflowId}/versions/${versionNumber}`,
+    options?.silent ? SILENT_HEADERS : undefined,
+  )
+}
+
+/** 结构化 diff（节点/边增删改；响应大小由后端有界裁剪）。 */
+export const diffWorkflowVersions = async (
+  workflowId: number,
+  fromVersion: number,
+  toVersion: number,
+  options?: SilentRequestOptions,
+) => {
+  return request.get(`/workflows/${workflowId}/versions/diff`, {
+    params: { from: fromVersion, to: toVersion },
+    ...(options?.silent ? SILENT_HEADERS : {}),
+  })
+}
+
+/** 显式发布指定版本（组织管理员 / organization:update）。 */
+export const publishWorkflowVersion = async (workflowId: number, versionNumber: number) => {
+  return request.post(`/workflows/${workflowId}/publish`, { version_number: versionNumber })
+}
+
+/** 回滚到指定版本：后端复制旧快照为新版本（历史不改写）。 */
+export const rollbackWorkflow = async (workflowId: number, versionNumber: number) => {
+  return request.post(`/workflows/${workflowId}/rollback`, { version_number: versionNumber })
 }
