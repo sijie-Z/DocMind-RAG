@@ -4,14 +4,25 @@ Uses a proxy object for `es_client` so that module-level imports
 always resolve to the live client after `init_elasticsearch()`.
 """
 
+import asyncio
+import json
 import logging
 
 from elasticsearch import AsyncElasticsearch, NotFoundError
-from elasticsearch.helpers import async_bulk
 
 from app.core.config import resolve_embedding_model, settings
+from app.core.log_safety import log_safe
 
 logger = logging.getLogger(__name__)
+
+
+class BulkIndexTerminalError(RuntimeError):
+    """bulk 写入出现**不可重试**的逐项失败（mapping 冲突、非法字段等）。
+
+    与瞬时错误（429/503/超时）区分：瞬时错误在 ``ES_BULK_MAX_RETRIES`` 内
+    逐项重试；本异常一旦抛出即终局失败，调用方（doc_processor）会走
+    INDEX_WRITE_FAILED，绝不把部分写入的文档标成 INDEXED。
+    """
 
 
 class IndexConfigError(Exception):
@@ -424,13 +435,265 @@ async def recreate_knowledge_index(*, confirm: bool = False) -> bool:
 # ---------------------------------------------------------------------------
 # Elasticsearch helper utilities
 # ---------------------------------------------------------------------------
+
+# bulk 逐项失败中可重试的 HTTP 状态与 ES 错误类型（瞬时过载/可用性问题）。
+_BULK_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+_BULK_RETRYABLE_ERROR_TYPES = frozenset(
+    {
+        "es_rejected_execution_exception",
+        "circuit_breaking_exception",
+        "unavailable_shards_exception",
+        "cluster_block_exception",
+        "node_not_connected_exception",
+        "node_disconnected_exception",
+        "process_cluster_event_timeout_exception",
+    }
+)
+
+
+def _bulk_action_bytes(action: dict) -> int:
+    """单条 action 的近似序列化字节数（用于 max_bytes 切批）。"""
+    return len(json.dumps(action, ensure_ascii=False, default=str).encode("utf-8"))
+
+
+def _expand_bulk_actions(actions: list) -> list:
+    """把 helpers 风格的 action dict 展开为 ``client.bulk`` 需要的 NDJSON 行。
+
+    ``client.bulk(operations=[...])`` 的每个元素就是**一行** NDJSON：
+    索引/创建/更新的动作必须写成 ``{"index": {meta...}}`` 后才跟源文档行；
+    旧的 ``{"_index", "_id", "_source"}`` 扁平 dict 会被序列化成一行 metadata
+    再跟一行 source，ES 会以 malformed action 400 拒绝。这里显式展开，
+    同时保留 ``_op_type``（delete 无 source 行）。
+    """
+    lines: list = []
+    for action in actions:
+        if not isinstance(action, dict):
+            raise BulkIndexTerminalError(f"bulk action 必须是 dict，实际 {type(action).__name__}")
+        op_type = str(action.get("_op_type") or "index")
+        meta = {k: v for k, v in action.items() if k not in ("_source", "_op_type")}
+        lines.append({op_type: meta})
+        source = action.get("_source")
+        if op_type in {"index", "create", "update"}:
+            if source is None:
+                raise BulkIndexTerminalError(
+                    f"bulk {op_type} action 缺少 _source（id={log_safe(action.get('_id'))}）"
+                )
+            lines.append(source)
+    return lines
+
+
+def split_bulk_actions(actions: list, *, chunk_size: int, max_bytes: int) -> list[list]:
+    """按 action 数量与近似字节数切批（两个边界谁先到谁切）。
+
+    单条 action 自身超过 ``max_bytes`` 时单独成批——宁可一个超限请求，也不
+    丢数据或死循环。返回的批次按输入顺序，保序。
+    """
+    batches: list[list] = []
+    current: list = []
+    current_bytes = 0
+    for action in actions:
+        action_bytes = _bulk_action_bytes(action)
+        if current and (len(current) >= chunk_size or current_bytes + action_bytes > max_bytes):
+            batches.append(current)
+            current = []
+            current_bytes = 0
+        current.append(action)
+        current_bytes += action_bytes
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _is_retryable_bulk_request_error(exc: BaseException) -> bool:
+    """整个 bulk 请求失败时，是否属于可重试的瞬时错误。
+
+    逐项失败走 ``_bulk_item_outcome``；这里覆盖请求级失败：HTTP 429/502/503/504
+    与连接/超时类 TransportError 可重试；mapping/参数错误（400 等）立即终局。
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and status in _BULK_RETRYABLE_STATUSES:
+        return True
+    name = type(exc).__name__.lower()
+    return any(token in name for token in ("connection", "timeout", "transport"))
+
+
+def _bulk_item_outcome(item) -> tuple[str, int, str, str | None]:
+    """解析 bulk 响应中的单条 item → (kind, status, error_type, id)。
+
+    kind ∈ {"ok", "retryable", "terminal"}。响应形状异常（非单键 dict）按
+    terminal 处理——写路径不允许“看起来成功”的未知响应。
+    """
+    if not isinstance(item, dict) or len(item) != 1:
+        return "terminal", 0, "malformed_bulk_item", None
+    op_name, payload = next(iter(item.items()))
+    if not isinstance(payload, dict):
+        return "terminal", 0, "malformed_bulk_item", None
+    status = payload.get("status", 0)
+    try:
+        status = int(status)
+    except (TypeError, ValueError):
+        return "terminal", 0, "malformed_bulk_status", None
+    doc_id = payload.get("_id")
+    error = payload.get("error")
+    error_type = ""
+    if isinstance(error, dict):
+        error_type = str(error.get("type") or "")
+    elif error is not None:
+        error_type = "unknown_error"
+    if 200 <= status < 300 and not error:
+        return "ok", status, "", doc_id
+    if status in _BULK_RETRYABLE_STATUSES or error_type in _BULK_RETRYABLE_ERROR_TYPES:
+        return "retryable", status, error_type or f"http_{status}", doc_id
+    # 未知操作类型 / 缺失状态也走终局失败，避免静默吞掉。
+    if op_name not in {"index", "create", "update", "delete"}:
+        return "terminal", status, f"unexpected_op_{op_name}", doc_id
+    if status == 0 and not error_type:
+        return "terminal", status, "missing_bulk_status", doc_id
+    return "terminal", status, error_type or f"http_{status}", doc_id
+
+
+async def bulk_index_with_item_retry(
+    client,
+    actions: list,
+    *,
+    chunk_size: int | None = None,
+    max_bytes: int | None = None,
+    max_retries: int | None = None,
+    sleep=None,
+) -> dict:
+    """有界 bulk 写入：数量/字节切批 + 逐项重试 + 终局失败快速抛出。
+
+    - **幂等**：重试复用同一批 action（含原 ``_id``），ES 的 index 操作按
+      ``_id`` 覆盖，重复请求不会产生重复文档；
+    - **有界重试**：仅对 429/5xx 与 ES 过载类错误按指数退避重试
+      ``ES_BULK_MAX_RETRIES`` 轮；最后一次仍失败则抛错，调用方不得标记成功；
+    - **终局失败**：mapping 冲突、非法字段等不可重试错误立即抛
+      :class:`BulkIndexTerminalError`，附带（截断的）失败 id/状态/类型。
+    """
+    if not actions:
+        return {"indexed": 0, "batches": 0, "retried": 0}
+
+    chunk_size = int(settings.ES_BULK_CHUNK_SIZE if chunk_size is None else chunk_size)
+    max_bytes = int(settings.ES_BULK_MAX_BYTES if max_bytes is None else max_bytes)
+    max_retries = int(settings.ES_BULK_MAX_RETRIES if max_retries is None else max_retries)
+    backoff = float(settings.ES_BULK_RETRY_BACKOFF_SECONDS)
+    sleep_fn = sleep or asyncio.sleep
+
+    batches = split_bulk_actions(
+        actions, chunk_size=max(1, chunk_size), max_bytes=max(1, max_bytes)
+    )
+    indexed = 0
+    retried = 0
+
+    for batch in batches:
+        pending = batch
+        attempt = 0
+        while pending:
+            # NDJSON：每个 action 展开为 metadata 行（+ source 行），顺序与
+            # 响应 items 一一对应。
+            operations = _expand_bulk_actions(pending)
+            try:
+                response = await client.bulk(operations=operations, refresh=False)
+            except Exception as exc:
+                if _is_retryable_bulk_request_error(exc) and attempt < max_retries:
+                    attempt += 1
+                    sleep_s = min(30.0, backoff * (2 ** (attempt - 1)))
+                    logger.warning(
+                        "[ES_BULK] request retry %d/%d (%s), sleep=%.2fs",
+                        attempt,
+                        max_retries,
+                        type(exc).__name__,
+                        sleep_s,
+                    )
+                    if sleep_s > 0:
+                        await sleep_fn(sleep_s)
+                    continue
+                raise
+            if not response:
+                raise BulkIndexTerminalError(f"bulk 响应为空（batch size={len(pending)}）")
+            if not response.get("errors"):
+                # 无错误：整个批次成功（响应可能不带 items 的轻量实现也在此收口）。
+                indexed += len(pending)
+                break
+
+            items = response.get("items")
+            if not isinstance(items, list) or len(items) != len(pending):
+                raise BulkIndexTerminalError(
+                    "bulk 响应 items 缺失或条数不匹配："
+                    f"items={0 if not isinstance(items, list) else len(items)}, "
+                    f"sent={len(pending)}"
+                )
+
+            retry_actions: list = []
+            terminal: list[tuple[str | None, int, str]] = []
+            for action, item in zip(pending, items, strict=True):
+                kind, status, error_type, doc_id = _bulk_item_outcome(item)
+                if kind == "ok":
+                    indexed += 1
+                elif kind == "retryable":
+                    retry_actions.append(action)
+                else:
+                    terminal.append((doc_id or action.get("_id"), status, error_type))
+
+            if terminal:
+                # 日志安全：id 来自写入 action（可含上层文档标识），经 log_safe
+                # 转义控制字符并限长，避免伪造日志行（CodeQL py/log-injection）。
+                preview = [
+                    (log_safe(doc_id), status, error_type)
+                    for doc_id, status, error_type in terminal[:5]
+                ]
+                raise BulkIndexTerminalError(
+                    f"bulk 写入存在 {len(terminal)} 条不可重试失败（示例 id/status/type={preview}）"
+                )
+            if not retry_actions:
+                # items 全为 ok（理论上 errors 应为 false）；避免死循环。
+                break
+            attempt += 1
+            if attempt > max_retries:
+                raise BulkIndexTerminalError(
+                    f"bulk 写入重试 {max_retries} 轮后仍有 {len(retry_actions)} 条失败"
+                    f"（示例 id={[log_safe(a.get('_id')) for a in retry_actions[:5]]}）"
+                )
+            retried += len(retry_actions)
+            sleep_s = min(30.0, backoff * (2 ** (attempt - 1)))
+            logger.warning(
+                "[ES_BULK] retry %d/%d for %d item(s), sleep=%.2fs",
+                attempt,
+                max_retries,
+                len(retry_actions),
+                sleep_s,
+            )
+            if sleep_s > 0:
+                await sleep_fn(sleep_s)
+            pending = retry_actions
+
+    if indexed != len(actions):
+        raise BulkIndexTerminalError(
+            f"bulk 写入计数不一致：indexed={indexed}, expected={len(actions)}"
+        )
+    return {"indexed": indexed, "batches": len(batches), "retried": retried}
+
+
 class ElasticsearchTools:
     """Static convenience wrappers around common ES operations."""
 
     @staticmethod
-    async def bulk_index_documents(actions: list):
+    async def bulk_index_documents(actions: list, **kwargs):
+        """批量写入（批次五十二：数量/字节有界 + 逐项重试 + 终局失败）。
+
+        返回 ``{"indexed", "batches", "retried"}`` 统计；调用方（doc_processor）
+        在写入后仍必须回读校验——本函数成功只代表“每条都收到 2xx”，不代表
+        刷新后一定可检索。
+        """
         client = await get_elasticsearch()
-        await async_bulk(client, actions)
+        stats = await bulk_index_with_item_retry(client, actions, **kwargs)
+        logger.info(
+            "bulk index ok: indexed=%s batches=%s retried=%s",
+            stats["indexed"],
+            stats["batches"],
+            stats["retried"],
+        )
+        return stats
 
     @staticmethod
     async def index_document(doc_id: str, document: dict):

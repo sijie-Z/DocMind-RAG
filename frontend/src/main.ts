@@ -2,8 +2,6 @@ import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import 'virtual:uno.css'
 
-import naive from 'naive-ui'
-
 import App from './App.vue'
 import router from './router'
 import { setRouter } from './utils/request'
@@ -24,7 +22,6 @@ async function bootstrap() {
   app.use(pinia)
   app.use(router)
   app.use(i18n)
-  app.use(naive)
   app.mount('#app')
 }
 

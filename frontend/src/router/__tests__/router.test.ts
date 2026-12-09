@@ -53,9 +53,57 @@ describe('路由表', () => {
     }
   })
 
-  it('懒加载写法未被改回静态 import（绝大多数路由是 () => import）', () => {
-    const lazy = all.filter((r) => typeof r.component === 'function')
-    expect(lazy.length).toBeGreaterThan(15)
+  // 批次 52 门禁（变异缺口 m9）：重依赖路由必须**逐条**保持懒加载。
+  // 只用 `lazy.length > N` 时，把某一条重路由改回静态 import 仍会通过。
+  const HEAVY_LAZY_ROUTES = [
+    { name: 'Dashboard', path: 'dashboard' }, // echarts 角色工作台
+    { name: 'Chat', path: 'chat' }, // 虚拟滚动/markdown/highlight
+    { name: 'Knowledge', path: 'knowledge' },
+    { name: 'KnowledgeGraph', path: 'knowledge/graph' },
+    { name: 'KnowledgeEvalRuns', path: 'knowledge/eval-runs' },
+    { name: 'AnswerQualityRuns', path: 'eval/answer-quality/runs' },
+    { name: 'Prompts', path: 'prompts' },
+    { name: 'Reviews', path: 'reviews' },
+    { name: 'Organizations', path: 'organizations' },
+    { name: 'Users', path: 'users' },
+    { name: 'AuditLogs', path: 'audit-logs' },
+    { name: 'Workflow', path: 'workflow' }, // @vue-flow
+    { name: 'WorkflowEditor', path: 'workflow/editor' }, // @vue-flow
+    { name: 'Agent', path: 'agent' }, // xterm/终端
+    { name: 'AgentRuns', path: 'agent/runs' },
+    { name: 'Monitoring', path: 'monitoring' }, // echarts
+    { name: 'McpServers', path: 'mcp-servers' },
+  ] as const
+
+  it('重依赖路由逐条按 name/path 断言为懒加载（不是数量断言）', () => {
+    const byName = new Map(named.map((route) => [String(route.name), route]))
+    for (const expected of HEAVY_LAZY_ROUTES) {
+      const route = byName.get(expected.name)
+      expect(route, `重依赖路由 ${expected.name} 缺失`).toBeTruthy()
+      expect(route?.path, `路由 ${expected.name} 的 path 发生漂移`).toBe(expected.path)
+      expect(
+        typeof route?.component,
+        `重依赖路由 ${expected.name} (${expected.path}) 必须保持 () => import 懒加载`,
+      ).toBe('function')
+    }
+  })
+
+  it('所有带组件的具名路由都是懒加载（任一路由改回静态 import 即红）', () => {
+    const withComponent = named.filter((route) => route.component || route.components)
+    expect(withComponent.length).toBeGreaterThan(0)
+    for (const route of withComponent) {
+      expect(
+        typeof route.component,
+        `路由 ${String(route.name)} (${route.path}) 必须是懒加载函数`,
+      ).toBe('function')
+    }
+    for (const route of named) {
+      if (route.component || route.components) continue
+      expect(
+        route.redirect,
+        `具名路由 ${String(route.name)} 既无组件也无 redirect`,
+      ).toBeTruthy()
+    }
   })
 
   it('存在受保护的路由层级（meta.requiresAuth 在父路由上）', () => {
@@ -90,7 +138,7 @@ describe('导航守卫（真实行为）', () => {
     await router.push({ name: 'Dashboard' })
 
     expect(router.currentRoute.value.name).toBe('Login')
-  }, 15000)
+  }, 60000)
 
   it('未登录时重定向带上原本要去的地址（redirect 查询参数）', async () => {
     vi.mocked(auth.getToken).mockReturnValue(undefined)

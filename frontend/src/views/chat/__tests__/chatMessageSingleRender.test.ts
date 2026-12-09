@@ -62,12 +62,12 @@ function mountChat(messages: ChatMessage[], isLoading = false) {
       plugins: [i18n],
       stubs: {
         Markdown: MarkdownStub,
-        'n-icon': true,
-        'n-avatar': true,
-        'n-button': true,
-        'n-tooltip': true,
-        'n-tag': true,
-        'n-popover': true,
+        Icon: true,
+        Avatar: true,
+        Button: true,
+        Tooltip: true,
+        Tag: true,
+        Popover: true,
       },
     },
   })

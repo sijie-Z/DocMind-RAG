@@ -258,6 +258,7 @@ import {
   type EvalTrend,
   type EvalRunMetrics
 } from '@/api/retrievalEval'
+import { NButton, NDataTable, NSelect } from 'naive-ui'
 
 const { t } = useI18n()
 const route = useRoute()

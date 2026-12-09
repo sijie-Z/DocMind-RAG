@@ -1,8 +1,5 @@
 """SemanticChunker unit tests — clause-aware splitting, sentence splitting, merge logic."""
 
-from unittest.mock import AsyncMock, patch
-
-import numpy as np
 import pytest
 
 from app.services.semantic_chunker import (
@@ -132,14 +129,24 @@ class TestSplitTextSentences:
         assert len(result) == 1
 
     @pytest.mark.asyncio
-    async def test_embedding_failure_returns_original(self, chunker):
+    async def test_remote_embedding_failure_does_not_break_chunking(self, chunker, monkeypatch):
+        """批次五十二：分块边界检测不再依赖远程 embedding。
+
+        远程 provider 宕机时，分块本身照常完成；正式向量由 doc_processor
+        在索引阶段一次性生成（失败也只会让该文档进入 EMBED 阶段失败）。
+        """
+        from app.services import embedding_service as emb_module
+
+        async def boom(_batch):  # pragma: no cover - 不应被分块器调用
+            raise AssertionError("分块器不得调用远程 embedding")
+
+        monkeypatch.setattr(emb_module.embedding_service, "_create_embeddings", boom)
+
         text = "句子一。句子二。句子三。句子四。句子五。句子六。句子七。句子八。"
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(side_effect=Exception("API down"))
-            result = await chunker.split_text(text)
-            texts = _texts(result)
-            assert len(texts) == 1
-            assert text in texts[0]
+        result = await chunker.split_text(text)
+        texts = _texts(result)
+        assert len(texts) == 1
+        assert text in texts[0]
 
 
 class TestSplitTextWithMockEmbeddings:
@@ -152,34 +159,43 @@ class TestSplitTextWithMockEmbeddings:
         assert len(texts) >= 1
 
     @pytest.mark.asyncio
-    async def test_similar_embeddings_merge_into_one_chunk(self, chunker):
+    async def test_similar_embeddings_merge_into_one_chunk(self):
+        chunker = SemanticChunker(
+            buffer_size=1, threshold_percentile=0.9, vectorize=lambda _w: [1.0, 0.0, 0.0]
+        )
         sentences = [f"这是第{i}句话。" for i in range(10)]
         text = "".join(sentences)
 
-        identical_emb = np.array([1.0, 0.0, 0.0])
-        embeddings = [identical_emb] * 10
-
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=embeddings)
-            result = await chunker.split_text(text)
-            texts = _texts(result)
-            assert len(texts) >= 1
+        result = await chunker.split_text(text)
+        texts = _texts(result)
+        assert len(texts) == 1
 
     @pytest.mark.asyncio
-    async def test_dissimilar_embeddings_split_at_boundary(self, chunker):
-        long_sentence = "这是一段非常长的句子用来确保每个句子的字符数量足够多。" * 10
-        sentences = [f"{long_sentence}这是第{i}部分的结尾标记。" for i in range(10)]
+    async def test_dissimilar_embeddings_split_at_boundary(self):
+        # 每句 ~144 字（单句、内部无句读）：10 句 > chunk_max(1200)，语义断点
+        # （第 5/6 句之间）必须保留为两块；纯长度切分（无断点）会在 ~1200 字处
+        # 切开、跨界混入乙类。
+        long_sentence = "这是一段足够长的句子用来区分主题并验证语义断点的内容" * 5 + "，"
+        sentences = [
+            f"{long_sentence}这是第{i}部分{'甲' if i < 5 else '乙'}类结尾标记。" for i in range(10)
+        ]
         text = "".join(sentences)
 
-        emb_a = np.array([1.0, 0.0, 0.0])
-        emb_b = np.array([0.0, 1.0, 0.0])
-        embeddings = [emb_a] * 5 + [emb_b] * 5
+        def vectorize(window: str) -> list[float]:
+            # 多数派：AAB→甲向量，ABB→乙向量；相邻窗口在主题切换处距离最大。
+            if window.count("甲") > window.count("乙"):
+                return [1.0, 0.0]
+            if window.count("乙") > window.count("甲"):
+                return [0.0, 1.0]
+            return [1.0, 1.0]
 
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=embeddings)
-            result = await chunker.split_text(text)
-            # Semantic break + long chunks → at least 2 after merge
-            assert len(_texts(result)) >= 2
+        chunker = SemanticChunker(buffer_size=1, threshold_percentile=0.9, vectorize=vectorize)
+        result = await chunker.split_text(text)
+
+        texts = _texts(result)
+        assert len(texts) == 2, f"语义断点必须产生 2 块，实际 {len(texts)}"
+        assert "甲" in texts[0] and "乙" not in texts[0]
+        assert "乙" in texts[1] and "甲" not in texts[1]
 
 
 # ── Clause-aware path ────────────────────────────────────────────
@@ -222,17 +238,14 @@ class TestChunkerConfig:
         assert chunker.threshold_percentile == 0.8
 
     @pytest.mark.asyncio
-    async def test_merge_small_chunks(self, chunker):
+    async def test_merge_small_chunks(self):
+        chunker = SemanticChunker(
+            buffer_size=1, threshold_percentile=0.9, vectorize=lambda _w: [1.0, 0.0]
+        )
         sentences = [f"短句{i}。" for i in range(20)]
         text = "".join(sentences)
 
-        emb_a = np.array([1.0, 0.0])
-        emb_b = np.array([0.0, 1.0])
-        embeddings = [emb_a if i % 2 == 0 else emb_b for i in range(20)]
-
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=embeddings)
-            result = await chunker.split_text(text)
-            for chunk in result:
-                assert "text" in chunk
-                assert "metadata" in chunk
+        result = await chunker.split_text(text)
+        for chunk in result:
+            assert "text" in chunk
+            assert "metadata" in chunk

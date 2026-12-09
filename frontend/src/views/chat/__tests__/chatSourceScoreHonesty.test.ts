@@ -78,11 +78,11 @@ function mountChat(sources: Record<string, unknown>[]) {
       stubs: {
         Markdown: MarkdownStub,
         Popover: NPopoverPassthrough,
-        'n-icon': true,
-        'n-avatar': true,
-        'n-button': true,
-        'n-tooltip': true,
-        'n-tag': true,
+        Icon: true,
+        Avatar: true,
+        Button: true,
+        Tooltip: true,
+        Tag: true,
       },
     },
   })

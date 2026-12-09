@@ -82,8 +82,10 @@ function mountView() {
   return mount(Host, {
     global: {
       plugins: [i18n],
-      components: { NDataTable: DataTableStub, NSelect: SelectStub },
+      // 批次 52：SFC 本地导入后，按组件 name stub 才生效（旧的 N* 全局注册会被覆盖）。
       stubs: {
+        DataTable: DataTableStub,
+        Select: SelectStub,
         Tag: SlotStub('Tag'),
         Button: true,
         Icon: true,

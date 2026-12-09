@@ -221,7 +221,18 @@ import { computed, h, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { parseApiDate } from '@/utils/format'
-import { NButton, NInput, NPagination, NTag } from 'naive-ui'
+import {
+  NButton,
+  NInput,
+  NPagination,
+  NTag,
+  NAlert,
+  NDataTable,
+  NIcon,
+  NSelect,
+  NSpin,
+  type DataTableColumns
+} from 'naive-ui'
 import { DocumentTextOutline, SearchOutline } from '@vicons/ionicons5'
 import { reviewsApi, type ReviewCaseStatus, type ReviewCaseSummary } from '@/api/reviews'
 import { apiUnwrap } from '@/utils/apiUnwrap'
@@ -389,7 +400,7 @@ function open(row: ReviewCaseSummary) {
   router.push(`/reviews/${row.id}`)
 }
 
-const columns = computed(() => [
+const columns = computed<DataTableColumns<ReviewCaseSummary>>(() => [
   {
     title: t('reviews.caseColumn'),
     key: 'title',

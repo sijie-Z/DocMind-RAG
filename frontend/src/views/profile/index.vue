@@ -487,6 +487,30 @@ import {
   TabletPortraitOutline
 } from '@vicons/ionicons5'
 import type { UserSession, UserAuditLog } from '@/api/user'
+import {
+  NAlert,
+  NAvatar,
+  NButton,
+  NCard,
+  NDataTable,
+  NForm,
+  NFormItemGi,
+  NGrid,
+  NIcon,
+  NInput,
+  NProgress,
+  NResult,
+  NSelect,
+  NSpin,
+  NSwitch,
+  NTabPane,
+  NTabs,
+  NTag,
+  NText,
+  NTimeline,
+  NTimelineItem,
+  NUpload
+} from 'naive-ui'
 
 const {
   getResponseDetail, message, dialog, t, locale, router, userStore, appStore,

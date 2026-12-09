@@ -355,7 +355,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useMessage } from 'naive-ui'
+import { useMessage, NButton, NIcon, NProgress, NSkeleton, NTag } from 'naive-ui'
 import { useUserStore } from '@/stores/user'
 import { useIsDark } from '@/composables/useIsDark'
 import DocMindMark from '@/components/brand/DocMindMark.vue'

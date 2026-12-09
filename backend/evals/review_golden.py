@@ -6,9 +6,8 @@
     make review-eval / make review-eval-baseline
 
 路径与生产一致：semantic_chunker.split_text → Clause（normalize + clause 字段）
-→ extract_* → align_item。用例保持“每条 <5 句”，分块器不会调用 embedding；
-评测器对 embedding 调用计数，一旦触发（分块器会吞异常回退单 chunk）立即硬失败，
-避免悄悄偏离生产路径。
+→ extract_* → align_item。用例保持“每条 <5 句”，分块器不会进入窗口向量化；
+评测器对本地边界向量器计数，一旦触发（说明用例偏离生产分块路径）立即硬失败。
 """
 
 from __future__ import annotations
@@ -25,39 +24,49 @@ from pathlib import Path
 os.environ.setdefault("SECRET_KEY", "review-golden-not-a-secret")
 os.environ.setdefault("JWT_SECRET_KEY", "review-golden-not-a-secret")
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
-# embedding_service 在 import 期构造客户端；评测不会真正调用（由拒绝桩替换）。
+# embedding_service 在 import 期构造客户端；评测不会真正调用（分块边界向量本地化）。
 os.environ.setdefault("EMBEDDING_API_KEY", "review-golden-not-a-secret")
 
 from app.services import review_analysis_service as analysis  # noqa: E402
-from app.services import semantic_chunker as semantic_chunker_module  # noqa: E402
-from app.services.semantic_chunker import semantic_chunker  # noqa: E402
+from app.services.semantic_chunker import (  # noqa: E402
+    _local_embedding,
+    semantic_chunker,
+)
 from evals.review_golden_cases import CASES  # noqa: E402
 
 ITEMS = ("payment_term", "start_condition", "acceptance_invoice", "exception")
 BASELINE_PATH = Path(__file__).with_name("review_golden_baseline.json")
 
 
-class _NoEmbedding:
-    """返回占位向量但计数；由 `_clauses` 在 split 后检查并硬失败。
+class _VectorizeProbe:
+    """委托本地边界向量器并计数；由 `_clauses` 在 split 后检查并硬失败。
 
-    分块器内部对 embedding 异常是 `except Exception` 回退整段单 chunk——若这里直接
-    抛异常会被吞掉并静默改变切分路径，因此必须“先返回、事后计数校验”。
+    批次五十二后窗口向量化是纯本地计算（不再有远程 embedding 调用），
+    “用例必须 <5 句、不进入语义切分”的约束改由本计数器守护。
     """
 
     calls = 0
 
-    async def get_embeddings(self, texts):  # noqa: ANN001 - 仅占位
+    def __call__(self, window: str) -> list[float]:
         type(self).calls += 1
-        return [[0.0] for _ in texts]
+        return _local_embedding(window)
+
+
+_vectorize_probe = _VectorizeProbe()
 
 
 async def _clauses(text: str) -> list[analysis.Clause]:
-    before = _NoEmbedding.calls
-    chunks = await semantic_chunker.split_text(text)
-    if _NoEmbedding.calls != before:
+    before = _VectorizeProbe.calls
+    original = semantic_chunker._vectorize
+    semantic_chunker._vectorize = _vectorize_probe
+    try:
+        chunks = await semantic_chunker.split_text(text)
+    finally:
+        semantic_chunker._vectorize = original
+    if _VectorizeProbe.calls != before:
         raise RuntimeError(
-            "review_golden 用例触发了 embedding：分块器会静默回退单 chunk，"
-            "评测将偏离生产路径。请保持每条 < 5 句。"
+            "review_golden 用例触发了语义切分（窗口向量化）："
+            "评测将偏离生产分块路径。请保持每条 < 5 句。"
         )
     clauses: list[analysis.Clause] = []
     for i, ch in enumerate(chunks):
@@ -105,7 +114,7 @@ async def evaluate(cases=None) -> dict:
     failures: list[str] = []
     details: list[dict] = []
 
-    _NoEmbedding.calls = 0
+    _VectorizeProbe.calls = 0
     for case in cases:
         base = await _clauses(case["base"])
         revised = await _clauses(case["revised"])
@@ -251,12 +260,7 @@ def compare_to_baseline(result: dict, baseline: dict) -> list[str]:
 
 
 async def main_async(args) -> int:
-    original = semantic_chunker_module.embedding_service
-    semantic_chunker_module.embedding_service = _NoEmbedding()
-    try:
-        result = await evaluate()
-    finally:
-        semantic_chunker_module.embedding_service = original
+    result = await evaluate()
 
     print(_table(result["metrics"]))
     if result["details"]:

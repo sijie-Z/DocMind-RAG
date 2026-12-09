@@ -84,6 +84,7 @@
 import { useI18n } from 'vue-i18n'
 import { ChatbubblesOutline, CloseOutline, TrashOutline, AttachOutline, DownloadOutline, BugOutline, ShareOutline } from '@vicons/ionicons5'
 import DocMindMark from '@/components/brand/DocMindMark.vue'
+import { NButton, NIcon, NTag, NTooltip } from 'naive-ui'
 
 const { t } = useI18n()
 

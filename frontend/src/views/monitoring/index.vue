@@ -197,7 +197,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted, watch, h } from 'vue'
 import { useDedupedMessage } from '@/utils/message'
-import { NTag } from 'naive-ui'
+import { NTag, NButton, NDataTable, NIcon, NResult, NSelect } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { getAuditLogs, type AuditLogEntry } from '@/api/user'
 import { RefreshOutline, PulseOutline, GitNetworkOutline, BookOutline, WarningOutline } from '@vicons/ionicons5'

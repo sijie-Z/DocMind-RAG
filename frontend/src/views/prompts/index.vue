@@ -27,7 +27,7 @@
           </n-input>
           <n-select
             v-model:value="activeCategory"
-            :options="categories"
+            :options="categories as SelectOption[]"
             :placeholder="t('prompts.categoryPlaceholder')"
             size="large"
             style="width: 140px"
@@ -40,7 +40,7 @@
       <div class="flex gap-2 mb-6 flex-wrap">
         <n-button
           v-for="cat in categoryTabs"
-          :key="cat.value"
+          :key="cat.value ?? 'all'"
           :type="activeCategory === cat.value ? 'primary' : 'default'"
           :ghost="activeCategory !== cat.value"
           size="small"
@@ -187,12 +187,6 @@
     <!-- 编辑抽屉 -->
     <n-drawer v-model:show="showDrawer" :width="620" placement="right">
       <n-drawer-content :title="editingId ? t('prompts.editTemplate') : t('prompts.addTemplate')" closable>
-        <template #header-extra>
-          <n-button v-if="editingId" size="tiny" quaternary @click="openVersionHistory(editingId)">
-            <template #icon><n-icon><TimeOutline /></n-icon></template>
-            {{ t('prompts.versionHistory') }}
-          </n-button>
-        </template>
         <n-form :model="formModel" ref="formRef" :rules="rules" label-placement="top">
           <n-form-item :label="t('prompts.form.name')" path="name">
             <n-input v-model:value="formModel.name" :placeholder="t('prompts.namePlaceholder')" maxlength="50" show-count />
@@ -292,7 +286,29 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue'
 import { useRouter } from 'vue-router'
-import { useDialog } from 'naive-ui'
+import {
+  useDialog,
+  NBadge,
+  NButton,
+  NDrawer,
+  NDrawerContent,
+  NEmpty,
+  NForm,
+  NFormItem,
+  NIcon,
+  NInput,
+  NRadio,
+  NRadioGroup,
+  NResult,
+  NSelect,
+  NSkeleton,
+  NSpace,
+  NSpin,
+  NSwitch,
+  NTag,
+  NTooltip,
+  type SelectOption
+} from 'naive-ui'
 import { useDedupedMessage } from '@/utils/message'
 import { getErrorMessage } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/format'

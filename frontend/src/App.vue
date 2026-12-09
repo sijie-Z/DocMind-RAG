@@ -31,11 +31,20 @@
 import { computed } from 'vue'
 import {
   darkTheme,
-  zhCN, dateZhCN,
-  enUS, dateEnUS,
-  jaJP, dateJaJP,
-  frFR, dateFrFR,
-  type NLocale, type NDateLocale,
+  zhCN,
+  dateZhCN,
+  enUS,
+  dateEnUS,
+  jaJP,
+  dateJaJP,
+  frFR,
+  dateFrFR,
+  NConfigProvider,
+  NDialogProvider,
+  NMessageProvider,
+  NNotificationProvider,
+  type NLocale,
+  type NDateLocale
 } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'

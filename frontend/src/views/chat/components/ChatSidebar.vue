@@ -48,7 +48,7 @@
         round
         size="small"
         :placeholder="t('chat.conversationSearch.placeholder')"
-        :input-props="{ 'aria-label': t('chat.conversationSearch.placeholder'), 'data-testid': 'chat-conversation-search' }"
+        :input-props="{ 'aria-label': t('chat.conversationSearch.placeholder'), 'data-testid': 'chat-conversation-search' } as InputHTMLAttributes"
         @update:value="onSearchInput"
         @clear="onSearchClear"
       >
@@ -159,7 +159,7 @@
 
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
-import { computed } from 'vue'
+import { computed, type InputHTMLAttributes } from 'vue'
 import type { Conversation } from '@/api/conversation'
 import { format } from 'date-fns'
 import { parseApiDate } from '@/utils/format'
@@ -167,6 +167,15 @@ import { useAppVersion } from '@/composables/useAppVersion'
 import {
   AddOutline, RefreshOutline, ChatboxOutline, ChatboxEllipsesOutline, TrashOutline, CloseOutline, SearchOutline, GitBranchOutline
 } from '@vicons/ionicons5'
+import {
+  NButton,
+  NIcon,
+  NInput,
+  NPopconfirm,
+  NResult,
+  NSkeleton,
+  NTooltip
+} from 'naive-ui'
 
 const { t } = useI18n()
 

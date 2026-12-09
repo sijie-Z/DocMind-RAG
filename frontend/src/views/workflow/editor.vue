@@ -1030,6 +1030,29 @@ import CodeNode from './nodes/CodeNode.vue'
 import ApiNode from './nodes/ApiNode.vue'
 import TransformNode from './nodes/TransformNode.vue'
 import { parseApiDate } from '@/utils/format'
+import {
+  NButton,
+  NCard,
+  NCollapse,
+  NCollapseItem,
+  NDivider,
+  NDrawer,
+  NDrawerContent,
+  NEmpty,
+  NIcon,
+  NInput,
+  NInputNumber,
+  NList,
+  NListItem,
+  NModal,
+  NProgress,
+  NSelect,
+  NSpin,
+  NTag,
+  NTimeline,
+  NTimelineItem,
+  NTooltip
+} from 'naive-ui'
 
 function formatCreatedAt(value?: string | null): string {
   const d = parseApiDate(value)

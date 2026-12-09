@@ -125,8 +125,8 @@ describe('W2-T7 · ChatMessages 来源卡冒泡 openSource', () => {
       global: {
         plugins: [messagesI18n],
         stubs: {
-          Markdown: true, 'n-icon': true, 'n-avatar': true, 'n-button': true,
-          'n-tooltip': true, 'n-tag': NTagStub, 'n-popover': NPopoverStub,
+          Markdown: true, Icon: true, Avatar: true, Button: true,
+          Tooltip: true, Tag: NTagStub, Popover: NPopoverStub,
         },
       },
     })
@@ -153,8 +153,8 @@ describe('W2-T7 · ChatMessages 来源卡冒泡 openSource', () => {
       global: {
         plugins: [messagesI18n],
         stubs: {
-          'n-icon': true, 'n-avatar': true, 'n-button': true,
-          'n-tooltip': true, 'n-tag': NTagStub, 'n-popover': NPopoverStub,
+          Icon: true, Avatar: true, Button: true,
+          Tooltip: true, Tag: NTagStub, Popover: NPopoverStub,
         },
       },
     })
@@ -182,8 +182,8 @@ describe('W2-T7 · ChatMessages 来源卡冒泡 openSource', () => {
       global: {
         plugins: [messagesI18n],
         stubs: {
-          'n-icon': true, 'n-avatar': true, 'n-button': true,
-          'n-tooltip': true, 'n-tag': NTagStub, 'n-popover': NPopoverStub,
+          Icon: true, Avatar: true, Button: true,
+          Tooltip: true, Tag: NTagStub, Popover: NPopoverStub,
         },
       },
     })
@@ -208,8 +208,8 @@ describe('W2-T7 · ChatMessages 来源卡冒泡 openSource', () => {
       global: {
         plugins: [messagesI18n],
         stubs: {
-          'n-icon': true, 'n-avatar': true, 'n-button': true,
-          'n-tooltip': true, 'n-tag': NTagStub, 'n-popover': NPopoverStub,
+          Icon: true, Avatar: true, Button: true,
+          Tooltip: true, Tag: NTagStub, Popover: NPopoverStub,
         },
       },
     })

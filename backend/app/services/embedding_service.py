@@ -96,14 +96,31 @@ class EmbeddingService:
         self.source = cfg.source
         self.send_dimensions = cfg.send_dimensions
 
-        # 保守批次，降低 RPM/TPM 风险
-        self.batch_size = 8
-        self.max_retries = 5
+        # 批次五十二（性能审计 #5）：批大小/并发/限速全部可配，删除固定
+        # 0.25s 批间 sleep。背压 = 同时在途调用数（semaphore）；provider
+        # RPM 保护 = 可选的调用起始限速（0 = 不限速）。
+        self.batch_size = int(settings.EMBEDDING_BATCH_SIZE)
+        self.max_concurrency = int(settings.EMBEDDING_MAX_CONCURRENCY)
+        self.rate_limit_rpm = int(settings.EMBEDDING_RATE_LIMIT_RPM)
+        self.max_retries = int(settings.EMBEDDING_MAX_RETRIES)
+        self.retry_max_backoff_seconds = float(settings.EMBEDDING_RETRY_MAX_BACKOFF_SECONDS)
+        self._rate_lock = asyncio.Lock()
+        self._next_call_at = 0.0
+        # 服务级并发闸门（跨多次 get_embeddings 调用共享，覆盖 worker 内多个
+        # 文档任务/API 请求叠加的场景）。惰性创建并按事件循环重建，避免
+        # 测试里多个 asyncio.run 复用同一 primitive。
+        self._batch_semaphore: asyncio.Semaphore | None = None
+        self._batch_semaphore_loop = None
         logger.info(
-            "EmbeddingService 已初始化，使用%s模型: %s（维度=%s）",
+            "EmbeddingService 已初始化，使用%s模型: %s（维度=%s, batch=%d, "
+            "concurrency=%d, rpm=%s, retries=%d）",
             "本地" if cfg.source == "local" else "在线",
             self.model,
             self.dimension,
+            self.batch_size,
+            self.max_concurrency,
+            self.rate_limit_rpm or "unlimited",
+            self.max_retries,
         )
 
     # ---- 维度契约 ----
@@ -136,10 +153,38 @@ class EmbeddingService:
         self._ensure_dimensions(vectors)
         return vectors
 
+    async def _wait_for_rate_limit(self) -> None:
+        """调用起始限速（令牌桶的固定间隔近似）。
+
+        ``EMBEDDING_RATE_LIMIT_RPM`` > 0 时把调用起始时间按 ``60/RPM`` 均匀
+        摊开；0（默认）时零等待——原实现每批无条件的 0.25s sleep 已删除。
+        限速只约束“发起调用”的节奏，不限制已在途调用（并发由 semaphore 控）。
+        """
+        if self.rate_limit_rpm <= 0:
+            return
+        interval = 60.0 / self.rate_limit_rpm
+        async with self._rate_lock:
+            loop = asyncio.get_running_loop()
+            now = loop.time()
+            start_at = max(now, self._next_call_at)
+            self._next_call_at = start_at + interval
+            wait_s = start_at - now
+        if wait_s > 0:
+            await asyncio.sleep(wait_s)
+
+    def _get_batch_semaphore(self) -> asyncio.Semaphore:
+        """服务级并发闸门（按当前事件循环惰性创建）。"""
+        loop = asyncio.get_running_loop()
+        if self._batch_semaphore is None or self._batch_semaphore_loop is not loop:
+            self._batch_semaphore = asyncio.Semaphore(self.max_concurrency)
+            self._batch_semaphore_loop = loop
+        return self._batch_semaphore
+
     async def _embed_batch_with_retry(self, batch: list[str]) -> list[list[float]]:
         last_err: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             try:
+                await self._wait_for_rate_limit()
                 return await self._create_embeddings(batch)
             except EmbeddingDimensionMismatchError:
                 # 配置/模型漂移不是瞬态错误，不重试、不降级。
@@ -156,11 +201,13 @@ class EmbeddingService:
                 is_timeout = ("timeout" in msg) or ("timed out" in msg)
 
                 if is_rate_limit or is_forbidden_quota or is_timeout:
-                    sleep_s = min(8.0, 0.8 * (2 ** (attempt - 1)))
+                    # 有界退避：attempt 到顶时不再 sleep，直接进入终局失败。
+                    sleep_s = min(self.retry_max_backoff_seconds, 0.8 * (2 ** (attempt - 1)))
                     logger.warning(
                         f"Embedding batch retry {attempt}/{self.max_retries} due to transient error: {e}; sleep={sleep_s}s"
                     )
-                    await asyncio.sleep(sleep_s)
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(sleep_s)
                     continue
 
                 logger.error(f"Embedding batch failed (non-retryable): {e}")
@@ -169,26 +216,55 @@ class EmbeddingService:
         raise RuntimeError(f"Embedding batch failed after retries: {last_err}")
 
     async def get_embeddings(self, texts: list[str]) -> list[list[float]]:
-        """批量获取文本向量（索引期），带限流重试与维度校验。"""
+        """批量获取文本向量（索引期），带限速、背压、有界重试与维度校验。
+
+        批次按 ``EMBEDDING_BATCH_SIZE`` 切分，最多 ``EMBEDDING_MAX_CONCURRENCY``
+        个批次同时在途（semaphore 背压）。结果**按输入顺序**回填，调用方无需
+        关心并发完成顺序。批间不再有固定 sleep。
+        """
         try:
             valid_texts = [t for t in texts if t and t.strip()]
             if not valid_texts:
                 return []
 
-            all_embeddings: list[list[float]] = []
             total = len(valid_texts)
+            batches = [
+                valid_texts[i : i + self.batch_size] for i in range(0, total, self.batch_size)
+            ]
+            results: list[list[list[float]] | None] = [None] * len(batches)
+            semaphore = self._get_batch_semaphore()
 
-            for i in range(0, total, self.batch_size):
-                batch = valid_texts[i : i + self.batch_size]
-                if i > 0:
-                    await asyncio.sleep(0.25)
+            async def run_batch(idx: int, batch: list[str]) -> None:
+                async with semaphore:
+                    results[idx] = await self._embed_batch_with_retry(batch)
 
-                logger.info(
-                    f"Embedding batch {i // self.batch_size + 1}/{(total + self.batch_size - 1) // self.batch_size}, size={len(batch)}"
-                )
-                batch_embeddings = await self._embed_batch_with_retry(batch)
-                all_embeddings.extend(batch_embeddings)
+            logger.info(
+                "Embedding %d texts in %d batch(es) (size=%d, concurrency=%d)",
+                total,
+                len(batches),
+                self.batch_size,
+                self.max_concurrency,
+            )
+            tasks = [
+                asyncio.create_task(run_batch(idx, batch)) for idx, batch in enumerate(batches)
+            ]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                # 任一批次失败 → 取消其余在途/排队批次，避免文档失败后仍继续
+                # 消耗 provider 配额（有界重试/背压的目标包括失败路径）。
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
 
+            all_embeddings: list[list[float]] = []
+            for batch_result in results:
+                # gather 无异常时每个槽必然已回填；断言式防御避免静默丢数据。
+                if batch_result is None:  # pragma: no cover - 仅防御未来改动
+                    raise RuntimeError("Embedding batch result missing")
+                all_embeddings.extend(batch_result)
             return all_embeddings
 
         except Exception as e:

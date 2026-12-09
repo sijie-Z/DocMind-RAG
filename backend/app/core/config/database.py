@@ -1,6 +1,6 @@
 """Infrastructure settings — database, Redis, Elasticsearch, Kafka, MinIO, file upload."""
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -38,6 +38,18 @@ class DatabaseSettings(BaseSettings):
     # （issue #242：误导性强于无用，已删除）。
     ELASTICSEARCH_HOSTS: list[str] = ["http://localhost:9200"]
     ELASTICSEARCH_INDEX_NAME: str = "paicongming_knowledge"
+
+    # 批次五十二：ES bulk 写入边界（性能审计 #5/#13）。
+    # - CHUNK_SIZE：单个 bulk HTTP 请求的最大 action 数（原实现用 helpers 默认
+    #   500，且 max_chunk_bytes 100MB——大文档会一次性序列化整批）。
+    # - MAX_BYTES：单请求近似字节上限（按 JSON 序列化体积估算），两个边界
+    #   谁先到谁切批；单条 action 自身超限时单独成批（不会丢数据）。
+    # - MAX_RETRIES：逐项失败里可重试状态（429/5xx、es_rejected_execution）
+    #   的重试轮数；不可重试项（mapping 冲突等）立即终局失败，不做无意义重试。
+    ES_BULK_CHUNK_SIZE: int = Field(default=200, ge=1, le=5000)
+    ES_BULK_MAX_BYTES: int = Field(default=5_000_000, ge=65_536, le=100_000_000)
+    ES_BULK_MAX_RETRIES: int = Field(default=3, ge=0, le=10)
+    ES_BULK_RETRY_BACKOFF_SECONDS: float = Field(default=0.5, ge=0.0, le=30.0)
 
     # Kafka
     # 注：chat 链路从不走 Kafka（消费者只订阅 file-processing），此前的

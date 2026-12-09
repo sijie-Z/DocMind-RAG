@@ -542,7 +542,23 @@
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMediaQuery } from '@vueuse/core'
-import { NIcon, NButton, NTag } from 'naive-ui'
+import {
+  NIcon,
+  NButton,
+  NTag,
+  NCheckbox,
+  NGi,
+  NGrid,
+  NInput,
+  NModal,
+  NPagination,
+  NRadioButton,
+  NRadioGroup,
+  NResult,
+  NSelect,
+  NSpin,
+  NTooltip
+} from 'naive-ui'
 import { useDialog } from 'naive-ui'
 import { useDedupedMessage } from '@/utils/message'
 import { useI18n } from 'vue-i18n'
@@ -564,7 +580,8 @@ import {
   CloudDownloadOutline,
   TimeOutline,
   PlayOutline,
-  PauseOutline
+  PauseOutline,
+  PersonAddOutline
 } from '@vicons/ionicons5'
 import type { UploadFileInfo } from 'naive-ui'
 import { 

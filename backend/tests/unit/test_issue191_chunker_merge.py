@@ -23,8 +23,6 @@
   `test_midline_clause_gets_own_partition` 红。
 """
 
-from unittest.mock import AsyncMock, patch
-
 import numpy as np
 import pytest
 
@@ -134,15 +132,18 @@ class TestSplitTextCrossClause:
     @pytest.mark.asyncio
     async def test_cross_clause_small_tail_stays_independent(self):
         """端到端复现：长「第一条」+ 短「第二条」不得合并成一块（旧：并块且标题是第一条）。"""
-        chunker = SemanticChunker(buffer_size=1, threshold_percentile=0.9, chunk_max_chars=1200)
+        chunker = SemanticChunker(
+            buffer_size=1,
+            threshold_percentile=0.9,
+            chunk_max_chars=1200,
+            vectorize=lambda _w: [1.0, 0.0],
+        )
         clause1 = "第一条 总则\n" + "为规范数据安全管理，本制度适用于全部部门。" * 24
         clause2 = "\n第二条 附则\n本制度自发布之日起施行。"
         text = clause1 + clause2
         assert len(text) > 500
 
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=_identical_embeddings())
-            chunks = await chunker.split_text(text)
+        chunks = await chunker.split_text(text)
 
         tail = [c for c in chunks if "第二条" in c["text"]]
         assert len(tail) == 1, "第二条必须作为独立块存在"
@@ -157,7 +158,12 @@ class TestSplitTextCrossClause:
     @pytest.mark.asyncio
     async def test_midline_clause_gets_own_partition(self):
         """条号不在行首：旧实现整篇单分区（boundaries==[0]），第二条被并进第一条块。"""
-        chunker = SemanticChunker(buffer_size=1, threshold_percentile=0.9, chunk_max_chars=1200)
+        chunker = SemanticChunker(
+            buffer_size=1,
+            threshold_percentile=0.9,
+            chunk_max_chars=1200,
+            vectorize=lambda _w: [1.0, 0.0],
+        )
         text = (
             "第一条 总则\n"
             + "为规范数据安全管理，本制度适用于全部部门。" * 26
@@ -165,9 +171,7 @@ class TestSplitTextCrossClause:
         )
         assert len(text) > 500
 
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=_identical_embeddings())
-            chunks = await chunker.split_text(text)
+        chunks = await chunker.split_text(text)
 
         clause2_chunks = [c for c in chunks if "第二条" in c["text"]]
         assert clause2_chunks, "第二条内容不得丢失"

@@ -1,7 +1,7 @@
 // Profile page composable — extracted from views/profile/index.vue
 
-import { ref, reactive, computed, onMounted, onUnmounted, watch, nextTick, h, resolveComponent } from 'vue'
-import { useDialog, NButton } from 'naive-ui'
+import { ref, reactive, computed, onMounted, onUnmounted, watch, nextTick, h } from 'vue'
+import { useDialog, NButton, NIcon, NTooltip } from 'naive-ui'
 import { useDedupedMessage } from '@/utils/message'
 import { useConfirmDangerousAction } from '@/utils/confirm'
 import { useI18n } from 'vue-i18n'
@@ -26,6 +26,7 @@ import {
   LaptopOutline,
   PhonePortraitOutline,
   TabletPortraitOutline,
+  InformationCircleOutline,
 } from '@vicons/ionicons5'
 import { getUserProfile, getUserStats, updateUserProfile, updatePassword, uploadAvatar, getUserActivities, getMySessions, revokeMySession, getMyActivityLogs, getUserSettingsProviders, updateUserSettingsProviders } from '@/api/user'
 import type { Activity, UserSession, UserAuditLog } from '@/api/user'
@@ -148,7 +149,7 @@ const sessionColumns = computed(() => [
       const deviceType = deviceTypeLabel(ua)
       return h('div', { class: 'flex items-center gap-3' }, [
         h('div', { class: 'w-10 h-10 rounded-xl bg-gradient-to-br from-blue-100 to-slate-100 dark:from-blue-900/30 dark:to-slate-900/30 flex items-center justify-center' }, [
-          h(resolveComponent('n-icon'), { size: '22', class: 'text-blue-600 dark:text-blue-400' }, { default: () => h(DeviceIcon) })
+          h(NIcon, { size: '22', class: 'text-blue-600 dark:text-blue-400' }, { default: () => h(DeviceIcon) })
         ]),
         h('div', {}, [
           h('div', { class: 'flex items-center gap-2' }, [
@@ -165,8 +166,8 @@ const sessionColumns = computed(() => [
     width: 130,
     render: (row: UserSession) => h('div', { class: 'flex items-center gap-1' }, [
       h('code', { class: 'text-xs bg-gray-100 dark:bg-gray-700 px-2 py-1 rounded font-mono' }, row.ip_address || '-'),
-      row.ip_address ? h('n-tooltip', {}, {
-        trigger: () => h('n-icon', { class: 'text-gray-400 cursor-help', size: 14 }, h('InformationCircleOutline')),
+      row.ip_address ? h(NTooltip, {}, {
+        trigger: () => h(NIcon, { class: 'text-gray-400 cursor-help', size: 14 }, h(InformationCircleOutline)),
         default: () => t('profile.sessions.ipTooltip')
       }) : null
     ])

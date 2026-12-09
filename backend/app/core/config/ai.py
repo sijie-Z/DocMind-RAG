@@ -203,6 +203,24 @@ class AISettings(BaseSettings):
     EMBEDDING_STARTUP_PROBE: bool = True
     EMBEDDING_PROBE_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0.0)
 
+    # 批次五十二：索引期 embedding 批处理/限速（性能审计 #5）。
+    # - BATCH_SIZE：每次 provider 调用的文本条数（原硬编码 8）。32 是本地
+    #   Ollama 与常见在线 provider 都安全的保守值；32–64 为建议区间。
+    # - MAX_CONCURRENCY：同时在途的 provider 调用数（背压上限）。批次间用
+    #   semaphore 限流，内存里最多保留该数量的批；默认 2 保守，避免瞬时
+    #   RPM/TPM 突刺。
+    # - RATE_LIMIT_RPM：调用起始速率上限（0 = 不额外限速）。原实现每批固定
+    #   sleep 0.25s（与 provider 无关、纯粹浪费墙钟时间）已删除；需要保护
+    #   provider RPM 时用本旋钮做令牌桶式限速，无需限速时零等待。
+    # - MAX_RETRIES / RETRY_MAX_BACKOFF_SECONDS：瞬时错误（429/超时）重试
+    #   必须有界；维度漂移等配置错误仍不重试。MAX_RETRIES 是**总尝试次数**
+    #   （含首次），不是“额外重试数”；默认 5 与旧实现的 5 次尝试对齐。
+    EMBEDDING_BATCH_SIZE: int = Field(default=32, ge=1, le=256)
+    EMBEDDING_MAX_CONCURRENCY: int = Field(default=2, ge=1, le=16)
+    EMBEDDING_RATE_LIMIT_RPM: int = Field(default=0, ge=0)
+    EMBEDDING_MAX_RETRIES: int = Field(default=5, ge=1, le=10)
+    EMBEDDING_RETRY_MAX_BACKOFF_SECONDS: float = Field(default=8.0, ge=0.0, le=60.0)
+
     # Vector search
     VECTOR_DIMENSION: int = 768  # nomic-embed-text
     # 注：SIMILARITY_THRESHOLD 曾是 README:108 的承诺（默认 0.7），但实现从未存在

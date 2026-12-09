@@ -193,6 +193,22 @@ import { formatDateTime } from '@/utils/format'
 import PublicKbPanel from '@/components/knowledge/PublicKbPanel.vue'
 import OutboundWebhookSection from '@/components/organization/OutboundWebhookSection.vue'
 import SsoSettingsPanel from '@/components/organization/SsoSettingsPanel.vue'
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NDynamicTags,
+  NEmpty,
+  NForm,
+  NFormItem,
+  NInput,
+  NInputNumber,
+  NSelect,
+  NSpin,
+  NSwitch,
+  NTable,
+  NTag
+} from 'naive-ui'
 
 const { t, locale } = useI18n()
 const message = useDedupedMessage()
