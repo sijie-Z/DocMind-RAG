@@ -1,0 +1,353 @@
+"""批次五十四：GraphRAG 检索臂（BFS / ACL / provenance / RRF / 降级）。"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from sqlalchemy import delete
+
+from app.core.config import settings
+from app.models.document import DocumentChunk
+from app.rag.graph_retriever import GraphArmResult, GraphRetriever
+from app.rag.retriever import HybridRetriever
+from app.services.graph_rag_service import GraphRAGService
+from tests.unit.graph_test_utils import (
+    add_document,
+    entity,
+    make_graph_factory,
+    relation,
+)
+
+
+async def _seed_two_hop_graph(factory) -> None:
+    await add_document(
+        factory,
+        document_id="d1",
+        chunks=[("c1", "张伟负责蓝湖项目立项。")],
+    )
+    await add_document(
+        factory,
+        document_id="d2",
+        chunks=[("c2", "蓝湖项目在蓝湖市开展试点并获得环保审批。")],
+    )
+    service = GraphRAGService()
+    await service.rebuild_document_graph(
+        document_id="d1",
+        organization_id=1,
+        chunks=[{"chunk_id": "c1", "text": "张伟负责蓝湖项目立项。"}],
+        extraction={
+            "entities": [
+                entity("张伟", "PERSON", "c1", "张伟负责蓝湖项目"),
+                entity("蓝湖项目", "CONCEPT", "c1", "负责蓝湖项目"),
+            ],
+            "relations": [
+                relation("张伟", "蓝湖项目", "c1", "张伟负责蓝湖项目"),
+            ],
+            "method": "fixture",
+        },
+        session_factory=factory,
+    )
+    await service.rebuild_document_graph(
+        document_id="d2",
+        organization_id=1,
+        chunks=[
+            {
+                "chunk_id": "c2",
+                "text": "蓝湖项目在蓝湖市开展试点并获得环保审批。",
+            }
+        ],
+        extraction={
+            "entities": [
+                entity("蓝湖项目", "CONCEPT", "c2", "蓝湖项目在蓝湖市"),
+                entity("蓝湖市", "LOCATION", "c2", "在蓝湖市开展试点"),
+                entity("环保审批", "CONCEPT", "c2", "获得环保审批"),
+            ],
+            "relations": [
+                relation("蓝湖项目", "蓝湖市", "c2", "蓝湖项目在蓝湖市"),
+                relation("蓝湖项目", "环保审批", "c2", "获得环保审批"),
+            ],
+            "method": "fixture",
+        },
+        session_factory=factory,
+    )
+
+
+@pytest.mark.asyncio
+async def test_graph_arm_returns_bridging_chunk_with_evidence_path(monkeypatch):
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+    monkeypatch.setattr(settings, "GRAPH_RAG_MAX_HOPS", 2)
+    engine, factory = await make_graph_factory()
+    try:
+        await _seed_two_hop_graph(factory)
+        arm = GraphRetriever(session_factory=factory)
+        result = await arm.retrieve("张伟负责的项目落在哪个城市？", 1)
+
+        assert result.degraded is None
+        assert result.hits, "图谱臂应命中跨文档桥接 chunk"
+        by_chunk = {hit["_source"]["chunk_id"]: hit for hit in result.hits}
+        assert "c2" in by_chunk
+        hit = by_chunk["c2"]
+        evidence = hit["graph_evidence"]
+        assert any(item["hops"] == 2 for item in evidence)
+        path_names = {name for item in evidence for name in item["path"]}
+        assert {"张伟", "蓝湖项目", "蓝湖市"} <= path_names
+        # 严格 provenance：每条候选必须带真实 chunk/document id。
+        assert hit["_source"]["document_id"] == "d2"
+        assert hit["_source"]["chunk_id"] == "c2"
+        assert hit["_source"]["content"].strip()
+        assert result.candidates == len(result.hits)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_acl_document_scope_and_org_isolation_apply_before_fetch(monkeypatch):
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+    engine, factory = await make_graph_factory()
+    try:
+        await _seed_two_hop_graph(factory)
+        arm = GraphRetriever(session_factory=factory)
+
+        blocked = await arm.retrieve("张伟负责的项目落在哪个城市？", 1, blocked_document_ids=["d2"])
+        assert all(hit["_source"]["document_id"] != "d2" for hit in blocked.hits)
+
+        scoped = await arm.retrieve("张伟负责的项目落在哪个城市？", 1, document_ids=["d1"])
+        assert all(hit["_source"]["document_id"] == "d1" for hit in scoped.hits)
+
+        other_org = await arm.retrieve("张伟负责的项目落在哪个城市？", 2)
+        assert other_org.hits == []
+
+        # 图结构本身同样按 viewer ACL 过滤（私有文档的实体/边不展示）。
+        service = GraphRAGService()
+        snapshot = await service.get_graph_snapshot(
+            1,
+            query="蓝湖市",
+            max_nodes=50,
+            blocked_document_ids=["d2"],
+            session_factory=factory,
+        )
+        assert all(node["id"] != "蓝湖市" for node in snapshot["nodes"])
+        assert snapshot["edges"] == []
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_missing_chunk_is_dropped_by_strict_provenance(monkeypatch):
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+    engine, factory = await make_graph_factory()
+    try:
+        await _seed_two_hop_graph(factory)
+        async with factory() as session:
+            await session.execute(delete(DocumentChunk).where(DocumentChunk.id == "c2"))
+            await session.commit()
+        arm = GraphRetriever(session_factory=factory)
+        result = await arm.retrieve("张伟负责的项目落在哪个城市？", 1)
+        assert all(hit["_source"]["chunk_id"] != "c2" for hit in result.hits)
+        assert all(hit["_source"]["document_id"] == "d1" for hit in result.hits)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_max_hops_bounds_reach_and_cycle_is_safe(monkeypatch):
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+    engine, factory = await make_graph_factory()
+    try:
+        await add_document(factory, document_id="a", chunks=[("ca", "甲方与乙方共同推进。")])
+        await add_document(factory, document_id="b", chunks=[("cb", "乙方与丙方共同推进。")])
+        await add_document(factory, document_id="c", chunks=[("cc", "丙方的详细说明。")])
+        service = GraphRAGService()
+        for doc_id, chunk_id, text, ents, rels in (
+            (
+                "a",
+                "ca",
+                "甲方与乙方共同推进。",
+                [
+                    entity("甲方", "PERSON", "ca", "甲方与乙方共同推进"),
+                    entity("乙方", "PERSON", "ca", "甲方与乙方共同推进"),
+                ],
+                [relation("甲方", "乙方", "ca", "甲方与乙方共同推进")],
+            ),
+            (
+                "b",
+                "cb",
+                "乙方与丙方共同推进。",
+                [
+                    entity("乙方", "PERSON", "cb", "乙方与丙方共同推进"),
+                    entity("丙方", "PERSON", "cb", "乙方与丙方共同推进"),
+                ],
+                [relation("乙方", "丙方", "cb", "乙方与丙方共同推进")],
+            ),
+            (
+                "c",
+                "cc",
+                "丙方的详细说明。",
+                [entity("丙方", "PERSON", "cc", "丙方的详细说明")],
+                [],
+            ),
+        ):
+            await service.rebuild_document_graph(
+                document_id=doc_id,
+                organization_id=1,
+                chunks=[{"chunk_id": chunk_id, "text": text}],
+                extraction={"entities": ents, "relations": rels, "method": "fixture"},
+                session_factory=factory,
+            )
+
+        arm = GraphRetriever(session_factory=factory)
+        monkeypatch.setattr(settings, "GRAPH_RAG_MAX_HOPS", 1)
+        shallow = await arm.retrieve("甲方的计划", 1)
+        assert all(hit["_source"]["chunk_id"] != "cc" for hit in shallow.hits)
+
+        monkeypatch.setattr(settings, "GRAPH_RAG_MAX_HOPS", 2)
+        deep = await arm.retrieve("甲方的计划", 1)
+        assert any(hit["_source"]["chunk_id"] == "cc" for hit in deep.hits)
+        assert len(deep.hits) <= settings.GRAPH_RAG_MAX_CANDIDATES
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_private_relation_cannot_be_used_for_bfs_path(monkeypatch):
+    """viewer 无权的文档不能通过关系边把 BFS 路径/图结构泄露出来。"""
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+    engine, factory = await make_graph_factory()
+    try:
+        await add_document(factory, document_id="pub1", chunks=[("p1", "甲方与乙方共同出现。")])
+        await add_document(factory, document_id="priv", chunks=[("pv", "甲方与乙方存在私下关系。")])
+        await add_document(factory, document_id="pub2", chunks=[("p2", "乙方与丙方共同推进。")])
+        service = GraphRAGService()
+        service_specs = (
+            (
+                "pub1",
+                "p1",
+                "甲方与乙方共同出现。",
+                [
+                    entity("甲方", "PERSON", "p1", "甲方与乙方共同出现"),
+                    entity("乙方", "PERSON", "p1", "甲方与乙方共同出现"),
+                ],
+                [],
+            ),
+            (
+                "priv",
+                "pv",
+                "甲方与乙方存在私下关系。",
+                [
+                    entity("甲方", "PERSON", "pv", "甲方与乙方存在私下关系"),
+                    entity("乙方", "PERSON", "pv", "甲方与乙方存在私下关系"),
+                ],
+                [relation("甲方", "乙方", "pv", "甲方与乙方存在私下关系")],
+            ),
+            (
+                "pub2",
+                "p2",
+                "乙方与丙方共同推进。",
+                [
+                    entity("乙方", "PERSON", "p2", "乙方与丙方共同推进"),
+                    entity("丙方", "PERSON", "p2", "乙方与丙方共同推进"),
+                ],
+                [relation("乙方", "丙方", "p2", "乙方与丙方共同推进")],
+            ),
+        )
+        for doc_id, chunk_id, text, ents, rels in service_specs:
+            await service.rebuild_document_graph(
+                document_id=doc_id,
+                organization_id=1,
+                chunks=[{"chunk_id": chunk_id, "text": text}],
+                extraction={"entities": ents, "relations": rels, "method": "fixture"},
+                session_factory=factory,
+            )
+
+        arm = GraphRetriever(session_factory=factory)
+        blocked = await arm.retrieve("甲方的计划", 1, blocked_document_ids=["priv"])
+        assert blocked.hits == [], "私有关系边不得支撑 BFS 路径"
+
+        all_visible = await arm.retrieve("甲方的计划", 1)
+        assert any(hit["_source"]["chunk_id"] == "p2" for hit in all_visible.hits), (
+            "文档可见时同一路径应恢复（证明差异来自 ACL 过滤）"
+        )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_graph_arm_failure_does_not_degrade_hybrid(monkeypatch):
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+
+    class _BoomRetriever:
+        async def retrieve(self, *args, **kwargs):
+            raise RuntimeError("graph db down")
+
+    retriever = HybridRetriever(graph_retriever=_BoomRetriever())
+
+    async def fake_keyword(query, filters, candidate_size):
+        return [
+            {
+                "_id": "kw-1",
+                "_source": {
+                    "content": "测试查询命中正文",
+                    "filename": "kw.md",
+                    "document_id": "d1",
+                },
+                "_score": 1.0,
+            }
+        ]
+
+    async def fake_vector(query, filters, candidate_size, enable_hyde=True):
+        return [], [], None
+
+    monkeypatch.setattr(retriever, "_keyword_hits", fake_keyword)
+    monkeypatch.setattr(retriever, "_vector_hits", fake_vector)
+
+    documents, _vector, debug, degraded = await retriever.retrieve(
+        "测试查询", 1, top_k=3, debug=True, search_mode="hybrid"
+    )
+    assert documents, "图谱臂失败不得拖垮 hybrid 结果"
+    assert degraded == [], "可选臂失败不得进入 pipeline 的 degraded 故障态"
+    assert debug["graph"]["degraded"].startswith("graph_arm_error")
+
+
+@pytest.mark.asyncio
+async def test_graph_timeout_degrades_to_empty_without_raising(monkeypatch):
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+    monkeypatch.setattr(settings, "GRAPH_RAG_TIMEOUT_SECONDS", 0.05)
+    arm = GraphRetriever()
+
+    async def slow_impl(*args, **kwargs):
+        await asyncio.sleep(1.0)
+        return GraphArmResult()
+
+    monkeypatch.setattr(arm, "_retrieve_impl", slow_impl)
+    result = await arm.retrieve("任意查询", 1)
+    assert result.hits == []
+    assert result.degraded == "graph_arm_timeout"
+
+
+def test_rrf_fuses_graph_as_third_source_with_tags():
+    keyword = [
+        {"_id": "a", "_source": {"content": "A"}, "_score": 2.0},
+    ]
+    vector = [
+        {"_id": "b", "_source": {"content": "B"}, "_score": 1.5},
+    ]
+    graph = [
+        {
+            "_id": "c",
+            "_source": {"content": "C"},
+            "_score": 0.9,
+            "graph_score": 0.8,
+            "graph_evidence": [{"entity": "C", "quote": "C 证据"}],
+        }
+    ]
+    fused = HybridRetriever._rrf_fuse(keyword, vector, graph, graph_weight=0.1)
+    by_id = {row["_id"]: row for row in fused}
+    assert by_id["a"]["has_keyword"] is True
+    assert by_id["b"]["has_vector"] is True
+    assert by_id["c"]["has_graph"] is True
+    assert by_id["c"]["graph_rank"] == 1
+    assert by_id["c"]["graph_evidence"][0]["quote"] == "C 证据"
+    assert by_id["c"]["_score"] > 0
+    # 三路来源同一 RRF 量纲：graph 权重 0.1 时不应压过 keyword 榜首。
+    assert fused[0]["_id"] == "a"

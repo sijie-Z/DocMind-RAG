@@ -42,15 +42,20 @@ def test_memory_bridge_rejects_omitted_org():
 @pytest.mark.asyncio
 async def test_graph_rag_service_rejects_omitted_org():
     service = GraphRAGService()
-    for coro in (
-        service.load(),
-        service.save(),
-        service.clear(),
-        service.get_analytics(),
-        service.build_graph_from_entities([]),
-    ):
+    calls = (
+        lambda: service.load(),
+        lambda: service.save(),
+        lambda: service.clear(),
+        lambda: service.get_analytics(),
+        lambda: service.get_graph_snapshot(),
+        lambda: service.explain_retrieval_path("q"),
+        lambda: service.search_graph("q"),
+        lambda: service.is_document_extracted("doc-1"),
+        lambda: service.ingest_document(document_id="doc-1", chunks=[]),
+    )
+    for call in calls:
         with pytest.raises(ValueError, match="organization_id"):
-            await coro
+            await call()
 
 
 @pytest.mark.asyncio
