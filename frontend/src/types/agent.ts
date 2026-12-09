@@ -67,6 +67,10 @@ export interface AgentEvent {
   tool_name?: string
   tool_args?: Record<string, any>
   tool_call_id?: string
+  /** HITL：审批动作绑定——approval_required 事件携带的待审批参数指纹
+   *  （backend approval.args_fingerprint）；审批应答时作为 approval_id 回传，
+   *  防止"批准的是旧参数、执行的是新参数"的错配。 */
+  args_hash?: string
   tool_duration_ms?: number
   // issue #206：代码执行类工具实际使用的沙箱（'ast' / 'docker'）
   sandbox?: 'ast' | 'docker'
@@ -139,6 +143,9 @@ export type AgentTaskState =
   | 'abandoned'
   | 'cancelled'
   | 'rejected'
+  /** 历史会话 fork 克隆任务的存量终态（backend TaskStatus.PAUSED；
+   *  "非运行中的可恢复起点"，issue #499 起新克隆直接落 PENDING）。 */
+  | 'paused'
 
 /** 待审批请求（GET /tasks/{id} 的 data.approval；approval_required 事件同形）。 */
 export interface PendingApproval {
@@ -179,6 +186,9 @@ export interface PendingPlanApproval {
 /** 计划审批应答（POST /agent/tasks/{id}/plan-approval）。 */
 export interface PlanApprovalDecisionInput {
   decision: 'approve' | 'edit' | 'reject'
+  /** 动作绑定：待审批计划 id（plan_approval_required 事件的 plan_id）。
+   *  后端据此拒绝过期/错配的决策（TASK_APPROVAL_STALE）。 */
+  plan_id?: string
   /** edit：整体替换计划的步骤列表（白名单字段；非法输入后端 422）。 */
   edited_steps?: PlanStepEdit[]
   /** reject：拒绝理由（透传为重规划反馈）。 */
@@ -259,6 +269,9 @@ export interface ReplayTimeline {
 /** 审批应答（POST /agent/tasks/{id}/approval）。 */
 export interface ApprovalDecisionInput {
   decision: 'approve' | 'deny'
+  /** 动作绑定：待审批调用的参数指纹（approval_required 事件的 args_hash）。
+   *  后端据此拒绝过期/错配的决策（TASK_APPROVAL_STALE）。 */
+  approval_id?: string
   /** 改指令续跑（仅 approve）：批准时附加的人工指导，注入后续步骤提示词。 */
   modified_instruction?: string
   /** 备注（拒绝理由等）。 */

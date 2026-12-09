@@ -258,6 +258,13 @@ class BaseAppSettings(BaseSettings):
     # SSE 跟随事件流的 XREAD 阻塞窗口与心跳间隔（注释帧 ``: ping``）。
     AGENT_RUNTIME_SSE_BLOCK_MS: int = Field(default=15_000, ge=100, le=300_000)
     AGENT_RUNTIME_SSE_HEARTBEAT_SECONDS: int = Field(default=15, ge=1, le=300)
+    # 执行面部署（批次五十三）：worker 存活心跳文件（空 = 系统临时目录下的
+    # docmind_agent_worker.heartbeat）；compose/K8s 探针读取其 mtime。
+    AGENT_WORKER_HEARTBEAT_FILE: str = ""
+    AGENT_WORKER_HEARTBEAT_MAX_AGE_SECONDS: int = Field(default=60, ge=5, le=3_600)
+    # SIGTERM 后等待在飞 run 自然完成的宽限；用尽则取消（取消路径释放租约，
+    # 未完成的行由下一个 worker 对账恢复）。
+    AGENT_WORKER_SHUTDOWN_GRACE_SECONDS: int = Field(default=25, ge=1, le=600)
 
     # API Key 默认 scope（新建 key 未显式指定时使用）。
     API_KEY_DEFAULT_SCOPES: list[str] = [

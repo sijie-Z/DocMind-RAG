@@ -166,7 +166,7 @@ describe('AgentView · 计划审批真链（只 mock 传输层）', () => {
     expect(url).toMatch(/\/agent\/tasks\/t-chain\/plan-approval$/)
     expect(init.method).toBe('POST')
     expect(init.headers['X-Silent-Error']).toBe('1')
-    expect(JSON.parse(init.body)).toEqual({ decision: 'approve' })
+    expect(JSON.parse(init.body)).toEqual({ decision: 'approve', plan_id: 'plan-1' })
     // 真流消费：done 事件经 store 收敛现场
     expect(store.taskState).toBe('completed')
     expect(store.pendingPlanApproval).toBeNull()
@@ -214,7 +214,7 @@ describe('AgentView · 计划审批真链（只 mock 传输层）', () => {
     await flushPromises()
 
     const { init } = lastFetchRequest()
-    expect(JSON.parse(init.body)).toEqual({ decision: 'reject', note: '请合并为一次检索' })
+    expect(JSON.parse(init.body)).toEqual({ decision: 'reject', plan_id: 'plan-1', note: '请合并为一次检索' })
     // 重规划后的新计划再次抵达：现场保持等待（卡片数据来自事件自足载荷）
     expect(store.taskState).toBe('waiting_plan_approval')
     expect(store.pendingPlanApproval?.plan_id).toBe('plan-2')

@@ -17,3 +17,9 @@ data:
   ENABLE_DEMO_ACCOUNT: "false"
   # issue #207：打开 31 个 Prometheus 指标（此前任何部署配置都没设过，全为 no-op）
   PROMETHEUS_ENABLED: "true"
+  # Agent Runtime execution plane（批次五十三）：queue 模式下 API 只入队，
+  # 独立 docmind-agent-worker Deployment 消费 Redis Streams；心跳文件 +
+  # 最大年龄（秒）供 exec 探针判定进程活性，MySQL 仍是状态真源。
+  AGENT_RUNTIME_MODE: "queue"
+  AGENT_WORKER_HEARTBEAT_FILE: "/tmp/agent_worker.heartbeat"
+  AGENT_WORKER_HEARTBEAT_MAX_AGE_SECONDS: "60"

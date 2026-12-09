@@ -574,7 +574,7 @@ cd backend && python start_agent_worker.py   # 消费 Redis Streams；与文档�
 - **可靠性**：DB 条件更新领取（PENDING→RUNNING，CAS 防双跑）；租约过期后按既有 FAILED→RUNNING 重试边恢复（上限 `AGENT_RUNTIME_MAX_ATTEMPTS`）；启动/周期对账按 **id 键集分页**分别扫描 PENDING/RUNNING 与 `runtime_lease_expired` 的 FAILED（旧 FAILED 不会饿死新孤儿）；旧 worker 的迟到写被围栏拒绝，租约被抢后不再发布终态/错误事件。入队先写 config/owner 再落 DB 行（崩溃窗口不会留下无主 PENDING）；历史 PENDING+config 行可由对账恢复所有权；RUNNING+ready 快照收敛为 COMPLETED；所有权 TTL 过期（marker/config 双缺失且超龄）由有界清扫如实置 FAILED（`runtime_ownership_expired`）并发终态事件；清扫会跳过持有活跃租约的运行与 issue #499 fork 克隆，worker 心跳同时续 owner/config TTL，长跑不会老化过期。
 - **SSE**：queue 模式的 `POST /agent/chat` 跟随事件流；`GET /agent/tasks/{id}/stream` 支持 `Last-Event-ID`（Redis Stream id）续读，裁剪/未知游标 → `SSE_RESUME_GONE`，空闲发 `: ping` 注释帧；既有事件类型不变。终态事件流保留到 TTL（默认 24h）供回放。
 - **取消/并发**：PENDING 任务取消直接落 CANCELLED + 取消旗围栏；运行中任务沿用协作式取消旗。单 worker 信号量 + 单组织 Redis 计数，超限策略 `wait`（有界等待后**先释放租约再重投**）或 `reject`（如实失败）。
-- **边界**：HITL 审批/计划审批暂停后 worker 置 `waiting_*` 并退出（撤销队列所有权），审批与恢复仍走现有 inline 端点（本批不做审批后的队列再领取）；最终提交结果未知（paused_for_final_commit）时保持 RUNNING，绝不伪造成 FAILED；个人模型设置在 worker 内从 DB 重新解析（API key 不落 Redis）；工具副作用在硬崩溃下为 at-least-once；当前前端未自动发送 `Last-Event-ID`，续读能力面向 SDK/手动重连。`AGENT_RUNTIME_MODE` 非法值会 warning 后回退 inline（不影响启动），数值旋钮有上下界。
+- **边界**：`WAITING_APPROVAL` / `WAITING_PLAN_APPROVAL` 是非终态的持久状态——queue 模式下审批/决定会重新建立队列所有权 + config 并重新入队一次 resume（不在 inline 请求里做长执行），inline 模式保持既有 inline 行为；最终提交结果未知（paused_for_final_commit）时保持 RUNNING，绝不伪造成 FAILED；个人模型设置在 worker 内从 DB 重新解析（API key 不落 Redis）；工具副作用在硬崩溃下为 at-least-once；当前前端未自动发送 `Last-Event-ID`，续读能力面向 SDK/手动重连。`AGENT_RUNTIME_MODE` 非法值会 warning 后回退 inline（不影响启动），数值旋钮有上下界。
 
 ---
 
@@ -622,7 +622,7 @@ K8s manifests 与部署说明见 [`deploy/`](deploy/)；Kafka 不可用时 `/doc
 - GraphRAG 图谱检索臂参与 RAG 检索（`GRAPH_RAG_ENABLED`，默认关闭）：查询实体链接 → 1–2 跳 BFS → 真实 chunk 证据经 viewer ACL 过滤后作为第三路 RRF 候选；图谱臂失败/超时降级为空，不影响关键词/向量臂。上下文压缩为规则式，无 LLM 调用；Agent 的短期/工作记忆为进程内，长期/反思记忆走 Redis。
 - 合同核验当前覆盖 4 类固定核验项的中文合同；证据引用是 chunk 级 quote + 条款/页码/字符区间，不是 PDF 高亮。
 - 评测 `mode=fake` 的指标用于门禁回归，不代表真实模型在线效果。
-- Agent Runtime（批次四十八）：queue 模式的 HITL 审批/计划审批暂停后由现有 inline 端点恢复，队列不重新领取；硬崩溃下工具副作用 at-least-once；租约围栏是写前检查（check-before-write），不是分布式事务；最终提交结果未知时保持 RUNNING 等待读回；配置/事件流按 TTL 保留（默认 24h，可配置）并限量写入；前端尚未自动 `Last-Event-ID` 重连。
+- Agent Runtime（批次四十八；批次五十三扩展审批恢复）：`WAITING_APPROVAL` / `WAITING_PLAN_APPROVAL` 是非终态的持久状态，queue 模式下审批/决定重建队列所有权 + config 并重新入队 resume（不在 inline 长执行），inline 模式保持既有行为；硬崩溃下工具副作用 at-least-once；租约围栏是写前检查（check-before-write），不是分布式事务；最终提交结果未知时保持 RUNNING 等待读回；配置/事件流按 TTL 保留（默认 24h，可配置）并限量写入；前端尚未自动 `Last-Event-ID` 重连。
 - 公开知识库分析只统计**成功**的匿名公开请求（元数据读取 / 聊天完成），按 UTC 自然日聚合；失败、限流、日预算拒绝、聊天/功能开关关闭均不计。仅保留最近 90 天（含当天），没有 IP、User-Agent、访客标识、提问或回答内容等个人数据；嵌入 iframe 加载与公开页共用同一元数据端点，计同一口径的访问。
 - Agent Run Trace/成本控制台（批次五十）：历史 run 的新增成本列不回填（显示「—」）；调用级延迟/请求 id 依赖 `LLM_CALL_LOG_ENABLED` 的 JSONL 留存，缺失时只显示按模型聚合；CSV 导出硬顶 10,000 行；无实时 tail，步骤时间线依赖既有回放数据是否可读。
 

@@ -343,23 +343,27 @@ def test_queue_resume_allowed_when_no_worker_lease(client, auth, monkeypatch):
     monkeypatch.setattr(agent_api.checkpoint, "load_task", AsyncMock(return_value=task))
     monkeypatch.setattr(agent_api.runtime_store, "lease_exists", AsyncMock(return_value=False))
     prepare = AsyncMock(return_value=(task, None))
-    monkeypatch.setattr(agent_api.agent_service, "prepare_resume", prepare)
-
-    async def _fallback(_user_id):
-        return AgentConfig()
+    monkeypatch.setattr(agent_api.checkpoint, "prepare_queue_resume", prepare)
+    monkeypatch.setattr(agent_api.runtime_store, "last_event_id", AsyncMock(return_value=None))
+    arm = AsyncMock(return_value="entry-1")
+    monkeypatch.setattr(agent_api.runtime_queue_resume, "arm_continuation", arm)
 
     async def _resume(*args, **kwargs):
-        yield AgentEvent(type="chunk", content="恢复答案", task_id=task.id)
-        yield AgentEvent(type="done", task_state="completed", final_answer="恢复答案")
+        raise AssertionError("queue mode must re-enqueue, never resume inline")
 
-    monkeypatch.setattr(agent_api, "_fallback_resume_config", _fallback)
     monkeypatch.setattr(agent_api.agent_service, "resume_chat", _resume)
+    monkeypatch.setattr(
+        agent_api,
+        "_queue_continuation_response",
+        lambda **kwargs: {"success": True, "data": {"task_id": kwargs["task_id"]}},
+    )
 
     response = client.post("/api/v1/agent/tasks/task00000048/resume")
 
     assert response.status_code == 200
     prepare.assert_awaited_once()
-    assert "恢复答案" in response.text
+    arm.assert_awaited_once()
+    assert arm.await_args.kwargs["claim_kind"] == "manual_resume"
 
 
 # ── Stream endpoint / cancel ────────────────────────────────────────────────

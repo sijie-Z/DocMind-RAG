@@ -416,10 +416,11 @@ ADR-001 曾把「组织 = 知识库」冻结为路线语义（`docs/decisions/AD
 | `approval_timeout_seconds` | 整数，默认 `0` | `0` = 一直等；`>0` 时到期把任务置 `FAILED(approval_timeout)`，**不会**伪装成「被拒绝」（目前仅 API 可设） |
 
 - 停等时 SSE 发出 `approval_required`（或 `plan_approval_required`），随后 `done` 事件带 `task_state=waiting_approval`（或 `waiting_plan_approval`）。
-- 审批接口：`POST /api/v1/agent/tasks/{task_id}/approval`（`decision=approve|deny`，可选 `modified_instruction`（≤2000 字）与 `note`（≤500 字））；计划审批：`POST /api/v1/agent/tasks/{task_id}/plan-approval`（`decision=approve|edit|reject`，`edit` 时带 `edited_steps`；第一次 `reject` 触发一次 replan，第二次直接终态 `rejected`）。
+- 审批接口：`POST /api/v1/agent/tasks/{task_id}/approval`（`decision=approve|deny`，可选 `modified_instruction`（≤2000 字）、`note`（≤500 字）与 `approval_id`——取 `approval_required` 事件的 `args_hash` 做动作绑定；与当前待审批调用不匹配返回 409 `TASK_APPROVAL_STALE`）；计划审批：`POST /api/v1/agent/tasks/{task_id}/plan-approval`（`decision=approve|edit|reject`，`edit` 时带 `edited_steps`，可选 `plan_id` 做动作绑定；第一次 `reject` 触发一次 replan，第二次直接终态 `rejected`）。
 - `approve` 的粘滞范围是 **(tool_name, args) 指纹**：同一 run 内同一调用不再重复打扰；`deny` 让该调用不执行，并以结构化失败 `approval_denied` 交给反思器继续/收敛。
 - `approve + modified_instruction` 是「改指令续跑」：人工指导会注入后续步骤提示词。
-- 续跑可能停在下一个审批点；并发应答返回 409（`TASK_NOT_WAITING_APPROVAL` / `TASK_NOT_RESUMABLE` / `TASK_BUSY`）。
+- queue 模式（`AGENT_RUNTIME_MODE=queue`）：审批/决定会重建队列所有权与运行配置并重新入队一次 resume，由 worker 在租约/围栏下续跑；审批请求本身不做长执行，SSE 跟随同一 run 事件流（支持断线续读）。inline 模式保持原有 inline 续跑。
+- 续跑可能停在下一个审批点；并发/重复应答返回 409（`TASK_NOT_WAITING_APPROVAL` / `TASK_NOT_RESUMABLE` / `TASK_BUSY` / `TASK_APPROVAL_STALE`）。
 
 **Hooks（扩展点，默认关闭）**：进程内事件总线覆盖 agent 轮次与工具执行（`agent/pre_step`、`tools/pre_execute` 等），配置见 `backend/config/hooks.yaml` 与 README「Hooks 扩展点」段，语义与边界见 `docs/decisions/ADR-004-hooks.md`。`tools/pre_execute` 返回 `ask` 时复用同一 HITL 审批门，hook 不能绕过审批；`HOOKS_ENABLED=false` 时零读取、零行为变化。
 
@@ -923,7 +924,7 @@ alembic revision --autogenerate -m "描述"   # 新增迁移（开发）
   - 取消：`POST /api/v1/agent/tasks/{task_id}/cancel`。
 - 刷新页面/重连后：`GET /api/v1/agent/tasks/{task_id}` 会带回待审批详情与 `approval_expired` 判定；`GET /api/v1/agent/tasks/{task_id}/replay` 可看完整回放。
 - 审批超时：任务置 `FAILED(approval_timeout)`，API **不会**把它伪装成「被拒绝」；重新发起任务即可。
-- 应答时若返回 409：`TASK_NOT_WAITING_APPROVAL`（状态不符/已超时）、`TASK_NOT_RESUMABLE`（已终态）、`TASK_BUSY`（并发应答）。按错误码处理，不要重试轰炸。
+- 应答时若返回 409：`TASK_NOT_WAITING_APPROVAL`（状态不符/已超时）、`TASK_NOT_RESUMABLE`（已终态）、`TASK_BUSY`（并发应答/worker 仍持租约）、`TASK_APPROVAL_STALE`（应答绑定的动作/计划已不是当前待审批项）；queue 模式下对等待审批的任务直连 resume 返回 `TASK_WAITING_APPROVAL`（须先审批）。按错误码处理，不要重试轰炸。
 - 续跑后可能停在**下一个**审批点，这是预期行为（审批是按 `(tool, args)` 指纹粘滞的，不是一次性放行所有工具）。
 
 ### 7.4 切换组织后看不到旧会话

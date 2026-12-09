@@ -2057,6 +2057,8 @@ export default {
     stateCancelled: 'キャンセル済み',
     stateRunning: '実行中',
     stateWaitingApproval: '承認待ち',
+    stateRejected: '拒否済み',
+    statePaused: '一時停止',
     statePending: '待機中'
   },
   agentRuns: {

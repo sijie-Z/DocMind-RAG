@@ -409,10 +409,11 @@ ADR-001 once froze "organization = knowledge base" as the product semantic (`doc
 | `approval_timeout_seconds` | integer, default `0` | `0` waits forever; `>0` marks the task `FAILED(approval_timeout)` on expiry, never disguised as "denied" (API-only) |
 
 - On pause, the stream emits `approval_required` (or `plan_approval_required`), then `done` carries `task_state=waiting_approval` (or `waiting_plan_approval`).
-- Approval: `POST /api/v1/agent/tasks/{task_id}/approval` (`decision=approve|deny`, optional `modified_instruction` ≤2000 chars and `note` ≤500 chars). Plan approval: `POST /api/v1/agent/tasks/{task_id}/plan-approval` (`decision=approve|edit|reject`, with `edited_steps` for `edit`; the first `reject` triggers one replan, the second ends in terminal `rejected`).
+- Approval: `POST /api/v1/agent/tasks/{task_id}/approval` (`decision=approve|deny`, optional `modified_instruction` ≤2000 chars, `note` ≤500 chars, and `approval_id` — the `args_hash` from the `approval_required` event for action binding; a mismatch with the current pending call returns 409 `TASK_APPROVAL_STALE`). Plan approval: `POST /api/v1/agent/tasks/{task_id}/plan-approval` (`decision=approve|edit|reject`, with `edited_steps` for `edit` and optional `plan_id` for action binding; the first `reject` triggers one replan, the second ends in terminal `rejected`).
 - `approve` is sticky per **(tool_name, args) fingerprint** within the run; `deny` skips the call and feeds a structured `approval_denied` failure to the reflector.
 - `approve + modified_instruction` resumes with human guidance injected into later step prompts.
-- Resuming may stop at the next approval point; concurrent decisions return 409 (`TASK_NOT_WAITING_APPROVAL` / `TASK_NOT_RESUMABLE` / `TASK_BUSY`).
+- Queue mode (`AGENT_RUNTIME_MODE=queue`): an approval/decision re-establishes queue ownership + run config and re-enqueues one resume, executed by a worker under its lease/fence; the decision request itself never runs the continuation inline. SSE follows the same run event stream (reconnect-capable). Inline mode keeps the existing inline resume.
+- Resuming may stop at the next approval point; concurrent/duplicate decisions return 409 (`TASK_NOT_WAITING_APPROVAL` / `TASK_NOT_RESUMABLE` / `TASK_BUSY` / `TASK_APPROVAL_STALE`).
 
 **Hooks (extension points, off by default)**: an in-process event bus covers agent turns and tool execution (`agent/pre_step`, `tools/pre_execute`, ...). See `backend/config/hooks.yaml`, the "Hooks extension points" section in README_EN, and `docs/decisions/ADR-004-hooks.md` for semantics and boundaries. `ask` on `tools/pre_execute` reuses the same HITL approval gate — hooks cannot bypass approval; `HOOKS_ENABLED=false` means no file read and no behavior change.
 
@@ -919,7 +920,7 @@ This is normal HITL, not a hang:
   - Cancel: `POST /api/v1/agent/tasks/{task_id}/cancel`.
 - After refresh/reconnect: `GET /api/v1/agent/tasks/{task_id}` returns pending approval details and `approval_expired`; `GET /api/v1/agent/tasks/{task_id}/replay` returns the full replay.
 - Approval timeout: the task becomes `FAILED(approval_timeout)`; the API never disguises it as "denied". Start a new task.
-- 409 on decision: `TASK_NOT_WAITING_APPROVAL` (wrong state / already expired), `TASK_NOT_RESUMABLE` (terminal), `TASK_BUSY` (concurrent decision). Handle the code; do not retry in a loop.
+- 409 on decision: `TASK_NOT_WAITING_APPROVAL` (wrong state / already expired), `TASK_NOT_RESUMABLE` (terminal), `TASK_BUSY` (concurrent decision / worker still holds the lease), `TASK_APPROVAL_STALE` (the bound action/plan is no longer the pending one); in queue mode a bare resume of a waiting task returns `TASK_WAITING_APPROVAL` (decide first). Handle the code; do not retry in a loop.
 - A resumed run may stop at the **next** approval point. Approvals are sticky per `(tool, args)` fingerprint, not a blanket approval for all tools.
 
 ### 7.4 Old conversations disappear after switching organizations

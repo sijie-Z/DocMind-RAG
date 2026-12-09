@@ -36,6 +36,16 @@ from app.core.redis import redis_client
 logger = logging.getLogger(__name__)
 
 TERMINAL_FIELD = "terminal"
+# Batch 53: a HITL pause seals the episode with ``terminal=1`` (so live followers
+# close) but must remain replayable across the approval: ``pause=1`` tells the
+# follower that this terminal entry is an episode boundary, not a run end.
+PAUSE_FIELD = "pause"
+
+# Explicit, server-issued continuation kinds.  A RUNNING row delivered with one
+# of these was already CAS-transitioned by a decision/resume endpoint, so the
+# claim must NOT treat it as a stale-lease crash (no FAILED detour, no retry
+# budget consumption, no misleading runtime_lease_expired error).
+CLEAN_RESUME_KINDS = frozenset({"approval_resume", "manual_resume"})
 
 
 class RuntimeUnavailable(RuntimeError):
@@ -284,7 +294,7 @@ async def refresh_ownership_ttl(task_id: str, *, ttl_seconds: int | None = None)
 
 async def enqueue_run(task_id: str, *, claim_kind: str = "fresh") -> str:
     """XADD a run to the queue (bounded). Returns the stream entry id."""
-    if claim_kind not in ("fresh", "resume"):
+    if claim_kind not in ("fresh", "resume", *CLEAN_RESUME_KINDS):
         raise ValueError(f"非法 claim_kind: {claim_kind!r}")
     fields = {
         "task_id": str(task_id),
@@ -388,6 +398,7 @@ async def publish_event(
     data: dict[str, Any] | None,
     *,
     terminal: bool = False,
+    pause: bool = False,
 ) -> str:
     """Append one event to the run stream (bounded MAXLEN + explicit TTL)."""
     fields = {
@@ -395,6 +406,8 @@ async def publish_event(
         "data": json.dumps(data or {}, ensure_ascii=False, default=str),
         TERMINAL_FIELD: "1" if terminal else "0",
     }
+    if pause:
+        fields[PAUSE_FIELD] = "1"
     try:
         client = _redis()
         entry_id = await client.xadd(
@@ -426,6 +439,22 @@ async def stream_exists(task_id: str) -> bool:
 async def first_event_id(task_id: str) -> str | None:
     try:
         rows = await _redis().xrange(keys.events_key(task_id), "-", "+", count=1)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeUnavailable(f"事件流读取失败: {exc}") from exc
+    if not rows:
+        return None
+    return str(rows[0][0])
+
+
+async def last_event_id(task_id: str) -> str | None:
+    """Newest entry id, or None when the stream is absent.
+
+    Used by queue-mode approval/resume to follow only the *new* episode: the
+    cursor is read before enqueueing so the next worker's events are never
+    skipped by a read-after-enqueue race.
+    """
+    try:
+        rows = await _redis().xrevrange(keys.events_key(task_id), "+", "-", count=1)
     except Exception as exc:  # noqa: BLE001
         raise RuntimeUnavailable(f"事件流读取失败: {exc}") from exc
     if not rows:

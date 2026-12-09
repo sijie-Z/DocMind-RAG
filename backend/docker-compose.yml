@@ -49,6 +49,10 @@ services:
       - DATABASE_MAX_OVERFLOW=30
       # issue #207：打开 31 个 Prometheus 指标（此前默认 no-op）
       - PROMETHEUS_ENABLED=true
+      # 批次五十三：API 与 agent-worker 共用同一个运行时开关（queue = API 只入队、
+      # 独立 worker 消费；inline = 旧的内联执行，默认回退）。经 --env-file
+      # .env.docker 或 shell 环境设置，一处切换两端。
+      - AGENT_RUNTIME_MODE=${AGENT_RUNTIME_MODE:-inline}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -129,6 +133,58 @@ services:
       - "host.docker.internal:host-gateway"
     networks:
       - docmind-network
+    restart: unless-stopped
+
+  # Agent Runtime execution plane（批次五十三）：queue 模式下 API 只负责入队
+  # （AGENT_RUNTIME_MODE=queue），本服务消费 Redis Streams agent:runs 并执行
+  # PER loop；与上面的文档处理 worker（Kafka）刻意分开，伸缩口径不同。
+  # 无端口、无卷：健康信号是心跳文件（exec 探针），不是 HTTP。
+  agent-worker:
+    build: .
+    container_name: docmind-agent-worker
+    command: ["python", "start_agent_worker.py"]
+    env_file:
+      - .env.docker
+    environment:
+      # 与 backend 同一个开关（Compose 插值默认 inline，旧行为零变化）。
+      AGENT_RUNTIME_MODE: ${AGENT_RUNTIME_MODE:-inline}
+      # 心跳文件：容器内固定 /tmp；未设置时应用走临时目录默认值。
+      # 探针脚本按 AGENT_WORKER_HEARTBEAT_MAX_AGE_SECONDS（默认 60s）判新鲜度。
+      AGENT_WORKER_HEARTBEAT_FILE: /tmp/agent_worker.heartbeat
+      # issue #207：worker 侧同样开启指标
+      PROMETHEUS_ENABLED: "true"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # 消费循环每轮刷新心跳文件；进程冻结 / 消费循环卡死时心跳过期，
+      # 脚本以退出码 1 结束 → 容器 unhealthy（WORKDIR=/app）。
+      test: ["CMD", "python", "scripts/check_agent_worker_health.py"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # Agent run 含 LLM / RAG / 工具调用，给 2 CPU / 1G 上限；
+    # 预留 0.25 CPU / 256M 保证调度与心跳循环持续运行。
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+    extra_hosts:
+      # 与 worker 一致：Agent 工具 / Embedding 默认可能指向宿主机 Ollama
+      - "host.docker.internal:host-gateway"
+    networks:
+      - docmind-network
+    # 优雅停机宽限：必须大于 worker 的在飞宽限（默认 25s），留出释放租约/退出时间。
+    stop_grace_period: 45s
     restart: unless-stopped
 
   # MySQL 8 with UTF8MB4

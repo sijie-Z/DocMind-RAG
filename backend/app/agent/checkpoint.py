@@ -26,12 +26,13 @@ import hashlib
 import json
 import logging
 import math
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
@@ -39,6 +40,11 @@ from app.agent import steering, tool_ledger
 from app.agent.tool_pairs import validate_tool_pairs
 from app.core.database import AsyncSessionLocal
 from app.core.log_safety import log_safe
+from app.core.prometheus import (
+    AGENT_APPROVAL_RESUME_TOTAL,
+    AGENT_APPROVAL_WAIT_SECONDS,
+    AGENT_RUN_STATE_TOTAL,
+)
 from app.core.redis import redis_client
 from app.exceptions import ConflictError, NotFoundError
 from app.models.agent_task import AgentTask, TaskStatus
@@ -123,6 +129,48 @@ class TaskWaitingPlanApprovalError(ConflictError):
 
     error_code = "TASK_WAITING_PLAN_APPROVAL"
     message = "任务正在等待计划审批，请先批准/编辑/拒绝该计划"
+
+
+class TaskWaitingApprovalError(ConflictError):
+    """任务正在等待工具审批：直连 resume 被拒——必须经 approval 端点应答。"""
+
+    error_code = "TASK_WAITING_APPROVAL"
+    message = "任务正在等待审批，请先批准/拒绝该工具调用"
+
+
+class TaskApprovalStaleError(ConflictError):
+    """应答绑定的审批对象（args 指纹 / plan id）与当前待审批项不一致。
+
+    典型场景：客户端重试了一个已经被处理过的旧请求，而 run 已经恢复并暂停
+    在**另一个**审批点——不绑定对象会把旧决定误用到新动作上。
+    """
+
+    error_code = "TASK_APPROVAL_STALE"
+    message = "待审批对象已变化，请刷新审批卡后重试"
+
+
+def _record_run_state(state: str) -> None:
+    """Best-effort state counter (never affects the state machine)."""
+    try:
+        AGENT_RUN_STATE_TOTAL.labels(state=state).inc()
+    except Exception:  # noqa: BLE001 - observability must never break a run
+        pass
+
+
+def _record_approval_wait(pending: dict[str, Any]) -> None:
+    try:
+        requested = pending.get("requested_at")
+        if isinstance(requested, (int, float)) and not isinstance(requested, bool):
+            AGENT_APPROVAL_WAIT_SECONDS.observe(max(0.0, time.time() - float(requested)))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _record_approval_resume(*, mode: str, decision: str) -> None:
+    try:
+        AGENT_APPROVAL_RESUME_TOTAL.labels(mode=mode, decision=decision).inc()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _lock_key(task_id: str) -> str:
@@ -1045,6 +1093,7 @@ async def mark_terminal(
                     task.last_error = str(error)[:2000]
                     task.last_error_type = (error_type or "")[:50] or None
                 await db.commit()
+                _record_run_state(to.value.lower())
                 await revoke_runtime_ownership(task_id)
         except Exception as e:
             last_exc = e
@@ -1199,6 +1248,7 @@ async def mark_waiting_approval(task_id: str | None) -> bool:
         return False
     # C3a：本 run 在审批点结束——本回合已登记、未派发的调用补写 TOOL_NOT_STARTED
     # （resume 后模型会以新的 call_id 重新登记；旧账不得悬空）。
+    _record_run_state("waiting_approval")
     await tool_ledger.synthesize_terminal(task_id, reason="interrupt")
     await release_task(task_id)
     return True
@@ -1242,19 +1292,30 @@ async def apply_approval_decision(
     decision: str,
     modified_instruction: str | None = None,
     note: str | None = None,
+    approval_id: str | None = None,
+    queue_resume: bool = False,
 ) -> tuple[AgentTask, dict[str, Any] | None, dict[str, Any]]:
-    """审批应答的同步预检 + 记账 + 认领（端点在开流之前调用）。
+    """审批应答的同步预检 + 记账 + 单次 CAS（端点在开流之前调用）。
 
-    单写者顺序：拿租约 → 读行/快照 → 校验（waiting_approval + 有 pending）
-    → 写决定账本（approve + modified_instruction 同时追加 steering 指令）
-    → WAITING_APPROVAL→RUNNING（retry_count += 1）→ 返回 (task, envelope, record)。
-    任何失败路径都释放租约（让调用方拿到 409 后可立即重试）。
+    单写者顺序（批次五十三）：拿恢复锁 → 读行/快照 → 校验（waiting_approval +
+    有 pending + 可选动作指纹绑定）→ 写决定账本（approve + modified_instruction
+    同时追加 steering 指令）→ **条件 UPDATE**：
+    ``WHERE id AND status=WAITING_APPROVAL AND user_id=… [AND org=…]``。
+    与取消/并发应答竞争时只有一个事务能命中 rowcount=1，另一个收到 409。
+
+    - ``queue_resume=False``（inline 既有语义）：retry_count += 1，撤销队列所有权，
+      恢复锁由后续 inline resume 持有。
+    - ``queue_resume=True``（批次五十三 queue 模式）：retry_count 不变（审批不是
+      崩溃重试，不消耗 attempt 预算），**不撤销**队列所有权；端点随后重建
+      owner/config 并入队，worker 以 approval_resume 领取续跑。
 
     409 语义（AppError 子类）：
       - 行终态 → TaskNotResumableError（state=…）；已 cancelled 的任务应答被拒，
         不再"复活"；
       - 非 waiting_approval / 无 pending / 快照损坏 → TaskNotWaitingApprovalError；
-      - 并发（租约被持有）→ TaskBusyError；
+      - 动作指纹不匹配（旧请求重试到新审批点）→ TaskApprovalStaleError；
+      - 并发（恢复锁被持有 / CAS 输给取消或另一应答）→ TaskBusyError 或
+        TaskNotWaitingApprovalError；
       - 审批等待超时（approval.py：expires_at 已过）→ 如实置 FAILED +
         error_type="approval_timeout" 后按 409 上报（**绝不**伪装成"被拒绝"）。
     """
@@ -1307,6 +1368,15 @@ async def apply_approval_decision(
             from app.agent import approval as _approval
 
             pending = run_state["pending_approval"]
+            if approval_id:
+                # 动作绑定：只接受指向**当前**待审批调用（参数指纹/调用 id）的
+                # 应答。旧请求重试到新审批点时拒绝，绝不把旧决定套用到新动作。
+                expected = pending.get("args_hash") or pending.get("tool_call_id")
+                if expected and str(approval_id) != str(expected):
+                    raise TaskApprovalStaleError(
+                        "待审批工具调用已变化（参数指纹不匹配），请刷新后重试",
+                        detail={"task_id": task_id, "state": task.status.value},
+                    )
             if _approval.approval_expired(pending):
                 # 超时：不写任何决定，退出会话后如实置 FAILED(approval_timeout)。
                 expired_pending = pending
@@ -1333,20 +1403,71 @@ async def apply_approval_decision(
                 if record["modified_instruction"]:
                     # 改指令续跑：指令入 run_state.steering，resume 时注入步骤
                     # 提示词（见 loop.run 的 human_guidance 提取）。
-                    steering = run_state.get("steering")
-                    if not isinstance(steering, list):
-                        steering = []
-                    steering.append(record["modified_instruction"])
-                    run_state["steering"] = steering
+                    human_steering = run_state.get("steering")
+                    if not isinstance(human_steering, list):
+                        human_steering = []
+                    human_steering.append(record["modified_instruction"])
+                    run_state["steering"] = human_steering
                 run_state.pop("pending_approval", None)
                 envelope["run"] = run_state
                 envelope["updated_by"] = f"approval_{decision}"
-                task.context_snapshot = envelope
-                task.transition(TaskStatus.RUNNING)
-                task.retry_count += 1
+
+                # 单次 CAS：审批/取消/重复应答只能有一个赢家。
+                values: dict[str, Any] = {
+                    "status": TaskStatus.RUNNING,
+                    "context_snapshot": envelope,
+                }
+                if not queue_resume:
+                    values["retry_count"] = AgentTask.retry_count + 1
+                conditions = [
+                    AgentTask.id == task_id,
+                    AgentTask.status == TaskStatus.WAITING_APPROVAL,
+                    AgentTask.user_id == user_id,
+                ]
+                if organization_id is not None:
+                    conditions.append(AgentTask.organization_id == organization_id)
+                result = await db.execute(
+                    update(AgentTask)
+                    .where(*conditions)
+                    .values(**values)
+                    .execution_options(synchronize_session=False)
+                )
                 await db.commit()
-                # 批次四十八 B-1：审批应答由 inline resume 接管，撤销队列所有权。
-                await revoke_runtime_ownership(task_id)
+                if result.rowcount != 1:
+                    # 输了竞争（取消先落 / 另一应答先落 / 外部状态变化）——
+                    # 绝不覆盖赢家，按当前真实状态回 409。
+                    db.expire_all()
+                    fresh = await _load_task_row(db, task_id)
+                    if fresh is None:
+                        raise TaskNotFoundError("任务不存在或无权访问")
+                    if fresh.is_terminal:
+                        raise TaskNotResumableError(
+                            f"任务已处于终态 {fresh.status.value}，无待审批请求可应答",
+                            detail={"task_id": task_id, "state": fresh.status.value},
+                        )
+                    raise TaskNotWaitingApprovalError(
+                        f"任务当前状态为 {fresh.status.value}，没有待审批的请求",
+                        detail={"task_id": task_id, "state": fresh.status.value},
+                    )
+
+                # 会话对象与 CAS 结果对齐（update 使用了 synchronize_session=False）。
+                # 仍走状态机：对象当前态是 CAS 前读到的 WAITING_APPROVAL，
+                # RUNNING 是合法边；仅内存同步，不再触发第二次 UPDATE。
+                task.transition(TaskStatus.RUNNING)
+                task.context_snapshot = envelope
+                if not queue_resume:
+                    task.retry_count = int(task.retry_count or 0) + 1
+                _record_approval_wait(pending)
+                _record_approval_resume(
+                    mode="queue" if queue_resume else "inline", decision=decision
+                )
+                if queue_resume:
+                    # queue 模式：恢复锁必须在 worker 领取前释放，否则 worker
+                    # 会把 delivery 当作 inline 占用而跳过。
+                    await release_task(task_id)
+                else:
+                    # 批次四十八 B-1：inline 审批续跑接管，撤销队列所有权。
+                    await revoke_runtime_ownership(task_id)
                 return task, envelope, record
 
         # ── 超时分支（会话已退出，避免嵌套会话写）──
@@ -1484,6 +1605,7 @@ async def mark_waiting_plan_approval(task_id: str | None) -> bool:
             "mark_waiting_plan_approval 写入失败 (task=%s): %s", log_safe(task_id), log_safe(e)
         )
         return False
+    _record_run_state("waiting_plan_approval")
     await release_task(task_id)
     return True
 
@@ -1528,12 +1650,20 @@ async def apply_plan_approval_decision(
     decision: str,
     edited_steps: list | None = None,
     note: str | None = None,
+    plan_id: str | None = None,
+    queue_resume: bool = False,
 ) -> tuple[AgentTask, dict[str, Any] | None, dict[str, Any]]:
-    """计划审批应答的同步预检 + 记账 + 认领（端点在开流之前调用）。
+    """计划审批应答的同步预检 + 记账 + 单次 CAS（端点在开流之前调用）。
 
-    单写者顺序：拿租约 → 读行/快照 → 校验（waiting_plan_approval + 有 pending）
-    → 记账 → WAITING_PLAN_APPROVAL→RUNNING（retry_count += 1）→ 返回
-    (task, envelope, record)。任何失败路径都释放租约。
+    单写者顺序（批次五十三）：拿恢复锁 → 读行/快照 → 校验
+    （waiting_plan_approval + 有 pending + 可选 plan_id 绑定）→ 记账 →
+    **条件 UPDATE** ``WHERE id AND status=WAITING_PLAN_APPROVAL AND user_id=…``。
+    与取消/并发应答竞争时只有一个事务命中 rowcount=1。
+
+    - ``queue_resume=False``（inline 既有语义）：retry_count += 1，撤销队列所有权；
+    - ``queue_resume=True``（queue 模式）：retry_count 不变（审批不是崩溃重试），
+      不撤销队列所有权；端点重建 owner/config 并入队，worker 以 approval_resume
+      领取续跑。
 
     - approve：弹掉 pending（= 计划获准，resume 直接执行）；
     - edit：_build_edited_steps 校验后整体替换快照 plan.steps（弹掉 pending）；
@@ -1545,7 +1675,8 @@ async def apply_plan_approval_decision(
 
     409 语义（AppError 子类）：终态 → TaskNotResumableError；非
     waiting_plan_approval / 无 pending / 快照损坏 → TaskNotWaitingPlanApprovalError；
-    并发（租约被持有）→ TaskBusyError。
+    plan_id 不匹配 → TaskApprovalStaleError；并发（恢复锁/CAS 输家）→
+    TaskBusyError 或 TaskNotWaitingPlanApprovalError。
     """
     if decision not in ("approve", "edit", "reject"):
         raise ValueError(f"非法计划审批决定: {decision!r}")
@@ -1598,16 +1729,59 @@ async def apply_plan_approval_decision(
                     "任务快照缺少计划，无法应答",
                     detail={"task_id": task_id, "state": task.status.value},
                 )
+            current_plan_id = pending.get("plan_id") or plan_data.get("id")
+            if plan_id:
+                # 动作绑定：旧请求重试到新计划时拒绝，绝不错批另一版计划。
+                if current_plan_id and str(plan_id) != str(current_plan_id):
+                    raise TaskApprovalStaleError(
+                        "待审批计划已变化（plan_id 不匹配），请刷新后重试",
+                        detail={"task_id": task_id, "state": task.status.value},
+                    )
 
             now_iso = datetime.utcnow().isoformat() + "Z"
             record: dict[str, Any] = {
                 "decision": decision,
-                "plan_id": pending.get("plan_id") or plan_data.get("id"),
+                "plan_id": current_plan_id,
                 "step_count": len(pending.get("steps") or []),
                 "note": (str(note).strip()[:500] or None) if note else None,
                 "decided_by": user_id,
                 "decided_at": now_iso,
             }
+
+            def _conditions() -> list[Any]:
+                conditions = [
+                    AgentTask.id == task_id,
+                    AgentTask.status == TaskStatus.WAITING_PLAN_APPROVAL,
+                    AgentTask.user_id == user_id,
+                ]
+                if organization_id is not None:
+                    conditions.append(AgentTask.organization_id == organization_id)
+                return conditions
+
+            async def _cas(values: dict[str, Any]):
+                result = await db.execute(
+                    update(AgentTask)
+                    .where(*_conditions())
+                    .values(**values)
+                    .execution_options(synchronize_session=False)
+                )
+                await db.commit()
+                return result
+
+            async def _conflict() -> None:
+                db.expire_all()
+                fresh = await _load_task_row(db, task_id)
+                if fresh is None:
+                    raise TaskNotFoundError("任务不存在或无权访问")
+                if fresh.is_terminal:
+                    raise TaskNotResumableError(
+                        f"任务已处于终态 {fresh.status.value}，无待审批计划可应答",
+                        detail={"task_id": task_id, "state": fresh.status.value},
+                    )
+                raise TaskNotWaitingPlanApprovalError(
+                    f"任务当前状态为 {fresh.status.value}，没有待审批的计划",
+                    detail={"task_id": task_id, "state": fresh.status.value},
+                )
 
             if decision in ("approve", "edit"):
                 if decision == "edit":
@@ -1619,12 +1793,28 @@ async def apply_plan_approval_decision(
                 run_state.pop("pending_plan_approval", None)
                 envelope["run"] = run_state
                 envelope["updated_by"] = f"plan_{decision}"
-                task.context_snapshot = envelope
+                values: dict[str, Any] = {
+                    "status": TaskStatus.RUNNING,
+                    "context_snapshot": envelope,
+                }
+                if not queue_resume:
+                    values["retry_count"] = AgentTask.retry_count + 1
+                result = await _cas(values)
+                if result.rowcount != 1:
+                    await _conflict()
                 task.transition(TaskStatus.RUNNING)
-                task.retry_count += 1
-                await db.commit()
-                # 批次四十八 B-1：计划审批后的续跑由 inline 端点执行，撤销队列所有权。
-                await revoke_runtime_ownership(task_id)
+                task.context_snapshot = envelope
+                if not queue_resume:
+                    task.retry_count = int(task.retry_count or 0) + 1
+                _record_approval_wait(pending)
+                _record_approval_resume(
+                    mode="queue" if queue_resume else "inline", decision=decision
+                )
+                if queue_resume:
+                    await release_task(task_id)
+                else:
+                    # 批次四十八 B-1：计划审批后的 inline 续跑撤销队列所有权。
+                    await revoke_runtime_ownership(task_id)
                 return task, envelope, record
 
             # ── reject ──
@@ -1635,15 +1825,26 @@ async def apply_plan_approval_decision(
             if rejections > MAX_PLAN_APPROVAL_REJECTIONS:
                 # 第二次拒绝：终态 REJECTED（重规划机会已用尽——绝不无限重规划）。
                 envelope["updated_by"] = "plan_reject_terminal"
-                task.context_snapshot = envelope
-                task.transition(TaskStatus.REJECTED)
                 reason = record["note"] or "（未附理由）"
-                task.last_error = (
+                error_text = (
                     f"计划被用户拒绝（第 {rejections} 次，重规划上限 "
                     f"{MAX_PLAN_APPROVAL_REJECTIONS} 次）：{reason}"
                 )[:2000]
+                result = await _cas(
+                    {
+                        "status": TaskStatus.REJECTED,
+                        "context_snapshot": envelope,
+                        "last_error": error_text,
+                        "last_error_type": "plan_rejected",
+                        "completed_at": datetime.utcnow(),
+                    }
+                )
+                if result.rowcount != 1:
+                    await _conflict()
+                task.transition(TaskStatus.REJECTED)
+                task.context_snapshot = envelope
+                task.last_error = error_text
                 task.last_error_type = "plan_rejected"
-                await db.commit()
                 record.update(
                     {
                         "terminal": True,
@@ -1651,6 +1852,11 @@ async def apply_plan_approval_decision(
                         "message": "计划已再次被拒绝，重规划机会已用尽，任务终止（rejected）",
                     }
                 )
+                _record_approval_wait(pending)
+                _record_approval_resume(
+                    mode="queue" if queue_resume else "inline", decision=decision
+                )
+                _record_run_state("rejected")
                 # 终态收尾纪律与 mark_terminal 一致：释放租约 + 清转向缓冲。
                 await revoke_runtime_ownership(task_id)
                 await release_task(task_id)
@@ -1666,16 +1872,191 @@ async def apply_plan_approval_decision(
                 "at": now_iso,
             }
             envelope["updated_by"] = "plan_reject_replan"
-            task.context_snapshot = envelope
+            values = {"status": TaskStatus.RUNNING, "context_snapshot": envelope}
+            if not queue_resume:
+                values["retry_count"] = AgentTask.retry_count + 1
+            result = await _cas(values)
+            if result.rowcount != 1:
+                await _conflict()
             task.transition(TaskStatus.RUNNING)
-            task.retry_count += 1
-            await db.commit()
+            task.context_snapshot = envelope
+            if not queue_resume:
+                task.retry_count = int(task.retry_count or 0) + 1
             record.update({"rejections": rejections, "replan": True})
-            await revoke_runtime_ownership(task_id)
+            _record_approval_wait(pending)
+            _record_approval_resume(mode="queue" if queue_resume else "inline", decision=decision)
+            if queue_resume:
+                await release_task(task_id)
+            else:
+                await revoke_runtime_ownership(task_id)
             return task, envelope, record
     except Exception:
         await release_task(task_id)
         raise
+
+
+async def cancel_waiting_task(
+    task_id: str,
+    *,
+    error: str = "用户取消（等待人工决策中）",
+    error_type: str = "user_cancelled",
+) -> bool:
+    """CAS-cancel a run that is waiting for a human decision.
+
+    ``UPDATE ... WHERE status IN (WAITING_APPROVAL, WAITING_PLAN_APPROVAL,
+    PAUSED)`` is the single winner against an approval/plan-approval decision
+    (which CASes the same row from the same expected states).  Only the winner
+    returns True; the caller must then re-read the row to answer honestly
+    (idempotent cancelled / 409 terminal / 202 active-run cancel request).
+
+    Side effects mirror ``mark_terminal(CANCELLED)``: synthesize unfinished
+    tool calls, release the inline lock, revoke queue ownership, clear steering.
+    """
+    if not task_id:
+        return False
+    if not await fence_allows(task_id):
+        logger.warning("runtime fence: 拒绝过期 worker 的取消写入 (task=%s)", log_safe(task_id))
+        return False
+    won = False
+    try:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                update(AgentTask)
+                .where(
+                    AgentTask.id == task_id,
+                    AgentTask.status.in_(
+                        (
+                            TaskStatus.WAITING_APPROVAL,
+                            TaskStatus.WAITING_PLAN_APPROVAL,
+                            TaskStatus.PAUSED,
+                        )
+                    ),
+                )
+                .values(
+                    status=TaskStatus.CANCELLED,
+                    last_error=str(error)[:2000],
+                    last_error_type=(error_type or "user_cancelled")[:50],
+                    completed_at=datetime.utcnow(),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            won = result.rowcount == 1
+    except Exception as e:  # noqa: BLE001 - caller reports 503 and retries
+        logger.warning(
+            "cancel_waiting_task 写入失败（task=%s）: %s", log_safe(task_id), log_safe(e)
+        )
+        return False
+    if not won:
+        return False
+    _record_run_state("cancelled")
+    await tool_ledger.synthesize_terminal(task_id, reason="cancel")
+    await release_task(task_id)
+    await revoke_runtime_ownership(task_id)
+    await steering.clear_steers(task_id)
+    return True
+
+
+async def prepare_queue_resume(
+    *,
+    task_id: str,
+    user_id: int,
+    organization_id: int | None = None,
+) -> tuple[AgentTask, dict[str, Any] | None]:
+    """Pre-flight + CAS for a queue-mode ``POST /tasks/{id}/resume``.
+
+    Unlike the inline ``begin_resume`` this never takes the inline Redis lock and
+    never revokes queue ownership — the endpoint instead re-arms owner/config
+    and enqueues a ``manual_resume`` continuation for a worker to claim.
+
+    - ready final snapshot → returned as-is (read-only delivery, caller replays);
+    - terminal → 409 ``TASK_NOT_RESUMABLE``;
+    - waiting plan approval → 409 ``TASK_WAITING_PLAN_APPROVAL``;
+    - waiting tool approval → 409 ``TASK_WAITING_APPROVAL`` (must decide first);
+    - pending cancel flag → converge CANCELLED and 409;
+    - FAILED / WAITING_TOOL / WAITING_HUMAN / PAUSED → CAS to RUNNING
+      (queue attempts are tracked by crash claims, so a human-initiated resume
+      does not consume the attempt budget);
+    - PENDING / RUNNING → left as-is for the worker's fresh / explicit-resume
+      claim.
+    """
+    task, payload = await load_for_resume(
+        task_id=task_id, user_id=user_id, organization_id=organization_id
+    )
+    if is_ready_final_snapshot(payload):
+        return task, payload
+    if task.is_terminal:
+        raise TaskNotResumableError(
+            f"任务已处于终态 {task.status.value}，不可恢复",
+            detail={"task_id": task_id, "state": task.status.value},
+        )
+    if task.status == TaskStatus.WAITING_PLAN_APPROVAL:
+        raise TaskWaitingPlanApprovalError(
+            "任务正在等待计划审批，请先经 plan-approval 应答（批准/编辑/拒绝）",
+            detail={"task_id": task_id, "state": task.status.value},
+        )
+    if task.status == TaskStatus.WAITING_APPROVAL:
+        raise TaskWaitingApprovalError(
+            "任务正在等待工具审批，请先经 approval 端点应答（批准/拒绝）",
+            detail={"task_id": task_id, "state": task.status.value},
+        )
+    if await is_cancel_requested(task_id):
+        # A cancel flag left by a dead active run: converge honestly, never
+        # resurrect a cancelled task through resume.
+        await mark_terminal(
+            task_id,
+            TaskStatus.CANCELLED,
+            error="用户取消（resume 前观察到取消旗）",
+            error_type="user_cancelled",
+        )
+        raise TaskNotResumableError(
+            "任务已被取消，不可恢复",
+            detail={"task_id": task_id, "state": "cancelled"},
+        )
+
+    resumable_from = (
+        TaskStatus.FAILED,
+        TaskStatus.WAITING_TOOL,
+        TaskStatus.WAITING_HUMAN,
+        TaskStatus.PAUSED,
+    )
+    if task.status in resumable_from:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                update(AgentTask)
+                .where(
+                    AgentTask.id == task_id,
+                    AgentTask.status == task.status,
+                )
+                .values(status=TaskStatus.RUNNING)
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            if result.rowcount != 1:
+                fresh = await load_task(
+                    task_id=task_id, user_id=user_id, organization_id=organization_id
+                )
+                if fresh.is_terminal:
+                    raise TaskNotResumableError(
+                        f"任务已处于终态 {fresh.status.value}，不可恢复",
+                        detail={"task_id": task_id, "state": fresh.status.value},
+                    )
+                raise TaskBusyError(
+                    "任务状态已被另一个请求改变，请刷新后重试",
+                    detail={"task_id": task_id, "state": fresh.status.value},
+                )
+        # In-memory sync only (CAS already committed); keep the state-machine
+        # validation instead of a bare status assignment.
+        task.transition(TaskStatus.RUNNING)
+    # Mirror begin_resume: close the interrupted attempt's tool ledger before
+    # the resumed loop registers new calls.  Idempotent / best-effort.
+    try:
+        await tool_ledger.synthesize_terminal(task_id, reason="interrupt")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "queue resume 遗留账目收敛失败（task=%s）: %s", log_safe(task_id), log_safe(e)
+        )
+    return task, payload
 
 
 # ── 读路径 / resume 认领 ─────────────────────────────────────────────────────

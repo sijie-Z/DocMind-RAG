@@ -2069,6 +2069,8 @@ export default {
     stateCancelled: 'Cancelled',
     stateRunning: 'Running',
     stateWaitingApproval: 'Awaiting approval',
+    stateRejected: 'Rejected',
+    statePaused: 'Paused',
     statePending: 'Queued'
   },
   agentRuns: {

@@ -16,10 +16,12 @@ Guarantees (tested):
 - failures end in FAILED + terminal event (never a silent hang);
 - per-worker semaphore + per-org Redis counter bound concurrency.
 
-HITL boundary: approval / plan-approval pauses are set by the loop (existing
-behavior); the worker seals the stream with ``task_state=waiting_*`` and exits.
-Those runs are resumed by the existing inline approval/resume endpoints — queue
-mode does not re-claim post-approval runs in this batch.
+HITL (batch 53): approval / plan-approval pauses are first-class non-terminal
+states.  At a pause the worker publishes an episode-ending ``done`` frame
+(``terminal=1`` + transport ``pause=1``), keeps queue ownership/config alive and
+exits **without** cleanup; the approval endpoint CASes the decision, re-arms
+ownership/config and enqueues an ``approval_resume`` delivery.  Queue mode never
+executes the post-approval continuation inline.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import contextlib
 import functools
 import logging
 import os
+import signal
 import socket
 import time
 import uuid
@@ -48,6 +51,7 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.error_mapping import public_agent_event_data, public_exception_message
 from app.core.log_safety import log_safe
+from app.core.prometheus import AGENT_WORKER_INFLIGHT_RUNS
 from app.models.agent_task import TaskStatus
 from app.models.user import User
 from app.services.llm_settings_service import resolve_for_user
@@ -56,6 +60,9 @@ logger = logging.getLogger(__name__)
 
 RunAgentFn = Callable[..., AsyncGenerator[AgentEvent, None]]
 ResolveLLMFn = Callable[[dict[str, Any]], Awaitable[tuple[Any, str | None]]]
+
+# DB states that end an execution episode but are NOT terminal for the run.
+PAUSED_STATES = frozenset({"waiting_approval", "waiting_plan_approval"})
 
 
 class LeaseLost(RuntimeError):
@@ -132,7 +139,7 @@ async def _default_run_agent(
             request_id=cfg.get("request_id"),
             llm_client=llm_client,
             llm_model=llm_model,
-            task_id=task_id,
+            existing_task_id=task_id,
             fence=fence,
         )
     async for event in agen:
@@ -209,6 +216,112 @@ async def _seal(
         # duplicate must not re-run a finished/queued-away task.
     await store.cleanup_terminal(task_id)
     return True
+
+
+async def _seal_paused(
+    task_id: str,
+    state: str,
+    *,
+    token: str,
+    acc: FinalAnswerAccumulator | None = None,
+) -> bool:
+    """End the execution episode at a HITL pause **without** ending the run.
+
+    The frame is transport-terminal (live followers close, reconnect probes stay
+    honest) and pause-marked (replay can cross it after approval).  Ownership and
+    run config are kept — and their TTL refreshed — so the approval endpoint can
+    re-enqueue the continuation and a worker can claim it.  No terminal cleanup.
+    """
+    if not await store.lease_owned(task_id, token):
+        logger.warning("租约已丢失，拒绝发布暂停事件（task=%s）", log_safe(task_id))
+        return False
+    data: dict[str, Any] = {
+        "type": "done",
+        "content": "",
+        "task_id": task_id,
+        "task_state": _sse_task_state(state),
+    }
+    try:
+        await store.publish_event(task_id, "done", data, terminal=True, pause=True)
+    except store.RuntimeUnavailable as exc:
+        # The DB pause is authoritative; a missing transport frame degrades to
+        # the follower's terminal_probe on reconnect.  Keep ownership either way.
+        logger.warning("暂停事件发布失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+    await store.refresh_ownership_ttl(task_id)
+    return True
+
+
+async def _seal_if_terminal(
+    task_id: str,
+    state: str | None,
+    *,
+    token: str,
+    acc: FinalAnswerAccumulator | None = None,
+) -> bool:
+    """Seal only a real terminal outcome from a claim-skip path.
+
+    A duplicate delivery for a RUNNING/PENDING row that was concurrently paused
+    (WAITING_APPROVAL / WAITING_PLAN_APPROVAL) must **not** publish a non-pause
+    terminal or revoke ownership: the pause episode is already sealed, and a
+    later non-pause terminal would stop replay before the post-approval
+    continuation (batch 53 F2).  Non-terminal reportable states are skipped too.
+    """
+    if not state or state in PAUSED_STATES or state in ("running", "pending"):
+        return True
+    return await _seal(task_id, state, token=token, acc=acc)
+
+
+def _heartbeat_path() -> str:
+    """Resolved worker liveness file (env override, else OS temp dir)."""
+    configured = str(_s("AGENT_WORKER_HEARTBEAT_FILE", "") or "").strip()
+    if configured:
+        return configured
+    import tempfile
+
+    return os.path.join(tempfile.gettempdir(), "docmind_agent_worker.heartbeat")
+
+
+def _touch_heartbeat() -> None:
+    try:
+        path = _heartbeat_path()
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(f"{time.time():.3f}\n")
+    except Exception as exc:  # noqa: BLE001 - liveness must not kill execution
+        logger.warning("worker 心跳文件写入失败: %s", log_safe(exc))
+
+
+async def _heartbeat_loop(stop_event: asyncio.Event) -> None:
+    """Refresh the liveness file even while starting up, reconciling or blocked."""
+    while not stop_event.is_set():
+        _touch_heartbeat()
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=10)
+        except TimeoutError:
+            pass
+
+
+def _install_stop_signals(stop_event: asyncio.Event) -> None:
+    """Wire SIGTERM/SIGINT to a graceful stop (best-effort, main thread only)."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError, ValueError):
+            # Windows: asyncio signal handlers are unsupported; fall back to
+            # signal.signal (works in the main thread) and wake the loop safely.
+            try:
+                signal.signal(
+                    sig,
+                    lambda *_args: loop.call_soon_threadsafe(stop_event.set),
+                )
+            except (ValueError, OSError, RuntimeError):
+                pass
 
 
 async def _requeue(task_id: str, claim_kind: str, delay: float | None) -> None:
@@ -362,6 +475,9 @@ async def execute_run(
         max(int(_s("AGENT_RUNTIME_LEASE_MS", 30000)) / 3000.0, 0.05),
     )
     max_attempts = int(_s("AGENT_RUNTIME_MAX_ATTEMPTS", 2))
+    clean_resume = claim_kind in store.CLEAN_RESUME_KINDS
+    with contextlib.suppress(Exception):
+        AGENT_WORKER_INFLIGHT_RUNS.inc()
 
     acquired_sem = False
     org_slot = False
@@ -442,13 +558,12 @@ async def execute_run(
                         "runtime_org_concurrency_limited",
                     )
                     state = await runtime_claim.read_task_state(task_id)
-                    await _seal(task_id, state, token=token)
+                    await _seal_if_terminal(task_id, state, token=token)
                     return ExecuteResult("failed", state or "failed")
                 # Another actor won the row (e.g. concurrent claim/cancel): do
                 # not overwrite it; seal only if it is a reportable end state.
                 state = await runtime_claim.read_task_state(task_id)
-                if state and state not in ("running", "pending"):
-                    await _seal(task_id, state, token=token)
+                await _seal_if_terminal(task_id, state, token=token)
                 return ExecuteResult("skipped", state or "")
             if reason == "lease_lost":
                 return ExecuteResult("lease_lost")
@@ -468,7 +583,7 @@ async def execute_run(
                 error_type="user_cancelled",
             )
             state = await runtime_claim.read_task_state(task_id)
-            await _seal(task_id, state or "cancelled", token=token)
+            await _seal_if_terminal(task_id, state or "cancelled", token=token)
             return ExecuteResult("cancelled", "cancelled")
 
         # 3b) load the run config before claiming.  Missing config was already
@@ -482,15 +597,17 @@ async def execute_run(
             if not await store.config_exists(task_id):
                 return ExecuteResult("skipped_unowned")
             logger.error("run config 损坏（task=%s）: %s", log_safe(task_id), exc)
-            outcome = await runtime_claim.claim_for_execution(task_id, max_attempts=max_attempts)
+            outcome = await runtime_claim.claim_for_execution(
+                task_id, max_attempts=max_attempts, clean_resume=clean_resume
+            )
             if not outcome.claimed:
                 state = await runtime_claim.read_task_state(task_id)
                 if outcome.task_state:
-                    await _seal(task_id, outcome.task_state, token=token)
+                    await _seal_if_terminal(task_id, outcome.task_state, token=token)
                 return ExecuteResult("skipped", outcome.task_state or state or "")
             await _mark_failed(task_id, f"运行配置损坏：{exc}", "runtime_config_invalid")
             state = await runtime_claim.read_task_state(task_id)
-            await _seal(task_id, state, token=token)
+            await _seal_if_terminal(task_id, state, token=token)
             return ExecuteResult("failed", state or "failed")
         except store.RuntimeUnavailable:
             # Do not manufacture FAILED on a transient Redis outage; the DB row
@@ -500,14 +617,19 @@ async def execute_run(
             return ExecuteResult("requeued")
 
         # 3c) conditional claim
-        outcome = await runtime_claim.claim_for_execution(task_id, max_attempts=max_attempts)
+        outcome = await runtime_claim.claim_for_execution(
+            task_id, max_attempts=max_attempts, clean_resume=clean_resume
+        )
         if not outcome.claimed:
             if outcome.task_state:
-                await _seal(task_id, outcome.task_state, token=token)
+                await _seal_if_terminal(task_id, outcome.task_state, token=token)
             return ExecuteResult("skipped", outcome.task_state)
 
         resume_payload: dict[str, Any] | None = None
-        if outcome.resume:
+        if outcome.resume or clean_resume:
+            # A PENDING row delivered as a clean continuation may still carry a
+            # checkpoint (fork clone / manual resume): presence of the resume
+            # payload, not the claim edge, decides fresh-vs-resume (batch 53 F1).
             try:
                 _, resume_payload = await checkpoint.load_for_resume(
                     task_id=task_id,
@@ -517,7 +639,7 @@ async def execute_run(
             except checkpoint.TaskNotFoundError:
                 await _mark_failed(task_id, "任务归属校验失败", "runtime_resume_forbidden")
                 state = await runtime_claim.read_task_state(task_id)
-                await _seal(task_id, state, token=token)
+                await _seal_if_terminal(task_id, state, token=token)
                 return ExecuteResult("failed", "failed")
 
         # 4) resolve the user's model and execute
@@ -598,6 +720,13 @@ async def execute_run(
         state = await runtime_claim.read_task_state(task_id)
         if state == "running":
             state = await _settle_running(task_id)
+        if state in PAUSED_STATES:
+            # HITL pause: episode ends, run does not.  Ownership/config stay for
+            # the approval endpoint to re-arm the continuation (batch 53).
+            published = await _seal_paused(task_id, state, token=token)
+            if not published:
+                return ExecuteResult("seal_refused", state or "")
+            return ExecuteResult("paused", state or "")
         published = await _seal(
             task_id,
             state,
@@ -652,6 +781,8 @@ async def execute_run(
             await store.release_lease(task_id, token)
         if acquired_sem and semaphore is not None:
             semaphore.release()
+        with contextlib.suppress(Exception):
+            AGENT_WORKER_INFLIGHT_RUNS.dec()
 
 
 async def process_delivery(
@@ -700,9 +831,19 @@ async def run_worker(
     poll_block_ms: int | None = 1000,
     reconcile_seconds: float | None = None,
 ) -> None:
-    """Consume until ``stop_event`` (or ``max_iterations`` for tests)."""
+    """Consume until ``stop_event`` (or ``max_iterations`` for tests).
+
+    In production ``stop_event`` is wired to SIGTERM/SIGINT: the loop stops
+    claiming new deliveries, in-flight runs get ``AGENT_WORKER_SHUTDOWN_GRACE_SECONDS``
+    to finish (their ``finally`` releases the lease), then remaining tasks are
+    cancelled — which also releases their leases.  Unfinished DB rows stay
+    RUNNING and are reconciled by the next worker.
+    """
     worker_id = worker_id or new_worker_id()
     consumer = keys.consumer_name(worker_id)
+    if stop_event is None:
+        # Test/embedded callers: no signal wiring, never stops on its own.
+        stop_event = asyncio.Event()
     await store.ensure_group()
     await reconcile_orphans()
     semaphore = asyncio.Semaphore(int(_s("AGENT_RUNTIME_WORKER_CONCURRENCY", 2)))
@@ -713,12 +854,19 @@ async def run_worker(
         else _s("AGENT_RUNTIME_RECONCILE_SECONDS", 60)
     )
     last_reconcile = time.monotonic()
+    last_heartbeat = 0.0
     iterations = 0
     lease_ms = int(_s("AGENT_RUNTIME_LEASE_MS", 30000))
 
     try:
         while True:
-            if stop_event is not None and stop_event.is_set():
+            # Throttle the liveness write: a store double that returns without
+            # blocking (tests) would otherwise rewrite the file every iteration.
+            now_hb = time.monotonic()
+            if now_hb - last_heartbeat >= 5:
+                _touch_heartbeat()
+                last_heartbeat = now_hb
+            if stop_event.is_set():
                 break
             now = time.monotonic()
             if now - last_reconcile >= reconcile_every:
@@ -731,6 +879,11 @@ async def run_worker(
             entries = await store.read_run(consumer, block_ms=poll_block_ms)
             if not entries:
                 entries = await store.reclaim_runs(consumer, min_idle_ms=lease_ms * 2)
+            if not entries:
+                # Awaiting a store double that returns immediately does not yield
+                # to the event loop (test starvation); a real XREAD blocks
+                # server-side, so this is a no-op for production semantics.
+                await asyncio.sleep(0)
             for entry_id, fields in entries:
                 task = asyncio.create_task(
                     process_delivery(
@@ -749,25 +902,60 @@ async def run_worker(
             if max_iterations is not None and iterations >= max_iterations:
                 break
     finally:
+        _touch_heartbeat()
         if in_flight:
-            await asyncio.gather(*list(in_flight), return_exceptions=True)
+            grace = float(_s("AGENT_WORKER_SHUTDOWN_GRACE_SECONDS", 25))
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*list(in_flight), return_exceptions=True),
+                    timeout=max(grace, 0.0),
+                )
+            except TimeoutError:
+                logger.warning(
+                    "优雅停机宽限 %.1fs 用尽，取消 %d 个在飞 run（取消路径会释放租约）",
+                    grace,
+                    len(in_flight),
+                )
+                for task in list(in_flight):
+                    task.cancel()
+                await asyncio.gather(*list(in_flight), return_exceptions=True)
         logger.info("Agent Runtime worker 停止（%s）", worker_id)
 
 
 async def _main() -> int:
-    while True:
-        try:
-            await run_worker()
-            return 0
-        except store.RuntimeUnavailable as exc:
-            logger.error("Agent Runtime worker 无法连接协调存储，5s 后重试: %s", log_safe(exc))
-            await asyncio.sleep(5)
+    # Production entry: one stop event wired to SIGTERM/SIGINT, reused across
+    # Redis reconnect retries so a signal during a backoff also exits promptly.
+    stop_event = asyncio.Event()
+    _install_stop_signals(stop_event)
+    heartbeat_task = asyncio.create_task(_heartbeat_loop(stop_event))
+    try:
+        while not stop_event.is_set():
+            try:
+                await run_worker(stop_event=stop_event)
+                return 0
+            except store.RuntimeUnavailable as exc:
+                logger.error("Agent Runtime worker 无法连接协调存储，5s 后重试: %s", log_safe(exc))
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=5)
+                except TimeoutError:
+                    pass
+        return 0
+    finally:
+        heartbeat_task.cancel()
+        with contextlib.suppress(BaseException):
+            await heartbeat_task
 
 
 def main() -> int:
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-    )
+    try:
+        # Same JSON/request-context logging discipline as the other roles.
+        from app.core.logging import setup_logging
+
+        setup_logging()
+    except Exception:  # noqa: BLE001 - logging setup must not block the worker
+        logging.basicConfig(
+            level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+        )
     try:
         return asyncio.run(_main())
     except KeyboardInterrupt:

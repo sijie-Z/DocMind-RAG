@@ -77,6 +77,7 @@ kubectl wait --for=condition=complete job/docmind-migrate -n docmind --timeout=6
 kubectl apply -f deploy/k8s/03-backend-deployment.yaml
 kubectl apply -f deploy/k8s/04-backend-service.yaml
 kubectl apply -f deploy/k8s/05-worker.yaml
+kubectl apply -f deploy/k8s/10-agent-worker-deployment.yaml   # Agent Runtime 执行面（无 Service）
 
 # 6. Deploy frontend
 kubectl apply -f deploy/k8s/06-frontend-deployment.yaml
@@ -102,7 +103,8 @@ kubectl get svc -n docmind
   「版本 = head」更严：无关漂移同样会阻塞发布。失败时先看 initContainer 日志，
   按 `scripts/check_schema.py` 的列级输出修复库/迁移，不要跳过校验。
 - 升级发布：先更新镜像与 Secret/ConfigMap，再重跑 Job，最后 `kubectl rollout
-  restart deployment/docmind-backend deployment/docmind-worker -n docmind`。
+  restart deployment/docmind-backend deployment/docmind-worker
+  deployment/docmind-agent-worker -n docmind`。
   重跑前需删除已完成的 Job：
   `kubectl delete job docmind-migrate -n docmind`（再 apply）。
 - 也可以只靠启动期 schema guard 兜底：backend 在版本不一致时以退出码 2
@@ -137,6 +139,61 @@ kubectl apply -f deploy/k8s/02-secrets.yaml
 > 通过 `envFrom.secretRef` 注入 Secret，ConfigMap 只提供非敏感配置。
 > 若既有 Secret 中配置过 `RERANK_API_KEY`（云端 Rerank），升级时请保留该键；
 > 模板默认走本地 BGE，不包含该键。
+
+## Agent Runtime worker (queue mode)
+
+The durable Agent Runtime can execute agent runs on a separate execution plane
+instead of inside the API request. Batch 53 adds the deployment pieces for it.
+
+- **Topology**: the API stays the control plane (accepts requests, enqueues
+  `PENDING` runs, handles cancel and approval decisions); Redis Streams provide
+  the queue (`agent:runs`), the per-run lease and the per-run event stream;
+  **MySQL remains the source of truth** for run state; the `agent-worker`
+  (`python start_agent_worker.py`) is the execution plane (claims runs, executes
+  the PER loop, publishes events); SSE clients follow the per-run event stream
+  (`Last-Event-ID` replay).
+- **Enabling (Compose)**: set `AGENT_RUNTIME_MODE=queue` in `.env.docker` (or the
+  shell environment) and start `backend` + `agent-worker` together with
+  `docker compose --env-file .env.docker up -d` (the Makefile's `docker-up`
+  already does this — the flag is required for `${AGENT_RUNTIME_MODE}` compose
+  interpolation). The single variable drives both services. With the default
+  `inline` the API executes in-request as before and the worker stays idle.
+- **Enabling (Kubernetes)**: `01-configmap.yaml` already sets
+  `AGENT_RUNTIME_MODE: "queue"`; `10-agent-worker-deployment.yaml
+  (docmind-agent-worker, 2 replicas)` pins the same value explicitly and injects
+  ConfigMap + Secret like the other workloads.
+- **Scaling**: capacity = `replicas × AGENT_RUNTIME_WORKER_CONCURRENCY`; each
+  organization is capped by `AGENT_RUNTIME_ORG_CONCURRENCY` (Redis counter), with
+  over-limit policy `wait` or `reject`. Workers must share the same Redis and
+  MySQL; scaling out adds consumers to the same consumer group.
+- **Rolling upgrade / graceful termination**: on SIGTERM the worker stops
+  claiming new runs; in-flight runs finish within
+  `AGENT_WORKER_SHUTDOWN_GRACE_SECONDS` (default 25s — the K8s manifest uses
+  `terminationGracePeriodSeconds: 60` for headroom), leases are released, and any
+  lease that still expires is reconciled/retried by another worker (bounded by
+  `AGENT_RUNTIME_MAX_ATTEMPTS`). `maxUnavailable: 0` keeps capacity during a
+  rollout.
+- **Rollback**: set `AGENT_RUNTIME_MODE=inline` and restart the API — it executes
+  in-request again and the worker stays idle. A given run is never owned by both
+  inline and queue at once: moving a run inline revokes the queue ownership
+  marker, and queue mode re-establishes ownership + config on resume.
+- **Troubleshooting**:
+  - Run `python scripts/check_agent_worker_health.py` inside the container/Pod:
+    it checks `AGENT_WORKER_HEARTBEAT_FILE` freshness against
+    `AGENT_WORKER_HEARTBEAT_MAX_AGE_SECONDS` (default 60s). A stale file means a
+    frozen loop, a stuck claim, or a wrong path.
+  - Expired leases show up as `runtime_lease_expired` retries plus reconcile
+    counters/logs (`AGENT_RUNTIME_RECONCILE_*`); check worker logs for claim and
+    reconcile decisions.
+  - `SSE_RESUME_GONE` means the requested `Last-Event-ID` fell outside the
+    stream's MAXLEN/TTL window — reconnect without the cursor, or raise
+    `AGENT_RUNTIME_EVENT_TTL_SECONDS`.
+  - Queue mode needs Redis and MySQL healthy; a growing PENDING backlog with no
+    execution suggests the worker is absent or failing its probes.
+- **Honest fallback**: queue mode without a running worker leaves runs `PENDING`
+  — they are reconciled and executed once a worker starts. If you are not
+  deploying the worker, keep `AGENT_RUNTIME_MODE=inline`; there is no mixed
+  inline/queue ownership for a run.
 
 ## Option 3: Manual (Development)
 
