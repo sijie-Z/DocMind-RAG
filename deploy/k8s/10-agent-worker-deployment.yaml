@@ -1,0 +1,80 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: docmind-agent-worker
+  namespace: docmind
+  labels:
+    app: docmind-agent-worker
+spec:
+  # 最低 HA：worker 并发是每 Pod 的（AGENT_RUNTIME_WORKER_CONCURRENCY），
+  # 2 副本保证滚动升级时仍有消费者在线。伸缩 = 副本数 × 单 Pod 并发。
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: docmind-agent-worker
+  template:
+    metadata:
+      labels:
+        app: docmind-agent-worker
+    spec:
+      # 批次五十三：Agent Runtime execution plane。SIGTERM 后停止领取新 run，
+      # 在飞 run 在 AGENT_WORKER_SHUTDOWN_GRACE_SECONDS（默认 25s）内完成并
+      # 释放租约；60s 宽限为收尾与进程退出留余量。
+      terminationGracePeriodSeconds: 60
+      # issue #495：同 05-worker.yaml —— 迁移只在 09-migrate-job.yaml 执行；
+      # 这里只读校验 schema 是否已到 head，未到则 Pod 不启动（fail-closed）。
+      initContainers:
+        - name: schema-check
+          image: docmind-backend:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "scripts/check_schema.py"]
+          envFrom:
+            - configMapRef:
+                name: docmind-config
+            - secretRef:
+                name: docmind-secrets
+      containers:
+        - name: agent-worker
+          image: docmind-backend:latest
+          imagePullPolicy: IfNotPresent
+          # 与文档处理 worker（Kafka）分离：只消费 Redis Streams agent:runs。
+          command: ["python", "start_agent_worker.py"]
+          envFrom:
+            - configMapRef:
+                name: docmind-config
+            - secretRef:
+                name: docmind-secrets
+          env:
+            # ConfigMap 已为 queue；这里显式钉住，避免误改共享 ConfigMap 时
+            # API 与 worker 语义漂移。
+            - name: AGENT_RUNTIME_MODE
+              value: "queue"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          livenessProbe:
+            # 消费循环每轮刷新心跳文件，过旧视为卡死（进程冻结 / 循环阻塞）。
+            exec:
+              command: ["python", "scripts/check_agent_worker_health.py"]
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            # 就绪判据同为心跳新鲜度：未开始消费或心跳过期的 Pod 不接新流量。
+            exec:
+              command: ["python", "scripts/check_agent_worker_health.py"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+      # 无 Service：agent-worker 不监听任何端口，仅消费 Redis Streams。
