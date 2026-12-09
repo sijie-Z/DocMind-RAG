@@ -20,10 +20,6 @@ CHANGE_TYPES = {"unchanged", "modified", "added", "removed", "renumbered", "unid
 ITEMS = {"payment_term", "start_condition", "acceptance_invoice", "exception"}
 
 
-def _with_stub(monkeypatch):
-    monkeypatch.setattr(golden.semantic_chunker_module, "embedding_service", golden._NoEmbedding())
-
-
 def test_golden_cases_are_well_formed():
     ids = [c["id"] for c in CASES]
     assert len(ids) == len(set(ids)), "case id 必须唯一"
@@ -42,9 +38,8 @@ def test_golden_cases_are_well_formed():
             assert "facts" in spec
 
 
-def test_golden_evidence_clause_numbers_exist_in_text(monkeypatch):
+def test_golden_evidence_clause_numbers_exist_in_text():
     """gold 引用的条款号必须在对应一侧的分块里出现过（防止手误）。"""
-    _with_stub(monkeypatch)
 
     async def _run():
         for case in CASES:
@@ -64,16 +59,14 @@ def test_golden_evidence_clause_numbers_exist_in_text(monkeypatch):
     asyncio.run(_run())
 
 
-def test_cases_do_not_trigger_embedding(monkeypatch):
-    """用例必须保持“每条 <5 句”：分块器若调用 embedding，会静默回退单 chunk。"""
-    _with_stub(monkeypatch)
+def test_cases_do_not_trigger_semantic_split():
+    """用例必须保持“每条 <5 句”：不进入窗口向量化/语义切分。"""
     asyncio.run(golden.evaluate())
-    assert golden._NoEmbedding.calls == 0, "有用例触发了 embedding（分块路径已偏离生产）"
+    assert golden._VectorizeProbe.calls == 0, "有用例触发了窗口向量化（分块路径已偏离生产）"
 
 
-def test_embedding_trigger_is_hard_failure(monkeypatch):
-    """≥5 句的长段落必须让评测硬失败，而不是静默回退。"""
-    _with_stub(monkeypatch)
+def test_semantic_split_trigger_is_hard_failure():
+    """≥5 句的长段落必须让评测硬失败，而不是静默偏离生产路径。"""
     long_text = "本合同条款如下。" + "甲方应在约定期限内履行相应义务并承担违约责任。" * 24
     assert len(long_text) > 500
     bad_case = {
@@ -85,14 +78,13 @@ def test_embedding_trigger_is_hard_failure(monkeypatch):
     try:
         asyncio.run(golden.evaluate([bad_case]))
     except RuntimeError as exc:
-        assert "embedding" in str(exc)
+        assert "语义切分" in str(exc)
     else:
-        raise AssertionError("触发 embedding 的用例未被硬失败")
+        raise AssertionError("触发语义切分的用例未被硬失败")
 
 
-def test_evaluator_detects_broken_gold(monkeypatch):
+def test_evaluator_detects_broken_gold():
     """敏感性 canary：每个核验项各写错一条 gold 都必须降指标（防比较器恒真）。"""
-    _with_stub(monkeypatch)
     mutations = {
         "payment_term": {"status": "identified", "value": 999, "unit": "day"},
         "start_condition": {"status": "identified", "events": ["__missing__"]},
@@ -114,9 +106,8 @@ def test_evaluator_detects_broken_gold(monkeypatch):
     assert result2["metrics"]["per_item"]["payment_term"]["change_type"] < 1.0
 
 
-def test_golden_snapshot_matches_baseline(monkeypatch):
+def test_golden_snapshot_matches_baseline():
     """基线棘轮：指标与失败集合都必须与基线完全一致（任何变化=显式更新基线）。"""
-    _with_stub(monkeypatch)
     result = asyncio.run(golden.evaluate())
     baseline = json.loads(golden.BASELINE_PATH.read_text(encoding="utf-8"))
 
@@ -129,9 +120,8 @@ def test_golden_snapshot_matches_baseline(monkeypatch):
     )
 
 
-def test_golden_documents_have_unique_clause_numbers(monkeypatch):
+def test_golden_documents_have_unique_clause_numbers():
     """每份用例的条款号必须唯一（D10 曾出现两个第五条，靠 setdefault 取首个）。"""
-    _with_stub(monkeypatch)
 
     async def _run():
         for case in CASES:
