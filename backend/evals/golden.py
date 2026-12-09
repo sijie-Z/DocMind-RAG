@@ -50,6 +50,8 @@ VALID_TYPES = (
     "cross_doc",
     "conflict",
     "unanswerable",
+    # 批次五十四：跨文档实体桥接 / 2 跳关系查询（图谱检索臂切片）。
+    "graph_multihop",
 )
 
 
