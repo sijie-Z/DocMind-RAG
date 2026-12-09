@@ -1764,6 +1764,8 @@ export default {
       version: 'バージョン v{version}',
       versionHistory: 'バージョン履歴',
       publishCurrent: '現在のバージョンを公開',
+      publishedVersion: '公開中 v{version}',
+      versionHint: '保存は新しい下書きバージョンのみを作成します。デバッグ実行は公開済みバージョンに紐付きます。',
     },
 
     versions: {
@@ -1773,6 +1775,8 @@ export default {
       emptyDesc: 'ワークフローを保存すると最初の不変バージョンが作成されます',
       loadFailed: 'バージョン一覧の読み込みに失敗しました',
       retry: '更新',
+      loadMore: 'さらに読み込む',
+      showingCount: '{shown} / {total} 件表示',
       versionLabel: 'v{version}',
       current: '現在',
       published: '公開済み',

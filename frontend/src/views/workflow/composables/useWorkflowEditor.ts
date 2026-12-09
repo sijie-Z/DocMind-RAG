@@ -208,15 +208,21 @@ const showVersionHistory = ref(false)
 const versionHistoryLoading = ref(false)
 const versionHistoryError = ref(false)
 const versions = ref<WorkflowVersionSummary[]>([])
+const versionsTotal = ref(0)
+const versionsLoadingMore = ref(false)
 const versionActionLoading = ref<number | null>(null)
 const showVersionDiff = ref(false)
 const versionDiffLoading = ref(false)
 const versionDiffError = ref(false)
 const versionDiff = ref<WorkflowVersionDiff | null>(null)
 
-/** 发布/回滚管理权限：后端仍强制校验；前端只做入口可见性。 */
+/** 发布/回滚管理权限：后端仍强制校验；前端只做入口可见性。
+ *  与后端同口径：平台超管 / 组织管理员 / 显式 organization:update。 */
 const canManageVersions = computed(
-  () => userStore?.isOrgAdmin === true || userStore?.isAdmin === true,
+  () =>
+    userStore?.isOrgAdmin === true ||
+    userStore?.isAdmin === true ||
+    userStore?.can('organization:update') === true,
 )
 const engineTypeOptions = [
   { label: 'DAG 引擎', value: 'dag' as const },
@@ -898,29 +904,52 @@ const retrySave = async () => {
 // 版本由后端在每次保存时生成不可变快照；发布/回滚仅组织管理员可见入口
 // （后端仍强制校验）。回滚会复制旧快照为新版本 —— 历史版本永不被改写。
 
-async function loadVersions() {
+async function loadVersions(reset = true) {
   const workflowId = workflowStore.currentWorkflowId
   if (!workflowId) return
-  versionHistoryLoading.value = true
-  versionHistoryError.value = false
+  if (reset) {
+    versionHistoryLoading.value = true
+    versionHistoryError.value = false
+  } else {
+    versionsLoadingMore.value = true
+  }
   try {
-    const res = await getWorkflowVersions(workflowId, { limit: 100 }, { silent: true })
+    const res = await getWorkflowVersions(
+      workflowId,
+      { skip: reset ? 0 : versions.value.length, limit: 100 },
+      { silent: true },
+    )
     const data = apiUnwrap<{
       items?: WorkflowVersionSummary[]
+      total?: number
       current_version_number?: number | null
       published_version_number?: number | null
     } | null>(res)
-    versions.value = data?.items || []
+    const items = data?.items || []
+    versions.value = reset ? items : [...versions.value, ...items]
+    versionsTotal.value = typeof data?.total === 'number' ? data.total : versions.value.length
     workflowStore.setVersionInfo(
       data?.current_version_number,
       data?.published_version_number,
     )
   } catch {
-    versionHistoryError.value = true
-    versions.value = []
+    if (reset) {
+      versionHistoryError.value = true
+      versions.value = []
+      versionsTotal.value = 0
+    } else {
+      // 加载更多失败时保留已展示列表，只提示；不把整页变成错误态。
+      message.error(t('workflow.versions.loadFailed'))
+    }
   } finally {
     versionHistoryLoading.value = false
+    versionsLoadingMore.value = false
   }
+}
+
+async function loadMoreVersions() {
+  if (versionsLoadingMore.value || versions.value.length >= versionsTotal.value) return
+  await loadVersions(false)
 }
 
 async function openVersionHistory() {
@@ -1211,6 +1240,7 @@ async function loadWorkflowById(id: number, silent = false) {
 function handleCreateNew() {
   workflowStore.clearWorkflow()
   versions.value = []
+  versionsTotal.value = 0
   showVersionHistory.value = false
   showVersionDiff.value = false
   lastPersistedNodeCount = 0
@@ -1424,6 +1454,8 @@ const getNodeIconComponent = (type: string) => NODE_ICON_MAP[type] || AppsOutlin
   versionHistoryLoading,
   versionHistoryError,
   versions,
+  versionsTotal,
+  versionsLoadingMore,
   versionActionLoading,
   showVersionDiff,
   versionDiffLoading,
@@ -1432,6 +1464,7 @@ const getNodeIconComponent = (type: string) => NODE_ICON_MAP[type] || AppsOutlin
   canManageVersions,
   publishCurrentDisabled,
   loadVersions,
+  loadMoreVersions,
   openVersionHistory,
   publishVersion,
   confirmPublishCurrent,

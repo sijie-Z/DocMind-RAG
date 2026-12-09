@@ -160,6 +160,25 @@ describe('workflow editor · 版本发布/回滚入口（批次五十一）', ()
     } as never
     await nextTick()
     expect(vm.canManageVersions).toBe(true)
+
+    // 后端同样接受显式 organization:update（无需 OrgAdmin 角色）。
+    useUserStore().userInfo = {
+      id: 1,
+      username: 'u',
+      is_superuser: false,
+      is_org_admin: false,
+      permissions: ['organization:update'],
+    } as never
+    await nextTick()
+    expect(vm.canManageVersions).toBe(true)
+  })
+
+  it('工具栏同时显示当前版本与已发布版本（执行绑定已发布版本）', async () => {
+    const wrapper = await mountEditor()
+    expect(wrapper.find('[data-testid="workflow-current-version"]').text()).toContain('v3')
+    const published = wrapper.find('[data-testid="workflow-published-version"]')
+    expect(published.exists()).toBe(true)
+    expect(published.text()).toContain('v2')
   })
 
   it('回滚先确认（文案说明生成新版本），确认后才调用 API', async () => {

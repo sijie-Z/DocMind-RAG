@@ -1,7 +1,7 @@
 {
   "$comment": "i18n 键面快照（基准语 zh，全量叶子键排序固化）。任何键面变化（死键清扫/键改名/新增词条）都必须同步提交本文件 diff：更新方式 UPDATE_I18N_KEY_SNAPSHOT=1 npx vitest run src/locales/__tests__/keySnapshot.test.ts。本快照为全量真值（新增键同样需入快照），确保后续任何删除都能被 keySnapshot.test.ts 点名拦截。",
   "source": "zh",
-  "keyCount": 3169,
+  "keyCount": 3173,
   "keys": [
     "about.dataFlowTitle",
     "about.flow.embed",
@@ -3095,6 +3095,7 @@
     "workflow.editor.leaveConfirmTitle",
     "workflow.editor.nodeProperties",
     "workflow.editor.publishCurrent",
+    "workflow.editor.publishedVersion",
     "workflow.editor.saveFailed",
     "workflow.editor.saveRetry",
     "workflow.editor.saveRetryHint",
@@ -3106,6 +3107,7 @@
     "workflow.editor.togglePanel",
     "workflow.editor.unknownError",
     "workflow.editor.version",
+    "workflow.editor.versionHint",
     "workflow.editor.versionHistory",
     "workflow.empty",
     "workflow.emptyDesc",
@@ -3153,6 +3155,7 @@
     "workflow.versions.empty",
     "workflow.versions.emptyDesc",
     "workflow.versions.loadFailed",
+    "workflow.versions.loadMore",
     "workflow.versions.nameChanged",
     "workflow.versions.neverPublished",
     "workflow.versions.publish",
@@ -3169,6 +3172,7 @@
     "workflow.versions.rollbackFailed",
     "workflow.versions.rollbackSuccess",
     "workflow.versions.saveFirst",
+    "workflow.versions.showingCount",
     "workflow.versions.title",
     "workflow.versions.versionLabel",
     "workflow.versions.viewDiff"

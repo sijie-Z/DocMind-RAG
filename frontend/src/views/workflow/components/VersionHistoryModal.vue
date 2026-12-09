@@ -18,8 +18,7 @@
         </template>
       </n-empty>
       <n-list v-else hoverable>
-        <n-list-item v-for="version in versions" :key="version.id">
-          <div class="flex flex-wrap items-center gap-2">
+        <n-list-item v-for="version in versions" :key="version.id">          <div class="flex flex-wrap items-center gap-2">
             <span class="font-medium text-gray-800 dark:text-gray-100">
               {{ t('workflow.versions.versionLabel', { version: version.version_number }) }}
             </span>
@@ -69,9 +68,23 @@
           </template>
         </n-list-item>
       </n-list>
+      <div v-if="versions.length < total" class="mt-3 flex justify-center">
+        <n-button
+          size="small"
+          quaternary
+          :loading="loadingMore"
+          data-testid="workflow-version-load-more"
+          @click="emit('load-more')"
+        >
+          {{ t('workflow.versions.loadMore') }}
+        </n-button>
+      </div>
     </n-spin>
     <template #footer>
       <div class="flex items-center justify-between gap-2">
+        <span class="text-xs text-gray-500">
+          {{ t('workflow.versions.showingCount', { shown: versions.length, total }) }}
+        </span>
         <span class="text-xs text-gray-500">
           {{
             publishedVersionNumber
@@ -99,7 +112,9 @@ import type { WorkflowVersionSummary } from '@/api/workflow'
 defineProps<{
   show: boolean
   versions: WorkflowVersionSummary[]
+  total: number
   loading: boolean
+  loadingMore: boolean
   error: boolean
   currentVersionNumber: number | null
   publishedVersionNumber: number | null
@@ -110,6 +125,7 @@ defineProps<{
 const emit = defineEmits<{
   (event: 'update:show', value: boolean): void
   (event: 'refresh'): void
+  (event: 'load-more'): void
   (event: 'publish', versionNumber: number): void
   (event: 'rollback', versionNumber: number): void
   (event: 'diff', versionNumber: number): void

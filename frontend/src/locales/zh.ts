@@ -1783,6 +1783,8 @@ export default {
       version: '版本 v{version}',
       versionHistory: '版本历史',
       publishCurrent: '发布当前版本',
+      publishedVersion: '已发布 v{version}',
+      versionHint: '保存只生成新的草稿版本；调试运行绑定已发布版本。',
     },
 
     versions: {
@@ -1792,6 +1794,8 @@ export default {
       emptyDesc: '保存工作流后会生成第一个不可变版本',
       loadFailed: '版本列表加载失败',
       retry: '刷新',
+      loadMore: '加载更多',
+      showingCount: '已显示 {shown} / {total}',
       versionLabel: 'v{version}',
       current: '当前',
       published: '已发布',

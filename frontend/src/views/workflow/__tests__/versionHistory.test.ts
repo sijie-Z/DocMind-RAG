@@ -53,7 +53,9 @@ function mountHistory(props: Record<string, unknown> = {}) {
     props: {
       show: true,
       versions: VERSIONS,
+      total: VERSIONS.length,
       loading: false,
+      loadingMore: false,
       error: false,
       currentVersionNumber: 1,
       publishedVersionNumber: 1,
@@ -141,6 +143,14 @@ describe('VersionHistoryModal', () => {
       'workflow.versions.loadFailed',
     )
     expect(errored.text()).toContain('workflow.versions.retry')
+  })
+
+  it('版本超过一页时提供加载更多（后端 100 上限）', async () => {
+    const wrapper = mountHistory({ total: 150 })
+    const loadMore = wrapper.find('[data-testid="workflow-version-load-more"]')
+    expect(loadMore.exists()).toBe(true)
+    await loadMore.trigger('click')
+    expect(wrapper.emitted('load-more')).toEqual([[]])
   })
 })
 

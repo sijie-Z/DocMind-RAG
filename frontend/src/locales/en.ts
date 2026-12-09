@@ -1776,6 +1776,8 @@ export default {
       version: 'Version v{version}',
       versionHistory: 'Version history',
       publishCurrent: 'Publish current version',
+      publishedVersion: 'Published v{version}',
+      versionHint: 'Saving only creates a new draft version; debug runs bind to the published version.',
     },
 
     versions: {
@@ -1785,6 +1787,8 @@ export default {
       emptyDesc: 'Saving the workflow creates its first immutable version',
       loadFailed: 'Failed to load versions',
       retry: 'Refresh',
+      loadMore: 'Load more',
+      showingCount: 'Showing {shown} / {total}',
       versionLabel: 'v{version}',
       current: 'Current',
       published: 'Published',

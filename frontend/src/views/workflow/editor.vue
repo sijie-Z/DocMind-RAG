@@ -268,14 +268,41 @@
             <template #icon><n-icon><SaveOutline /></n-icon></template>
             保存
           </n-button>
-          <n-tag
-            v-if="workflowStore.currentVersionNumber"
-            size="small"
-            :bordered="false"
-            data-testid="workflow-current-version"
-          >
-            {{ t('workflow.editor.version', { version: workflowStore.currentVersionNumber }) }}
-          </n-tag>
+          <n-tooltip v-if="workflowStore.currentVersionNumber" trigger="hover">
+            <template #trigger>
+              <div class="flex items-center gap-1">
+                <n-tag
+                  size="small"
+                  :bordered="false"
+                  data-testid="workflow-current-version"
+                >
+                  {{ t('workflow.editor.version', { version: workflowStore.currentVersionNumber }) }}
+                </n-tag>
+                <n-tag
+                  v-if="workflowStore.publishedVersionNumber"
+                  size="small"
+                  :bordered="false"
+                  type="success"
+                  data-testid="workflow-published-version"
+                >
+                  {{
+                    t('workflow.editor.publishedVersion', {
+                      version: workflowStore.publishedVersionNumber,
+                    })
+                  }}
+                </n-tag>
+                <n-tag
+                  v-else
+                  size="small"
+                  :bordered="false"
+                  data-testid="workflow-unpublished"
+                >
+                  {{ t('workflow.versions.neverPublished') }}
+                </n-tag>
+              </div>
+            </template>
+            {{ t('workflow.editor.versionHint') }}
+          </n-tooltip>
           <n-button
             quaternary
             data-testid="workflow-version-history"
@@ -942,13 +969,16 @@
     <VersionHistoryModal
       v-model:show="showVersionHistory"
       :versions="versions"
+      :total="versionsTotal"
       :loading="versionHistoryLoading"
+      :loading-more="versionsLoadingMore"
       :error="versionHistoryError"
       :current-version-number="workflowStore.currentVersionNumber"
       :published-version-number="workflowStore.publishedVersionNumber"
       :can-manage="canManageVersions"
       :action-loading-version="versionActionLoading"
       @refresh="loadVersions"
+      @load-more="loadMoreVersions"
       @publish="publishVersion"
       @rollback="confirmRollback"
       @diff="openVersionDiff"
@@ -1048,6 +1078,8 @@ const {
   versionHistoryLoading,
   versionHistoryError,
   versions,
+  versionsTotal,
+  versionsLoadingMore,
   versionActionLoading,
   showVersionDiff,
   versionDiffLoading,
@@ -1056,6 +1088,7 @@ const {
   canManageVersions,
   publishCurrentDisabled,
   loadVersions,
+  loadMoreVersions,
   openVersionHistory,
   publishVersion,
   confirmPublishCurrent,

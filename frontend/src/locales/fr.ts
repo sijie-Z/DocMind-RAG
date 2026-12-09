@@ -1772,6 +1772,8 @@ export default {
       version: 'Version v{version}',
       versionHistory: 'Historique des versions',
       publishCurrent: 'Publier la version actuelle',
+      publishedVersion: 'Publiée v{version}',
+      versionHint: 'L’enregistrement crée uniquement un nouveau brouillon ; l’exécution de test est liée à la version publiée.',
     },
 
     versions: {
@@ -1781,6 +1783,8 @@ export default {
       emptyDesc: 'L’enregistrement du workflow crée sa première version immuable',
       loadFailed: 'Échec du chargement des versions',
       retry: 'Actualiser',
+      loadMore: 'Charger plus',
+      showingCount: '{shown} / {total} affichées',
       versionLabel: 'v{version}',
       current: 'Actuelle',
       published: 'Publiée',
