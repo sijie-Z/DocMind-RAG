@@ -112,7 +112,8 @@ describe('AgentView · 计划审批', () => {
     expect(apiMocks.decidePlanApproval).toHaveBeenCalledTimes(1)
     const [tid, input] = apiMocks.decidePlanApproval.mock.calls[0]
     expect(tid).toBe('task-plan')
-    expect(input).toMatchObject({ decision: 'approve' })
+    // 批次 53 动作绑定：待审批计划 id 随决策回传
+    expect(input).toMatchObject({ decision: 'approve', plan_id: 'plan-1' })
     wrapper.unmount()
   })
 

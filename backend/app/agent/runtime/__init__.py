@@ -1,4 +1,4 @@
-"""Durable Agent Runtime — queue + worker + lease + event replay (batch 48).
+"""Durable Agent Runtime — queue + worker + lease + event replay (batch 48/53).
 
 Modules:
 
@@ -6,15 +6,18 @@ Modules:
 - :mod:`app.agent.runtime.claim`   — conditional DB state claims (CAS)
 - :mod:`app.agent.runtime.follower`— SSE follower/replay over the per-run stream
 - :mod:`app.agent.runtime.reconcile` — startup/periodic requeue of orphaned runs
+- :mod:`app.agent.runtime.queue_resume` — HITL/manual continuation re-arm
 
-Design constraints (see ``_scratch/batch48_design_probe.md``):
+Design constraints (see ``_scratch/orchestration/ARCHITECTURE_CHARTER.md``):
 
 - Reuses ``agent_tasks``; no schema migration.
 - ``AGENT_RUNTIME_MODE=inline`` (default) leaves every existing code path
   byte-compatible; queue mode is opt-in.
-- Queue mode covers ordinary runs. HITL pauses are set by the existing PER loop
-  and resumed through the existing inline approval/resume endpoints — queue mode
-  does not re-claim post-approval runs in this batch.
+- Batch 53: WAITING_APPROVAL / WAITING_PLAN_APPROVAL are non-terminal durable
+  states.  The decision endpoint CAS-transitions the run, re-arms queue
+  ownership + config and enqueues an explicit ``approval_resume`` delivery; the
+  worker resumes with its normal lease/fence path.  Queue mode never executes a
+  post-approval continuation inline.  Inline mode keeps the legacy inline resume.
 """
 
 from __future__ import annotations

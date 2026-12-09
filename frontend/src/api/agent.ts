@@ -282,6 +282,9 @@ export const agentApi = {
       },
       body: JSON.stringify({
         decision: input.decision,
+        // 动作绑定（批次 53）：待审批参数指纹随决策回传，后端据此拒绝
+        // 过期/错配的批准（undefined 被 JSON.stringify 省略 = 旧后端兼容）。
+        approval_id: input.approval_id || undefined,
         modified_instruction: input.modified_instruction || undefined,
         note: input.note || undefined,
       }),
@@ -332,6 +335,8 @@ export const agentApi = {
       },
       body: JSON.stringify({
         decision: input.decision,
+        // 动作绑定（批次 53）：待审批计划 id 随决策回传；undefined 省略。
+        plan_id: input.plan_id || undefined,
         edited_steps: input.edited_steps,
         note: input.note || undefined,
       }),

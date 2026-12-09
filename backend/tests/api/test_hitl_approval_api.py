@@ -197,18 +197,27 @@ async def test_full_ring_pause_then_approve_recovers_and_completes(
     with patch.object(tool_registry, "execute_detailed", new=spy):
         task_id, payloads = await _chat_and_pause(client, spy)
 
+        # F3: the *live* approval_required SSE event must carry the action
+        # fingerprint the frontend echoes back as approval_id (not only the
+        # refreshed GET view).
+        pause_events = [p for p in payloads if p.get("type") == "approval_required"]
+        assert pause_events, "pause must emit approval_required"
+        live_hash = pause_events[0].get("args_hash")
+        assert live_hash, "live approval_required must carry args_hash"
+
         # 状态视图：诚实状态 + 审批现场（刷新/重连回到现场的入口）
         g = await client.get(f"/api/v1/agent/tasks/{task_id}")
         data = g.json()["data"]
         assert data["state"] == "waiting_approval"
         assert data["is_recoverable"] is True
         assert data["approval"]["tool_name"] == _TASK_KW
-        assert data["approval"]["args_hash"]
+        assert data["approval"]["args_hash"] == live_hash
         assert data["approval_expired"] is False
 
-        # 人类批准 → SSE 续跑
+        # 人类批准（带 live 指纹绑定）→ SSE 续跑
         r2 = await client.post(
-            f"/api/v1/agent/tasks/{task_id}/approval", json={"decision": "approve"}
+            f"/api/v1/agent/tasks/{task_id}/approval",
+            json={"decision": "approve", "approval_id": live_hash},
         )
         assert r2.status_code == 200
         assert r2.headers["content-type"].startswith("text/event-stream")

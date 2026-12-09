@@ -59,7 +59,11 @@ function stateLabel(state: string): string {
       running: 'stateRunning',
       waiting_tool: 'stateRunning',
       waiting_approval: 'stateWaitingApproval',
+      // 计划审批同样是"等人决策"的暂停态（复用既有审批标签）。
+      waiting_plan_approval: 'stateWaitingApproval',
       waiting_human: 'stateWaitingApproval',
+      rejected: 'stateRejected',
+      paused: 'statePaused',
       pending: 'statePending',
       abandoned: 'stateCancelled',
     } as Record<string, string>
@@ -134,8 +138,14 @@ function fmtTime(iso: string): string {
 }
 
 .task-state-dot.state-waiting_approval,
+.task-state-dot.state-waiting_plan_approval,
 .task-state-dot.state-waiting_human {
   background: #f59e0b;
+}
+
+.task-state-dot.state-rejected,
+.task-state-dot.state-paused {
+  background: #9ca3af;
 }
 
 .task-main {

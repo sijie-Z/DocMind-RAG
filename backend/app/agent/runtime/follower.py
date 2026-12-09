@@ -14,7 +14,10 @@ Replay contract:
   is gone, the caller receives an ``error`` frame with code
   ``SSE_RESUME_GONE`` — same code as inline resume; never a silent gap.
 - Heartbeats are SSE comment frames (``: ping``) and never enter the stream.
-- A terminal-marked entry ends the follower after it is emitted.
+- A terminal-marked entry ends live following.  A *pause-marked* terminal entry
+  (HITL WAITING_APPROVAL / WAITING_PLAN_APPROVAL) ends the live episode but is
+  transparent to replay: a cursor taken before the pause can still replay the
+  post-approval resume events on the same run stream (batch 53).
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ class RunFrame:
     event: str
     data: dict[str, Any] = field(default_factory=dict)
     terminal: bool = False
+    pause: bool = False
     heartbeat: bool = False
 
 
@@ -76,7 +80,8 @@ def _frame_from_entry(entry_id: str, fields: dict) -> RunFrame | None:
     if not isinstance(data, dict):
         return None
     terminal = _field(fields, store.TERMINAL_FIELD) == "1"
-    return RunFrame(id=entry_id, event=event, data=data, terminal=terminal)
+    pause = _field(fields, store.PAUSE_FIELD) == "1"
+    return RunFrame(id=entry_id, event=event, data=data, terminal=terminal, pause=pause)
 
 
 async def follow_run_events(
@@ -156,6 +161,7 @@ async def follow_run_events(
 
     # Replay everything after the cursor (fresh follow starts at "0" to close
     # the enqueue/follow race).  Loop until the page is short.
+    ended_at_pause = False
     try:
         while True:
             entries = await store.read_events_after(task_id, cursor, count=_REPLAY_PAGE)
@@ -168,8 +174,14 @@ async def follow_run_events(
                     continue
                 yield frame
                 emitted += 1
+                # A pause terminal is an episode boundary, not a run end: keep
+                # replaying so a pre-pause cursor can reach post-approval events.
                 if frame.terminal:
-                    return
+                    if not frame.pause:
+                        return
+                    ended_at_pause = True
+                else:
+                    ended_at_pause = False
                 if max_frames is not None and emitted >= max_frames:
                     return
             if len(entries) < _REPLAY_PAGE:
@@ -181,6 +193,11 @@ async def follow_run_events(
             data={"type": "error", "code": "SSE_RESUME_GONE"},
             terminal=True,
         )
+        return
+
+    if ended_at_pause:
+        # The replay itself ended on the pause boundary: the episode is over and
+        # there is no post-approval output yet.  Do not synthesize a second done.
         return
 
     # ── Live tail ──────────────────────────────────────────────────────

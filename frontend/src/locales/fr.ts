@@ -2052,6 +2052,8 @@ export default {
     stateCancelled: 'Annulée',
     stateRunning: 'En cours',
     stateWaitingApproval: 'Approbation requise',
+    stateRejected: 'Rejetée',
+    statePaused: 'En pause',
     statePending: "En file d'attente"
   },
   agentRuns: {

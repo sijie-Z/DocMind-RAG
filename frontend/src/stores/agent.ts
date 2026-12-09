@@ -296,6 +296,9 @@ export const useAgentStore = defineStore('agent', () => {
           tool_name: event.tool_name || 'unknown',
           tool_args: event.tool_args || {},
           tool_call_id: event.tool_call_id,
+          // 批次 53 动作绑定：参数指纹随审批卡保存，应答时作为 approval_id
+          // 回传（后端据此拒绝过期/错配的决策）。
+          args_hash: event.args_hash,
           // F3：缺字段 = low（后端对 low 曾省略该字段；徽标兜底成 'high' 与卡片
           // 理由"风险 low"自相矛盾）。后端现已对审批事件恒显式携带，此兜底
           // 与线上契约一致。
@@ -435,6 +438,12 @@ export const useAgentStore = defineStore('agent', () => {
           taskState.value = 'waiting_plan_approval'
         } else if (event.task_state === 'cancelled') {
           taskState.value = 'cancelled'
+          pendingApproval.value = null
+          pendingPlanApproval.value = null
+        } else if (event.task_state === 'rejected') {
+          // 批次 53：计划被拒绝且重规划机会用尽 = 诚实终态 rejected——
+          // 不是 completed，也不是 failed；暂停卡片全部收敛。
+          taskState.value = 'rejected'
           pendingApproval.value = null
           pendingPlanApproval.value = null
         } else if (event.task_state === 'failed') {

@@ -310,6 +310,31 @@ def _build_metrics() -> dict[str, Any]:
     m["WEBHOOK_RATE_LIMITED_TOTAL"] = Counter(
         "webhook_rate_limited_total", "Webhook deliveries rejected by rate limit"
     )
+    # Agent Runtime（批次五十三）：Run 状态计数、审批等待时长、审批恢复次数、
+    # 租约过期/对账动作、worker 在飞任务数。worker 侧指标为进程内计数（worker
+    # 通过心跳文件暴露存活；/metrics 由 API 进程导出）。
+    m["AGENT_RUN_STATE_TOTAL"] = Counter(
+        "agent_run_state_total", "Agent run state transitions", ["state"]
+    )
+    m["AGENT_APPROVAL_WAIT_SECONDS"] = Histogram(
+        "agent_approval_wait_seconds",
+        "Time a run waited for a human approval decision",
+        buckets=[1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600, 86_400],
+    )
+    m["AGENT_APPROVAL_RESUME_TOTAL"] = Counter(
+        "agent_approval_resume_total",
+        "Approval decisions that resumed a run",
+        ["mode", "decision"],
+    )
+    m["AGENT_LEASE_EXPIRY_TOTAL"] = Counter(
+        "agent_lease_expiry_total", "Runs reclaimed after their execution lease expired"
+    )
+    m["AGENT_RECONCILE_TOTAL"] = Counter(
+        "agent_reconcile_total", "Agent runtime reconciliation actions", ["action"]
+    )
+    m["AGENT_WORKER_INFLIGHT_RUNS"] = Gauge(
+        "agent_worker_inflight_runs", "Currently executing agent runs in this worker"
+    )
     return m
 
 
@@ -365,6 +390,12 @@ WEBHOOK_DELIVERY_TOTAL = _LazyMetric("WEBHOOK_DELIVERY_TOTAL")
 WEBHOOK_POLL_ERRORS_TOTAL = _LazyMetric("WEBHOOK_POLL_ERRORS_TOTAL")
 WEBHOOK_IDEMPOTENCY_REDIS_FALLBACK_TOTAL = _LazyMetric("WEBHOOK_IDEMPOTENCY_REDIS_FALLBACK_TOTAL")
 WEBHOOK_RATE_LIMITED_TOTAL = _LazyMetric("WEBHOOK_RATE_LIMITED_TOTAL")
+AGENT_RUN_STATE_TOTAL = _LazyMetric("AGENT_RUN_STATE_TOTAL")
+AGENT_APPROVAL_WAIT_SECONDS = _LazyMetric("AGENT_APPROVAL_WAIT_SECONDS")
+AGENT_APPROVAL_RESUME_TOTAL = _LazyMetric("AGENT_APPROVAL_RESUME_TOTAL")
+AGENT_LEASE_EXPIRY_TOTAL = _LazyMetric("AGENT_LEASE_EXPIRY_TOTAL")
+AGENT_RECONCILE_TOTAL = _LazyMetric("AGENT_RECONCILE_TOTAL")
+AGENT_WORKER_INFLIGHT_RUNS = _LazyMetric("AGENT_WORKER_INFLIGHT_RUNS")
 
 
 # issue #301：启用但构建失败时的自曝输出（注释行 + 一个 gauge 样本）。

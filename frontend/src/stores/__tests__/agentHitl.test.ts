@@ -72,6 +72,21 @@ describe('useAgentStore · HITL 事件落账', () => {
     expect(store.pendingApproval?.risk_level).toBe('low')
   })
 
+  it('批次 53：approval_required 捕获 args_hash（动作绑定指纹，应答时回传 approval_id）', () => {
+    const store = seedAssistant()
+    store.processEvent({
+      type: 'approval_required',
+      content: '审批理由',
+      tool_name: 'execute_python',
+      tool_args: { code: 'print(1)' },
+      args_hash: 'hash-abc123',
+      risk_level: 'high',
+      task_id: 't-bind',
+    } as any)
+
+    expect(store.pendingApproval?.args_hash).toBe('hash-abc123')
+  })
+
   it('run_cancelled：诚实收敛到 cancelled（不是完成也不是错误）', () => {
     const store = seedAssistant()
     store.processEvent({ type: 'run_cancelled', content: '任务已被用户取消', task_id: 't-1' } as any)
@@ -115,6 +130,31 @@ describe('useAgentStore · HITL 事件落账', () => {
 
     expect(store.taskState).toBe('completed')
     expect(store.pendingApproval).toBeNull()
+  })
+
+  it('批次 53：done(task_state=rejected) → 诚实终态 rejected（不是 completed），卡片全清', () => {
+    const store = seedAssistant()
+    store.processEvent({
+      type: 'approval_required',
+      content: '审批理由',
+      tool_name: 'execute_python',
+      tool_args: {},
+      risk_level: 'high',
+      task_id: 't-rej',
+    } as any)
+    store.setTaskState('waiting_plan_approval')
+    store.setPendingPlanApproval({ plan_id: 'plan-1', goal: 'g', steps: [] })
+    store.setLoading(true)
+
+    store.processEvent({ type: 'done', content: '', task_state: 'rejected' } as any)
+
+    expect(store.taskState).toBe('rejected')
+    expect(store.taskState).not.toBe('completed')
+    expect(store.pendingApproval).toBeNull()
+    expect(store.pendingPlanApproval).toBeNull()
+    expect(store.isLoading).toBe(false)
+    const msg = store.messages[store.messages.length - 1]
+    expect(msg.loading).toBe(false)
   })
 
   it('resetTask：新发送前复位任务现场与持久化指针', () => {

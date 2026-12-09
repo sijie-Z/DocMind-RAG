@@ -693,6 +693,8 @@ class Executor:
                 tool_name=request.tool_name,
                 tool_args=request.tool_args,
                 tool_call_id=request.tool_call_id,
+                # 动作绑定指纹：前端审批应答时原样回传 approval_id（批次五十三）。
+                args_hash=approval.args_fingerprint(request.tool_args),
                 risk_level=request.risk_level,
                 plan_id=request.plan_id,
                 plan_step_id=request.step_id,

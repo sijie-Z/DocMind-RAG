@@ -253,6 +253,22 @@ class FakeRedis:
             entries = entries[:count]
         return entries
 
+    async def xrevrange(
+        self,
+        name: str,
+        max: str = "+",
+        min: str = "-",
+        count: int | None = None,
+    ) -> list[tuple[str, dict[str, str]]]:
+        entries = list(reversed(self.streams.get(name, [])))
+        if max not in ("+",):
+            entries = [e for e in entries if _id_tuple(e[0]) <= _id_tuple(max)]
+        if min not in ("-",):
+            entries = [e for e in entries if _id_tuple(e[0]) >= _id_tuple(min)]
+        if count is not None:
+            entries = entries[:count]
+        return entries
+
 
 async def install_runtime_fakes(monkeypatch, *, redis: FakeRedis | None = None):
     """Wire the fake Redis into every module that imported the client/proxy."""

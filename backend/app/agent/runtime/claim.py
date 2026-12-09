@@ -9,15 +9,21 @@ State flows (existing edges only):
 
 - fresh:      ``PENDING → RUNNING``
 - recovery:   ``RUNNING → FAILED (runtime_lease_expired) → RUNNING``, retry+1
+- explicit:   ``RUNNING`` stays ``RUNNING`` for a server-issued
+  ``approval_resume`` / ``manual_resume`` delivery (batch 53).  The decision or
+  resume endpoint already performed the CAS; treating it as a stale lease would
+  burn the crash-retry budget and stamp a misleading ``runtime_lease_expired``.
 - post-crash: ``FAILED (runtime_lease_expired) → RUNNING`` (no extra retry bump)
 - exhausted:  stay ``FAILED`` once ``retry_count >= AGENT_RUNTIME_MAX_ATTEMPTS``
 
-HITL states (WAITING_*) and terminal states are never auto-claimed; they are
-resumed through the existing approval/resume APIs (documented boundary).
+HITL pause states (WAITING_*) are never claimed directly: the approval decision
+CAS-transitions them to RUNNING and re-enqueues an explicit resume (batch 53).
+Terminal states are never claimed.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from dataclasses import dataclass
 
@@ -25,6 +31,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import defer
 
 from app.core.database import AsyncSessionLocal
+from app.core.prometheus import AGENT_LEASE_EXPIRY_TOTAL
 from app.models.agent_task import AgentTask, TaskStatus
 
 logger = logging.getLogger(__name__)
@@ -61,13 +68,21 @@ async def _reload_status(db, task_id: str) -> AgentTask | None:
     return await _load_row(db, task_id)
 
 
-async def claim_for_execution(task_id: str, *, max_attempts: int) -> ClaimOutcome:
+async def claim_for_execution(
+    task_id: str, *, max_attempts: int, clean_resume: bool = False
+) -> ClaimOutcome:
     """Try to claim one run for execution.
 
     Returns ``claimed=True`` with ``resume=True`` when the caller must run the
     checkpoint-resume path (snapshot payload), or ``resume=False`` for a fresh
     run.  ``claimed=False`` means: do not execute; ``reason`` explains why and
     ``task_state`` carries the DB state for an honest terminal seal.
+
+    ``clean_resume`` is set only for server-issued continuation deliveries
+    (``claim_kind`` in :data:`store.CLEAN_RESUME_KINDS`).  The endpoint already
+    CAS-transitioned the row to RUNNING; this call verifies the state with a
+    no-op conditional update and returns a resume outcome without touching the
+    crash-retry budget or ``last_error``.
     """
     async with AsyncSessionLocal() as db:
         task = await _load_row(db, task_id)
@@ -92,6 +107,24 @@ async def claim_for_execution(task_id: str, *, max_attempts: int) -> ClaimOutcom
             return ClaimOutcome.skip("state_changed", task.status)
 
         if task.status == TaskStatus.RUNNING:
+            if clean_resume:
+                # MySQL's default affected-rows semantics report 0 for a no-op
+                # UPDATE, so a ``SET status=RUNNING`` CAS would falsely lose.
+                # Verify under a row lock instead: the delivery holds the
+                # runtime lease, and competing transitions out of RUNNING need
+                # either inline ownership (checked before claiming) or the
+                # terminal write of this same lease holder.
+                current = (
+                    await db.execute(
+                        select(AgentTask.status).where(AgentTask.id == task_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                await db.commit()
+                if current == TaskStatus.RUNNING:
+                    return ClaimOutcome(claimed=True, resume=True, reason="explicit_resume")
+                if current is None:
+                    return ClaimOutcome.skip("not_found")
+                return ClaimOutcome.skip("state_changed", current)
             # Stale RUNNING delivery (no lease was acquired by anyone else —
             # the worker checked the lease before claiming).  Move it through
             # the existing retry edge; the CAS picks a single winner.
@@ -114,6 +147,8 @@ async def claim_for_execution(task_id: str, *, max_attempts: int) -> ClaimOutcom
                 if task is None:
                     return ClaimOutcome.skip("not_found")
                 return ClaimOutcome.skip("state_changed", task.status)
+            with contextlib.suppress(Exception):
+                AGENT_LEASE_EXPIRY_TOTAL.inc()
             row = (
                 await db.execute(select(AgentTask.retry_count).where(AgentTask.id == task_id))
             ).scalar_one_or_none()
