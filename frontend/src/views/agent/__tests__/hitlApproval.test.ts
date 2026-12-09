@@ -119,6 +119,9 @@ describe('AgentView · HITL 接线', () => {
           approval: {
             tool_name: 'execute_python', tool_args: { code: 'print(2)' },
             risk_level: 'high', reason: '高风险工具执行前需人工审批',
+            // 批次 53：真实 GET /tasks/{id} 视图携带 args_hash；恢复路径必须
+            // 保留它，否则审批应答会丢掉 approval_id 动作绑定。
+            args_hash: 'hash-xyz',
           },
         },
       },
@@ -138,6 +141,8 @@ describe('AgentView · HITL 接线', () => {
     const card = wrapper.findComponent(ApprovalCard)
     expect(card.exists()).toBe(true)
     expect(card.text()).toContain('execute_python')
+    // 恢复路径（GET → store）保留参数指纹，审批卡才有可回传的 approval_id。
+    expect(store.pendingApproval?.args_hash).toBe('hash-xyz')
 
     card.vm.$emit('decide', { decision: 'approve', modifiedInstruction: '只读查询' })
     await flushPromises()
@@ -151,6 +156,7 @@ describe('AgentView · HITL 接线', () => {
       approval_id: 'hash-xyz',
       modified_instruction: '只读查询',
     })
+    expect(calledInput.approval_id).toBe('hash-xyz')
     wrapper.unmount()
   })
 
