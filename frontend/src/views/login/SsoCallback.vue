@@ -45,6 +45,7 @@ import { useI18n } from 'vue-i18n'
 import DocMindMark from '@/components/brand/DocMindMark.vue'
 import { useUserStore } from '@/stores/user'
 import { resolvePostAuthTarget } from '@/utils/postAuthRedirect'
+import { NButton, NSpin } from 'naive-ui'
 
 const route = useRoute()
 const router = useRouter()

@@ -60,9 +60,9 @@ function mountChat(messages: ChatMessage[], isLoading = false) {
       plugins: [i18n],
       stubs: {
         Markdown: MarkdownStub,
-        'n-icon': true, 'n-avatar': true,
-        'n-button': ButtonStub,
-        'n-tooltip': SlotStub, 'n-tag': true, 'n-popover': SlotStub,
+        Icon: true, Avatar: true,
+        Button: ButtonStub,
+        Tooltip: SlotStub, Tag: true, Popover: SlotStub,
       },
     },
   })

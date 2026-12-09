@@ -184,6 +184,7 @@ import {
   type ConnectorHealthOverview,
   type ConnectorHealthOverviewSource
 } from '@/api/knowledgeSources'
+import { NButton, NIcon, NSpin, NTag, NTooltip } from 'naive-ui'
 
 const props = defineProps<{
   /** 当前组织；null/undefined 时显示显式空态，不发起请求。 */

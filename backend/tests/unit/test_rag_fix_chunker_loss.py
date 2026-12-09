@@ -5,9 +5,6 @@
 内容被无报错丢弃（Document.status 仍为 INDEXED）。
 """
 
-from unittest.mock import AsyncMock, patch
-
-import numpy as np
 import pytest
 
 from app.services.semantic_chunker import SemanticChunker, _split_overlong_text
@@ -16,18 +13,19 @@ from app.services.semantic_chunker import SemanticChunker, _split_overlong_text
 class TestOverlongChunkNotTruncated:
     @pytest.mark.asyncio
     async def test_uniform_text_is_split_not_truncated(self):
-        chunker = SemanticChunker(buffer_size=1, threshold_percentile=0.9, chunk_max_chars=1200)
+        chunker = SemanticChunker(
+            buffer_size=1,
+            threshold_percentile=0.9,
+            chunk_max_chars=1200,
+            vectorize=lambda _w: [1.0, 0.0, 0.0],
+        )
 
         unit = "重复测试内容" * 30 + "。"  # 每个句子 181 字
         text = "".join(f"第{i:03d}段" + unit for i in range(100))  # ~18600 字
         assert len(text) > 15000
 
-        # 所有窗口 embedding 相同 → 距离全为 0 → 无任何语义断点（复现触发条件）
-        identical = np.array([1.0, 0.0, 0.0])
-        embeddings = [identical] * 100
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=embeddings)
-            chunks = await chunker.split_text(text)
+        # 所有窗口向量相同 → 距离全为 0 → 无任何语义断点（复现触发条件）
+        chunks = await chunker.split_text(text)
 
         texts = [c["text"] for c in chunks]
         joined = "".join(texts)
@@ -42,14 +40,16 @@ class TestOverlongChunkNotTruncated:
     @pytest.mark.asyncio
     async def test_uniform_text_with_clause_partition_keeps_tail(self):
         """带条款标记的超长分区内部无语义断点时，尾部内容同样不能丢。"""
-        chunker = SemanticChunker(buffer_size=1, threshold_percentile=0.9, chunk_max_chars=800)
+        chunker = SemanticChunker(
+            buffer_size=1,
+            threshold_percentile=0.9,
+            chunk_max_chars=800,
+            vectorize=lambda _w: [0.5, 0.5, 0.0],
+        )
         text = "第一条 总则" + ("本条款内容重复出现。" * 100)  # 单一超长分区，约 1000 字
         assert len(text) > 800
 
-        identical = np.array([0.5, 0.5, 0.0])
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=[identical] * 100)
-            chunks = await chunker.split_text(text)
+        chunks = await chunker.split_text(text)
 
         joined = "".join(c["text"] for c in chunks)
         assert len(chunks) > 1

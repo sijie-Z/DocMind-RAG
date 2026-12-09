@@ -75,12 +75,12 @@ const MarkdownPassthrough = defineComponent({
 
 const stubs = {
   Markdown: MarkdownPassthrough,
-  'n-icon': true,
-  'n-avatar': true,
-  'n-button': true,
-  'n-tooltip': true,
-  'n-tag': true,
-  'n-popover': true,
+  Icon: true,
+  Avatar: true,
+  Button: true,
+  Tooltip: true,
+  Tag: true,
+  Popover: true,
 }
 
 function mountChat(messages: ChatMessage[]) {

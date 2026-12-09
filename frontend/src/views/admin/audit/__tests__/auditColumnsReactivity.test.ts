@@ -68,8 +68,9 @@ async function mountAt(locale: 'zh' | 'en') {
   const w = mount(Host, {
     global: {
       plugins: [i18n, router, pinia],
-      components: { NDataTable: DataTableStub },
-      stubs: { Tag: SlotStub('Tag'), Button: true, Icon: true, Input: true, Select: true, DatePicker: true, Pagination: true },
+      // 批次 52：SFC 本地导入 NDataTable 后，按组件 name（'DataTable'）stub 才生效；
+      // 旧的 components: { NDataTable: … } 全局注册会被本地导入覆盖。
+      stubs: { DataTable: DataTableStub, Tag: SlotStub('Tag'), Button: true, Icon: true, Input: true, Select: true, DatePicker: true, Pagination: true },
     },
   })
   await flushPromises()

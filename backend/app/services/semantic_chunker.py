@@ -1,13 +1,53 @@
-"""语义分块器：使用 Embedding 相似度在语义断点处切分文本，融合条款感知切分策略。"""
+"""语义分块器：使用局部确定性向量在语义断点处切分文本，融合条款感知切分策略。
 
+批次五十二（性能审计 #5）：切分边界检测不再调用远程 embedding 服务。
+旧实现先把每条句子窗口送 embedding（滑动窗口嵌入），随后 doc_processor
+又对最终 chunk 嵌入一次——同一段文本被模型向量化两遍。现在：
+- **边界检测**用纯本地、确定性的字符 n-gram hashing 向量（无网络、无外部
+  依赖、跨平台逐位可复现）；窗口构造、百分位阈值、合并规则与切分算法不变。
+  注意：边界向量器从神经模型换成字符 n-gram 后，**无条款标记的长叙述段落**
+  断点可能与旧版不同（固定条款语料上实测全等）；分块器不再有任何远程调用；
+- **最终 chunk 向量**仍由 doc_processor 用正式 embedding 模型生成且每个
+  chunk 恰好一次（含上下文摘要前缀）——检索打分所用的向量口径不变。
+"""
+
+import hashlib
 import logging
+import math
 import re
 
 import numpy as np
 
-from app.services.embedding_service import embedding_service
-
 logger = logging.getLogger(__name__)
+
+# 局部边界向量的维度（hashing trick 桶宽）。256 与评估侧确定性伪嵌入同量级：
+# 足够区分相邻窗口的字符 n-gram 分布，又不引入可感知的 CPU/内存成本。
+_LOCAL_VECTOR_DIM = 256
+_HASH_BYTES = 4
+
+
+def _local_tokens(text: str) -> list[str]:
+    """非空白字符 unigram + 相邻 bigram（与评估侧 hash-bigram-char-v1 同口径）。"""
+    chars = [c for c in text if not c.isspace()]
+    bigrams = [a + b for a, b in zip(chars, chars[1:], strict=False)]
+    return chars + bigrams
+
+
+def _local_embedding(text: str, dim: int = _LOCAL_VECTOR_DIM) -> list[float]:
+    """确定性伪嵌入：token 分桶计数 → L2 归一化（空文本 → 全零向量）。
+
+    只用于语义断点检测（相邻窗口余弦距离的相对排序），不写索引、不参与
+    检索打分；因此无需（也不应）消耗一次远程模型调用。
+    """
+    vec = [0.0] * dim
+    for token in _local_tokens(text):
+        digest = hashlib.sha256(token.encode("utf-8")).digest()
+        bucket = int.from_bytes(digest[:_HASH_BYTES], "big") % dim
+        vec[bucket] += 1.0
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm == 0.0:
+        return vec
+    return [v / norm for v in vec]
 
 
 # ── 中文政策/法规/制度文档的常见条款标记 ──────────────────────────
@@ -228,11 +268,18 @@ class SemanticChunker:
     """
 
     def __init__(
-        self, buffer_size: int = 1, threshold_percentile: float = 0.9, chunk_max_chars: int = 1200
+        self,
+        buffer_size: int = 1,
+        threshold_percentile: float = 0.9,
+        chunk_max_chars: int = 1200,
+        vectorize=None,
     ):
         self.buffer_size = buffer_size
         self.threshold_percentile = threshold_percentile
         self.chunk_max_chars = chunk_max_chars
+        # 边界检测向量器（可注入，供测试固定距离矩阵）；默认本地确定性向量。
+        # 绝不注入远程 embedding 客户端——那会重新引入“窗口+最终 chunk”双调用。
+        self._vectorize = vectorize or _local_embedding
 
     async def split_text(
         self,
@@ -449,11 +496,16 @@ class SemanticChunker:
                 }
             ]
 
-        # 3. 获取 Embedding
+        # 3. 计算窗口向量（批次五十二：本地确定性向量，不再调用远程
+        #    embedding —— 最终 chunk 的正式向量由 doc_processor 每块一次生成）。
+        # 与旧实现一致：向量化失败时整段回退为单 chunk（保留完整 span），
+        # 不让分块阶段把整篇文档判失败（例如文本携带非法代理字符）。
         try:
-            embeddings = await embedding_service.get_embeddings(combined_sentences)
+            embeddings = np.asarray(
+                [self._vectorize(window) for window in combined_sentences], dtype=float
+            )
         except Exception as e:
-            logger.error(f"Semantic chunking embedding 获取失败: {e}")
+            logger.error(f"Semantic chunking vectorize 失败，整段回退: {e}")
             return [
                 {
                     "text": text,

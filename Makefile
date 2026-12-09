@@ -3,7 +3,7 @@
 .PHONY: help dev dev-backend dev-frontend install-backend install-frontend
 .PHONY: test test-backend test-frontend lint build build-frontend
 .PHONY: eval eval-check eval-ci eval-ci-baseline eval-public eval-v15-baselines eval-rerank-live
-.PHONY: review-eval review-eval-baseline review-mutation
+.PHONY: review-eval review-eval-baseline review-mutation narrative-eval
 .PHONY: rc-accept
 .PHONY: docker-up docker-down docker-logs docker-build docker-migrate db-migrate
 .PHONY: clean clean-logs check
@@ -83,6 +83,9 @@ review-eval-baseline: ## 显式更新核验基线（改基线=显式 PR 行为�
 
 review-mutation: ## golden 变异敏感性自检：已知破坏必须让 golden 变红
 	cd $(BACKEND_DIR) && python -m evals.review_mutation
+
+narrative-eval: ## 批次五十二 A1：叙述型分块 base(neural windows) vs HEAD(local) 检索非退化（需 embedding provider）
+	cd $(BACKEND_DIR) && python -m evals.narrative_chunking $(ARGS)
 
 # v1.5 公开复现（issue #512）：只需 ES 8.11 + 伪嵌入，无 Ollama / 无网络。
 EVAL_PUBLIC_INDEX := docmind_knowledge_eval_public_v1

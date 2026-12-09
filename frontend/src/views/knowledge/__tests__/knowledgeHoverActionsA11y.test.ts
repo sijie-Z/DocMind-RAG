@@ -105,7 +105,7 @@ function mountView() {
         Select: true,
         Input: true,
         Grid: SlotStub('Grid'),
-        Gi: SlotStub('Gi'),
+        GridItem: SlotStub('GridItem'),
         Spin: SlotStub('Spin'),
         Tag: SlotStub('Tag'),
       },

@@ -44,9 +44,8 @@
 """
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
-import numpy as np
 import pytest
 
 import app.rag.retriever as retriever_mod
@@ -66,8 +65,9 @@ TEXT = PAGE1 + PAGE2
 PAGE_RANGES = [(1, 0, len(PAGE1)), (2, len(PAGE1), len(TEXT))]
 
 
-def _identical_embeddings():
-    return [np.array([1.0, 0.0])] * 200
+def _stub_chunker() -> SemanticChunker:
+    """固定窗口向量（批次五十二：边界向量可注入；不再 patch 远程 embedding）。"""
+    return SemanticChunker(vectorize=lambda _window: [1.0, 0.0])
 
 
 def _chunk_with_page(page: int = 7) -> dict:
@@ -102,13 +102,11 @@ def _doc() -> SimpleNamespace:
 class TestChunkerPositions:
     @pytest.mark.asyncio
     async def test_chunks_carry_source_spans_and_page_numbers(self):
-        chunker = SemanticChunker()
+        chunker = _stub_chunker()
         text = TEXT
         page1_end = len(PAGE1)
 
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=_identical_embeddings())
-            chunks = await chunker.split_text(text, page_ranges=PAGE_RANGES)
+        chunks = await chunker.split_text(text, page_ranges=PAGE_RANGES)
 
         assert len(chunks) == 2, f"两个条款分区应产出两个 chunk，实际 {len(chunks)}"
         c1, c2 = chunks
@@ -139,17 +137,15 @@ class TestChunkerPositions:
     @pytest.mark.asyncio
     async def test_overlong_split_pieces_keep_exact_spans(self):
         """超长块被连续切分后，每个片段的 span 仍是源文中的真实位置。"""
-        chunker = SemanticChunker()
+        chunker = _stub_chunker()
         sentences = [f"第{i}句讲述数据安全管理要求与实施细则。" for i in range(80)]
         text = " ".join(sentences) + "\n"
         assert len(text) > 1200
         page1_end = len(text) // 2
 
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=_identical_embeddings())
-            chunks = await chunker.split_text(
-                text, page_ranges=[(1, 0, page1_end), (2, page1_end, len(text))]
-            )
+        chunks = await chunker.split_text(
+            text, page_ranges=[(1, 0, page1_end), (2, page1_end, len(text))]
+        )
 
         assert len(chunks) >= 2, "超长块必须被切成多个片段"
         prev_end = -1
@@ -173,10 +169,8 @@ class TestChunkerPositions:
     @pytest.mark.asyncio
     async def test_non_pdf_chunks_have_no_page_number(self):
         """没有页偏移的格式不得伪造页码（防伪造 guard；基线因无该键而绿）。"""
-        chunker = SemanticChunker()
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=_identical_embeddings())
-            chunks = await chunker.split_text(TEXT)
+        chunker = _stub_chunker()
+        chunks = await chunker.split_text(TEXT)
         assert chunks
         assert all(ch["metadata"].get("page_number") is None for ch in chunks), (
             "未提供 page_ranges 时 page_number 必须保持 None（不伪造）"
@@ -204,13 +198,9 @@ class TestChunkerPositions:
         text = "".join(f"第{i}句说明文字。" for i in range(130))
         boundary = len(text) // 2
 
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(
-                side_effect=AssertionError("窗口预算回退路径不得调用 embedding")
-            )
-            chunks = await chunker.split_text(
-                text, page_ranges=[(1, 0, boundary), (2, boundary, len(text))]
-            )
+        chunks = await chunker.split_text(
+            text, page_ranges=[(1, 0, boundary), (2, boundary, len(text))]
+        )
 
         assert len(chunks) == 2, "回退路径按长度二分"
         assert chunks[0]["metadata"]["start_pos"] == 0
@@ -222,41 +212,34 @@ class TestChunkerPositions:
             assert 0 <= s < e <= len(text)
 
     @pytest.mark.asyncio
-    async def test_embedding_failure_keeps_full_span(self):
-        """embedding 失败的整段回退仍必须给出完整源区间（页码 1）。"""
-        chunker = SemanticChunker()
+    async def test_vectorize_failure_keeps_full_span(self):
+        """窗口向量化失败的整段回退仍必须给出完整源区间（页码 1）。"""
+
+        def _boom(_window):
+            raise RuntimeError("vectorize down")
+
+        chunker = SemanticChunker(vectorize=_boom)
         text = "".join(f"这是第{i}句普通的说明文字。" for i in range(60))
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(side_effect=Exception("API down"))
-            chunks = await chunker.split_text(text, page_ranges=[(1, 0, len(text))])
+        chunks = await chunker.split_text(text, page_ranges=[(1, 0, len(text))])
         assert len(chunks) == 1
         meta = chunks[0]["metadata"]
         assert (meta["start_pos"], meta["end_pos"]) == (0, len(text))
         assert meta["page_number"] == 1
 
     @pytest.mark.asyncio
-    async def test_extra_provider_vectors_do_not_crash(self):
-        """provider 返回的向量数多于窗口数时，越界 split index 不得抛 IndexError。
+    async def test_out_of_range_sentence_slice_returns_none(self):
+        """越界 split index 不得抛 IndexError（#197 句段构造的空区间守卫）。
 
-        基线实现用切片 ``sentences[start_idx:idx+1]``——越界时得到空串并跳过；
-        #197 的句段构造若对空 parts 直接取 ``segments[0]`` 会变成硬失败。
+        批次五十二后窗口向量由本地向量器逐窗口产生，向量数不可能多于窗口数；
+        但 ``_chunk_from_sentences`` 的越界守卫仍是切分健壮性的最后防线。
         """
         chunker = SemanticChunker()
         text = "".join(f"这是第{i}句普通的说明文字。" for i in range(60))
-        # 200 个向量 → 199 个距离；在 99/100/149/150 处制造断点（索引越界）。
-        vectors = [np.array([1.0, 0.0]) for _ in range(200)]
-        for idx in (100, 150):
-            vectors[idx] = np.array([0.0, 1.0])
-
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=vectors)
-            chunks = await chunker.split_text(text, page_ranges=[(1, 0, len(text))])
-
-        assert chunks, "越界断点不得让整篇切分失败"
-        assert "".join(ch["text"] for ch in chunks) == text
-        for ch in chunks:
-            s, e = ch["metadata"]["start_pos"], ch["metadata"]["end_pos"]
-            assert 0 <= s < e <= len(text)
+        sentences = chunker._sentence_spans(text)
+        assert len(sentences) > 10
+        # start 越界（>= 句数）：切片为空 → 返回 None，不得 IndexError。
+        assert chunker._chunk_from_sentences(sentences, len(sentences), len(sentences) + 5) is None
+        assert chunker._chunk_from_sentences(sentences, len(sentences) + 10, 999) is None
 
     def test_merge_tail_extends_end_pos(self):
         chunker = SemanticChunker()
@@ -327,9 +310,7 @@ class TestPdfPageOffsets:
         )
 
         parser = DocumentParser()
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=_identical_embeddings())
-            result = await parser._parse_pdf("fake.pdf")
+        result = await parser._parse_pdf("fake.pdf")
 
         chunks = result["chunks"]
         assert len(chunks) == 2
@@ -353,9 +334,7 @@ class TestPdfPageOffsets:
     async def test_non_pdf_parse_keeps_page_number_none(self):
         """TXT 等无页概念的格式：start_pos/end_pos 有值，page_number 保持 None。"""
         parser = DocumentParser()
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=_identical_embeddings())
-            result = await parser._create_contextual_chunks(TEXT)
+        result = await parser._create_contextual_chunks(TEXT)
         assert result
         assert all(c["metadata"].get("page_number") is None for c in result)
         assert all(isinstance(c.get("start_pos"), int) for c in result)
@@ -372,9 +351,7 @@ class TestPdfPageOffsets:
         )
 
         parser = DocumentParser()
-        with patch("app.services.semantic_chunker.embedding_service") as mock_emb:
-            mock_emb.get_embeddings = AsyncMock(return_value=_identical_embeddings())
-            result = await parser._parse_pdf("fake.pdf")
+        result = await parser._parse_pdf("fake.pdf")
 
         pages = {ch["metadata"]["page_number"] for ch in result["chunks"]}
         assert pages == {1, 3}, (

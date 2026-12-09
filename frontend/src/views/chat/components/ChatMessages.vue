@@ -319,7 +319,7 @@ import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { SparklesOutline, ArrowForwardOutline, ArrowDownOutline, ThumbsUpOutline, ThumbsDownOutline, CopyOutline, DocumentTextOutline, RefreshOutline, ChevronDownOutline, ChevronForwardOutline, StopCircleOutline } from '@vicons/ionicons5'
 import DocMindMark from '@/components/brand/DocMindMark.vue'
-import { NPopover } from 'naive-ui'
+import { NPopover, NAvatar, NButton, NIcon, NTag, NTooltip } from 'naive-ui'
 // 首屏瘦身（E5）：虚拟滚动只在聊天页使用——从全局注册（main.ts）改为本组件局部引入，
 // 模块与样式随 Chat 路由 chunk 按需加载，不再计入首屏。
 import { DynamicScroller, DynamicScrollerItem } from 'vue-virtual-scroller'

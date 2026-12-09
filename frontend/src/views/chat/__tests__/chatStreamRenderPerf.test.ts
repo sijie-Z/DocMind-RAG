@@ -132,8 +132,8 @@ beforeEach(() => {
       components: { DynamicScroller, DynamicScrollerItem },
       stubs: {
         PlanTree: true, ReflectionBanner: true, RetryHintLine: true, RunReportBlock: true,
-        'n-icon': true, 'n-avatar': true, 'n-button': true, 'n-tooltip': true,
-        'n-tag': true, 'n-popover': true,
+        Icon: true, Avatar: true, Button: true, Tooltip: true,
+        Tag: true, Popover: true,
       },
     },
   })

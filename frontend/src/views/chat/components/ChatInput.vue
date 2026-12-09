@@ -261,6 +261,7 @@ import {
   RocketOutline, OpenOutline
 } from '@vicons/ionicons5'
 import type { AttachedFile } from '@/types/chat'
+import { NButton, NIcon, NInput, NPopover, NSpin, NSwitch, NTooltip } from 'naive-ui'
 
 const { t } = useI18n()
 

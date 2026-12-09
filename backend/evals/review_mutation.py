@@ -290,38 +290,32 @@ def main() -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
 
-    original_embedding = golden.semantic_chunker_module.embedding_service
-    golden.semantic_chunker_module.embedding_service = golden._NoEmbedding()
-    try:
-        golden._NoEmbedding.calls = 0
-        baseline = asyncio.run(golden.evaluate())
-        if baseline["failures"]:
-            print("基线本身存在失败，先修好再跑变异自检：")
-            for failure in baseline["failures"]:
-                print("  -", failure)
-            return 1
-        print(f"baseline: {baseline['metrics']['cases']} 组，失败 0")
+    baseline = asyncio.run(golden.evaluate())
+    if baseline["failures"]:
+        print("基线本身存在失败，先修好再跑变异自检：")
+        for failure in baseline["failures"]:
+            print("  -", failure)
+        return 1
+    print(f"baseline: {baseline['metrics']['cases']} 组，失败 0")
 
-        undetected = 0
-        for name, description, factory in _mutation_specs():
-            with factory():
-                result = asyncio.run(golden.evaluate())
-            failures = result["failures"]
-            if failures:
-                print(f"[DETECTED] {name}: {description}（{len(failures)} 条失败）")
-                for failure in failures[:3]:
-                    print("    -", failure)
-            else:
-                undetected += 1
-                print(f"[MISSED] {name}: {description} —— 变异后 golden 仍全绿，需补 gold/度量")
+    undetected = 0
+    for name, description, factory in _mutation_specs():
+        with factory():
+            result = asyncio.run(golden.evaluate())
+        failures = result["failures"]
+        if failures:
+            print(f"[DETECTED] {name}: {description}（{len(failures)} 条失败）")
+            for failure in failures[:3]:
+                print("    -", failure)
+        else:
+            undetected += 1
+            print(f"[MISSED] {name}: {description} —— 变异后 golden 仍全绿，需补 gold/度量")
 
-        if undetected:
-            print(f"\n{undetected} 个变异未被 golden 捕获")
-            return 1
-        print("\n所有变异均被 golden 捕获")
-        return 0
-    finally:
-        golden.semantic_chunker_module.embedding_service = original_embedding
+    if undetected:
+        print(f"\n{undetected} 个变异未被 golden 捕获")
+        return 1
+    print("\n所有变异均被 golden 捕获")
+    return 0
 
 
 if __name__ == "__main__":

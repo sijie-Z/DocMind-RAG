@@ -529,6 +529,20 @@ jobs:
         working-directory: frontend
         run: npm run build
 
+      # 批次五十二：包体/预缓存/本地导入三项门禁。build 之后运行——budget
+      # 脚本需要 dist/.vite/manifest.json 与 dist/sw.js。
+      - name: Naive UI local-import contract
+        working-directory: frontend
+        run: npm run check:naive-imports
+
+      - name: No-purple design gate
+        working-directory: frontend
+        run: npm run check:no-purple
+
+      - name: Bundle budget + PWA precache gate
+        working-directory: frontend
+        run: npm run check:bundle-budget
+
       # E2E 冒烟不放在本 job 里：它会给 frontend-tests 增加约 100 秒，
       # 使其超过 Backend Tests 成为新的关键路径、把 PR 墙钟从约 133 秒推到约 180 秒。
       # 改为独立的并行 job（见下方 frontend-e2e），墙钟不变。

@@ -33,6 +33,7 @@ import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
+import { NButton } from 'naive-ui'
 
 const route = useRoute()
 const router = useRouter()

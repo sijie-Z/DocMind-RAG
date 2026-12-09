@@ -257,8 +257,12 @@ describe('T8 · onboarding 刷新期间不消失', () => {
       .mockReturnValueOnce(slow.promise as never)
       .mockReturnValueOnce(fast.promise as never)
 
-    await refreshBtn(wrapper).trigger('click') // 旧检查
-    await refreshBtn(wrapper).trigger('click') // 新检查
+    // 批次 52：n-button 改为本地导入后是真实 naive 组件，loading 态会吞掉点击。
+    // 同一 tick 内连续触发两次（DOM props 尚未回写 loading），模拟两次并发重检。
+    const btn = refreshBtn(wrapper)
+    const first = btn.trigger('click') // 旧检查
+    const second = btn.trigger('click') // 新检查
+    await Promise.all([first, second])
     await flushPromises()
 
     fast.resolve(llmStatusFixture(true))

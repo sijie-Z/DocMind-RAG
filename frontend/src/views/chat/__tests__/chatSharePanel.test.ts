@@ -52,7 +52,7 @@ function mountPanel() {
     props: { show: true, conversationId: 'conv-1' },
     global: {
       plugins: [i18n],
-      stubs: { 'n-modal': ModalStub, 'n-card': CardStub, 'n-button': ButtonStub },
+      stubs: { Modal: ModalStub, Card: CardStub, Button: ButtonStub },
     },
   })
 }

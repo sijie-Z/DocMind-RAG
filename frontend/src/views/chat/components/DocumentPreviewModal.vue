@@ -110,6 +110,7 @@ import { useI18n } from 'vue-i18n'
 import type { DocumentContent } from '@/api/knowledge'
 import { splitFocusText } from '@/utils/focusText'
 import { parseApiDate } from '@/utils/format'
+import { NAlert, NButton, NEmpty, NModal, NSkeleton, NTag } from 'naive-ui'
 
 const { t } = useI18n()
 

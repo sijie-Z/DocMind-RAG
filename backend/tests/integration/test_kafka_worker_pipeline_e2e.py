@@ -922,23 +922,23 @@ async def _assert_pipeline_results(
     )
     assert match_response["hits"]["hits"], "按唯一标记的全文检索必须命中该文档"
 
-    # 嵌入替身：processor 的批量嵌入文本必须与 ES chunk 逐一对应（顺序 = chunk_index），
-    # 返回向量维度必须等于 settings.VECTOR_DIMENSION。语义分块器也可能调用同一入口
-    # （长文本时），因此按"调用记录中包含 processor 的批次"判定，而不是假设只调用一次。
+    # 嵌入替身（批次五十二）：只有 processor 的最终 chunk 批次调用一次——
+    # 语义分块器改用本地确定性边界向量，不再嵌入滑动窗口。任何“窗口 + 最终
+    # chunk”双调用（或对同一 chunk 的重复调用）都会让本断言变红。
     expected_batch = [
         source["content"].replace("\n", " ")
         for source in sorted(sources, key=lambda item: item["chunk_index"])
     ]
     assert embedding_calls, "嵌入替身必须被调用（未调用 = 真实/外部供应商或替换失效）"
     assert all(any(text.strip() for text in call) for call in embedding_calls)
-    assert expected_batch in [list(call) for call in embedding_calls], (
-        "processor 的批量嵌入文本必须与 ES chunk 一一对应"
+    assert [list(call) for call in embedding_calls] == [expected_batch], (
+        "每个最终 chunk 必须恰好 embedding 一次（窗口不得再走模型）"
     )
     assert embedding_dims, "嵌入替身必须记录返回向量维度"
     assert all(
         vector_dim == dimension for call_dims in embedding_dims for vector_dim in call_dims
     ), f"嵌入替身返回的每个向量维度都必须等于 {dimension}"
-    assert any(len(call_dims) == chunk_count for call_dims in embedding_dims)
+    assert len(embedding_dims[0]) == chunk_count
     assert len(beats) >= 3, f"心跳次数过少（{len(beats)}）：getmany 轮询与处理阶段边界都应刷新心跳"
     assert beats == sorted(beats), "心跳时间戳必须单调不减"
 

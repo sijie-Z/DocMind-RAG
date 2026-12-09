@@ -60,6 +60,7 @@ import { useI18n } from 'vue-i18n'
 import { orgSkillsApi } from '@/api/orgSkills'
 import { getErrorMessage } from '@/utils/apiError'
 import { useDedupedMessage } from '@/utils/message'
+import { NAlert, NButton, NInput, NModal } from 'naive-ui'
 
 const props = defineProps<{
   show: boolean

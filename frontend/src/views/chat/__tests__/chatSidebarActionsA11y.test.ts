@@ -68,12 +68,12 @@ function mountSidebar() {
     global: {
       plugins: [i18n],
       stubs: {
-        'n-button': NButtonNative,
-        'n-popconfirm': NPopconfirmPassthrough,
-        'n-tooltip': NPopconfirmPassthrough,
-        'n-icon': true,
-        'n-skeleton': true,
-        'n-result': true,
+        Button: NButtonNative,
+        Popconfirm: NPopconfirmPassthrough,
+        Tooltip: NPopconfirmPassthrough,
+        Icon: true,
+        Skeleton: true,
+        Result: true,
       },
     },
   })

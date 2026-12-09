@@ -108,6 +108,15 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { DocumentOutline, DocumentTextOutline } from '@vicons/ionicons5'
 import type { KnowledgeBase } from '@/api/knowledge'
+import {
+  NAlert,
+  NButton,
+  NDescriptions,
+  NDescriptionsItem,
+  NIcon,
+  NModal,
+  NTag
+} from 'naive-ui'
 
 const props = defineProps<{
   showDetail: boolean

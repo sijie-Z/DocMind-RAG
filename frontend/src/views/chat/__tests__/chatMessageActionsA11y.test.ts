@@ -98,12 +98,12 @@ function mountChat(messages: ChatMessage[]) {
       plugins: [i18n],
       stubs: {
         Markdown: MarkdownStub,
-        'n-button': NButtonReal,
-        'n-tooltip': NTooltipPassthrough,
-        'n-icon': true,
-        'n-avatar': true,
-        'n-tag': true,
-        'n-popover': true,
+        Button: NButtonReal,
+        Tooltip: NTooltipPassthrough,
+        Icon: true,
+        Avatar: true,
+        Tag: true,
+        Popover: true,
       },
     },
   })

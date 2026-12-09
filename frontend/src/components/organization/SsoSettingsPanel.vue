@@ -369,6 +369,23 @@ import {
 import { copyToClipboard, formatDateTime } from '@/utils/format'
 import { useDedupedMessage } from '@/utils/message'
 import { useUserStore } from '@/stores/user'
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NDivider,
+  NDynamicTags,
+  NEmpty,
+  NForm,
+  NFormItem,
+  NInput,
+  NPopconfirm,
+  NSelect,
+  NSpin,
+  NSwitch,
+  NTable,
+  NTag
+} from 'naive-ui'
 
 const { t, locale } = useI18n()
 const message = useDedupedMessage()

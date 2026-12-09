@@ -19,10 +19,10 @@ class _FakeProducer:
     async def stop(self) -> None:
         self.stopped = True
 
-    async def send_and_wait(self, topic: str, value: object) -> None:
+    async def send_and_wait(self, topic: str, value: object, key: object = None) -> None:
         if self.fail_send:
             raise RuntimeError("broker rejected")
-        self.sent.append((topic, value))
+        self.sent.append((topic, value, key))
 
 
 @pytest.mark.asyncio
@@ -40,7 +40,31 @@ async def test_send_message_calls_send_and_wait_once():
     client.producer = fake
 
     assert await client.send_message("topic", {"a": 1}) is True
-    assert fake.sent == [("topic", {"a": 1})]
+    assert fake.sent == [("topic", {"a": 1}, None)]
+
+
+@pytest.mark.asyncio
+async def test_send_message_keys_by_document_id():
+    """批次五十二：同一文档的消息必须同 key → 同 partition（Redis 锁失效时也不并发重复处理）。"""
+    fake = _FakeProducer()
+    client = KafkaProducerClient()
+    client.producer = fake
+
+    await client.send_message("topic", {"document_id": "doc-1", "job_id": 1})
+    await client.send_message("topic", {"document_id": "doc-1", "job_id": 2})
+    await client.send_message("topic", {"job_id": 3})
+
+    assert [sent[2] for sent in fake.sent] == ["doc-1", "doc-1", None]
+
+
+@pytest.mark.asyncio
+async def test_send_message_accepts_explicit_key():
+    fake = _FakeProducer()
+    client = KafkaProducerClient()
+    client.producer = fake
+
+    await client.send_message("topic", {"document_id": "doc-1"}, key="override")
+    assert fake.sent == [("topic", {"document_id": "doc-1"}, "override")]
 
 
 @pytest.mark.asyncio
@@ -55,13 +79,21 @@ async def test_send_message_propagates_broker_failure():
 @pytest.mark.asyncio
 async def test_start_builds_and_starts_producer(monkeypatch):
     fake = _FakeProducer()
-    monkeypatch.setattr(kc_module, "AIOKafkaProducer", lambda **kwargs: fake)
+    captured: dict = {}
+
+    def _factory(**kwargs):
+        captured.update(kwargs)
+        return fake
+
+    monkeypatch.setattr(kc_module, "AIOKafkaProducer", _factory)
     client = KafkaProducerClient()
 
     await client.start()
 
     assert client.producer is fake
     assert fake.started is True
+    assert callable(captured.get("key_serializer")), "producer 必须配置 key_serializer"
+    assert captured["key_serializer"]("doc-1") == b"doc-1"
 
 
 @pytest.mark.asyncio

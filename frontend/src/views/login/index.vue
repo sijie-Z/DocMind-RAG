@@ -248,6 +248,7 @@ import {
   MailOutline,
   BusinessOutline
 } from '@vicons/ionicons5'
+import { NButton, NForm, NFormItem, NIcon, NInput, type FormRules } from 'naive-ui'
 
 const router = useRouter()
 const route = useRoute()
@@ -339,7 +340,7 @@ watch(() => route.name, (newName) => {
   isRegister.value = newName === 'Register'
   if (newName === 'Login') applyLoginQueryHints()
 })
-const rules = computed(() => ({
+const rules = computed<FormRules>(() => ({
   username: [
     { required: true, message: t('login.usernamePlaceholder'), trigger: 'input' },
     // 长度规则只属于注册：登录是"验证已有凭据"，不能用注册策略把老用户挡在门外。
