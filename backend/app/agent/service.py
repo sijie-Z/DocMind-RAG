@@ -413,6 +413,12 @@ class AgentService:
                     )
         except Exception as exc:  # noqa: BLE001 — 观测绝不阻断 Agent run
             logger.debug("Agent token cost attribution skipped: %s", log_safe(exc))
+        # 批次五十：同一次收尾把 run 级聚合写回 agent_tasks（终态/暂停共用
+        # 此 finally 路径）。重算自 token_usage_records，幂等；失败不影响 run。
+        try:
+            await checkpoint.refresh_task_usage(task_id, fallback_usage=usage)
+        except Exception as exc:  # noqa: BLE001 — 聚合绝不阻断 Agent run
+            logger.debug("Agent run usage aggregate skipped: %s", log_safe(exc))
 
     @staticmethod
     def _wire_cancel(agent: PERAgentLoop, task_id: str | None) -> None:

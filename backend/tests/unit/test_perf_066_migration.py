@@ -140,10 +140,12 @@ def test_migration_066_single_head_and_round_trip(tmp_path, monkeypatch):
     cfg = _cfg()
 
     # 单头：066 是唯一 head，且链条紧接 065。
+    # 单头：全局仅一个 head；066 必须仍在从 head 到 base 的主链上（批次五十
+    # 的 067 已接在 066 之后，故此处不再断言 066 自身是 head）。
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == [NEW_REV], f"迁移必须单头且 head 为 066，实际 {heads}"
-    chain = [rev.revision for rev in script.iterate_revisions(NEW_REV, "base")]
+    assert len(heads) == 1, f"迁移必须单头，实际 {heads}"
+    chain = [rev.revision for rev in script.iterate_revisions(heads[0], "base")]
     assert PREV_REV in chain and NEW_REV in chain
     assert chain.index(PREV_REV) == chain.index(NEW_REV) + 1, "066 必须紧接 065"
     assert len(NEW_REV) <= 32, "revision id 必须 <= 32（MySQL version_num VARCHAR(32)）"
