@@ -29,6 +29,8 @@ from app.models.workflow import Workflow, WorkflowVersion
 # 单类增删改列表 / 单节点 data 变更键的上限：diff 响应大小有界。
 MAX_DIFF_ITEMS = 100
 MAX_DIFF_DATA_KEYS = 50
+# 运行配置字段（WorkflowConfig 顶层）：版本 diff 必须能看出这些变化。
+CONFIG_FIELDS = ("allowed_tools", "max_cost_usd", "max_tokens")
 
 
 def _canonical(value: Any) -> str:
@@ -145,8 +147,33 @@ def _diff_edges(
     }, truncated or added_truncated or removed_truncated or modified_truncated
 
 
+def _bounded_value(value: Any) -> tuple[Any, bool]:
+    """列表值有界（allowed_tools 可能很长）；标量原样返回。"""
+    if isinstance(value, list):
+        return _bounded(value, MAX_DIFF_ITEMS)
+    return value, False
+
+
+def _diff_config(
+    from_flow: dict[str, Any], to_flow: dict[str, Any]
+) -> tuple[list[dict[str, Any]], bool]:
+    """运行配置字段（allowed_tools / max_cost_usd / max_tokens）结构化 diff。"""
+    changes: list[dict[str, Any]] = []
+    truncated = False
+    for field in CONFIG_FIELDS:
+        before = from_flow.get(field)
+        after = to_flow.get(field)
+        if _canonical(before) == _canonical(after):
+            continue
+        before_bounded, before_truncated = _bounded_value(before)
+        after_bounded, after_truncated = _bounded_value(after)
+        truncated = truncated or before_truncated or after_truncated
+        changes.append({"field": field, "before": before_bounded, "after": after_bounded})
+    return changes, truncated
+
+
 def diff_flow_data(from_flow: Any, to_flow: Any) -> dict[str, Any]:
-    """结构化 diff：节点/边增删改；列表与 data 键名均有界。"""
+    """结构化 diff：节点/边增删改 + 运行配置字段；列表与字段名均有界。"""
     from_normalized = _normalize_flow(from_flow)
     to_normalized = _normalize_flow(to_flow)
     nodes, nodes_truncated = _diff_nodes(
@@ -155,6 +182,7 @@ def diff_flow_data(from_flow: Any, to_flow: Any) -> dict[str, Any]:
     edges, edges_truncated = _diff_edges(
         _map_by_id(from_normalized["edges"]), _map_by_id(to_normalized["edges"])
     )
+    config, config_truncated = _diff_config(from_normalized, to_normalized)
     summary = {
         "nodes_added": nodes["counts"]["added"],
         "nodes_removed": nodes["counts"]["removed"],
@@ -162,12 +190,14 @@ def diff_flow_data(from_flow: Any, to_flow: Any) -> dict[str, Any]:
         "edges_added": edges["counts"]["added"],
         "edges_removed": edges["counts"]["removed"],
         "edges_modified": edges["counts"]["modified"],
+        "config_changed": len(config),
     }
     return {
         "nodes": {key: nodes[key] for key in ("added", "removed", "modified")},
         "edges": {key: edges[key] for key in ("added", "removed", "modified")},
+        "config": {"changed": config},
         "summary": summary,
-        "truncated": nodes_truncated or edges_truncated,
+        "truncated": nodes_truncated or edges_truncated or config_truncated,
     }
 
 
@@ -196,6 +226,25 @@ async def get_version_by_number(
         select(WorkflowVersion).where(
             WorkflowVersion.workflow_id == workflow_id,
             WorkflowVersion.version_number == version_number,
+        )
+    )
+    return result.scalar_one_or_none()
+
+
+async def get_version_number_by_id(
+    db: AsyncSession, workflow_id: int, version_id: int | None
+) -> int | None:
+    """只取版本号（不 hydrate ``flow_data``）：用于工作流响应的版本指针。
+
+    列表/详情工作流响应只需要 current/published 的 version_number；完整快照
+    仅在版本详情/执行解析时读取，避免大 ``flow_data`` 拖慢列表。
+    """
+    if not version_id:
+        return None
+    result = await db.execute(
+        select(WorkflowVersion.version_number).where(
+            WorkflowVersion.id == version_id,
+            WorkflowVersion.workflow_id == workflow_id,
         )
     )
     return result.scalar_one_or_none()

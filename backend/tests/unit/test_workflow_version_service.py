@@ -47,6 +47,7 @@ def test_diff_reports_node_and_edge_add_remove_modify():
         "edges_added": 1,
         "edges_removed": 1,
         "edges_modified": 0,
+        "config_changed": 0,
     }
     assert diff["nodes"]["added"][0] == {"id": "d", "type": "transform"}
     assert diff["nodes"]["removed"][0]["id"] == "c"
@@ -140,7 +141,44 @@ def test_diff_handles_missing_or_malformed_flow_data():
         "edges_added": 0,
         "edges_removed": 0,
         "edges_modified": 0,
+        "config_changed": 0,
     }
+
+
+def test_diff_reports_runtime_config_changes_and_bounds_lists():
+    before = {
+        "nodes": [],
+        "edges": [],
+        "allowed_tools": ["tool_search"],
+        "max_cost_usd": 1.0,
+        "max_tokens": 1000,
+    }
+    after = {
+        "nodes": [],
+        "edges": [],
+        "allowed_tools": ["tool_search", "tool_tts"],
+        "max_cost_usd": 2.0,
+        "max_tokens": 1000,
+    }
+
+    diff = diff_flow_data(before, after)
+
+    changed = {item["field"]: item for item in diff["config"]["changed"]}
+    assert diff["summary"]["config_changed"] == 2
+    assert changed["allowed_tools"]["before"] == ["tool_search"]
+    assert changed["allowed_tools"]["after"] == ["tool_search", "tool_tts"]
+    assert changed["max_cost_usd"]["before"] == 1.0
+    assert changed["max_cost_usd"]["after"] == 2.0
+    assert "max_tokens" not in changed, "未变化的配置字段不得出现在 diff"
+    assert diff["truncated"] is False
+
+    # allowed_tools 超长时列表有界；字段仍能看出变化。
+    huge_before = {**before, "allowed_tools": [f"tool_{i}" for i in range(MAX_DIFF_ITEMS + 10)]}
+    huge_after = {**after, "allowed_tools": ["tool_new"]}
+    bounded = diff_flow_data(huge_before, huge_after)
+    entry = bounded["config"]["changed"][0]
+    assert len(entry["before"]) == MAX_DIFF_ITEMS
+    assert bounded["truncated"] is True
 
 
 def test_snapshot_matches_is_canonical_and_handles_missing_current():

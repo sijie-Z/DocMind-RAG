@@ -10,7 +10,7 @@ from typing import Any
 import anyio
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import desc, func, select
+from sqlalchemy import and_, desc, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,6 +46,7 @@ from app.services.workflow_version_service import (
     diff_flow_data,
     get_version_by_id,
     get_version_by_number,
+    get_version_number_by_id,
     publish_version,
     resolve_execution_version,
     rollback_to_version,
@@ -139,6 +140,20 @@ def _serialize_version(
     *,
     include_flow: bool = False,
 ) -> dict[str, Any]:
+    return _serialize_version_values(
+        version,
+        workflow,
+        include_flow=include_flow,
+    )
+
+
+def _serialize_version_values(
+    version: Any,
+    workflow: Workflow,
+    *,
+    include_flow: bool = False,
+) -> dict[str, Any]:
+    """版本摘要序列化（实体与 summary Row 共用，避免列表 hydrate flow_data）。"""
     data: dict[str, Any] = {
         "id": version.id,
         "workflow_id": version.workflow_id,
@@ -156,15 +171,33 @@ def _serialize_version(
     return data
 
 
+def _version_summary_columns() -> tuple[Any, ...]:
+    """列表只取摘要列：``flow_data`` 可能是数百 KB，hydrate 后丢弃会拖慢列表。"""
+    return (
+        WorkflowVersion.id,
+        WorkflowVersion.workflow_id,
+        WorkflowVersion.version_number,
+        WorkflowVersion.name,
+        WorkflowVersion.description,
+        WorkflowVersion.created_by,
+        WorkflowVersion.created_at,
+        WorkflowVersion.published_at,
+    )
+
+
 async def _version_pointer_payload(db: AsyncSession, workflow: Workflow) -> dict[str, Any]:
-    """工作流响应里的版本指针（当前/已发布 id 与 version_number）。"""
-    current = await get_version_by_id(db, workflow.id, workflow.current_version_id)
-    published = await get_version_by_id(db, workflow.id, workflow.published_version_id)
+    """工作流响应里的版本指针（只查 version_number，不读 flow_data）。"""
+    current_number = await get_version_number_by_id(db, workflow.id, workflow.current_version_id)
+    published_number = await get_version_number_by_id(
+        db, workflow.id, workflow.published_version_id
+    )
     return {
-        "current_version_id": current.id if current is not None else None,
-        "current_version_number": _version_number(current),
-        "published_version_id": published.id if published is not None else None,
-        "published_version_number": _version_number(published),
+        "current_version_id": (workflow.current_version_id if current_number is not None else None),
+        "current_version_number": current_number,
+        "published_version_id": (
+            workflow.published_version_id if published_number is not None else None
+        ),
+        "published_version_number": published_number,
     }
 
 
@@ -350,7 +383,13 @@ async def list_executions(
     必须注册在 /{workflow_id} 之前，否则 "executions" 会被当作 int 路径参数。
     """
     stmt = select(WorkflowExecution, WorkflowVersion.version_number).outerjoin(
-        WorkflowVersion, WorkflowExecution.workflow_version_id == WorkflowVersion.id
+        WorkflowVersion,
+        and_(
+            WorkflowExecution.workflow_version_id == WorkflowVersion.id,
+            # 软引用可能被写脏：版本必须属于同一条执行记录所属的 workflow，
+            # 否则列表会把别的 workflow 的版本号当成本执行的版本。
+            WorkflowVersion.workflow_id == WorkflowExecution.workflow_id,
+        ),
     )
     if workflow_id is not None:
         stmt = stmt.where(WorkflowExecution.workflow_id == workflow_id)
@@ -491,26 +530,28 @@ async def list_workflow_versions(
     """版本历史（只读）：按 version_number 倒序分页。
 
     读取沿用工作流既有 org/creator 作用域；跨组织/软删工作流 404。
-    返回项不含 flow_data（详情接口才返回快照）。
+    只 SELECT 摘要列（不 hydrate ``flow_data``）——大流程快照只在详情接口返回。
     """
     workflow, _org_id = await _get_visible_workflow(db, workflow_id, current_user)
 
-    base = select(WorkflowVersion).where(WorkflowVersion.workflow_id == workflow.id)
-    total = (await db.execute(select(func.count()).select_from(base.subquery()))).scalar() or 0
+    condition = WorkflowVersion.workflow_id == workflow.id
+    total = (
+        await db.execute(select(func.count()).select_from(WorkflowVersion).where(condition))
+    ).scalar() or 0
     rows = (
-        (
-            await db.execute(
-                base.order_by(desc(WorkflowVersion.version_number)).offset(skip).limit(limit)
-            )
+        await db.execute(
+            select(*_version_summary_columns())
+            .where(condition)
+            .order_by(desc(WorkflowVersion.version_number))
+            .offset(skip)
+            .limit(limit)
         )
-        .scalars()
-        .all()
-    )
+    ).all()
 
     return {
         "success": True,
         "data": {
-            "items": [_serialize_version(version, workflow) for version in rows],
+            "items": [_serialize_version_values(row, workflow) for row in rows],
             "total": total,
             **await _version_pointer_payload(db, workflow),
         },

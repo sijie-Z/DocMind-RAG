@@ -10,7 +10,7 @@ import copy
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -205,7 +205,13 @@ async def test_create_update_publish_rollback_sequence_and_immutability():
             admin,
             "PUT",
             f"/api/v1/workflows/{workflow_id}",
-            json={"flow_data": _flow(3)},
+            json={
+                "flow_data": {
+                    **_flow(3),
+                    "allowed_tools": ["tool_search"],
+                    "max_tokens": 1000,
+                }
+            },
         )
         assert response.status_code == 200, response.text
         updated = response.json()["data"]
@@ -232,7 +238,13 @@ async def test_create_update_publish_rollback_sequence_and_immutability():
             admin,
             "PUT",
             f"/api/v1/workflows/{workflow_id}",
-            json={"flow_data": _flow(3)},
+            json={
+                "flow_data": {
+                    **_flow(3),
+                    "allowed_tools": ["tool_search"],
+                    "max_tokens": 1000,
+                }
+            },
         )
         assert response.status_code == 200
         assert response.json()["data"]["version_created"] is False
@@ -320,6 +332,11 @@ async def test_create_update_publish_rollback_sequence_and_immutability():
         assert diff.status_code == 200, diff.text
         diff_data = diff.json()["data"]
         assert diff_data["summary"]["nodes_removed"] == 1
+        assert diff_data["summary"]["config_changed"] == 2, "运行配置变化必须在 diff 中可见"
+        assert {item["field"] for item in diff_data["config"]["changed"]} == {
+            "allowed_tools",
+            "max_tokens",
+        }
         assert diff_data["nodes"]["removed"][0]["id"] == "n2"
         assert diff_data["truncated"] is False
         assert "flow_data" not in diff_data["from"], "diff 响应不得回传整份快照"
@@ -544,6 +561,42 @@ async def test_execute_current_fallback_and_legacy_unknown_version(monkeypatch):
         detail = await _call(factory, admin, "GET", f"/api/v1/workflows/executions/{old_id}")
         assert detail.status_code == 200
         assert detail.json()["data"]["version_number"] is None
+
+        # 脏软引用：执行记录的 workflow_version_id 指向别的 workflow 的版本，
+        # 列表 join 必须同时校验 workflow_id，否则会显示他人的版本号。
+        foreign = await _create_workflow(factory, admin, name="foreign-exec", flow=_flow(4))
+        async with factory() as session:
+            session.add(
+                WorkflowExecution(
+                    workflow_id=workflow_id,
+                    workflow_version_id=foreign["current_version_id"],
+                    status="completed",
+                    input_data={"text": "dirty"},
+                )
+            )
+            await session.commit()
+            dirty_id = (
+                await session.execute(
+                    select(WorkflowExecution.id).where(
+                        WorkflowExecution.workflow_id == workflow_id,
+                        WorkflowExecution.workflow_version_id == foreign["current_version_id"],
+                    )
+                )
+            ).scalar_one()
+
+        listed = await _call(
+            factory,
+            admin,
+            "GET",
+            f"/api/v1/workflows/executions?workflow_id={workflow_id}",
+        )
+        dirty_item = next(item for item in listed.json()["data"]["items"] if item["id"] == dirty_id)
+        assert dirty_item["version_number"] is None, "列表显示了外 workflow 的版本号"
+        dirty_detail = await _call(
+            factory, admin, "GET", f"/api/v1/workflows/executions/{dirty_id}"
+        )
+        assert dirty_detail.status_code == 200
+        assert dirty_detail.json()["data"]["version_number"] is None
     finally:
         await engine.dispose()
 
@@ -698,4 +751,41 @@ async def test_concurrent_version_number_conflict_returns_409(monkeypatch):
         assert detail.json()["data"]["name"] == "wf"
         assert len(detail.json()["data"]["flow_data"]["nodes"]) == 2
     finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_version_list_selects_summary_columns_only():
+    """列表不得 SELECT/hydrate flow_data（大快照会让 50 行列表退化到秒级）。"""
+    engine, factory = await _setup()
+    statements: list[str] = []
+
+    def _capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _capture)
+    try:
+        admin = _user(1, 1)
+        created = await _create_workflow(factory, admin, flow=_flow(2))
+        statements.clear()
+
+        response = await _call(
+            factory,
+            admin,
+            "GET",
+            f"/api/v1/workflows/{created['id']}/versions",
+        )
+        assert response.status_code == 200, response.text
+
+        version_selects = [
+            statement for statement in statements if "FROM workflow_versions" in statement
+        ]
+        assert version_selects, "未捕获到版本查询"
+        assert all("flow_data" not in statement for statement in version_selects), (
+            "版本列表/指针查询不得选择 flow_data",
+            version_selects,
+        )
+        assert response.json()["data"]["items"][0]["version_number"] == 1
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _capture)
         await engine.dispose()
