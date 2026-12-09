@@ -381,7 +381,7 @@ Query
 - In strict chat mode, retrieval failure emits an SSE `error`; non-strict mode injects a "retrieval unavailable" notice so the model answers honestly instead of inventing.
 - **Rerank fails open**: unavailable local model, API failure, or LLM rerank failure all degrade to the fused order; the request does not fail. Degraded results are not cached (`reranker.py`, `pipeline.py`).
 - **A keyword-arm failure aborts that hybrid attempt** (even if the vector arm succeeded); the pipeline retries per sub-query (`RAG_RETRIEVAL_MAX_RETRIES` default 2, i.e. up to 3 attempts).
-- **GraphRAG is not in the RAG retrieval path**: graph extraction runs non-blocking after indexing and failures only warn. Retrieval is still HybridRetriever (`README.md`, `backend/app/worker/doc_processor.py`). Graphs are visible in the knowledge page or via `/api/v1/knowledge/graph*`.
+- **GraphRAG is an optional third retrieval arm** (`GRAPH_RAG_ENABLED`, off by default): after indexing, entities/mentions/relations are extracted per chunk into MySQL as the source of truth, each with a quote that must be readable from the chunk. At query time, entity linking → 1–2 hop BFS → real chunks filtered by viewer/org ACL → fused into RRF. Graph-arm failures/timeouts degrade to empty without affecting keyword/vector arms. Graphs are visible in the knowledge page (with a retrieval-path/evidence panel) or via `/api/v1/knowledge/graph*`.
 
 ### 3.3 Organizations and multi-tenancy: org is the tenant root, knowledge bases are org entities
 
@@ -499,7 +499,7 @@ Reconciliation compares `documents.status=INDEXED` + `chunk_count` against ES ch
 
 **Single-document rebuild**: `POST /api/v1/knowledge/rebuild/{document_id}` (deletes that document's ES chunks, then reprocesses via Kafka / in-process).
 
-**Graph**: after successful indexing, a knowledge graph is extracted non-blocking and stored per organization in Redis (30-day TTL). It does not participate in retrieval ranking, and failures do not mark the document FAILED. Backfill historical documents with `backend/scripts/backfill_graph.py`; the graph page truncates to `max_nodes` (backend 5-200, default 50).
+**Graph**: after successful indexing, a knowledge graph is extracted non-blocking into MySQL as the per-organization source of truth (`graph_entities` / `graph_entity_mentions` / `graph_relations`; Redis is only a read cache with 30-day TTL compatibility). With `GRAPH_RAG_ENABLED=true` (off by default) graph candidates join retrieval as a third RRF arm; missing chunk evidence, viewer ACL denials, and graph-arm failures/timeouts never affect keyword/vector arms and never mark a document FAILED. Backfill historical documents with `backend/scripts/backfill_graph.py`; the graph page truncates to `max_nodes` (backend 5-200, default 50) and shows a query entity/hop/evidence-chunk explanation panel.
 
 ### 4.2 Retrieval eval cases: save a bad case directly
 

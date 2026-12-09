@@ -35,10 +35,16 @@ async def test_graph_extraction_prefers_attested_original_text(monkeypatch):
 
     class _GraphStub:
         async def ingest_document(
-            self, *, document_id, organization_id=None, text, llm_client=None, **_kw
+            self, *, document_id, organization_id=None, chunks=None, llm_client=None, **_kw
         ):
-            captured["text"] = text
-            return {"status": "ok", "entities": 1}
+            captured["chunks"] = chunks
+            return {
+                "status": "extracted",
+                "entities": 1,
+                "mentions": 1,
+                "relations": 0,
+                "method": "llm",
+            }
 
     # 挂模块级单例引用（而不是类/实例上的方法）：单进程按目录顺序跑时，
     # 其它用例对单例实例的 patch/undo 不会遮蔽这里。
@@ -54,13 +60,15 @@ async def test_graph_extraction_prefers_attested_original_text(monkeypatch):
         doc,
         [
             {
+                "chunk_id": "c0",
                 "chunk_text": E_SENTINEL,
                 "original_text": O_SENTINEL,
                 "text_provenance": PARSER_ORIGINAL,
             },
-            {"chunk_text": "LEGACY-CHUNK"},
-            {"chunk_text": "E-UNMARKED", "original_text": "O-UNMARKED"},
+            {"chunk_id": "c1", "chunk_text": "LEGACY-CHUNK"},
+            {"chunk_id": "c2", "chunk_text": "E-UNMARKED", "original_text": "O-UNMARKED"},
             {
+                "chunk_id": "c3",
                 "chunk_text": "E-BLANK-O",
                 "original_text": "   ",
                 "text_provenance": PARSER_ORIGINAL,
@@ -68,8 +76,14 @@ async def test_graph_extraction_prefers_attested_original_text(monkeypatch):
         ],
     )
 
-    # 只有被 marker 证实且非空的 O 进入抽取输入；其余回退增强文本
-    assert captured["text"] == "\n".join([O_SENTINEL, "LEGACY-CHUNK", "E-UNMARKED", "E-BLANK-O"])
+    # 只有被 marker 证实且非空的 O 进入抽取输入；其余回退增强文本。
+    # 批次五十四：写链按 chunk 传递（证据 mention 需要真实 chunk_id）。
+    assert [chunk["text"] for chunk in captured["chunks"]] == [
+        O_SENTINEL,
+        "LEGACY-CHUNK",
+        "E-UNMARKED",
+        "E-BLANK-O",
+    ]
 
 
 class _Rows:
@@ -86,13 +100,13 @@ class _FakeSession:
 
     async def execute(self, stmt):
         self.statement = stmt
-        # (chunk_text, original_text, meta_data)；只有 marker 证实且非空才用 O
+        # (chunk_id, chunk_text, original_text, meta_data)；只有 marker 证实且非空才用 O
         return _Rows(
             [
-                (E_SENTINEL, O_SENTINEL, {"text_provenance": PARSER_ORIGINAL}),
-                ("LEGACY-CHUNK", None, {"text_provenance": LEGACY_UNVERIFIED}),
-                ("E-UNMARKED", "O-UNMARKED", {}),
-                ("E-BLANK-O", "   ", {"text_provenance": PARSER_ORIGINAL}),
+                ("c0", E_SENTINEL, O_SENTINEL, {"text_provenance": PARSER_ORIGINAL}),
+                ("c1", "LEGACY-CHUNK", None, {"text_provenance": LEGACY_UNVERIFIED}),
+                ("c2", "E-UNMARKED", "O-UNMARKED", {}),
+                ("c3", "E-BLANK-O", "   ", {"text_provenance": PARSER_ORIGINAL}),
             ]
         )
 

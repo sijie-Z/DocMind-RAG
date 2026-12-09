@@ -71,10 +71,15 @@ def _assert_present(rel: str, needles: list[str]) -> None:
 
 
 def test_readme_graph_and_compressor_claims_match_code():
-    """README（中英）不得再声称图谱增强检索 / LLM 上下文压缩。"""
+    """README（中英）不得再声称图谱增强检索 / LLM 压缩，且必须如实写明图谱检索臂已接入。"""
     _assert_absent(
         "README.md",
-        ["知识图谱增强检索", "LLM 上下文压缩", "基于 LLM 的检索结果压缩"],
+        [
+            "知识图谱增强检索",
+            "LLM 上下文压缩",
+            "基于 LLM 的检索结果压缩",
+            "不参与 RAG 检索链路",
+        ],
     )
     _assert_absent(
         "README_EN.md",
@@ -82,23 +87,37 @@ def test_readme_graph_and_compressor_claims_match_code():
             "Knowledge graph enhanced retrieval",
             "LLM context compression",
             "LLM-based context pruning",
+            "not part of the RAG retrieval path",
         ],
     )
-    # 边界必须写清：图谱不参与 RAG 检索；压缩为规则式、无 LLM 调用。
-    _assert_present("README.md", ["不参与 RAG 检索链路", "规则式，无 LLM 调用"])
+    # 边界必须写清：图谱检索臂参与 RAG（默认关闭）；压缩为规则式、无 LLM 调用。
+    _assert_present(
+        "README.md",
+        ["图谱检索臂参与 RAG 检索", "第三路 RRF", "默认关闭", "规则式，无 LLM 调用"],
+    )
     _assert_present(
         "README_EN.md",
-        ["not part of the RAG retrieval path", "rule-based, no LLM call"],
+        [
+            "GraphRAG retrieval arm participates",
+            "third RRF arm",
+            "off by default",
+            "rule-based, no LLM call",
+        ],
     )
 
 
 def test_graph_and_compressor_code_evidence():
-    """口径依据本身也守住：RAG 模块不消费图谱；压缩器不调用 LLM。"""
+    """口径依据本身也守住：RAG 模块真实消费图谱；压缩器不调用 LLM。"""
     rag_dir = _REPO_ROOT / "backend" / "app" / "rag"
     rag_source = "\n".join(p.read_text(encoding="utf-8") for p in sorted(rag_dir.glob("*.py")))
-    assert not re.search(r"graph_rag|subgraph", rag_source, re.IGNORECASE), (
-        "backend/app/rag 出现了图谱消费代码；若图谱已接入检索链路，"
-        "请同步更新 README 的边界表述与本测试。"
+    assert "GraphRetriever" in rag_source and "GRAPH_RAG_ENABLED" in rag_source, (
+        "backend/app/rag 未找到图谱检索臂；若移除图谱接入，请同步更新 README 的边界表述与本测试。"
+    )
+    retriever_source = _read("backend/app/rag/retriever.py")
+    assert "GraphRetriever" in retriever_source
+    assert "GRAPH_RAG_ENABLED" in retriever_source, "retriever 未按开关启用图谱臂"
+    assert "graph_hits" in retriever_source and "graph_weight" in retriever_source, (
+        "图谱候选未进入 RRF 融合（第三路）"
     )
     compressor = _read("backend/app/rag/context_compressor.py")
     tree = ast.parse(compressor)
@@ -311,7 +330,7 @@ def test_readme_module_counts_match_code():
         "endpoints": 38,
         "routers": 38,
         "services": 64,
-        "models": 33,
+        "models": 34,
         "views": 27,
         "route_records": 52,
         "route_names": 47,
@@ -440,7 +459,7 @@ def test_readme_module_counts_match_code():
             "注册 38 个模块",
             "38 个文件",
             "64 个服务",
-            "33 个模型文件",
+            "34 个模型文件",
             "27 个页面模块，52 条路由记录 / 47 条具名路由",
             "52 条路由记录（47 条具名路由",
         ],
@@ -550,7 +569,7 @@ def test_readme_module_counts_match_code():
             "38 modules registered",
             "38 files",
             "64 services",
-            "33 model files",
+            "34 model files",
             "27 page modules, 52 route records / 47 named routes",
             "52 route records (47 named routes",
         ],

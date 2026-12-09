@@ -226,7 +226,7 @@ DocMind/
 │   │   │   ├── router.py            # main router (38 modules registered)
 │   │   │   └── endpoints/           # Endpoint implementations (38 files)
 │   │   ├── services/                # business services (64 services)
-│   │   ├── models/                  # ORM models (33 model files)
+│   │   ├── models/                  # ORM models (34 model files)
 │   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
 │   ├── tests/                       # backend tests (unit + API + integration)
@@ -700,7 +700,7 @@ K8s manifests and deployment notes live in [`deploy/`](deploy/). When Kafka is u
 
 - Knowledge retrieval can be narrowed by an organization's knowledge base (`knowledge_base_id`) and `metadata_filters` (`tags` / `file_type`); conditions are intersected, and no match in the selected knowledge base returns no results instead of falling back to all documents in the organization.
 - Workflow code nodes are off by default and must run in the Docker sandbox with `ENABLE_WORKFLOW_CODE_NODES=true`.
-- GraphRAG is not part of the RAG retrieval path; context compression is rule-based, no LLM call; short-term/working memory is in-process while long-term/reflective memory uses Redis.
+- The GraphRAG retrieval arm participates in the RAG retrieval path (`GRAPH_RAG_ENABLED`, off by default): query entity linking → 1–2 hop BFS → real chunk evidence filtered by viewer ACL and fused as a third RRF arm; graph-arm failures/timeouts degrade to empty without affecting keyword/vector arms. Context compression is rule-based, no LLM call; short-term/working memory is in-process while long-term/reflective memory uses Redis.
 - Contract review currently covers four fixed checklist items for Chinese contracts; evidence is chunk-level quotes with clause/page/character anchors, not PDF highlighting.
 - Evaluation `mode=fake` metrics guard regressions; they are not an online-quality claim for a specific model.
 - Agent Runtime (batch 48): queue-mode HITL pauses resume through the existing inline endpoints; queue does not re-claim post-approval runs. Tool side effects are at-least-once across hard crashes; the lease fence is check-before-write, not a distributed transaction; unknown final-commit outcomes keep RUNNING; config/event streams are TTL-bounded (24h default) and size-capped; the frontend does not auto-reconnect with `Last-Event-ID` yet.
