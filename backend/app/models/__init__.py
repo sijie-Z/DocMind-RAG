@@ -67,7 +67,7 @@ from app.models.webhook import (
     WebhookRule,
     WebhookSessionMode,
 )
-from app.models.workflow import NodeDefinition, Workflow, WorkflowExecution
+from app.models.workflow import NodeDefinition, Workflow, WorkflowExecution, WorkflowVersion
 
 __all__ = [
     "Base",
@@ -140,6 +140,7 @@ __all__ = [
     "UserSettings",
     "Workflow",
     "WorkflowExecution",
+    "WorkflowVersion",
     "NodeDefinition",
     "ScheduledTask",
     "ScheduleType",

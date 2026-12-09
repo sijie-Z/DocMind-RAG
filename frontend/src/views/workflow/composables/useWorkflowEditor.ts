@@ -19,7 +19,13 @@ import {
   FolderOpenOutline, AddOutline, CloseOutline
 } from '@vicons/ionicons5'
 import { useWorkflowStore } from '@/stores/workflow'
-import { getWorkflow, createWorkflow, updateWorkflow, executeWorkflowStream, getWorkflows, getNodeDefinitions, type Workflow, type WorkflowNode, type WorkflowEdge, type WorkflowConfig, type NodeDefinition } from '@/api/workflow'
+import { useUserStore } from '@/stores/user'
+import {
+  getWorkflow, createWorkflow, updateWorkflow, executeWorkflowStream, getWorkflows, getNodeDefinitions,
+  getWorkflowVersions, diffWorkflowVersions, publishWorkflowVersion, rollbackWorkflow,
+  type Workflow, type WorkflowNode, type WorkflowEdge, type WorkflowConfig, type NodeDefinition,
+  type WorkflowVersionSummary, type WorkflowVersionDiff,
+} from '@/api/workflow'
 import { agentApi } from '@/api/agent'
 import { apiUnwrap } from '@/utils/apiUnwrap'
 import type { SkillInfo } from '@/types/agent'
@@ -45,6 +51,7 @@ let route!: ReturnType<typeof useRoute>
 let router!: ReturnType<typeof useRouter>
 let message!: ReturnType<typeof useDedupedMessage>
 let workflowStore!: ReturnType<typeof useWorkflowStore>
+let userStore!: ReturnType<typeof useUserStore>
 let doFitView!: ReturnType<typeof useVueFlow>['fitView']
 let t!: ReturnType<typeof useI18n>['t']
 let dialog!: ReturnType<typeof useDialog>
@@ -195,6 +202,28 @@ const loadingWorkflows = ref(false)
 const testInput = ref('')
 const vueFlowRef = ref()
 const engineType = ref<'dag' | 'langgraph'>('dag')
+
+// ── 版本历史 / 发布 / 回滚（批次五十一）──
+const showVersionHistory = ref(false)
+const versionHistoryLoading = ref(false)
+const versionHistoryError = ref(false)
+const versions = ref<WorkflowVersionSummary[]>([])
+const versionsTotal = ref(0)
+const versionsLoadingMore = ref(false)
+const versionActionLoading = ref<number | null>(null)
+const showVersionDiff = ref(false)
+const versionDiffLoading = ref(false)
+const versionDiffError = ref(false)
+const versionDiff = ref<WorkflowVersionDiff | null>(null)
+
+/** 发布/回滚管理权限：后端仍强制校验；前端只做入口可见性。
+ *  与后端同口径：平台超管 / 组织管理员 / 显式 organization:update。 */
+const canManageVersions = computed(
+  () =>
+    userStore?.isOrgAdmin === true ||
+    userStore?.isAdmin === true ||
+    userStore?.can('organization:update') === true,
+)
 const engineTypeOptions = [
   { label: 'DAG 引擎', value: 'dag' as const },
   { label: 'LangGraph 引擎', value: 'langgraph' as const },
@@ -762,24 +791,31 @@ const saveWorkflow = async () => {
     // 仍会与快照不同 → dirty 保持为真，不会因一次在途保存误判干净）
     const requestSnapshot = JSON.stringify({ name: workflowStore.workflowName, ...flowData })
 
+    let saved: { id?: number; current_version_number?: number | null; published_version_number?: number | null } | null = null
     if (workflowStore.currentWorkflowId) {
       // B11 契约对齐：后端 WorkflowUpdate/Workflow 模型均无 engine_type 字段
       // （models/workflow.py、schemas/workflow.py:45-51），旧实现随载荷发送属
       // 「静默不落库」的假持久化——不再发送
-      await updateWorkflow(workflowStore.currentWorkflowId, {
+      const res = await updateWorkflow(workflowStore.currentWorkflowId, {
         name: workflowStore.workflowName,
         flow_data: flowData,
       })
+      saved = apiUnwrap(res)
     } else {
       const res = await createWorkflow({
         name: workflowStore.workflowName,
         flow_data: flowData,
       })
-      workflowStore.currentWorkflowId = apiUnwrap<{ id: number }>(res)?.id
+      saved = apiUnwrap(res)
+      workflowStore.currentWorkflowId = saved?.id ?? null
       // Update URL without navigation
       if (workflowStore.currentWorkflowId) {
         router.replace({ query: { id: String(workflowStore.currentWorkflowId) } })
       }
+    }
+    // 批次五十一：保存响应携带当前/已发布版本号（新保存 = 新不可变版本）。
+    if (saved) {
+      workflowStore.setVersionInfo(saved.current_version_number, saved.published_version_number)
     }
     // 手动保存是显式动作（允许保存空画布），同步刷新已持久化节点数
     lastPersistedNodeCount = flowData.nodes.length
@@ -820,10 +856,17 @@ const autoSave = () => {
     try {
       const flowData = workflowStore.getFlowData() as unknown as WorkflowConfig
       const requestSnapshot = JSON.stringify({ name: workflowStore.workflowName, ...flowData })
-      await updateWorkflow(workflowStore.currentWorkflowId, {
+      const res = await updateWorkflow(workflowStore.currentWorkflowId, {
         name: workflowStore.workflowName,
         flow_data: flowData,
       })
+      const saved = apiUnwrap<{ current_version_number?: number | null; published_version_number?: number | null }>(res)
+      if (saved) {
+        workflowStore.setVersionInfo(saved.current_version_number, saved.published_version_number)
+      }
+      if (showVersionHistory.value) {
+        await loadVersions()
+      }
       lastPersistedNodeCount = flowData.nodes.length
       // 离开保护：自动保存成功同样刷新 dirty 基线（已落库即非 dirty）
       persistedBaseline.value = requestSnapshot
@@ -856,6 +899,171 @@ const retrySave = async () => {
   if (saveStatus.value !== 'error') return
   await saveWorkflow()
 }
+
+// ── 版本历史 / 发布 / 回滚（批次五十一）─────────────────────────────────
+// 版本由后端在每次保存时生成不可变快照；发布/回滚仅组织管理员可见入口
+// （后端仍强制校验）。回滚会复制旧快照为新版本 —— 历史版本永不被改写。
+
+async function loadVersions(reset = true) {
+  const workflowId = workflowStore.currentWorkflowId
+  if (!workflowId) return
+  if (reset) {
+    versionHistoryLoading.value = true
+    versionHistoryError.value = false
+  } else {
+    versionsLoadingMore.value = true
+  }
+  try {
+    const res = await getWorkflowVersions(
+      workflowId,
+      { skip: reset ? 0 : versions.value.length, limit: 100 },
+      { silent: true },
+    )
+    const data = apiUnwrap<{
+      items?: WorkflowVersionSummary[]
+      total?: number
+      current_version_number?: number | null
+      published_version_number?: number | null
+    } | null>(res)
+    const items = data?.items || []
+    versions.value = reset ? items : [...versions.value, ...items]
+    versionsTotal.value = typeof data?.total === 'number' ? data.total : versions.value.length
+    workflowStore.setVersionInfo(
+      data?.current_version_number,
+      data?.published_version_number,
+    )
+  } catch {
+    if (reset) {
+      versionHistoryError.value = true
+      versions.value = []
+      versionsTotal.value = 0
+    } else {
+      // 加载更多失败时保留已展示列表，只提示；不把整页变成错误态。
+      message.error(t('workflow.versions.loadFailed'))
+    }
+  } finally {
+    versionHistoryLoading.value = false
+    versionsLoadingMore.value = false
+  }
+}
+
+async function loadMoreVersions() {
+  if (versionsLoadingMore.value || versions.value.length >= versionsTotal.value) return
+  await loadVersions(false)
+}
+
+async function openVersionHistory() {
+  if (!workflowStore.currentWorkflowId) {
+    message.warning(t('workflow.versions.saveFirst'))
+    return
+  }
+  showVersionHistory.value = true
+  await loadVersions()
+}
+
+async function publishVersion(versionNumber: number) {
+  const workflowId = workflowStore.currentWorkflowId
+  if (!workflowId) return
+  versionActionLoading.value = versionNumber
+  try {
+    const res = await publishWorkflowVersion(workflowId, versionNumber)
+    const data = apiUnwrap<{
+      current_version_number?: number | null
+      published_version_number?: number | null
+    } | null>(res)
+    workflowStore.setVersionInfo(
+      data?.current_version_number ?? workflowStore.currentVersionNumber,
+      data?.published_version_number ?? versionNumber,
+    )
+    message.success(t('workflow.versions.publishSuccess', { version: versionNumber }))
+    await loadVersions()
+  } catch (error: unknown) {
+    const err = error as { response?: { data?: { detail?: string } } }
+    message.error(err.response?.data?.detail || t('workflow.versions.publishFailed'))
+  } finally {
+    versionActionLoading.value = null
+  }
+}
+
+function confirmPublish(versionNumber: number) {
+  dialog.warning({
+    title: t('workflow.versions.publishConfirmTitle'),
+    content: t('workflow.versions.publishConfirmContent', { version: versionNumber }),
+    positiveText: t('workflow.versions.publish'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: () => publishVersion(versionNumber),
+  })
+}
+
+function confirmPublishCurrent() {
+  const versionNumber = workflowStore.currentVersionNumber
+  if (!versionNumber) return
+  confirmPublish(versionNumber)
+}
+
+async function performRollback(versionNumber: number) {
+  const workflowId = workflowStore.currentWorkflowId
+  if (!workflowId) return
+  versionActionLoading.value = versionNumber
+  try {
+    const res = await rollbackWorkflow(workflowId, versionNumber)
+    const data = apiUnwrap<{
+      version?: { version_number?: number }
+      current_version_number?: number | null
+      published_version_number?: number | null
+    } | null>(res)
+    const newVersionNumber = data?.version?.version_number
+    workflowStore.setVersionInfo(
+      data?.current_version_number ?? newVersionNumber,
+      data?.published_version_number ?? workflowStore.publishedVersionNumber,
+    )
+    message.success(
+      t('workflow.versions.rollbackSuccess', { version: newVersionNumber ?? versionNumber }),
+    )
+    showVersionHistory.value = false
+    // 回滚已把旧快照写回草稿：重新加载画布（服务端已确认，静默刷新）。
+    await loadWorkflowById(workflowId, true)
+  } catch (error: unknown) {
+    const err = error as { response?: { data?: { detail?: string } } }
+    message.error(err.response?.data?.detail || t('workflow.versions.rollbackFailed'))
+  } finally {
+    versionActionLoading.value = null
+  }
+}
+
+function confirmRollback(versionNumber: number) {
+  dialog.warning({
+    title: t('workflow.versions.rollbackConfirmTitle', { version: versionNumber }),
+    content: t('workflow.versions.rollbackConfirmContent', { version: versionNumber }),
+    positiveText: t('workflow.versions.rollback'),
+    negativeText: t('common.cancel'),
+    onPositiveClick: () => performRollback(versionNumber),
+  })
+}
+
+async function openVersionDiff(versionNumber: number) {
+  const workflowId = workflowStore.currentWorkflowId
+  if (!workflowId) return
+  showVersionDiff.value = true
+  versionDiffLoading.value = true
+  versionDiffError.value = false
+  versionDiff.value = null
+  try {
+    const target = workflowStore.currentVersionNumber ?? versionNumber
+    const res = await diffWorkflowVersions(workflowId, versionNumber, target, { silent: true })
+    versionDiff.value = apiUnwrap<WorkflowVersionDiff>(res) ?? null
+  } catch {
+    versionDiffError.value = true
+  } finally {
+    versionDiffLoading.value = false
+  }
+}
+
+const publishCurrentDisabled = computed(
+  () =>
+    !workflowStore.currentVersionNumber ||
+    workflowStore.currentVersionNumber === workflowStore.publishedVersionNumber,
+)
 
 // 监听画布变化 → 触发自动保存：注册在 useWorkflowEditor() 内（见文件头部说明，
 // 模块顶层注册不随组件生命周期挂载/释放）
@@ -1005,7 +1213,7 @@ async function openLoadModal() {
   }
 }
 
-async function loadWorkflowById(id: number) {
+async function loadWorkflowById(id: number, silent = false) {
   showLoadModal.value = false
   try {
     const res = await getWorkflow(id)
@@ -1026,15 +1234,19 @@ async function loadWorkflowById(id: number) {
       // B11：详响应无 engine_type（workflow.py:121-132），旧读点恒 undefined——
       // 移除；选择器保留为本地展示态（见模板 disabled 提示）
       router.replace({ query: { id: String(id) } })
-      message.success('工作流加载成功')
+      if (!silent) message.success('工作流加载成功')
     }
   } catch {
-    message.error('加载工作流失败')
+    if (!silent) message.error('加载工作流失败')
   }
 }
 
 function handleCreateNew() {
   workflowStore.clearWorkflow()
+  versions.value = []
+  versionsTotal.value = 0
+  showVersionHistory.value = false
+  showVersionDiff.value = false
   lastPersistedNodeCount = 0
   // B8：新工作流尚无任何版本落库 → 状态点如实显示「未保存」
   saveStatus.value = 'unsaved'
@@ -1069,6 +1281,7 @@ export function useWorkflowEditor() {
   router = useRouter()
   message = useDedupedMessage()
   workflowStore = useWorkflowStore()
+  userStore = useUserStore()
   doFitView = useVueFlow().fitView
   t = useI18n().t
   dialog = useDialog()
@@ -1241,6 +1454,27 @@ const getNodeIconComponent = (type: string) => NODE_ICON_MAP[type] || AppsOutlin
   saveStatusText,
   saveRetryText,
   saveStatusHint,
+  showVersionHistory,
+  versionHistoryLoading,
+  versionHistoryError,
+  versions,
+  versionsTotal,
+  versionsLoadingMore,
+  versionActionLoading,
+  showVersionDiff,
+  versionDiffLoading,
+  versionDiffError,
+  versionDiff,
+  canManageVersions,
+  publishCurrentDisabled,
+  loadVersions,
+  loadMoreVersions,
+  openVersionHistory,
+  publishVersion,
+  confirmPublish,
+  confirmPublishCurrent,
+  confirmRollback,
+  openVersionDiff,
   isDirty,
   isNarrow,
   propertyPanelOpen,

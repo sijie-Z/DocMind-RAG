@@ -102,6 +102,16 @@ class WorkflowExecuteRequest(BaseModel):
     stream: bool = Field(default=True, description="是否流式输出")
 
 
+class WorkflowVersionAction(BaseModel):
+    """发布 / 回滚目标版本（批次五十一）。
+
+    版本号在工作流内从 1 递增；归属校验（版本必须属于该 workflow）由端点完成，
+    跨 workflow 的版本号一律 404。
+    """
+
+    version_number: int = Field(..., ge=1, description="目标版本号（工作流内递增）")
+
+
 class NodeResult(BaseModel):
     """节点执行结果"""
 
