@@ -2,17 +2,30 @@
 DocMind 文档问答与合同核验平台 - 组织管理端点
 """
 
+import asyncio
+import csv
+import io
+import json
+import re
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import and_, delete, func, select
+from fastapi.responses import StreamingResponse
+from sqlalchemy import and_, delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
+from app.agent.llm_call_reader import build_trace_tree, read_llm_calls
+from app.agent.observability_masking import mask_report_field
+from app.agent.replay.engine import ReplayEngine
 from app.api.v1.endpoints.knowledge_sources import require_connector_enabled
 from app.api.v1.endpoints.notifications import create_notification
+from app.api.v1.endpoints.token_usage import _estimate_cost
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import (
+    get_bound_api_key_org_id,
     get_current_user,
     get_user_org_id,
     is_platform_admin,
@@ -27,8 +40,10 @@ from app.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.models.agent_task import AgentTask, TaskStatus
 from app.models.organization import Organization, user_organization
 from app.models.rbac import PermissionType, user_organization_role_association
+from app.models.token_usage import TokenUsageRecord
 from app.models.user import User
 from app.schemas.knowledge_source import ConnectorHealthOverviewResponse
 from app.schemas.organization import OrganizationCreate, OrganizationUpdate
@@ -41,6 +56,8 @@ from app.services.public_kb_analytics_service import get_series
 from app.services.public_kb_service import PUBLICATION_INVALID, get_publication
 
 router = APIRouter()
+
+_replay_engine = ReplayEngine()
 
 
 def _ensure_org_membership(current_user: User, org_id: int) -> None:
@@ -67,6 +84,12 @@ async def _ensure_org_visible_or_404(
     「组织不存在」而不是 403，成员才进入 per-org 权限判定（普通成员 → 403）。
     超管保留平台审计可见性，但组织本身不存在时同样 404。
     """
+    # 组织绑定 API Key 是不可漂移的唯一上下文（与 outbound_webhooks /
+    # organization_settings 同口径）：key 绑定 A 时，即使 owner 同时属于 B，
+    # 也绝不因 membership 放行 B 的数据。
+    bound_key_org_id = get_bound_api_key_org_id(current_user)
+    if bound_key_org_id is not None and bound_key_org_id != org_id:
+        raise NotFoundError("组织不存在")
     if getattr(current_user, "is_superuser", False):
         # 只用主键列判存在性：db.get(Organization) 会触发 selectin 加载
         # documents/sessions/users/roles 等关系，纯存在性检查不应为此付代价。
@@ -768,3 +791,654 @@ async def get_organization_connector_health_overview(
 ):
     """组织连接器健康概览：两条聚合查询，不按数据源/条目逐条查询（无 N+1）。"""
     return await connector_service.get_health_overview(db, org_id)
+
+
+# ── Agent Run Trace 与成本控制台（批次五十）─────────────────────────────────
+# 路径：/api/v1/organizations/{org_id}/agent-runs[/{task_id}/trace[/export]]
+# 权限：组织管理员 + per-org VIEW_ORGANIZATION；跨组织非成员统一 404。
+# 数据边界：只返回 run 元数据、token/成本聚合、结构化步骤时间线与 LLM 调用
+# 元数据；**绝不返回 query / 回答正文 / prompt / 密钥**。CSV 导出有界
+# （≤10k 行）且表头固定，导出动作写审计 agent_trace_export。
+
+AGENT_RUN_DEFAULT_PAGE_SIZE = 20
+AGENT_RUN_MAX_PAGE_SIZE = 50
+AGENT_RUN_EXPORT_MAX_ROWS = 10_000
+AGENT_RUN_TRACE_MAX_CALLS = 1_000
+AGENT_TRACE_EXPORT_ACTION = "agent_trace_export"
+
+_AGENT_RUN_COLUMNS = (
+    AgentTask.id,
+    AgentTask.status,
+    AgentTask.total_tokens,
+    AgentTask.cost_usd,
+    AgentTask.primary_model,
+    AgentTask.completed_steps,
+    AgentTask.total_steps,
+    AgentTask.progress,
+    AgentTask.created_at,
+    AgentTask.completed_at,
+    AgentTask.last_error_type,
+    AgentTask.session_id,
+)
+
+_AGENT_RUN_CSV_HEADER = (
+    "task_id",
+    "status",
+    "total_tokens",
+    "cost_usd",
+    "primary_model",
+    "completed_steps",
+    "total_steps",
+    "created_at",
+    "finished_at",
+    "last_error_type",
+)
+
+_AGENT_TRACE_CSV_HEADER = (
+    "time",
+    "model",
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "cost_usd",
+    "latency_ms",
+    "request_id",
+    "tool_calls",
+    "error",
+)
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _status_value(status: Any) -> str:
+    return status.value if isinstance(status, TaskStatus) else str(status)
+
+
+def _duration_ms(created_at: datetime | None, completed_at: datetime | None) -> float | None:
+    if created_at is None or completed_at is None:
+        return None
+    return round(max(0.0, (completed_at - created_at).total_seconds() * 1000), 1)
+
+
+def _agent_run_item(row: Any) -> dict[str, Any]:
+    """run 列表/详情投影（绝不包含 query/context_snapshot 等正文列）。"""
+    return {
+        "id": row.id,
+        "status": _status_value(row.status),
+        "total_tokens": row.total_tokens,
+        "cost_usd": row.cost_usd,
+        "primary_model": row.primary_model,
+        "completed_steps": row.completed_steps,
+        "total_steps": row.total_steps,
+        "progress": row.progress,
+        "created_at": _iso(row.created_at),
+        "finished_at": _iso(row.completed_at),
+        "duration_ms": _duration_ms(row.created_at, row.completed_at),
+        "last_error_type": row.last_error_type,
+        "session_id": row.session_id,
+    }
+
+
+def _naive_utc(value: datetime | None) -> datetime | None:
+    """把入参时间统一成 UTC naive（数据库 DATETIME 的存储口径）。
+
+    SQLite/MySQL 的 DATETIME 绑定会丢弃 tzinfo；若不归一，``+08:00`` 上界会被
+    当成同一墙钟时间比较，窗口偏移 8 小时。naive 入参按既有约定视为 UTC。
+    """
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(UTC).replace(tzinfo=None)
+
+
+def _agent_run_conditions(
+    org_id: int,
+    *,
+    created_after: datetime | None,
+    created_before: datetime | None,
+    status: TaskStatus | None,
+    primary_model: str | None,
+    error_type: str | None,
+    task_id: str | None,
+    session_id: str | None,
+) -> list[Any]:
+    created_after = _naive_utc(created_after)
+    created_before = _naive_utc(created_before)
+    if created_after is not None and created_before is not None:
+        if created_after > created_before:
+            raise ValidationError("时间范围无效：created_after 不能晚于 created_before")
+    conditions: list[Any] = [AgentTask.organization_id == org_id]
+    if created_after is not None:
+        conditions.append(AgentTask.created_at >= created_after)
+    if created_before is not None:
+        conditions.append(AgentTask.created_at <= created_before)
+    if status is not None:
+        conditions.append(AgentTask.status == status)
+    if primary_model:
+        conditions.append(AgentTask.primary_model == primary_model)
+    if error_type:
+        conditions.append(AgentTask.last_error_type == error_type)
+    if task_id:
+        conditions.append(AgentTask.id == task_id)
+    if session_id:
+        conditions.append(AgentTask.session_id == session_id)
+    return conditions
+
+
+def _csv_safe(value: Any) -> str:
+    """CSV 注入防护：以 = + - @ 制表符/回车开头的单元格加单引号前缀。
+
+    表头由本模块固定（不接受任何用户输入）；数据行经 csv 模块统一加引号，
+    换行/逗号不会破坏行结构。
+    """
+    if isinstance(value, datetime):
+        text = value.isoformat()
+    elif value is None:
+        text = ""
+    else:
+        text = str(value)
+    if text.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + text
+    return text
+
+
+def _csv_response(header: tuple[str, ...], rows: list[tuple[Any, ...]], filename: str):
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow([_csv_safe(value) for value in row])
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", filename)[:120] or "agent_trace"
+    return StreamingResponse(
+        iter([buffer.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    )
+
+
+def _safe_task_token(task_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(task_id))[:64] or "task"
+
+
+async def _load_run_usage(db: AsyncSession, task_id: str, org_id: int) -> list[dict[str, Any]]:
+    """按模型聚合 token_usage_records（成本事实来源；无记录时返回空列表）。"""
+    rows = (
+        await db.execute(
+            select(
+                TokenUsageRecord.model,
+                func.coalesce(func.sum(TokenUsageRecord.input_tokens), 0),
+                func.coalesce(func.sum(TokenUsageRecord.output_tokens), 0),
+                func.coalesce(func.sum(TokenUsageRecord.cost_usd), 0),
+                func.count(TokenUsageRecord.id),
+                func.min(TokenUsageRecord.created_at),
+                func.max(TokenUsageRecord.created_at),
+            )
+            .where(
+                TokenUsageRecord.task_id == task_id,
+                TokenUsageRecord.organization_id == org_id,
+            )
+            .group_by(TokenUsageRecord.model)
+            .order_by(desc(func.coalesce(func.sum(TokenUsageRecord.cost_usd), 0)))
+        )
+    ).all()
+    result: list[dict[str, Any]] = []
+    for model, input_tokens, output_tokens, cost_usd, requests, first_at, last_at in rows:
+        input_count = int(input_tokens or 0)
+        output_count = int(output_tokens or 0)
+        result.append(
+            {
+                "model": str(model or "unknown"),
+                "input_tokens": input_count,
+                "output_tokens": output_count,
+                "total_tokens": input_count + output_count,
+                "cost_usd": round(float(cost_usd or 0), 6),
+                "requests": int(requests or 0),
+                "first_at": _iso(first_at),
+                "last_at": _iso(last_at),
+            }
+        )
+    return result
+
+
+def _read_run_llm_calls(
+    task_id: str, limit: int
+) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]]]:
+    """读取调用级 JSONL（可选能力）；缺失/关闭/损坏时返回 ([], False, []) 优雅降级。
+
+    返回值第三项是原始白名单记录（供 span 树复用，避免重复读文件）。
+    """
+    try:
+        # tail=True：默认单文件 JSONL 下 max_lines 是"从头扫描"上限，全局日志
+        # 增长后最近 run 会落在窗口外；尾部读取保证近期调用仍可见。窗口放大
+        # 到目标行数的 5 倍（≤50k 行），给同一文件里其它 run 的穿插留余量。
+        scan_lines = min(max(limit * 5, limit + 1), 50_000)
+        records = read_llm_calls(task_id=task_id, max_lines=scan_lines, tail=True)
+    except Exception:  # noqa: BLE001 — 可观测能力缺失不得让 trace 端点失败
+        return [], False, []
+    truncated = False
+    calls: list[dict[str, Any]] = []
+    span_records: list[dict[str, Any]] = []
+    for record in records:
+        try:
+            input_tokens = int(record.get("tokens_in") or 0)
+            output_tokens = int(record.get("tokens_out") or 0)
+            tool_calls = int(record.get("tool_calls") or 0)
+        except (TypeError, ValueError, OverflowError):
+            # 半写/带外写入的 JSONL 行字段类型可能非法：跳过该行，绝不 500。
+            continue
+        latency = record.get("latency_ms")
+        if isinstance(latency, bool) or not isinstance(latency, (int, float)):
+            latency = None
+        model = str(record.get("model") or "unknown")
+        calls.append(
+            {
+                "ts": record.get("ts"),
+                "model": model,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+                "cost_usd": round(float(_estimate_cost(model, input_tokens, output_tokens)), 6),
+                "latency_ms": latency,
+                "request_id": record.get("request_id"),
+                "tool_calls": tool_calls,
+                "prompt_hash": record.get("prompt_hash"),
+                "error": mask_report_field(record.get("error")) if record.get("error") else None,
+                "span_id": record.get("span_id"),
+                "parent_span_id": record.get("parent_span_id"),
+                "span_type": record.get("span_type"),
+            }
+        )
+        span_records.append(record)
+    truncated = len(calls) > limit
+    # 超限时保留最近 limit 条（final synthesis 等尾段调用比最早的调用更值得看）。
+    return calls[-limit:], truncated, span_records[-limit:]
+
+
+def _sanitize_spans(nodes: list[Any]) -> list[dict[str, Any]]:
+    """span 树脱敏投影：字段白名单 + error 走统一掩码，children 递归。"""
+    sanitized: list[dict[str, Any]] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        projected = {
+            key: node.get(key)
+            for key in (
+                "span_id",
+                "parent_span_id",
+                "span_type",
+                "ts",
+                "model",
+                "tokens_in",
+                "tokens_out",
+                "latency_ms",
+                "tool_calls",
+                "request_id",
+                "prompt_hash",
+                "prompt_id",
+                "prompt_version",
+                "prompt_label",
+                "experiment_id",
+            )
+        }
+        projected["error"] = mask_report_field(node.get("error")) if node.get("error") else None
+        projected["children"] = _sanitize_spans(node.get("children") or [])
+        sanitized.append(projected)
+    return sanitized
+
+
+def _sanitize_timeline(timeline: dict[str, Any]) -> dict[str, Any]:
+    """结构化时间线脱敏：步骤只保留结构化元数据；query/goal/plan/findings/
+    decisions/failures/result_summary 等可能含正文的字段一律不返回。"""
+    raw_steps = timeline.get("steps")
+    steps: list[dict[str, Any]] = []
+    for step in raw_steps if isinstance(raw_steps, list) else []:
+        if not isinstance(step, dict):
+            continue
+        steps.append(
+            {
+                "step_id": step.get("step_id"),
+                "description": (
+                    mask_report_field(step.get("description")) if step.get("description") else None
+                ),
+                "tool_used": step.get("tool_used"),
+                "status": step.get("status"),
+                "duration_ms": step.get("duration_ms"),
+                "tokens_used": step.get("tokens_used"),
+                "started_at": step.get("started_at"),
+                "finished_at": step.get("finished_at"),
+                "error": (mask_report_field(step.get("error")) if step.get("error") else None),
+            }
+        )
+    return {
+        "task_id": timeline.get("task_id"),
+        "steps": steps,
+        "steps_completed": timeline.get("steps_completed", len(steps)),
+        "duration_ms": timeline.get("duration_ms"),
+        "total_tokens": timeline.get("total_tokens"),
+    }
+
+
+async def _load_scoped_run(db: AsyncSession, org_id: int, task_id: str) -> AgentTask:
+    """跨组织/不存在统一 404（不泄露任务归属）——不加载 query/snapshot 大字段。"""
+    task = (
+        await db.execute(
+            select(AgentTask)
+            .where(AgentTask.id == task_id, AgentTask.organization_id == org_id)
+            .options(defer(AgentTask.context_snapshot), defer(AgentTask.query))
+        )
+    ).scalar_one_or_none()
+    if task is None:
+        raise NotFoundError("任务不存在")
+    return task
+
+
+@router.get(
+    "/{org_id}/agent-runs",
+    response_model=dict,
+    summary="组织级 Agent Run 列表（Trace 与成本控制台）",
+    description=(
+        "批次五十：组织管理员分页查询本组织 Agent run，可按创建时间范围、状态、"
+        "主模型、错误类型、task_id、会话过滤。默认每页 20、上限 50（超出按 50 "
+        "收敛）。只返回 run 元数据与 token/成本聚合，不返回 query/回答正文。"
+        "权限：目标组织管理员 + VIEW_ORGANIZATION；跨组织非成员统一 404。"
+    ),
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(
+            permission_required([PermissionType.VIEW_ORGANIZATION], organization_id_param="org_id")
+        ),
+    ],
+)
+async def list_agent_runs(
+    org_id: int,
+    page: int = Query(1, ge=1, le=10_000, description="页码（从 1 开始；上限 10000）"),
+    page_size: int = Query(
+        AGENT_RUN_DEFAULT_PAGE_SIZE,
+        ge=1,
+        description="每页条数（默认 20，上限 50）",
+    ),
+    created_after: datetime | None = Query(None, description="创建时间下界（含）"),
+    created_before: datetime | None = Query(None, description="创建时间上界（含）"),
+    status: TaskStatus | None = Query(None, description="任务状态"),
+    primary_model: str | None = Query(None, max_length=100, description="主模型精确过滤"),
+    error_type: str | None = Query(None, max_length=50, description="错误类型精确过滤"),
+    task_id: str | None = Query(None, max_length=64, description="task_id 精确过滤"),
+    session_id: str | None = Query(None, max_length=36, description="会话 ID 精确过滤"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    page_size = max(1, min(page_size, AGENT_RUN_MAX_PAGE_SIZE))
+    conditions = _agent_run_conditions(
+        org_id,
+        created_after=created_after,
+        created_before=created_before,
+        status=status,
+        primary_model=primary_model,
+        error_type=error_type,
+        task_id=task_id,
+        session_id=session_id,
+    )
+    total = int(
+        (await db.execute(select(func.count(AgentTask.id)).where(*conditions))).scalar_one() or 0
+    )
+    rows = (
+        await db.execute(
+            select(*_AGENT_RUN_COLUMNS)
+            .where(*conditions)
+            .order_by(desc(AgentTask.created_at), desc(AgentTask.id))
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).all()
+    runs = [_agent_run_item(row) for row in rows]
+    return {
+        "success": True,
+        "data": {
+            "runs": runs,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "has_more": page * page_size < total,
+        },
+    }
+
+
+@router.get(
+    "/{org_id}/agent-runs/export",
+    summary="导出组织级 Agent Run 列表 CSV（有界 ≤10000 行）",
+    description=(
+        "批次五十：与列表接口同过滤条件导出 CSV；最多 10000 行（禁止全表导出）。"
+        "表头固定且不含 query/回答/密钥；导出动作写审计 agent_trace_export。"
+    ),
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(
+            permission_required([PermissionType.VIEW_ORGANIZATION], organization_id_param="org_id")
+        ),
+    ],
+)
+async def export_agent_runs(
+    org_id: int,
+    created_after: datetime | None = Query(None),
+    created_before: datetime | None = Query(None),
+    status: TaskStatus | None = Query(None),
+    primary_model: str | None = Query(None, max_length=100),
+    error_type: str | None = Query(None, max_length=50),
+    task_id: str | None = Query(None, max_length=64),
+    session_id: str | None = Query(None, max_length=36),
+    limit: int = Query(AGENT_RUN_EXPORT_MAX_ROWS, ge=1, description="最多导出行数（上限 10000）"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    max_rows = min(limit, AGENT_RUN_EXPORT_MAX_ROWS)
+    conditions = _agent_run_conditions(
+        org_id,
+        created_after=created_after,
+        created_before=created_before,
+        status=status,
+        primary_model=primary_model,
+        error_type=error_type,
+        task_id=task_id,
+        session_id=session_id,
+    )
+    rows = (
+        await db.execute(
+            select(*_AGENT_RUN_COLUMNS)
+            .where(*conditions)
+            .order_by(desc(AgentTask.created_at), desc(AgentTask.id))
+            .limit(max_rows)
+        )
+    ).all()
+    csv_rows = [
+        (
+            row.id,
+            _status_value(row.status),
+            row.total_tokens,
+            row.cost_usd,
+            row.primary_model,
+            row.completed_steps,
+            row.total_steps,
+            _iso(row.created_at),
+            _iso(row.completed_at),
+            row.last_error_type,
+        )
+        for row in rows
+    ]
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=AGENT_TRACE_EXPORT_ACTION,
+        target_type="agent_run_list",
+        target_id=str(org_id),
+        detail=json.dumps({"rows": len(csv_rows), "bounded_limit": max_rows}),
+    )
+    filename = f"agent-runs-{org_id}-{datetime.now(UTC).strftime('%Y%m%d')}.csv"
+    return _csv_response(_AGENT_RUN_CSV_HEADER, csv_rows, filename)
+
+
+@router.get(
+    "/{org_id}/agent-runs/{task_id}/trace",
+    response_model=dict,
+    summary="单次 Agent Run 的 Trace（时间线 + 调用级 token/成本 + 错误摘要）",
+    description=(
+        "批次五十：run 元数据 + 结构化步骤时间线（复用 ReplayEngine.format_timeline，"
+        "脱敏后不返回 query/findings/decisions/result_summary）+ 按模型 token/成本 "
+        "聚合 + LLM 调用级元数据（llm_call_log JSONL 可用时含 latency/request_id/"
+        "span 层级；不可用时空列表优雅降级）+ 错误摘要。不返回 prompt/回答正文。"
+        "权限：目标组织管理员 + VIEW_ORGANIZATION；跨组织非成员统一 404。"
+    ),
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(
+            permission_required([PermissionType.VIEW_ORGANIZATION], organization_id_param="org_id")
+        ),
+    ],
+)
+async def get_agent_run_trace(
+    org_id: int,
+    task_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    task = await _load_scoped_run(db, org_id, task_id)
+
+    timeline: dict[str, Any] | None = None
+    try:
+        replay_ctx = await _replay_engine.load(task_id, exact=True)
+    except Exception:  # noqa: BLE001 — 回放后端故障按无回放降级
+        replay_ctx = None
+    if isinstance(replay_ctx, dict):
+        try:
+            timeline = _sanitize_timeline(_replay_engine.format_timeline(replay_ctx))
+        except Exception:  # noqa: BLE001 — 畸形回放载荷按无回放降级
+            timeline = None
+
+    by_model = await _load_run_usage(db, task_id, org_id)
+    if by_model:
+        total_tokens: int | None = sum(item["total_tokens"] for item in by_model)
+        total_cost: float | None = round(sum(float(item["cost_usd"]) for item in by_model), 6)
+    else:
+        # 无成本记录时退回 run 行上的聚合；历史行两列均为 NULL 时如实为 None，
+        # 绝不把"未知成本"伪造成 $0。
+        total_tokens = task.total_tokens
+        total_cost = task.cost_usd
+    if by_model:
+        primary_model: str | None = sorted(
+            by_model, key=lambda item: (-int(item["total_tokens"]), str(item["model"]))
+        )[0]["model"]
+    else:
+        primary_model = task.primary_model
+
+    calls, calls_truncated, call_records = await asyncio.to_thread(
+        _read_run_llm_calls, task_id, AGENT_RUN_TRACE_MAX_CALLS
+    )
+    spans: list[dict[str, Any]] | None = None
+    if call_records:
+        try:
+            spans = _sanitize_spans(build_trace_tree(call_records))
+        except Exception:  # noqa: BLE001 — span 层级是可选增强
+            spans = None
+
+    error_summary = None
+    if task.last_error_type or task.last_error:
+        error_summary = {
+            "error_type": task.last_error_type,
+            "message": mask_report_field(task.last_error) if task.last_error else None,
+        }
+
+    return {
+        "success": True,
+        "data": {
+            "run": _agent_run_item(task),
+            "timeline": timeline,
+            "has_replay": timeline is not None,
+            "usage": {
+                "total_tokens": total_tokens,
+                "cost_usd": total_cost,
+                "primary_model": primary_model,
+                "by_model": by_model,
+            },
+            "llm_calls": calls,
+            "llm_calls_source": "llm_call_log" if calls else "none",
+            "llm_calls_truncated": calls_truncated,
+            "spans": spans,
+            "error_summary": error_summary,
+        },
+    }
+
+
+@router.get(
+    "/{org_id}/agent-runs/{task_id}/trace/export",
+    summary="导出单次 Agent Run 调用明细 CSV（有界 ≤10000 行）",
+    description=(
+        "批次五十：调用级明细 CSV（llm_call_log 可用时为逐调用行；否则退回按模型"
+        "聚合行）。最多 10000 行；表头固定、不返回 prompt/回答/密钥；导出动作写"
+        "审计 agent_trace_export。权限：目标组织管理员 + VIEW_ORGANIZATION；"
+        "跨组织非成员统一 404。"
+    ),
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(
+            permission_required([PermissionType.VIEW_ORGANIZATION], organization_id_param="org_id")
+        ),
+    ],
+)
+async def export_agent_run_trace(
+    org_id: int,
+    task_id: str,
+    limit: int = Query(AGENT_RUN_EXPORT_MAX_ROWS, ge=1, description="最多导出行数（上限 10000）"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    await _load_scoped_run(db, org_id, task_id)
+    max_rows = min(limit, AGENT_RUN_EXPORT_MAX_ROWS)
+
+    calls, _truncated, _records = await asyncio.to_thread(_read_run_llm_calls, task_id, max_rows)
+    csv_rows: list[tuple[Any, ...]] = [
+        (
+            call.get("ts"),
+            call.get("model"),
+            call.get("input_tokens"),
+            call.get("output_tokens"),
+            call.get("total_tokens"),
+            call.get("cost_usd"),
+            call.get("latency_ms"),
+            call.get("request_id"),
+            call.get("tool_calls"),
+            call.get("error"),
+        )
+        for call in calls
+    ]
+    if not csv_rows:
+        by_model = await _load_run_usage(db, task_id, org_id)
+        csv_rows = [
+            (
+                item.get("last_at"),
+                item.get("model"),
+                item.get("input_tokens"),
+                item.get("output_tokens"),
+                item.get("total_tokens"),
+                item.get("cost_usd"),
+                None,
+                None,
+                None,
+                None,
+            )
+            for item in by_model
+        ]
+    csv_rows = csv_rows[:max_rows]
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=AGENT_TRACE_EXPORT_ACTION,
+        target_type="agent_task",
+        target_id=str(task_id),
+        detail=json.dumps({"rows": len(csv_rows), "bounded_limit": max_rows}),
+    )
+    filename = f"agent-trace-{_safe_task_token(task_id)}.csv"
+    return _csv_response(_AGENT_TRACE_CSV_HEADER, csv_rows, filename)
