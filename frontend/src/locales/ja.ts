@@ -830,7 +830,7 @@ export default {
       fitView: '表示をリセット',
       path: {
         title: '検索パスと証拠',
-        subtitle: 'クエリ実体を 1〜2 ホップで実際の chunk 証拠に接続（文書権限でフィルタ済み）',
+        subtitle: 'クエリ実体を 1〜2 ホップで実際の chunk 証拠に接続（ドキュメント権限でフィルタ済み）',
         enabled: 'グラフ検索は有効',
         disabled: 'グラフ検索は無効（説明のみ）',
         queryEntities: 'クエリ実体',
