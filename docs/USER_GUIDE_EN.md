@@ -920,7 +920,7 @@ This is normal HITL, not a hang:
   - Cancel: `POST /api/v1/agent/tasks/{task_id}/cancel`.
 - After refresh/reconnect: `GET /api/v1/agent/tasks/{task_id}` returns pending approval details and `approval_expired`; `GET /api/v1/agent/tasks/{task_id}/replay` returns the full replay.
 - Approval timeout: the task becomes `FAILED(approval_timeout)`; the API never disguises it as "denied". Start a new task.
-- 409 on decision: `TASK_NOT_WAITING_APPROVAL` (wrong state / already expired), `TASK_NOT_RESUMABLE` (terminal), `TASK_BUSY` (concurrent decision / worker still holds the lease), `TASK_APPROVAL_STALE` (the bound action/plan is no longer the pending one). Handle the code; do not retry in a loop.
+- 409 on decision: `TASK_NOT_WAITING_APPROVAL` (wrong state / already expired), `TASK_NOT_RESUMABLE` (terminal), `TASK_BUSY` (concurrent decision / worker still holds the lease), `TASK_APPROVAL_STALE` (the bound action/plan is no longer the pending one); in queue mode a bare resume of a waiting task returns `TASK_WAITING_APPROVAL` (decide first). Handle the code; do not retry in a loop.
 - A resumed run may stop at the **next** approval point. Approvals are sticky per `(tool, args)` fingerprint, not a blanket approval for all tools.
 
 ### 7.4 Old conversations disappear after switching organizations

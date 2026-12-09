@@ -924,7 +924,7 @@ alembic revision --autogenerate -m "描述"   # 新增迁移（开发）
   - 取消：`POST /api/v1/agent/tasks/{task_id}/cancel`。
 - 刷新页面/重连后：`GET /api/v1/agent/tasks/{task_id}` 会带回待审批详情与 `approval_expired` 判定；`GET /api/v1/agent/tasks/{task_id}/replay` 可看完整回放。
 - 审批超时：任务置 `FAILED(approval_timeout)`，API **不会**把它伪装成「被拒绝」；重新发起任务即可。
-- 应答时若返回 409：`TASK_NOT_WAITING_APPROVAL`（状态不符/已超时）、`TASK_NOT_RESUMABLE`（已终态）、`TASK_BUSY`（并发应答/worker 仍持租约）、`TASK_APPROVAL_STALE`（应答绑定的动作/计划已不是当前待审批项）。按错误码处理，不要重试轰炸。
+- 应答时若返回 409：`TASK_NOT_WAITING_APPROVAL`（状态不符/已超时）、`TASK_NOT_RESUMABLE`（已终态）、`TASK_BUSY`（并发应答/worker 仍持租约）、`TASK_APPROVAL_STALE`（应答绑定的动作/计划已不是当前待审批项）；queue 模式下对等待审批的任务直连 resume 返回 `TASK_WAITING_APPROVAL`（须先审批）。按错误码处理，不要重试轰炸。
 - 续跑后可能停在**下一个**审批点，这是预期行为（审批是按 `(tool, args)` 指纹粘滞的，不是一次性放行所有工具）。
 
 ### 7.4 切换组织后看不到旧会话
