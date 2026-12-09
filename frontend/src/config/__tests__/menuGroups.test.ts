@@ -63,7 +63,15 @@ const expectedDomains = [
   },
   {
     key: 'menu.groupManagement',
-    routes: ['Users', 'Organizations', 'OrganizationSettings', 'AuditLogs', 'Monitoring', 'McpServers'],
+    routes: [
+      'Users',
+      'Organizations',
+      'OrganizationSettings',
+      'AgentRuns',
+      'AuditLogs',
+      'Monitoring',
+      'McpServers',
+    ],
     adminOnly: true,
   },
 ]

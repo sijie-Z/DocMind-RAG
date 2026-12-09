@@ -87,6 +87,11 @@ exports[`sidebar menu domains > menu tree snapshot 1`] = `
         "routeName": "OrganizationSettings",
       },
       {
+        "i18nKey": "menu.agentRuns",
+        "icon": "pulse",
+        "routeName": "AgentRuns",
+      },
+      {
         "i18nKey": "menu.auditLogs",
         "icon": "document-text",
         "platformOnly": true,
