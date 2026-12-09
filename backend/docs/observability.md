@@ -432,6 +432,33 @@ python -m app.agent.replay --diff <task_id_a> <task_id_b>
 - **已知边界**:`enable_checkpoint=false` 时没有 `agent_tasks` 行,`task_id` 是
   ExecutionContext 生成的本地 run id;`request_id` 仍与 `X-Request-ID` 同源。
 
+### 6.6 组织级 Trace 与成本控制台(批次五十)
+
+在不新建 span 存储的前提下,把既有 `agent_tasks` / `token_usage_records` /
+回放 / `llm_calls.jsonl` 组织成管理员可查询的只读控制台:
+
+- 迁移 067 给 `agent_tasks` 增加可空 `total_tokens` / `cost_usd` /
+  `primary_model` / `usage_by_model` 与 `organization_id` 复合索引;历史行
+  **不回填**。
+- run 终态或人工暂停的统一收尾(`AgentService._record_agent_cost`)先把
+  `ctx.usage_by_model` 写成 `token_usage_records`,再从这些记录按 `task_id`
+  **重算**聚合写回任务行——resume 多段/重复收尾幂等,且与
+  `/token-usage/summary` 同一成本口径。
+- `GET /organizations/{org_id}/agent-runs`(分页 ≤50、时间/状态/模型/错误/
+  task/会话过滤)与 `.../{task_id}/trace`(run 元数据 + 脱敏步骤时间线 +
+  按模型 token/成本 + 调用级 JSONL 元数据/span 层级 + 错误摘要)。
+  `.../export`、`.../{task_id}/trace/export` 为有界 CSV(≤10k 行,固定表头,
+  公式注入中和),审计 `agent_trace_export`。
+- 权限:组织管理员 + `VIEW_ORGANIZATION`,跨组织统一 404;响应不含
+  query/回答/prompt/密钥。
+- **边界**:调用级延迟/请求 id 依赖 `LLM_CALL_LOG_ENABLED` 的 JSONL 留存;读取为
+  文件尾有界窗口(trace 5000 行 / 导出 50000 行、8MiB),极繁忙的全局单文件
+  可能漏掉更早调用;缺失时只显示按模型聚合(不虚造延迟);聚合只在收尾路径写回,崩溃且未收尾
+  的 run 可能没有聚合;CSV 同步生成、硬顶 10k 行;无实时 tail;不新建
+  span 存储、不做 OTel 全链路。调用级 `cost_usd` 按**当前**费率估算，与历史落库
+  成本可能因费率调整而不一致（run 级以 `token_usage_records` 为准）；`error`
+  文本经 PII/密钥掩码与 200 字截断，但不是内容级脱敏，按敏感数据处理。
+
 ---
 
 ## 7. RAG 评估指标(离线)

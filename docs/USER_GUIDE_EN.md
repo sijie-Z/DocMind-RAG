@@ -4,7 +4,7 @@
 >
 > This guide only *references* the sources of truth:
 > - ports, credentials, and service orchestration: `backend/docker-compose.yml` and `backend/.env.docker.example`;
-> - headline numbers (32 built-in tools / 10 tools injected by default / 38 endpoint modules / 51 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
+> - headline numbers (32 built-in tools / 10 tools injected by default / 38 endpoint modules / 52 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
 > - architecture and design rationale: `README.md`, `AGENT_ARCHITECTURE.md`, `docs/decisions/`.
 >
 > 中文版：[USER_GUIDE.md](USER_GUIDE.md)
@@ -585,11 +585,14 @@ The Agent workbench (`/agent`) is the "intervenable agent" UI: plan tree/session
 
 **Replay**: `GET /api/v1/agent/tasks/{task_id}/replay?format=json|text` returns the execution snapshot (steps, tool calls, results, decisions, failures, token/duration timeline); `format=text` is CLI-style. Snapshots are normally written to Redis (7-day TTL); the local file `benchmark/replay/{task_id}.json` is a fallback **only when the Redis write fails**, and reads try Redis first, then the local file — with a healthy Redis, nothing usually survives TTL expiry locally. `has_replay` on `GET /agent/tasks/{id}` and the task list indicates availability. Run offline commands from `backend/`: `python -m benchmark.replay <task_id>`, `--diff <a> <b>`, `--list`. In the UI, use the replay button in the run history and `ReplayTimeline.vue`; deep link `?id=<task_id>`.
 
+**Organization run and cost console (batch 50)**: route `/agent/runs` (management menu, organization admins). `GET /api/v1/organizations/{org_id}/agent-runs` paginates organization runs (default 20, max 50; filters: creation range, status, primary model, `error_type`, `task_id`, conversation) and returns status, tokens, cost, primary model, steps and duration; `GET .../{task_id}/trace` returns run metadata, a sanitized step timeline (reusing replay), per-model token/cost, LLM call-level metadata (latency/request id/span hierarchy when `LLM_CALL_LOG_ENABLED` is on and logs remain; otherwise an honest empty list) and an error summary; `GET .../export` and `GET .../{task_id}/trace/export` stream CSV (≤10,000 rows, fixed headers, audited as `agent_trace_export`). Authorization is organization admin + `VIEW_ORGANIZATION`; cross-organization access is 404; responses never include query text, answers, prompts or secrets.
+
 **Boundaries**:
 
 - Pause/cancel is not "completion" — no partial answer is persisted; only truly finished runs write conversation messages.
 - A denied call becomes a structured failure for the reflector; the run may continue with other steps instead of failing entirely.
 - Approval timeout sets `FAILED(approval_timeout)`, never "denied".
+- Run and cost console: new cost columns are not backfilled for historical runs (shown as "—"); call-level details depend on `LLM_CALL_LOG_ENABLED` JSONL retention and degrade to per-model aggregates; CSV export is capped at 10,000 rows; there is no real-time tail.
 
 ### 4.4 Workflows
 
@@ -837,7 +840,7 @@ alembic revision --autogenerate -m "desc"   # create a migration (dev)
 ```
 
 - Config: `backend/alembic.ini`; the runtime URL is overridden from `settings.DATABASE_URL` in `backend/alembic/env.py`.
-- Current head: `045_artifact_share` (`backend/alembic/versions/045_artifact_share.py`).
+- Current head: `067_agent_run_usage` (`backend/alembic/versions/067_agent_run_usage.py`).
 - `init_db()` runs `create_all` **only on an empty database**; existing databases are not auto-upgraded. `USE_ALEMBIC=true` skips `create_all` entirely (`backend/app/core/database.py`).
 - **Release order**: new code may read new tables/columns (e.g. `organization_settings` and `prompt_templates.scope` from 011). Upgrade existing deployments by running migrations **before** routing traffic to new instances; do not create personal prompt templates during the rolling window (old instances treat them as organization-visible).
 - 011's `downgrade` is **lossy**: dropping `organization_settings` loses overrides; dropping `scope` makes personal templates organization-visible. Export/disable related data first (migration header).
@@ -1037,7 +1040,7 @@ python scripts/check_doc_facts.py                                  # three-way c
 | Endpoint modules | `backend/app/api/v1/router.py`; numbers in `docs/facts.json` |
 | Supported formats and parsing | `backend/app/services/document_parser.py` |
 | Index reconciliation / reindex | `backend/scripts/reconcile_knowledge_index.py` |
-| Migrations | `backend/alembic/versions/` (head: `045_artifact_share`) |
+| Migrations | `backend/alembic/versions/` (head: `067_agent_run_usage`) |
 | Agent architecture and events | `AGENT_ARCHITECTURE.md`, `backend/app/agent/events.py` |
 | Admin semantics and knowledge-base boundaries | `docs/decisions/ADR-001-路线冻结.md` (D3 / D5 historical semantics), `backend/app/models/knowledge_base.py`, `backend/app/rag/knowledge_base_filter.py`, `backend/app/rag/metadata_filter.py` (current behavior) |
 | Deployment and production checklist | `deploy/README.md`, `SETUP.md` |
