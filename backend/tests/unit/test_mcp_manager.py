@@ -20,6 +20,16 @@ from app.agent.registry import ToolResult, tool_registry
 FIXTURE = str(Path(__file__).resolve().parent.parent / "fixtures" / "fake_mcp_server.py")
 
 
+@pytest.fixture(autouse=True)
+def _mcp_stdio_allowlist(monkeypatch):
+    """批次五十五：stdio 默认拒绝，测试显式放开当前解释器（仍是 allowlist 口径）。"""
+    from app.core.config import settings
+
+    monkeypatch.setattr(
+        settings, "MCP_STDIO_COMMAND_ALLOWLIST", [Path(sys.executable).name, "python"]
+    )
+
+
 def make_config(name: str = "fake", **overrides) -> MCPServerConfig:
     values = {
         "name": name,
@@ -305,7 +315,7 @@ async def test_status_view_started_tool_names_and_description(registry_isolation
 @pytest.mark.asyncio
 async def test_status_reports_connect_failure_and_clears_stale_error(registry_isolation):
     """接入失败原文进状态视图；成功接入清除历史错误；shutdown 清空。"""
-    broken = make_config("broken", command="docmind-no-such-binary-xyz")
+    broken = make_config("broken", args=["-c", "import sys; sys.exit(1)"])
     good = make_config("good")
     mgr = MCPManager(configs=[broken, good])
     mgr._last_errors["good"] = "stale-from-previous-run"  # 预置脏状态：成功接入必须清除

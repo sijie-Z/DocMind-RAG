@@ -135,7 +135,7 @@ def make_config(**overrides) -> MCPServerConfig:
         "transport": "http",
         "enabled": True,
         "timeout": 5.0,
-        "url": "http://mock.local/mcp",
+        "url": "https://mock.local/mcp",
     }
     values.update(overrides)
     return MCPServerConfig(**values)
