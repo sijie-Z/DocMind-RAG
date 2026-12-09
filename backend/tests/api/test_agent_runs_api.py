@@ -23,7 +23,7 @@ from app.core import database as db_module
 from app.core.database import Base, get_db
 from app.core.security import get_current_user
 from app.models.agent_task import AgentTask, TaskStatus
-from app.models.organization import Organization
+from app.models.organization import Organization, user_organization
 from app.models.rbac import (
     ORG_ADMIN_ROLE_NAME,
     PermissionType,
@@ -75,7 +75,10 @@ async def api(monkeypatch):
                 user_id=10, organization_id=1, role_id=1
             )
         )
-        # owner 同时是 org2 的 OrgAdmin：用于验证「组织绑定 API Key 不得漂移」。
+        # owner 同时是 org2 的成员 + OrgAdmin：用于验证「组织绑定 API Key 不得漂移」。
+        # 成员关系行必须真实存在——否则 404 来自「非成员」而不是 binding check，
+        # 删除 binding check 后测试仍绿（假绿）。
+        await db.execute(user_organization.insert().values(user_id=10, organization_id=2))
         await db.execute(
             user_organization_role_association.insert().values(
                 user_id=10, organization_id=2, role_id=1
@@ -742,6 +745,38 @@ async def test_trace_export_rows_formula_safety_and_audit(api, tmp_path):
     assert len(fallback_rows) == 1 + 1
     assert fallback_rows[1][1] == "other-model"
     assert fallback_rows[1][6] == ""
+
+
+async def test_trace_export_is_bounded_by_constant(api, tmp_path):
+    """trace CSV 的 10k 硬顶由 AGENT_RUN_EXPORT_MAX_ROWS 收敛；删 min() 即 RED。"""
+    await _seed_runs(api.factory)
+    path = tmp_path / "llm_calls.jsonl"
+    records = [
+        {
+            "ts": f"2026-12-01T10:00:0{i}+00:00",
+            "task_id": "run-a1",
+            "request_id": f"cap-{i}",
+            "model": "deepseek-chat",
+            "tokens_in": 1,
+            "tokens_out": 1,
+        }
+        for i in range(5)
+    ]
+    path.write_text("\n".join(json.dumps(item) for item in records) + "\n", encoding="utf-8")
+    api.monkeypatch.setattr("app.agent.llm_call_reader.resolve_log_path", lambda task_id=None: path)
+    from app.api.v1.endpoints import organizations
+
+    api.monkeypatch.setattr(organizations, "AGENT_RUN_EXPORT_MAX_ROWS", 2)
+
+    response = await api.client.get(
+        f"{BASE_URL}/1/agent-runs/run-a1/trace/export", params={"limit": 999_999}
+    )
+    assert response.status_code == 200, response.text
+    rows = list(csv.reader(io.StringIO(response.text)))
+    assert len(rows) == 1 + 2, "常量收敛必须覆盖请求里的超大 limit"
+    assert [rows[1][7], rows[2][7]] == ["cap-3", "cap-4"], "保留最近两条调用"
+    detail = json.loads(api.audit[-1]["detail"])
+    assert detail["rows"] == 2 and detail["bounded_limit"] == 2
 
 
 async def test_export_requires_admin_and_is_org_scoped(api):
