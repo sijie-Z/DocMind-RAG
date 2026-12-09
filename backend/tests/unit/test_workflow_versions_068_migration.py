@@ -68,6 +68,12 @@ def _index_names(db_path: Path, table: str) -> set[str]:
         return {row[1] for row in conn.execute(f"PRAGMA index_list({table})").fetchall()}
 
 
+def _column_defaults(db_path: Path, table: str) -> dict[str, object]:
+    with sqlite3.connect(str(db_path)) as conn:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {row[1]: row[4] for row in rows}
+
+
 def _index_columns(db_path: Path, index_name: str) -> tuple[str, ...]:
     with sqlite3.connect(str(db_path)) as conn:
         rows = conn.execute(f"PRAGMA index_info({index_name})").fetchall()
@@ -141,6 +147,9 @@ def _assert_upgraded(db_path: Path) -> None:
         "workflow_id",
         "version_number",
     )
+    # 默认值必须与 ORM 一致（纯 Python default）：server_default 漂移会被 MySQL
+    # schema 门禁与 schema-path parity 集成测试抓红。
+    assert _column_defaults(db_path, VERSIONS)["created_at"] is None
     assert EXECUTION_INDEX in _index_names(db_path, EXECUTIONS)
     assert _index_columns(db_path, EXECUTION_INDEX) == ("workflow_id", "created_at", "id")
 
@@ -353,3 +362,7 @@ def test_workflow_version_model_matches_migration_columns():
     assert "workflow_version_id" in WorkflowExecution.__table__.columns
     assert "organization_id" in WorkflowExecution.__table__.columns
     assert "executed_by" in WorkflowExecution.__table__.columns
+    # 迁移只加可空列；ORM 不得声明 DB 外键（两条建库路径必须同形）。
+    for column_name in EXECUTION_COLUMNS:
+        assert not WorkflowExecution.__table__.c[column_name].foreign_keys, column_name
+    assert WorkflowVersion.__table__.c.created_at.server_default is None

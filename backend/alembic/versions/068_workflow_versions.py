@@ -140,7 +140,6 @@ def upgrade() -> None:
                 "created_at",
                 sa.DateTime(),
                 nullable=False,
-                server_default=sa.func.now(),
                 comment="版本创建时间（naive UTC）",
             ),
             sa.Column(

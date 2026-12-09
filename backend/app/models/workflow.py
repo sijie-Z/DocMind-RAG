@@ -107,15 +107,17 @@ class WorkflowExecution(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     workflow_id: Mapped[int] = mapped_column(Integer, ForeignKey("workflows.id"))
     # 批次五十一：执行绑定的版本与归属。历史执行保持 NULL（「未知版本」），
-    # 绝不按当前草稿回填猜测。
+    # 绝不按当前草稿回填猜测。三列均为**软引用**（迁移 068 只加可空列，不建
+    # DB 外键）：避免 create_all / alembic 两种建库路径的 FK 漂移，也避免
+    # MySQL 降级删列被外键阻塞（1553）；归属由应用层校验。
     workflow_version_id: Mapped[int | None] = mapped_column(
-        Integer, ForeignKey("workflow_versions.id"), comment="执行所使用的版本快照"
+        Integer, comment="执行所使用的版本快照（软引用 workflow_versions.id）"
     )
     organization_id: Mapped[int | None] = mapped_column(
-        Integer, ForeignKey("organizations.id"), comment="执行时所属组织"
+        Integer, comment="执行时所属组织（软引用 organizations.id）"
     )
     executed_by: Mapped[int | None] = mapped_column(
-        Integer, ForeignKey("users.id"), comment="执行发起人"
+        Integer, comment="执行发起人（软引用 users.id）"
     )
     status: Mapped[str] = mapped_column(
         String(20), default="pending", comment="执行状态: pending, running, completed, failed"
