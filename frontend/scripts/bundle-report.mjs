@@ -16,7 +16,7 @@
  *   - 首屏 JS           <= 350 KiB (358400 B)
  *   - 首屏 JS + CSS     <= 400 KiB (409600 B)
  */
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
