@@ -108,23 +108,23 @@ async def claim_for_execution(
 
         if task.status == TaskStatus.RUNNING:
             if clean_resume:
-                # Verify RUNNING with a conditional no-op UPDATE: a concurrent
-                # cancel/terminal CAS wins and this delivery must not execute.
-                result = await db.execute(
-                    update(AgentTask)
-                    .where(
-                        AgentTask.id == task_id,
-                        AgentTask.status == TaskStatus.RUNNING,
+                # MySQL's default affected-rows semantics report 0 for a no-op
+                # UPDATE, so a ``SET status=RUNNING`` CAS would falsely lose.
+                # Verify under a row lock instead: the delivery holds the
+                # runtime lease, and competing transitions out of RUNNING need
+                # either inline ownership (checked before claiming) or the
+                # terminal write of this same lease holder.
+                current = (
+                    await db.execute(
+                        select(AgentTask.status).where(AgentTask.id == task_id).with_for_update()
                     )
-                    .values(status=TaskStatus.RUNNING)
-                )
+                ).scalar_one_or_none()
                 await db.commit()
-                if result.rowcount == 1:
+                if current == TaskStatus.RUNNING:
                     return ClaimOutcome(claimed=True, resume=True, reason="explicit_resume")
-                task = await _reload_status(db, task_id)
-                if task is None:
+                if current is None:
                     return ClaimOutcome.skip("not_found")
-                return ClaimOutcome.skip("state_changed", task.status)
+                return ClaimOutcome.skip("state_changed", current)
             # Stale RUNNING delivery (no lease was acquired by anyone else —
             # the worker checked the lease before claiming).  Move it through
             # the existing retry edge; the CAS picks a single winner.
