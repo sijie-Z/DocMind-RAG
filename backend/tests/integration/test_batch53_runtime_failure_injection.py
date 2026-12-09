@@ -176,6 +176,19 @@ async def _seed_waiting_approval(factory, ids: list[str]) -> str:
     assert await checkpoint.mark_waiting_approval(task_id)
     await store.store_run_config(task_id, CFG)
     await store.mark_queue_owned(task_id)
+    # Mirror the worker's pause seal: transport-terminal + pause marker.
+    await store.publish_event(
+        task_id,
+        "done",
+        {
+            "type": "done",
+            "content": "",
+            "task_id": task_id,
+            "task_state": "waiting_approval",
+        },
+        terminal=True,
+        pause=True,
+    )
     return task_id
 
 
@@ -270,6 +283,26 @@ async def test_approval_pause_restart_approve_reenqueue_completes(env):
     assert await store.is_queue_owned(task_id), "pause keeps queue ownership"
     assert await store.config_exists(task_id), "pause keeps the run config"
 
+    # F2: a duplicate delivery for the paused run must be a no-op — no
+    # non-pause terminal, no ownership/config revocation.
+    before_frames = await store.read_events_after(task_id, "0", count=1000)
+    dup_calls: list = []
+    duplicate = await agent_worker.execute_run(
+        task_id,
+        claim_kind="fresh",
+        worker_id="duplicate-delivery",
+        run_agent=_completing_agent(dup_calls),
+        resolve_llm=_no_llm,
+    )
+    assert duplicate.outcome != "sealed"
+    assert dup_calls == [], "a paused run must not execute on a duplicate delivery"
+    assert await store.is_queue_owned(task_id), "duplicate must not revoke ownership"
+    assert await store.config_exists(task_id), "duplicate must not revoke the config"
+    after_frames = await store.read_events_after(task_id, "0", count=1000)
+    assert len(after_frames) == len(before_frames), (
+        "duplicate delivery must not append a non-pause terminal"
+    )
+
     task, envelope, record = await checkpoint.apply_approval_decision(
         task_id=task_id,
         user_id=1,
@@ -309,6 +342,20 @@ async def test_approval_pause_restart_approve_reenqueue_completes(env):
     row = await _row(factory, task_id)
     assert row.status == TaskStatus.COMPLETED
     assert row.retry_count == 0, "approval resume must not consume the crash budget"
+
+    # Replay from the beginning crosses the pause boundary (the duplicate did
+    # not leave a non-pause terminal) and reaches the completed final frame.
+    frames = [
+        frame
+        async for frame in runtime_follower.follow_run_events(
+            task_id, last_event_id=None, block_ms=1
+        )
+    ]
+    assert any(
+        frame.event == "done" and frame.pause and frame.data.get("task_state") == "waiting_approval"
+        for frame in frames
+    ), "pause frame must remain replayable"
+    assert frames[-1].event == "done" and frames[-1].data.get("task_state") == "completed"
 
 
 # ── 4. Cancel while paused converges CANCELLED, no resume ──────────────────

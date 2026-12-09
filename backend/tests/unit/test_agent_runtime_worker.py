@@ -15,7 +15,10 @@ import pytest
 from sqlalchemy import select
 
 from app.agent import checkpoint
+from app.agent.config import AgentConfig
 from app.agent.events import AgentEvent
+from app.agent.exec_context import ExecutionContext
+from app.agent.planner import Plan, PlanStep
 from app.agent.runtime import claim as runtime_claim
 from app.agent.runtime import keys, store
 from app.agent.runtime.reconcile import reconcile_orphans
@@ -314,9 +317,87 @@ def fake_lease_present(env) -> bool:
     return any(key.startswith("agent:run:") and key.endswith(":lease") for key in fake.values)
 
 
+async def test_manual_resume_of_pending_run_with_checkpoint_uses_resume(env):
+    """F1: PENDING + checkpoint (fork clone) must dispatch the resume path."""
+    _fake, factory = env
+    task_id = await _prepare_owned(factory)  # PENDING + config, no snapshot yet
+    ctx = ExecutionContext(query="队列任务", task_id=task_id)
+    plan = Plan(id="p1", goal="g", steps=[PlanStep(id="s1", description="一")])
+    assert await checkpoint.save_checkpoint(
+        task_id=task_id,
+        ctx=ctx,
+        plan=plan,
+        trigger="after_planning",
+        config=AgentConfig(),
+        run_state={},
+        session_id=None,
+    )
+    calls: list = []
+
+    async def resume_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
+        calls.append(resume_payload)
+        yield AgentEvent(type="chunk", content="续跑", task_id=task_id)
+        await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+        yield AgentEvent(type="done", task_state="completed", task_id=task_id)
+
+    result = await agent_worker.execute_run(
+        task_id,
+        claim_kind="manual_resume",
+        worker_id="w-resume",
+        run_agent=resume_agent,
+        resolve_llm=_no_llm,
+    )
+    assert result.outcome == "sealed"
+    assert calls and calls[0] is not None, "PENDING + checkpoint must resume, not fresh-run"
+    assert calls[0].get("ctx", {}).get("query") == "队列任务"
+    assert await _status(factory, task_id) == TaskStatus.COMPLETED
+
+
+async def test_duplicate_delivery_on_paused_run_keeps_pause_and_ownership(env):
+    """F2: a duplicate delivery must not non-pause-seal or revoke a paused run."""
+    fake, factory = env
+    task_id = await _prepare_owned(factory)
+
+    async def paused_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
+        await checkpoint.mark_waiting_approval(task_id)
+        yield AgentEvent(type="approval_required", content="need approval", task_id=task_id)
+
+    result = await agent_worker.execute_run(
+        task_id, worker_id="w1", run_agent=paused_agent, resolve_llm=_no_llm
+    )
+    assert result.outcome == "paused"
+    before = await _stream(fake, task_id)
+    assert before and before[-1][1].get("pause") == "1"
+
+    calls = []
+    duplicate = await agent_worker.execute_run(
+        task_id,
+        claim_kind="fresh",
+        worker_id="w2",
+        run_agent=_success_agent(calls),
+        resolve_llm=_no_llm,
+    )
+    assert duplicate.outcome == "skipped"
+    assert calls == [], "a paused run must not execute on a duplicate delivery"
+    assert await store.is_queue_owned(task_id), "duplicate must not revoke ownership"
+    assert await store.config_exists(task_id), "duplicate must not revoke the run config"
+    after = await _stream(fake, task_id)
+    assert len(after) == len(before), "duplicate must not append a non-pause terminal"
+    assert after[-1][1].get("pause") == "1"
+    assert after[-1][1].get("terminal") == "1"
+
+
 async def test_stale_fence_rejects_terminal_and_checkpoint_writes(env):
+    """A stale fence must reject legal writes, not just illegal transitions.
+
+    The row is RUNNING so RUNNING→FAILED and a checkpoint write are both legal
+    without the fence; removing the fence therefore accepts the stale write and
+    this test goes RED (mutation guard).
+    """
     _, factory = env
-    task_id = await _make_task(factory)
+    task_id = await _make_task(factory, status=TaskStatus.RUNNING)
+    ctx = ExecutionContext(query="stale fence", task_id=task_id)
+    plan = Plan(id="p1", goal="g", steps=[PlanStep(id="s1", description="一")])
 
     async def never_owned():
         return False
@@ -325,12 +406,18 @@ async def test_stale_fence_rejects_terminal_and_checkpoint_writes(env):
     try:
         assert await checkpoint.mark_terminal(task_id, TaskStatus.FAILED) is False
         assert (
-            await checkpoint.save_checkpoint(task_id=task_id, ctx=None, plan=None, trigger="test")
+            await checkpoint.save_checkpoint(
+                task_id=task_id,
+                ctx=ctx,
+                plan=plan,
+                trigger="test",
+                config=AgentConfig(),
+            )
             is False
         )
     finally:
         checkpoint.clear_run_fence(task_id, never_owned)
-    assert await _status(factory, task_id) == TaskStatus.PENDING
+    assert await _status(factory, task_id) == TaskStatus.RUNNING
 
 
 # ── Cancel / failure / invalid config ──────────────────────────────────────

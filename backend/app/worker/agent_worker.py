@@ -251,6 +251,26 @@ async def _seal_paused(
     return True
 
 
+async def _seal_if_terminal(
+    task_id: str,
+    state: str | None,
+    *,
+    token: str,
+    acc: FinalAnswerAccumulator | None = None,
+) -> bool:
+    """Seal only a real terminal outcome from a claim-skip path.
+
+    A duplicate delivery for a RUNNING/PENDING row that was concurrently paused
+    (WAITING_APPROVAL / WAITING_PLAN_APPROVAL) must **not** publish a non-pause
+    terminal or revoke ownership: the pause episode is already sealed, and a
+    later non-pause terminal would stop replay before the post-approval
+    continuation (batch 53 F2).  Non-terminal reportable states are skipped too.
+    """
+    if not state or state in PAUSED_STATES or state in ("running", "pending"):
+        return True
+    return await _seal(task_id, state, token=token, acc=acc)
+
+
 def _heartbeat_path() -> str:
     """Resolved worker liveness file (env override, else OS temp dir)."""
     configured = str(_s("AGENT_WORKER_HEARTBEAT_FILE", "") or "").strip()
@@ -538,13 +558,12 @@ async def execute_run(
                         "runtime_org_concurrency_limited",
                     )
                     state = await runtime_claim.read_task_state(task_id)
-                    await _seal(task_id, state, token=token)
+                    await _seal_if_terminal(task_id, state, token=token)
                     return ExecuteResult("failed", state or "failed")
                 # Another actor won the row (e.g. concurrent claim/cancel): do
                 # not overwrite it; seal only if it is a reportable end state.
                 state = await runtime_claim.read_task_state(task_id)
-                if state and state not in ("running", "pending"):
-                    await _seal(task_id, state, token=token)
+                await _seal_if_terminal(task_id, state, token=token)
                 return ExecuteResult("skipped", state or "")
             if reason == "lease_lost":
                 return ExecuteResult("lease_lost")
@@ -564,7 +583,7 @@ async def execute_run(
                 error_type="user_cancelled",
             )
             state = await runtime_claim.read_task_state(task_id)
-            await _seal(task_id, state or "cancelled", token=token)
+            await _seal_if_terminal(task_id, state or "cancelled", token=token)
             return ExecuteResult("cancelled", "cancelled")
 
         # 3b) load the run config before claiming.  Missing config was already
@@ -584,11 +603,11 @@ async def execute_run(
             if not outcome.claimed:
                 state = await runtime_claim.read_task_state(task_id)
                 if outcome.task_state:
-                    await _seal(task_id, outcome.task_state, token=token)
+                    await _seal_if_terminal(task_id, outcome.task_state, token=token)
                 return ExecuteResult("skipped", outcome.task_state or state or "")
             await _mark_failed(task_id, f"运行配置损坏：{exc}", "runtime_config_invalid")
             state = await runtime_claim.read_task_state(task_id)
-            await _seal(task_id, state, token=token)
+            await _seal_if_terminal(task_id, state, token=token)
             return ExecuteResult("failed", state or "failed")
         except store.RuntimeUnavailable:
             # Do not manufacture FAILED on a transient Redis outage; the DB row
@@ -603,11 +622,14 @@ async def execute_run(
         )
         if not outcome.claimed:
             if outcome.task_state:
-                await _seal(task_id, outcome.task_state, token=token)
+                await _seal_if_terminal(task_id, outcome.task_state, token=token)
             return ExecuteResult("skipped", outcome.task_state)
 
         resume_payload: dict[str, Any] | None = None
-        if outcome.resume:
+        if outcome.resume or clean_resume:
+            # A PENDING row delivered as a clean continuation may still carry a
+            # checkpoint (fork clone / manual resume): presence of the resume
+            # payload, not the claim edge, decides fresh-vs-resume (batch 53 F1).
             try:
                 _, resume_payload = await checkpoint.load_for_resume(
                     task_id=task_id,
@@ -617,7 +639,7 @@ async def execute_run(
             except checkpoint.TaskNotFoundError:
                 await _mark_failed(task_id, "任务归属校验失败", "runtime_resume_forbidden")
                 state = await runtime_claim.read_task_state(task_id)
-                await _seal(task_id, state, token=token)
+                await _seal_if_terminal(task_id, state, token=token)
                 return ExecuteResult("failed", "failed")
 
         # 4) resolve the user's model and execute

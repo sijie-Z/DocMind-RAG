@@ -125,6 +125,35 @@ async def test_arm_continuation_rebuilds_config_ownership_and_entry(env):
     assert fields["claim_kind"] == "approval_resume"
 
 
+async def test_arm_continuation_without_snapshot_preserves_original_run_config(env):
+    """F4: a manual resume without a checkpoint must not drop config/history/refs."""
+    _fake, factory = env
+    task_id = await _make(factory, status=TaskStatus.PENDING)
+    original = {
+        "query": "队列续跑",
+        "history": [{"role": "user", "content": "原来的问题"}],
+        "session_id": "sess-orig",
+        "config": {"enable_thinking": False, "max_iterations": 9},
+        "referenced_document_ids": ["doc-1", "doc-2"],
+        "request_id": "req-orig",
+        "user_id": 1,
+        "organization_id": 7,
+    }
+    await store.store_run_config(task_id, original)
+    task = await _row(factory, task_id)
+
+    await queue_resume.arm_continuation(
+        task, None, claim_kind="manual_resume", request_id="req-new"
+    )
+
+    cfg = await store.load_run_config(task_id)
+    assert cfg["config"] == original["config"]
+    assert cfg["history"] == original["history"]
+    assert cfg["referenced_document_ids"] == ["doc-1", "doc-2"]
+    assert cfg["session_id"] == "sess-orig"
+    assert cfg["request_id"] == "req-new"
+
+
 async def test_last_event_id_returns_newest_or_none(env):
     _fake, _factory = env
     assert await store.last_event_id("missing") is None
