@@ -75,8 +75,10 @@ async def env(tmp_path, monkeypatch):
     # process; other tests may rely on the global holder).
     monkeypatch.setattr(store, "redis_client", client)
     monkeypatch.setattr(checkpoint, "redis_client", client)
-    # Keep the probes deterministic and fast.
-    monkeypatch.setattr("app.core.config.settings.AGENT_RUNTIME_LEASE_MS", 1_500)
+    # Keep the probes deterministic and fast.  The lease-expiry probe acquires
+    # its own short foreign lease (ttl_ms=250); a globally short lease would let
+    # slow sqlite setup expire the real worker lease before the heartbeat starts.
+    monkeypatch.setattr("app.core.config.settings.AGENT_RUNTIME_LEASE_MS", 30_000)
     monkeypatch.setattr("app.core.config.settings.AGENT_RUNTIME_HEARTBEAT_SECONDS", 1)
     monkeypatch.setattr("app.core.config.settings.AGENT_RUNTIME_MAX_ATTEMPTS", 2)
     factory, engine = await make_runtime_db(monkeypatch, tmp_path / "b53-e2e.db")
