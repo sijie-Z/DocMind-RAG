@@ -832,12 +832,18 @@ async def run_worker(
         else _s("AGENT_RUNTIME_RECONCILE_SECONDS", 60)
     )
     last_reconcile = time.monotonic()
+    last_heartbeat = 0.0
     iterations = 0
     lease_ms = int(_s("AGENT_RUNTIME_LEASE_MS", 30000))
 
     try:
         while True:
-            _touch_heartbeat()
+            # Throttle the liveness write: a store double that returns without
+            # blocking (tests) would otherwise rewrite the file every iteration.
+            now_hb = time.monotonic()
+            if now_hb - last_heartbeat >= 5:
+                _touch_heartbeat()
+                last_heartbeat = now_hb
             if stop_event.is_set():
                 break
             now = time.monotonic()
@@ -851,6 +857,11 @@ async def run_worker(
             entries = await store.read_run(consumer, block_ms=poll_block_ms)
             if not entries:
                 entries = await store.reclaim_runs(consumer, min_idle_ms=lease_ms * 2)
+            if not entries:
+                # Awaiting a store double that returns immediately does not yield
+                # to the event loop (test starvation); a real XREAD blocks
+                # server-side, so this is a no-op for production semantics.
+                await asyncio.sleep(0)
             for entry_id, fields in entries:
                 task = asyncio.create_task(
                     process_delivery(
