@@ -16,7 +16,7 @@
  *   - 首屏 JS           <= 350 KiB (358400 B)
  *   - 首屏 JS + CSS     <= 400 KiB (409600 B)
  */
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
@@ -53,13 +53,17 @@ const gzipCache = new Map()
 function measure(relFile) {
   if (gzipCache.has(relFile)) return gzipCache.get(relFile)
   const abs = join(DIST, relFile)
-  if (!existsSync(abs)) {
+  let buf
+  try {
+    buf = readFileSync(abs)
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err
     const miss = { raw: 0, gzip: 0, missing: true }
     gzipCache.set(relFile, miss)
     return miss
   }
-  const raw = statSync(abs).size
-  const gzip = gzipSync(readFileSync(abs), { level: 9 }).length
+  const raw = buf.length
+  const gzip = gzipSync(buf, { level: 9 }).length
   const result = { raw, gzip, missing: false }
   gzipCache.set(relFile, result)
   return result
