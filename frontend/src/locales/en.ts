@@ -858,7 +858,20 @@ export default {
       loadFailed: 'Failed to load graph data, please try again later',
       zoomIn: 'Zoom in',
       zoomOut: 'Zoom out',
-      fitView: 'Reset view'
+      fitView: 'Reset view',
+      path: {
+        title: 'Retrieval path & evidence',
+        subtitle: 'Query entities linked through 1–2 hops to real chunk evidence (document ACL applied)',
+        enabled: 'Graph retrieval enabled',
+        disabled: 'Graph retrieval disabled (explain only)',
+        queryEntities: 'Query entities',
+        noEntities: 'No graph entity matched',
+        hops: 'Hops',
+        visited: 'Visited entities',
+        evidence: 'Evidence',
+        noEvidence: 'No evidence chunk matched',
+        truncated: 'Results truncated'
+      }
     },
     docStatus: {
       pending: 'Pending',

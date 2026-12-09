@@ -378,10 +378,41 @@ export interface GraphEdge {
   relation: string
 }
 
+export interface GraphRetrievalEvidence {
+  entity: string
+  chunk_id: string
+  document_id: string
+  filename: string
+  chunk_index: number
+  quote: string
+  confidence: number
+  hops: number
+  path: string[]
+  relations: string[]
+}
+
+export interface GraphRetrievalSeed {
+  entity_id: number
+  name: string
+  type: string
+  mentions: number
+}
+
+export interface GraphRetrievalPath {
+  enabled: boolean
+  query_entities: string[]
+  seeds: GraphRetrievalSeed[]
+  max_hops: number
+  visited_entities: number
+  evidence: GraphRetrievalEvidence[]
+  truncated: boolean
+}
+
 export interface GraphData {
   nodes: GraphNode[]
   edges: GraphEdge[]
   analytics: Record<string, unknown>
+  retrieval_path?: GraphRetrievalPath
 }
 
 export const getKnowledgeGraph = async (query?: string, maxNodes?: number): Promise<AxiosResponse<{ data: GraphData }>> => {

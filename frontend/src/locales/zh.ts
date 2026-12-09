@@ -865,7 +865,20 @@ export default {
       loadFailed: '图谱数据加载失败，请稍后重试',
       zoomIn: '放大',
       zoomOut: '缩小',
-      fitView: '复位视图'
+      fitView: '复位视图',
+      path: {
+        title: '检索路径与证据',
+        subtitle: '查询实体经 1–2 跳关系命中真实 chunk 的证据（已按文档权限过滤）',
+        enabled: '图谱检索已启用',
+        disabled: '图谱检索未启用（仅解释）',
+        queryEntities: '查询实体',
+        noEntities: '未匹配到图谱实体',
+        hops: '跳数',
+        visited: '访问实体',
+        evidence: '证据片段',
+        noEvidence: '未命中证据 chunk',
+        truncated: '结果已截断'
+      }
     },
     // G波：文档状态词条化（docDisplay.ts 芯片标签；双词 completed/indexed 同映射 indexed）
     docStatus: {
