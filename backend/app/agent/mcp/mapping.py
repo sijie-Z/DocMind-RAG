@@ -26,18 +26,26 @@ from app.agent.registry import ToolResult
 
 # 单个工具结果渲染上限（防止超大文本块把上下文打爆；与 _smart_truncate 顶部留余量）
 _MAX_TEXT_CHARS = 100_000
+# 单次结果的 content 块数上限（防止恶意/异常 server 返回海量小块拖垮渲染）。
+_MAX_CONTENT_BLOCKS = 200
 
 
 def _clip(text: str) -> str:
-    if len(text) <= _MAX_TEXT_CHARS:
+    try:
+        from app.core.config import settings
+
+        limit = max(1, int(getattr(settings, "MCP_MAX_RESULT_CHARS", _MAX_TEXT_CHARS)))
+    except Exception:  # pragma: no cover - 配置不可用时保持常量兜底
+        limit = _MAX_TEXT_CHARS
+    if len(text) <= limit:
         return text
-    return text[:_MAX_TEXT_CHARS] + f"\n…[截断，共 {len(text)} 字符]"
+    return text[:limit] + f"\n…[截断，共 {len(text)} 字符]"
 
 
 def render_content_blocks(blocks: list[dict[str, Any]]) -> list[str]:
-    """把归一化 content 块渲染为可读文本片段（每个块一条）。"""
+    """把归一化 content 块渲染为可读文本片段（每个块一条；块数有界）。"""
     parts: list[str] = []
-    for block in blocks:
+    for block in (blocks or [])[:_MAX_CONTENT_BLOCKS]:
         btype = str(block.get("type") or "")
         if btype == "text":
             parts.append(str(block.get("text") or ""))
