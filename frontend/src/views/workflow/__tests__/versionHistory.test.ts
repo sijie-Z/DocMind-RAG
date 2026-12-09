@@ -10,7 +10,11 @@ import naive from 'naive-ui'
 import { createI18n } from 'vue-i18n'
 import VersionHistoryModal from '../components/VersionHistoryModal.vue'
 import VersionDiffModal from '../components/VersionDiffModal.vue'
-import type { WorkflowVersionDiff, WorkflowVersionSummary } from '@/api/workflow'
+import type {
+  WorkflowDiffNode,
+  WorkflowVersionDiff,
+  WorkflowVersionSummary,
+} from '@/api/workflow'
 
 const i18n = createI18n({
   legacy: false,
@@ -69,7 +73,15 @@ const DIFF: WorkflowVersionDiff = {
   nodes: {
     added: [{ id: 'n9', type: 'transform' }],
     removed: [{ id: 'n3', type: 'output' }],
-    modified: [{ id: 'in1', fields: ['data'], data_keys: ['label'] }],
+    modified: [
+      {
+        id: 'in1',
+        fields: ['data'],
+        data_keys: ['label'],
+        // 服务端契约不返回 data；这里故意注入原文，断言组件绝不渲染它。
+        data: { label: '旧文本', secret: 'SENSITIVE' },
+      } as WorkflowDiffNode,
+    ],
   },
   edges: {
     added: [],
@@ -149,7 +161,8 @@ describe('VersionDiffModal', () => {
     expect(text).toContain('in1')
     expect(text).toContain('e1')
     expect(text).toContain('target')
-    expect(text).not.toContain('"label": "旧文本"')
+    expect(text).not.toContain('旧文本')
+    expect(text).not.toContain('SENSITIVE')
   })
 
   it('空 diff / 错误态', () => {
