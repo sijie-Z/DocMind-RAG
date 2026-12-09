@@ -131,11 +131,11 @@ async def viewer_acl_fingerprint(
 ) -> str:
     """计算 viewer 维度的 ACL 指纹（供 viewer-scoped 检索缓存键）。
 
-    单次查询读取：账号角色/超管标记 + 该 viewer 的 document_acl 授权摘要
-    （数量 + 最近授权时间）。可见知识库/文档集合的组织级变化由
-    ``acl_generation``（文档/授权/知识库变更时 bump）覆盖；这里再捕获角色变化
-    与绕过 API 的直接授权行变更。返回值是不可逆摘要，调用方只把它放进缓存键
-    的哈希载荷。
+    单次查询读取：账号角色/超管标记 + 该 viewer 的完整 document_acl 授权集合
+    （对排序后的 ``(document_id, created_at)`` 行做摘要，能捕获同数量/同时间戳
+    的授权替换）。可见知识库/文档集合的组织级变化由 ``acl_generation``（文档/
+    授权/知识库变更时 bump）覆盖；这里再捕获角色变化与绕过 API 的直接授权行变更。
+    返回值是不可逆摘要，调用方只把它放进缓存键的哈希载荷。
     """
     from app.core.config import settings
     from app.models.document import DocumentAcl
