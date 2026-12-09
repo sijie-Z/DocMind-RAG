@@ -1385,15 +1385,23 @@ async def decide_agent_task_approval(
         db, effective_org_id, user=current_user, request=request
     )
     queue_mode = runtime_mode() == "queue"
-    if queue_mode and await runtime_store.lease_exists(task_id):
-        # The pause path releases the worker lease before the decision is
-        # visible; a still-held lease means the worker is between mark_waiting
-        # and its final release.  Re-enqueueing now would be swallowed as
-        # lease-busy — reject with the existing 409 semantics instead.
-        raise checkpoint.TaskBusyError(
-            "任务仍由 Agent Runtime worker 持有租约，请稍后重试",
-            detail={"task_id": task_id, "state": "running"},
+    if queue_mode:
+        # Ownership/org check BEFORE the lease probe: a non-owner must get 404
+        # and must not be able to use 409-vs-404 as a task-existence oracle.
+        await checkpoint.load_task(
+            task_id=task_id,
+            user_id=current_user.id,
+            organization_id=effective_org_id,
         )
+        if await runtime_store.lease_exists(task_id):
+            # The pause path releases the worker lease before the decision is
+            # visible; a still-held lease means the worker is between
+            # mark_waiting and its final release.  Re-enqueueing now would be
+            # swallowed as lease-busy — reject with the existing 409 semantics.
+            raise checkpoint.TaskBusyError(
+                "任务仍由 Agent Runtime worker 持有租约，请稍后重试",
+                detail={"task_id": task_id, "state": "running"},
+            )
     task, payload, decision_record = await checkpoint.apply_approval_decision(
         task_id=task_id,
         user_id=current_user.id,
@@ -1658,11 +1666,17 @@ async def decide_agent_task_plan_approval(
         db, effective_org_id, user=current_user, request=request
     )
     queue_mode = runtime_mode() == "queue"
-    if queue_mode and await runtime_store.lease_exists(task_id):
-        raise checkpoint.TaskBusyError(
-            "任务仍由 Agent Runtime worker 持有租约，请稍后重试",
-            detail={"task_id": task_id, "state": "running"},
+    if queue_mode:
+        await checkpoint.load_task(
+            task_id=task_id,
+            user_id=current_user.id,
+            organization_id=effective_org_id,
         )
+        if await runtime_store.lease_exists(task_id):
+            raise checkpoint.TaskBusyError(
+                "任务仍由 Agent Runtime worker 持有租约，请稍后重试",
+                detail={"task_id": task_id, "state": "running"},
+            )
     task, payload, record = await checkpoint.apply_plan_approval_decision(
         task_id=task_id,
         user_id=current_user.id,

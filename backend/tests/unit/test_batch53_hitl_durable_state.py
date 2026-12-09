@@ -12,8 +12,11 @@ Contracts under test:
 - cross-organization access is 404.
 """
 
+import asyncio
+from unittest.mock import AsyncMock
+
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401 — register all tables for create_all
 from app.agent import approval, checkpoint
@@ -160,6 +163,71 @@ async def test_approval_decision_duplicate_is_409_and_single_ledger(db_factory, 
     fresh = await _get_task(db_factory, task_id)
     assert fresh.status == TaskStatus.RUNNING
     assert fresh.retry_count == 1
+
+
+async def test_approval_cas_is_last_line_with_bypassed_lock(db_factory, fake_redis, monkeypatch):
+    """m2 guard: two overlapping decisions must not both win.
+
+    The Redis resume lock is bypassed (degraded store) and the interleaving is
+    deterministic: both decisions read WAITING_APPROVAL, decision B commits
+    RUNNING, then decision A executes its CAS.  With the real code, A's
+    ``WHERE status=WAITING_APPROVAL`` matches zero rows and raises 409.  If the
+    CAS loses that predicate, A also succeeds -> double approval / double
+    execution, so this test goes RED.
+    """
+    task_id = await _seed_waiting_approval(db_factory)
+
+    # Degraded coordination store: the Redis fast-path lock never serializes.
+    monkeypatch.setattr(checkpoint, "claim_task", AsyncMock(return_value=True))
+
+    a_reached_cas = asyncio.Event()
+    release_a = asyncio.Event()
+    first_update = {"seen": False}
+    original_execute = AsyncSession.execute
+
+    async def coordinated_execute(self, statement, *args, **kwargs):
+        is_update = bool(getattr(statement, "is_update", False))
+        if is_update and not first_update["seen"]:
+            first_update["seen"] = True
+            # A has read WAITING + the pending snapshot and is about to CAS.
+            # Release SQLite's read transaction (no writes yet) so B can commit
+            # first; this emulates READ COMMITTED without a DB deadlock.
+            await self.rollback()
+            a_reached_cas.set()
+            await asyncio.wait_for(release_a.wait(), timeout=10)
+        return await original_execute(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "execute", coordinated_execute)
+
+    first = asyncio.create_task(
+        checkpoint.apply_approval_decision(
+            task_id=task_id, user_id=7, organization_id=1, decision="approve"
+        )
+    )
+    await asyncio.wait_for(a_reached_cas.wait(), timeout=10)
+    second = asyncio.create_task(
+        checkpoint.apply_approval_decision(
+            task_id=task_id,
+            user_id=7,
+            organization_id=1,
+            decision="deny",
+            note="second decision wins",
+        )
+    )
+    second_task, second_envelope, second_record = await asyncio.wait_for(second, timeout=10)
+    release_a.set()
+    with pytest.raises(checkpoint.TaskNotWaitingApprovalError):
+        await asyncio.wait_for(first, timeout=10)
+
+    # Exactly one decision was committed; the late CAS lost without overwriting.
+    fresh = await _get_task(db_factory, task_id)
+    assert fresh.status == TaskStatus.RUNNING
+    assert fresh.retry_count == 1, "the losing decision must not bump retry_count"
+    assert second_record["decision"] == "deny"
+    ledger = second_envelope["run"]["approval_decisions"]
+    assert len(ledger) == 1 and ledger[0]["decision"] == "deny"
+    assert await _pending_approval(task_id) is None
+    assert second_task.status == TaskStatus.RUNNING
 
 
 async def test_approval_decision_rejects_stale_action_fingerprint(db_factory, fake_redis):

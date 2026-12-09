@@ -59,6 +59,13 @@ def _no_external_io(monkeypatch):
     monkeypatch.setattr(agent_api.organization_settings_service, "ensure_monthly_quota", _quota)
     monkeypatch.setattr(agent_api, "resolve_for_user", _resolve)
     monkeypatch.setattr(agent_api.runtime_store, "lease_exists", AsyncMock(return_value=False))
+    # Queue-mode approval/plan endpoints perform the ownership check before the
+    # lease probe; default it to a WAITING task and override per test.
+    monkeypatch.setattr(
+        agent_api.checkpoint,
+        "load_task",
+        AsyncMock(return_value=_task(TaskStatus.WAITING_APPROVAL)),
+    )
     monkeypatch.setattr(settings, "AGENT_RUNTIME_MODE", "queue")
     return agent_api
 
@@ -173,6 +180,27 @@ def test_queue_approval_409_while_worker_lease_is_held(client, auth, monkeypatch
 
     assert response.status_code == 409
     assert response.json()["error_code"] == "TASK_BUSY"
+    decision.assert_not_awaited()
+
+
+def test_queue_approval_checks_ownership_before_the_lease_probe(client, auth, monkeypatch):
+    """Non-owner must get 404 without revealing worker-lease state (409 oracle)."""
+    import app.api.v1.endpoints.agent as agent_api
+
+    monkeypatch.setattr(
+        agent_api.checkpoint,
+        "load_task",
+        AsyncMock(side_effect=agent_api.checkpoint.TaskNotFoundError("not yours")),
+    )
+    lease = AsyncMock(return_value=True)
+    monkeypatch.setattr(agent_api.runtime_store, "lease_exists", lease)
+    decision = AsyncMock()
+    monkeypatch.setattr(agent_api.checkpoint, "apply_approval_decision", decision)
+
+    response = client.post(f"/api/v1/agent/tasks/{TASK_ID}/approval", json={"decision": "approve"})
+
+    assert response.status_code == 404
+    lease.assert_not_awaited()
     decision.assert_not_awaited()
 
 

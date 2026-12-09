@@ -101,6 +101,9 @@ class AgentEvent:
     tool_name: str = ""
     tool_args: dict[str, Any] = field(default_factory=dict)
     tool_call_id: str = ""
+    # HITL 动作绑定（批次五十三）：approval_required 携带待审批 args 指纹，
+    # 前端原样回传为 approval_id；与当前 pending 不匹配 → 409 TASK_APPROVAL_STALE。
+    args_hash: str = ""
     tool_duration_ms: float = 0.0
     # issue #206：代码执行类工具实际使用的沙箱（"ast" / "docker"）。
     # 空串 = 该工具不涉及沙箱（事件瘦身：非空才序列化）。
@@ -197,6 +200,8 @@ class AgentEvent:
             d["tool_args"] = self.tool_args
         if self.tool_call_id:
             d["tool_call_id"] = self.tool_call_id
+        if self.args_hash:
+            d["args_hash"] = self.args_hash
         if self.tool_duration_ms:
             d["tool_duration_ms"] = round(self.tool_duration_ms, 1)
         # issue #206：resolved sandbox 随 tool_result/tool_error 暴露（非空才带）
