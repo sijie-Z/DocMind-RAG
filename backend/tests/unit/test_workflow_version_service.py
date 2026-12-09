@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from app.services.workflow_version_service import (
     MAX_DIFF_DATA_KEYS,
     MAX_DIFF_ITEMS,
+    create_version,
     diff_flow_data,
     snapshot_matches,
 )
@@ -87,6 +90,43 @@ def test_diff_data_keys_bounded():
     assert diff["truncated"] is True
 
 
+def test_diff_absolute_bounds_are_small():
+    # 不依赖实现常量自证：绝对值上限是响应大小承诺的一部分。
+    assert MAX_DIFF_ITEMS <= 100
+    assert MAX_DIFF_DATA_KEYS <= 50
+
+
+def test_diff_fields_bounded_for_wide_nodes_and_edges():
+    before = {"nodes": [_node("a")], "edges": [_edge("e1", "a", "a")]}
+    after_node = _node("a")
+    after_node.update({f"extra{index}": index for index in range(MAX_DIFF_DATA_KEYS + 10)})
+    after_edge = _edge("e1", "a", "a")
+    after_edge.update({f"extra{index}": index for index in range(MAX_DIFF_DATA_KEYS + 10)})
+    after = {"nodes": [after_node], "edges": [after_edge]}
+
+    diff = diff_flow_data(before, after)
+
+    assert len(diff["nodes"]["modified"][0]["fields"]) == MAX_DIFF_DATA_KEYS
+    assert len(diff["edges"]["modified"][0]["fields"]) == MAX_DIFF_DATA_KEYS
+    assert diff["truncated"] is True
+
+
+def test_diff_modified_summary_reports_true_count_beyond_preview_limit():
+    before = {"nodes": [_node(f"n{index}") for index in range(MAX_DIFF_ITEMS + 30)], "edges": []}
+    after_nodes = []
+    for index in range(MAX_DIFF_ITEMS + 30):
+        node = _node(f"n{index}")
+        node["data"]["label"] = "changed"
+        after_nodes.append(node)
+    after = {"nodes": after_nodes, "edges": []}
+
+    diff = diff_flow_data(before, after)
+
+    assert diff["summary"]["nodes_modified"] == MAX_DIFF_ITEMS + 30
+    assert len(diff["nodes"]["modified"]) == MAX_DIFF_ITEMS, "预览列表仍须有界"
+    assert diff["truncated"] is True
+
+
 def test_diff_handles_missing_or_malformed_flow_data():
     empty = diff_flow_data(None, {"nodes": "not-a-list", "edges": None})
     assert empty["summary"]["nodes_added"] == 0
@@ -122,3 +162,47 @@ def test_snapshot_matches_is_canonical_and_handles_missing_current():
         flow_data=version.flow_data,
     )
     assert not snapshot_matches(None, name="wf", description=None, flow_data={})
+
+
+class _FakeResult:
+    def scalar(self):
+        return 0
+
+
+class _FakeDB:
+    """只满足 create_version 需要的 execute/add/flush。"""
+
+    def __init__(self) -> None:
+        self.added: list = []
+
+    async def execute(self, _stmt):
+        return _FakeResult()
+
+    def add(self, obj) -> None:
+        self.added.append(obj)
+
+    async def flush(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_create_version_deepcopies_flow_snapshot():
+    flow = {"nodes": [_node("a")], "edges": [_edge("e1", "a", "a")]}
+    workflow = SimpleNamespace(id=1, organization_id=2)
+
+    version = await create_version(
+        _FakeDB(),
+        workflow,
+        flow_data=flow,
+        name="wf",
+        description=None,
+        actor_id=7,
+    )
+    # 调用方后续原地修改草稿不得污染不可变快照（JSON 列写入前也必须稳定）。
+    flow["nodes"].append(_node("b"))
+    flow["edges"].clear()
+
+    assert len(version.flow_data["nodes"]) == 1
+    assert len(version.flow_data["edges"]) == 1
+    assert version.version_number == 1
+    assert version.organization_id == 2

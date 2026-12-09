@@ -75,21 +75,23 @@ def _diff_nodes(
         old_node, new_node = before[node_id], after[node_id]
         if _canonical(old_node) == _canonical(new_node):
             continue
+        fields, fields_truncated = _bounded(_changed_keys(old_node, new_node), MAX_DIFF_DATA_KEYS)
         data_keys = _changed_keys(
             old_node.get("data") if isinstance(old_node.get("data"), dict) else {},
             new_node.get("data") if isinstance(new_node.get("data"), dict) else {},
         )
         data_keys_bounded, data_truncated = _bounded(data_keys, MAX_DIFF_DATA_KEYS)
-        truncated = truncated or data_truncated
+        truncated = truncated or fields_truncated or data_truncated
         modified.append(
             {
                 "id": node_id,
                 "type": new_node.get("type") or old_node.get("type"),
-                "fields": _changed_keys(old_node, new_node),
+                "fields": fields,
                 "data_keys": data_keys_bounded,
             }
         )
 
+    modified_count = len(modified)
     added = [{"id": node_id, "type": after[node_id].get("type")} for node_id in added_ids]
     removed = [{"id": node_id, "type": before[node_id].get("type")} for node_id in removed_ids]
     added, added_truncated = _bounded(added, MAX_DIFF_ITEMS)
@@ -102,7 +104,7 @@ def _diff_nodes(
         "counts": {
             "added": len(added_ids),
             "removed": len(removed_ids),
-            "modified": len(modified),
+            "modified": modified_count,
         },
     }, truncated or added_truncated or removed_truncated or modified_truncated
 
@@ -113,15 +115,19 @@ def _diff_edges(
     added_ids = sorted(set(after) - set(before))
     removed_ids = sorted(set(before) - set(after))
     modified: list[dict[str, Any]] = []
+    truncated = False
     for edge_id in sorted(set(before) & set(after)):
         old_edge, new_edge = before[edge_id], after[edge_id]
         if _canonical(old_edge) == _canonical(new_edge):
             continue
-        modified.append({"id": edge_id, "fields": _changed_keys(old_edge, new_edge)})
+        fields, fields_truncated = _bounded(_changed_keys(old_edge, new_edge), MAX_DIFF_DATA_KEYS)
+        truncated = truncated or fields_truncated
+        modified.append({"id": edge_id, "fields": fields})
 
     def brief(edge: dict[str, Any]) -> dict[str, Any]:
         return {"id": edge.get("id"), "source": edge.get("source"), "target": edge.get("target")}
 
+    modified_count = len(modified)
     added = [brief(after[edge_id]) for edge_id in added_ids]
     removed = [brief(before[edge_id]) for edge_id in removed_ids]
     added, added_truncated = _bounded(added, MAX_DIFF_ITEMS)
@@ -134,9 +140,9 @@ def _diff_edges(
         "counts": {
             "added": len(added_ids),
             "removed": len(removed_ids),
-            "modified": len(modified),
+            "modified": modified_count,
         },
-    }, added_truncated or removed_truncated or modified_truncated
+    }, truncated or added_truncated or removed_truncated or modified_truncated
 
 
 def diff_flow_data(from_flow: Any, to_flow: Any) -> dict[str, Any]:
