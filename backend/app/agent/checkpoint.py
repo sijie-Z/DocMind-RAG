@@ -1451,7 +1451,9 @@ async def apply_approval_decision(
                     )
 
                 # 会话对象与 CAS 结果对齐（update 使用了 synchronize_session=False）。
-                task.status = TaskStatus.RUNNING
+                # 仍走状态机：对象当前态是 CAS 前读到的 WAITING_APPROVAL，
+                # RUNNING 是合法边；仅内存同步，不再触发第二次 UPDATE。
+                task.transition(TaskStatus.RUNNING)
                 task.context_snapshot = envelope
                 if not queue_resume:
                     task.retry_count = int(task.retry_count or 0) + 1
@@ -1800,7 +1802,7 @@ async def apply_plan_approval_decision(
                 result = await _cas(values)
                 if result.rowcount != 1:
                     await _conflict()
-                task.status = TaskStatus.RUNNING
+                task.transition(TaskStatus.RUNNING)
                 task.context_snapshot = envelope
                 if not queue_resume:
                     task.retry_count = int(task.retry_count or 0) + 1
@@ -1839,7 +1841,7 @@ async def apply_plan_approval_decision(
                 )
                 if result.rowcount != 1:
                     await _conflict()
-                task.status = TaskStatus.REJECTED
+                task.transition(TaskStatus.REJECTED)
                 task.context_snapshot = envelope
                 task.last_error = error_text
                 task.last_error_type = "plan_rejected"
@@ -1876,7 +1878,7 @@ async def apply_plan_approval_decision(
             result = await _cas(values)
             if result.rowcount != 1:
                 await _conflict()
-            task.status = TaskStatus.RUNNING
+            task.transition(TaskStatus.RUNNING)
             task.context_snapshot = envelope
             if not queue_resume:
                 task.retry_count = int(task.retry_count or 0) + 1
@@ -2043,7 +2045,9 @@ async def prepare_queue_resume(
                     "任务状态已被另一个请求改变，请刷新后重试",
                     detail={"task_id": task_id, "state": fresh.status.value},
                 )
-        task.status = TaskStatus.RUNNING
+        # In-memory sync only (CAS already committed); keep the state-machine
+        # validation instead of a bare status assignment.
+        task.transition(TaskStatus.RUNNING)
     # Mirror begin_resume: close the interrupted attempt's tool ledger before
     # the resumed loop registers new calls.  Idempotent / best-effort.
     try:
