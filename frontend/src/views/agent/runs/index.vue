@@ -452,7 +452,7 @@ function normalizeTrace(
   if (!payload || typeof payload !== 'object') return null
   const usage = (payload.usage ?? {}) as Partial<AgentRunUsage>
   return {
-    run: payload.run ?? fallbackRun,
+    run: { ...fallbackRun, ...(payload.run ?? {}) },
     timeline: payload.timeline ?? null,
     has_replay: Boolean(payload.has_replay),
     usage: {
