@@ -152,7 +152,7 @@ async def test_mutation_double_run_is_detected(env, monkeypatch):
     await store.mark_queue_owned(task_id)
     await store.store_run_config(task_id, CFG)
 
-    async def always_fresh_claim(task_id, *, max_attempts):
+    async def always_fresh_claim(task_id, *, max_attempts, clean_resume=False):
         return runtime_claim.ClaimOutcome(claimed=True, resume=False)
 
     monkeypatch.setattr(runtime_claim, "claim_for_execution", always_fresh_claim)
@@ -205,10 +205,10 @@ async def test_mutation_dropped_event_is_detected(env, monkeypatch):
 
     original = store.publish_event
 
-    async def drop_chunks(task_id, event_type, data, *, terminal=False):
+    async def drop_chunks(task_id, event_type, data, *, terminal=False, pause=False):
         if event_type == "chunk" and not terminal:
             return "dropped"
-        return await original(task_id, event_type, data, terminal=terminal)
+        return await original(task_id, event_type, data, terminal=terminal, pause=pause)
 
     task2 = await _prepare_owned(factory)
     monkeypatch.setattr(store, "publish_event", drop_chunks)

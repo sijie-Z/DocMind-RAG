@@ -2,10 +2,13 @@
 
 Ownership (batch 48 review B-1): **only queue-created runs are reconcilable**.
 A run is queue-owned iff its explicit Redis marker ``agent:run:{id}:owner`` and
-its run config both exist.  Inline chat runs, HITL pauses, manual resume,
-scheduler and fork rows have no marker and are never re-enqueued.  Rows whose
-checkpoint resume lock (``agent:task:lock:{id}``) is held are skipped too — an
-inline owner is active.  Rows with a ready final snapshot are not requeued.
+its run config both exist.  Inline chat runs, manual resume, scheduler and fork
+rows have no marker and are never re-enqueued.  HITL pauses (WAITING_*) are
+queue-owned and keep their marker/config (batch 53), but are **not** in the
+reconcile scopes: their continuation is re-armed by the approval/plan-approval
+endpoint, which CASes the decision first.  Rows whose checkpoint resume lock
+(``agent:task:lock:{id}``) is held are skipped too — an inline owner is active.
+Rows with a ready final snapshot are not requeued.
 
 Starvation (review B-2): the sweep uses **id-keyed pagination** over bounded
 scopes instead of ``ORDER BY created_at LIMIT batch``:
@@ -25,6 +28,9 @@ Recovery sources (no double execution):
   ``claim_kind=resume`` (claim moves RUNNING→FAILED→RUNNING, then checkpoint
   resume continues).  A ready final snapshot is converged to COMPLETED (with a
   terminal event + notification) instead of leaving the row RUNNING forever.
+  A RUNNING row with config but no owner marker is the batch-53 decision/arm
+  crash window: config is treated as queue-creation evidence and ownership is
+  re-established before requeueing.
 - ``FAILED(runtime_lease_expired)`` — crash between the claim's two CAS steps.
 - Ownership expiry sweep — old PENDING/RUNNING rows whose config **and** owner
   TTL expired are failed with ``runtime_ownership_expired`` (bounded, id-keyed,
@@ -47,6 +53,7 @@ from app.agent.runtime import claim as runtime_claim
 from app.agent.runtime import store
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
+from app.core.prometheus import AGENT_RECONCILE_TOTAL
 from app.models.agent_task import AgentTask, TaskStatus
 
 logger = logging.getLogger(__name__)
@@ -255,6 +262,17 @@ async def _requeue_owned_row(
         return
 
     if status == TaskStatus.RUNNING:
+        if not owned and config_present:
+            # Batch 53 crash window: a queue-mode approval/resume writes the
+            # reconstructed config before the ownership marker / queue entry.
+            # Config is queue-creation evidence for RUNNING rows too (inline
+            # runs never persist one), so recover ownership and requeue.
+            try:
+                await store.mark_queue_owned(task_id)
+            except store.RuntimeUnavailable:
+                raise
+            owned = True
+            counters["recovered_ownership"] += 1
         if not owned:
             counters["skipped_unowned"] += 1
             return
@@ -384,6 +402,12 @@ async def reconcile_orphans(
         )
     ):
         logger.info("Agent Runtime 对账: %s", counters)
+    try:
+        for action, count in counters.items():
+            if action != "skipped" and count:
+                AGENT_RECONCILE_TOTAL.labels(action=action).inc(count)
+    except Exception:  # noqa: BLE001 - observability must not break reconciliation
+        pass
     return counters
 
 

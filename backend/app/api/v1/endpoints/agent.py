@@ -50,6 +50,7 @@ from app.agent.registry import tool_registry
 from app.agent.replay.engine import ReplayEngine
 from app.agent.runtime import claim as runtime_claim
 from app.agent.runtime import follower as runtime_follower
+from app.agent.runtime import queue_resume as runtime_queue_resume
 from app.agent.runtime import runtime_mode
 from app.agent.runtime import store as runtime_store
 from app.agent.service import agent_service, notify_task_terminal
@@ -487,6 +488,157 @@ async def _queue_chat_response(
             request_id = resolve_request_id(request)
             logger.error(
                 "Queued agent stream error (request_id=%s org=%s user=%s task=%s): %s",
+                log_safe(request_id),
+                effective_org_id,
+                current_user.id,
+                log_safe(task_id),
+                log_safe(e),
+                exc_info=True,
+            )
+            yield format_sse(
+                "error",
+                {
+                    "type": "error",
+                    "content": public_exception_message(
+                        e, request_id, generic="Agent 执行出错，请稍后重试"
+                    ),
+                },
+            )
+            return
+
+    return _sse_response(event_stream())
+
+
+async def _safe_last_run_event_id(task_id: str) -> str | None:
+    """Pause-boundary cursor for a queue continuation (None if unavailable)."""
+    try:
+        return await runtime_store.last_event_id(task_id)
+    except runtime_store.RuntimeUnavailable as exc:
+        logger.warning("读取续跑游标失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+        return None
+
+
+def _queue_continuation_response(
+    *,
+    task_id: str,
+    query: str,
+    session_id: str | None,
+    run_started_at: datetime,
+    request: Request,
+    current_user: User,
+    effective_org_id: int | None,
+    last_event_id: str | None,
+    lead_message: str = "审批已受理，任务已重新入队…",
+):
+    """SSE response for a queue-mode continuation (batch 53).
+
+    The request never executes the resumed agent inline: the decision endpoint
+    has already CAS-transitioned the run, and this stream only follows the
+    worker-published per-run event stream until its next terminal frame.
+    ``last_event_id`` is the pause-boundary entry id read **before** enqueueing,
+    so the replay starts exactly at the new episode.
+    """
+
+    async def event_stream():
+        answers = FinalAnswerAccumulator()
+        last_event_type = ""
+        assistant_message_id = None
+        save_error: str | None = None
+        yield format_sse(
+            "thinking",
+            {
+                "type": "thinking",
+                "content": lead_message,
+                "thinking_type": "reasoning",
+                "task_id": task_id,
+                "timestamp": time.time(),
+            },
+        )
+
+        async def _probe_task_state() -> str | None:
+            return await runtime_claim.read_task_state(task_id)
+
+        try:
+            async for frame in runtime_follower.follow_run_events(
+                task_id,
+                last_event_id=last_event_id,
+                terminal_probe=_probe_task_state,
+            ):
+                if frame.heartbeat:
+                    yield runtime_follower.encode_frame(frame)
+                    continue
+                data = frame.data
+                view = SimpleNamespace(
+                    type=str(data.get("type") or frame.event or ""),
+                    content=str(data.get("content") or ""),
+                    task_id=str(data.get("task_id") or task_id),
+                    task_state=str(data.get("task_state") or ""),
+                    final_answer=str(data.get("final_answer") or ""),
+                )
+                answers.add(view)
+                last_event_type = view.type
+                if not frame.terminal:
+                    yield format_sse(frame.event, data, frame.id)
+                    continue
+
+                terminal_payload = dict(data)
+                terminal_payload.setdefault("task_id", task_id)
+                done_request_id = resolve_request_id(request)
+                if done_request_id:
+                    terminal_payload["request_id"] = done_request_id
+                if session_id and _final_save_allowed(last_event_type, answers):
+                    try:
+                        assistant_message_id = await _save_session_interaction(
+                            session_id,
+                            current_user.id,
+                            query,
+                            effective_org_id,
+                            answers.answer,
+                            bypass_org=bool(getattr(current_user, "is_superuser", False)),
+                            agent_task_id=task_id,
+                            create_if_missing=True,
+                            replace_existing_assistant=True,
+                            run_started_at=run_started_at,
+                        )
+                        if answers.answer and assistant_message_id is None:
+                            save_error = "session_save_rejected"
+                    except Exception as save_exc:
+                        save_error = log_safe(save_exc)
+                        logger.error(
+                            "Failed to persist queue-continuation interaction "
+                            "(session=%s user=%s): %s",
+                            session_id,
+                            current_user.id,
+                            save_error,
+                            exc_info=True,
+                        )
+                if session_id:
+                    terminal_payload["saved"] = save_error is None and _final_save_allowed(
+                        last_event_type, answers
+                    )
+                if assistant_message_id:
+                    terminal_payload["message_id"] = assistant_message_id
+                if (
+                    answers.terminal_answer
+                    and answers.task_state != "failed"
+                    and last_event_type
+                    not in ("approval_required", "plan_approval_required", "run_cancelled", "error")
+                ):
+                    terminal_payload["final_answer"] = answers.terminal_answer
+                if save_error is not None:
+                    yield format_sse(
+                        "warning",
+                        {
+                            "type": "warning",
+                            "content": "回答已生成，但会话记录保存失败，刷新后本轮对话可能不可见",
+                        },
+                    )
+                yield format_sse(frame.event, terminal_payload, frame.id)
+                return
+        except Exception as e:  # noqa: BLE001 - same safe fallback as /chat
+            request_id = resolve_request_id(request)
+            logger.error(
+                "Queued continuation stream error (request_id=%s org=%s user=%s task=%s): %s",
                 log_safe(request_id),
                 effective_org_id,
                 current_user.id,
@@ -982,7 +1134,8 @@ async def resume_agent_task(
     # 批次四十八：queue 模式下 RUNNING + 活跃 runtime 租约 = worker 正在执行；
     # 此时走 inline resume 会与 worker 双跑。409 拒绝（租约过期/暂停态无租约时
     # 照常放行——审批恢复的目标任务在暂停时已释放 worker 租约）。
-    if runtime_mode() == "queue":
+    queue_mode = runtime_mode() == "queue"
+    if queue_mode:
         gate_task = await checkpoint.load_task(
             task_id=task_id,
             user_id=current_user.id,
@@ -993,11 +1146,52 @@ async def resume_agent_task(
                 "任务正由 Agent Runtime worker 执行，请稍后重试或先取消",
                 detail={"task_id": task_id, "state": "running"},
             )
-    task, payload = await agent_service.prepare_resume(
-        task_id,
-        user_id=current_user.id,
-        organization_id=effective_org_id,
-    )
+        task, payload = await checkpoint.prepare_queue_resume(
+            task_id=task_id,
+            user_id=current_user.id,
+            organization_id=effective_org_id,
+        )
+        if not checkpoint.is_ready_final_snapshot(payload):
+            # Batch 53: queue-mode resume re-arms ownership/config and enqueues a
+            # manual_resume continuation; the worker executes it (never inline).
+            cursor = await _safe_last_run_event_id(task_id)
+            try:
+                await runtime_queue_resume.arm_continuation(
+                    task,
+                    payload,
+                    claim_kind="manual_resume",
+                    request_id=resolve_request_id(request),
+                )
+            except runtime_store.RuntimeConfigError as exc:
+                logger.error(
+                    "恢复续跑配置重建失败（task=%s）: %s", log_safe(task_id), log_safe(exc)
+                )
+                raise UnprocessableEntityError("任务状态已更新，但续跑配置重建失败；请重试恢复")
+            except runtime_store.RuntimeUnavailable as exc:
+                logger.error("恢复续跑入队失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+                raise ServiceUnavailableError(
+                    "任务状态已更新，但重新入队失败；协调存储恢复后可经对账继续，或稍后重试恢复"
+                )
+            return _queue_continuation_response(
+                task_id=task_id,
+                query=task.query,
+                session_id=(payload or {}).get("session_id") or getattr(task, "session_id", None),
+                run_started_at=task.created_at,
+                request=request,
+                current_user=current_user,
+                effective_org_id=effective_org_id,
+                last_event_id=cursor,
+                lead_message="任务已重新入队…",
+            )
+        # Ready final snapshot is a read-only delivery replay: keep it inline,
+        # but hand ownership back so reconciliation cannot race it.
+        await checkpoint.revoke_runtime_ownership(task_id)
+    else:
+        task, payload = await agent_service.prepare_resume(
+            task_id,
+            user_id=current_user.id,
+            organization_id=effective_org_id,
+        )
     session_id = (payload or {}).get("session_id") or getattr(task, "session_id", None)
     # final_answer 优先级由统一累加器处理；legacy partial 仅用于旧 v1。
     answers = FinalAnswerAccumulator(payload)
@@ -1131,6 +1325,14 @@ class TaskApprovalRequest(BaseModel):
     decision: Literal["approve", "deny"] = Field(
         ..., description="审批决定：approve=批准执行 / deny=拒绝（结构化失败喂给反思链路）"
     )
+    approval_id: str | None = Field(
+        None,
+        max_length=128,
+        description=(
+            "动作绑定（批次五十三）：approval_required 事件携带的 args_hash"
+            "（或 tool_call_id）。与当前待审批项不匹配 → 409 TASK_APPROVAL_STALE。"
+        ),
+    )
     modified_instruction: str | None = Field(
         None,
         max_length=2000,
@@ -1182,6 +1384,16 @@ async def decide_agent_task_approval(
     await organization_settings_service.ensure_monthly_quota(
         db, effective_org_id, user=current_user, request=request
     )
+    queue_mode = runtime_mode() == "queue"
+    if queue_mode and await runtime_store.lease_exists(task_id):
+        # The pause path releases the worker lease before the decision is
+        # visible; a still-held lease means the worker is between mark_waiting
+        # and its final release.  Re-enqueueing now would be swallowed as
+        # lease-busy — reject with the existing 409 semantics instead.
+        raise checkpoint.TaskBusyError(
+            "任务仍由 Agent Runtime worker 持有租约，请稍后重试",
+            detail={"task_id": task_id, "state": "running"},
+        )
     task, payload, decision_record = await checkpoint.apply_approval_decision(
         task_id=task_id,
         user_id=current_user.id,
@@ -1189,13 +1401,10 @@ async def decide_agent_task_approval(
         decision=body.decision,
         modified_instruction=body.modified_instruction,
         note=body.note,
+        approval_id=body.approval_id,
+        queue_resume=queue_mode,
     )
     session_id = (payload or {}).get("session_id") or getattr(task, "session_id", None)
-    # final_answer 优先级由统一累加器处理；legacy partial 仅用于旧 v1。
-    answers = FinalAnswerAccumulator(payload)
-    fallback_config = await _fallback_resume_config(current_user.id)
-    # 个人 AI 模型设置（与 /agent/chat 同源）：续跑/审批续跑同样使用用户模型。
-    llm_resolution = await resolve_for_user(db, current_user)
     logger.info(
         "审批应答 (task=%s, decision=%s, tool=%s, by=%s)",
         log_safe(task_id),
@@ -1203,6 +1412,42 @@ async def decide_agent_task_approval(
         log_safe(str(decision_record.get("tool_name"))),
         current_user.id,
     )
+    if queue_mode:
+        # Batch 53: queue mode never executes the continuation inline.  The
+        # decision CAS already moved the run to RUNNING; re-arm owner/config and
+        # enqueue an explicit approval_resume delivery for a worker to claim.
+        cursor = await _safe_last_run_event_id(task_id)
+        try:
+            await runtime_queue_resume.arm_continuation(
+                task,
+                payload,
+                claim_kind="approval_resume",
+                request_id=resolve_request_id(request),
+            )
+        except runtime_store.RuntimeConfigError as exc:
+            logger.error("审批续跑配置重建失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+            raise UnprocessableEntityError("审批已记录，但续跑配置重建失败；请改用恢复接口重试")
+        except runtime_store.RuntimeUnavailable as exc:
+            logger.error("审批续跑入队失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+            raise ServiceUnavailableError(
+                "审批已记录，但任务重新入队失败；协调存储恢复后可经对账继续，或稍后重试恢复"
+            )
+        return _queue_continuation_response(
+            task_id=task_id,
+            query=task.query,
+            session_id=session_id,
+            run_started_at=task.created_at,
+            request=request,
+            current_user=current_user,
+            effective_org_id=effective_org_id,
+            last_event_id=cursor,
+            lead_message="审批已受理，任务已重新入队…",
+        )
+    # final_answer 优先级由统一累加器处理；legacy partial 仅用于旧 v1。
+    answers = FinalAnswerAccumulator(payload)
+    fallback_config = await _fallback_resume_config(current_user.id)
+    # 个人 AI 模型设置（与 /agent/chat 同源）：续跑/审批续跑同样使用用户模型。
+    llm_resolution = await resolve_for_user(db, current_user)
 
     async def event_stream():
         assistant_message_id = None
@@ -1337,6 +1582,14 @@ class TaskPlanApprovalRequest(BaseModel):
     """计划审批决定：approve（照计划执行）/ edit（校验后替换步骤再执行）/ reject（带理由重规划一次）。"""
 
     decision: Literal["approve", "edit", "reject"]
+    plan_id: str | None = Field(
+        None,
+        max_length=64,
+        description=(
+            "动作绑定（批次五十三）：待审批计划的 plan_id；与当前 pending 不匹配 → "
+            "409 TASK_APPROVAL_STALE。省略 = 旧客户端兼容。"
+        ),
+    )
     edited_steps: list[PlanStepEdit] | None = Field(
         None, max_length=50, description="edit 必填：整体替换计划的步骤列表（1..50）"
     )
@@ -1404,6 +1657,12 @@ async def decide_agent_task_plan_approval(
     await organization_settings_service.ensure_monthly_quota(
         db, effective_org_id, user=current_user, request=request
     )
+    queue_mode = runtime_mode() == "queue"
+    if queue_mode and await runtime_store.lease_exists(task_id):
+        raise checkpoint.TaskBusyError(
+            "任务仍由 Agent Runtime worker 持有租约，请稍后重试",
+            detail={"task_id": task_id, "state": "running"},
+        )
     task, payload, record = await checkpoint.apply_plan_approval_decision(
         task_id=task_id,
         user_id=current_user.id,
@@ -1415,6 +1674,8 @@ async def decide_agent_task_plan_approval(
             else None
         ),
         note=body.note,
+        plan_id=body.plan_id,
+        queue_resume=queue_mode,
     )
     logger.info(
         "计划审批应答 (task=%s, decision=%s, rejections=%s, by=%s)",
@@ -1426,6 +1687,25 @@ async def decide_agent_task_plan_approval(
 
     # 终态拒绝（reject#2）：决定已被受理并导致终态——JSON 回执（无流可续）。
     if record.get("terminal"):
+        if queue_mode:
+            # End the run stream with the honest terminal state; followers that
+            # attach after the pause probe the DB anyway (belt and braces).
+            try:
+                await runtime_store.publish_event(
+                    task_id,
+                    "done",
+                    {
+                        "type": "done",
+                        "content": "",
+                        "task_id": task_id,
+                        "task_state": "rejected",
+                    },
+                    terminal=True,
+                )
+            except runtime_store.RuntimeUnavailable as exc:
+                logger.warning(
+                    "计划拒绝终态事件发布失败（task=%s）: %s", log_safe(task_id), log_safe(exc)
+                )
         return {
             "success": True,
             "data": {
@@ -1438,6 +1718,38 @@ async def decide_agent_task_plan_approval(
         }
 
     session_id = (payload or {}).get("session_id") or getattr(task, "session_id", None)
+    if queue_mode:
+        # Batch 53: no inline continuation in queue mode (same discipline as the
+        # tool-approval endpoint).
+        cursor = await _safe_last_run_event_id(task_id)
+        try:
+            await runtime_queue_resume.arm_continuation(
+                task,
+                payload,
+                claim_kind="approval_resume",
+                request_id=resolve_request_id(request),
+            )
+        except runtime_store.RuntimeConfigError as exc:
+            logger.error(
+                "计划审批续跑配置重建失败（task=%s）: %s", log_safe(task_id), log_safe(exc)
+            )
+            raise UnprocessableEntityError("计划审批已记录，但续跑配置重建失败；请改用恢复接口重试")
+        except runtime_store.RuntimeUnavailable as exc:
+            logger.error("计划审批续跑入队失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+            raise ServiceUnavailableError(
+                "计划审批已记录，但任务重新入队失败；协调存储恢复后可经对账继续，或稍后重试恢复"
+            )
+        return _queue_continuation_response(
+            task_id=task_id,
+            query=task.query,
+            session_id=session_id,
+            run_started_at=task.created_at,
+            request=request,
+            current_user=current_user,
+            effective_org_id=effective_org_id,
+            last_event_id=cursor,
+            lead_message="计划审批已受理，任务已重新入队…",
+        )
     answers = FinalAnswerAccumulator(payload)
     fallback_config = await _fallback_resume_config(current_user.id)
     # 个人 AI 模型设置（与 /agent/chat 同源）：续跑/审批续跑同样使用用户模型。
@@ -1619,18 +1931,65 @@ async def cancel_agent_task(
             waiting_label = "分叉快照任务"
         else:
             waiting_label = "审批等待中"
-        ok = await checkpoint.mark_terminal(
+        # Batch 53: single-winner CAS against approval/plan-approval decisions.
+        # Only one of {cancel, decision} may transition the row out of WAITING_*.
+        won = await checkpoint.cancel_waiting_task(
             task_id,
-            TaskStatus.CANCELLED,
             error=f"用户取消（{waiting_label}）",
             error_type="user_cancelled",
         )
-        if not ok:
-            raise ServiceUnavailableError("取消失败：任务状态未能落库，请重试")
-        await checkpoint.request_cancel(task_id)
-        # 终态站内通知（best-effort 旁路；通知失败绝不影响刚落的 cancelled 终态）。
-        await notify_task_terminal(task_id, TaskStatus.CANCELLED)
-        return {"success": True, "data": {"task_id": task_id, "state": "cancelled"}}
+        if won:
+            # Best-effort flag fence (the DB terminal is already authoritative).
+            await checkpoint.request_cancel(task_id)
+            if runtime_mode() == "queue":
+                try:
+                    await runtime_store.publish_event(
+                        task_id,
+                        "done",
+                        {
+                            "type": "done",
+                            "content": "",
+                            "task_id": task_id,
+                            "task_state": "cancelled",
+                        },
+                        terminal=True,
+                    )
+                except runtime_store.RuntimeUnavailable:
+                    pass
+            # 终态站内通知（best-effort 旁路；通知失败绝不影响刚落的 cancelled 终态）。
+            await notify_task_terminal(task_id, TaskStatus.CANCELLED)
+            return {"success": True, "data": {"task_id": task_id, "state": "cancelled"}}
+        # Lost the CAS: a decision (or another actor) moved the row first.
+        # Re-read and answer from the truth — never overwrite the winner.
+        fresh = await checkpoint.load_task(
+            task_id=task_id,
+            user_id=current_user.id,
+            organization_id=effective_org_id,
+        )
+        if fresh.status == TaskStatus.CANCELLED:
+            return {
+                "success": True,
+                "data": {"task_id": task_id, "state": "cancelled", "already": True},
+            }
+        if fresh.is_terminal:
+            raise checkpoint.TaskNotCancellableError(
+                f"任务已处于终态 {fresh.status.value}，无法取消",
+                detail={"task_id": task_id, "state": fresh.status.value},
+            )
+        # Approval won and the run is active again: cooperative cancel request.
+        if not await checkpoint.request_cancel(task_id):
+            raise ServiceUnavailableError("取消通道暂不可用（协调存储不可达），请稍后重试")
+        return JSONResponse(
+            status_code=202,
+            content={
+                "success": True,
+                "data": {
+                    "task_id": task_id,
+                    "state": "cancel_requested",
+                    "message": "审批已受理、任务已继续；取消请求将在下一个检查点收敛",
+                },
+            },
+        )
     if task.status == TaskStatus.PENDING and runtime_mode() == "queue":
         # 批次四十八：队列中尚未执行的任务——没有活跃 run 去消费取消旗，必须
         # DB 态权威收敛（否则 202 永远不落地）；取消旗作为围栏拦住并发领取，

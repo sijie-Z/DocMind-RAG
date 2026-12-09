@@ -177,7 +177,10 @@ async def test_worker_dispatch_calls_chat_for_fresh_runs(monkeypatch):
         )
     ]
     assert events and events[0].type == "done"
-    assert captured["task_id"] == "t1"
+    # Batch 53 regression guard: the production dispatch must use the real
+    # ``existing_task_id`` keyword (``task_id`` is not a chat() parameter).
+    assert captured["existing_task_id"] == "t1"
+    assert "task_id" not in captured
     assert captured["fence"] is fence
     assert captured["organization_id"] == 7
 

@@ -629,7 +629,13 @@ async def test_paused_final_commit_is_not_converted_to_failed(env, monkeypatch):
     assert entries[-1][1]["terminal"] == "1"
 
 
-async def test_hitl_pause_seal_revokes_queue_ownership(env):
+async def test_hitl_pause_seal_keeps_ownership_and_marks_pause(env):
+    """Batch 53: a HITL pause ends the episode but keeps the run claimable.
+
+    The approval endpoint needs owner/config alive to re-arm the continuation;
+    the pause frame is terminal for live followers and pause-marked so replay
+    can cross it after approval.
+    """
     fake, factory = env
     task_id = await _prepare_owned(factory)
 
@@ -640,10 +646,57 @@ async def test_hitl_pause_seal_revokes_queue_ownership(env):
     result = await agent_worker.execute_run(
         task_id, worker_id="w1", run_agent=paused_agent, resolve_llm=_no_llm
     )
+    assert result.outcome == "paused"
     assert result.task_state == "waiting_approval"
     assert await _status(factory, task_id) == TaskStatus.WAITING_APPROVAL
-    assert not await store.is_queue_owned(task_id)
-    assert not await store.config_exists(task_id)
+    assert await store.is_queue_owned(task_id), "pause must keep queue ownership"
+    assert await store.config_exists(task_id), "pause must keep the run config"
+    entries = await _stream(fake, task_id)
+    assert entries, "pause must publish an episode-ending frame"
+    entry_id, fields, data = entries[-1]
+    assert fields["terminal"] == "1"
+    assert fields.get("pause") == "1"
+    assert data["task_state"] == "waiting_approval"
+
+
+async def test_approval_resume_delivery_claims_without_crash_budget(env):
+    """Batch 53: explicit continuation of a RUNNING row is not a stale lease."""
+    fake, factory = env
+    task_id = await _prepare_owned(factory, status=TaskStatus.RUNNING, retry_count=0)
+    calls = []
+
+    result = await agent_worker.execute_run(
+        task_id,
+        claim_kind="approval_resume",
+        worker_id="w1",
+        run_agent=_resume_agent(calls),
+        resolve_llm=_no_llm,
+    )
+    assert result.outcome == "sealed"
+    assert calls, "approval resume must execute the resume path"
+    row = await _row(factory, task_id)
+    assert row.status == TaskStatus.COMPLETED
+    assert row.retry_count == 0, "approval resume must not consume the retry budget"
+    assert row.last_error is None
+
+
+async def test_plain_resume_delivery_still_uses_retry_edge(env):
+    _fake, factory = env
+    task_id = await _prepare_owned(factory, status=TaskStatus.RUNNING, retry_count=0)
+    calls = []
+
+    result = await agent_worker.execute_run(
+        task_id,
+        claim_kind="resume",
+        worker_id="w1",
+        run_agent=_resume_agent(calls),
+        resolve_llm=_no_llm,
+    )
+    assert result.outcome == "sealed"
+    row = await _row(factory, task_id)
+    assert row.status == TaskStatus.COMPLETED
+    assert row.retry_count == 1
+    assert row.last_error_type == runtime_claim.LEASE_EXPIRED_ERROR_TYPE
 
 
 async def test_stale_worker_cannot_publish_terminal_after_lease_steal(env):
@@ -696,6 +749,19 @@ async def test_terminal_cleanup_revokes_ownership_and_sets_event_ttl(env):
 
 
 # ── Reliability residuals (round 3) ────────────────────────────────────────
+
+
+async def test_reconcile_recovers_running_crash_window_from_config_evidence(env):
+    """Batch 53: RUNNING + config but no owner marker (decision/arm crash window)."""
+    fake, factory = env
+    task_id = await _make_task(factory, status=TaskStatus.RUNNING)
+    await store.store_run_config(task_id, CFG)  # config written, arm interrupted
+    counters = await reconcile_orphans()
+    assert counters["recovered_ownership"] == 1
+    assert counters["running"] == 1
+    assert await store.is_queue_owned(task_id)
+    queued = {fields["task_id"] for _entry, fields in fake.streams[keys.queue_key()]}
+    assert task_id in queued
 
 
 async def test_reconcile_recovers_pending_crash_window_from_config_evidence(env):
@@ -961,3 +1027,80 @@ async def test_reconcile_failed_scope_requires_ownership(env):
     assert counters["skipped_unowned"] == 1
     assert fake.streams.get(keys.queue_key()) in (None, [])
     assert await _status(factory, task_id) == TaskStatus.FAILED
+
+
+# ── Graceful shutdown (batch 53 deployment contract) ───────────────────────
+
+
+async def test_run_worker_stop_drains_inflight_before_exit(env, monkeypatch):
+    """SIGTERM equivalent: stop claiming, finish the in-flight run, then exit."""
+    fake, factory = env
+    monkeypatch.setattr(agent_worker, "reconcile_orphans", AsyncMock(return_value={}))
+    task_id = await _prepare_owned(factory)
+    await store.enqueue_run(task_id)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
+        started.set()
+        yield AgentEvent(type="thinking", content="slow", task_id=task_id)
+        await release.wait()
+        await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+        yield AgentEvent(type="done", task_state="completed", task_id=task_id)
+
+    stop_event = asyncio.Event()
+    worker_task = asyncio.create_task(
+        agent_worker.run_worker(
+            worker_id="w-grace",
+            stop_event=stop_event,
+            run_agent=slow_agent,
+            resolve_llm=_no_llm,
+            poll_block_ms=10,
+            reconcile_seconds=9999,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=10)
+    stop_event.set()
+    await asyncio.sleep(0.1)
+    assert not worker_task.done(), "graceful stop must wait for the in-flight run"
+
+    release.set()
+    await asyncio.wait_for(worker_task, timeout=10)
+    assert await _status(factory, task_id) == TaskStatus.COMPLETED
+
+
+async def test_run_worker_stop_after_grace_releases_lease(env, monkeypatch):
+    """The bounded grace cancels leftovers; the cancellation releases the lease."""
+    monkeypatch.setattr(settings, "AGENT_WORKER_SHUTDOWN_GRACE_SECONDS", 0.2)
+    fake, factory = env
+    monkeypatch.setattr(agent_worker, "reconcile_orphans", AsyncMock(return_value={}))
+    task_id = await _prepare_owned(factory)
+    await store.enqueue_run(task_id)
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def stuck_agent(*, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None):
+        started.set()
+        yield AgentEvent(type="thinking", content="stuck", task_id=task_id)
+        await never.wait()
+        yield AgentEvent(type="done", task_state="completed", task_id=task_id)
+
+    stop_event = asyncio.Event()
+    worker_task = asyncio.create_task(
+        agent_worker.run_worker(
+            worker_id="w-grace-timeout",
+            stop_event=stop_event,
+            run_agent=stuck_agent,
+            resolve_llm=_no_llm,
+            poll_block_ms=10,
+            reconcile_seconds=9999,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=10)
+    stop_event.set()
+    await asyncio.wait_for(worker_task, timeout=10)
+
+    assert not await store.lease_exists(task_id), "cancelled run must release its lease"
+    assert await _status(factory, task_id) == TaskStatus.RUNNING, (
+        "an interrupted run stays recoverable (reconciled by the next worker)"
+    )
