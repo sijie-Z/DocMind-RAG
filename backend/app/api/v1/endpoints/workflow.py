@@ -11,6 +11,7 @@ import anyio
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import desc, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import AsyncSessionLocal, get_db
@@ -22,15 +23,34 @@ from app.core.security import (
     require_organization,
 )
 from app.core.time_utils import utcnow
-from app.exceptions import AppError, NotFoundError, ValidationError
+from app.exceptions import (
+    AppError,
+    AuthorizationError,
+    ConflictError,
+    NotFoundError,
+    ValidationError,
+)
+from app.models.rbac import PermissionType
 from app.models.user import User
-from app.models.workflow import NodeDefinition, Workflow, WorkflowExecution
+from app.models.workflow import NodeDefinition, Workflow, WorkflowExecution, WorkflowVersion
 from app.schemas.workflow import (
     WorkflowCreate,
     WorkflowUpdate,
+    WorkflowVersionAction,
 )
 from app.services.organization_settings_service import organization_settings_service
+from app.services.permission_service import permission_service
 from app.services.workflow_engine import WorkflowEngine
+from app.services.workflow_version_service import (
+    create_version,
+    diff_flow_data,
+    get_version_by_id,
+    get_version_by_number,
+    publish_version,
+    resolve_execution_version,
+    rollback_to_version,
+    save_workflow_version,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -49,6 +69,103 @@ async def _apply_workflow_scope(db: AsyncSession, stmt, current_user: User, org_
     if not await is_org_admin(db, current_user, org_id):
         stmt = stmt.where(Workflow.created_by == current_user.id)
     return stmt
+
+
+async def _get_visible_workflow(
+    db: AsyncSession,
+    workflow_id: int,
+    current_user: User,
+    *,
+    only_active: bool = True,
+    management: bool = False,
+) -> tuple[Workflow, int | None]:
+    """按既有读作用域取工作流；不可见/跨组织/已软删一律 404（不泄露存在性）。
+
+    ``management=True`` 用于发布/回滚：只施加组织边界（不按创建者过滤），
+    同组织普通用户由 ``_require_version_admin`` 返回 403（他们本来就能看到
+    「自己的」工作流；有 ``organization:update`` 的成员需要能管理组织内他人
+    工作流，否则该权限永远无法生效）。
+
+    返回 ``(workflow, effective_org_id)``；平台超管无组织上下文时为 ``None``。
+    """
+    stmt = select(Workflow).where(Workflow.id == workflow_id)
+    if only_active:
+        stmt = stmt.where(Workflow.is_active)
+    effective_org_id: int | None = None
+    if not current_user.is_superuser:
+        effective_org_id = await require_organization(current_user, db)
+        if management:
+            stmt = stmt.where(Workflow.organization_id == effective_org_id)
+        else:
+            stmt = await _apply_workflow_scope(db, stmt, current_user, effective_org_id)
+    result = await db.execute(stmt)
+    workflow = result.scalar_one_or_none()
+    if not workflow:
+        raise NotFoundError(detail="工作流不存在")
+    return workflow, effective_org_id
+
+
+async def _require_version_admin(
+    db: AsyncSession,
+    current_user: User,
+    workflow: Workflow,
+    effective_org_id: int | None,
+) -> None:
+    """发布/回滚管理权限：平台超管，或组织管理员 / 显式 organization:update。
+
+    读作用域已保证调用者能看到该工作流；普通创建者能读但不能发布/回滚（403），
+    跨组织在读作用域阶段已被 404 拦下。
+    """
+    if is_platform_admin(current_user):
+        return
+    org_id = effective_org_id if effective_org_id is not None else workflow.organization_id
+    if org_id is None or workflow.organization_id != org_id:
+        raise NotFoundError(detail="工作流不存在")
+    if await is_org_admin(db, current_user, org_id):
+        return
+    permissions = await permission_service.get_user_permissions(db, current_user, org_id)
+    if PermissionType.UPDATE_ORGANIZATION.value in permissions:
+        return
+    raise AuthorizationError("需要组织管理员权限")
+
+
+def _version_number(version: WorkflowVersion | None) -> int | None:
+    return version.version_number if version is not None else None
+
+
+def _serialize_version(
+    version: WorkflowVersion,
+    workflow: Workflow,
+    *,
+    include_flow: bool = False,
+) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "id": version.id,
+        "workflow_id": version.workflow_id,
+        "version_number": version.version_number,
+        "name": version.name,
+        "description": version.description,
+        "created_by": version.created_by,
+        "created_at": version.created_at.isoformat() if version.created_at else None,
+        "published_at": version.published_at.isoformat() if version.published_at else None,
+        "is_current": workflow.current_version_id == version.id,
+        "is_published": workflow.published_version_id == version.id,
+    }
+    if include_flow:
+        data["flow_data"] = version.flow_data
+    return data
+
+
+async def _version_pointer_payload(db: AsyncSession, workflow: Workflow) -> dict[str, Any]:
+    """工作流响应里的版本指针（当前/已发布 id 与 version_number）。"""
+    current = await get_version_by_id(db, workflow.id, workflow.current_version_id)
+    published = await get_version_by_id(db, workflow.id, workflow.published_version_id)
+    return {
+        "current_version_id": current.id if current is not None else None,
+        "current_version_number": _version_number(current),
+        "published_version_id": published.id if published is not None else None,
+        "published_version_number": _version_number(published),
+    }
 
 
 async def _record_workflow_token_usage(
@@ -186,7 +303,25 @@ async def create_workflow(
         created_by=current_user.id,
     )
     db.add(workflow)
-    await db.commit()
+    await db.flush()
+    # 批次五十一：创建即生成 v1，并默认设为当前 + 已发布——保持「新建后可直接
+    # 执行」的旧行为；后续保存只推进 current，发布需显式 publish。
+    try:
+        version = await create_version(
+            db,
+            workflow,
+            flow_data=workflow.flow_data,
+            name=workflow.name,
+            description=workflow.description,
+            actor_id=current_user.id,
+            published=True,
+        )
+        workflow.current_version_id = version.id
+        workflow.published_version_id = version.id
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise ConflictError("版本号冲突，请重试") from exc
     await db.refresh(workflow)
 
     return {
@@ -197,6 +332,7 @@ async def create_workflow(
             "description": workflow.description,
             "flow_data": workflow.flow_data,
             "created_at": workflow.created_at.isoformat(),
+            **await _version_pointer_payload(db, workflow),
         },
     }
 
@@ -213,7 +349,9 @@ async def list_executions(
 
     必须注册在 /{workflow_id} 之前，否则 "executions" 会被当作 int 路径参数。
     """
-    stmt = select(WorkflowExecution)
+    stmt = select(WorkflowExecution, WorkflowVersion.version_number).outerjoin(
+        WorkflowVersion, WorkflowExecution.workflow_version_id == WorkflowVersion.id
+    )
     if workflow_id is not None:
         stmt = stmt.where(WorkflowExecution.workflow_id == workflow_id)
 
@@ -227,14 +365,10 @@ async def list_executions(
 
     total = (await db.execute(select(func.count()).select_from(stmt.subquery()))).scalar() or 0
     rows = (
-        (
-            await db.execute(
-                stmt.order_by(desc(WorkflowExecution.created_at)).offset(skip).limit(limit)
-            )
+        await db.execute(
+            stmt.order_by(desc(WorkflowExecution.created_at)).offset(skip).limit(limit)
         )
-        .scalars()
-        .all()
-    )
+    ).all()
 
     return {
         "success": True,
@@ -243,13 +377,15 @@ async def list_executions(
                 {
                     "id": e.id,
                     "workflow_id": e.workflow_id,
+                    "workflow_version_id": e.workflow_version_id,
+                    "version_number": version_number,
                     "status": e.status,
                     "error_message": e.error_message,
                     "started_at": e.started_at.isoformat() if e.started_at else None,
                     "completed_at": e.completed_at.isoformat() if e.completed_at else None,
                     "created_at": e.created_at.isoformat(),
                 }
-                for e in rows
+                for e, version_number in rows
             ],
             "total": total,
         },
@@ -285,6 +421,7 @@ async def get_workflow(
             "is_active": workflow.is_active,
             "created_at": workflow.created_at.isoformat(),
             "updated_at": workflow.updated_at.isoformat(),
+            **await _version_pointer_payload(db, workflow),
         },
     }
 
@@ -318,7 +455,16 @@ async def update_workflow(
         setattr(workflow, key, value)
 
     workflow.updated_at = utcnow()
-    await db.commit()
+    # 批次五十一：保存即生成新不可变版本（version_number+1），current 指向新
+    # 版本；已发布版本不变，直到显式 publish。内容与当前版本完全一致时跳过，
+    # 避免 500ms 自动保存制造重复快照。并发保存由 (workflow_id, version_number)
+    # 唯一键兜底，冲突返回 409（客户端可重试）。
+    try:
+        _version, version_created = await save_workflow_version(db, workflow, current_user.id)
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise ConflictError("版本号冲突，请重试") from exc
     await db.refresh(workflow)
 
     return {
@@ -328,6 +474,166 @@ async def update_workflow(
             "name": workflow.name,
             "description": workflow.description,
             "flow_data": workflow.flow_data,
+            "version_created": version_created,
+            **await _version_pointer_payload(db, workflow),
+        },
+    }
+
+
+@router.get("/{workflow_id}/versions", response_model=dict[str, Any])
+async def list_workflow_versions(
+    workflow_id: int,
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """版本历史（只读）：按 version_number 倒序分页。
+
+    读取沿用工作流既有 org/creator 作用域；跨组织/软删工作流 404。
+    返回项不含 flow_data（详情接口才返回快照）。
+    """
+    workflow, _org_id = await _get_visible_workflow(db, workflow_id, current_user)
+
+    base = select(WorkflowVersion).where(WorkflowVersion.workflow_id == workflow.id)
+    total = (await db.execute(select(func.count()).select_from(base.subquery()))).scalar() or 0
+    rows = (
+        (
+            await db.execute(
+                base.order_by(desc(WorkflowVersion.version_number)).offset(skip).limit(limit)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    return {
+        "success": True,
+        "data": {
+            "items": [_serialize_version(version, workflow) for version in rows],
+            "total": total,
+            **await _version_pointer_payload(db, workflow),
+        },
+    }
+
+
+@router.get("/{workflow_id}/versions/diff", response_model=dict[str, Any])
+async def diff_workflow_versions(
+    workflow_id: int,
+    from_version: int = Query(..., ge=1, alias="from"),
+    to_version: int = Query(..., ge=1, alias="to"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """结构化版本 diff（节点/边增删改；列表与 data 键名有界，不含原文）。"""
+    workflow, _org_id = await _get_visible_workflow(db, workflow_id, current_user)
+    source = await get_version_by_number(db, workflow.id, from_version)
+    target = await get_version_by_number(db, workflow.id, to_version)
+    if source is None or target is None:
+        raise NotFoundError(detail="版本不存在")
+
+    diff = diff_flow_data(source.flow_data, target.flow_data)
+    return {
+        "success": True,
+        "data": {
+            "from": _serialize_version(source, workflow),
+            "to": _serialize_version(target, workflow),
+            "name_changed": source.name != target.name,
+            "description_changed": source.description != target.description,
+            **diff,
+        },
+    }
+
+
+@router.get("/{workflow_id}/versions/{version_number}", response_model=dict[str, Any])
+async def get_workflow_version(
+    workflow_id: int,
+    version_number: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """版本详情（含不可变 flow_data 快照）。"""
+    workflow, _org_id = await _get_visible_workflow(db, workflow_id, current_user)
+    version = await get_version_by_number(db, workflow.id, version_number)
+    if version is None:
+        raise NotFoundError(detail="版本不存在")
+    return {"success": True, "data": _serialize_version(version, workflow, include_flow=True)}
+
+
+@router.post("/{workflow_id}/publish", response_model=dict[str, Any])
+async def publish_workflow_version(
+    workflow_id: int,
+    action: WorkflowVersionAction,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """显式发布指定版本（组织管理员 / organization:update）。
+
+    只改 ``workflows.published_version_id`` 与版本首次发布时间，不改写快照；
+    发布后执行绑定该版本。普通创建者可读但发布返回 403，跨组织 404。
+    """
+    workflow, effective_org_id = await _get_visible_workflow(
+        db, workflow_id, current_user, management=True
+    )
+    await _require_version_admin(db, current_user, workflow, effective_org_id)
+
+    version = await get_version_by_number(db, workflow.id, action.version_number)
+    if version is None:
+        raise NotFoundError(detail="版本不存在")
+
+    await publish_version(db, workflow, version)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise ConflictError("版本号冲突，请重试") from exc
+    await db.refresh(workflow)
+
+    return {
+        "success": True,
+        "data": {
+            "version": _serialize_version(version, workflow),
+            **await _version_pointer_payload(db, workflow),
+        },
+    }
+
+
+@router.post("/{workflow_id}/rollback", response_model=dict[str, Any])
+async def rollback_workflow_version(
+    workflow_id: int,
+    action: WorkflowVersionAction,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """回滚到指定版本：复制旧快照为**新版本**并设为 current（历史不改写）。
+
+    只恢复流程内容（flow_data）；工作流名称/描述保持当前值。已发布版本不变，
+    需要让回滚结果生效必须再显式 publish。
+    """
+    workflow, effective_org_id = await _get_visible_workflow(
+        db, workflow_id, current_user, management=True
+    )
+    await _require_version_admin(db, current_user, workflow, effective_org_id)
+
+    source = await get_version_by_number(db, workflow.id, action.version_number)
+    if source is None:
+        raise NotFoundError(detail="版本不存在")
+
+    try:
+        new_version = await rollback_to_version(db, workflow, source, current_user.id)
+        workflow.updated_at = utcnow()
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise ConflictError("版本号冲突，请重试") from exc
+    await db.refresh(workflow)
+
+    return {
+        "success": True,
+        "data": {
+            "rolled_back_to": source.version_number,
+            "version": _serialize_version(new_version, workflow),
+            **await _version_pointer_payload(db, workflow),
         },
     }
 
@@ -377,7 +683,13 @@ async def execute_workflow(
     if not workflow:
         raise NotFoundError(detail="工作流不存在")
 
-    if not workflow.flow_data:
+    # 批次五十一：执行只绑定已发布版本（无发布版本回退 current）；迁移前历史
+    # 工作流两者皆无时回退旧 flow_data，执行记录如实写 NULL（未知版本）。
+    execution_version = await resolve_execution_version(db, workflow)
+    execution_flow_data = (
+        execution_version.flow_data if execution_version is not None else workflow.flow_data
+    )
+    if not execution_flow_data:
         raise ValidationError(detail="工作流配置为空")
 
     # 批次十四 C4：工作流执行会真实调用 LLM——配额必须在建执行记录 / 返回
@@ -397,8 +709,15 @@ async def execute_workflow(
     # 绝不静默检索 1 号组织。
     # A2：非超管走 require_organization（fail-closed），与上面的查询作用域同源。
 
-    # 创建执行记录
-    execution = WorkflowExecution(workflow_id=workflow_id, status="pending", input_data=input_data)
+    # 创建执行记录（批次五十一：写入绑定版本/组织/发起人；历史行保持 NULL）
+    execution = WorkflowExecution(
+        workflow_id=workflow_id,
+        workflow_version_id=execution_version.id if execution_version is not None else None,
+        organization_id=effective_org_id,
+        executed_by=current_user.id,
+        status="pending",
+        input_data=input_data,
+    )
     db.add(execution)
     await db.commit()
     await db.refresh(execution)
@@ -494,7 +813,7 @@ async def execute_workflow(
             try:
                 from app.schemas.workflow import WorkflowConfig as WConfig
 
-                config = WConfig(**workflow.flow_data)
+                config = WConfig(**execution_flow_data)
 
                 engine = WorkflowEngine(
                     config, organization_id=effective_org_id, user_id=current_user.id
@@ -632,7 +951,7 @@ async def execute_workflow(
     try:
         from app.schemas.workflow import WorkflowConfig as WConfig
 
-        config = WConfig(**workflow.flow_data)
+        config = WConfig(**execution_flow_data)
 
         engine = WorkflowEngine(config, organization_id=effective_org_id, user_id=current_user.id)
 
@@ -663,6 +982,10 @@ async def execute_workflow(
             "success": result_ok,
             "data": {
                 "execution_id": execution.id,
+                "workflow_version_id": execution.workflow_version_id,
+                "version_number": (
+                    execution_version.version_number if execution_version is not None else None
+                ),
                 "status": execution.status,
                 "output": result,
                 "node_results": execution.node_results,
@@ -718,11 +1041,19 @@ async def get_execution(
         ):
             raise NotFoundError(detail="执行记录不存在")
 
+    # 批次五十一：执行绑定版本号；历史执行（version_id NULL）如实返回 None，
+    # 前端显示「未知版本」，绝不按当前草稿猜测。
+    bound_version = await get_version_by_id(
+        db, execution.workflow_id, execution.workflow_version_id
+    )
+
     return {
         "success": True,
         "data": {
             "id": execution.id,
             "workflow_id": execution.workflow_id,
+            "workflow_version_id": execution.workflow_version_id,
+            "version_number": _version_number(bound_version),
             "status": execution.status,
             "input_data": execution.input_data,
             "output_data": execution.output_data,

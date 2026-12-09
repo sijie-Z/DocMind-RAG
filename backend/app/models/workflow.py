@@ -5,7 +5,17 @@ Agent 工作流数据库模型
 from datetime import datetime
 from typing import Any, Optional
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -33,9 +43,56 @@ class Workflow(Base):
     created_by: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    # 批次五十一：当前草稿版本 / 已发布版本指针。这里是**软引用**（不建数据库
+    # 外键）：workflow_versions.workflow_id 已外键引用 workflows，反向再加外键
+    # 会形成循环（MySQL 删除/级联路径复杂）。归属由应用层校验：版本必须属于
+    # 同一 workflow / organization。
+    current_version_id: Mapped[int | None] = mapped_column(
+        Integer, comment="当前草稿版本 workflow_versions.id（软引用）"
+    )
+    published_version_id: Mapped[int | None] = mapped_column(
+        Integer, comment="已发布版本 workflow_versions.id（软引用）"
+    )
 
     executions: Mapped[list["WorkflowExecution"]] = relationship(
         "WorkflowExecution", back_populates="workflow", lazy="dynamic"
+    )
+
+
+class WorkflowVersion(Base):
+    """工作流不可变版本快照（批次五十一）。
+
+    每次保存生成一行；``flow_data`` / ``name`` / ``description`` 写入后永不
+    改写。``published_at`` 只记录首次发布时刻。``(workflow_id, version_number)``
+    唯一约束同时承担并发保存的序列化（冲突由端点转 409）。
+    """
+
+    __tablename__ = "workflow_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "workflow_id", "version_number", name="uq_workflow_versions_workflow_number"
+        ),
+        Index(
+            "ix_workflow_versions_org_workflow_version",
+            "organization_id",
+            "workflow_id",
+            "version_number",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    workflow_id: Mapped[int] = mapped_column(Integer, ForeignKey("workflows.id"))
+    organization_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("organizations.id"), comment="所属组织（冗余键，供组织级查询）"
+    )
+    version_number: Mapped[int] = mapped_column(Integer, comment="工作流内递增版本号（从 1 开始）")
+    flow_data: Mapped[Any | None] = mapped_column(JSON, comment="不可变流程快照")
+    name: Mapped[str] = mapped_column(String(100), comment="版本创建时的工作流名称快照")
+    description: Mapped[str | None] = mapped_column(Text, comment="版本创建时的工作流描述快照")
+    created_by: Mapped[int | None] = mapped_column(Integer, ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime, comment="首次发布时间；从未发布为 NULL"
     )
 
 
@@ -43,9 +100,23 @@ class WorkflowExecution(Base):
     """工作流执行记录"""
 
     __tablename__ = "workflow_executions"
+    __table_args__ = (
+        Index("ix_workflow_executions_workflow_created", "workflow_id", "created_at", "id"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     workflow_id: Mapped[int] = mapped_column(Integer, ForeignKey("workflows.id"))
+    # 批次五十一：执行绑定的版本与归属。历史执行保持 NULL（「未知版本」），
+    # 绝不按当前草稿回填猜测。
+    workflow_version_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("workflow_versions.id"), comment="执行所使用的版本快照"
+    )
+    organization_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("organizations.id"), comment="执行时所属组织"
+    )
+    executed_by: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("users.id"), comment="执行发起人"
+    )
     status: Mapped[str] = mapped_column(
         String(20), default="pending", comment="执行状态: pending, running, completed, failed"
     )
