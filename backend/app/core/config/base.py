@@ -89,6 +89,12 @@ class BaseAppSettings(BaseSettings):
     # 创建定时任务未显式给 timezone 时的默认 IANA 时区名（只影响 cron 解释）。
     SCHEDULER_DEFAULT_TIMEZONE: str = "UTC"
 
+    # 批次五十二：文档入库 Kafka 消费者的**分区级**并行度（性能审计 #5）。
+    # 单个 `file-processing` 分区仍严格保序（处理与按条提交均为顺序执行）；
+    # 不同分区可并发消费文档，因此提高本值只影响吞吐，不破坏同分区顺序。
+    # 默认 2 保守；上限 32 防止单进程过载。单分区 topic 下该值不改变行为。
+    DOC_PROCESSING_CONCURRENCY: int = Field(default=2, ge=1, le=32)
+
     # Prometheus 指标总开关（issue #207）：31 个指标默认 no-op。此前只有**真实
     # 环境变量**能打开它（prometheus.py 用 os.environ 判定），.env 配置无效——
     # 与 #232 同源的静默覆盖问题。现由 settings 承接；部署侧在

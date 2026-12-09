@@ -271,6 +271,10 @@ services:
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT_INTERNAL:PLAINTEXT,PLAINTEXT_EXTERNAL:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      # 批次五十二：新建 topic 默认 4 分区，配合 DOC_PROCESSING_CONCURRENCY
+      # 做分区级并行。已存在的 file-processing（单分区）不会自动扩容，需运维
+      # 显式执行 kafka-topics --alter --partitions 4（见 .env.docker.example）。
+      KAFKA_NUM_PARTITIONS: ${KAFKA_NUM_PARTITIONS:-4}
     networks:
       - docmind-network
     restart: unless-stopped

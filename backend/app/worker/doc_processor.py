@@ -881,7 +881,14 @@ class DocumentProcessor:
             )
 
         try:
-            await ElasticsearchTools.bulk_index_documents(es_docs)
+            bulk_stats = await ElasticsearchTools.bulk_index_documents(es_docs)
+            logger.info(
+                "[DOC_PROC] ES bulk done document_id=%s chunks=%d batches=%s retried=%s",
+                doc.id,
+                len(es_docs),
+                (bulk_stats or {}).get("batches"),
+                (bulk_stats or {}).get("retried"),
+            )
         except Exception:
             _set_error_code(IndexErrorCode.INDEX_WRITE_FAILED)
             raise

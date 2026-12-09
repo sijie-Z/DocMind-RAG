@@ -101,7 +101,9 @@ async def _defer_message(consumer, msg) -> None:
     )
 
 
-async def run_consume_loop(consumer, process=None, touch=None, record_attempt=None):
+async def run_consume_loop(
+    consumer, process=None, touch=None, record_attempt=None, concurrency=None
+):
     """消费循环：每次 Kafka 轮询返回后刷新心跳（issue #156）。
 
     用 ``while True`` + ``getmany(timeout_ms=...)`` 而不是 ``async for``：
@@ -121,6 +123,10 @@ async def run_consume_loop(consumer, process=None, touch=None, record_attempt=No
 
     ``DEFERRED``（A3-P0）= 锁被另一处理者持有：**不提交、不记账、不停驻**，回卷
     到该条偏移延迟重投；本分区本批后续消息一并留给重投（见 ``_defer_message``）。
+
+    批次五十二：**分区级并行**（``DOC_PROCESSING_CONCURRENCY``）。每个 partition
+    的批次仍由单个任务**顺序**处理（同分区顺序与按条提交语义不变）；不同分区
+    可并发推进，因此吞吐随分区数/受并发上限放大。``concurrency`` 仅供测试注入。
     """
     beat = touch or touch_heartbeat
     record = record_attempt or _record_failed_attempt
@@ -140,94 +146,127 @@ async def run_consume_loop(consumer, process=None, touch=None, record_attempt=No
     except (TypeError, ValueError):
         accepts_parse_profile = False
 
-    last_committed_offset: int | None = None
+    # 每个 (topic, partition) 已提交到的最末 offset（仅用于 halt 文案与诊断）。
+    last_committed: dict[tuple[str, int], int] = {}
+    # aiokafka 的 commit 调用串行化：分区任务并发时也不并发调用同一个 client。
+    commit_lock = asyncio.Lock()
+    max_concurrency = max(
+        1,
+        int(concurrency if concurrency is not None else settings.DOC_PROCESSING_CONCURRENCY),
+    )
 
-    async def commit_handled(msg) -> None:
-        """按条显式提交：只把「这一条」的位点推进一格（``msg.offset + 1``）。
+    async def handle_partition(records) -> None:
+        """顺序处理**同一个 partition** 的一批消息（保序 + 按条提交）。"""
 
-        为什么必须显式按条提交（评审 B1）：aIoKafka 的 ``getmany`` 在返回批次时
-        已把 position 推到批尾+1，无参 ``commit()`` 会把本批中尚未处理/失败的消息
-        一并划过（失败不重投 + 批尾静默丢弃）。显式提交后"每条成功才推进一格"
-        成为可验证事实——失败停住即从最后成功点重投。
-        """
-        nonlocal last_committed_offset
-        tp = TopicPartition(msg.topic, msg.partition)
-        await consumer.commit({tp: OffsetAndMetadata(msg.offset + 1, "")})
-        last_committed_offset = msg.offset
+        async def commit_handled(msg) -> None:
+            """按条显式提交：只把「这一条」的位点推进一格（``msg.offset + 1``）。
+
+            为什么必须显式按条提交（评审 B1）：aIoKafka 的 ``getmany`` 在返回批次时
+            已把 position 推到批尾+1，无参 ``commit()`` 会把本批中尚未处理/失败的消息
+            一并划过（失败不重投 + 批尾静默丢弃）。显式提交后"每条成功才推进一格"
+            成为可验证事实——失败停住即从最后成功点重投。
+            """
+            tp = TopicPartition(msg.topic, msg.partition)
+            async with commit_lock:
+                await consumer.commit({tp: OffsetAndMetadata(msg.offset + 1, "")})
+            last_committed[(msg.topic, msg.partition)] = msg.offset
+
+        for msg in records:
+            logger.info(f"Received task: {msg.value}")
+            data = msg.value
+            if not isinstance(data, dict):
+                # 非 dict 消息直接跳过并提交偏移，避免 AttributeError 杀死循环
+                logger.warning(f"Skipping non-dict message: {type(data).__name__}")
+                await commit_handled(msg)
+                continue
+
+            doc_id = data.get("document_id")
+            job_id = data.get("job_id")
+            parse_profile = data.get("parse_profile")
+
+            if not doc_id:
+                logger.warning("Received message without document_id")
+                await commit_handled(msg)
+                continue
+
+            try:
+                # 档位必须按关键字传入：默认 DocumentProcessor.process
+                # 的第三位置参是 on_progress，位置传参会让它变成字符串，
+                # 后续 notify() TypeError（评审 REQUEST CHANGES）。
+                if parse_profile and accepts_parse_profile:
+                    processed = await callback(doc_id, job_id, parse_profile=parse_profile)
+                else:
+                    processed = await callback(doc_id, job_id)
+            except Exception as e:
+                # 未分类异常（防御网；真实 processor 内部已兜底）：按失败处理，
+                # 绝不允许把异常当成"处理过了"提交偏移，也不允许静默吞掉。
+                processed = False
+                logger.error(f"Error processing message: {e}", exc_info=True)
+
+            if processed is DEFERRED:
+                # A3-P0：未了结（锁竞争）——不提交、不记账；回卷该分区
+                # 偏移做延迟重投。须停止本分区本批后续消息：否则按条
+                # 提交会越过这条未了结消息，把它永久跳过。
+                await _defer_message(consumer, msg)
+                return
+
+            if processed is False:
+                # 文档级失败：不提交该条偏移。重试预算见 _record_failed_attempt。
+                attempts = await record(job_id)
+                if attempts >= MAX_DELIVERY_ATTEMPTS:
+                    logger.error(
+                        "[CONSUMER] document %s failed %d time(s); giving up on "
+                        "this message (terminal commit, dead-letter semantics): "
+                        "doc/job already marked FAILED; manual retry: "
+                        "POST /api/v1/knowledge/rebuild/%s",
+                        doc_id,
+                        attempts,
+                        doc_id,
+                    )
+                    await commit_handled(msg)
+                    continue
+                last = last_committed.get((msg.topic, msg.partition))
+                raise RedeliveryHalt(
+                    f"document {doc_id} (job {job_id}) processing failed at "
+                    f"topic={msg.topic} partition={msg.partition} "
+                    f"offset={msg.offset} (attempt {attempts}/"
+                    f"{MAX_DELIVERY_ATTEMPTS}); "
+                    + (
+                        f"last committed offset = {last}"
+                        if last is not None
+                        else "no offset committed in this process run"
+                    )
+                    + "; this message and any messages after it in this batch "
+                    "were NOT committed and will be redelivered after restart"
+                )
+
+            # True（或其他真值）：消息已了结，按条提交
+            await commit_handled(msg)
 
     while True:
         batches = await consumer.getmany(timeout_ms=POLL_TIMEOUT_MS)
         beat()
-        for records in batches.values():
-            for msg in records:
-                logger.info(f"Received task: {msg.value}")
-                data = msg.value
-                if not isinstance(data, dict):
-                    # 非 dict 消息直接跳过并提交偏移，避免 AttributeError 杀死循环
-                    logger.warning(f"Skipping non-dict message: {type(data).__name__}")
-                    await commit_handled(msg)
-                    continue
+        partition_batches = [records for records in batches.values() if records]
+        if not partition_batches:
+            continue
+        # 同一 partition 一个任务（顺序处理）；不同 partition 并发，受
+        # DOC_PROCESSING_CONCURRENCY 限制（背压，避免同时吃满 CPU/内存）。
+        semaphore = asyncio.Semaphore(max_concurrency)
 
-                doc_id = data.get("document_id")
-                job_id = data.get("job_id")
-                parse_profile = data.get("parse_profile")
+        async def run_limited(records, _sem=semaphore) -> None:
+            async with _sem:
+                await handle_partition(records)
 
-                if doc_id:
-                    try:
-                        # 档位必须按关键字传入：默认 DocumentProcessor.process
-                        # 的第三位置参是 on_progress，位置传参会让它变成字符串，
-                        # 后续 notify() TypeError（评审 REQUEST CHANGES）。
-                        if parse_profile and accepts_parse_profile:
-                            processed = await callback(doc_id, job_id, parse_profile=parse_profile)
-                        else:
-                            processed = await callback(doc_id, job_id)
-                    except Exception as e:
-                        # 未分类异常（防御网；真实 processor 内部已兜底）：按失败处理，
-                        # 绝不允许把异常当成"处理过了"提交偏移，也不允许静默吞掉。
-                        processed = False
-                        logger.error(f"Error processing message: {e}", exc_info=True)
-
-                    if processed is DEFERRED:
-                        # A3-P0：未了结（锁竞争）——不提交、不记账；回卷该分区
-                        # 偏移做延迟重投。须停止本分区本批后续消息：否则按条
-                        # 提交会越过这条未了结消息，把它永久跳过。
-                        await _defer_message(consumer, msg)
-                        break
-
-                    if processed is False:
-                        # 文档级失败：不提交该条偏移。重试预算见 _record_failed_attempt。
-                        attempts = await record(job_id)
-                        if attempts >= MAX_DELIVERY_ATTEMPTS:
-                            logger.error(
-                                "[CONSUMER] document %s failed %d time(s); giving up on "
-                                "this message (terminal commit, dead-letter semantics): "
-                                "doc/job already marked FAILED; manual retry: "
-                                "POST /api/v1/knowledge/rebuild/%s",
-                                doc_id,
-                                attempts,
-                                doc_id,
-                            )
-                            await commit_handled(msg)
-                            continue
-                        raise RedeliveryHalt(
-                            f"document {doc_id} (job {job_id}) processing failed at "
-                            f"topic={msg.topic} partition={msg.partition} "
-                            f"offset={msg.offset} (attempt {attempts}/"
-                            f"{MAX_DELIVERY_ATTEMPTS}); "
-                            + (
-                                f"last committed offset = {last_committed_offset}"
-                                if last_committed_offset is not None
-                                else "no offset committed in this process run"
-                            )
-                            + "; this message and any messages after it in this batch "
-                            "were NOT committed and will be redelivered after restart"
-                        )
-
-                    # True（或其他真值）：消息已了结，按条提交
-                    await commit_handled(msg)
-                else:
-                    logger.warning("Received message without document_id")
-                    await commit_handled(msg)
+        results = await asyncio.gather(
+            *(run_limited(records) for records in partition_batches),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                # RedeliveryHalt 向上抛给 supervise()/容器重启；其它 Kafka/DB 异常
+                # 由 consume() 记录并结束本进程（未经处理的消息偏移未提交，
+                # 重启后从已提交位点重投）。其余已完成的分区提交保持有效。
+                raise result
 
 
 async def consume():
