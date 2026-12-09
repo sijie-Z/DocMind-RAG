@@ -23,6 +23,9 @@ export const useWorkflowStore = defineStore('workflow', () => {
   const currentWorkflowId = ref<number | null>(null)
   const workflowName = ref('')
   const workflowDescription = ref('')
+  // 批次五十一：版本指针（null = 尚未生成/未知；历史工作流在首次保存前为 null）
+  const currentVersionNumber = ref<number | null>(null)
+  const publishedVersionNumber = ref<number | null>(null)
 
   // 节点和边
   const nodes = ref<WorkflowNode[]>([])
@@ -95,12 +98,38 @@ export const useWorkflowStore = defineStore('workflow', () => {
     currentWorkflowId.value = null
     workflowName.value = ''
     workflowDescription.value = ''
+    currentVersionNumber.value = null
+    publishedVersionNumber.value = null
   }
 
-  const loadWorkflow = (workflow: { id: number; name: string; description?: string; flow_data?: { nodes: WorkflowNode[]; edges: WorkflowEdge[] } }) => {
+  /** 更新版本指针（保存/发布/回滚/加载响应共用）。 */
+  const setVersionInfo = (
+    current: number | null | undefined,
+    published: number | null | undefined,
+  ) => {
+    currentVersionNumber.value = typeof current === 'number' ? current : null
+    publishedVersionNumber.value = typeof published === 'number' ? published : null
+  }
+
+  const loadWorkflow = (workflow: {
+    id: number
+    name: string
+    description?: string
+    flow_data?: { nodes: WorkflowNode[]; edges: WorkflowEdge[] }
+    current_version_number?: number | null
+    published_version_number?: number | null
+  }) => {
     currentWorkflowId.value = workflow.id
     workflowName.value = workflow.name
     workflowDescription.value = workflow.description || ''
+    currentVersionNumber.value =
+      typeof workflow.current_version_number === 'number'
+        ? workflow.current_version_number
+        : null
+    publishedVersionNumber.value =
+      typeof workflow.published_version_number === 'number'
+        ? workflow.published_version_number
+        : null
     if (workflow.flow_data) {
       nodes.value = workflow.flow_data.nodes || []
       edges.value = workflow.flow_data.edges || []
@@ -171,6 +200,8 @@ export const useWorkflowStore = defineStore('workflow', () => {
     currentWorkflowId,
     workflowName,
     workflowDescription,
+    currentVersionNumber,
+    publishedVersionNumber,
     nodes,
     edges,
     selectedNode,
@@ -193,6 +224,7 @@ export const useWorkflowStore = defineStore('workflow', () => {
     updateNodeData,
     clearWorkflow,
     loadWorkflow,
+    setVersionInfo,
     startExecution,
     addExecutionLog,
     updateNodeExecution,

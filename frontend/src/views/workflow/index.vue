@@ -185,6 +185,13 @@
           {{ t('workflow.history.truncated', { count: historyTotal }) }}
         </p>
         <n-descriptions v-if="selectedExecution" bordered :column="1" class="mt-4">
+          <n-descriptions-item :label="t('workflow.history.version')">
+            {{
+              selectedExecution.version_number != null
+                ? `v${selectedExecution.version_number}`
+                : t('workflow.history.unknownVersion')
+            }}
+          </n-descriptions-item>
           <n-descriptions-item :label="t('workflow.history.detailTitle')">
             <n-timeline>
               <n-timeline-item
@@ -250,6 +257,7 @@ const historyLoading = ref(false)
 const historyError = ref(false)
 const historyRows = ref<ExecutionSummary[]>([])
 const selectedExecution = ref<{
+  version_number?: number | null
   node_results?: NodeResultItem[]
 } | null>(null)
 
@@ -261,6 +269,9 @@ const nodeStatusType = (status: string) =>
 const historyColumns = [
   { title: () => t('workflow.history.startedAt'), key: 'started_at',
     render: (row: ExecutionSummary) => row.started_at ? formatDateTime(row.started_at, locale.value) : '-' },
+  { title: () => t('workflow.history.version'), key: 'version_number',
+    render: (row: ExecutionSummary) => row.version_number != null
+      ? `v${row.version_number}` : t('workflow.history.unknownVersion') },
   { title: () => t('workflow.history.nodeStatus'), key: 'status',
     render: (row: ExecutionSummary) => t(`workflow.history.status.${row.status}`) },
   { title: () => t('workflow.history.duration'), key: 'duration',
@@ -385,7 +396,7 @@ const openHistory = async (workflowId: number) => {
 const openExecutionDetail = async (executionId: number) => {
   try {
     const res = await getExecution(executionId)
-    const data = apiUnwrap<{ node_results?: NodeResultItem[] } | null>(res)
+    const data = apiUnwrap<{ version_number?: number | null; node_results?: NodeResultItem[] } | null>(res)
     selectedExecution.value = data || null
   } catch (error) {
     message.error(t('workflow.history.detailFailed') + '：' + getErrorMessage(error, t('common.tryAgain')))
