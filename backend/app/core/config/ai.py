@@ -332,6 +332,33 @@ class AISettings(BaseSettings):
     RAG_ENABLE_QUERY_DECOMPOSITION: bool = True
     RAG_DECOMPOSITION_MAX_SUBQUERIES: int = 4
 
+    # GraphRAG retrieval arm（批次五十四）：默认关闭，开启后作为 keyword/vector
+    # 之外的第三路 RRF 候选。图谱候选必须有真实 chunk 证据，并在取 chunk 前
+    # 应用 viewer/org ACL；图谱臂失败/超时降级为空，不影响 hybrid 臂。
+    GRAPH_RAG_ENABLED: bool = False
+    # 1–2 跳（任务书口径）；超过 2 跳不做。
+    GRAPH_RAG_MAX_HOPS: int = Field(default=2, ge=1, le=2)
+    GRAPH_RAG_MAX_SEEDS: int = Field(default=5, ge=1, le=20)
+    GRAPH_RAG_MAX_NEIGHBORS: int = Field(default=20, ge=1, le=100)
+    GRAPH_RAG_MAX_CANDIDATES: int = Field(default=20, ge=1, le=100)
+    GRAPH_RAG_MIN_CONFIDENCE: float = Field(default=0.3, ge=0.0, le=1.0)
+    # 图谱臂在 RRF 中的权重：图谱是**支持性**第三路（2 跳扩展噪声高于
+    # 词面/向量臂）。0.1 由 graph_multihop 切片校准：低权重避免图候选把
+    # exact 命中挤下榜首，同时在 hybrid 空结果/弱结果查询上补召回；0 = 关闭融合。
+    GRAPH_RAG_RRF_WEIGHT: float = Field(default=0.1, ge=0.0, le=1.0)
+    # 检索臂延迟预算（秒）：超时按空结果降级（只记指标/debug，不污染 degraded）。
+    GRAPH_RAG_TIMEOUT_SECONDS: float = Field(default=0.5, ge=0.05, le=10.0)
+    # 抽取：按 chunk 批量调用；单批超时回退正则。模型空 = DEEPSEEK_MODEL。
+    GRAPH_RAG_EXTRACT_MODEL: str | None = None
+    GRAPH_RAG_EXTRACT_BATCH_SIZE: int = Field(default=4, ge=1, le=20)
+    GRAPH_RAG_EXTRACT_TIMEOUT_SECONDS: float = Field(default=60.0, ge=1.0, le=300.0)
+    # 单批 LLM 超时（不超过文档总预算）；超时批回退正则，不拖死 worker。
+    GRAPH_RAG_EXTRACT_BATCH_TIMEOUT_SECONDS: float = Field(default=20.0, ge=1.0, le=120.0)
+    GRAPH_RAG_EXTRACT_MAX_ENTITIES_PER_CHUNK: int = Field(default=10, ge=1, le=50)
+    GRAPH_RAG_EXTRACT_MAX_RELATIONS_PER_CHUNK: int = Field(default=10, ge=1, le=50)
+    # 查询侧 LLM 实体抽取（默认关闭：词表/别名匹配是确定性路径）。
+    GRAPH_RAG_QUERY_LLM_ENABLED: bool = False
+
     # Privacy & security
     ENABLE_PII_MASKING: bool = True
 

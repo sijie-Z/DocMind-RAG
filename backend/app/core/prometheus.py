@@ -161,6 +161,34 @@ def _build_metrics() -> dict[str, Any]:
         "RAG retrieval latency",
         buckets=[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0],
     )
+    # 批次五十四：GraphRAG 检索臂 / 抽取的独立观测口径。
+    # outcome: ok / empty / disabled / error / timeout；失败只记指标，不进
+    # pipeline 的 degraded（可选臂不得把正常检索拖成故障态）。
+    m["GRAPH_RAG_RETRIEVAL_TOTAL"] = Counter(
+        "graph_rag_retrieval_total",
+        "GraphRAG retrieval arm executions by outcome",
+        ["outcome"],
+    )
+    m["GRAPH_RAG_RETRIEVAL_LATENCY"] = Histogram(
+        "graph_rag_retrieval_latency_seconds",
+        "GraphRAG retrieval arm latency",
+        buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5],
+    )
+    m["GRAPH_RAG_CANDIDATES"] = Histogram(
+        "graph_rag_candidates",
+        "GraphRAG candidates produced per query",
+        buckets=[0, 1, 2, 3, 5, 8, 13, 21, 34],
+    )
+    m["GRAPH_RAG_EXTRACTION_TOTAL"] = Counter(
+        "graph_rag_extraction_total",
+        "GraphRAG document extractions by method",
+        ["method"],
+    )
+    m["GRAPH_RAG_EXTRACTION_LATENCY"] = Histogram(
+        "graph_rag_extraction_latency_seconds",
+        "GraphRAG chunk-batched extraction latency",
+        buckets=[0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0],
+    )
     m["RAG_CACHE_HITS"] = Counter("rag_cache_hits_total", "Cache hits", ["cache_type"])
     m["RAG_CACHE_MISSES"] = Counter("rag_cache_misses_total", "Cache misses")
     m["RAG_CACHE_EVICTIONS"] = Counter(
@@ -322,6 +350,11 @@ RAG_RETRIEVAL_HITS = _LazyMetric("RAG_RETRIEVAL_HITS")
 RAG_RETRIEVAL_ERRORS = _LazyMetric("RAG_RETRIEVAL_ERRORS")
 RAG_RETRIEVAL_UNAVAILABLE = _LazyMetric("RAG_RETRIEVAL_UNAVAILABLE")
 RAG_RETRIEVAL_LATENCY = _LazyMetric("RAG_RETRIEVAL_LATENCY")
+GRAPH_RAG_RETRIEVAL_TOTAL = _LazyMetric("GRAPH_RAG_RETRIEVAL_TOTAL")
+GRAPH_RAG_RETRIEVAL_LATENCY = _LazyMetric("GRAPH_RAG_RETRIEVAL_LATENCY")
+GRAPH_RAG_CANDIDATES = _LazyMetric("GRAPH_RAG_CANDIDATES")
+GRAPH_RAG_EXTRACTION_TOTAL = _LazyMetric("GRAPH_RAG_EXTRACTION_TOTAL")
+GRAPH_RAG_EXTRACTION_LATENCY = _LazyMetric("GRAPH_RAG_EXTRACTION_LATENCY")
 RAG_CACHE_HITS = _LazyMetric("RAG_CACHE_HITS")
 RAG_CACHE_MISSES = _LazyMetric("RAG_CACHE_MISSES")
 RAG_CACHE_EVICTIONS = _LazyMetric("RAG_CACHE_EVICTIONS")

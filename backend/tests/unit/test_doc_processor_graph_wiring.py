@@ -50,6 +50,9 @@ def _harness(monkeypatch):
 
     async def fake_replace(doc, chunks_data, embeddings):
         events.append("replace")
+        # 真实实现会回写 DB chunk id（图谱 mention 的证据锚点）。
+        for index, chunk_data in enumerate(chunks_data):
+            chunk_data["chunk_id"] = f"chunk-{index}"
 
     async def fake_success(document_id, chunks_data, job_id):
         events.append("success")
@@ -84,7 +87,17 @@ def _patch_graph(monkeypatch, recorder, *, result=None, error=None):
         recorder.append(kwargs)
         if error is not None:
             raise error
-        return result if result is not None else {"status": "extracted", "entities": 2}
+        return (
+            result
+            if result is not None
+            else {
+                "status": "extracted",
+                "entities": 2,
+                "mentions": 2,
+                "relations": 1,
+                "method": "llm",
+            }
+        )
 
     # 挂到模块级单例引用上，而不是在单例实例上 setattr：实例级 patch 在
     # monkeypatch undo 时会把 bound method 写回实例 __dict__，永久遮蔽后续
@@ -108,7 +121,9 @@ async def test_index_success_triggers_graph_ingest_with_real_params(monkeypatch)
     kw = calls[0]
     assert kw["document_id"] == "doc-1"
     assert kw["organization_id"] == 3, "必须用真实组织 id（非硬编码默认 1）"
-    assert "DocMind 架构文档" in kw["text"], "text 必须来自 chunk 全文"
+    assert kw["chunks"] == [{"chunk_id": "chunk-0", "text": CHUNK_TEXT}], (
+        "必须传真实 chunk id + 原文（证据 mention 的 provenance 锚点）"
+    )
     assert kw["llm_client"] is SENTINEL_CLIENT, "必须传真实 llm_client（此前缺口）"
 
 
@@ -132,10 +147,20 @@ async def test_graph_failure_is_non_blocking_document_still_indexed(monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_graph_skip_status_does_not_affect_processing(monkeypatch):
+async def test_empty_graph_result_does_not_affect_processing(monkeypatch):
     processor, events = _harness(monkeypatch)
     calls: list[dict] = []
-    _patch_graph(monkeypatch, calls, result={"status": "skipped", "entities": 0})
+    _patch_graph(
+        monkeypatch,
+        calls,
+        result={
+            "status": "empty",
+            "entities": 0,
+            "mentions": 0,
+            "relations": 0,
+            "method": "fallback",
+        },
+    )
 
     ok = await processor.process("doc-1", 7)
 
