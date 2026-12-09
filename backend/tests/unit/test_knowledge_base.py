@@ -347,11 +347,11 @@ class TestPipelineKnowledgeBaseFilter:
 
         monkeypatch.setattr(settings, "RAG_ENABLE_RERANKER", False)
         pipeline = RAGPipeline()
-        calls: dict = {}
+        calls: list = []
         query = f"scope-hit-{uuid.uuid4().hex}"
 
         async def _fake_retrieve(*args, **kwargs):
-            calls["document_ids"] = args[3] if len(args) > 3 else kwargs.get("document_ids")
+            calls.append(args[3] if len(args) > 3 else kwargs.get("document_ids"))
             return [], [], None, []
 
         pipeline.retriever.retrieve = AsyncMock(side_effect=_fake_retrieve)
@@ -394,7 +394,10 @@ class TestPipelineKnowledgeBaseFilter:
 
         mock_meta.assert_awaited_once()
         mock_kb.assert_awaited_once()
-        assert calls["document_ids"] == ["doc-other"]
+        # 原契约（R1 恢复）：KB ∩ tags ∩ document_ids 收窄后的 id 才进 retriever。
+        assert calls[0] == ["doc-tagged"]
+        # 不同 scope 的第三次调用带自己的 document_ids，绝不借用上一 scope。
+        assert calls == [["doc-tagged"], ["doc-other"]]
         assert debug["cache_hit"] is True and debug["cache_type"] == "exact"
         assert pipeline.retriever.retrieve.await_count == 2, (
             "同 scope 重复查询命中缓存；不同 document_ids scope 必须重新检索"
