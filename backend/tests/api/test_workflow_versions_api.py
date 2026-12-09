@@ -522,6 +522,35 @@ async def test_publish_rollback_rbac_and_cross_org_404():
         )
         assert response.status_code == 404
 
+        # 版本归属：另一个 workflow 有 v3，但当前 workflow 只有 v1；
+        # 若不校验 workflow 归属（只按 version_number 全局查），会错误地发布他人版本。
+        other = await _create_workflow(factory, admin_a, name="other-wf")
+        other_id = other["id"]
+        for node_count in (4, 5):
+            await _call(
+                factory,
+                admin_a,
+                "PUT",
+                f"/api/v1/workflows/{other_id}",
+                json={"flow_data": _flow(node_count)},
+            )
+        for path in ("publish", "rollback"):
+            response = await _call(
+                factory,
+                admin_a,
+                "POST",
+                f"/api/v1/workflows/{workflow_id}/{path}",
+                json={"version_number": 3},
+            )
+            assert response.status_code == 404, (path, response.text)
+        response = await _call(
+            factory,
+            admin_a,
+            "GET",
+            f"/api/v1/workflows/{workflow_id}/versions/diff?from=1&to=3",
+        )
+        assert response.status_code == 404
+
         # 平台超管可管理任意组织工作流。
         response = await _call(
             factory,
