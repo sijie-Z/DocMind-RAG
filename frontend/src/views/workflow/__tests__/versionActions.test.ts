@@ -97,6 +97,7 @@ type EditorVm = {
   canManageVersions: boolean
   currentWorkflowId: number | null
   confirmRollback: (versionNumber: number) => void
+  confirmPublish: (versionNumber: number) => void
   confirmPublishCurrent: () => void
 }
 
@@ -208,5 +209,20 @@ describe('workflow editor · 版本发布/回滚入口（批次五十一）', ()
 
     expect(dialogWarning).toHaveBeenCalledTimes(1)
     expect(apiMocks.publishWorkflowVersion).toHaveBeenCalledWith(7, 3)
+  })
+
+  it('版本历史里发布指定版本也先确认', async () => {
+    const wrapper = await mountEditor()
+    const vm = wrapper.findComponent(WorkflowEditor).vm as unknown as EditorVm
+
+    vm.confirmPublish(2)
+    expect(dialogWarning).toHaveBeenCalledTimes(1)
+    expect(dialogState.calls[0].content).toContain('v2')
+    expect(apiMocks.publishWorkflowVersion).not.toHaveBeenCalled()
+
+    dialogState.decision = 'confirm'
+    vm.confirmPublish(2)
+    await flushPromises()
+    expect(apiMocks.publishWorkflowVersion).toHaveBeenCalledWith(7, 2)
   })
 })

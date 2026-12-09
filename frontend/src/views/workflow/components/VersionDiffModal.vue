@@ -40,6 +40,20 @@
             {{ t('workflow.versions.descriptionChanged') }}
           </p>
 
+          <section v-if="diff.config.changed.length" class="mt-3" data-testid="workflow-diff-config">
+            <h4 class="mb-1 text-sm font-medium">{{ t('workflow.versions.diffConfig') }}</h4>
+            <ul class="text-xs text-gray-600 dark:text-gray-300">
+              <li
+                v-for="change in diff.config.changed"
+                :key="change.field"
+                class="font-mono break-all"
+              >
+                {{ change.field }}: {{ formatConfigValue(change.before) }} →
+                {{ formatConfigValue(change.after) }}
+              </li>
+            </ul>
+          </section>
+
           <div class="mt-4 grid gap-4 sm:grid-cols-2">
             <section>
               <h4 class="mb-1 text-sm font-medium">{{ t('workflow.versions.diffNodes') }}</h4>
@@ -156,8 +170,15 @@ const isEmpty = computed(() => {
     summary.edges_added === 0 &&
     summary.edges_removed === 0 &&
     summary.edges_modified === 0 &&
+    summary.config_changed === 0 &&
     !props.diff.name_changed &&
     !props.diff.description_changed
   )
 })
+
+function formatConfigValue(value: unknown): string {
+  if (value === null || value === undefined) return '—'
+  if (Array.isArray(value)) return value.length ? value.join(', ') : '[]'
+  return String(value)
+}
 </script>

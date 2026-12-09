@@ -1800,6 +1800,7 @@ export default {
       diffEmpty: '2 つのバージョンは同一です',
       diffNodes: 'ノード',
       diffEdges: '接続',
+      diffConfig: '実行設定',
       diffAdded: '追加',
       diffRemoved: '削除',
       diffModified: '変更',

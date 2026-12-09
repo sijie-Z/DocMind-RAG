@@ -91,6 +91,12 @@ export interface WorkflowDiffEdge {
   fields?: string[]
 }
 
+export interface WorkflowDiffConfigChange {
+  field: string
+  before: unknown
+  after: unknown
+}
+
 export interface WorkflowVersionDiff {
   from: WorkflowVersionSummary
   to: WorkflowVersionSummary
@@ -106,6 +112,9 @@ export interface WorkflowVersionDiff {
     removed: WorkflowDiffEdge[]
     modified: WorkflowDiffEdge[]
   }
+  config: {
+    changed: WorkflowDiffConfigChange[]
+  }
   summary: {
     nodes_added: number
     nodes_removed: number
@@ -113,6 +122,7 @@ export interface WorkflowVersionDiff {
     edges_added: number
     edges_removed: number
     edges_modified: number
+    config_changed: number
   }
   truncated: boolean
 }

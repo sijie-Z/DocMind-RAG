@@ -1812,6 +1812,7 @@ export default {
       diffEmpty: 'The two versions are identical',
       diffNodes: 'Nodes',
       diffEdges: 'Connections',
+      diffConfig: 'Runtime config',
       diffAdded: 'Added',
       diffRemoved: 'Removed',
       diffModified: 'Modified',

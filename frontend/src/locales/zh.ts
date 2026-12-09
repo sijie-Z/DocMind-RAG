@@ -1819,6 +1819,7 @@ export default {
       diffEmpty: '两个版本内容一致',
       diffNodes: '节点',
       diffEdges: '连线',
+      diffConfig: '运行配置',
       diffAdded: '新增',
       diffRemoved: '删除',
       diffModified: '修改',

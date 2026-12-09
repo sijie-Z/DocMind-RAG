@@ -985,9 +985,7 @@ async function publishVersion(versionNumber: number) {
   }
 }
 
-function confirmPublishCurrent() {
-  const versionNumber = workflowStore.currentVersionNumber
-  if (!versionNumber) return
+function confirmPublish(versionNumber: number) {
   dialog.warning({
     title: t('workflow.versions.publishConfirmTitle'),
     content: t('workflow.versions.publishConfirmContent', { version: versionNumber }),
@@ -995,6 +993,12 @@ function confirmPublishCurrent() {
     negativeText: t('common.cancel'),
     onPositiveClick: () => publishVersion(versionNumber),
   })
+}
+
+function confirmPublishCurrent() {
+  const versionNumber = workflowStore.currentVersionNumber
+  if (!versionNumber) return
+  confirmPublish(versionNumber)
 }
 
 async function performRollback(versionNumber: number) {
@@ -1467,6 +1471,7 @@ const getNodeIconComponent = (type: string) => NODE_ICON_MAP[type] || AppsOutlin
   loadMoreVersions,
   openVersionHistory,
   publishVersion,
+  confirmPublish,
   confirmPublishCurrent,
   confirmRollback,
   openVersionDiff,

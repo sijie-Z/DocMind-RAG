@@ -90,6 +90,9 @@ const DIFF: WorkflowVersionDiff = {
     removed: [],
     modified: [{ id: 'e1', fields: ['target'] }],
   },
+  config: {
+    changed: [{ field: 'max_tokens', before: 1000, after: 2000 }],
+  },
   summary: {
     nodes_added: 1,
     nodes_removed: 1,
@@ -97,6 +100,7 @@ const DIFF: WorkflowVersionDiff = {
     edges_added: 0,
     edges_removed: 0,
     edges_modified: 1,
+    config_changed: 1,
   },
   truncated: false,
 }
@@ -171,6 +175,9 @@ describe('VersionDiffModal', () => {
     expect(text).toContain('in1')
     expect(text).toContain('e1')
     expect(text).toContain('target')
+    expect(text).toContain('max_tokens')
+    expect(text).toContain('2000')
+    expect(wrapper.find('[data-testid="workflow-diff-config"]').exists()).toBe(true)
     expect(text).not.toContain('旧文本')
     expect(text).not.toContain('SENSITIVE')
   })

@@ -1808,6 +1808,7 @@ export default {
       diffEmpty: 'Les deux versions sont identiques',
       diffNodes: 'Nœuds',
       diffEdges: 'Liaisons',
+      diffConfig: 'Configuration d’exécution',
       diffAdded: 'Ajoutés',
       diffRemoved: 'Supprimés',
       diffModified: 'Modifiés',

@@ -979,7 +979,7 @@
       :action-loading-version="versionActionLoading"
       @refresh="loadVersions"
       @load-more="loadMoreVersions"
-      @publish="publishVersion"
+      @publish="confirmPublish"
       @rollback="confirmRollback"
       @diff="openVersionDiff"
     />
@@ -1091,6 +1091,7 @@ const {
   loadMoreVersions,
   openVersionHistory,
   publishVersion,
+  confirmPublish,
   confirmPublishCurrent,
   confirmRollback,
   openVersionDiff,
