@@ -336,8 +336,13 @@ async def resolve_execution_version(db: AsyncSession, workflow: Workflow) -> Wor
 
     指针指向外 workflow 的脏数据一律忽略（``get_version_by_id`` 同时校验
     workflow_id），绝不把别的 workflow 的快照拿来执行。
+
+    使用 ``getattr`` 读取指针：执行端点历史上允许轻量 fake/SimpleNamespace
+    workflow（issue #268 超管无组织判据），缺列时按「无版本」降级，保持旧行为。
     """
-    for version_id in (workflow.published_version_id, workflow.current_version_id):
+    published_version_id = getattr(workflow, "published_version_id", None)
+    current_version_id = getattr(workflow, "current_version_id", None)
+    for version_id in (published_version_id, current_version_id):
         version = await get_version_by_id(db, workflow.id, version_id)
         if version is not None:
             return version

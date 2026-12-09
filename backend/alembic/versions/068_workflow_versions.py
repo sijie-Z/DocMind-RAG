@@ -201,9 +201,37 @@ def upgrade() -> None:
     _ensure_execution_indexes()
 
 
+def _has_other_workflow_id_index() -> bool:
+    inspector = sa.inspect(op.get_bind())
+    for index in inspector.get_indexes(EXECUTIONS):
+        if index.get("name") == EXECUTION_INDEXES[0][0]:
+            continue
+        column_names = index.get("column_names") or []
+        if column_names and column_names[0] == "workflow_id":
+            return True
+    return False
+
+
+def _ensure_mysql_fk_supporting_index() -> None:
+    """MySQL 005 内联外键的隐式 ``workflow_id`` 索引会被 068 复合索引替代。
+
+    InnoDB 在已有 FK 的表上创建以 ``workflow_id`` 打头的复合索引后，会移除
+    原先外键自动生成的隐式索引（实测 MySQL 8.0）。downgrade 若直接 DROP 复合
+    索引会触发 1553「Cannot drop index ... needed in a foreign key constraint」。
+    因此在删索引前确认仍有另一个以 ``workflow_id`` 打头的索引；没有就补建
+    ``workflow_id``（与 005 隐式索引同名），再删 068 复合索引。
+    """
+    if op.get_bind().dialect.name != "mysql":
+        return
+    if _has_other_workflow_id_index():
+        return
+    op.create_index("workflow_id", EXECUTIONS, ["workflow_id"])
+
+
 def downgrade() -> None:
     # 先删执行记录上的索引/列（workflow_versions 的引用方），再删 workflows
     # 指针列，最后删版本表——避免 MySQL 因残留外键拒绝 drop_table。
+    _ensure_mysql_fk_supporting_index()
     existing_execution_indexes = _index_names(EXECUTIONS)
     for name, _columns_tuple in EXECUTION_INDEXES:
         if name in existing_execution_indexes:

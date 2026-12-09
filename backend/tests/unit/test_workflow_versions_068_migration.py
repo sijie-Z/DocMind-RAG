@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import sqlalchemy as sa
 from alembic.config import Config
@@ -302,6 +303,12 @@ class _RecordingOp:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str, str | None]] = []
 
+    def get_bind(self):
+        return SimpleNamespace(dialect=SimpleNamespace(name="mysql"))
+
+    def create_index(self, name, table_name, _columns=None):
+        self.calls.append(("create_index", name, table_name))
+
     def drop_index(self, name, table_name=None):
         self.calls.append(("drop_index", name, table_name))
 
@@ -333,8 +340,14 @@ def test_downgrade_drops_execution_references_before_version_table(monkeypatch):
         "_index_names",
         lambda table: {EXECUTION_INDEX} if table == EXECUTIONS else set(),
     )
+    # 模拟 MySQL 068 upgrade 后 005 的隐式 workflow_id 索引已被复合索引替代。
+    monkeypatch.setattr(module, "_has_other_workflow_id_index", lambda: False)
 
     module.downgrade()
+
+    create_index_at = recorder.calls.index(("create_index", "workflow_id", EXECUTIONS))
+    drop_index_at = recorder.calls.index(("drop_index", EXECUTION_INDEX, EXECUTIONS))
+    assert create_index_at < drop_index_at, "必须先补 FK 支撑索引再删 068 复合索引（MySQL 1553）"
 
     drop_table_index = recorder.calls.index(("drop_table", VERSIONS, None))
     for index, (kind, table_name, _column) in enumerate(recorder.calls):
