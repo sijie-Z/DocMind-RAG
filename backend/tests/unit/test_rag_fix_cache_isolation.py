@@ -20,6 +20,7 @@ class _FakeRedis:
     def __init__(self):
         self.values: dict[str, str] = {}
         self.members: dict[str, dict[str, int]] = {}
+        self.expires: dict[str, int] = {}
 
     def pipeline(self):
         return self
@@ -29,6 +30,9 @@ class _FakeRedis:
 
     def zadd(self, key: str, mapping: dict[str, int]) -> None:
         self.members.setdefault(key, {}).update(mapping)
+
+    def expire(self, key: str, ttl: int) -> None:
+        self.expires[key] = ttl
 
     async def execute(self) -> list:
         return []

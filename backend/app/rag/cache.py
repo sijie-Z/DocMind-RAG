@@ -1007,6 +1007,9 @@ class SemanticCache:
             pipe = rc.pipeline()
             pipe.setex(cache_key, self.ttl, json.dumps(data, ensure_ascii=False))
             pipe.zadd(index_key, {cache_key: score})
+            # 批次四十九 R5：索引 zset 也必须有 TTL。否则 generation/viewer
+            # 分域换代后旧索引集合永远无主（成员 key 已过期），持续累积。
+            pipe.expire(index_key, max(1, int(self.ttl or 3600)))
             await pipe.execute()
             logger.info("Semantic cache stored: query_len=%d", len(query))
         except Exception as e:

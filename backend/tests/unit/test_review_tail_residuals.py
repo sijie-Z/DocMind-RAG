@@ -387,12 +387,17 @@ class _FakePipe:
     def zadd(self, *a):
         self.ops.append(("zadd", a))
 
+    def expire(self, *a):
+        self.ops.append(("expire", a))
+
     async def execute(self):
         for op, a in self.ops:
             if op == "setex":
                 await self.r.setex(*a)
-            else:
+            elif op == "zadd":
                 await self.r.zadd(*a)
+            else:
+                self.r.expire(*a)
 
 
 class _FakeRedis:
@@ -401,6 +406,7 @@ class _FakeRedis:
     def __init__(self):
         self.kv: dict = {}
         self.z: dict = {}
+        self.expires: dict = {}
 
     async def get(self, k):
         return self.kv.get(k)
@@ -410,6 +416,9 @@ class _FakeRedis:
 
     async def zadd(self, key, mapping):
         self.z.setdefault(key, {}).update(mapping)
+
+    def expire(self, key, ttl):
+        self.expires[key] = ttl
 
     async def zrem(self, key, member):
         self.z.get(key, {}).pop(member, None)

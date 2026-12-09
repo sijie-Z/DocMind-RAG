@@ -85,6 +85,7 @@ class _FakeRedis:
     def __init__(self):
         self.values: dict[str, str] = {}
         self.members: dict[str, dict[str, int]] = {}
+        self.expires: dict[str, int] = {}
 
     def pipeline(self):
         return self
@@ -99,6 +100,9 @@ class _FakeRedis:
 
     def zadd(self, key: str, mapping: dict[str, int]) -> None:
         self.members.setdefault(key, {}).update(mapping)
+
+    def expire(self, key: str, ttl: int) -> None:
+        self.expires[key] = ttl
 
     async def execute(self) -> list:
         return []
@@ -523,6 +527,20 @@ class TestDefaultsAndSafety:
         q = f"精确缓存探针-{uuid.uuid4().hex}"
         await cache.set(q, 3, 5, [{"chunk_id": "exact"}])
         assert await cache.get(q, 3, 5) == [{"chunk_id": "exact"}]
+
+    @pytest.mark.asyncio
+    async def test_semantic_index_zset_gets_ttl(self, monkeypatch):
+        """R5：语义索引 zset 必须有 TTL，否则换代/撤权后的孤儿索引永不过期。"""
+        _enable(monkeypatch, answer=True)
+        fake = _fake_redis(monkeypatch)
+        cache = SemanticCache()
+        await cache.set("q", _VEC_A, "answer", [], organization_id=3)
+
+        index_key = f"{cache.index_key}:3"
+        assert index_key in fake.members, "索引 zset 必须写入成员"
+        assert fake.expires.get(index_key) == max(1, int(cache.ttl or 3600)), (
+            "索引 zset 必须设置与条目同量级的 TTL（孤儿集合随 TTL 过期）"
+        )
 
     def test_env_overrides_reach_rebuilt_settings(self, monkeypatch):
         """两个开关可经环境变量覆盖（与 #259 的 .env 接线同一口径）。"""
