@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, func, select
 
 from app.core.config import settings
-from app.models.document import DocumentChunk
+from app.models.document import Document, DocumentChunk, DocumentStatus
+from app.models.graph import GraphEntityMention
 from app.rag.graph_retriever import GraphArmResult, GraphRetriever
 from app.rag.retriever import HybridRetriever
 from app.services.graph_rag_service import GraphRAGService
@@ -330,10 +331,6 @@ async def test_disabled_chunk_and_manual_override_are_respected(monkeypatch):
 @pytest.mark.asyncio
 async def test_deleted_document_rows_do_not_enter_retrieval(monkeypatch):
     """文档删除后遗留的图行（mention/关系）不得再作为证据返回。"""
-    from sqlalchemy import delete
-
-    from app.models.document import Document
-
     monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
     engine, factory = await make_graph_factory()
     try:
@@ -341,6 +338,43 @@ async def test_deleted_document_rows_do_not_enter_retrieval(monkeypatch):
         async with factory() as session:
             await session.execute(delete(Document).where(Document.id == "d2"))
             await session.commit()
+        arm = GraphRetriever(session_factory=factory)
+        result = await arm.retrieve("张伟负责的项目落在哪个城市？", 1)
+        assert all(hit["_source"]["document_id"] != "d2" for hit in result.hits)
+        explanation = await GraphRAGService().explain_retrieval_path(
+            "张伟负责的项目落在哪个城市？", 1, session_factory=factory
+        )
+        assert all(item["document_id"] != "d2" for item in explanation["evidence"])
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_non_indexed_document_is_excluded_even_when_inner_joins_match(monkeypatch):
+    """非 INDEXED 文档的图行：DB 行仍在、JOIN 成功，仅靠 status 门禁排除。"""
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+    engine, factory = await make_graph_factory()
+    try:
+        await _seed_two_hop_graph(factory)
+        async with factory() as session:
+            document = await session.get(Document, "d2")
+            document.status = DocumentStatus.PENDING
+            await session.commit()
+            # 证明 stale 行能通过 inner join（不是被缺失行“顺便”排除）。
+            joinable = (
+                await session.execute(
+                    select(func.count(GraphEntityMention.id))
+                    .join(
+                        DocumentChunk,
+                        (DocumentChunk.id == GraphEntityMention.chunk_id)
+                        & (DocumentChunk.document_id == GraphEntityMention.document_id),
+                    )
+                    .join(Document, Document.id == GraphEntityMention.document_id)
+                    .where(GraphEntityMention.document_id == "d2")
+                )
+            ).scalar_one()
+        assert joinable > 0, "前提：stale mention 仍能 JOIN 到 document/chunk"
+
         arm = GraphRetriever(session_factory=factory)
         result = await arm.retrieve("张伟负责的项目落在哪个城市？", 1)
         assert all(hit["_source"]["document_id"] != "d2" for hit in result.hits)
@@ -405,44 +439,53 @@ async def test_graph_timeout_degrades_to_empty_without_raising(monkeypatch):
     assert result.degraded == "graph_arm_timeout"
 
 
-def test_rrf_merges_es_and_graph_for_same_physical_chunk():
-    """F-2：ES 与图臂必须使用同一物理 chunk 身份，融合后只有一行且证据合并。"""
-    keyword = [
-        {
-            "_id": "d1_c1",
+@pytest.mark.asyncio
+async def test_rrf_merges_real_graph_candidate_with_es_hit(monkeypatch):
+    """F-2：真实 GraphRetriever 输出与同 chunk 的 ES 命中必须融合成一行。
+
+    这里不手工构造图命中：先走生产 ``GraphRetriever.retrieve()``，再把其
+    ``_id`` 与同物理 chunk 的 ES 形命中一起交给生产 ``_rrf_fuse`` /
+    ``_post_process``。变异点：图臂回退裸 ``chunk.id`` → 两行/两文档 → RED。
+    """
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+    engine, factory = await make_graph_factory()
+    try:
+        await _seed_two_hop_graph(factory)
+        arm = GraphRetriever(session_factory=factory)
+        query = "张伟负责的项目落在哪个城市？"
+        graph_result = await arm.retrieve(query, 1)
+        graph_hit = next(hit for hit in graph_result.hits if hit["_source"]["chunk_id"] == "c2")
+        assert graph_hit["_id"] == "d2_c2", (
+            "真实图臂输出必须使用 ES 同款 {document_id}_{chunk_id} 身份"
+        )
+
+        # 同物理 chunk 的 ES 形命中（_id 与 doc_processor 索引身份一致）。
+        es_hit = {
+            "_id": "d2_c2",
             "_source": {
-                "content": "测试查询内容 蓝湖项目",
-                "chunk_id": "c1",
-                "document_id": "d1",
-                "filename": "d1.md",
+                "content": graph_hit["_source"]["content"],
+                "chunk_id": "c2",
+                "document_id": "d2",
+                "filename": "d2.md",
             },
             "_score": 2.0,
         }
-    ]
-    graph_hit = {
-        "_id": "d1_c1",
-        "_source": {
-            "content": "测试查询内容 蓝湖项目",
-            "chunk_id": "c1",
-            "document_id": "d1",
-            "filename": "d1.md",
-        },
-        "_score": 0.9,
-        "graph_score": 0.9,
-        "graph_evidence": [{"entity": "蓝湖项目", "quote": "蓝湖项目"}],
-    }
-    fused = HybridRetriever._rrf_fuse(keyword, [], [graph_hit], graph_weight=0.1)
-    assert len(fused) == 1, f"同一物理 chunk 不得出现两行: {fused}"
-    row = fused[0]
-    assert row["_id"] == "d1_c1"
-    assert row["has_keyword"] is True and row["has_graph"] is True
-    assert row["graph_evidence"][0]["entity"] == "蓝湖项目"
+        fused = HybridRetriever._rrf_fuse([es_hit], [], list(graph_result.hits), graph_weight=0.1)
+        c2_rows = [row for row in fused if row["_id"] == "d2_c2"]
+        assert len(c2_rows) == 1, f"同一物理 chunk 不得出现两行: {[r['_id'] for r in fused]}"
+        row = c2_rows[0]
+        assert row["has_keyword"] is True and row["has_graph"] is True
+        assert row["graph_evidence"], "ES 行必须合并图臂证据"
 
-    documents = HybridRetriever()._post_process("测试查询", fused, top_k=3, doc_cap=None)
-    assert len(documents) == 1
-    assert documents[0]["chunk_id"] == "c1", "输出必须回真实 chunk_id，而非复合 ES _id"
-    assert documents[0]["has_graph"] is True
-    assert documents[0]["graph_evidence"][0]["quote"] == "蓝湖项目"
+        documents = HybridRetriever()._post_process(query, fused, top_k=5, doc_cap=None)
+        c2_documents = [doc for doc in documents if doc["chunk_id"] == "c2"]
+        assert len(c2_documents) == 1, "同一物理 chunk 在最终结果中只能出现一次"
+        document = c2_documents[0]
+        assert document["has_graph"] is True
+        assert document["graph_evidence"], "最终结果必须保留合并后的图证据"
+        assert "graph" in document["retrieval_sources"]
+    finally:
+        await engine.dispose()
 
 
 def test_rrf_fuses_graph_as_third_source_with_tags():
