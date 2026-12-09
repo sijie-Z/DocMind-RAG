@@ -361,7 +361,7 @@ def lexical_retrieve_fn(golden: GoldenSet):
 def _as_keyword_hits(scored: list[tuple[float, dict[str, Any]]]) -> list[dict[str, Any]]:
     return [
         {
-            "_id": chunk["chunk_id"],
+            "_id": f"{chunk['document_id']}_{chunk['chunk_id']}",
             "_source": {
                 "content": chunk["content"],
                 "chunk_text": chunk["content"],
@@ -412,7 +412,7 @@ def fused_retrieve_fn(golden: GoldenSet, session_factory):
                     "original_text": source.get("original_text"),
                     "text_provenance": source.get("text_provenance"),
                     "document_id": source.get("document_id"),
-                    "chunk_id": row.get("_id"),
+                    "chunk_id": source.get("chunk_id") or row.get("_id"),
                     "score": round(float(row.get("_score", 0)), 6),
                     "has_graph": bool(row.get("has_graph")),
                     "graph_evidence": list(row.get("graph_evidence") or []),

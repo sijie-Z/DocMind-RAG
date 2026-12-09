@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 
-from app.models.graph import GraphEntity, GraphRelation
+from app.models.document import Document, DocumentStatus
+from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
 from app.services.graph_rag_service import GraphRAGService
 from tests.unit.graph_test_utils import add_document, entity, make_graph_factory, relation
 
@@ -102,6 +103,49 @@ async def test_clear_only_removes_target_organization():
             ).scalar_one()
         assert org1_entities == 0 and org1_relations == 0
         assert org2_entities == 3, "清空 org1 不得触碰 org2"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stats_and_explain_exclude_stale_rows_after_document_removal():
+    """删除/非 INDEXED 文档的遗留 mention/关系不得虚增统计或解释证据。"""
+    engine, factory = await make_graph_factory()
+    try:
+        await _seed(factory)
+        service = GraphRAGService()
+        assert (await service.get_analytics(1, session_factory=factory))["total_mentions"] == 3
+
+        async with factory() as session:
+            await session.execute(
+                update(Document).where(Document.id == "doc-1").values(status=DocumentStatus.FAILED)
+            )
+            await session.commit()
+        failed = await service.get_analytics(1, session_factory=factory)
+        assert failed["total_entities"] == 0
+        assert failed["total_mentions"] == 0
+        assert failed["total_relations"] == 0
+        explanation = await service.explain_retrieval_path(
+            "张伟负责的项目", 1, session_factory=factory
+        )
+        assert explanation["evidence"] == []
+
+        async with factory() as session:
+            await session.execute(
+                update(Document).where(Document.id == "doc-1").values(status=DocumentStatus.INDEXED)
+            )
+            await session.execute(delete(Document).where(Document.id == "doc-1"))
+            await session.commit()
+        removed = await service.get_analytics(1, session_factory=factory)
+        assert removed["total_entities"] == 0
+        assert removed["total_mentions"] == 0
+        assert removed["total_relations"] == 0
+        # 物理行仍在（孤儿），只是统计/证据不再计入。
+        async with factory() as session:
+            orphan_mentions = (
+                await session.execute(select(func.count(GraphEntityMention.id)))
+            ).scalar_one()
+        assert orphan_mentions == 3
     finally:
         await engine.dispose()
 

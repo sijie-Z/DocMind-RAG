@@ -14,6 +14,7 @@ from app.rag.retriever import HybridRetriever
 from app.services.graph_rag_service import GraphRAGService
 from tests.unit.graph_test_utils import (
     add_document,
+    add_override,
     entity,
     make_graph_factory,
     relation,
@@ -273,6 +274,85 @@ async def test_private_relation_cannot_be_used_for_bfs_path(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_disabled_chunk_and_manual_override_are_respected(monkeypatch):
+    """F-1：图臂必须遵守 chunk override 的启停与人工检索文本。"""
+    from app.rag.source_provenance import MANUAL_OVERRIDE, PARSER_ORIGINAL
+
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+    engine, factory = await make_graph_factory()
+    try:
+        await _seed_two_hop_graph(factory)
+        arm = GraphRetriever(session_factory=factory)
+        query = "张伟负责的项目落在哪个城市？"
+
+        baseline = await arm.retrieve(query, 1)
+        baseline_c2 = next(hit for hit in baseline.hits if hit["_source"]["chunk_id"] == "c2")
+        assert baseline_c2["_id"] == "d2_c2", (
+            "图臂必须使用与 ES 相同的 {document_id}_{chunk_id} 身份"
+        )
+
+        await add_override(factory, chunk_id="c2", document_id="d2", is_enabled=False)
+        disabled = await arm.retrieve(query, 1)
+        assert all(hit["_source"]["chunk_id"] != "c2" for hit in disabled.hits), (
+            "禁用 chunk 不得作为图候选"
+        )
+        explanation = await GraphRAGService().explain_retrieval_path(
+            query, 1, session_factory=factory
+        )
+        assert all(item["chunk_id"] != "c2" for item in explanation["evidence"])
+
+        manual_text = "人工修订：蓝湖项目改在蓝湖新区开展试点。"
+        await add_override(
+            factory,
+            chunk_id="c2",
+            document_id="d2",
+            is_enabled=True,
+            override_text=manual_text,
+            apply_to_retrieval=True,
+        )
+        overridden = await arm.retrieve(query, 1)
+        hit = next(hit for hit in overridden.hits if hit["_source"]["chunk_id"] == "c2")
+        assert hit["_source"]["content"] == manual_text
+        assert hit["_source"]["retrieval_text_provenance"] == MANUAL_OVERRIDE
+        assert hit["_source"]["text_provenance"] == PARSER_ORIGINAL
+        assert hit["_source"]["original_text"] == "蓝湖项目在蓝湖市开展试点并获得环保审批。"
+
+        explanation = await GraphRAGService().explain_retrieval_path(
+            query, 1, session_factory=factory
+        )
+        item = next(item for item in explanation["evidence"] if item["chunk_id"] == "c2")
+        assert item["retrieval_text"] == manual_text
+        assert item["retrieval_text_provenance"] == MANUAL_OVERRIDE
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_deleted_document_rows_do_not_enter_retrieval(monkeypatch):
+    """文档删除后遗留的图行（mention/关系）不得再作为证据返回。"""
+    from sqlalchemy import delete
+
+    from app.models.document import Document
+
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+    engine, factory = await make_graph_factory()
+    try:
+        await _seed_two_hop_graph(factory)
+        async with factory() as session:
+            await session.execute(delete(Document).where(Document.id == "d2"))
+            await session.commit()
+        arm = GraphRetriever(session_factory=factory)
+        result = await arm.retrieve("张伟负责的项目落在哪个城市？", 1)
+        assert all(hit["_source"]["document_id"] != "d2" for hit in result.hits)
+        explanation = await GraphRAGService().explain_retrieval_path(
+            "张伟负责的项目落在哪个城市？", 1, session_factory=factory
+        )
+        assert all(item["document_id"] != "d2" for item in explanation["evidence"])
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_graph_arm_failure_does_not_degrade_hybrid(monkeypatch):
     monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
 
@@ -323,6 +403,46 @@ async def test_graph_timeout_degrades_to_empty_without_raising(monkeypatch):
     result = await arm.retrieve("任意查询", 1)
     assert result.hits == []
     assert result.degraded == "graph_arm_timeout"
+
+
+def test_rrf_merges_es_and_graph_for_same_physical_chunk():
+    """F-2：ES 与图臂必须使用同一物理 chunk 身份，融合后只有一行且证据合并。"""
+    keyword = [
+        {
+            "_id": "d1_c1",
+            "_source": {
+                "content": "测试查询内容 蓝湖项目",
+                "chunk_id": "c1",
+                "document_id": "d1",
+                "filename": "d1.md",
+            },
+            "_score": 2.0,
+        }
+    ]
+    graph_hit = {
+        "_id": "d1_c1",
+        "_source": {
+            "content": "测试查询内容 蓝湖项目",
+            "chunk_id": "c1",
+            "document_id": "d1",
+            "filename": "d1.md",
+        },
+        "_score": 0.9,
+        "graph_score": 0.9,
+        "graph_evidence": [{"entity": "蓝湖项目", "quote": "蓝湖项目"}],
+    }
+    fused = HybridRetriever._rrf_fuse(keyword, [], [graph_hit], graph_weight=0.1)
+    assert len(fused) == 1, f"同一物理 chunk 不得出现两行: {fused}"
+    row = fused[0]
+    assert row["_id"] == "d1_c1"
+    assert row["has_keyword"] is True and row["has_graph"] is True
+    assert row["graph_evidence"][0]["entity"] == "蓝湖项目"
+
+    documents = HybridRetriever()._post_process("测试查询", fused, top_k=3, doc_cap=None)
+    assert len(documents) == 1
+    assert documents[0]["chunk_id"] == "c1", "输出必须回真实 chunk_id，而非复合 ES _id"
+    assert documents[0]["has_graph"] is True
+    assert documents[0]["graph_evidence"][0]["quote"] == "蓝湖项目"
 
 
 def test_rrf_fuses_graph_as_third_source_with_tags():

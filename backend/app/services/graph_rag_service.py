@@ -32,8 +32,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.prometheus import GRAPH_RAG_EXTRACTION_LATENCY, GRAPH_RAG_EXTRACTION_TOTAL
-from app.models.document import Document, DocumentChunk
+from app.models.document import Document, DocumentChunk, DocumentChunkOverride, DocumentStatus
 from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
+from app.rag.graph_chunk_policy import (
+    chunk_enabled_condition,
+    effective_chunk_text,
+)
 from app.rag.graph_linking import (
     bfs_paths,
     build_adjacency,
@@ -41,7 +45,6 @@ from app.rag.graph_linking import (
     normalize_entity_name,
     query_entity_spans,
 )
-from app.rag.source_provenance import PARSER_ORIGINAL, provenance_of
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +124,28 @@ def _normalize_relation_type(value: Any) -> str:
     return relation_type if relation_type in _RELATION_TYPES else "RELATED_TO"
 
 
+def _clean_aliases(aliases: Any, normalized_name: str) -> list[str]:
+    """别名校验：仅非空字符串、<=255、规范化后不重复且不等于本体名。"""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    if not isinstance(aliases, list):
+        return cleaned
+    for alias in aliases:
+        if not isinstance(alias, str):
+            continue
+        text = alias.strip()
+        if not text or len(text) > 255:
+            continue
+        normalized = normalize_entity_name(text)
+        if len(normalized) < 2 or normalized == normalized_name or normalized in seen:
+            continue
+        seen.add(normalized)
+        cleaned.append(text)
+        if len(cleaned) >= 20:
+            break
+    return cleaned
+
+
 def _contains_span(text: str, needle: str) -> bool:
     """证据校验：按空白归一后做包含判断（不忽略正文中间的真实标点差异）。"""
     haystack = _normalize_text(text)
@@ -146,15 +171,6 @@ def _derive_quote(text: str, name: str, target: str | None = None) -> str:
     quote_end = min(len(text), end + 120)
     quote = text[quote_start:quote_end].strip()
     return quote[:_MAX_QUOTE_CHARS]
-
-
-def _chunk_meta_original(chunk: DocumentChunk) -> tuple[str, str]:
-    """与 worker/索引同口径：只有 parser_original 标记证实的 original_text 才算原文。"""
-    metadata = chunk.meta_data if isinstance(chunk.meta_data, dict) else {}
-    if provenance_of(metadata) == PARSER_ORIGINAL and isinstance(chunk.original_text, str):
-        if chunk.original_text.strip():
-            return chunk.original_text, PARSER_ORIGINAL
-    return chunk.chunk_text or "", "legacy_unverified"
 
 
 class GraphRAGService:
@@ -454,7 +470,7 @@ JSON返回："""
             name = str(item.get("name") or item.get("entity") or "").strip()
             chunk_id = str(item.get("chunk_id") or "").strip()
             text = chunk_map.get(chunk_id)
-            if not name or text is None:
+            if not name or text is None or len(name) > 255:
                 continue
             if per_chunk[chunk_id] >= max_entities:
                 continue
@@ -464,23 +480,28 @@ JSON返回："""
             quote = item.get("quote")
             if not isinstance(quote, str) or not _contains_span(text, quote):
                 quote = _derive_quote(text, name)
+            quote = quote.strip()[:_MAX_QUOTE_CHARS]
             if not quote:
                 continue
-            aliases = [
-                str(alias).strip()
-                for alias in (item.get("aliases") or [])
-                if isinstance(alias, str) and str(alias).strip()
-            ]
+            aliases = _clean_aliases(item.get("aliases"), normalize_entity_name(name)[:255])
             relations: list[dict[str, Any]] = []
             for relation in item.get("relations") or []:
                 if not isinstance(relation, dict):
                     continue
                 target = str(relation.get("target") or relation.get("target_entity") or "").strip()
-                if not target or target == name or not _contains_span(text, target):
+                if (
+                    not target
+                    or len(target) > 255
+                    or target == name
+                    or not _contains_span(text, target)
+                ):
                     continue
                 relation_quote = relation.get("quote")
                 if not isinstance(relation_quote, str) or not _contains_span(text, relation_quote):
                     relation_quote = _derive_quote(text, name, target) or quote
+                relation_quote = relation_quote.strip()[:_MAX_QUOTE_CHARS]
+                if not relation_quote:
+                    continue
                 relations.append(
                     {
                         "source": name,
@@ -710,24 +731,15 @@ JSON 数组："""
         entity_type: str,
         aliases: list[str],
     ) -> GraphEntity:
-        normalized = normalize_entity_name(name)
+        normalized = normalize_entity_name(name)[:255]
         entity_type = _normalize_entity_type(entity_type)
         key = (normalized, entity_type)
         existing = index.get(key)
-        merged_aliases: list[str] = []
         if existing is not None:
             current = existing.aliases if isinstance(existing.aliases, list) else []
-            for alias in [*current, *aliases]:
-                alias_text = str(alias).strip()
-                if (
-                    alias_text
-                    and normalize_entity_name(alias_text) != normalized
-                    and alias_text not in merged_aliases
-                ):
-                    merged_aliases.append(alias_text)
+            existing.aliases = _clean_aliases([*current, *aliases], normalized)
             if len(name) > len(existing.canonical_name or ""):
                 existing.canonical_name = name[:255]
-            existing.aliases = merged_aliases
             return existing
 
         entity = GraphEntity(
@@ -735,9 +747,7 @@ JSON 数组："""
             canonical_name=name[:255],
             normalized_name=normalized,
             entity_type=entity_type,
-            aliases=[
-                alias for alias in aliases if alias and normalize_entity_name(alias) != normalized
-            ],
+            aliases=_clean_aliases(aliases, normalized),
         )
         try:
             async with session.begin_nested():
@@ -762,11 +772,23 @@ JSON 数组："""
         index: dict[tuple[str, str], GraphEntity], name: str
     ) -> list[GraphEntity]:
         """同名（任意类型）候选，按实体 id 排序保证确定性。"""
-        normalized = normalize_entity_name(name)
+        normalized = normalize_entity_name(name)[:255]
         return sorted(
             (entity for (norm, _type), entity in index.items() if norm == normalized),
             key=lambda entity: entity.id,
         )
+
+    @staticmethod
+    async def _insert_relation_if_absent(session: AsyncSession, **values: Any) -> bool:
+        """并发安全的关系 upsert：唯一约束冲突时回滚 savepoint 并返回 False。"""
+        try:
+            async with session.begin_nested():
+                session.add(GraphRelation(**values))
+                await session.flush()
+            return True
+        except IntegrityError:
+            # 另一个 writer 已写入同一 (org, source, target, type) 边。
+            return False
 
     async def rebuild_document_graph(
         self,
@@ -1015,18 +1037,17 @@ JSON 数组："""
                 )
                 if relation_key in relation_keys or relation_key in existing_relations:
                     continue
-                session.add(
-                    GraphRelation(
-                        organization_id=organization_id,
-                        source_entity_id=source_entity.id,
-                        target_entity_id=target_entity.id,
-                        relation_type=spec["relation_type"],
-                        weight=max(0.0, min(1.0, spec["confidence"])),
-                        evidence_mention_id=source_mention.id,
-                    )
+                inserted = await self._insert_relation_if_absent(
+                    session,
+                    organization_id=organization_id,
+                    source_entity_id=source_entity.id,
+                    target_entity_id=target_entity.id,
+                    relation_type=spec["relation_type"],
+                    weight=max(0.0, min(1.0, spec["confidence"])),
+                    evidence_mention_id=source_mention.id,
                 )
                 relation_keys.add(relation_key)
-                inserted_relations += 1
+                inserted_relations += int(inserted)
 
             await session.commit()
             status = "extracted" if touched_entity_ids else "empty"
@@ -1081,9 +1102,18 @@ JSON 数组："""
         async with factory() as session:
             count = (
                 await session.execute(
-                    select(func.count(GraphEntityMention.id)).where(
+                    select(func.count(GraphEntityMention.id))
+                    .join(
+                        DocumentChunk,
+                        (DocumentChunk.id == GraphEntityMention.chunk_id)
+                        & (DocumentChunk.document_id == GraphEntityMention.document_id),
+                    )
+                    .join(Document, Document.id == GraphEntityMention.document_id)
+                    .where(
                         GraphEntityMention.organization_id == organization_id,
                         GraphEntityMention.document_id == document_id,
+                        Document.organization_id == organization_id,
+                        Document.status == DocumentStatus.INDEXED,
                     )
                 )
             ).scalar_one()
@@ -1159,10 +1189,17 @@ JSON 数组："""
                 GraphEntityMention.id == GraphRelation.evidence_mention_id,
             )
             .join(Document, Document.id == GraphEntityMention.document_id)
+            .join(DocumentChunk, DocumentChunk.id == GraphEntityMention.chunk_id)
+            .outerjoin(
+                DocumentChunkOverride,
+                DocumentChunkOverride.document_chunk_id == DocumentChunk.id,
+            )
             .where(
                 GraphRelation.organization_id == organization_id,
                 Document.organization_id == organization_id,
                 Document.is_enabled.is_(True),
+                Document.status == DocumentStatus.INDEXED,
+                chunk_enabled_condition(),
             )
             .order_by(GraphRelation.weight.desc(), GraphRelation.id.asc())
             .limit(max(1, int(limit)))
@@ -1190,10 +1227,17 @@ JSON 数组："""
         stmt = (
             select(GraphEntityMention.entity_id)
             .join(Document, Document.id == GraphEntityMention.document_id)
+            .join(DocumentChunk, DocumentChunk.id == GraphEntityMention.chunk_id)
+            .outerjoin(
+                DocumentChunkOverride,
+                DocumentChunkOverride.document_chunk_id == DocumentChunk.id,
+            )
             .where(
                 GraphEntityMention.organization_id == organization_id,
                 Document.organization_id == organization_id,
                 Document.is_enabled.is_(True),
+                Document.status == DocumentStatus.INDEXED,
+                chunk_enabled_condition(),
             )
         )
         blocked = [str(doc_id) for doc_id in (blocked_document_ids or []) if doc_id]
@@ -1207,39 +1251,73 @@ JSON 数组："""
         organization_id = _require_org(organization_id, "get_analytics")
         factory = _new_session_factory(session_factory)
         async with factory() as session:
+            # 统计只计入“仍然可见”的图数据：文档存在、INDEXED、启用、chunk 未禁用。
+            # 删除/重建后遗留的孤儿 mention/关系不再虚增计数。
+            mention_conditions = (
+                GraphEntityMention.organization_id == organization_id,
+                Document.organization_id == organization_id,
+                Document.is_enabled.is_(True),
+                Document.status == DocumentStatus.INDEXED,
+                chunk_enabled_condition(),
+            )
+            mention_join = (
+                select(GraphEntityMention.id, GraphEntityMention.entity_id)
+                .join(Document, Document.id == GraphEntityMention.document_id)
+                .join(DocumentChunk, DocumentChunk.id == GraphEntityMention.chunk_id)
+                .outerjoin(
+                    DocumentChunkOverride,
+                    DocumentChunkOverride.document_chunk_id == DocumentChunk.id,
+                )
+                .where(*mention_conditions)
+            )
+            live_mentions = mention_join.subquery()
             entities = (
-                await session.execute(
-                    select(func.count(GraphEntity.id)).where(
-                        GraphEntity.organization_id == organization_id
-                    )
-                )
+                await session.execute(select(func.count(func.distinct(live_mentions.c.entity_id))))
             ).scalar_one()
-            mentions = (
-                await session.execute(
-                    select(func.count(GraphEntityMention.id)).where(
-                        GraphEntityMention.organization_id == organization_id
-                    )
-                )
-            ).scalar_one()
+            mentions = (await session.execute(select(func.count(live_mentions.c.id)))).scalar_one()
             relations = (
                 await session.execute(
-                    select(func.count(GraphRelation.id)).where(
-                        GraphRelation.organization_id == organization_id
+                    select(func.count(GraphRelation.id))
+                    .join(
+                        GraphEntityMention,
+                        GraphEntityMention.id == GraphRelation.evidence_mention_id,
                     )
+                    .join(Document, Document.id == GraphEntityMention.document_id)
+                    .join(DocumentChunk, DocumentChunk.id == GraphEntityMention.chunk_id)
+                    .outerjoin(
+                        DocumentChunkOverride,
+                        DocumentChunkOverride.document_chunk_id == DocumentChunk.id,
+                    )
+                    .where(GraphRelation.organization_id == organization_id, *mention_conditions)
                 )
             ).scalar_one()
             type_rows = (
                 await session.execute(
-                    select(GraphEntity.entity_type, func.count(GraphEntity.id))
-                    .where(GraphEntity.organization_id == organization_id)
+                    select(GraphEntity.entity_type, func.count(func.distinct(GraphEntity.id)))
+                    .join(
+                        GraphEntityMention,
+                        GraphEntityMention.entity_id == GraphEntity.id,
+                    )
+                    .join(Document, Document.id == GraphEntityMention.document_id)
+                    .join(DocumentChunk, DocumentChunk.id == GraphEntityMention.chunk_id)
+                    .outerjoin(
+                        DocumentChunkOverride,
+                        DocumentChunkOverride.document_chunk_id == DocumentChunk.id,
+                    )
+                    .where(GraphEntity.organization_id == organization_id, *mention_conditions)
                     .group_by(GraphEntity.entity_type)
                 )
             ).all()
             last_build_at = (
                 await session.execute(
-                    select(func.max(GraphEntityMention.created_at)).where(
-                        GraphEntityMention.organization_id == organization_id
+                    select(func.max(GraphEntityMention.created_at))
+                    .join(Document, Document.id == GraphEntityMention.document_id)
+                    .join(DocumentChunk, DocumentChunk.id == GraphEntityMention.chunk_id)
+                    .outerjoin(
+                        DocumentChunkOverride,
+                        DocumentChunkOverride.document_chunk_id == DocumentChunk.id,
                     )
+                    .where(*mention_conditions)
                 )
             ).scalar_one()
         return {
@@ -1278,10 +1356,17 @@ JSON 数组："""
                     func.count(GraphEntityMention.id),
                 )
                 .join(Document, Document.id == GraphEntityMention.document_id)
+                .join(DocumentChunk, DocumentChunk.id == GraphEntityMention.chunk_id)
+                .outerjoin(
+                    DocumentChunkOverride,
+                    DocumentChunkOverride.document_chunk_id == DocumentChunk.id,
+                )
                 .where(
                     GraphEntityMention.organization_id == organization_id,
                     Document.organization_id == organization_id,
                     Document.is_enabled.is_(True),
+                    Document.status == DocumentStatus.INDEXED,
+                    chunk_enabled_condition(),
                 )
                 .group_by(GraphEntityMention.entity_id)
             )
@@ -1341,12 +1426,19 @@ JSON 数组："""
                         GraphEntityMention.id == GraphRelation.evidence_mention_id,
                     )
                     .join(Document, Document.id == GraphEntityMention.document_id)
+                    .join(DocumentChunk, DocumentChunk.id == GraphEntityMention.chunk_id)
+                    .outerjoin(
+                        DocumentChunkOverride,
+                        DocumentChunkOverride.document_chunk_id == DocumentChunk.id,
+                    )
                     .where(
                         GraphRelation.organization_id == organization_id,
                         GraphRelation.source_entity_id.in_(selected_ids),
                         GraphRelation.target_entity_id.in_(selected_ids),
                         Document.organization_id == organization_id,
                         Document.is_enabled.is_(True),
+                        Document.status == DocumentStatus.INDEXED,
+                        chunk_enabled_condition(),
                     )
                 )
                 if blocked:
@@ -1413,19 +1505,25 @@ JSON 数组："""
             evidence: list[dict[str, Any]] = []
             if entity_ids:
                 stmt = (
-                    select(GraphEntityMention, DocumentChunk, Document)
+                    select(GraphEntityMention, DocumentChunk, Document, DocumentChunkOverride)
                     .join(
                         DocumentChunk,
                         (DocumentChunk.id == GraphEntityMention.chunk_id)
                         & (DocumentChunk.document_id == GraphEntityMention.document_id),
                     )
                     .join(Document, Document.id == GraphEntityMention.document_id)
+                    .outerjoin(
+                        DocumentChunkOverride,
+                        DocumentChunkOverride.document_chunk_id == DocumentChunk.id,
+                    )
                     .where(
                         GraphEntityMention.organization_id == organization_id,
                         GraphEntityMention.entity_id.in_(entity_ids),
                         GraphEntityMention.confidence >= float(settings.GRAPH_RAG_MIN_CONFIDENCE),
                         Document.organization_id == organization_id,
                         Document.is_enabled.is_(True),
+                        Document.status == DocumentStatus.INDEXED,
+                        chunk_enabled_condition(),
                     )
                 )
                 if blocked:
@@ -1437,13 +1535,14 @@ JSON 数组："""
                         )
                     )
                 ).all()
-                for mention, chunk, document in rows:
+                for mention, chunk, document, override in rows:
                     path = paths.get(mention.entity_id) or {}
                     path_names = [
                         entity_by_id[path_id]["canonical_name"]
                         for path_id in path.get("path_ids", [])
                         if path_id in entity_by_id
                     ]
+                    retrieval_text, retrieval_provenance = effective_chunk_text(chunk, override)
                     evidence.append(
                         {
                             "entity": entity_by_id.get(mention.entity_id, {}).get(
@@ -1454,6 +1553,10 @@ JSON 数组："""
                             "filename": document.filename,
                             "chunk_index": chunk.chunk_index,
                             "quote": mention.quote,
+                            # 面板展示的检索正文与检索臂同口径（人工文本生效时用
+                            # override_text），并显式标注来源。
+                            "retrieval_text": retrieval_text,
+                            "retrieval_text_provenance": retrieval_provenance,
                             "confidence": round(float(mention.confidence), 4),
                             "hops": path.get("hops", 0),
                             "path": path_names,

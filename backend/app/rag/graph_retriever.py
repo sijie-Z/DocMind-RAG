@@ -29,10 +29,20 @@ from app.core.prometheus import (
     GRAPH_RAG_RETRIEVAL_LATENCY,
     GRAPH_RAG_RETRIEVAL_TOTAL,
 )
-from app.models.document import Document, DocumentChunk, DocumentStatus
+from app.models.document import (
+    Document,
+    DocumentChunk,
+    DocumentChunkOverride,
+    DocumentStatus,
+)
 from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
+from app.rag.graph_chunk_policy import (
+    chunk_enabled_condition,
+    chunk_original_text,
+    effective_chunk_text,
+)
 from app.rag.graph_linking import build_adjacency, link_entities
-from app.rag.source_provenance import LEGACY_UNVERIFIED, PARSER_ORIGINAL, provenance_of
+from app.rag.source_provenance import LEGACY_UNVERIFIED, PARSER_ORIGINAL
 
 logger = logging.getLogger(__name__)
 
@@ -53,14 +63,16 @@ def _session_factory(factory: Any = None) -> async_sessionmaker[AsyncSession]:
     return factory or AsyncSessionLocal
 
 
-def _chunk_provenance(chunk: DocumentChunk) -> tuple[str, str | None]:
-    """返回（检索正文, original_text）；只有 parser_original 才带原文。"""
-    metadata = chunk.meta_data if isinstance(chunk.meta_data, dict) else {}
-    content = chunk.chunk_text or ""
-    if provenance_of(metadata) == PARSER_ORIGINAL and isinstance(chunk.original_text, str):
-        if chunk.original_text.strip():
-            return content, chunk.original_text
-    return content, None
+def _chunk_provenance(
+    chunk: DocumentChunk, override: DocumentChunkOverride | None
+) -> tuple[str, str | None, str | None]:
+    """返回（检索正文, original_text, retrieval_text_provenance）。
+
+    检索正文遵循 chunk override（人工文本仅在 apply_to_retrieval=true 生效）；
+    parser 原文只在 provenance 标记证实时返回。
+    """
+    content, retrieval_provenance = effective_chunk_text(chunk, override)
+    return content, chunk_original_text(chunk), retrieval_provenance
 
 
 class GraphRetriever:
@@ -173,12 +185,19 @@ class GraphRetriever:
                     GraphEntityMention.id == GraphRelation.evidence_mention_id,
                 )
                 .join(Document, Document.id == GraphEntityMention.document_id)
+                .join(DocumentChunk, DocumentChunk.id == GraphEntityMention.chunk_id)
+                .outerjoin(
+                    DocumentChunkOverride,
+                    DocumentChunkOverride.document_chunk_id == DocumentChunk.id,
+                )
                 .where(
                     GraphRelation.organization_id == organization_id,
                     (GraphRelation.source_entity_id.in_(frontier))
                     | (GraphRelation.target_entity_id.in_(frontier)),
                     Document.organization_id == organization_id,
                     Document.is_enabled.is_(True),
+                    Document.status == DocumentStatus.INDEXED,
+                    chunk_enabled_condition(),
                 )
                 .order_by(GraphRelation.weight.desc(), GraphRelation.id.asc())
                 .limit(max(1, len(frontier) * neighbor_limit * 2))
@@ -259,15 +278,19 @@ class GraphRetriever:
             )
             entity_ids = list(paths)
 
-            # ACL/org/文档范围在取 chunk 之前收口（JOIN 真实 DocumentChunk）。
+            # ACL/org/文档范围/分块启停在取 chunk 之前收口（JOIN 真实 DocumentChunk）。
             stmt = (
-                select(GraphEntityMention, DocumentChunk, Document)
+                select(GraphEntityMention, DocumentChunk, Document, DocumentChunkOverride)
                 .join(
                     DocumentChunk,
                     (DocumentChunk.id == GraphEntityMention.chunk_id)
                     & (DocumentChunk.document_id == GraphEntityMention.document_id),
                 )
                 .join(Document, Document.id == GraphEntityMention.document_id)
+                .outerjoin(
+                    DocumentChunkOverride,
+                    DocumentChunkOverride.document_chunk_id == DocumentChunk.id,
+                )
                 .where(
                     GraphEntityMention.organization_id == organization_id,
                     GraphEntityMention.entity_id.in_(entity_ids),
@@ -275,6 +298,7 @@ class GraphRetriever:
                     Document.organization_id == organization_id,
                     Document.is_enabled.is_(True),
                     Document.status == DocumentStatus.INDEXED,
+                    chunk_enabled_condition(),
                 )
             )
             if blocked:
@@ -288,8 +312,8 @@ class GraphRetriever:
             ).all()
 
             grouped: dict[str, dict[str, Any]] = {}
-            for mention, chunk, document in rows:
-                content, original_text = _chunk_provenance(chunk)
+            for mention, chunk, document, override in rows:
+                content, original_text, retrieval_provenance = _chunk_provenance(chunk, override)
                 if not content.strip():
                     # 严格 provenance：不能回原文的 chunk 不进入候选。
                     continue
@@ -302,6 +326,7 @@ class GraphRetriever:
                         "document": document,
                         "content": content,
                         "original_text": original_text,
+                        "retrieval_text_provenance": retrieval_provenance,
                         "evidence": [],
                         "hops": path.get("hops", 0),
                         "confidence": 0.0,
@@ -367,6 +392,7 @@ class GraphRetriever:
                     "text_provenance": (
                         PARSER_ORIGINAL if item["original_text"] else LEGACY_UNVERIFIED
                     ),
+                    "retrieval_text_provenance": item["retrieval_text_provenance"],
                 }
                 if item["original_text"]:
                     source["original_text"] = item["original_text"]
@@ -374,7 +400,9 @@ class GraphRetriever:
                 confidence = float(item["confidence"])
                 hits.append(
                     {
-                        "_id": chunk.id,
+                        # 与 ES 索引身份一致（doc_processor: f"{doc_id}_{chunk_id}"），
+                        # RRF/去重/证据合并才能把同一物理 chunk 收敛为一行。
+                        "_id": f"{document.id}_{chunk.id}",
                         "_source": source,
                         "_score": round(1.0 / (1.0 + hops) + confidence * 0.1, 4),
                         "has_graph": True,

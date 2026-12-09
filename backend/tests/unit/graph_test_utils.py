@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import json
+import uuid
 from types import SimpleNamespace
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401 — 注册全部 ORM 元数据
 from app.core.database import Base
 from app.core.time_utils import utcnow
-from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
+from app.models.document import (
+    Document,
+    DocumentChunk,
+    DocumentChunkOverride,
+    DocumentStatus,
+    DocumentType,
+)
 
 
 async def make_graph_factory():
@@ -137,3 +145,46 @@ class FakeLLM:
             )
 
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=create))
+
+
+async def add_override(
+    factory,
+    *,
+    chunk_id: str,
+    document_id: str,
+    organization_id: int = 1,
+    is_enabled: bool = True,
+    override_text: str | None = None,
+    apply_to_retrieval: bool = False,
+) -> str:
+    """写入/更新 chunk override（与 chunk_override_service 同字段口径）。"""
+    async with factory() as session:
+        existing = (
+            await session.execute(
+                select(DocumentChunkOverride).where(
+                    DocumentChunkOverride.document_chunk_id == chunk_id
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            existing.is_enabled = is_enabled
+            existing.override_text = override_text
+            existing.apply_to_retrieval = apply_to_retrieval
+            override_id = existing.id
+        else:
+            override_id = str(uuid.uuid4())
+            session.add(
+                DocumentChunkOverride(
+                    id=override_id,
+                    document_chunk_id=chunk_id,
+                    document_id=document_id,
+                    organization_id=organization_id,
+                    override_text=override_text,
+                    is_enabled=is_enabled,
+                    apply_to_retrieval=apply_to_retrieval,
+                    created_by=1,
+                    updated_by=1,
+                )
+            )
+        await session.commit()
+    return override_id

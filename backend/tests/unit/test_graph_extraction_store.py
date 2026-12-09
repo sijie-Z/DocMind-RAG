@@ -227,6 +227,76 @@ async def test_fallback_regex_writes_only_repeated_cooccurrence_edges():
 
 
 @pytest.mark.asyncio
+async def test_extraction_sanitizes_aliases_types_and_quote_lengths():
+    engine, factory = await make_graph_factory()
+    try:
+        text = "张伟负责蓝湖项目。" + "补充说明" * 600
+        await add_document(factory, document_id="doc-sanitize", chunks=[("c1", text)])
+        payload = [
+            {
+                "name": "张伟",
+                "type": "ALIEN",
+                "chunk_id": "c1",
+                "quote": text,
+                "confidence": 0.9,
+                "aliases": ["张伟", 123, "星河科技", "星河科技", "别" * 300, "a"],
+            }
+        ]
+        service = GraphRAGService()
+        await service.rebuild_document_graph(
+            document_id="doc-sanitize",
+            organization_id=1,
+            chunks=[{"chunk_id": "c1", "text": text}],
+            llm_client=FakeLLM(payload),
+            session_factory=factory,
+        )
+        async with factory() as session:
+            entity = (
+                await session.execute(
+                    select(GraphEntity).where(GraphEntity.canonical_name == "张伟")
+                )
+            ).scalar_one()
+            mention = (
+                await session.execute(
+                    select(GraphEntityMention).where(GraphEntityMention.entity_id == entity.id)
+                )
+            ).scalar_one()
+        assert entity.entity_type == "UNKNOWN", "类型闭集外必须收敛为 UNKNOWN"
+        assert entity.aliases == ["星河科技"], "别名必须去重/去本体/拒绝非字符串与超长项"
+        assert entity.normalized_name == "张伟"
+        assert len(mention.quote) == 2000
+        assert mention.quote in text
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_relation_insert_is_concurrency_safe():
+    """唯一约束冲突不得炸掉整次重建（并发写同一组织共享边）。"""
+    engine, factory = await make_graph_factory()
+    try:
+        service = GraphRAGService()
+        values = {
+            "organization_id": 1,
+            "source_entity_id": 1,
+            "target_entity_id": 2,
+            "relation_type": "RELATED_TO",
+            "weight": 0.9,
+            "evidence_mention_id": None,
+        }
+        async with factory() as session:
+            first = await service._insert_relation_if_absent(session, **values)
+            second = await service._insert_relation_if_absent(session, **values)
+            await session.commit()
+            count = (await session.execute(select(func.count(GraphRelation.id)))).scalar_one()
+        assert first is True
+        assert second is False
+        assert count == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_llm_timeout_falls_back_without_raising(monkeypatch):
     monkeypatch.setattr(settings, "GRAPH_RAG_EXTRACT_BATCH_SIZE", 1)
     monkeypatch.setattr(settings, "GRAPH_RAG_EXTRACT_TIMEOUT_SECONDS", 0.05)

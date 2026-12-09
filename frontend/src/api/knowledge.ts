@@ -385,6 +385,8 @@ export interface GraphRetrievalEvidence {
   filename: string
   chunk_index: number
   quote: string
+  retrieval_text?: string | null
+  retrieval_text_provenance?: string | null
   confidence: number
   hops: number
   path: string[]

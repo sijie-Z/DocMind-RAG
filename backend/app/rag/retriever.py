@@ -1134,10 +1134,10 @@ class HybridRetriever:
             overlap_factor = 0.9 + 0.2 * min(1.0, overlap)
             final_score = min(1.0, normalized * fresh_factor * modality * overlap_factor)
 
-            # 修复（R1/R2）：保留稳定 chunk id（优先 ES _id，缺失时用文档 id + 文本哈希合成），
-            # 供子查询合并去重与调试载荷使用；同时以 content 键携带正文，
-            # 保证重排序器（及下游 workflow 检索节点）拿到非空文档文本。
-            chunk_id = str(hit.get("_id") or "")
+            # 修复（R1/R2）：保留稳定 chunk id（优先 _source.chunk_id 的真实
+            # chunk UUID；旧索引/测试替身缺失时回退 ES _id 或文本哈希），
+            # 供子查询合并去重与调试载荷使用；同时以 content 键携带正文。
+            chunk_id = str(source.get("chunk_id") or hit.get("_id") or "")
             if not chunk_id:
                 # 仅用于去重的稳定标识，不是密码学用途 —— 显式标注以免被静态扫描
                 # 当作弱哈希（与本仓库其它 hashlib 调用一致）。
