@@ -116,8 +116,9 @@ POST /api/v1/mcp/servers
 - HTTP 的 server→client GET 流未消费（只走请求-响应 + SSE 响应流）；sampling /
   elicitation / roots 能力未声明。
 - 不支持 OAuth 动态注册/刷新；不支持自定义 CA（`ca_cert` 显式 422）。
-- 审计保留期由 `MCP_AUDIT_RETENTION_DAYS` 配置，但本批未接入自动清理任务；
-  表已建 `(organization_id, created_at)` / `(created_at)` 索引供后续有界清理。
+- 审计保留期由 `MCP_AUDIT_RETENTION_DAYS` 控制：启动时按天清理一次过期行
+  （0 = 不清理，无独立定时任务）；表已建 `(organization_id, created_at)` /
+  `(created_at)` 索引支撑有界清理与查询。
 - 组织私有 server 的连接/工具在每个进程都注册（谓词按 ContextVar 隔离）；
   单组织 server 数受 `MCP_MAX_SERVERS` 约束，单 server 工具数受
   `MCP_MAX_TOOLS_PER_SERVER` 约束。
