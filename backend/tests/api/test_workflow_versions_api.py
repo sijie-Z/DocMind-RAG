@@ -217,6 +217,15 @@ async def test_create_update_publish_rollback_sequence_and_immutability():
         assert v1.status_code == 200
         assert len(v1.json()["data"]["flow_data"]["nodes"]) == 2, "历史版本被改写"
 
+        # 列表标记与草稿/发布指针一致；列表项不得回传整份快照。
+        after_update = await _get_versions(factory, admin, workflow_id)
+        by_number = {item["version_number"]: item for item in after_update["items"]}
+        assert by_number[1]["is_current"] is False
+        assert by_number[1]["is_published"] is True
+        assert by_number[2]["is_current"] is True
+        assert by_number[2]["is_published"] is False
+        assert "flow_data" not in by_number[1], "版本列表不得携带 flow_data"
+
         # 相同内容重复保存不得制造新版本（自动保存防抖）。
         response = await _call(
             factory,
@@ -265,6 +274,41 @@ async def test_create_update_publish_rollback_sequence_and_immutability():
         detail = await _call(factory, admin, "GET", f"/api/v1/workflows/{workflow_id}")
         assert detail.json()["data"]["current_version_number"] == 3
         assert detail.json()["data"]["published_version_number"] == 2
+        # 回滚必须把旧快照写回草稿（编辑器重新加载后看到的应与 v1 一致）。
+        assert detail.json()["data"]["flow_data"] == v1.json()["data"]["flow_data"], (
+            "回滚未把旧快照写回当前草稿"
+        )
+
+        # 发布指定版本（非 current）：回滚后 current=3，发布 v1 必须把 published 指向 v1，
+        # 而不是把 current 草稿发布出去；再次发布 v2 不刷新其首次发布时间。
+        v2_before_republish = (await _get_versions(factory, admin, workflow_id))["items"]
+        v2_published_at = next(
+            item["published_at"] for item in v2_before_republish if item["version_number"] == 2
+        )
+        response = await _call(
+            factory,
+            admin,
+            "POST",
+            f"/api/v1/workflows/{workflow_id}/publish",
+            json={"version_number": 1},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["published_version_number"] == 1
+
+        response = await _call(
+            factory,
+            admin,
+            "POST",
+            f"/api/v1/workflows/{workflow_id}/publish",
+            json={"version_number": 2},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["published_version_number"] == 2
+        v2_after_republish = (await _get_versions(factory, admin, workflow_id))["items"]
+        assert (
+            next(item["published_at"] for item in v2_after_republish if item["version_number"] == 2)
+            == v2_published_at
+        ), "重复发布不得改写首次发布时间"
 
         # 结构化 diff：v2(3 节点) → v3(2 节点) = 删除 1 节点。
         diff = await _call(
@@ -282,6 +326,32 @@ async def test_create_update_publish_rollback_sequence_and_immutability():
 
         missing = await _call(factory, admin, "GET", f"/api/v1/workflows/{workflow_id}/versions/99")
         assert missing.status_code == 404
+
+        # 仅名称变更也必须生成新版本；随后同名重复保存去重。
+        response = await _call(
+            factory,
+            admin,
+            "PUT",
+            f"/api/v1/workflows/{workflow_id}",
+            json={"name": "renamed"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["version_created"] is True
+        assert response.json()["data"]["current_version_number"] == 4
+        version4 = await _call(factory, admin, "GET", f"/api/v1/workflows/{workflow_id}/versions/4")
+        assert version4.json()["data"]["name"] == "renamed"
+        assert len(version4.json()["data"]["flow_data"]["nodes"]) == 2
+
+        response = await _call(
+            factory,
+            admin,
+            "PUT",
+            f"/api/v1/workflows/{workflow_id}",
+            json={"name": "renamed"},
+        )
+        assert response.status_code == 200
+        assert response.json()["data"]["version_created"] is False
+        assert response.json()["data"]["current_version_number"] == 4
     finally:
         await engine.dispose()
 
@@ -363,6 +433,26 @@ async def test_execute_binds_published_version_not_draft(monkeypatch):
         )
         assert response.status_code == 200
         assert len(_FakeWorkflowEngine.last_config.nodes) == 3
+        assert response.json()["data"]["version_number"] == 2
+
+        # 脏指针防御：published 指向别的 workflow 的版本时忽略该指针、回退 current，
+        # 绝不把他人快照拿来执行。
+        other = await _create_workflow(factory, admin, name="foreign", flow=_flow(4))
+        async with factory() as session:
+            workflow = await session.get(Workflow, workflow_id)
+            workflow.published_version_id = other["current_version_id"]
+            await session.commit()
+
+        _FakeWorkflowEngine.last_config = None
+        response = await _call(
+            factory,
+            admin,
+            "POST",
+            f"/api/v1/workflows/{workflow_id}/execute?stream=false",
+            json={"text": "hello"},
+        )
+        assert response.status_code == 200, response.text
+        assert len(_FakeWorkflowEngine.last_config.nodes) == 3, "执行了外 workflow 的快照"
         assert response.json()["data"]["version_number"] == 2
     finally:
         await engine.dispose()
@@ -534,6 +624,19 @@ async def test_publish_rollback_rbac_and_cross_org_404():
                 f"/api/v1/workflows/{other_id}",
                 json={"flow_data": _flow(node_count)},
             )
+
+        # 版本列表/详情按 workflow 隔离：A 只有 v1，不得看到 other 的 v3。
+        own_versions = await _get_versions(factory, admin_a, workflow_id)
+        assert own_versions["total"] == 1
+        assert all(item["workflow_id"] == workflow_id for item in own_versions["items"])
+        foreign_detail = await _call(
+            factory, admin_a, "GET", f"/api/v1/workflows/{workflow_id}/versions/3"
+        )
+        assert foreign_detail.status_code == 404, "跨 workflow 版本详情串号"
+        own_v1 = await _call(factory, admin_a, "GET", f"/api/v1/workflows/{workflow_id}/versions/1")
+        assert own_v1.status_code == 200
+        assert len(own_v1.json()["data"]["flow_data"]["nodes"]) == 2
+
         for path in ("publish", "rollback"):
             response = await _call(
                 factory,
@@ -566,7 +669,6 @@ async def test_publish_rollback_rbac_and_cross_org_404():
 
 @pytest.mark.asyncio
 async def test_concurrent_version_number_conflict_returns_409(monkeypatch):
-    import app.api.v1.endpoints.workflow as workflow_ep
     from app.services import workflow_version_service as service
 
     engine, factory = await _setup()
@@ -580,7 +682,6 @@ async def test_concurrent_version_number_conflict_returns_409(monkeypatch):
             return 1
 
         monkeypatch.setattr(service, "next_version_number", _stale_number)
-        assert workflow_ep  # 端点经服务模块调用，保持导入面显式
         response = await _call(
             factory,
             admin,

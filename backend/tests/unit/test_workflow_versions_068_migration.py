@@ -190,6 +190,10 @@ def test_migration_068_single_head_and_round_trip(tmp_path, monkeypatch):
 
     command.upgrade(cfg, PREV_REV)
     _seed_legacy_rows(db_path)
+    baseline_workflow_columns = _columns(db_path, WORKFLOWS)
+    baseline_execution_columns = _columns(db_path, EXECUTIONS)
+    baseline_agent_columns = _columns(db_path, "agent_tasks")
+    baseline_agent_indexes = _index_names(db_path, "agent_tasks")
 
     command.upgrade(cfg, NEW_REV)
     _assert_upgraded(db_path)
@@ -219,6 +223,11 @@ def test_migration_068_single_head_and_round_trip(tmp_path, monkeypatch):
 
     command.downgrade(cfg, PREV_REV)
     _assert_downgraded(db_path)
+    # 本迁移之外的列/索引必须原样保留（downgrade 只删自己的对象）。
+    assert _columns(db_path, WORKFLOWS) == baseline_workflow_columns
+    assert _columns(db_path, EXECUTIONS) == baseline_execution_columns
+    assert _columns(db_path, "agent_tasks") == baseline_agent_columns
+    assert _index_names(db_path, "agent_tasks") == baseline_agent_indexes
     # 重复 downgrade 安全。
     command.downgrade(cfg, PREV_REV)
 
@@ -244,11 +253,31 @@ def test_migration_068_direct_function_replay_is_idempotent(tmp_path, monkeypatc
             "id INTEGER PRIMARY KEY AUTOINCREMENT, workflow_id INTEGER NOT NULL, "
             "organization_id INTEGER, version_number INTEGER NOT NULL, "
             "flow_data JSON, name VARCHAR(100) NOT NULL, description TEXT, "
-            "created_by INTEGER, created_at DATETIME NOT NULL, published_at DATETIME)"
+            "created_by INTEGER, created_at DATETIME NOT NULL, published_at DATETIME, "
+            "CONSTRAINT uq_workflow_versions_workflow_number "
+            "UNIQUE (workflow_id, version_number))"
         )
         conn.commit()
     _run_migration_fn(module.upgrade, db_path)
     _assert_upgraded(db_path)
+    # 半应用的表已带唯一约束：重放后并发防线必须仍生效。
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            f"INSERT INTO {VERSIONS} "
+            "(workflow_id, organization_id, version_number, flow_data, name, created_at) "
+            "VALUES (41, 1, 1, '{}', 'v1', CURRENT_TIMESTAMP)"
+        )
+        try:
+            conn.execute(
+                f"INSERT INTO {VERSIONS} "
+                "(workflow_id, organization_id, version_number, flow_data, name, created_at) "
+                "VALUES (41, 1, 1, '{}', 'dup', CURRENT_TIMESTAMP)"
+            )
+        except sqlite3.IntegrityError:
+            pass
+        else:  # pragma: no cover
+            raise AssertionError("重放后唯一约束未生效")
+        conn.commit()
     _run_migration_fn(module.upgrade, db_path)
     _assert_upgraded(db_path)
 
@@ -256,6 +285,55 @@ def test_migration_068_direct_function_replay_is_idempotent(tmp_path, monkeypatc
     _assert_downgraded(db_path)
     _run_migration_fn(module.downgrade, db_path)
     assert VERSIONS not in _table_names(db_path)
+
+
+class _RecordingOp:
+    """记录 downgrade 的 DDL 调用顺序（SQLite 不强制外键，MySQL 必须按序）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, str | None]] = []
+
+    def drop_index(self, name, table_name=None):
+        self.calls.append(("drop_index", name, table_name))
+
+    def drop_column(self, table_name, column_name):
+        self.calls.append(("drop_column", table_name, column_name))
+
+    def drop_table(self, table_name):
+        self.calls.append(("drop_table", table_name, None))
+
+
+def test_downgrade_drops_execution_references_before_version_table(monkeypatch):
+    module = _load_migration_module()
+    recorder = _RecordingOp()
+    monkeypatch.setattr(module, "op", recorder)
+    monkeypatch.setattr(module, "_tables", lambda: {VERSIONS})
+    monkeypatch.setattr(
+        module,
+        "_columns",
+        lambda table: (
+            set(EXECUTION_COLUMNS)
+            if table == EXECUTIONS
+            else set(WORKFLOW_COLUMNS)
+            if table == WORKFLOWS
+            else set()
+        ),
+    )
+    monkeypatch.setattr(
+        module,
+        "_index_names",
+        lambda table: {EXECUTION_INDEX} if table == EXECUTIONS else set(),
+    )
+
+    module.downgrade()
+
+    drop_table_index = recorder.calls.index(("drop_table", VERSIONS, None))
+    for index, (kind, table_name, _column) in enumerate(recorder.calls):
+        if kind in ("drop_index", "drop_column") and table_name == EXECUTIONS:
+            assert index < drop_table_index, "执行记录引用必须先于版本表删除（MySQL 外键）"
+    assert any(
+        kind == "drop_column" and table_name == WORKFLOWS for kind, table_name, _ in recorder.calls
+    )
 
 
 def test_workflow_version_model_matches_migration_columns():
