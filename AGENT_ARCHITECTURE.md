@@ -395,6 +395,10 @@ GET    /api/v1/agent/sessions/{id}  获取会话详情
 DELETE /api/v1/agent/sessions/{id}  删除 Agent 会话
 GET    /api/v1/agent/config         获取用户 Agent 配置
 PUT    /api/v1/agent/config         更新用户 Agent 配置
+GET    /api/v1/organizations/{org_id}/agent-runs                     组织级 run 列表（分页/过滤）
+GET    /api/v1/organizations/{org_id}/agent-runs/export              组织级 run 列表 CSV（≤10k 行）
+GET    /api/v1/organizations/{org_id}/agent-runs/{task_id}/trace     单 run Trace（时间线/成本/调用）
+GET    /api/v1/organizations/{org_id}/agent-runs/{task_id}/trace/export  单 run 调用明细 CSV
 ```
 
 ## 测试

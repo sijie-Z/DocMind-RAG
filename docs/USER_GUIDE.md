@@ -4,7 +4,7 @@
 >
 > 本文只做**引述**，不做第二套真源：
 > - 端口、凭据、服务编排以 `backend/docker-compose.yml` 与 `backend/.env.docker.example` 为准；
-> - 关键数字（32 个内置工具 / 默认注入 10 个工具 / 38 个端点模块 / 51 条前端路由 / 25 种 SSE 事件）以 `docs/facts.json` 为单一事实源；README、架构页等既有锚点由 `backend/scripts/check_doc_facts.py` 在 CI 逐 PR 校验，本文数字与之一致（工具/端点/路由/SSE 锚点已纳入 CI 校验）；
+> - 关键数字（32 个内置工具 / 默认注入 10 个工具 / 38 个端点模块 / 52 条前端路由 / 25 种 SSE 事件）以 `docs/facts.json` 为单一事实源；README、架构页等既有锚点由 `backend/scripts/check_doc_facts.py` 在 CI 逐 PR 校验，本文数字与之一致（工具/端点/路由/SSE 锚点已纳入 CI 校验）；
 > - 架构与设计动机见 `README.md`、`AGENT_ARCHITECTURE.md`、`docs/decisions/`。
 >
 > 英文版：[USER_GUIDE_EN.md](USER_GUIDE_EN.md)
@@ -592,11 +592,14 @@ Agent 工作台（`/agent`）是「可干预 Agent」的主界面：左侧计划
 
 **回放**：`GET /api/v1/agent/tasks/{task_id}/replay?format=json|text` 返回该次运行的执行快照（步骤、工具调用、结果、决策、失败、token 与耗时时间线）；`format=text` 为 CLI 风格文本。快照正常写入 Redis（7 天 TTL）；本地 `benchmark/replay/{task_id}.json` **只在 Redis 写入失败时**作为兜底落盘，读取时先 Redis 后本地——Redis 正常时 TTL 过期后本地通常没有副本。`GET /agent/tasks/{id}` 与任务列表里的 `has_replay` 表示是否可回放。离线命令需在 `backend/` 目录执行：`python -m benchmark.replay <task_id>`、`python -m benchmark.replay --diff <a> <b>`、`--list`。前端入口是运行记录里的回放按钮与 `ReplayTimeline.vue`，支持 `?id=<task_id>` 深链。
 
+**组织级运行与成本控制台（批次五十）**：路由 `/agent/runs`（管理菜单，组织管理员可见）。`GET /api/v1/organizations/{org_id}/agent-runs` 分页查询本组织 run（默认 20、上限 50；可按创建时间范围、状态、主模型、`error_type`、`task_id`、会话过滤），返回 run 状态、tokens、成本、主模型、步骤/耗时；`GET .../{task_id}/trace` 返回 run 元数据、脱敏步骤时间线（复用回放）、按模型 token/成本分解、LLM 调用级元数据（`LLM_CALL_LOG_ENABLED` 开启且日志仍在时含延迟/请求 id/span 层级，否则优雅降级为空）与错误摘要；`GET .../export`、`GET .../{task_id}/trace/export` 导出 CSV（≤10,000 行，表头固定，导出写审计 `agent_trace_export`）。权限为组织管理员 + `VIEW_ORGANIZATION`，跨组织统一 404；响应不包含 query、回答正文、prompt 或密钥。
+
 **边界**：
 
 - 暂停/取消不是「完成」——不会落库半成品回答；只有真正完成的 run 才补写会话消息。
 - `deny` 的调用会以结构化失败交给反思器，可能继续执行其他步骤，而不是整次失败。
 - 审批超时任务会置 `FAILED(approval_timeout)`，不会伪装成被拒绝。
+- 运行与成本控制台：历史 run 的新增成本列不回填（显示「—」）；调用级明细依赖 `LLM_CALL_LOG_ENABLED` 的 JSONL 留存，缺失时只显示按模型聚合；CSV 导出硬顶 10,000 行；无实时 tail。
 
 ### 4.4 工作流
 
@@ -841,7 +844,7 @@ alembic revision --autogenerate -m "描述"   # 新增迁移（开发）
 ```
 
 - 配置：`backend/alembic.ini`；运行时的连接串由 `backend/alembic/env.py` 从 `settings.DATABASE_URL` 覆盖。
-- 当前 head：`045_artifact_share`（`backend/alembic/versions/045_artifact_share.py`）。
+- 当前 head：`067_agent_run_usage`（`backend/alembic/versions/067_agent_run_usage.py`）。
 - 应用启动时的 `init_db()` 只在**空库**执行 `create_all`；已有库不会自动补表。`USE_ALEMBIC=true` 时完全跳过 `create_all`（`backend/app/core/database.py`）。
 - **发布顺序**：新代码可能读取新表/新列（例如 011 引入的 `organization_settings` 与 `prompt_templates.scope`）。升级既有部署时，**先跑迁移，再放流量到新实例**；滚动窗口内不要创建个人提示词模板（旧实例会把它当组织模板可见）。
 - 011 的 `downgrade` 是**有损**的：删除 `organization_settings` 会丢失组织覆盖值；删除 `scope` 会让个人模板退化为组织可见。回滚前先导出/停用相关数据（迁移文件头注释）。
@@ -1041,7 +1044,7 @@ python scripts/check_doc_facts.py                                  # 校验三�
 | 端点模块清单 | `backend/app/api/v1/router.py`；数字口径 `docs/facts.json` |
 | 文档格式与解析 | `backend/app/services/document_parser.py` |
 | 索引对账/重索引 | `backend/scripts/reconcile_knowledge_index.py` |
-| 迁移 | `backend/alembic/versions/`（head：`045_artifact_share`） |
+| 迁移 | `backend/alembic/versions/`（head：`067_agent_run_usage`） |
 | Agent 架构与事件 | `AGENT_ARCHITECTURE.md`、`backend/app/agent/events.py` |
 | 管理员语义与知识库边界 | `docs/decisions/ADR-001-路线冻结.md`（D3 / D5 历史语义）、`backend/app/models/knowledge_base.py`、`backend/app/rag/knowledge_base_filter.py`、`backend/app/rag/metadata_filter.py`（现状） |
 | 部署与生产检查 | `deploy/README.md`、`SETUP.md` |

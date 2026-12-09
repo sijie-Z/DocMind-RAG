@@ -116,7 +116,7 @@ register document identity → readiness gate → create case (blocked/ready + r
 1. **Evaluation gate in CI** — retrieval quality is guarded per PR with zero tolerance: Eval v1.5 ships **80 golden cases (60 positive + 20 negative)**; ClauseHit@1/@3/@5, MRR, EmptyAcc, NearMiss@5 and errors are all zero-tolerance, fail-closed. `make eval-ci` (`mode=fake`, 2026-10-24, corpus commit `d867a2b3`) measured ClauseHit@1 **70.0%** / @3 **76.7%** / @5 **80.0%**, NearMiss@5 **25.0%**, MRR **0.74**, EmptyAcc **100%**, errors **0** (PR #525, squash 552efaad; not comparable with the 28-case v1 baseline). Baseline updates are explicit PRs (`backend/docs/eval-gate-phase1.md`; method in `docs/METRICS.md`).
 2. **Silent false-success cleanup (#301)** — ~551 exception handlers audited, 32 silent false-success paths closed (logout fail-closed, three-state retrieval, honest document state machine, degraded stats identity…), each with a regression test.
 3. **Red first, then green + mutation checks** — every fix starts with a failing test; after the fix, injecting the defect back must fail *that* test — proof the test has discriminating power.
-4. **Documented-number invariants** — SSE event count, endpoint-module count, frontend-route count and tool count are derived from source; expected values live in `docs/facts.json`, the public method for every metric (value / method / command / date / note) lives in `docs/METRICS.md`, and `backend/scripts/check_doc_facts.py` verifies code ↔ facts JSON ↔ METRICS.md ↔ docs on every PR. Frontend routes are recorded in two ways: 51 route records (46 named routes, including top-level and redirect records).
+4. **Documented-number invariants** — SSE event count, endpoint-module count, frontend-route count and tool count are derived from source; expected values live in `docs/facts.json`, the public method for every metric (value / method / command / date / note) lives in `docs/METRICS.md`, and `backend/scripts/check_doc_facts.py` verifies code ↔ facts JSON ↔ METRICS.md ↔ docs on every PR. Frontend routes are recorded in two ways: 52 route records (47 named routes, including top-level and redirect records).
 5. **Ratchet only tightens** — backend coverage floor `--cov-fail-under=42` plus four frontend baseline ratchets (hardcoded Chinese / i18n completeness / naming consistency / key usage): they block drops, never chase scores.
 
 Hardening closed (completed): user-scoped agent memory, `/files` proxy authorization (auth + org ownership for non-public objects), pure-ASGI metrics and rate-limit middleware, legacy `ci.yml` removed; plus workflow ownership isolation, API-key masking, SSRF protection for web fetch, upload path traversal and MinIO delete fixes, agent sandbox escape closure, `execute_sql` tenant filtering, MCP subprocess env allow-list, login-failure lockout + enumeration timing defense, and end-to-end PII masking.
@@ -235,7 +235,7 @@ DocMind/
 │   └── docker-compose.yml
 ├── frontend/
 │   └── src/
-│       ├── views/                   # pages (27 page modules, 51 route records / 46 named routes)
+│       ├── views/                   # pages (27 page modules, 52 route records / 47 named routes)
 │       ├── components/ · api/ · stores/ · router/ · composables/ · locales/
 └── docs/                            # architecture page / user guide / ADRs / metrics
 ```
@@ -262,7 +262,7 @@ DocMind/
 | Public Artifacts | `/public` | Public face of artifact share links (token-only, no sign-in): metadata and content; field allowlist with no internal identifiers; revoked/expired/disabled all 404, with rate limiting and security headers |
 | Public KB (admin) | `/kb-publications` | Org admins publish/rotate/revoke read-only knowledge-base links with an explicit document allow-list (token stored as digest, shown once; org-deletion protection); usage aggregated by UTC day, 90-day retention, no personal data (batch 46) |
 | Public KB (anonymous read) | `/public` | Knowledge-base public face at `/kb/{token}` (shares the `/public` prefix with artifacts): token-only read-only search over the explicit allow-list only, returning title/snippet/score with no internal identifiers; revoked/expired/disabled all 404, rate-limited; each successful metadata read counts one view (iframe/embed shares the same rule) |
-| Organizations | `/organizations` | Org CRUD, member management, role assignment; public knowledge-base access/chat analytics at `GET /{org_id}/publications/{publication_id}/analytics` (org admin + `VIEW_ORGANIZATION`, cross-org 404, days clamped to 1–90) |
+| Organizations | `/organizations` | Org CRUD, member management, role assignment; public knowledge-base access/chat analytics at `GET /{org_id}/publications/{publication_id}/analytics` (org admin + `VIEW_ORGANIZATION`, cross-org 404, days clamped to 1–90); organization-level agent run traces/costs at `GET /{org_id}/agent-runs[/{task_id}/trace][/export]` (page ≤50, CSV ≤10k rows, cross-org 404, no query/answer/prompt) |
 | Organization skills | `/org-skills` | Reviewed org skill library: proposals, review, enable, rollback, archive |
 | Organization Settings | `/organizations` | Org-level settings and audit (shared prefix with Organizations) |
 | Monitoring | `/monitoring` | Performance metrics, health checks, alerts, RAG quality scoring |
@@ -705,6 +705,7 @@ K8s manifests and deployment notes live in [`deploy/`](deploy/). When Kafka is u
 - Evaluation `mode=fake` metrics guard regressions; they are not an online-quality claim for a specific model.
 - Agent Runtime (batch 48): queue-mode HITL pauses resume through the existing inline endpoints; queue does not re-claim post-approval runs. Tool side effects are at-least-once across hard crashes; the lease fence is check-before-write, not a distributed transaction; unknown final-commit outcomes keep RUNNING; config/event streams are TTL-bounded (24h default) and size-capped; the frontend does not auto-reconnect with `Last-Event-ID` yet.
 - Public knowledge-base analytics count **successful** anonymous requests only (metadata reads / completed chats), aggregated by UTC day; failures, rate limits, daily-budget denials and disabled chat/feature switches are not counted. Only the last 90 days (today included) are retained, and no IP, User-Agent, visitor identifier, query or answer text is stored. An embedded iframe loads the same metadata endpoint as the public page and therefore uses the same view rule.
+- Agent run trace/cost console (batch 50): new cost columns are not backfilled for historical runs (shown as "—"); call-level latency/request ids depend on `LLM_CALL_LOG_ENABLED` JSONL retention and degrade to per-model aggregates; CSV export is capped at 10,000 rows; there is no real-time tail and the step timeline depends on replay data availability.
 
 ---
 

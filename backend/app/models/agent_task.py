@@ -194,6 +194,23 @@ class AgentTask(Base):
     total_steps: Mapped[int | None] = mapped_column(Integer)
     progress: Mapped[float] = mapped_column(Float, default=0.0)
 
+    # ── Usage aggregate（批次五十）──
+    # run 终态/暂停时由 token_usage_records 按 task_id 汇总写入；历史行保持
+    # NULL（不回填），前端如实显示「—」。usage_by_model 形状：
+    # {model: {"input_tokens": int, "output_tokens": int, "cost_usd": float}}。
+    total_tokens: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, comment="run 级 token 汇总（历史行为 NULL）"
+    )
+    cost_usd: Mapped[float | None] = mapped_column(
+        Float, nullable=True, comment="run 级成本汇总（USD，历史行为 NULL）"
+    )
+    primary_model: Mapped[str | None] = mapped_column(
+        String(100), nullable=True, comment="token 用量最高的模型（历史行为 NULL）"
+    )
+    usage_by_model: Mapped[Any | None] = mapped_column(
+        JSON, nullable=True, comment="按模型拆分的 token/成本汇总（历史行为 NULL）"
+    )
+
     # ── Error context ──
     last_error: Mapped[str | None] = mapped_column(Text)
     last_error_type: Mapped[str | None] = mapped_column(String(50))

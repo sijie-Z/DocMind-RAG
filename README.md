@@ -115,7 +115,7 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 1. **评测门禁进 CI（Eval Gate）** — 检索质量由零容差门禁逐 PR 守护：Eval v1.5 共 **80 条 golden set（60 正例 + 20 负例）**，ClauseHit@1/@3/@5、MRR、EmptyAcc、NearMiss@5、errors 七项指标容差为 0，任何下跌即红、fail-closed。`make eval-ci`（`mode=fake`，2026-10-24，语料 commit `d867a2b3`）实测 ClauseHit@1 **70.0%** / @3 **76.7%** / @5 **80.0%**、NearMiss@5 **25.0%**、MRR **0.74**、EmptyAcc **100%**、errors **0**（来源 PR #525，已合并，squash 552efaad；与 v1 的 28 条基线不可混比）。基线更新是显式 PR 行为（规则见 `backend/docs/eval-gate-phase1.md`，数字口径见 `docs/METRICS.md`）。
 2. **静默假成功清零（#301）** — 全仓 ~551 处异常捕获全量审计，32 条静默假成功全部闭环（登出 fail-closed、检索三态、文档状态机诚实化、统计端点降级身份……），每条修复都带回归测试。
 3. **先红后绿 + 变异验证** — 每笔修复先写失败测试；修复后注入缺陷必须「精确变红」，证明测试真的有判别力，而不是顺手写个能过的断言。
-4. **文档数字不变量** — SSE 事件数、端点模块数、前端路由数、工具数由源码派生，期望值统一放在 `docs/facts.json`，对外口径（值/口径/命令/日期/备注）登记在 `docs/METRICS.md`；`backend/scripts/check_doc_facts.py` 在 CI 逐 PR 校验「代码 ↔ facts JSON ↔ METRICS ↔ 文档」一致。前端路由按两种口径记录：51 条路由记录（46 条具名路由，含顶层与 redirect 记录）。
+4. **文档数字不变量** — SSE 事件数、端点模块数、前端路由数、工具数由源码派生，期望值统一放在 `docs/facts.json`，对外口径（值/口径/命令/日期/备注）登记在 `docs/METRICS.md`；`backend/scripts/check_doc_facts.py` 在 CI 逐 PR 校验「代码 ↔ facts JSON ↔ METRICS ↔ 文档」一致。前端路由按两种口径记录：52 条路由记录（47 条具名路由，含顶层与 redirect 记录）。
 5. **棘轮只缩不涨** — 后端覆盖率下限 `--cov-fail-under=42` + 前端四道基线棘轮（硬编码中文 / i18n 完备性 / 命名一致 / 用键定义）：只拦下滑、不追高分，新增长即红。
 
 加固收口（已完成）：Agent 记忆接口按用户隔离、`/files` 代理鉴权（非公开对象需登录 + 组织归属校验）、纯 ASGI 监控与限流中间件、移除 legacy `ci.yml`；另有工作流归属隔离、API Key 掩码、Web 抓取 SSRF 防护、上传路径穿越与 MinIO 删除、Agent 沙箱逃逸封堵、`execute_sql` 租户过滤、MCP 子进程环境变量白名单、登录失败锁定 + 用户枚举时序防护、PII 全链路掩码等安全修复。
@@ -234,7 +234,7 @@ DocMind/
 │   └── docker-compose.yml           # 基础设施与全量编排
 ├── frontend/
 │   └── src/
-│       ├── views/                   # 页面（27 个页面模块，51 条路由记录 / 46 条具名路由）
+│       ├── views/                   # 页面（27 个页面模块，52 条路由记录 / 47 条具名路由）
 │       ├── components/ · api/ · stores/ · router/ · composables/ · locales/
 └── docs/                            # 架构页 / 使用手册 / 决策记录 / 指标口径
 ```
@@ -261,7 +261,7 @@ DocMind/
 | 公开工件 | `/public` | 工件只读分享的公开面（凭 token 免登录）：元数据与正文；字段白名单不含内部标识；撤销/过期/开关关闭一律 404，带限流与安全响应头 |
 | 公开知识库（管理） | `/kb-publications` | 组织管理员发布/轮换/撤销知识库只读链接与显式文档白名单（token 只存摘要、一次性展示；组织删除保护）；使用情况按 UTC 日聚合、仅保留 90 天、无个人数据（批次四十六） |
 | 公开知识库（公开检索） | `/public` | 知识库公开面 `/kb/{token}`（与公开工件共用前缀）：匿名凭 token 的只读检索，只查显式白名单文档，返回 title/snippet/score，不含内部标识；撤销/过期/开关关闭一律 404，带限流；成功元数据读取计一次访问（iframe/嵌入同口径） |
-| 组织管理 | `/organizations` | 组织 CRUD、成员管理、角色分配；公开知识库访问/聊天聚合分析 `GET /{org_id}/publications/{publication_id}/analytics`（组织管理员 + `VIEW_ORGANIZATION`，跨组织 404，days clamp 1–90） |
+| 组织管理 | `/organizations` | 组织 CRUD、成员管理、角色分配；公开知识库访问/聊天聚合分析 `GET /{org_id}/publications/{publication_id}/analytics`（组织管理员 + `VIEW_ORGANIZATION`，跨组织 404，days clamp 1–90）；组织级 Agent Run Trace/成本 `GET /{org_id}/agent-runs[/{task_id}/trace][/export]`（分页 ≤50，CSV ≤10k 行，跨组织 404，不含 query/回答/prompt） |
 | 组织设置 | `/organizations` | 组织级设置读写与审计（与组织管理共用前缀） |
 | 组织技能 | `/org-skills` | 评审门控的组织技能库：提议 / 审核 / 启用 / 回滚 / 归档 |
 | 系统监控 | `/monitoring` | 性能指标、健康检查、告警、RAG 质量评估 |
@@ -624,6 +624,7 @@ K8s manifests 与部署说明见 [`deploy/`](deploy/)；Kafka 不可用时 `/doc
 - 评测 `mode=fake` 的指标用于门禁回归，不代表真实模型在线效果。
 - Agent Runtime（批次四十八）：queue 模式的 HITL 审批/计划审批暂停后由现有 inline 端点恢复，队列不重新领取；硬崩溃下工具副作用 at-least-once；租约围栏是写前检查（check-before-write），不是分布式事务；最终提交结果未知时保持 RUNNING 等待读回；配置/事件流按 TTL 保留（默认 24h，可配置）并限量写入；前端尚未自动 `Last-Event-ID` 重连。
 - 公开知识库分析只统计**成功**的匿名公开请求（元数据读取 / 聊天完成），按 UTC 自然日聚合；失败、限流、日预算拒绝、聊天/功能开关关闭均不计。仅保留最近 90 天（含当天），没有 IP、User-Agent、访客标识、提问或回答内容等个人数据；嵌入 iframe 加载与公开页共用同一元数据端点，计同一口径的访问。
+- Agent Run Trace/成本控制台（批次五十）：历史 run 的新增成本列不回填（显示「—」）；调用级延迟/请求 id 依赖 `LLM_CALL_LOG_ENABLED` 的 JSONL 留存，缺失时只显示按模型聚合；CSV 导出硬顶 10,000 行；无实时 tail，步骤时间线依赖既有回放数据是否可读。
 
 ---
 

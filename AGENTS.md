@@ -17,7 +17,7 @@ DocMind 是企业级文档问答 + 合同核验 + PER Agent 平台：
 
 - 分支：`develop` 为集成分支；`main` 只在发版时更新
 - 基线：`origin/develop` = `0c246544`（批次二十七合并）
-- 迁移 head：`065_public_kb_analytics`（Alembic 单 head；新增迁移必须 `down_revision` 指向它）
+- 迁移 head：`067_agent_run_usage`（Alembic 单 head；新增迁移必须 `down_revision` 指向它）
 - 最近合并（均有独立正确性 + 变异评审 + CI 全绿 + post-merge CI 读回）：
   - #786 Sitemap 网站连接器 → `5fec6018`
   - #787 连接器同步运行历史 → `dc5fe4ce`
@@ -97,10 +97,10 @@ backend/
   app/rag/                    # 检索、缓存、评测、索引
   app/scim/                   # SCIM 2.0 协议层（批次 25/26/37）
   app/mcp_server/             # MCP Server（dm_ API key）
-  alembic/versions/           # 迁移（当前 head 065_public_kb_analytics）
+  alembic/versions/           # 迁移（当前 head 067_agent_run_usage）
   tests/{unit,api,integration,behavior}
 frontend/src/
-  views/                      # 27 个页面模块（51 条路由记录/46 具名）
+  views/                      # 27 个页面模块（52 条路由记录/47 具名）
   components/                 # 含 organization/SsoSettingsPanel（SSO + SCIM 令牌 + 组→角色映射）
   api/ stores/ locales/ utils/
 ```
@@ -121,6 +121,7 @@ frontend/src/
 - 评测：检索 recall@k、rubric、答案质量、bad case 捕获
 - 入站 MCP Server（批次十六/三十一/四十一/四十三）：`/api/v1/mcp/server` 六个只读工具（search/get/list×2/metadata/ask），另有只读资源 `docmind://documents/{id}`（`resources/list` 仅本组织 viewer 可见、≤100、`updated_at` 倒序、无正文/路径；`resources/read` 复用有界读取并追加 `[truncated]`，跨组织/无权/不存在统一 `Document not found`，非法 URI 固定 `Unsupported resource URI`（-32602）、列表/读取故障固定 -32603 安全文案，审计 `mcp_resource_read` 不含正文/密钥）；`ask_knowledge_base` 在 key 绑定组织 + viewer ACL 内单轮问答，复用 OpenAI 兼容链路的检索/掩码/配额/用量与审计：`query` 去空白后 1..2000 字符、`top_k` 默认 8（与 `MCP_SERVER_MAX_TOP_K`、组织 `retrieval_top_k` 取最小）、`max_answer_chars` 默认 4000（服务端上限截断 + `truncated`）；组织月度 token 配额在检索/LLM 前强制；无检索结果不调用 LLM（`no_context=true`）；引用按文档去重且最多 10 条（`cite_id`/`document_id`/`title`/`score`）；成功及失败但有 token 的调用记 `source=mcp`/`feature=mcp_ask`，审计 `mcp_ask_knowledge_base`（不含查询词/正文/密钥）。
 - LLM 自动故障切换（批次四十七）：`app/core/llm_failfast.create_chat_completion` 在主模型 401/403/429/5xx/连接不可达/建流前超时时，按 `LLM_FAILOVER_CHAIN`（JSON 数组，默认空）顺序切换备用 provider；默认 `LLM_FAILOVER_ENABLED=false` 且行为与修前一致。备用 provider 用各自的 `AsyncOpenAI`（懒构造缓存）与 `model`/`timeout_seconds`；每 provider 熔断 `LLM_FAILOVER_COOLDOWN_SECONDS`（默认 60，按 name+base_url 隔离，成功清除）；全链失败抛 `LLMFailoverExhaustedError`（只含类别，不链接原始异常）；实际 provider/model 经 `get_last_llm_attribution()` contextvar + 结构化 `llm_failover` 日志暴露。
+- Agent Run Trace 与成本控制台（批次五十）：迁移 067 给 `agent_tasks` 增加可空 `total_tokens` / `cost_usd` / `primary_model` / `usage_by_model` 与组织维度复合索引（历史行不回填）。run 终态/人工暂停的统一收尾从 `token_usage_records` 按 `task_id` **重算**聚合写回（resume 多段幂等，不是二次累加）。API：`GET /organizations/{org_id}/agent-runs`（分页默认 20、上限 50 收敛；时间/状态/主模型/错误类型/task_id/会话过滤）、`.../{task_id}/trace`（run 元数据 + 脱敏步骤时间线 + 按模型 token/成本 + `llm_call_log` 调用级元数据/span 层级，缺失时优雅降级 + 错误摘要）、`.../export` 与 `.../{task_id}/trace/export`（CSV ≤10k 行、表头固定、公式注入中和、审计 `agent_trace_export`）。权限：组织管理员 + `VIEW_ORGANIZATION`，跨组织统一 404；响应不含 query/回答/prompt/密钥。前端 `/agent/runs`（管理菜单）提供筛选/分页表格/CSV 导出/详情抽屉（成本分解 + ReplayTimeline + 调用明细），四语、无紫色。
 
 ## 8. 已知边界 / 残余风险
 
@@ -139,6 +140,7 @@ frontend/src/
 - 入站 MCP Resources（批次四十三）：只读，无写入/订阅/变更通知；列表不做分页，固定返回最近 100 个 viewer 可见文档；资源 id 仅接受 `[A-Za-z0-9][A-Za-z0-9._:-]{0,63}`（首字符必须字母或数字、总长 ≤64）以免非法 URI，正常 UUID/短 id 不受影响；不通过 resources 提供二进制原文（PDF/图片），读取的始终是解析后的有界文本：列表与读取的 `mimeType` 固定 `text/plain`（源文件 MIME 在 `_meta.sourceMimeType`，列表 `size` 留空避免把源文件字节数误读成正文大小），上限与 `get_document` 共用 `MCP_SERVER_MAX_CHARS`，`_meta.preview_chars` 为预览文本长度（截断时不是全文长度）；列表查询/投影与正文读取故障分别返回固定 -32603 安全文案，非法 URI 返回 -32602；列表只按 `updated_at` 倒序，不提供搜索/过滤。
 - 出站 Webhook 投递历史/手动补发（批次四十二）：列表/重发都复用端点组织归属校验（跨组织统一 404）；重发不修改原投递行、不重新构造 payload（直接克隆已存储的有界 JSON），可能造成一次重复投递（at-least-once）；对 `failed`（仍有自动重试计划）手动重发会与自动重试并存；无批量重发、payload 查看/下载、按组织配置的保留期或幂等键；终态记录默认保留 30 天（`OUTBOUND_WEBHOOK_RETENTION_DAYS`，每轮清理 ≤100 行）；前端无新页面/路由。
 - 公开知识库分析（批次四十六）：只统计成功请求；聊天 analytics 写入使用独立 session（失败只记 warning，不影响公开响应），原子 upsert（MySQL `ON DUPLICATE KEY UPDATE` / SQLite `ON CONFLICT DO UPDATE`）避免并发丢更新；每发布仅保留最近 90 天（写入时按发布清理，不跨发布）；`days` 在服务层 clamp 到 1–90；管理 API 为组织管理员 + `VIEW_ORGANIZATION`，跨组织/不存在/`PUBLIC_KB_ENABLED=false` 统一 404。多副本部署下 views/chat 计数各自写库（无跨副本去重，浏览器重试可能重复计一次成功读取）。
+- Agent Run Trace（批次五十）：历史 run 的新增成本列保持 NULL（不回填，前端显示「—」）；聚合只在 run 收尾（终态/暂停）写回，崩溃且未走收尾的 run 可能没有聚合；`usage_by_model` 是 `token_usage_records` 的重算投影，费率配置变更后不回改历史成本；调用级延迟/请求 id 依赖 `LLM_CALL_LOG_ENABLED` 的 JSONL 留存（读取为文件尾有界窗口：trace 5000 行 / 导出 50000 行、8MiB；极繁忙的全局单文件可能漏掉更早调用；缺失时 trace 只显示按模型聚合，latency/request id 为空）；CSV 硬顶 10k 行，无异步导出/分片；前端不做实时 tail，步骤时间线依赖既有 Redis/本地回放数据是否可读；不新建 span 存储、不做 OTel 全链路。调用级 `cost_usd` 按**当前**费率估算，费率调整后与历史落库成本可能不一致，run 级成本始终以 `token_usage_records` 为准；`error_summary.message` / 调用 error 经过 PII/密钥掩码与 200 字截断，但不是内容级脱敏（上游错误可能回显片段），排障时按敏感数据处理。
 - 无真实 Okta/Entra/IdP E2E；云上可用测试容器/模拟 IdP 补。
 - 迁移必须在 MySQL 上验证；SQLite 测试不能覆盖行锁/快照语义。
 

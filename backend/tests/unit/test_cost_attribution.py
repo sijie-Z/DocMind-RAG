@@ -578,6 +578,97 @@ async def test_chat_success_run_records_cost_once(monkeypatch, usage_db):
 
 
 @pytest.mark.asyncio
+async def test_chat_paused_run_records_cost_and_aggregate(monkeypatch, usage_db):
+    """S4：HITL/计划审批暂停也是终止路径，必须落用量并写回 run 聚合。
+
+    变异点：删除 finally 里的 `_flush_agent_cost()` → 暂停 run 的
+    token_usage_records=0、agent_tasks 聚合为 NULL，本用例 RED。
+    """
+    from unittest.mock import AsyncMock
+
+    from app.agent.config import AgentConfig
+    from app.agent.events import AgentEvent
+    from app.agent.exec_context import ExecutionContext
+    from app.agent.service import AgentService
+    from app.models.agent_task import AgentTask, TaskStatus
+    from app.models.token_usage import TokenUsageRecord
+
+    factory, _db_gen = usage_db
+    async with factory() as db:
+        db.add(
+            AgentTask(
+                id="task-pause",
+                user_id=100,
+                organization_id=11,
+                query="q",
+                status=TaskStatus.RUNNING,
+            )
+        )
+        await db.commit()
+
+    ctx = ExecutionContext(query="q")
+    ctx.task_id = "task-pause"
+    ctx.request_id = "req-pause"
+    ctx.usage_by_model = {"deepseek-chat": (1000, 200)}
+    fake_agent = SimpleNamespace(
+        last_execution_context=ctx,
+        paused_for_approval=True,
+        paused_for_plan_approval=False,
+        paused_for_final_commit=False,
+        run_cancelled=False,
+        run_failed=False,
+        _final_commit_persisted=False,
+    )
+
+    async def _paused_run(*args, **kwargs):
+        yield AgentEvent(type="chunk", content="paused")
+
+    monkeypatch.setattr("app.agent.service.PERAgentLoop", lambda **kwargs: fake_agent)
+    monkeypatch.setattr(fake_agent, "run", _paused_run, raising=False)
+    monkeypatch.setattr(fake_agent, "_get_tools", lambda: [], raising=False)
+    monkeypatch.setattr("app.agent.checkpoint.create_task", AsyncMock(return_value="task-pause"))
+    monkeypatch.setattr(AgentConfig, "save_to_redis", AsyncMock())
+
+    service = AgentService()
+    events = [
+        event
+        async for event in service.chat(
+            query="q", organization_id=11, user_id=100, request_id="req-pause"
+        )
+    ]
+    assert events
+
+    async with factory() as db:
+        usage = (
+            (
+                await db.execute(
+                    select(TokenUsageRecord).where(TokenUsageRecord.task_id == "task-pause")
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(usage) == 1, f"暂停 run 必须落一次成本，实际 {len(usage)}"
+        assert usage[0].source == "agent" and usage[0].request_id == "req-pause"
+        assert (usage[0].input_tokens, usage[0].output_tokens) == (1000, 200)
+        assert usage[0].cost_usd == pytest.approx(usage[0].cost_usd)
+
+        task = (
+            await db.execute(select(AgentTask).where(AgentTask.id == "task-pause"))
+        ).scalar_one()
+        assert task.total_tokens == 1200
+        assert task.cost_usd == pytest.approx(usage[0].cost_usd)
+        assert task.primary_model == "deepseek-chat"
+        assert task.usage_by_model == {
+            "deepseek-chat": {
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "cost_usd": pytest.approx(usage[0].cost_usd),
+            }
+        }
+
+
+@pytest.mark.asyncio
 async def test_legacy_summary_json_has_no_new_keys(usage_db):
     """IMPORTANT-3：旧行（无新维度）summary JSON 与父版本键集逐字一致。"""
     factory, _db_gen = usage_db

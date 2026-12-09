@@ -89,6 +89,8 @@ export const SIDEBAR_MENU_GROUPS: MenuGroupDef[] = [
       { routeName: 'Users', i18nKey: 'menu.users', icon: 'people' },
       { routeName: 'Organizations', i18nKey: 'menu.organizations', icon: 'business' },
       { routeName: 'OrganizationSettings', i18nKey: 'menu.organizationSettings', icon: 'settings' },
+      // 批次五十：组织级 Agent Run Trace 与成本控制台（组织管理员）。
+      { routeName: 'AgentRuns', i18nKey: 'menu.agentRuns', icon: 'pulse' },
       { routeName: 'AuditLogs', i18nKey: 'menu.auditLogs', icon: 'document-text', platformOnly: true },
       { routeName: 'Monitoring', i18nKey: 'menu.monitoring', icon: 'pulse', platformOnly: true },
       { routeName: 'McpServers', i18nKey: 'menu.mcpServers', icon: 'server', platformOnly: true },

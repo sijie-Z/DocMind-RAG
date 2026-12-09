@@ -11,6 +11,7 @@
  */
 import { describe, it, expect } from 'vitest'
 import { SIDEBAR_MENU_GROUPS } from '@/config/menu'
+import { routes } from '@/router'
 import zh from '@/locales/zh'
 import en from '@/locales/en'
 import ja from '@/locales/ja'
@@ -63,7 +64,15 @@ const expectedDomains = [
   },
   {
     key: 'menu.groupManagement',
-    routes: ['Users', 'Organizations', 'OrganizationSettings', 'AuditLogs', 'Monitoring', 'McpServers'],
+    routes: [
+      'Users',
+      'Organizations',
+      'OrganizationSettings',
+      'AgentRuns',
+      'AuditLogs',
+      'Monitoring',
+      'McpServers',
+    ],
     adminOnly: true,
   },
 ]
@@ -108,6 +117,13 @@ describe('sidebar menu domains', () => {
     expect(routeNames).not.toContain('Agent')
     // 会话入口收敛到对话页：对话域仍保留 Chat（页内已有会话列表 + 模式开关）。
     expect(routeNames).toContain('Chat')
+  })
+
+  it('AgentRuns 路由必须是管理端路由（删除 requiresAdmin 即 RED）', () => {
+    const layout = routes.find((r) => Array.isArray(r.children))
+    const agentRuns = layout?.children?.find((r) => r.name === 'AgentRuns')
+    expect(agentRuns).toBeTruthy()
+    expect(agentRuns?.meta?.requiresAdmin).toBe(true)
   })
 
   it('menu tree snapshot', () => {

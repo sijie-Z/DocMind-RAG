@@ -413,6 +413,12 @@ class AgentService:
                     )
         except Exception as exc:  # noqa: BLE001 — 观测绝不阻断 Agent run
             logger.debug("Agent token cost attribution skipped: %s", log_safe(exc))
+        # 批次五十：同一次收尾把 run 级聚合写回 agent_tasks（终态/暂停共用
+        # 此 finally 路径）。重算自 token_usage_records，幂等；失败不影响 run。
+        try:
+            await checkpoint.refresh_task_usage(task_id, fallback_usage=usage)
+        except Exception as exc:  # noqa: BLE001 — 聚合绝不阻断 Agent run
+            logger.debug("Agent run usage aggregate skipped: %s", log_safe(exc))
 
     @staticmethod
     def _wire_cancel(agent: PERAgentLoop, task_id: str | None) -> None:
@@ -563,15 +569,13 @@ class AgentService:
         # agent.run 循环。修复前 try 从 run 才开启：断连/取消落在这些
         # await / yield 上会直接逃逸（无任何 handler），任务行永停 RUNNING。
         agent: PERAgentLoop | None = None
-        # 成本归因：所有终止路径（正常 / 失败 / 取消 / 断流 / 提前 return）
-        # 共用这一个 best-effort 收尾；flag 保证同一 run 只落一次，绝不重复计费。
-        cost_recorded = False
 
+        # 成本归因：所有终止路径（正常 / 失败 / 取消 / 断流 / HITL 暂停 /
+        # 提前 return）共用 finally 这一次 best-effort 收尾。async generator 的
+        # finally 至多执行一次，且本闭包只有一个调用点（service.py 的 finally），
+        # 因此不需要 cost_recorded 一次性旗标——保留它只会留下无法被测试覆盖的
+        # 死分支（批次五十变异评审 S3）。
         async def _flush_agent_cost() -> None:
-            nonlocal cost_recorded
-            if cost_recorded:
-                return
-            cost_recorded = True
             await self._record_agent_cost(
                 ctx=getattr(agent, "last_execution_context", None),
                 task_id=task_id,
@@ -718,7 +722,7 @@ class AgentService:
                         yield finalize_event
         finally:
             # 成本归因：所有终止路径（正常 / 失败 / 取消 / 断流 / 提前 return）
-            # 共用这一次 best-effort 收尾；flag 保证同一 run 只落一次。
+            # 共用这一次 best-effort 收尾（async generator 的 finally 至多一次）。
             await _flush_agent_cost()
 
         # Persist config for session recovery
@@ -860,13 +864,10 @@ class AgentService:
         )
         # HITL：取消旗接线（resume 流同样受协作式取消约束）。
         self._wire_cancel(agent, task_id)
-        cost_recorded = False
 
+        # 同 chat 路径：resume 的 finally 至多执行一次，闭包唯一调用点在 finally，
+        # 无需一次性旗标（变异评审 S3）。
         async def _flush_resume_cost() -> None:
-            nonlocal cost_recorded
-            if cost_recorded:
-                return
-            cost_recorded = True
             await self._record_agent_cost(
                 ctx=getattr(agent, "last_execution_context", None),
                 task_id=task_id,

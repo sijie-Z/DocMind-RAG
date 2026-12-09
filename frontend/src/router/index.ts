@@ -425,6 +425,17 @@ export const routes: RouteRecordRaw[] = [
         }
       },
       {
+        // 批次五十：组织级 Agent Run Trace 与成本控制台（组织管理员可见）。
+        path: 'agent/runs',
+        name: 'AgentRuns',
+        component: () => import('@/views/agent/runs/index.vue'),
+        meta: {
+          title: 'menu.agentRuns',
+          icon: 'pulse',
+          requiresAdmin: true
+        }
+      },
+      {
         path: 'scheduled-tasks',
         name: 'ScheduledTasks',
         component: () => import('@/views/scheduled-tasks/index.vue'),

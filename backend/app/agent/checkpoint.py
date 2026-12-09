@@ -885,6 +885,111 @@ async def save_from_live(*, task_id: str | None, live: dict | None, trigger: str
     )
 
 
+async def refresh_task_usage(
+    task_id: str | None,
+    *,
+    fallback_usage: dict[str, Any] | None = None,
+) -> bool:
+    """把一次 run 的 token/成本聚合写回 ``agent_tasks``（批次五十）。
+
+    数据源优先是 ``token_usage_records``（按 ``task_id`` 分组求和）——这是成本
+    归因的既有事实来源，**重算而不是累加**，因此 resume 多段运行、重复收尾都
+    幂等，且与 ``/token-usage/summary`` 口径一致。仅当查不到任何记录且调用方
+    提供了本段 ``ctx.usage_by_model`` 时才用它兜底（记费路径失败时仍保留聚合）。
+
+    写库失败只记 warning、返回 False：观测聚合绝不影响 run 主流程。
+    """
+    if not task_id:
+        return False
+    try:
+        # 动态取模块属性：测试/运行期可替换 AsyncSessionLocal（与 usage 记账同纪律）。
+        from app.core import database as db_module
+        from app.models.token_usage import TokenUsageRecord
+
+        async with db_module.AsyncSessionLocal() as db:
+            task = (
+                await db.execute(
+                    select(AgentTask)
+                    .where(AgentTask.id == task_id)
+                    .options(
+                        defer(AgentTask.context_snapshot),
+                        defer(AgentTask.query),
+                    )
+                )
+            ).scalar_one_or_none()
+            if task is None:
+                return False
+
+            usage_conditions = [TokenUsageRecord.task_id == task_id]
+            if task.organization_id is not None:
+                # 防御纵深：task_id 没有 FK/唯一约束，聚合再按组织收口一次。
+                usage_conditions.append(TokenUsageRecord.organization_id == task.organization_id)
+            rows = (
+                await db.execute(
+                    select(
+                        TokenUsageRecord.model,
+                        func.coalesce(func.sum(TokenUsageRecord.input_tokens), 0),
+                        func.coalesce(func.sum(TokenUsageRecord.output_tokens), 0),
+                        func.coalesce(func.sum(TokenUsageRecord.cost_usd), 0),
+                    )
+                    .where(*usage_conditions)
+                    .group_by(TokenUsageRecord.model)
+                )
+            ).all()
+
+            by_model: dict[str, dict[str, float | int]] = {}
+            for model, input_tokens, output_tokens, cost_usd in rows:
+                key = str(model or "unknown")
+                bucket = by_model.setdefault(
+                    key, {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+                )
+                bucket["input_tokens"] += int(input_tokens or 0)
+                bucket["output_tokens"] += int(output_tokens or 0)
+                bucket["cost_usd"] = round(float(bucket["cost_usd"]) + float(cost_usd or 0), 6)
+
+            if not by_model and fallback_usage:
+                from app.api.v1.endpoints.token_usage import _estimate_cost
+
+                for model, value in fallback_usage.items():
+                    try:
+                        input_tokens, output_tokens = int(value[0]), int(value[1])
+                    except (TypeError, ValueError, IndexError, KeyError):
+                        continue
+                    if input_tokens <= 0 and output_tokens <= 0:
+                        continue
+                    by_model[str(model or "unknown")] = {
+                        "input_tokens": input_tokens,
+                        "output_tokens": output_tokens,
+                        "cost_usd": round(
+                            float(
+                                _estimate_cost(str(model or "unknown"), input_tokens, output_tokens)
+                            ),
+                            6,
+                        ),
+                    }
+
+            if not by_model:
+                # 无任何用量：保持既有列不动（历史行继续为 NULL，不伪造 0 成本）。
+                return False
+
+            totals = [
+                (str(model), int(bucket["input_tokens"]) + int(bucket["output_tokens"]))
+                for model, bucket in by_model.items()
+            ]
+            primary_model = sorted(totals, key=lambda item: (-item[1], item[0]))[0][0]
+            task.total_tokens = sum(total for _model, total in totals)
+            task.cost_usd = round(sum(float(bucket["cost_usd"]) for bucket in by_model.values()), 6)
+            task.primary_model = primary_model
+            task.usage_by_model = {model: by_model[model] for model in sorted(by_model)}
+            await db.commit()
+            return True
+    except Exception as exc:  # noqa: BLE001 — 聚合失败绝不阻断 run
+        logger.warning(
+            "run usage aggregate skipped (task=%s): %s", log_safe(task_id), log_safe(exc)
+        )
+        return False
+
+
 async def mark_terminal(
     task_id: str | None,
     to: TaskStatus,

@@ -90,6 +90,62 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def _project_record(
+    raw: dict[str, Any],
+    *,
+    task_id: str | None,
+    request_id: str | None,
+    since_utc: datetime | None,
+    until_utc: datetime | None,
+) -> dict[str, Any] | None:
+    """单行白名单投影 + 过滤；坏时间戳/不匹配返回 None。"""
+    ts = _utc_timestamp(raw.get("ts"))
+    if ts is None:
+        return None
+    if task_id is not None and raw.get("task_id") != task_id:
+        return None
+    if request_id is not None and raw.get("request_id") != request_id:
+        return None
+    if since_utc is not None and ts < since_utc:
+        return None
+    if until_utc is not None and ts > until_utc:
+        return None
+    return {key: raw[key] for key in _ALLOWED_FIELDS if key in raw}
+
+
+def _tail_raw_lines(target: Path, max_lines: int, max_bytes: int) -> tuple[list[bytes], bool]:
+    """从文件尾读取最近 ``max_lines`` 个物理行（字节上限 ``max_bytes``）。
+
+    返回 (原始行, 是否因字节上限丢弃了更早的行)。用于默认单文件 JSONL：
+    ``read_llm_calls`` 的 ``max_lines`` 在 head 模式下是"从头扫描行数上限"，
+    全局日志增长后最近 run 永远落在扫描窗口之外；tail 模式只读文件尾，
+    保证近期 run 的调用记录仍可见。
+    """
+    with open(target, "rb") as stream:
+        stream.seek(0, 2)
+        end = stream.tell()
+        position = end
+        data = b""
+        bytes_read = 0
+        while position > 0 and bytes_read < max_bytes:
+            step = min(65_536, position, max_bytes - bytes_read)
+            position -= step
+            stream.seek(position)
+            data = stream.read(step) + data
+            bytes_read += step
+            if data.count(b"\n") > max_lines:
+                break
+        truncated_from_start = position > 0
+        if truncated_from_start:
+            # 丢弃被截断的首个半行，避免把半个 JSON 喂给解析器。
+            first_newline = data.find(b"\n")
+            data = data[first_newline + 1 :] if first_newline != -1 else b""
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    return lines[-max_lines:], truncated_from_start
+
+
 def read_llm_calls(
     *,
     task_id: str | None = None,
@@ -97,13 +153,18 @@ def read_llm_calls(
     since: datetime | None = None,
     until: datetime | None = None,
     max_lines: int = DEFAULT_MAX_LINES,
+    tail: bool = False,
+    max_bytes: int = 8 * 1024 * 1024,
 ) -> list[dict[str, Any]]:
     """读取并过滤 LLM 调用记录。
 
     - 路径只来自 :func:`resolve_log_path`（配置 + ``task_id`` 分 run 语义），
       本函数不接受调用方传路径；
     - ``since`` / ``until`` 为闭区间边界，naive datetime 按 UTC 解释；
-    - ``max_lines`` 是扫描的物理行上限，不是返回条数上限，必须 >= 1。
+    - ``max_lines`` 是扫描的物理行上限（head 模式从头扫描；``tail=True`` 时
+      只读文件尾最近 ``max_lines`` 行），必须 >= 1；``max_bytes`` 是 tail 模式
+      反向读取的字节硬顶（默认 8 MiB）；
+    - 默认 head 模式保持既有语义不变（旧调用方零行为变化）。
 
     返回的新字典只含固定白名单字段，绝不共享原始 JSON 对象，也不含正文。
     """
@@ -118,6 +179,31 @@ def read_llm_calls(
     until_utc = _as_utc(until) if until is not None else None
     result: list[dict[str, Any]] = []
     try:
+        if tail:
+            raw_lines, truncated = _tail_raw_lines(target, max_lines, max_bytes)
+            if truncated:
+                logger.warning("LLM 调用日志 tail 读取达到字节上限，更早的行未扫描")
+            for raw_line in raw_lines:
+                if len(raw_line) > MAX_LINE_BYTES:
+                    logger.warning("LLM 调用日志单行超过上限，已跳过")
+                    continue
+                try:
+                    raw = json.loads(raw_line.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    continue
+                if not isinstance(raw, dict):
+                    continue
+                projected = _project_record(
+                    raw,
+                    task_id=task_id,
+                    request_id=request_id,
+                    since_utc=since_utc,
+                    until_utc=until_utc,
+                )
+                if projected is not None:
+                    result.append(projected)
+            return result
+
         # 二进制有界读取：避免单行/全文件无界内存，并精确处理超限行边界。
         with open(target, "rb") as stream:
             for line_no in range(max_lines):
@@ -143,20 +229,15 @@ def read_llm_calls(
                     continue  # 坏行跳过
                 if not isinstance(raw, dict):
                     continue
-                # 时间戳统一校验：无时间过滤时坏时间戳也跳过，输出时间戳保证可解析。
-                ts = _utc_timestamp(raw.get("ts"))
-                if ts is None:
-                    continue
-                if task_id is not None and raw.get("task_id") != task_id:
-                    continue
-                if request_id is not None and raw.get("request_id") != request_id:
-                    continue
-                if since_utc is not None and ts < since_utc:
-                    continue
-                if until_utc is not None and ts > until_utc:
-                    continue
-                # 固定字段投影：原行的任何额外键（含正文）都不进入返回值。
-                result.append({key: raw[key] for key in _ALLOWED_FIELDS if key in raw})
+                projected = _project_record(
+                    raw,
+                    task_id=task_id,
+                    request_id=request_id,
+                    since_utc=since_utc,
+                    until_utc=until_utc,
+                )
+                if projected is not None:
+                    result.append(projected)
     except FileNotFoundError:
         return []
     return result
