@@ -119,6 +119,11 @@ async def test_acl_document_scope_and_org_isolation_apply_before_fetch(monkeypat
 
         other_org = await arm.retrieve("张伟负责的项目落在哪个城市？", 2)
         assert other_org.hits == []
+        assert other_org.seeds == [], "跨组织查询不得链接到其它组织实体（debug 也不行）"
+        from app.rag.graph_visibility import visible_entity_ids
+
+        async with factory() as session:
+            assert await visible_entity_ids(session, 2) == set(), "可见实体集合本身必须带组织边界"
 
         # 图结构本身同样按 viewer ACL 过滤（私有文档的实体/边不展示）。
         service = GraphRAGService()
@@ -382,6 +387,114 @@ async def test_non_indexed_document_is_excluded_even_when_inner_joins_match(monk
             "张伟负责的项目落在哪个城市？", 1, session_factory=factory
         )
         assert all(item["document_id"] != "d2" for item in explanation["evidence"])
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_debug_seeds_are_viewer_acl_filtered(monkeypatch):
+    """F-3：blocked 文档独有的实体不得出现在 seeds/debug（即使 hits 已为空）。"""
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+    engine, factory = await make_graph_factory()
+    try:
+        await add_document(factory, document_id="pub", chunks=[("p1", "公开实体负责公开项目。")])
+        await add_document(factory, document_id="priv", chunks=[("pv", "私密实体负责私密项目。")])
+        service = GraphRAGService()
+        for doc_id, chunk_id, text, names in (
+            ("pub", "p1", "公开实体负责公开项目。", ("公开实体", "公开项目")),
+            ("priv", "pv", "私密实体负责私密项目。", ("私密实体", "私密项目")),
+        ):
+            await service.rebuild_document_graph(
+                document_id=doc_id,
+                organization_id=1,
+                chunks=[{"chunk_id": chunk_id, "text": text}],
+                extraction={
+                    "entities": [entity(name, "PERSON", chunk_id, f"{name}负责") for name in names],
+                    "relations": [
+                        relation(names[0], names[1], chunk_id, f"{names[0]}负责{names[1]}")
+                    ],
+                    "method": "fixture",
+                },
+                session_factory=factory,
+            )
+
+        arm = GraphRetriever(session_factory=factory)
+        blocked = await arm.retrieve("私密实体", 1, blocked_document_ids=["priv"])
+        assert blocked.hits == []
+        assert blocked.seeds == [], "blocked 文档的实体不得通过 seeds/debug 泄露"
+
+        visible = await arm.retrieve("私密实体", 1)
+        assert [seed["name"] for seed in visible.seeds] == ["私密实体"]
+        assert visible.hits, "对照：文档可见时同一查询应产生候选"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["disabled_chunk", "non_indexed_document"])
+async def test_expand_gate_blocks_bridge_path(monkeypatch, gate):
+    """`_expand` 的 chunk 启停 / INDEXED 门禁必须阻断 BFS 桥接边。
+
+    与 private-relation 用例对称：只移除 `_expand` 单处门禁时，桥接边可把
+    BFS 从可见的 B 带到 C，从而召回仅含 C 的可见 chunk —— 该用例必须 RED。
+    """
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+    engine, factory = await make_graph_factory()
+    try:
+        await add_document(factory, document_id="g1", chunks=[("g1c", "甲方与乙方共同出现。")])
+        await add_document(factory, document_id="bridge", chunks=[("bc", "乙方与丙方存在桥接。")])
+        await add_document(factory, document_id="g3", chunks=[("g3c", "丙方的详细说明。")])
+        service = GraphRAGService()
+        specs = (
+            (
+                "g1",
+                "g1c",
+                "甲方与乙方共同出现。",
+                [
+                    entity("甲方", "PERSON", "g1c", "甲方与乙方共同出现"),
+                    entity("乙方", "PERSON", "g1c", "甲方与乙方共同出现"),
+                ],
+                [relation("甲方", "乙方", "g1c", "甲方与乙方共同出现")],
+            ),
+            (
+                "bridge",
+                "bc",
+                "乙方与丙方存在桥接。",
+                [
+                    entity("乙方", "PERSON", "bc", "乙方与丙方存在桥接"),
+                    entity("丙方", "PERSON", "bc", "乙方与丙方存在桥接"),
+                ],
+                [relation("乙方", "丙方", "bc", "乙方与丙方存在桥接")],
+            ),
+            (
+                "g3",
+                "g3c",
+                "丙方的详细说明。",
+                [entity("丙方", "PERSON", "g3c", "丙方的详细说明")],
+                [],
+            ),
+        )
+        for doc_id, chunk_id, text, ents, rels in specs:
+            await service.rebuild_document_graph(
+                document_id=doc_id,
+                organization_id=1,
+                chunks=[{"chunk_id": chunk_id, "text": text}],
+                extraction={"entities": ents, "relations": rels, "method": "fixture"},
+                session_factory=factory,
+            )
+        if gate == "disabled_chunk":
+            await add_override(factory, chunk_id="bc", document_id="bridge", is_enabled=False)
+        else:
+            async with factory() as session:
+                document = await session.get(Document, "bridge")
+                document.status = DocumentStatus.PENDING
+                await session.commit()
+
+        arm = GraphRetriever(session_factory=factory)
+        result = await arm.retrieve("甲方的计划", 1)
+        assert all(hit["_source"]["chunk_id"] != "g3c" for hit in result.hits), (
+            "被禁用/非 INDEXED 的证据边不得作为 BFS 桥接"
+        )
     finally:
         await engine.dispose()
 

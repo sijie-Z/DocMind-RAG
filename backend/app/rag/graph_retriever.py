@@ -42,6 +42,7 @@ from app.rag.graph_chunk_policy import (
     effective_chunk_text,
 )
 from app.rag.graph_linking import build_adjacency, link_entities
+from app.rag.graph_visibility import visible_entity_ids
 from app.rag.source_provenance import LEGACY_UNVERIFIED, PARSER_ORIGINAL
 
 logger = logging.getLogger(__name__)
@@ -260,7 +261,14 @@ class GraphRetriever:
         )
         factory = self._session_factory
         async with factory() as session:
-            entities = await self._load_entities(session, organization_id)
+            # viewer ACL 在链接/调试输出之前收窄：私有文档独有的实体不得
+            # 出现在 seeds/debug 里（即使最终命中已被过滤）。
+            allowed_entity_ids = await visible_entity_ids(session, organization_id, blocked)
+            entities = [
+                entity
+                for entity in await self._load_entities(session, organization_id)
+                if int(entity["id"]) in allowed_entity_ids
+            ]
             seeds = link_entities(
                 query,
                 entities,

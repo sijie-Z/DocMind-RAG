@@ -1223,27 +1223,10 @@ JSON 数组："""
         organization_id: int,
         blocked_document_ids: list[str] | None = None,
     ) -> set[int]:
-        """当前 viewer 至少有一条可见 mention 的实体集合（ACL 在展示前应用）。"""
-        stmt = (
-            select(GraphEntityMention.entity_id)
-            .join(Document, Document.id == GraphEntityMention.document_id)
-            .join(DocumentChunk, DocumentChunk.id == GraphEntityMention.chunk_id)
-            .outerjoin(
-                DocumentChunkOverride,
-                DocumentChunkOverride.document_chunk_id == DocumentChunk.id,
-            )
-            .where(
-                GraphEntityMention.organization_id == organization_id,
-                Document.organization_id == organization_id,
-                Document.is_enabled.is_(True),
-                Document.status == DocumentStatus.INDEXED,
-                chunk_enabled_condition(),
-            )
-        )
-        blocked = [str(doc_id) for doc_id in (blocked_document_ids or []) if doc_id]
-        if blocked:
-            stmt = stmt.where(Document.id.notin_(blocked))
-        return {int(value) for value in (await session.execute(stmt)).scalars().all()}
+        """当前 viewer 至少有一条可见 mention 的实体集合（ACL 在展示/链接前应用）。"""
+        from app.rag.graph_visibility import visible_entity_ids
+
+        return await visible_entity_ids(session, organization_id, blocked_document_ids)
 
     async def get_analytics(
         self, organization_id: int | None = None, session_factory: Any = None
@@ -1593,7 +1576,12 @@ JSON 数组："""
         organization_id = _require_org(organization_id, "search_graph")
         factory = _new_session_factory(session_factory)
         async with factory() as session:
-            entities = await self._load_entities(session, organization_id)
+            visible_ids = await self._visible_entity_ids(session, organization_id)
+            entities = [
+                entity
+                for entity in await self._load_entities(session, organization_id)
+                if int(entity["id"]) in visible_ids
+            ]
             seeds = link_entities(query, entities, max_seeds=5)
             if not seeds:
                 return []
