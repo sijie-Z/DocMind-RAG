@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import importlib.util
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -200,18 +201,22 @@ class TestPipelineKnowledgeBaseFilter:
 
     @pytest.mark.asyncio
     async def test_zero_match_kb_never_falls_back_to_org_wide(self):
-        """零命中 KB 过滤：早退空结果，ES 不执行、缓存不写。
+        """零命中 KB 过滤：早退空结果，retriever 不执行、写短 TTL 负缓存。
 
-        变异点：把 ``_NO_MATCH`` 早退改成空列表 → retriever 被调用 → 本条红。
+        批次四十九：scoped 查询先查 reader cache（未命中）；零命中写负缓存，
+        语义缓存仍零写入。变异点：把 ``_NO_MATCH`` 早退改成空列表 →
+        retriever 被调用 → 本条红。
         """
         pipeline = RAGPipeline()
         session = MagicMock()
         session.__aenter__ = AsyncMock(return_value=session)
         session.__aexit__ = AsyncMock(return_value=False)
         pipeline.retriever.retrieve = AsyncMock(side_effect=AssertionError("must not retrieve"))
-        pipeline.cache.get = AsyncMock(side_effect=AssertionError("must not read cache"))
-        pipeline.cache.set = AsyncMock(side_effect=AssertionError("must not write cache"))
-        pipeline.semantic_cache.set = AsyncMock(side_effect=AssertionError("must not write cache"))
+        cache_get = AsyncMock(return_value=None)
+        cache_set = AsyncMock()
+        pipeline.cache.get = cache_get
+        pipeline.cache.set = cache_set
+        pipeline.semantic_cache.set = AsyncMock()
 
         with (
             patch("app.core.database.AsyncSessionLocal", return_value=session),
@@ -227,7 +232,10 @@ class TestPipelineKnowledgeBaseFilter:
         assert results == []
         assert debug["knowledge_base_filter"]["matched_document_ids"] == []
         pipeline.retriever.retrieve.assert_not_awaited()
-        pipeline.cache.set.assert_not_awaited()
+        cache_get.assert_awaited_once()
+        cache_set.assert_awaited_once()
+        assert cache_set.await_args.args[3] == []
+        pipeline.semantic_cache.set.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_kb_filter_keeps_acl_blocked_ids(self):
@@ -292,17 +300,19 @@ class TestPipelineKnowledgeBaseFilter:
         pipeline.retriever.retrieve.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_empty_kb_skips_retriever_and_all_cache_paths(self):
-        """空 KB（零成员）早退：retriever 不跑，精确/语义缓存都不读写。
+    async def test_empty_kb_skips_retriever_and_semantic_cache(self):
+        """空 KB（零成员）早退：retriever 不跑；精确缓存读 miss + 负缓存写。
 
-        变异点：把 KB 零命中的 ``_NO_MATCH`` 早退改成空列表，或误开缓存读，
-        本条红。与 ``test_zero_match_kb_never_falls_back_to_org_wide`` 的差别：
-        这里用真实 KB 解析结果（[]）并同时禁止 semantic_cache.get。
+        批次四十九：KB 范围进入精确缓存键，命中/负缓存都只作用于该范围；
+        语义缓存仍按 kb_scoped 跳过读与写。变异点：把 KB 零命中的
+        ``_NO_MATCH`` 早退改成空列表 → retriever 被调用 → 本条红。
         """
         pipeline = RAGPipeline()
         pipeline.retriever.retrieve = AsyncMock(side_effect=AssertionError("must not retrieve"))
-        pipeline.cache.get = AsyncMock(side_effect=AssertionError("must not read cache"))
-        pipeline.cache.set = AsyncMock(side_effect=AssertionError("must not write cache"))
+        cache_get = AsyncMock(return_value=None)
+        cache_set = AsyncMock()
+        pipeline.cache.get = cache_get
+        pipeline.cache.set = cache_set
         pipeline.semantic_cache.get = AsyncMock(side_effect=AssertionError("must not read cache"))
         pipeline.semantic_cache.set = AsyncMock(side_effect=AssertionError("must not write cache"))
 
@@ -320,28 +330,32 @@ class TestPipelineKnowledgeBaseFilter:
         assert results == []
         assert debug["knowledge_base_filter"]["matched_document_ids"] == []
         pipeline.retriever.retrieve.assert_not_awaited()
-        pipeline.cache.get.assert_not_awaited()
-        pipeline.cache.set.assert_not_awaited()
+        cache_get.assert_awaited_once()
+        cache_set.assert_awaited_once()
+        assert cache_set.await_args.args[3] == []
         pipeline.semantic_cache.get.assert_not_awaited()
         pipeline.semantic_cache.set.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_kb_and_tags_and_explicit_document_ids_positive_intersection(self):
+    async def test_kb_and_tags_and_explicit_document_ids_positive_intersection(self, monkeypatch):
         """KB ∩ tags ∩ document_ids 三者正交集：收窄后的 id 才进 retriever。
 
         变异点：任一过滤条件的交集结果没传给 retriever（例如用回原始
         document_ids）→ 本条红。
         """
+        from app.core.config import settings
+
+        monkeypatch.setattr(settings, "RAG_ENABLE_RERANKER", False)
         pipeline = RAGPipeline()
-        calls: dict = {}
+        calls: list = []
+        query = f"scope-hit-{uuid.uuid4().hex}"
 
         async def _fake_retrieve(*args, **kwargs):
-            calls["document_ids"] = args[3] if len(args) > 3 else kwargs.get("document_ids")
+            calls.append(args[3] if len(args) > 3 else kwargs.get("document_ids"))
             return [], [], None, []
 
         pipeline.retriever.retrieve = AsyncMock(side_effect=_fake_retrieve)
-        pipeline.cache.get = AsyncMock(side_effect=AssertionError("scoped query must not cache"))
-        pipeline.cache.set = AsyncMock(side_effect=AssertionError("scoped query must not cache"))
+        monkeypatch.setattr("app.rag.cache._get_redis", lambda: None)
 
         with (
             patch("app.core.database.AsyncSessionLocal", return_value=self._session()),
@@ -358,20 +372,36 @@ class TestPipelineKnowledgeBaseFilter:
             ),
         ):
             await pipeline.search_knowledge_base(
-                "q",
+                query,
                 1,
                 top_k=5,
                 document_ids=["doc-tagged", "doc-null", "doc-outside"],
                 metadata_filters={"tags": ["2024"]},
                 knowledge_base_id="kb-org1",
             )
+            # 同 scope 重复查询必须命中 reader cache（不再调用解析/检索）。
+            _, debug = await pipeline.search_knowledge_base(
+                query,
+                1,
+                top_k=5,
+                document_ids=["doc-tagged", "doc-null", "doc-outside"],
+                metadata_filters={"tags": ["2024"]},
+                knowledge_base_id="kb-org1",
+                debug=True,
+            )
+            # 不同 scope（仅 document_ids 变化）绝不能借用上一 scope 的条目。
+            await pipeline.search_knowledge_base(query, 1, top_k=5, document_ids=["doc-other"])
 
         mock_meta.assert_awaited_once()
         mock_kb.assert_awaited_once()
-        assert calls["document_ids"] == ["doc-tagged"]
-        pipeline.retriever.retrieve.assert_awaited_once()
-        pipeline.cache.get.assert_not_awaited()
-        pipeline.cache.set.assert_not_awaited()
+        # 原契约（R1 恢复）：KB ∩ tags ∩ document_ids 收窄后的 id 才进 retriever。
+        assert calls[0] == ["doc-tagged"]
+        # 不同 scope 的第三次调用带自己的 document_ids，绝不借用上一 scope。
+        assert calls == [["doc-tagged"], ["doc-other"]]
+        assert debug["cache_hit"] is True and debug["cache_type"] == "exact"
+        assert pipeline.retriever.retrieve.await_count == 2, (
+            "同 scope 重复查询命中缓存；不同 document_ids scope 必须重新检索"
+        )
 
     @pytest.mark.asyncio
     async def test_filters_negative_intersection_returns_empty_without_retriever(self):

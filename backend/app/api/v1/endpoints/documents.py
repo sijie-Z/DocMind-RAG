@@ -332,6 +332,16 @@ async def upload_document(
         await db.flush()
         await db.commit()
 
+        # 批次四十九：文档创建即推进组织 ACL 代次，使任何在途/既有检索缓存键
+        # 立即退出（可见文档集合变了）。这里**只 bump 代次、不 SCAN 缓存**：
+        # v4 键含代次，旧键物理残留也不可达，按 TTL 自然过期即可。
+        try:
+            from app.rag.cache import bump_acl_generation
+
+            await bump_acl_generation(org_id)
+        except Exception as cache_err:
+            logger.warning("文档创建后推进 ACL 代次失败（org=%s）: %s", org_id, cache_err)
+
         sent = False
         schedule_local = False
         try:
@@ -787,15 +797,13 @@ async def set_document_enabled(
         doc.is_enabled = bool(body.enabled)
         await db.commit()
 
-        # 清本组织检索缓存：停用/启用必须立刻生效，不能等 10 分钟 TTL。
-        # 与删除/重建路径同口径（知识库删除、worker 重建都会 clear_for_org）。
+        # 清本组织检索缓存并 bump ACL 代次：停用/启用必须立刻生效，不能等
+        # TTL。batch49：viewer 分域键含组织代次，仅清空 Redis 前缀不足以保证
+        # 多 worker 的旧键不可达——必须推进代次。
         try:
-            from app.rag.cache import RetrievalCache, SemanticCache
+            from app.rag.cache import clear_all_for_org
 
-            await RetrievalCache().clear_for_org(doc.organization_id)
-            await SemanticCache.for_retrieval(settings.RAG_SOURCE_PROVENANCE_MODE).clear_for_org(
-                doc.organization_id
-            )
+            await clear_all_for_org(doc.organization_id)
         except Exception as cache_err:
             logger.warning(
                 "文档启停后清理检索缓存失败（org=%s）: %s", doc.organization_id, cache_err

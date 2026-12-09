@@ -20,6 +20,7 @@ class _FakeRedis:
     def __init__(self):
         self.values: dict[str, str] = {}
         self.members: dict[str, dict[str, int]] = {}
+        self.expires: dict[str, int] = {}
 
     def pipeline(self):
         return self
@@ -29,6 +30,9 @@ class _FakeRedis:
 
     def zadd(self, key: str, mapping: dict[str, int]) -> None:
         self.members.setdefault(key, {}).update(mapping)
+
+    def expire(self, key: str, ttl: int) -> None:
+        self.expires[key] = ttl
 
     async def execute(self) -> list:
         return []
@@ -172,14 +176,18 @@ class TestSharedRetrievalCacheInvalidation:
 
     @pytest.mark.asyncio
     async def test_clear_for_org_redis_branch_unchanged(self, monkeypatch):
-        """Redis 可用时仍按 SCAN 前缀匹配删除（行为不变）。"""
+        """Redis 可用时仍按前缀清理（v4 键为不透明哈希，不含明文查询/组织 id）。"""
         fake = _FakeRedis()
         monkeypatch.setattr("app.rag.cache._get_redis", lambda: fake)
 
         serving = RetrievalCache()
         await serving.set("缓存查询2", 9, 5, [{"text": "旧内容"}])
-        assert "rag:cache:org=9|topk=5|prov=v3|prov_mode=compat|q=缓存查询2" in fake.values
+        v4_keys = [key for key in fake.values if key.startswith("rag:cache:v4:")]
+        assert len(v4_keys) == 1
+        assert "缓存查询2" not in v4_keys[0], "查询明文不得进入 Redis key"
+        assert "org=9" not in v4_keys[0], "组织 id 不得明文进入 Redis key"
 
         await RetrievalCache().clear_for_org(9)
 
+        assert not any(key.startswith("rag:cache:v4:") for key in fake.values)
         assert not any(key.startswith("rag:cache:org=9|") for key in fake.values)

@@ -173,8 +173,8 @@ _background_tasks: set[asyncio.Task] = set()
     ],
 )
 async def list_knowledge_bases(
-    page: int = 1,
-    page_size: int = 10,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
     search: str | None = None,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -653,11 +653,10 @@ async def rebuild_document_knowledge(
             # 进程在任务完成前退出时由启动对账回收。
             schedule_local = True
 
-        # 重建时按组织清空 RAG 缓存，避免旧内容仍命中缓存
-        from app.rag.cache import RetrievalCache, SemanticCache
+        # 重建时按组织清空 RAG 缓存并 bump ACL 代次（viewer 分域键含代次）
+        from app.rag.cache import clear_all_for_org
 
-        await RetrievalCache().clear_for_org(doc.organization_id)
-        await SemanticCache().clear_for_org(doc.organization_id)
+        await clear_all_for_org(doc.organization_id)
 
         if schedule_local:
             try:
@@ -774,8 +773,8 @@ async def rebuild_document_knowledge(
 )
 async def list_knowledge_jobs(
     status: str | None = None,
-    page: int = 1,
-    page_size: int = 20,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):

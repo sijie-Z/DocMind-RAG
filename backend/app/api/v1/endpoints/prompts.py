@@ -127,7 +127,7 @@ async def _ensure_prompt_writable(
 @router.get("/", response_model=list[PromptTemplateResponse])
 async def list_prompts(
     db: AsyncSession = Depends(get_db),
-    skip: int = 0,
+    skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
     category: str = None,
     current_user: User = Depends(get_current_user),

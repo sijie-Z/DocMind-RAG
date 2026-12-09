@@ -27,6 +27,23 @@ logger = logging.getLogger(__name__)
 SEQ_KEY = "sse:seq:{stream_id}"
 BUF_KEY = "sse:buf:{stream_id}"
 
+# 批次四十九（性能 P0）：每个 token 的 5 次串行 Redis 往返合并为一次 Lua EVAL。
+# 脚本原子完成「分配序号 → 写入带 id 的 ring buffer 记录 → 裁剪 → 刷新 TTL」，
+# 事件顺序由 Redis 单线程执行顺序保证，Last-Event-ID 回放格式不变。
+# ARGV: 1=stream_id 2=event 3=data JSON 4=buffer maxlen 5=TTL seconds。
+_EMIT_SCRIPT = """
+local seq = redis.call('INCR', KEYS[1])
+local id = ARGV[1] .. ':' .. seq
+local record = '{"id":' .. cjson.encode(id) ..
+  ',"event":' .. cjson.encode(ARGV[2]) ..
+  ',"data":' .. ARGV[3] .. '}'
+redis.call('LPUSH', KEYS[2], record)
+redis.call('LTRIM', KEYS[2], 0, tonumber(ARGV[4]))
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[5]))
+redis.call('EXPIRE', KEYS[2], tonumber(ARGV[5]))
+return seq
+"""
+
 
 def format_sse(event: str, data: dict, event_id: str | None = None) -> str:
     """编码一个 SSE 帧：``event:`` / ``id:``（可选）/ ``data:``（多行逐行前缀）。
@@ -86,13 +103,21 @@ class SSEStream:
         buf_key = BUF_KEY.format(stream_id=self._key_id(stream_id))
         event_id: str | None = None
         try:
-            seq = int(await redis_client.incr(seq_key))
+            # 单次往返：序号分配、LPUSH、LTRIM、两条 EXPIRE 在 Lua 内原子执行。
+            seq = int(
+                await redis_client.eval(
+                    _EMIT_SCRIPT,
+                    2,
+                    seq_key,
+                    buf_key,
+                    stream_id,
+                    event,
+                    json.dumps(data, ensure_ascii=False),
+                    max(int(settings.SSE_BUFFER_MAXLEN) - 1, 0),
+                    int(settings.SSE_BUFFER_TTL_SECONDS),
+                )
+            )
             event_id = f"{stream_id}:{seq}"
-            record = json.dumps({"id": event_id, "event": event, "data": data}, ensure_ascii=False)
-            await redis_client.lpush(buf_key, record)
-            await redis_client.ltrim(buf_key, 0, max(int(settings.SSE_BUFFER_MAXLEN) - 1, 0))
-            await redis_client.expire(seq_key, int(settings.SSE_BUFFER_TTL_SECONDS))
-            await redis_client.expire(buf_key, int(settings.SSE_BUFFER_TTL_SECONDS))
         except Exception as exc:  # noqa: BLE001 - 可观测性降级，绝不打断主流程
             logger.warning("SSE ring buffer unavailable, event has no id: %s", exc)
             event_id = None
@@ -122,8 +147,12 @@ class SSEStream:
         seq_key = SEQ_KEY.format(stream_id=self._key_id(stream_id))
         buf_key = BUF_KEY.format(stream_id=self._key_id(stream_id))
         try:
-            raw_entries = await redis_client.lrange(buf_key, 0, -1)
-            current_seq = int(await redis_client.get(seq_key) or 0)
+            # 回放读取同样合并为一次 pipeline（LRANGE + GET），减少重连路径往返。
+            pipe = redis_client.pipeline(transaction=False)
+            pipe.lrange(buf_key, 0, -1)
+            pipe.get(seq_key)
+            raw_entries, raw_seq = await pipe.execute()
+            current_seq = int(raw_seq or 0)
         except Exception as exc:  # noqa: BLE001
             logger.warning("SSE resume unavailable (redis): %s", exc)
             return [], False

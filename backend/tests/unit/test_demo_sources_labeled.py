@@ -74,6 +74,20 @@ async def _seed_and_capture():
 
 
 class TestDemoSourcesLabeled:
+    @pytest.mark.asyncio
+    async def test_seed_demo_data_bumps_acl_generation(self, monkeypatch):
+        """批次四十九：示例数据写入后必须推进组织 ACL 代次（旧缓存不可达）。"""
+        from app.rag import cache as cache_module
+
+        bump = AsyncMock(return_value=1)
+        monkeypatch.setattr(cache_module, "bump_acl_generation", bump)
+
+        added, body = await _seed_and_capture()
+
+        assert added, "示例文档必须被创建"
+        assert body["success"] is True
+        bump.assert_awaited_once_with(1)
+
     def test_every_demo_source_is_flagged_and_keeps_score(self):
         """结构钉死：每条 source 带 demo=True，且相关度数字保留（只标注、不删）。
 

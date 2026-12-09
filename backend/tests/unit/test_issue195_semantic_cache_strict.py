@@ -85,6 +85,7 @@ class _FakeRedis:
     def __init__(self):
         self.values: dict[str, str] = {}
         self.members: dict[str, dict[str, int]] = {}
+        self.expires: dict[str, int] = {}
 
     def pipeline(self):
         return self
@@ -99,6 +100,9 @@ class _FakeRedis:
 
     def zadd(self, key: str, mapping: dict[str, int]) -> None:
         self.members.setdefault(key, {}).update(mapping)
+
+    def expire(self, key: str, ttl: int) -> None:
+        self.expires[key] = ttl
 
     async def execute(self) -> list:
         return []
@@ -524,6 +528,20 @@ class TestDefaultsAndSafety:
         await cache.set(q, 3, 5, [{"chunk_id": "exact"}])
         assert await cache.get(q, 3, 5) == [{"chunk_id": "exact"}]
 
+    @pytest.mark.asyncio
+    async def test_semantic_index_zset_gets_ttl(self, monkeypatch):
+        """R5：语义索引 zset 必须有 TTL，否则换代/撤权后的孤儿索引永不过期。"""
+        _enable(monkeypatch, answer=True)
+        fake = _fake_redis(monkeypatch)
+        cache = SemanticCache()
+        await cache.set("q", _VEC_A, "answer", [], organization_id=3)
+
+        index_key = f"{cache.index_key}:3"
+        assert index_key in fake.members, "索引 zset 必须写入成员"
+        assert fake.expires.get(index_key) == max(1, int(cache.ttl or 3600)), (
+            "索引 zset 必须设置与条目同量级的 TTL（孤儿集合随 TTL 过期）"
+        )
+
     def test_env_overrides_reach_rebuilt_settings(self, monkeypatch):
         """两个开关可经环境变量覆盖（与 #259 的 .env 接线同一口径）。"""
         monkeypatch.setenv("SEMANTIC_CACHE_RETRIEVAL_ENABLED", "true")
@@ -571,7 +589,9 @@ class TestPipelineDebug:
         _fake_redis(monkeypatch)
         q = f"pipeline精确命中探针-{uuid.uuid4().hex}"
         p = _make_pipeline(monkeypatch, _VEC_A)
-        await p.cache.set(q, 1, 5, [{"chunk_id": "exact_cached"}])
+        # 批次四十九：key 含组织 acl_generation；预置条目必须与 pipeline 读取
+        # 时的代次一致（fake Redis 无代次键 → 0）。
+        await p.cache.set(q, 1, 5, [{"chunk_id": "exact_cached"}], acl_generation=0)
 
         results, debug_info = await p.search_knowledge_base(q, 1, top_k=5, debug=True)
 
@@ -1165,10 +1185,11 @@ class TestCacheAclIsolation:
         ]
 
     @pytest.mark.asyncio
-    async def test_no_viewer_legacy_key_unchanged(self):
-        """无 viewer 的精确缓存 key 必须与历史字节格式一致。"""
+    async def test_no_viewer_key_is_opaque_and_normalized(self):
+        """批次四十九：无 viewer 的精确缓存键也改为不透明哈希（不再含明文）。"""
         from app.rag.cache import RetrievalCache
 
-        assert RetrievalCache()._key("MiXed Query", 7, 5) == (
-            "org=7|topk=5|prov=v3|prov_mode=compat|q=mixed query"
-        )
+        key = RetrievalCache()._key("MiXed Query", 7, 5)
+        assert key.startswith("rag:cache:v4:")
+        assert "mixed query" not in key and "org=7" not in key
+        assert key == RetrievalCache()._key("mixed query", 7, 5)

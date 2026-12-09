@@ -267,8 +267,8 @@ async def clear_conversation_messages(
 
 @router.get("/conversations", response_model=dict, dependencies=[Depends(get_current_user)])
 async def get_conversations(
-    page: int = 1,
-    page_size: int = 20,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     search: str | None = Query(None, max_length=100, description="按标题模糊过滤"),
     # 普通默认值即为查询参数；不用 Query(None)，否则直接调用（单测）会拿到
     # Query 对象而不是 None（issue #476 评审口径）。

@@ -387,12 +387,17 @@ class _FakePipe:
     def zadd(self, *a):
         self.ops.append(("zadd", a))
 
+    def expire(self, *a):
+        self.ops.append(("expire", a))
+
     async def execute(self):
         for op, a in self.ops:
             if op == "setex":
                 await self.r.setex(*a)
-            else:
+            elif op == "zadd":
                 await self.r.zadd(*a)
+            else:
+                self.r.expire(*a)
 
 
 class _FakeRedis:
@@ -401,6 +406,7 @@ class _FakeRedis:
     def __init__(self):
         self.kv: dict = {}
         self.z: dict = {}
+        self.expires: dict = {}
 
     async def get(self, k):
         return self.kv.get(k)
@@ -410,6 +416,9 @@ class _FakeRedis:
 
     async def zadd(self, key, mapping):
         self.z.setdefault(key, {}).update(mapping)
+
+    def expire(self, key, ttl):
+        self.expires[key] = ttl
 
     async def zrem(self, key, member):
         self.z.get(key, {}).pop(member, None)
@@ -494,22 +503,79 @@ class TestSemanticCacheWriteScope:
     """
 
     @pytest.mark.asyncio
-    async def test_scoped_query_writes_no_org_level_cache(self, monkeypatch):
-        """带 document_ids：精确缓存（既有守卫）与语义缓存（本批补守卫）零写入。"""
+    async def test_scoped_query_uses_scoped_exact_cache_but_no_org_semantic_cache(
+        self, monkeypatch
+    ):
+        """带 document_ids：精确缓存按文档 scope 读写；语义缓存仍零写入。
+
+        批次四十九：同 document_ids 重复查询命中精确缓存；换 document_ids
+        绝不借用上一 scope。变异：去掉 document_ids 的 key 分域 → 第三次
+        结果或 retrieval 次数断言红；去掉语义写守卫 → 语义 set_calls 非空。
+        """
         _no_rerank(monkeypatch)
-        retrieve = AsyncMock(
-            return_value=([_doc("scoped_only", "scoped.md")], list(_SEM_VEC), None, [])
-        )
-        p = _make_pipeline(retrieve, recording=True)
 
-        results, _ = await p.search_knowledge_base(
-            f"resTail-范围探针-{uuid.uuid4().hex}", 1, top_k=5, document_ids=["d1"]
-        )
+        class _ScopedCache:
+            def __init__(self):
+                self.store = {}
+                self.set_calls: list = []
+                self.get_calls = 0
 
-        assert results and results[0]["chunk_id"] == "scoped_only", "限定检索本身照常返回结果"
-        assert p.cache.set_calls == [], "（既有行为）精确缓存对文档限定查询零写入"
+            @staticmethod
+            def _key(args, kwargs):
+                return (
+                    args[0],
+                    args[1],
+                    args[2],
+                    tuple(kwargs.get("document_ids") or ()),
+                    kwargs.get("knowledge_base_id"),
+                    repr(kwargs.get("metadata_filters") or {}),
+                    kwargs.get("acl_generation"),
+                    kwargs.get("viewer_acl_fingerprint"),
+                    kwargs.get("search_mode"),
+                )
+
+            async def get(self, *args, **kwargs):
+                self.get_calls += 1
+                return self.store.get(self._key(args, kwargs))
+
+            async def set(self, *args, **kwargs):
+                self.set_calls.append((args, kwargs))
+                self.store[self._key(args, kwargs)] = args[3]
+
+            def describe_key(self, query, organization_id, top_k, search_mode=None, **kwargs):
+                return {
+                    "key_digest": "scoped-memory-fake",
+                    "organization_id": organization_id,
+                    "top_k": top_k,
+                    "search_mode": search_mode,
+                    "viewer_scoped": False,
+                }
+
+        async def _retrieve(*args, **kwargs):
+            ids = args[3] if len(args) > 3 else kwargs.get("document_ids")
+            return [_doc(f"scoped_{ids[0]}", "scoped.md")], list(_SEM_VEC), None, []
+
+        p = _make_pipeline(AsyncMock(side_effect=_retrieve), recording=True)
+        p.cache = _ScopedCache()
+        query = f"resTail-范围探针-{uuid.uuid4().hex}"
+
+        first, _ = await p.search_knowledge_base(query, 1, top_k=5, document_ids=["d1"])
+        second, debug = await p.search_knowledge_base(
+            query, 1, top_k=5, document_ids=["d1"], debug=True
+        )
+        third, _ = await p.search_knowledge_base(query, 1, top_k=5, document_ids=["d2"])
+
+        assert first and first[0]["chunk_id"] == "scoped_d1"
+        assert second and second[0]["chunk_id"] == "scoped_d1"
+        assert third and third[0]["chunk_id"] == "scoped_d2"
+        assert debug["cache_hit"] is True and debug["cache_type"] == "exact"
+        assert p.retriever.retrieve.await_count == 2, "同 doc scope 命中缓存；换 scope 重算"
+        assert len(p.cache.set_calls) == 2
+        assert all(kwargs.get("document_ids") for _, kwargs in p.cache.set_calls), (
+            "精确缓存写入必须带 document_ids scope，绝不写 org 级键"
+        )
         assert p.semantic_cache.set_calls == [], (
-            "语义缓存读侧跳过、写侧此前无守卫（#225 m4）：文档限定结果不得写 org 级语义缓存"
+            "语义缓存写守卫不变：文档限定结果不得写 org 级语义缓存"
         )
 
     @pytest.mark.asyncio
