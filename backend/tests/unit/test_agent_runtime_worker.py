@@ -40,6 +40,11 @@ CFG = {
 async def env(tmp_path, monkeypatch):
     fake = await install_runtime_fakes(monkeypatch)
     factory, engine = await make_runtime_db(monkeypatch, tmp_path / "worker.db")
+    # Keep the worker liveness file inside the test basetemp (_scratch), not the
+    # OS temp directory; the setting itself is exercised here.
+    monkeypatch.setattr(
+        settings, "AGENT_WORKER_HEARTBEAT_FILE", str(tmp_path / "agent_worker.heartbeat")
+    )
     yield fake, factory
     await engine.dispose()
 
