@@ -250,6 +250,27 @@ def test_rows_use_decision_ledger_and_dedupe_pending():
     assert rows[0]["status"] == "rejected"
 
 
+def test_rows_tolerate_string_task_created_at_for_legacy_decisions():
+    """SQLite 原生 SQL 的 DATETIME 可能是 ISO 字符串；历史账本缺 requested_at 时不炸。"""
+    now = time.time()
+    legacy = {
+        "tool_name": "execute_sql",
+        "args_hash": "2222333344445555",
+        "decision": "approve",
+        "decided_by": 11,
+        "decided_at": "2026-01-01T00:00:00Z",
+    }
+    rows = _row(
+        "completed",
+        decisions_raw=[legacy],
+        task_created_at="2026-01-01 00:00:00",
+        now=now,
+    )
+    assert len(rows) == 1
+    assert rows[0]["status"] == "approved"
+    assert isinstance(rows[0]["_sort_dt"], datetime)
+
+
 def test_split_approval_id_rejects_malformed():
     assert split_approval_id("task1:hash1") == ("task1", "hash1")
     assert split_approval_id("nocolon") is None

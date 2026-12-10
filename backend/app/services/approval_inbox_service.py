@@ -174,7 +174,7 @@ def _approval_created_at(
     return (
         _epoch_to_naive_utc(requested_at)
         or _iso_to_naive_utc(decided_at)
-        or _to_naive_utc(fallback)
+        or _coerce_datetime(fallback)
     )
 
 
@@ -827,7 +827,7 @@ async def _scan_non_pending(
                         if isinstance(status_value, TaskStatus)
                         else str(status_value).lower()
                     ),
-                    task_created_at=created_at_value,
+                    task_created_at=_coerce_datetime(created_at_value),
                     last_error_type=last_error_type_value,
                     pending_raw=pending_fragment,
                     decisions_raw=decisions_fragment,
