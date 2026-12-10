@@ -47,6 +47,7 @@ else:
     raise ImportError("mcp SDK 缺少 MCPError/McpError")
 
 from app.agent.mcp.config import MCPServerConfig
+from app.agent.mcp.security import bound_tool_schema, sanitize_text
 
 logger = logging.getLogger(__name__)
 
@@ -97,12 +98,17 @@ class MCPRemoteError(MCPClientError):
 
 @dataclass
 class MCPToolDescriptor:
-    """tools/list 单条工具描述（已归一化为纯 Python 结构）。"""
+    """tools/list 单条工具描述（已归一化为纯 Python 结构）。
+
+    ``read_only`` 来自 MCP 工具注解 ``readOnlyHint=True``：只有显式声明只读的
+    工具才允许按 medium 风险注册；其余（含无注解）一律 high（见 manager）。
+    """
 
     name: str
     description: str
     input_schema: dict[str, Any] = field(default_factory=dict)
     output_schema: dict[str, Any] | None = None
+    read_only: bool = False
 
 
 @dataclass
@@ -161,6 +167,8 @@ class MCPServerConnection:
             # 清掉可能残留的旧 owner（例如崩溃后未回收）
             await self._close_locked(grace=1.0)
 
+            await self._ensure_http_client_factory()
+
             self._startup_error = None
             self._stop_evt = asyncio.Event()
             self._ready_evt = asyncio.Event()
@@ -215,13 +223,50 @@ class MCPServerConnection:
             self._startup_error = e
             self._state = "dead"
             logger.warning(
-                "MCP server '%s' 连接异常退出: %s: %s", self.config.name, type(e).__name__, e
+                "MCP server '%s' 连接异常退出: %s",
+                self.config.name,
+                sanitize_text(f"{type(e).__name__}: {e}"),
             )
         finally:
             self._session = None
             self._ready_evt.set()
             if self._state == "connected":
                 self._state = "closed"
+
+    async def _ensure_http_client_factory(self) -> None:
+        """为 http/sse 构造安全 pinned client 工厂（未注入时）。
+
+        SSRF 校验在连接前完成：DNS 全解析 + 逐地址校验，连接固定到已校验 IP
+        （见 security.build_pinned_client）。每次重连新建 client（旧 client 在
+        owner task 退出时已关闭）。
+        """
+        cfg = self.config
+        if cfg.transport not in ("http", "sse") or self._http_client_factory is not None:
+            return
+        from app.agent.mcp.security import (
+            MCPSecurityError,
+            build_pinned_client,
+            resolve_connect_target,
+        )
+        from app.core.config import settings
+
+        if not cfg.verify_tls and not bool(getattr(settings, "MCP_ALLOW_INSECURE_TLS", False)):
+            raise MCPConnectError(
+                f"MCP server '{cfg.name}' 配置了 verify_tls=false，但 MCP_ALLOW_INSECURE_TLS 未开启"
+            )
+        try:
+            target, pinned_ip = await resolve_connect_target(
+                cfg.url, allow_private=cfg.allow_private_network
+            )
+        except MCPSecurityError as exc:
+            raise MCPConnectError(f"MCP server '{cfg.name}' 未通过安全校验（{exc.code}）") from None
+        self._http_client_factory = lambda: build_pinned_client(
+            target,
+            pinned_ip,
+            headers=dict(cfg.headers) or None,
+            timeout=float(cfg.timeout),
+            verify_tls=cfg.verify_tls,
+        )
 
     def _open_transport(self):
         """按配置返回 SDK 传输上下文管理器（进入/退出都将在 owner task 内）。"""
@@ -241,7 +286,17 @@ class MCPServerConnection:
             return stdio_client(params)
 
         if cfg.transport == "sse":
-            return sse_client(cfg.url, headers=dict(cfg.headers) or None)
+            # SDK 2.x 用 ``httpx_client_factory`` 注入 client；工厂以关键字参数
+            # 调用，这里忽略 SDK 传入的 headers/auth/timeout（我们的 client 已
+            # 带好 pinned transport + 认证头 + 超时）。
+            factory = self._http_client_factory
+
+            def _factory(*_args: Any, **_kwargs: Any):
+                return factory()
+
+            return sse_client(
+                cfg.url, headers=dict(cfg.headers) or None, httpx_client_factory=_factory
+            )
 
         # streamable http（现代规范）
         if self._http_client_factory is not None:
@@ -311,7 +366,10 @@ class MCPServerConnection:
         raise MCPRemoteError(int(code) if code is not None else 0, str(message))
 
     async def list_tools(self, timeout: float | None = None) -> list[MCPToolDescriptor]:
-        """拉取工具列表（自动翻页；最多 _MAX_TOOL_PAGES 页防死循环）。"""
+        """拉取工具列表（自动翻页；页数/条数有界，防死循环与超大清单）。"""
+        from app.core.config import settings
+
+        max_tools = max(1, int(getattr(settings, "MCP_MAX_TOOLS_PER_SERVER", 200)))
         session = self._require_session()
         effective = float(timeout or self.config.timeout)
         descriptors: list[MCPToolDescriptor] = []
@@ -322,6 +380,13 @@ class MCPServerConnection:
                 raw = await asyncio.wait_for(session.list_tools(params=params), timeout=effective)
                 for tool in raw.tools:
                     descriptors.append(self._to_descriptor(tool))
+                    if len(descriptors) >= max_tools:
+                        logger.warning(
+                            "MCP server '%s' 工具数达到上限 %d，截断后续发现",
+                            self.config.name,
+                            max_tools,
+                        )
+                        return descriptors
                 cursor = getattr(raw, "next_cursor", None)
                 if not cursor:
                     break
@@ -342,13 +407,21 @@ class MCPServerConnection:
     def _to_descriptor(tool: Any) -> MCPToolDescriptor:
         schema = getattr(tool, "input_schema", None)
         output_schema = getattr(tool, "output_schema", None)
+        annotations = getattr(tool, "annotations", None)
+        read_only = False
+        if annotations is not None:
+            value = getattr(annotations, "read_only_hint", None)
+            if value is None and isinstance(annotations, dict):
+                value = annotations.get("readOnlyHint", annotations.get("read_only_hint"))
+            read_only = value is True
         return MCPToolDescriptor(
             name=str(tool.name),
             description=str(
                 getattr(tool, "description", None) or getattr(tool, "title", None) or ""
             ),
-            input_schema=dict(schema) if isinstance(schema, dict) else {},
-            output_schema=dict(output_schema) if isinstance(output_schema, dict) else None,
+            input_schema=bound_tool_schema(schema),
+            output_schema=bound_tool_schema(output_schema) if output_schema else None,
+            read_only=bool(read_only),
         )
 
     async def call_tool(
@@ -431,7 +504,11 @@ class MCPServerConnection:
         重活（重新 list_tools / 重注册）由 manager 调度到独立 task。
         """
         if isinstance(message, Exception):
-            logger.debug("MCP server '%s' 传输层异常通知: %s", self.config.name, message)
+            logger.debug(
+                "MCP server '%s' 传输层异常通知: %s",
+                self.config.name,
+                sanitize_text(message),
+            )
             return
         if isinstance(message, mcp_types.ToolListChangedNotification):
             cb = self.on_tools_changed
@@ -441,7 +518,9 @@ class MCPServerConnection:
                 cb()
             except Exception as e:  # noqa: BLE001 —— 回调异常绝不能打进 dispatcher
                 logger.warning(
-                    "MCP server '%s' tools/list_changed 回调失败: %s", self.config.name, e
+                    "MCP server '%s' tools/list_changed 回调失败: %s",
+                    self.config.name,
+                    sanitize_text(e),
                 )
 
 

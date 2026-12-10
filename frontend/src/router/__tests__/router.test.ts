@@ -53,6 +53,12 @@ describe('路由表', () => {
     }
   })
 
+  it('MCP 管理路由对组织管理员开放（不再是平台专属）', () => {
+    const route = named.find((r) => r.name === 'McpServers')
+    expect(route?.meta?.requiresAdmin).toBe(true)
+    expect(route?.meta?.requiresPlatformAdmin).toBeUndefined()
+  })
+
   // 批次 52 门禁（变异缺口 m9）：重依赖路由必须**逐条**保持懒加载。
   // 只用 `lazy.length > N` 时，把某一条重路由改回静态 import 仍会通过。
   const HEAVY_LAZY_ROUTES = [

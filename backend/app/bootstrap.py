@@ -578,13 +578,48 @@ def build_lifespan(deps: LifespanDeps):
             except Exception as e:
                 logger.warning(f"本机处理任务对账失败（不影响启动）: {e}")
 
-            # MCP client（动态外部工具，feat/mcp-client）：配置（backend/mcp_servers.json）
-            # 驱动连接 enabled server，把 tools/list 注册为 mcp__<server>__<tool>。
+            # MCP client（动态外部工具）：批次五十五起配置真源 = DB（迁移 070）。
+            # 旧 backend/mcp_servers.json 仅在 DB 为空时一次性导入（不删除旧文件）；
+            # DB 读取失败（迁移未跑/库不可用）则回退旧 JSON 加载，保持可启动。
             # 任何 server 起不来只 warning，不阻塞主启动；无配置 = 零行为变化。
             try:
+                from app.agent.mcp import store as mcp_store
                 from app.agent.mcp.manager import mcp_manager
+                from app.core.config import settings as _mcp_settings
+                from app.core.database import AsyncSessionLocal
 
-                await mcp_manager.initialize()
+                try:
+                    async with AsyncSessionLocal() as mcp_db:
+                        if bool(getattr(_mcp_settings, "MCP_LEGACY_JSON_IMPORT", True)):
+                            try:
+                                await mcp_store.import_legacy_json(mcp_db)
+                            except Exception as import_exc:  # noqa: BLE001
+                                logger.warning(
+                                    "MCP 旧 JSON 导入失败（DB 真源不变）: %s", import_exc
+                                )
+                        # 有界保留：启动时清理超过保留期的出站 MCP 审计（0 = 不清理）。
+                        _retention_days = int(
+                            getattr(_mcp_settings, "MCP_AUDIT_RETENTION_DAYS", 30)
+                        )
+                        if _retention_days > 0:
+                            try:
+                                from datetime import timedelta
+
+                                from app.core.time_utils import utcnow as _mcp_utcnow
+
+                                await mcp_store.delete_audit_older_than(
+                                    mcp_db, _mcp_utcnow() - timedelta(days=_retention_days)
+                                )
+                            except Exception as cleanup_exc:  # noqa: BLE001
+                                logger.warning(
+                                    "MCP 审计保留清理失败（不影响启动）: %s", cleanup_exc
+                                )
+                        mcp_configs, mcp_policies = await mcp_store.load_runtime_configs(mcp_db)
+                    mcp_manager.set_org_policies(mcp_policies)
+                    await mcp_manager.initialize(mcp_configs)
+                except Exception as db_exc:  # noqa: BLE001
+                    logger.warning("MCP DB 配置加载失败，回退旧 mcp_servers.json: %s", db_exc)
+                    await mcp_manager.initialize()
             except Exception as e:
                 logger.warning(f"MCP 初始化失败（不影响启动）: {e}")
 

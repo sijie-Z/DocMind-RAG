@@ -11,6 +11,16 @@
 惰性 import，避免改动应用模块加载面。
 """
 
-from app.agent.mcp.manager import MCPManager, mcp_manager, namespace_tool_name
+from app.agent.mcp.manager import (
+    MCPManager,
+    MCPToolCollisionError,
+    mcp_manager,
+    namespace_tool_name,
+)
 
-__all__ = ["MCPManager", "mcp_manager", "namespace_tool_name"]
+__all__ = [
+    "MCPManager",
+    "MCPToolCollisionError",
+    "mcp_manager",
+    "namespace_tool_name",
+]

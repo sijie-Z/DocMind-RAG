@@ -213,6 +213,14 @@ class PERAgentLoop:
         self.client = openai_client
         self.config = config or AgentConfig()
         self.organization_id = organization_id
+        # MCP 动态工具的租户可见性：组织私有 server 的 enabled_predicate 读取
+        # 此 ContextVar；缺失 = 无组织上下文 → 组织私有工具 fail closed 不可见。
+        try:
+            from app.agent.mcp.runtime import set_current_org_id
+
+            set_current_org_id(organization_id)
+        except Exception:  # pragma: no cover — 上下文注入失败不阻塞 Agent 运行
+            pass
         self.user_id = user_id or 0
         # None = 无 viewer；0 只作下游兼容用，不再具有"内部任务"语义。
         self.viewer_user_id = user_id

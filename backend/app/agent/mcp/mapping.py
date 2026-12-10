@@ -26,18 +26,26 @@ from app.agent.registry import ToolResult
 
 # 单个工具结果渲染上限（防止超大文本块把上下文打爆；与 _smart_truncate 顶部留余量）
 _MAX_TEXT_CHARS = 100_000
+# 单次结果的 content 块数上限（防止恶意/异常 server 返回海量小块拖垮渲染）。
+_MAX_CONTENT_BLOCKS = 200
 
 
 def _clip(text: str) -> str:
-    if len(text) <= _MAX_TEXT_CHARS:
+    try:
+        from app.core.config import settings
+
+        limit = max(1, int(getattr(settings, "MCP_MAX_RESULT_CHARS", _MAX_TEXT_CHARS)))
+    except Exception:  # pragma: no cover - 配置不可用时保持常量兜底
+        limit = _MAX_TEXT_CHARS
+    if len(text) <= limit:
         return text
-    return text[:_MAX_TEXT_CHARS] + f"\n…[截断，共 {len(text)} 字符]"
+    return text[:limit] + f"\n…[截断，共 {len(text)} 字符]"
 
 
 def render_content_blocks(blocks: list[dict[str, Any]]) -> list[str]:
-    """把归一化 content 块渲染为可读文本片段（每个块一条）。"""
+    """把归一化 content 块渲染为可读文本片段（每个块一条；块数有界）。"""
     parts: list[str] = []
-    for block in blocks:
+    for block in (blocks or [])[:_MAX_CONTENT_BLOCKS]:
         btype = str(block.get("type") or "")
         if btype == "text":
             parts.append(str(block.get("text") or ""))
@@ -64,19 +72,41 @@ def render_content_blocks(blocks: list[dict[str, Any]]) -> list[str]:
     return parts
 
 
+def _result_limit() -> int:
+    try:
+        from app.core.config import settings
+
+        return max(1, int(getattr(settings, "MCP_MAX_RESULT_CHARS", _MAX_TEXT_CHARS)))
+    except Exception:  # pragma: no cover - 配置不可用时保持常量兜底
+        return _MAX_TEXT_CHARS
+
+
+def _bounded_structured(value: Any) -> Any:
+    """远端 structuredContent 有界化：超限时返回截断标记而不是整块注入上下文。"""
+    try:
+        serialized = json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return {"truncated": True, "reason": "unserializable"}
+    limit = _result_limit()
+    if len(serialized) <= limit:
+        return value
+    return {"truncated": True, "chars": len(serialized), "preview": serialized[:limit]}
+
+
 def content_to_data(result: MCPCallResult) -> Any:
     """成功结果 → registry data。
 
-    - 有 structured_content 且无文本 → 直接给结构化对象；
+    - 有 structured_content 且无文本 → 直接给结构化对象（有界）；
     - 两者都有 → ``{"text": …, "structured_content": …}``；
     - 只有文本 → 拼接字符串；空 → "(empty result)"。
     """
     parts = [p for p in render_content_blocks(result.content) if p != ""]
     text = _clip("\n".join(parts)) if parts else ""
     if result.structured is not None:
+        structured = _bounded_structured(result.structured)
         if text:
-            return {"text": text, "structured_content": result.structured}
-        return result.structured
+            return {"text": text, "structured_content": structured}
+        return structured
     return text if text else "(empty result)"
 
 

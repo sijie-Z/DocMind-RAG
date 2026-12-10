@@ -495,8 +495,8 @@ export const routes: RouteRecordRaw[] = [
         meta: {
           title: 'menu.mcpServers',
           icon: 'server',
-          requiresAdmin: true,
-          requiresPlatformAdmin: true
+          // F2：组织管理员也可进入（后端按组织作用域裁剪）；不再是平台专属。
+          requiresAdmin: true
         }
       }
     ]
