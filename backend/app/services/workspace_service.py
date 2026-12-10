@@ -15,6 +15,11 @@
   重试——幂等，不会出现「行指向已删对象」的可读状态。
 - **租户隔离**：所有文件查询带 organization_id（超管读取仍按会话归属校验）；
   跨组织/用户/会话一律 404，不泄露存在性。
+- **对象 GC 的登记表边界（明确债）**：孤儿 GC 只扫描 ``workspace_objects``。
+  迁移 073 回填既有 manifest；写路径在提交前登记 final/temp，写事务回滚后
+  还会用独立事务补偿登记。若进程在「对象已复制、补偿登记提交前」硬崩溃，
+  该未登记对象不会进入 registry GC（需要运维对账/未来 MinIO sweep 兜底）；
+  这不是读路径数据丢失——manifest 从未引用它。
 
 沙箱挂载采用 copy-in/copy-out：把会话 active 文件物化到宿主临时目录（只
 物化 manifest 中登记的文件，路径再次做宿主根 confine），容器只挂这一个目录；
@@ -1078,15 +1083,24 @@ def _object_age_seconds(key: str) -> float | None:
 
 
 async def _count_object_refs(db: AsyncSession, object_name: str) -> int:
-    return int(
+    """锁住引用该对象的 manifest 行并返回数量（当前读）。
+
+    MySQL REPEATABLE READ 下普通 ``SELECT COUNT`` 是事务快照读：GC 从候选扫描
+    开始的事务看不到「扫描之后、锁登记行之前」提交的引用，会误删活对象。
+    ``FOR UPDATE`` 是当前读，且与写者的锁序（登记行 → manifest 行）一致。
+    """
+    rows = (
         (
             await db.execute(
-                select(func.count(WorkspaceFile.id)).where(
-                    WorkspaceFile.storage_object_name == object_name
-                )
+                select(WorkspaceFile.id)
+                .where(WorkspaceFile.storage_object_name == object_name)
+                .with_for_update()
             )
-        ).scalar_one()
+        )
+        .scalars()
+        .all()
     )
+    return len(rows)
 
 
 def _registry_age_seconds(row: WorkspaceObject) -> float:
