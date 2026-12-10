@@ -707,7 +707,7 @@ async def _scan_non_pending(
         where.append(f"({decisions_frag} IS NOT NULL OR {pending_frag} IS NOT NULL)")
     select_pending = pending_frag if need_pending else "NULL"
     raw_sql = (
-        "SELECT id, user_id, session_id, status, created_at, last_error_type, "
+        "SELECT id, user_id, session_id, status, created_at, last_error_type, "  # nosec B608 - static SQL fragments; all user values bound via params
         f"{select_pending} AS pending_fragment, "
         f"{decisions_frag} AS decisions_fragment "
         "FROM agent_tasks WHERE " + " AND ".join(where) + " "
@@ -1036,7 +1036,7 @@ async def _fast_decision_total(
         length_expr = "json_array_length(context_snapshot, '$.run.approval_decisions')"
     else:
         length_expr = "JSON_LENGTH(context_snapshot, '$.run.approval_decisions')"
-    sql = f"SELECT COALESCE(SUM({length_expr}), 0) FROM agent_tasks WHERE " + " AND ".join(where)
+    sql = f"SELECT COALESCE(SUM({length_expr}), 0) FROM agent_tasks WHERE " + " AND ".join(where)  # nosec B608 - static SQL fragments; all user values bound via params
     return int((await db.execute(text(sql), params)).scalar_one() or 0)
 
 
@@ -1084,14 +1084,14 @@ async def _scan_decisions(
         created_before=created_before,
     )
     if total is None:
-        count_sql = f"SELECT COUNT(*) AS total FROM {from_clause} WHERE {where_sql}"
+        count_sql = f"SELECT COUNT(*) AS total FROM {from_clause} WHERE {where_sql}"  # nosec B608 - static SQL fragments; all user values bound via params
         total = int((await db.execute(text(count_sql), params)).scalar_one() or 0)
 
     select_params = dict(params)
     select_params["limit"] = int(page_size)
     select_params["offset"] = int(offset)
     page_sql = (
-        "SELECT t.id AS task_id, t.user_id AS user_id, t.session_id AS session_id, "
+        "SELECT t.id AS task_id, t.user_id AS user_id, t.session_id AS session_id, "  # nosec B608 - static SQL fragments; all user values bound via params
         "t.status AS run_status, t.created_at AS task_created_at, "
         "t.last_error_type AS last_error_type, "
         f"{exprs['tool_name']} AS tool_name, {exprs['args_hash']} AS args_hash, "
@@ -1165,7 +1165,7 @@ async def _scan_pending_rows(
         where.append("created_at <= :before")
         params["before"] = before
     raw_sql = (
-        "SELECT id, user_id, session_id, status, created_at, last_error_type, "
+        "SELECT id, user_id, session_id, status, created_at, last_error_type, "  # nosec B608 - static SQL fragments; all user values bound via params
         f"{pending_frag} AS pending_fragment, "
         f"{decisions_frag} AS decisions_fragment "
         "FROM agent_tasks WHERE " + " AND ".join(where) + " "

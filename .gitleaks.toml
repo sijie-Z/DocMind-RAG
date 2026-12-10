@@ -25,4 +25,9 @@ regexes = [
   '''token-org\.pdf''',                   # backend/tests/api/test_chat_history_attachments.py 夹具文件名
   '''docmind-test-secret-32chars''',      # .github/workflows/ci-fast.yml + ci-nightly.yml MinIO service 的 CI-only 测试密码（4 处 generic-api-key 命中；非真实凭据）
   '''docmind-test-access''',              # 同上 MINIO_ROOT_USER / MINIO_ACCESS_KEY（防御性放行：当前未被 rule 命中，避免后续规则变化误报）
+  '''sk-live-secret''',                   # backend/tests/api/test_mcp_ask_tool.py + backend/tests/unit/test_batch56_approval_inbox.py 脱敏夹具（假值）
+  '''sk-live-abcdef123456''',             # backend/tests/unit/test_batch56_approval_inbox.py 脱敏夹具（假值）
+  '''sk_live_51Habcdefghijklmnop''',      # backend/tests/{api,unit}/test_batch56_* 脱敏夹具（Stripe live 形态假值；非真实 token）
+  '''eyJhbGciOiJIUzI1NiJ9\.payload\.signature''',  # backend/tests/unit/test_batch56_approval_inbox.py 嵌套 Bearer 假 JWT
+  '''eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c''',  # backend/tests/{api,unit}/test_batch56_* 假 JWT（jwt rule 命中；非真实凭据）
 ]
