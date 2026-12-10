@@ -281,7 +281,7 @@ async def test_mysql_gc_rechecks_reference_after_scan():
             original_hook = ws.gc_before_row_lock
             ws.gc_before_row_lock = _racing_reference
             try:
-                result = await ws.purge_orphan_objects(db, grace_seconds=0, limit=10)
+                result = await ws.purge_orphan_objects(db, grace_seconds=0, limit=5000)
                 await db.commit()
                 assert "deleted" in result
             finally:
