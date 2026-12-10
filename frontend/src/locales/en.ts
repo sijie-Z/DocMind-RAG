@@ -418,6 +418,10 @@ export default {
     thinkingLabel: 'Thinking process',
     generationStopped: 'Stopped',
     stoppedHint: 'You can continue asking questions or regenerate the answer',
+    // Batch 59: mid-stream interruption / partial retrieval degradation
+    generationInterrupted: 'Interrupted',
+    interruptedHint: 'The partial answer was not saved; you can regenerate the response',
+    degradedNotice: 'Some retrieval capabilities are degraded; the answer may be incomplete',
     suggestions: {
       summarize: 'Summarize documents',
       summarizeDesc: 'Extract key conclusions and sources from knowledge base documents',

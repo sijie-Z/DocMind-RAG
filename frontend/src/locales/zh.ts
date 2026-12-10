@@ -424,6 +424,10 @@ export default {
     thinkingLabel: '思考过程',
     generationStopped: '已停止',
     stoppedHint: '可继续提问或重新生成',
+    // 批次五十九：流式中断 / 检索部分降级
+    generationInterrupted: '回答中断',
+    interruptedHint: '已生成的部分未保存，可重新生成回答',
+    degradedNotice: '检索能力部分降级，回答可能不完整',
     suggestions: {
       summarize: '总结文档要点',
       summarizeDesc: '从知识库文档中提炼关键结论与出处',
