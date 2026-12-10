@@ -2801,7 +2801,7 @@ export default {
       title: 'My drafts',
       subtitle: 'Private to the author; submitted drafts enter organization review and do not take effect until approved.',
       empty: 'No personal drafts',
-      status: { draft: 'Draft', submitted: 'Submitted' },
+      status: { draft: 'Draft', submitted: 'Submitted', discarded: 'Discarded' },
       notEffective: 'Personal drafts are never used at runtime; they take effect only after review and enablement.',
       edit: 'Edit',
       submit: 'Submit for review',

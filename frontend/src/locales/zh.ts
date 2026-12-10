@@ -2808,7 +2808,7 @@ export default {
       title: '我的草稿',
       subtitle: '作者私有；提交后进入组织评审，未批准不会生效。',
       empty: '暂无个人草稿',
-      status: { draft: '草稿', submitted: '已提交' },
+      status: { draft: '草稿', submitted: '已提交', discarded: '已丢弃' },
       notEffective: '个人草稿不进入运行时；提交并通过审核后才会生效。',
       edit: '编辑',
       submit: '提交评审',

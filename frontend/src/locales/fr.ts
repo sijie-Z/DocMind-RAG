@@ -2797,7 +2797,7 @@ export default {
       title: 'Mes brouillons',
       subtitle: 'Privés à l’auteur ; une fois soumis, ils entrent en validation d’organisation et ne prennent effet qu’après approbation.',
       empty: 'Aucun brouillon personnel',
-      status: { draft: 'Brouillon', submitted: 'Soumis' },
+      status: { draft: 'Brouillon', submitted: 'Soumis', discarded: 'Abandonné' },
       notEffective: 'Les brouillons personnels ne sont jamais utilisés à l’exécution ; ils prennent effet après validation et activation.',
       edit: 'Modifier',
       submit: 'Soumettre pour validation',

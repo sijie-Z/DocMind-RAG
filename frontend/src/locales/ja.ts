@@ -2789,7 +2789,7 @@ export default {
       title: '自分の下書き',
       subtitle: '作成者専用。提出後は組織審査に入り、承認されるまで有効になりません。',
       empty: '個人下書きはありません',
-      status: { draft: '下書き', submitted: '提出済み' },
+      status: { draft: '下書き', submitted: '提出済み', discarded: '破棄済み' },
       notEffective: '個人下書きは実行時に使われません。審査と有効化の後にのみ反映されます。',
       edit: '編集',
       submit: '審査に提出',

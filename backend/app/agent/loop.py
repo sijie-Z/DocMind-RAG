@@ -318,6 +318,7 @@ class PERAgentLoop:
             self._executor = Executor(
                 self.client, self.config, self.memory, execution_mode=self._execution_mode
             )
+            self._executor.curated_skill_exclusions = set(self._curated_skill_exclusions)
         return self._executor
 
     @property
@@ -476,6 +477,9 @@ class PERAgentLoop:
         # 批次六十：规划前刷新「组织已启用技能名」；同名 curated 条目在提示词中
         # 被组织技能遮蔽（优先级在真实注入点生效，而非仅目录接口）。
         await self._refresh_curated_skill_exclusions()
+        if self._executor is not None:
+            # 执行器路径与规划器路径共用同一份遮蔽集合。
+            self._executor.curated_skill_exclusions = set(self._curated_skill_exclusions)
 
         # Each run gets a clean working-memory scope: step ids ("s1", "s2", …)
         # repeat across turns, so stale results from a previous run would
