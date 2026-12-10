@@ -16,7 +16,6 @@ downgrade 只回收本迁移新增的对象：先删索引/表，再删列；SQL
 from __future__ import annotations
 
 import sqlalchemy as sa
-from sqlalchemy.dialects import mysql
 
 from alembic import op
 
@@ -36,7 +35,7 @@ SCRIPT_COLUMNS: dict[str, sa.Column] = {
     ),
     "script_source": sa.Column(
         "script_source",
-        sa.Text().with_variant(mysql.LONGTEXT(), "mysql"),
+        sa.Text(),
         nullable=True,
         comment="脚本源码（有界；仅 Docker 沙箱执行）",
     ),
@@ -76,7 +75,7 @@ DRAFT_COLUMNS: list[sa.Column] = [
     sa.Column("script_entry", sa.String(length=64), nullable=True),
     sa.Column(
         "script_source",
-        sa.Text().with_variant(mysql.LONGTEXT(), "mysql"),
+        sa.Text(),
         nullable=True,
     ),
     sa.Column("script_sha256", sa.String(length=64), nullable=True),
@@ -90,13 +89,13 @@ DRAFT_COLUMNS: list[sa.Column] = [
     sa.Column("submitted_version_no", sa.Integer(), nullable=True),
     sa.Column(
         "created_at",
-        sa.DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql"),
+        sa.DateTime(timezone=True),
         nullable=False,
         server_default=sa.func.now(),
     ),
     sa.Column(
         "updated_at",
-        sa.DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql"),
+        sa.DateTime(timezone=True),
         nullable=True,
     ),
 ]
@@ -162,8 +161,8 @@ def downgrade() -> None:
 
     # 先删本迁移的新对象，再回收既有表上的新增列。
     if DRAFTS in tables:
-        if DRAFT_OWNER_INDEX in _index_names(DRAFTS):
-            op.drop_index(DRAFT_OWNER_INDEX, table_name=DRAFTS)
+        # 不逐条 drop_index：MySQL 1553 会因 FK 仍需要该索引而拒绝；drop_table
+        # 会随表删除索引（项目迁移约定）。
         op.drop_table(DRAFTS)
 
     if VERSIONS in tables:
