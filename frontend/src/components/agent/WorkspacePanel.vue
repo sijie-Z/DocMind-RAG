@@ -488,6 +488,9 @@ watch(
 )
 
 onBeforeUnmount(revokePreviewUrl)
+
+// 测试/宿主需要直接驱动上传守卫（DOM 在 sessionId 清空后已卸载）。
+defineExpose({ handleUpload })
 </script>
 
 <style scoped>

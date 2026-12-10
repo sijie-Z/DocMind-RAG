@@ -732,6 +732,8 @@ watch(
     if (next > prev && typeof window !== 'undefined' && window.innerWidth >= 1024) {
       showArtifacts.value = true
       showConfig.value = false
+      // 批次五十八：工件自动展开时收起工作区，保持右栏单一面板。
+      showWorkspace.value = false
     }
   },
 )

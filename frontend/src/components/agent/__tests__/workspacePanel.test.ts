@@ -171,4 +171,31 @@ describe('WorkspacePanel', () => {
     expect(error.exists()).toBe(true)
     expect(error.text()).toContain('配额')
   })
+
+  it('无会话时上传守卫生效（不调用上传 API 并渲染 no-session 空态）', async () => {
+    const noSession = mount(WorkspacePanel, {
+      props: { sessionId: null },
+      global: { plugins: [i18n] },
+    })
+    await flushPromises()
+    expect(noSession.find('[data-testid="workspace-no-session"]').exists()).toBe(true)
+    expect(noSession.find('[data-testid="workspace-upload-input"]').exists()).toBe(false)
+    noSession.unmount()
+
+    // 会话在挂载后被清空：仍持有旧 input 的引用，直接同步触发 change。
+    const wrapper = mountPanel()
+    await flushPromises()
+    const input = wrapper.find('[data-testid="workspace-upload-input"]')
+    expect(input.exists()).toBe(true)
+    const upload = new File(['hello'], 'late.txt', { type: 'text/plain' })
+    await wrapper.setProps({ sessionId: null })
+    // DOM 已切到 no-session 分支；直接以「change 事件」形状驱动守卫。
+    await (wrapper.vm as unknown as { handleUpload: (event: unknown) => Promise<void> }).handleUpload({
+      target: { files: [upload], value: '' },
+    })
+    await flushPromises()
+    expect(uploadMock).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="workspace-no-session"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })
