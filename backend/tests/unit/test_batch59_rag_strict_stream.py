@@ -22,6 +22,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+import openai
 import pytest
 
 from app.models.chat import MessageType
@@ -425,3 +427,104 @@ def test_chat_sse_projection_omits_absent_optional_fields():
 
     error = rag_error_sse_payload(RAGEvent(type="error", content="无权访问该会话"))
     assert set(error) == {"content"}
+
+
+# ── 7. 个人 RAG 客户端：禁用 failover（提示词不得跨租户外泄）────────────────
+
+
+class _RaisingClient:
+    """最小 openai 兼容客户端：create 直接抛给定异常（带 base_url 隔离负缓存）。"""
+
+    def __init__(self, error: BaseException, base_url: str):
+        self._error = error
+        self.base_url = base_url
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+    async def _create(self, **_kwargs):
+        raise self._error
+
+
+def _rate_limit_error() -> openai.RateLimitError:
+    return openai.RateLimitError(
+        "429",
+        response=httpx.Response(429, request=httpx.Request("POST", "http://llm.invalid/v1")),
+        body=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_personal_rag_429_never_uses_server_failover(monkeypatch):
+    """个人 RAG 客户端 429：不得解析/调用服务端 failover 链（无提示词外泄）。"""
+    import app.core.llm_failfast as llm_failfast_mod
+    from app.core.config import settings
+    from app.core.llm_failures import mark_user_llm_client
+    from app.rag.pipeline import USER_LLM_REQUEST_FAILED_MESSAGE, RAGPipeline
+
+    monkeypatch.setattr(settings, "LLM_TRANSIENT_MAX_RETRIES", 0)
+    monkeypatch.setattr(settings, "LLM_TRANSIENT_RETRY_BACKOFF_SECONDS", 0.0)
+
+    user_client = _RaisingClient(_rate_limit_error(), "http://user-llm.invalid/v1")
+    mark_user_llm_client(user_client)
+    chain_resolved: list[int] = []
+    provider_calls: list[dict] = []
+
+    class _ServerProvider:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        async def _create(self, **kwargs):
+            provider_calls.append(kwargs)
+            raise AssertionError("个人客户端的提示词绝不能被发送到服务端备用 provider")
+
+    def _chain():
+        chain_resolved.append(1)
+        return (
+            llm_failfast_mod.FailoverProvider(
+                name="backup",
+                base_url="http://backup.invalid/v1",
+                api_key="sk-test-not-real",
+                model="backup-model",
+            ),
+        )
+
+    monkeypatch.setattr(llm_failfast_mod, "_failover_chain", _chain)
+    monkeypatch.setattr(llm_failfast_mod, "_get_provider_client", lambda _p: _ServerProvider())
+
+    pipeline = RAGPipeline(openai_client=object())
+    chunks = [
+        chunk
+        async for chunk in pipeline.chat_stream(
+            "机密问题：本次预算多少",
+            [],
+            enable_masking=False,
+            client_override=user_client,
+        )
+    ]
+
+    assert chunks == [USER_LLM_REQUEST_FAILED_MESSAGE]
+    assert chain_resolved == [], "个人模型客户端不得解析 failover 链"
+    assert provider_calls == [], "个人提示词不得触达服务端备用 provider"
+
+
+@pytest.mark.asyncio
+async def test_server_client_override_interruption_is_typed_and_maps_completion_interrupted(
+    monkeypatch,
+):
+    """服务端 client_override（OpenAI 兼容入口形态）→ typed interruption，错误码可达。"""
+    from app.api.v1.endpoints.openai_compat import _map_generation_error
+    from app.core.config import settings
+    from app.rag.pipeline import RAGPipeline
+
+    monkeypatch.setattr(settings, "LLM_TRANSIENT_MAX_RETRIES", 0)
+    monkeypatch.setattr(settings, "LLM_TRANSIENT_RETRY_BACKOFF_SECONDS", 0.0)
+    server_client = _RaisingClient(_rate_limit_error(), "http://server-llm.invalid/v1")
+
+    pipeline = RAGPipeline(openai_client=object())
+    with pytest.raises(LLMStreamInterruptedError):
+        async for _chunk in pipeline.chat_stream(
+            "q", [], enable_masking=False, client_override=server_client
+        ):
+            pass  # pragma: no cover
+
+    mapped = _map_generation_error(LLMStreamInterruptedError(partial_chars=0))
+    assert mapped.error_code == "COMPLETION_INTERRUPTED"

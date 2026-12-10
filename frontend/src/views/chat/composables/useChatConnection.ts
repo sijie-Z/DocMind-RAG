@@ -59,7 +59,7 @@ export function useChatConnection(
 
     connectionStatus.value = 'connecting'
 
-    wsService.off('connect'); wsService.off('disconnect'); wsService.off('error'); wsService.off('message'); wsService.off('chunk')
+    wsService.off('connect'); wsService.off('disconnect'); wsService.off('error'); wsService.off('message'); wsService.off('chunk'); wsService.off('warning')
 
     wsService.on('connect', () => {
       if (ownsGeneration()) connectionStatus.value = 'connected'
@@ -86,10 +86,41 @@ export function useChatConnection(
         )
       } else if (data.code === 'USER_LLM_REQUEST_FAILED') {
         message.error(t('chat.userLlmRequestFailed'))
+      } else if (data.code === 'LLM_STREAM_INTERRUPTED') {
+        // 批次五十九：与 SSE 同构——保留已到达的部分正文并打 interrupted 标记；
+        // 空占位（只收到过空 chunk）不留下空回答气泡。
+        const lastIdx = messages.value.length - 1
+        const lastMsg = messages.value[lastIdx]
+        if (lastMsg && lastMsg.messageType === 'assistant') {
+          if (lastMsg.content) {
+            lastMsg.interrupted = true
+            lastMsg.interruptedChars =
+              typeof data.partial_chars === 'number'
+                ? data.partial_chars
+                : lastMsg.content.length
+          } else {
+            messages.value.splice(lastIdx, 1)
+          }
+        }
+        message.error(t('chat.interruptedHint'))
       } else if (data.content) {
         message.error(data.content)
       }
       isLoading.value = false
+    })
+
+    // 批次五十九：与 SSE 的 onWarning 同构——部分降级/引用校验提示此前在 WS
+    // 传送带上被完全丢弃；现在结构化 degradation 标记到当前助手消息，并把
+    // 固定文案提示给用户。
+    wsService.on('warning', (data: WebSocketMessage) => {
+      if (!ownsGeneration()) return
+      if (data.degradation) {
+        const lastMsg = messages.value[messages.value.length - 1]
+        if (lastMsg && lastMsg.messageType === 'assistant') {
+          lastMsg.degraded = true
+        }
+      }
+      message.warning(data.content || t('chat.sseWarning'))
     })
 
     wsService.on('chunk', (data: WebSocketMessage) => {

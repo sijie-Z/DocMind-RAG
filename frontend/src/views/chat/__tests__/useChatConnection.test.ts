@@ -54,6 +54,8 @@ const i18n = createI18n({
       chat: {
         userLlmRequestFailed: '个人模型配置错误提示',
         newConversation: '新对话',
+        interruptedHint: '回答中断提示',
+        sseWarning: '服务端提示',
       },
     },
   },
@@ -110,5 +112,55 @@ describe('useChatConnection · 个人模型错误码', () => {
     wsHandlers.error({ type: 'error', code: 'SOMETHING_ELSE' })
 
     expect(messageSpies.error).not.toHaveBeenCalled()
+  })
+})
+
+describe('useChatConnection · 批次五十九中断/降级（WS 与 SSE 同构）', () => {
+  it('warning degradation 标记助手消息 degraded 并提示结构化文案', async () => {
+    await connect()
+    messages.value = [
+      { id: 'm1', content: '答案 [1]', messageType: 'assistant', conversationId: 1 },
+    ]
+
+    wsHandlers.warning({
+      type: 'warning',
+      content: '检索能力部分降级（重排或部分召回路径未生效），回答可能不完整',
+      degradation: {
+        rerank: { phase: 'rerank', code: 'rerank_degraded', status: 'degraded', reason: 'x' },
+      },
+    })
+
+    expect(messages.value[0].degraded).toBe(true)
+    expect(messageSpies.warning).toHaveBeenCalledWith(
+      '检索能力部分降级（重排或部分召回路径未生效），回答可能不完整'
+    )
+  })
+
+  it('LLM_STREAM_INTERRUPTED：保留部分正文、interrupted=true、本地化提示', async () => {
+    await connect()
+    messages.value = [
+      { id: 'm1', content: '部分回答', messageType: 'assistant', conversationId: 1 },
+    ]
+
+    wsHandlers.error({
+      type: 'error',
+      code: 'LLM_STREAM_INTERRUPTED',
+      content: '后端中文中断文案',
+      partial_chars: 4,
+    })
+
+    expect(messages.value[0].content).toBe('部分回答')
+    expect(messages.value[0].interrupted).toBe(true)
+    expect(messages.value[0].interruptedChars).toBe(4)
+    expect(messageSpies.error).toHaveBeenCalledWith('回答中断提示')
+  })
+
+  it('LLM_STREAM_INTERRUPTED 且无正文：移除空助手占位', async () => {
+    await connect()
+    messages.value = [{ id: 'm1', content: '', messageType: 'assistant', conversationId: 1 }]
+
+    wsHandlers.error({ type: 'error', code: 'LLM_STREAM_INTERRUPTED', partial_chars: 0 })
+
+    expect(messages.value.some(m => m.messageType === 'assistant')).toBe(false)
   })
 })

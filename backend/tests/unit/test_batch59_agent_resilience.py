@@ -554,6 +554,39 @@ def test_tool_failure_classification_by_tool_risk(local_registry):
 # ── B2：只读工具失败 → tool-role 观察 + 一次恢复成功 ─────────────────────
 
 
+@pytest.mark.parametrize(
+    "tool_name",
+    ["create_artifact", "delegate_subtask", "mcp_call", "execute_python", "execute_sql"],
+)
+def test_side_effecting_tools_are_never_model_recoverable(tool_name):
+    """默认 semantic 曾是 read_only/idempotent；副作用工具必须显式声明。"""
+    import app.agent.tools  # noqa: F401 — 触发全局注册
+
+    assert tool_allows_model_recovery(tool_name) is False
+    failure = classify_tool_failure(tool_name, "weird_failure")
+    assert failure.recoverable_by_model is False
+    assert failure.recommended_next_action == "do_not_retry"
+
+    executor = Executor(RecordingLLM([]), _config(), UnusedMemory())
+    metadata = executor._tool_retry_metadata(tool_name)
+    assert metadata["retry_safe"] is False
+    assert metadata["idempotent"] is False
+    assert executor._retry_metadata_forbids_replay(metadata) is True
+
+    sink: list = []
+    observation = executor._observe_tool_failure(
+        tool_name=tool_name,
+        tool_call_id="c1",
+        arguments={},
+        arguments_text="{}",
+        error_type="timeout",
+        detail="boom",
+        recovery_sink=sink,
+    )
+    assert observation["recoverable_by_model"] is False
+    assert sink == [], "副作用工具不得进入恢复轮观察队列"
+
+
 @pytest.mark.asyncio
 async def test_safe_tool_failure_injects_tool_role_observation(local_registry):
     state = _register_probe(local_registry, "safe_search", outcomes=("timeout", "ok"))

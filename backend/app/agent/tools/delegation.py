@@ -66,6 +66,8 @@ def _delegation_enabled(config) -> bool:
         "required": ["tasks"],
     },
     tags=["delegation"],
+    # 批次五十九：委派会启动子代理（独立 LLM/工具副作用），失败不得自动重放。
+    semantic={"type": "mutating", "idempotent": False, "retry_safe": False},
     timeout=600.0,
     enabled_predicate=_delegation_enabled,
 )

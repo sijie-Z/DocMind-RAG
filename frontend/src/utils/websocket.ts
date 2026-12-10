@@ -12,11 +12,19 @@ interface WebSocketMessage {
   // string key、不受类型面约束）；本次补全，与 drain 实况对齐。
   // B41：移除 title —— chat.py:520-545 三类载荷（chunk/message/error）均无该键，
   // 旧声明与旧读点（useChatConnection）同为幽灵字段。
-  type: 'chunk' | 'message' | 'error' | 'connect' | 'disconnect'
+  type: 'chunk' | 'message' | 'error' | 'warning' | 'connect' | 'disconnect'
   content?: string
   // 与 SSE 同口径：后端 error 帧可带机器码（如 USER_LLM_REQUEST_FAILED），
   // 前端据此本地化，不把中文诊断当成用户语言的提示。
   code?: string
+  /** 批次五十九：流中断时服务端已产出的正文字符数（error 帧诊断字段）。 */
+  partial_chars?: number
+  /** 批次五十九：检索/重排部分降级（warning 帧结构化字段，与 SSE 同形）。 */
+  degradation?: RetrievalDegradation
+  /** 批次五十九：strict 引用校验结果（ok / missing / invalid）。 */
+  citationValidation?: string
+  /** 批次五十九：strict 无有效引用时明确标记的尽力回答。 */
+  bestEffort?: boolean
   /** 后端结构化错误明细（如配额 429 的 used/quota/reset_at）。 */
   detail?: Record<string, unknown>
   conversationId?: number | string
@@ -29,6 +37,7 @@ interface WebSocketMessage {
 
 import { getToken } from '@/utils/auth'
 import i18n from '@/locales'
+import type { RetrievalDegradation } from '@/types/api'
 
 class WebSocketService {
   private ws: WebSocket | null = null
