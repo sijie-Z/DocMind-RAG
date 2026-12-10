@@ -82,6 +82,7 @@ from app.models.workflow import NodeDefinition, Workflow, WorkflowExecution, Wor
 from app.models.workspace import (
     WORKSPACE_FILE_STATUSES,
     WorkspaceFile,
+    WorkspaceObject,
     WorkspaceUsage,
 )
 
@@ -99,6 +100,7 @@ __all__ = [
     "AgentArtifactShare",
     "WorkspaceFile",
     "WorkspaceUsage",
+    "WorkspaceObject",
     "WORKSPACE_FILE_STATUSES",
     "OrgSkill",
     "OrgSkillVersion",

@@ -56,7 +56,7 @@ from app.exceptions import (
     ValidationError,
 )
 from app.models.chat import ChatSession
-from app.models.workspace import WorkspaceFile, WorkspaceUsage
+from app.models.workspace import WorkspaceFile, WorkspaceObject, WorkspaceUsage
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +248,74 @@ def object_key_for(organization_id: int, session_id: str, path: str, sha256: str
     if len(key.encode("utf-8")) > 1024:  # pragma: no cover — canonicalize 已限长
         raise WorkspacePathError("对象 key 超长")
     return key
+
+
+def object_key_hash(object_name: str) -> str:
+    return hashlib.sha256(object_name.encode("utf-8")).hexdigest()
+
+
+async def _upsert_object_row(db: AsyncSession, object_name: str) -> None:
+    """登记对象 key（方言 upsert；不 commit，由调用方决定事务边界）。"""
+    digest = object_key_hash(object_name)
+    dialect = _dialect_name(db)
+    values = {"object_key_hash": digest, "object_name": object_name}
+    if dialect == "mysql":
+        from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+        stmt = mysql_insert(WorkspaceObject).values(**values)
+        stmt = stmt.on_duplicate_key_update(last_touched_at=WorkspaceObject.last_touched_at)
+        await db.execute(stmt)
+        return
+    if dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        stmt = sqlite_insert(WorkspaceObject).values(**values)
+        stmt = stmt.on_conflict_do_nothing(index_elements=["object_key_hash"])
+        await db.execute(stmt)
+        return
+    db.add(WorkspaceObject(**values))
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        raise
+
+
+async def register_object_keys_external(db: AsyncSession, object_names: list[str]) -> None:
+    """独立事务登记对象 key（写事务回滚后登记仍需保留，供 GC 回收孤儿）。"""
+    unique = [name for name in dict.fromkeys(object_names) if name]
+    if not unique:
+        return
+    from app.core.database import AsyncSessionLocal
+
+    async with AsyncSessionLocal() as registry_db:
+        for object_name in unique:
+            await _upsert_object_row(registry_db, object_name)
+        await registry_db.commit()
+
+
+async def lock_object_row(db: AsyncSession, object_name: str) -> WorkspaceObject:
+    """在写事务内锁定对象登记行（与 GC 的删除锁同一行，序列化 TOCTOU）。"""
+    digest = object_key_hash(object_name)
+    for _ in range(3):
+        row = (
+            (
+                await db.execute(
+                    select(WorkspaceObject)
+                    .where(WorkspaceObject.object_key_hash == digest)
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if row is not None:
+            row.last_touched_at = _now()
+            await db.flush()
+            return row
+        await _upsert_object_row(db, object_name)
+        await db.flush()
+    raise WorkspaceStorageError("对象登记不可用，请重试")
 
 
 # ── 租户/会话归属 ───────────────────────────────────────────────────────────
@@ -652,6 +720,7 @@ async def write_file(
             )
         except IntegrityError as exc:
             await db.rollback()
+            await _register_orphan_keys_after_rollback(db, exc)
             last_integrity = exc
             if attempt + 1 < attempts:
                 await asyncio.sleep(_retry_delay(attempt))
@@ -660,11 +729,20 @@ async def write_file(
         except OperationalError as exc:
             if _is_retryable_db_error(exc):
                 await db.rollback()
+                await _register_orphan_keys_after_rollback(db, exc)
                 last_operational = exc
                 if attempt + 1 < attempts:
                     await asyncio.sleep(_retry_delay(attempt))
                     continue
                 break
+            raise
+        except Exception as exc:
+            # 对象已复制但 manifest 失败：回滚后补偿登记孤儿对象，再抛原始错误。
+            try:
+                await db.rollback()
+                await _register_orphan_keys_after_rollback(db, exc)
+            except Exception:  # noqa: BLE001 — 补偿失败不掩盖原错误
+                logger.warning("workspace rollback compensation failed", exc_info=True)
             raise
     if last_integrity is not None:
         raise ConflictError("并发写入冲突，请重试") from last_integrity
@@ -676,6 +754,17 @@ async def write_file(
 def _retry_delay(attempt: int) -> float:
     """有界指数退避（≤0.25s）+ 轻微抖动，避免 10 路写者同步重撞。"""
     return min(0.25, 0.01 * (2**attempt)) + 0.003 * (attempt % 3)
+
+
+async def _register_orphan_keys_after_rollback(db: AsyncSession, exc: BaseException) -> None:
+    """写事务回滚后，把已复制对象 key 用独立事务登记，供 GC 回收。"""
+    keys = getattr(exc, "_workspace_object_keys", None)
+    if not keys:
+        return
+    try:
+        await register_object_keys_external(db, list(keys))
+    except Exception:  # noqa: BLE001 — 登记失败只造成对象泄漏，不反噬主错误
+        logger.warning("workspace orphan key registration failed", exc_info=True)
 
 
 def _is_retryable_db_error(exc: OperationalError) -> bool:
@@ -723,6 +812,15 @@ async def _write_file_once(
         )
     normalized_mime = normalize_mime(mime, canonical)
     sha = content_sha256(payload)
+    final_key = object_key_for(organization_id, session_id, canonical, sha)
+    temp_key = f"workspaces/{int(organization_id)}/{session_id}/.tmp/{uuid.uuid4().hex}"
+
+    # 对象登记 + 行锁在同一写事务内完成（评审 M2）：GC 删除同一行时会被行锁
+    # 阻塞；事务提交后登记行才对外可见。回滚后的孤儿对象由 write_file 的
+    # 补偿登记（独立事务）交给 GC。
+    await _upsert_object_row(db, final_key)
+    await _upsert_object_row(db, temp_key)
+    await lock_object_row(db, final_key)
 
     row = await _find_row(
         db,
@@ -752,8 +850,6 @@ async def _write_file_once(
         enforce_limits=True,
     )
 
-    final_key = object_key_for(organization_id, session_id, canonical, sha)
-    temp_key = f"workspaces/{int(organization_id)}/{session_id}/.tmp/{uuid.uuid4().hex}"
     try:
         await asyncio.to_thread(_put_object, temp_key, payload, normalized_mime.split(";")[0])
         if final_key != previous_object:
@@ -783,9 +879,12 @@ async def _write_file_once(
             replaced if replaced and replaced != final_key else None
         )
         return row
-    except Exception:
+    except Exception as exc:
         # 只回收本次临时对象。最终对象是内容寻址的共享资源：并发同内容写者
         # 可能已提交引用它，回滚时删除会造成数据丢失（评审 F1）。
+        # 把本次对象 key 挂到异常上，供 write_file 在 rollback 后补偿登记，
+        # 让 GC 能回收已复制但 manifest 未提交的孤儿对象。
+        exc._workspace_object_keys = [temp_key, final_key]
         await asyncio.to_thread(_remove_object_quietly, temp_key)
         raise
     finally:
@@ -897,6 +996,9 @@ async def rename_file(
 
     old_key = row.storage_object_name
     new_key = object_key_for(organization_id, session_id, target, row.sha256)
+    # 目标对象同样在同一事务内登记并锁定，防止 GC 在 manifest 提交前删除它。
+    await _upsert_object_row(db, new_key)
+    await lock_object_row(db, new_key)
     try:
         await asyncio.to_thread(_copy_object, old_key, new_key)
     except Exception as exc:  # noqa: BLE001
@@ -907,7 +1009,7 @@ async def rename_file(
         row.expires_at = _expires_at()
         await db.flush()
     except Exception:
-        await asyncio.to_thread(_remove_object_quietly, new_key)
+        # 提交前不删除新对象（可能被并发写者引用）；孤儿由 GC 宽限期后回收。
         raise
     return row, old_key
 
@@ -975,45 +1077,74 @@ def _object_age_seconds(key: str) -> float | None:
         return None
 
 
+async def _count_object_refs(db: AsyncSession, object_name: str) -> int:
+    return int(
+        (
+            await db.execute(
+                select(func.count(WorkspaceFile.id)).where(
+                    WorkspaceFile.storage_object_name == object_name
+                )
+            )
+        ).scalar_one()
+    )
+
+
+def _registry_age_seconds(row: WorkspaceObject) -> float:
+    touched = row.last_touched_at or row.created_at
+    if touched is None:
+        return 0.0
+    if touched.tzinfo is None:
+        touched = touched.replace(tzinfo=UTC)
+    return max(0.0, (_now() - touched).total_seconds())
+
+
 async def purge_object_if_unreferenced(
     db: AsyncSession,
     object_name: str | None,
     *,
     min_age_seconds: int | None = None,
 ) -> bool:
-    """删除对象（仅当无 manifest 引用且超过宽限期）；返回是否发起删除。
+    """锁定登记行、重数引用后删除对象+登记行；返回是否删除。
 
-    宽限期是防并发窗口的关键：并发写者可能刚把同内容复制到最终 key、尚未
-    提交 manifest；立即删除会删掉赢家的对象。``min_age_seconds`` 缺省取
-    ``WORKSPACE_ORPHAN_GRACE_SECONDS``。
+    M2 序列化点：写者在提交 manifest 引用前锁定同一 ``workspace_objects``
+    行；本函数同样 ``FOR UPDATE`` 锁行后才重数引用，因此「扫描时无引用、
+    提交前出现引用」不会导致误删。
     """
     if not object_name:
         return False
-    count = (
-        await db.execute(
-            select(func.count(WorkspaceFile.id)).where(
-                WorkspaceFile.storage_object_name == object_name
+    digest = object_key_hash(object_name)
+    registered = (
+        (
+            await db.execute(
+                select(WorkspaceObject)
+                .where(WorkspaceObject.object_key_hash == digest)
+                .with_for_update()
             )
         )
-    ).scalar_one()
-    if count:
+        .scalars()
+        .first()
+    )
+    if registered is None:
+        # 未登记对象不在这里猜删（可能是尚未完成登记流程的并发写）。
+        return False
+    if await _count_object_refs(db, object_name):
         return False
     grace = (
         int(getattr(settings, "WORKSPACE_ORPHAN_GRACE_SECONDS", 3600))
         if min_age_seconds is None
         else int(min_age_seconds)
     )
-    if grace > 0:
-        age = await asyncio.to_thread(_object_age_seconds, object_name)
-        if age is None or age < grace:
-            return False
+    if grace > 0 and _registry_age_seconds(registered) < grace:
+        return False
     try:
         await asyncio.to_thread(_remove_object, object_name)
-        logger.info("workspace object purged (unreferenced, age>=%ss)", grace)
-        return True
-    except Exception:  # noqa: BLE001 — 失败留给 reaper（对象成为孤儿）
+    except Exception:  # noqa: BLE001 — 失败保留登记行给下一轮 GC
         logger.debug("workspace old object purge failed", exc_info=True)
         return False
+    await db.execute(delete(WorkspaceObject).where(WorkspaceObject.id == registered.id))
+    await db.flush()
+    logger.info("workspace object purged (unreferenced, grace=%ss)", grace)
+    return True
 
 
 async def cleanup_replaced_object(db: AsyncSession, row: WorkspaceFile) -> bool:
@@ -1073,54 +1204,74 @@ async def purge_orphan_objects(
     now: datetime | None = None,
     grace_seconds: int | None = None,
     limit: int | None = None,
-) -> dict[str, int]:
-    """删除无 manifest 引用且超过宽限期的对象（含回滚/覆盖写孤儿）。
+    cursor: int | None = None,
+) -> dict[str, Any]:
+    """按登记表主键分页清理孤儿对象（M1：游标跨轮，不再饿死 200 之后的 key）。
 
-    引用检查在删除前执行；宽限期覆盖「对象已复制、manifest 尚未提交」的并发
-    窗口。删除动作写结构化日志（对象 key 摘要；对象 key 本身不含内容）。
+    候选 = ``workspace_objects.id > cursor ORDER BY id LIMIT batch``；逐行
+    重新 ``FOR UPDATE`` 锁行、重数 manifest 引用、检查宽限期后才删除对象+行。
+    返回 ``next_cursor``：本批满额时为本批最后 id，否则 None（下一轮从头）。
     """
     grace = (
         int(getattr(settings, "WORKSPACE_ORPHAN_GRACE_SECONDS", 3600))
         if grace_seconds is None
         else int(grace_seconds)
     )
-    cutoff = (now or _now()) - timedelta(seconds=max(0, grace))
     bounded = max(1, min(int(limit or getattr(settings, "WORKSPACE_ORPHAN_GC_BATCH", 200)), 5000))
-    try:
-        objects = await asyncio.to_thread(
-            minio_client.list_objects, "workspaces/", max_items=bounded * 4
+    candidates = (
+        (
+            await db.execute(
+                select(WorkspaceObject.id)
+                .where(WorkspaceObject.id > int(cursor or 0))
+                .order_by(WorkspaceObject.id.asc())
+                .limit(bounded)
+            )
         )
-    except Exception:  # noqa: BLE001 — 存储不可达时跳过本轮
-        logger.warning("workspace orphan GC list failed", exc_info=True)
-        return {"scanned": 0, "deleted": 0}
+        .scalars()
+        .all()
+    )
     scanned = 0
     deleted = 0
-    for object_name, last_modified in objects:
-        if scanned >= bounded:
-            break
+    for object_id in candidates:
         scanned += 1
-        if last_modified is not None:
-            if last_modified.tzinfo is None:
-                last_modified = last_modified.replace(tzinfo=UTC)
-            if last_modified > cutoff:
-                continue
-        count = (
-            await db.execute(
-                select(func.count(WorkspaceFile.id)).where(
-                    WorkspaceFile.storage_object_name == object_name
+        # 测试/调度钩子：在「候选扫描」与「锁行重查」之间插入并发写者。
+        await gc_before_row_lock()
+        row = (
+            (
+                await db.execute(
+                    select(WorkspaceObject).where(WorkspaceObject.id == object_id).with_for_update()
                 )
             )
-        ).scalar_one()
-        if count:
+            .scalars()
+            .first()
+        )
+        if row is None:
+            await db.commit()
+            continue
+        if await _count_object_refs(db, row.object_name):
+            await db.commit()
+            continue
+        if grace > 0 and _registry_age_seconds(row) < grace:
+            await db.commit()
             continue
         try:
-            await asyncio.to_thread(_remove_object, object_name)
-            deleted += 1
-            # 审计（reaper 无用户身份，落结构化日志：只记稳定定位，不记内容）。
-            logger.info("workspace orphan object purged (grace=%ss)", grace)
-        except Exception:  # noqa: BLE001 — 下轮重试
+            await asyncio.to_thread(_remove_object, row.object_name)
+        except Exception:  # noqa: BLE001 — 保留登记行/对象，下轮重试
+            await db.rollback()
             logger.debug("workspace orphan object removal failed", exc_info=True)
-    return {"scanned": scanned, "deleted": deleted}
+            continue
+        await db.execute(delete(WorkspaceObject).where(WorkspaceObject.id == row.id))
+        await db.commit()
+        deleted += 1
+        # 审计（reaper 无用户身份，落结构化日志；key 不落日志正文）。
+        logger.info("workspace orphan object purged (grace=%ss)", grace)
+    next_cursor = int(candidates[-1]) if len(candidates) == bounded else None
+    return {"scanned": scanned, "deleted": deleted, "next_cursor": next_cursor}
+
+
+async def gc_before_row_lock() -> None:
+    """GC 单行处理前的测试/调度扩展点（默认 no-op）。"""
+    return
 
 
 async def delete_session_workspace(
@@ -1219,37 +1370,46 @@ async def expire_due_files(
     return {"expired": len(expired), "file_ids": expired}
 
 
-async def run_reaper_once(db: AsyncSession, *, now: datetime | None = None) -> dict[str, Any]:
-    """单轮 reaper：过期标记 → tombstone 行清理 → 孤儿对象 GC。"""
+async def run_reaper_once(
+    db: AsyncSession,
+    *,
+    now: datetime | None = None,
+    orphan_cursor: int | None = None,
+) -> dict[str, Any]:
+    """单轮 reaper：过期标记 → tombstone 行清理 → 孤儿对象 GC（游标分页）。"""
     expired = await expire_due_files(db, now=now)
     # 先提交过期标记/额度释放：后续 tombstone 清理是独立的清理事务。
     await db.commit()
     purged = await purge_deleted_batch(db)
-    orphans = await purge_orphan_objects(db, now=now)
+    orphans = await purge_orphan_objects(db, now=now, cursor=orphan_cursor)
     await db.commit()
     return {
         "expired": expired["expired"],
         "purged": purged["purged"],
         "orphans": orphans["deleted"],
+        "orphan_cursor": orphans["next_cursor"],
     }
 
 
 async def reaper_loop() -> None:
     """周期 reaper（web 入口后台任务；取消即退出）。"""
     interval = max(5, int(getattr(settings, "WORKSPACE_REAPER_INTERVAL_SECONDS", 3600)))
+    orphan_cursor: int | None = None
     while True:
         try:
             from app.core.database import AsyncSessionLocal
 
             async with AsyncSessionLocal() as db:
-                result = await run_reaper_once(db)
+                result = await run_reaper_once(db, orphan_cursor=orphan_cursor)
                 await db.commit()
+            orphan_cursor = result.get("orphan_cursor")
             if result["expired"] or result["purged"] or result["orphans"]:
                 logger.info(
-                    "workspace reaper: expired=%s purged=%s orphans=%s",
+                    "workspace reaper: expired=%s purged=%s orphans=%s cursor=%s",
                     result["expired"],
                     result["purged"],
                     result["orphans"],
+                    orphan_cursor,
                 )
         except asyncio.CancelledError:
             raise

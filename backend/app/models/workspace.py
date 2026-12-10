@@ -159,3 +159,46 @@ class WorkspaceUsage(Base):
         DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql"),
         onupdate=func.now(),
     )
+
+
+class WorkspaceObject(Base):
+    """MinIO 对象登记表（批次五十八评审 M2）。
+
+    一行 = 一个已知对象 key（含覆盖写历史 key、临时对象）。写入方在**提交
+    manifest 引用之前**先登记并锁定该行（``SELECT ... FOR UPDATE``）；孤儿 GC
+    锁定同一行、在同一事务内重新统计 manifest 引用后才删除对象与行。这样
+    「GC 先扫到无引用 → 并发写者提交引用 → GC 删除对象」的 TOCTOU 被行锁
+    串行化，而不是只靠宽限期窗口。
+
+    ``object_key_hash`` 是对象 key 的 SHA-256（唯一索引；避免 1024 字节 key
+    的超长唯一索引）。``last_touched_at`` 是写入方最近一次锁定/复制的时间，
+    GC 的宽限期以它（缺失时用 ``created_at``）为基准。
+    """
+
+    __tablename__ = "workspace_objects"
+    __table_args__ = (
+        UniqueConstraint("object_key_hash", name="uq_workspace_objects_key_hash"),
+        Index("ix_workspace_objects_created", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    object_key_hash: Mapped[str] = mapped_column(
+        String(64), nullable=False, comment="对象 key 的 SHA-256（唯一索引）"
+    )
+    object_name: Mapped[str] = mapped_column(
+        String(1024), nullable=False, comment="MinIO 对象 key（服务端生成）"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql"),
+        server_default=func.now(),
+        nullable=False,
+    )
+    last_touched_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql"),
+        nullable=True,
+        comment="写入方最近锁定/复制时间（GC 宽限期基准）",
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql"),
+        onupdate=func.now(),
+    )
