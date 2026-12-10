@@ -31,7 +31,7 @@ sys.path.insert(0, str(BACKEND_DIR))
 
 from alembic.config import Config  # noqa: E402
 from alembic.script import ScriptDirectory  # noqa: E402
-from sqlalchemy import Integer, create_engine, inspect, text  # noqa: E402
+from sqlalchemy import Identity, Integer, create_engine, inspect, text  # noqa: E402
 from sqlalchemy.sql import elements as sa_elements  # noqa: E402
 
 import app.models  # noqa: E402, F401  # 必须导入以填充 Base.metadata
@@ -177,15 +177,56 @@ def _is_expression_default(arg) -> bool:
     return not isinstance(arg, str)  # Function / 其它 ClauseElement 视为表达式
 
 
+def _normalize_generated_expression(expr) -> str:
+    """归一化生成列表达式：小写、去反引号、去全部空白。
+
+    MySQL ``GENERATION_EXPRESSION`` 回显形如 ``coalesce(`organization_id`,0)``，
+    模型侧是 ``COALESCE(organization_id, 0)``；两者语义相同，只比较归一化文本。
+    """
+    value = getattr(expr, "text", None)
+    if value is None:
+        value = str(expr)
+    return re.sub(r"\s+", "", str(value).strip().lower().replace("`", ""))
+
+
+def _expected_computed_expression(column) -> str | None:
+    """模型列声明的生成列表达式（非生成列返回 None）。"""
+    computed = getattr(column, "computed", None)
+    if computed is None:
+        return None
+    return _normalize_generated_expression(computed.sqltext)
+
+
 def _expected_column_spec(column, table, dialect):
-    """把模型列声明渲染成归一化后的 (type, is_nullable, default, extra)。"""
+    """把模型列声明渲染成归一化后的 (type, is_nullable, default, extra)。
+
+    ``Computed`` / ``Identity`` 不是普通 ``DefaultClause``：前者没有 ``.arg``
+    （表达式在 ``.sqltext``），后者也没有；必须单独分支，否则会在真实 MySQL
+    的 schema 门禁里抛 ``AttributeError``。生成列的 ``EXTRA`` 由
+    information_schema 回显为 ``VIRTUAL GENERATED`` / ``STORED GENERATED``。
+    """
     expected_type = _normalize_mysql_type(column.type.compile(dialect=dialect))
     expected_nullable = "NO" if not column.nullable else "YES"
 
     default = None
     extra = ""
-    if column.server_default is not None:
-        arg = column.server_default.arg
+    computed = getattr(column, "computed", None)
+    identity = getattr(column, "identity", None)
+    server_default = column.server_default
+
+    if computed is not None:
+        # 生成列没有默认值；持久化方式体现在 EXTRA。
+        default = None
+        extra = (
+            "STORED GENERATED"
+            if bool(getattr(computed, "persisted", False))
+            else "VIRTUAL GENERATED"
+        )
+    elif identity is not None or isinstance(server_default, Identity):
+        default = None
+        extra = "auto_increment"
+    elif server_default is not None:
+        arg = server_default.arg
         if isinstance(arg, str):
             default = arg
         elif isinstance(arg, sa_elements.TextClause):
@@ -202,7 +243,7 @@ def _expected_column_spec(column, table, dialect):
         and len(table.primary_key.columns) == 1
         and (column.autoincrement is True or column.autoincrement == "auto")
     )
-    if is_int_pk:
+    if is_int_pk and "auto_increment" not in extra.lower():
         extra = (extra + " auto_increment").strip()
 
     return expected_type, expected_nullable, default, extra
@@ -222,13 +263,14 @@ def check_column_definitions(engine) -> list[str]:
         rows = conn.execute(
             text(
                 "SELECT table_name, column_name, column_type, is_nullable, "
-                "column_default, extra FROM information_schema.columns "
+                "column_default, extra, generation_expression FROM information_schema.columns "
                 "WHERE table_schema = DATABASE()"
             )
         ).all()
 
     actual: dict[tuple[str, str], tuple] = {}
-    for table, column, ctype, nullable, default, extra in rows:
+    actual_generated: dict[tuple[str, str], str] = {}
+    for table, column, ctype, nullable, default, extra, generation in rows:
         if table == ALEMBIC_VERSION_TABLE:
             continue
         actual[(table, column)] = (
@@ -237,6 +279,7 @@ def check_column_definitions(engine) -> list[str]:
             _normalize_default(default),
             (extra or "").strip(),
         )
+        actual_generated[(table, column)] = _normalize_generated_expression(generation or "")
 
     errors: list[str] = []
     for table_name, table in sorted(Base.metadata.tables.items()):
@@ -257,6 +300,14 @@ def check_column_definitions(engine) -> list[str]:
                     if x != y
                 )
                 errors.append(f"{table_name}.{column.name}: {delta}")
+            expected_expression = _expected_computed_expression(column)
+            if expected_expression is not None:
+                got_expression = actual_generated.get(key, "")
+                if expected_expression != got_expression:
+                    errors.append(
+                        f"{table_name}.{column.name}: 生成列表达式 "
+                        f"期望={expected_expression!r} 实际={got_expression!r}"
+                    )
         model_columns = {c.name for c in table.columns}
         for t, c in sorted(actual):
             if t == table_name and c not in model_columns:
