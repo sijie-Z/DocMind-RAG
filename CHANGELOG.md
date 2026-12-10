@@ -27,7 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   验签 + 用户绑定 + 现有 `apply_approval_decision` CAS（越权 403/重复 409），
   飞书交互卡片未实现（明确边界）。组织设置新增 IM 渠道页（CRUD/密钥写-only
   轮换/测试发送/绑定映射/入站失败查看，四语、no-purple）；`IM_GATEWAY_ENABLED`
-  默认关闭，无新 Kafka topic。
+  默认关闭，无新 Kafka topic。评审修复：加密 provider 事件验签/解密后存归一化
+  事件（worker 正确还原身份/文本）；飞书渠道创建/更新/轮换必须保留签名密钥或
+  验证 Token，无凭据入站一律 401；Slack queue 审批 CAS 后重建 owner/config 并
+  入队 `approval_resume`；回复发送上限在领取前判定（崩溃重领不超发）；确定性
+  会话复用校验组织/所有者/墓碑，停用或移出组织的映射用户只回绑定引导。
 - **公开知识库访问/聊天分析（竞品批次四十六）**：新增迁移 065
   `kb_publication_daily_stats`（`(publication_id, day)` 复合主键、`day` 索引、
   发布删除级联），按 UTC 自然日聚合 views / chat_requests / chat_messages /

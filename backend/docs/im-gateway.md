@@ -43,7 +43,7 @@ received ──claim──▶ processing ──Agent 成功──▶ replying �
 |---|---|---|
 | 入站事件登记 | DB UNIQUE `(channel_id, event_id)` | Redis SET NX 仅快路径；终态重复请求不重放副作用 |
 | 飞书签名 nonce | Redis `im:nonce:{channel}:{nonce}` NX EX 600 | Redis 不可用降级为时间窗 + event_id 幂等 |
-| 最终回复发送 | `event.id`（飞书消息 API `uuid`） | 飞书原生去重；Slack/DingTalk 无幂等键，靠单发租约 fencing 把重复窗口限制在“发送成功后、写回前崩溃” |
+| 最终回复发送 | `event.id`（飞书消息 API `uuid`） | 飞书原生去重；Slack/DingTalk 无幂等键，靠单发租约 fencing + **领取前**发送上限判定把重复窗口限制在“发送成功后、写回前崩溃” |
 | 绑定/渠道写入 | 组织内唯一约束 | `(org, provider, name)`、`(channel, tenant, chat, user)` |
 
 **已知边界**：Slack/DingTalk 的 at-least-once 发送在“provider 已收、进程在写回
@@ -59,10 +59,13 @@ received ──claim──▶ processing ──Agent 成功──▶ replying �
 - **未绑定 / 未映射用户**：不调用 `AgentService.chat`、不返回任何正文，只发送
   双语绑定引导；事件行 `binding_status=no_binding|unmapped`，审计
   `im_inbound_unmapped`。未知外部用户绝不回退到“猜一个组织/用户”。
+- 映射用户在处理时必须仍存在、`is_active` 且属于渠道组织（停用/移出组织按
+  未映射处理，只回引导，绝不以他人身份代答）。
 - 会话：确定性 `uuid5` 键（per_user 含用户；per_chat 不含用户、归属渠道服务
   账号），复用现有 `ChatSession`/`AgentService.chat`/`save_session_interaction`，
-  不新增会话映射表或 `chat_sessions` 列。per_user 为默认；per_chat 仅共享会话
-  归属服务账号，工具 ACL 仍以映射用户执行。
+  不新增会话映射表或 `chat_sessions` 列。复用前校验会话的 `organization_id`
+  与 `user_id` 必须与本次渠道/所有者一致；墓碑会话拒绝复活。per_user 为默认；
+  per_chat 仅共享会话归属服务账号，工具 ACL 仍以映射用户执行。
 - IM 入站不使用 API key/SSO：只认证 provider 签名 + channel 绑定。
 
 ## 5. Provider 协议（本实现口径）
@@ -71,7 +74,8 @@ received ──claim──▶ processing ──Agent 成功──▶ replying �
   请求体 `{"encrypt": ...}` = `base64(IV + AES-256-CBC(PKCS7(json)))`，
   key=`SHA256(encrypt_key)`；签名
   `sha256(timestamp + nonce + encrypt_key + raw_body)`（`X-Lark-*` 头，±300s）。
-  事件 v2 `header.token` 匹配 verification token；只处理
+  事件 v2 `header.token` 匹配 verification token；渠道创建/更新/轮换后必须至少
+  保留签名密钥或验证 Token 之一，否则所有入站 401（不接受无凭据事件）；只处理
   `im.message.receive_v1` 文本，剥离 mention 占位符。回复走
   `im/v1/messages`（tenant_access_token，`uuid=事件行 id`；API 基址必须是
   `open.feishu.cn` / `open.larksuite.com`）。
@@ -107,7 +111,9 @@ received ──claim──▶ processing ──Agent 成功──▶ replying �
   `/api/v1/im/slack/{channel_id}/interactions` 回调面：验签 →
   (team, channel, user) 绑定必须映射到本组织用户 → 调
   `checkpoint.apply_approval_decision`（既有 CAS，重复应答 409、越权 403/404
-  统一 403）。queue 模式由既有 worker 续跑；inline 模式后台消费
+  统一 403）。queue 模式在 CAS 后按 `/agent/tasks/{id}/approval` 同一路径重建
+  owner/config 并入队 `approval_resume`（否则 RUNNING 任务悬空）；入队失败
+  Redis 不可用 503、配置损坏 422。inline 模式后台消费
   `resume_chat` 并把结果/下一个审批通知尽力回送 `response_url`。
 - **飞书交互卡片未实现**（时间边界）：飞书渠道走深链；不暴露任何未验签的
   审批变更入口。后续若实现卡片，必须复用同一 CAS 与绑定校验。
@@ -119,11 +125,12 @@ received ──claim──▶ processing ──Agent 成功──▶ replying �
 | 重复投递 | 不跑 Agent、不重复回复 | `test_im_gateway_service::test_mapped_event...`、API duplicate 用例 |
 | 验签错误/过期/重放 | 401，不落业务行 | crypto/API 用例（bad sig、±300s、nonce replay） |
 | Agent/LLM 失败 | 用户收到通用错误回复（不含内部异常） | `test_agent_failure_becomes_generic_error_reply` |
-| 发送 5xx/429/网络 | 指数退避有界重试（默认 3 次） | `test_reply_retry_*` |
+| 发送 5xx/429/网络 | 指数退避有界重试（默认 3 次）；领取前检查上限，崩溃重领不超发 | `test_reply_retry_*`、`test_reply_attempt_cap_enforced_before_send` |
 | 发送终态失败 | `failed`，清空密文正文/payload | `test_reply_retry_exhaustion...` |
 | worker 崩溃 | 租约超时重领，旧 token 写回被 fence | `test_stale_lease_token_cannot_write` |
 | 未映射用户 | 只回引导，不跑 Agent | `test_unmapped_user...` |
-| 跨组织绑定 | 按无绑定处理 | `test_cross_org_binding_is_ignored` |
+| 跨组织绑定 / 停用或移出组织用户 | 按未映射处理，只回引导 | `test_cross_org_binding_is_ignored`、`test_inactive_mapped_user_*`、`test_mapped_user_outside_org_*` |
+| 确定性会话归属碰撞 | 拒绝复用并失败 | `test_deterministic_session_*_mismatch_fails_closed` |
 | 审批回调伪造/越权/重复 | 401 / 403 / 409 | API 交互回调用例 |
 | 迁移失败/回滚 | 单 head 071，可 downgrade 仅删三表 | `test_im_gateway_071_migration` |
 
