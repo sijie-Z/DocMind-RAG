@@ -48,9 +48,21 @@ class EffectiveSettingEntry(BaseModel):
     requires_restart: bool = Field(..., description="变更后是否需要重启进程")
 
 
+class WorkspaceUsage(BaseModel):
+    """组织工作区用量/上限（批次五十八；只读展示）。"""
+
+    bytes: int = Field(0, description="已用字节")
+    files: int = Field(0, description="文件数")
+    max_bytes: int | None = Field(None, description="组织字节上限")
+    max_files: int | None = Field(None, description="组织文件数上限")
+
+
 class OrganizationUsage(BaseModel):
     month_tokens: int = Field(..., description="本月已用 token（input+output）")
     monthly_token_quota: int | None = Field(None, description="月度配额；null=不限额")
+    workspace: WorkspaceUsage = Field(
+        default_factory=WorkspaceUsage, description="会话工作区组织级用量"
+    )
 
 
 class OrganizationSettingsResponse(BaseModel):
