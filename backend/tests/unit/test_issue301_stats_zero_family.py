@@ -529,10 +529,25 @@ class TestGraphHonesty:
         """正常回归：知识库确实没有实体时——空图谱仍是 200 的事实陈述（非故障）。"""
         from app.services.graph_rag_service import graph_rag_service
 
-        graph_rag_service._graph_for(5).clear()  # 进程级单例，防其它用例残留
+        async def _empty_snapshot(org_id, **kwargs):
+            return {
+                "nodes": [],
+                "edges": [],
+                "analytics": {"total_entities": 0},
+            }
+
         _cleanup = _override_http(_superuser(), _boom_db())
         try:
-            r = client.get("/api/v1/knowledge/graph")
+            with (
+                patch(
+                    "app.services.document_acl.get_blocked_document_ids",
+                    AsyncMock(return_value=[]),
+                ),
+                patch.object(
+                    graph_rag_service, "get_graph_snapshot", AsyncMock(side_effect=_empty_snapshot)
+                ),
+            ):
+                r = client.get("/api/v1/knowledge/graph")
         finally:
             _cleanup()
 

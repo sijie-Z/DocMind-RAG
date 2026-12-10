@@ -14,6 +14,7 @@ from app.core.elasticsearch import ElasticsearchTools
 from app.core.prometheus import RAG_ADAPTIVE_STRATEGY, RAG_QUERY_REWRITE_TOTAL
 from app.rag.context_compressor import compress
 from app.rag.errors import EmbeddingUnavailableError
+from app.rag.graph_retriever import GraphArmResult, GraphRetriever
 from app.rag.query_processor import (
     SEARCH_MODE_TO_STRATEGY,
     QueryIntentClassifier,
@@ -463,12 +464,15 @@ def build_retrieval_filters(
 class HybridRetriever:
     """Retrieves documents using keyword search, vector search, and RRF fusion."""
 
-    def __init__(self, openai_client=None, embedding_provider=None):
+    def __init__(self, openai_client=None, embedding_provider=None, graph_retriever=None):
         self.openai_client = openai_client
         # issue #196：检索期不再自建 embedding 客户端，统一接收
         # ``app.services.embedding_service.EmbeddingService``（索引期同一实例）。
         # None = 按设计未配置向量臂（返回 []，不产生降级信号）。
         self.embedding_provider = embedding_provider
+        # 批次五十四：图谱臂（可选第三路）。None + GRAPH_RAG_ENABLED 时懒创建
+        # 默认 DB 版本；注入用于确定性单测/离线评测。
+        self.graph_retriever = graph_retriever
 
     @property
     def embedding_client(self):
@@ -804,29 +808,38 @@ class HybridRetriever:
     # ---- RRF Fusion ----
 
     @staticmethod
-    def _rrf_fuse(keyword_hits: list[dict], vector_hits: list[dict]) -> list[dict]:
+    def _rrf_fuse(
+        keyword_hits: list[dict],
+        vector_hits: list[dict],
+        graph_hits: list[dict] | None = None,
+        graph_weight: float = 1.0,
+    ) -> list[dict]:
         k = 60.0
         fused: dict[str, dict] = {}
+
+        def _base_row(doc_id: str, source: dict) -> dict:
+            return {
+                "_id": doc_id,
+                "_source": source,
+                "_score": 0.0,
+                "keyword_rank": None,
+                "vector_rank": None,
+                "graph_rank": None,
+                "keyword_score": 0.0,
+                "vector_score": 0.0,
+                "graph_score": 0.0,
+                "rewrite_hits": 0,
+                "has_keyword": False,
+                "has_vector": False,
+                "has_graph": False,
+                "graph_evidence": [],
+            }
 
         for rank, hit in enumerate(keyword_hits, 1):
             doc_id = hit.get("_id")
             if not doc_id:
                 continue
-            row = fused.setdefault(
-                doc_id,
-                {
-                    "_id": doc_id,
-                    "_source": hit.get("_source", {}),
-                    "_score": 0.0,
-                    "keyword_rank": None,
-                    "vector_rank": None,
-                    "keyword_score": 0.0,
-                    "vector_score": 0.0,
-                    "rewrite_hits": 0,
-                    "has_keyword": False,
-                    "has_vector": False,
-                },
-            )
+            row = fused.setdefault(doc_id, _base_row(doc_id, hit.get("_source", {})))
             row["_score"] += 1.0 / (k + rank)
             row["keyword_rank"] = rank
             row["keyword_score"] = float(hit.get("_score", 0))
@@ -839,25 +852,23 @@ class HybridRetriever:
             doc_id = hit.get("_id")
             if not doc_id:
                 continue
-            row = fused.setdefault(
-                doc_id,
-                {
-                    "_id": doc_id,
-                    "_source": hit.get("_source", {}),
-                    "_score": 0.0,
-                    "keyword_rank": None,
-                    "vector_rank": None,
-                    "keyword_score": 0.0,
-                    "vector_score": 0.0,
-                    "rewrite_hits": 0,
-                    "has_keyword": False,
-                    "has_vector": False,
-                },
-            )
+            row = fused.setdefault(doc_id, _base_row(doc_id, hit.get("_source", {})))
             row["_score"] += 1.0 / (k + rank)
             row["vector_rank"] = rank
             row["vector_score"] = float(hit.get("_score", 0))
             row["has_vector"] = True
+
+        # 批次五十四：图谱臂作为第三路参与同一 RRF；来源标记与证据路径随行。
+        for rank, hit in enumerate(graph_hits or [], 1):
+            doc_id = hit.get("_id")
+            if not doc_id:
+                continue
+            row = fused.setdefault(doc_id, _base_row(doc_id, hit.get("_source", {})))
+            row["_score"] += float(graph_weight) / (k + rank)
+            row["graph_rank"] = rank
+            row["graph_score"] = float(hit.get("graph_score", hit.get("_score", 0)))
+            row["has_graph"] = True
+            row["graph_evidence"] = list(hit.get("graph_evidence") or [])
 
         return sorted(fused.values(), key=lambda x: x.get("_score", 0), reverse=True)
 
@@ -1055,15 +1066,18 @@ class HybridRetriever:
             )
             has_kw = bool(hit.get("has_keyword")) or hit.get("keyword_rank") is not None
             has_vec = bool(hit.get("has_vector")) or hit.get("vector_rank") is not None
+            has_graph = bool(hit.get("has_graph")) or hit.get("graph_rank") is not None
             rewrite_hits = max(1, int(hit.get("rewrite_hits", 1)))
             kw_match = sum(1 for t in query_terms if t in (text[:1600]).lower())
 
             # #188：定义目标条号/章节的命中跳过词面质量闸门（见函数开头说明）；
-            # 其余命中逐字保持原判定式。
+            # 其余命中逐字保持原判定式。批次五十四：图谱命中已通过严格
+            # provenance + ACL（真实 chunk、证据 quote），其相关性是图结构而非
+            # 词面 overlap —— 同样跳过词面闸门，否则图谱臂会被整批误杀。
             defines_target = has_structured_target and _hit_defines_target(
                 hit, target_clause_set, target_section_set
             )
-            if not defines_target:
+            if not defines_target and not has_graph:
                 # Filter irrelevant results - relaxed when no vector search is available
                 if not has_kw and not has_vec and overlap < 0.005:
                     continue
@@ -1115,13 +1129,15 @@ class HybridRetriever:
                     fresh_factor = 0.75 + 0.25 * ((ts - fresh_min) / (fresh_max - fresh_min))
 
             modality = 1.1 if (has_kw and has_vec) else (1.03 if (has_kw or has_vec) else 1.0)
+            if has_graph:
+                modality = max(modality, 1.06)
             overlap_factor = 0.9 + 0.2 * min(1.0, overlap)
             final_score = min(1.0, normalized * fresh_factor * modality * overlap_factor)
 
-            # 修复（R1/R2）：保留稳定 chunk id（优先 ES _id，缺失时用文档 id + 文本哈希合成），
-            # 供子查询合并去重与调试载荷使用；同时以 content 键携带正文，
-            # 保证重排序器（及下游 workflow 检索节点）拿到非空文档文本。
-            chunk_id = str(hit.get("_id") or "")
+            # 修复（R1/R2）：保留稳定 chunk id（优先 _source.chunk_id 的真实
+            # chunk UUID；旧索引/测试替身缺失时回退 ES _id 或文本哈希），
+            # 供子查询合并去重与调试载荷使用；同时以 content 键携带正文。
+            chunk_id = str(source.get("chunk_id") or hit.get("_id") or "")
             if not chunk_id:
                 # 仅用于去重的稳定标识，不是密码学用途 —— 显式标注以免被静态扫描
                 # 当作弱哈希（与本仓库其它 hashlib 调用一致）。
@@ -1159,6 +1175,18 @@ class HybridRetriever:
                         "overlap_score": overlap,
                         "has_keyword": has_kw,
                         "has_vector": has_vec,
+                        "has_graph": has_graph,
+                        "graph_score": float(hit.get("graph_score", 0)),
+                        "graph_evidence": list(hit.get("graph_evidence") or []),
+                        "retrieval_sources": [
+                            source
+                            for source, present in (
+                                ("keyword", has_kw),
+                                ("vector", has_vec),
+                                ("graph", has_graph),
+                            )
+                            if present
+                        ],
                         "rewrite_hits": rewrite_hits,
                         "fresh_factor": round(fresh_factor, 2),
                     },
@@ -1341,16 +1369,38 @@ class HybridRetriever:
             documents = self._post_process(query, vec_hits, top_k, doc_cap=doc_cap)
             return documents, query_vector, debug_info, degraded
 
-        # Hybrid paths: keyword + vector (parallel)
+        # Hybrid paths: keyword + vector (+ optional GraphRAG arm) in parallel.
+        async def _safe_graph_retrieve() -> GraphArmResult:
+            """可选臂兜底：任何异常都降级为空，绝不拖垮 keyword/vector。"""
+            assert self.graph_retriever is not None  # 调用前已确保实例
+            try:
+                return await self.graph_retriever.retrieve(
+                    query,
+                    organization_id,
+                    blocked_document_ids=blocked_document_ids,
+                    document_ids=document_ids,
+                )
+            except Exception as exc:  # noqa: BLE001 — 可选臂失败必须降级
+                logger.warning("GraphRAG arm failed outside its own guard: %s", type(exc).__name__)
+                return GraphArmResult(degraded=f"graph_arm_error:{type(exc).__name__}")
+
+        graph_result: GraphArmResult | None = None
+        graph_enabled = bool(getattr(settings, "GRAPH_RAG_ENABLED", False))
         if strategy == "hybrid_hyde":
-            kw_hits, (vec_hits, query_vector, vec_degraded) = await asyncio.gather(
-                self._keyword_hits(query, filters, candidate_size),
-                self._vector_hits(query, filters, candidate_size),
+            kw_coro = self._keyword_hits(query, filters, candidate_size)
+            vec_coro = self._vector_hits(query, filters, candidate_size)
+        else:
+            kw_coro = self._keyword_hits(query, filters, candidate_size)
+            vec_coro = self._vector_hits(query, filters, candidate_size, enable_hyde=False)
+        if graph_enabled:
+            if self.graph_retriever is None:
+                self.graph_retriever = GraphRetriever()
+            kw_hits, (vec_hits, query_vector, vec_degraded), graph_result = await asyncio.gather(
+                kw_coro, vec_coro, _safe_graph_retrieve()
             )
         else:
             kw_hits, (vec_hits, query_vector, vec_degraded) = await asyncio.gather(
-                self._keyword_hits(query, filters, candidate_size),
-                self._vector_hits(query, filters, candidate_size, enable_hyde=False),
+                kw_coro, vec_coro
             )
         if vec_degraded:
             degraded.append(vec_degraded)
@@ -1371,8 +1421,25 @@ class HybridRetriever:
             }
             debug_info["keyword_top"] = self._debug_format_hits(kw_hits[:10])
             debug_info["vector_top"] = self._debug_format_hits(vec_hits[:10])
+            debug_info["graph"] = {
+                "enabled": graph_enabled,
+                "candidates": graph_result.candidates if graph_result else 0,
+                "seeds": graph_result.seeds if graph_result else [],
+                "degraded": graph_result.degraded if graph_result else None,
+                "elapsed_ms": graph_result.elapsed_ms if graph_result else 0.0,
+            }
 
-        fused = self._rrf_fuse(kw_hits, vec_hits)
+        graph_hits = list(graph_result.hits) if graph_result is not None else []
+        if graph_hits:
+            fused = self._rrf_fuse(
+                kw_hits,
+                vec_hits,
+                graph_hits,
+                graph_weight=float(getattr(settings, "GRAPH_RAG_RRF_WEIGHT", 1.0)),
+            )
+        else:
+            # 保持关闭图谱/空候选时的调用形态与历史逐字一致（外部 spy 兼容）。
+            fused = self._rrf_fuse(kw_hits, vec_hits)
 
         if debug and debug_info is not None:
             debug_info["rrf_result"] = self._debug_format_hits(fused[:15])
@@ -1464,15 +1531,20 @@ class HybridRetriever:
                     "score": round(float(h.get("_score", 0)), 4),
                     "keyword_rank": h.get("keyword_rank"),
                     "vector_rank": h.get("vector_rank"),
+                    "graph_rank": h.get("graph_rank"),
                     "keyword_score": round(float(h.get("keyword_score", 0)), 4)
                     if h.get("keyword_score")
                     else None,
                     "vector_score": round(float(h.get("vector_score", 0)), 4)
                     if h.get("vector_score")
                     else None,
+                    "graph_score": round(float(h.get("graph_score", 0)), 4)
+                    if h.get("graph_score")
+                    else None,
                     "rewrite_hits": h.get("_rewrite_hits", 1),
                     "has_keyword": h.get("has_keyword", False),
                     "has_vector": h.get("has_vector", False),
+                    "has_graph": h.get("has_graph", False),
                     # #188：结构化条款字段（旧索引为 None/[]）
                     "section_title": src.get("section_title"),
                     "clause_no": src.get("clause_no") or [],

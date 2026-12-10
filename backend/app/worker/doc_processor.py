@@ -801,6 +801,9 @@ class DocumentProcessor:
 
         for i, (chunk_data, embedding) in enumerate(zip(chunks_data, embeddings, strict=False)):
             chunk_id = str(uuid.uuid4())
+            # 批次五十四：把真实 DB chunk id 回写给调用方，图谱抽取的 mention
+            # 必须指向真实 document_chunks.id（evidence/provenance 的前提）。
+            chunk_data["chunk_id"] = chunk_id
             metadata = chunk_data.get("metadata", {}) or {}
             original_text, text_provenance = _original_text_and_provenance(chunk_data)
             row_metadata = {**metadata, "text_provenance": text_provenance}
@@ -1061,11 +1064,11 @@ class DocumentProcessor:
     async def _extract_graph_safely(self, doc: Document, chunks_data: list[dict]) -> None:
         """索引成功后的知识图谱抽取（非阻塞契约）。
 
-        - 任何失败（LLM 不可用/超时/Redis 异常）只记 warning，文档保持 INDEXED，
+        - 任何失败（LLM 不可用/超时/DB 异常）只记 warning，文档保持 INDEXED，
           绝不进入 ``_mark_failed``；
         - llm_client 取自 RAG 管线（与 document_parser 摘要生成同口径）；
-        - 幂等由 ``graph_rag_service.ingest_document`` 的文档标记保证——
-          同一文档重复处理不会二次叠加图谱数据。
+        - 批次五十四：传入真实 chunk id + 原文，mention 证据必须能回到
+          ``document_chunks`` 行；幂等由 rebuild 的按文档替换保证。
         """
         try:
             from app.services.graph_rag_service import graph_rag_service
@@ -1074,21 +1077,28 @@ class DocumentProcessor:
             # 图谱实体抽取的输入是原文 O——与 DB/preview 同口径：只有
             # parser_original 标记证实且非空的 original_text 才算原文，
             # legacy/无标记/空白一律回退检索增强文本。
-            text = "\n".join(_graph_chunk_text(c) for c in chunks_data)
+            chunks = [
+                {
+                    "chunk_id": str(chunk_data.get("chunk_id") or ""),
+                    "text": _graph_chunk_text(chunk_data),
+                }
+                for chunk_data in chunks_data
+            ]
+            chunks = [chunk for chunk in chunks if chunk["chunk_id"] and chunk["text"].strip()]
             result = await graph_rag_service.ingest_document(
                 document_id=doc.id,
                 organization_id=doc.organization_id,
-                text=text,
+                chunks=chunks,
                 llm_client=rag_service.openai_client,
             )
-            if result["status"] == "skipped":
-                logger.info("[DOC_PROC] graph skipped (already ingested) document_id=%s", doc.id)
-            else:
-                logger.info(
-                    "[DOC_PROC] graph extracted document_id=%s entities=%d",
-                    doc.id,
-                    result["entities"],
-                )
+            logger.info(
+                "[DOC_PROC] graph rebuilt document_id=%s entities=%d mentions=%d relations=%d method=%s",
+                doc.id,
+                result["entities"],
+                result["mentions"],
+                result["relations"],
+                result["method"],
+            )
         except Exception as e:
             logger.warning(
                 "[DOC_PROC] graph extraction failed (non-blocking) document_id=%s: %s",

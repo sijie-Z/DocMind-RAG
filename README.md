@@ -225,7 +225,7 @@ DocMind/
 │   │   │   ├── router.py            # 主路由（注册 38 个模块）
 │   │   │   └── endpoints/           # 端点实现（38 个文件）
 │   │   ├── services/                # 业务服务层（64 个服务）
-│   │   ├── models/                  # ORM 模型（33 个模型文件）
+│   │   ├── models/                  # ORM 模型（34 个模型文件）
 │   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）
@@ -619,7 +619,7 @@ K8s manifests 与部署说明见 [`deploy/`](deploy/)；Kafka 不可用时 `/doc
 
 - 知识检索可按组织内知识库（`knowledge_base_id`）与 `metadata_filters`（`tags` / `file_type`）收窄范围；条件取交集，指定知识库无匹配时返回空结果，不回退组织内全量。
 - 工作流代码节点默认关闭，必须 `ENABLE_WORKFLOW_CODE_NODES=true` 且经 Docker 沙箱执行。
-- GraphRAG 图谱不参与 RAG 检索链路；上下文压缩为规则式，无 LLM 调用；Agent 的短期/工作记忆为进程内，长期/反思记忆走 Redis。
+- GraphRAG 图谱检索臂参与 RAG 检索（`GRAPH_RAG_ENABLED`，默认关闭）：查询实体链接 → 1–2 跳 BFS → 真实 chunk 证据经 viewer ACL 过滤后作为第三路 RRF 候选；图谱臂失败/超时降级为空，不影响关键词/向量臂。上下文压缩为规则式，无 LLM 调用；Agent 的短期/工作记忆为进程内，长期/反思记忆走 Redis。
 - 合同核验当前覆盖 4 类固定核验项的中文合同；证据引用是 chunk 级 quote + 条款/页码/字符区间，不是 PDF 高亮。
 - 评测 `mode=fake` 的指标用于门禁回归，不代表真实模型在线效果。
 - Agent Runtime（批次四十八；批次五十三扩展审批恢复）：`WAITING_APPROVAL` / `WAITING_PLAN_APPROVAL` 是非终态的持久状态，queue 模式下审批/决定重建队列所有权 + config 并重新入队 resume（不在 inline 长执行），inline 模式保持既有行为；硬崩溃下工具副作用 at-least-once；租约围栏是写前检查（check-before-write），不是分布式事务；最终提交结果未知时保持 RUNNING 等待读回；配置/事件流按 TTL 保留（默认 24h，可配置）并限量写入；前端尚未自动 `Last-Event-ID` 重连。

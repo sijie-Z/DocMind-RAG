@@ -1,106 +1,163 @@
-"""Unit tests for GraphRAG Redis persistence."""
+"""批次五十四：GraphRAGService DB 真源/组织隔离/统计/清空。"""
 
-from types import SimpleNamespace
+from __future__ import annotations
 
 import pytest
+from sqlalchemy import delete, func, select, update
 
+from app.models.document import Document, DocumentStatus
+from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
 from app.services.graph_rag_service import GraphRAGService
+from tests.unit.graph_test_utils import add_document, entity, make_graph_factory, relation
 
 
-class _FakeRedis:
-    def __init__(self):
-        self.data: dict[str, str] = {}
-
-    def __bool__(self):
-        return True
-
-    async def get(self, key: str) -> str | None:
-        return self.data.get(key)
-
-    async def setex(self, key: str, _ttl: int, value: str) -> None:
-        self.data[key] = value
+async def _seed(factory, org: int = 1) -> None:
+    text = "张伟负责蓝湖项目，蓝湖项目位于蓝湖市。"
+    doc_id = f"doc-{org}"
+    await add_document(
+        factory, document_id=doc_id, organization_id=org, chunks=[(f"c-{org}", text)]
+    )
+    service = GraphRAGService()
+    await service.rebuild_document_graph(
+        document_id=doc_id,
+        organization_id=org,
+        chunks=[{"chunk_id": f"c-{org}", "text": text}],
+        extraction={
+            "entities": [
+                entity("张伟", "PERSON", f"c-{org}", "张伟负责蓝湖项目"),
+                entity("蓝湖项目", "CONCEPT", f"c-{org}", "负责蓝湖项目"),
+                entity("蓝湖市", "LOCATION", f"c-{org}", "位于蓝湖市"),
+            ],
+            "relations": [
+                relation("张伟", "蓝湖项目", f"c-{org}", "张伟负责蓝湖项目"),
+                relation("蓝湖项目", "蓝湖市", f"c-{org}", "蓝湖项目位于蓝湖市"),
+            ],
+            "method": "fixture",
+        },
+        session_factory=factory,
+    )
 
 
 @pytest.mark.asyncio
-async def test_graph_persists_and_loads_from_redis(monkeypatch):
-    fake = _FakeRedis()
-    monkeypatch.setattr("app.core.redis.redis_client", fake)
-
-    service = GraphRAGService()
-    await service.build_graph_from_entities(
-        [{"entity": "DocMind", "type": "PRODUCT", "description": "RAG system", "relations": []}],
-        organization_id=1,
-    )
-
-    # 组织分区后 key 带 org 后缀（显式 org 1）
-    assert "rag:graph:1" in fake.data
-
-    restored = GraphRAGService()
-    await restored.load(1)
-
-    entity_key = restored._normalize_entity("DocMind")
-    org1_graph = restored._graph_for(1)
-    assert org1_graph[entity_key]["entity_name"] == "DocMind"
-    assert org1_graph[entity_key]["entity_type"] == "PRODUCT"
-
-    # 组织隔离：org 5 不应看到 org 1 的图谱
-    await restored.load(5)
-    assert restored._graph_for(5) == {}
-    assert entity_key not in restored._graph_for(5)
+async def test_analytics_counts_and_last_build_from_db():
+    engine, factory = await make_graph_factory()
+    try:
+        await _seed(factory)
+        service = GraphRAGService()
+        analytics = await service.get_analytics(1, session_factory=factory)
+        assert analytics["total_entities"] == 3
+        assert analytics["total_mentions"] == 3
+        assert analytics["total_relations"] == 2
+        assert analytics["last_build_at"] is not None
+        assert analytics["type_distribution"] == {
+            "PERSON": 1,
+            "CONCEPT": 1,
+            "LOCATION": 1,
+        }
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_search_graph_injects_real_llm_client(monkeypatch):
-    """缺口收口：search_graph 此前不传 llm_client → 查询实体识别恒走规则回退。
-
-    变异点：删掉 search_graph 里的 rag_service.openai_client 注入 → 本用例红。
-    """
-    fake = _FakeRedis()
-    monkeypatch.setattr("app.core.redis.redis_client", fake)
-
-    service = GraphRAGService()
-    await service.build_graph_from_entities(
-        [{"entity": "DocMind", "type": "PRODUCT", "description": "RAG system", "relations": []}],
-        organization_id=1,
-    )
-
-    captured = {}
-    sentinel = object()
-
-    async def fake_extract(text, llm_client=None):
-        captured["client"] = llm_client
-        return [{"entity": "DocMind", "type": "PRODUCT"}]
-
-    monkeypatch.setattr(service, "extract_entities_with_llm", fake_extract)
-    monkeypatch.setattr(
-        "app.services.rag_service.rag_service",
-        SimpleNamespace(openai_client=sentinel),
-    )
-
-    results = await service.search_graph("DocMind 是什么", 1)
-
-    assert captured["client"] is sentinel, "必须注入真实 LLM 客户端"
-    assert results and results[0]["entity"] == "DocMind"
+async def test_graph_snapshot_nodes_and_edges_come_from_db():
+    engine, factory = await make_graph_factory()
+    try:
+        await _seed(factory)
+        service = GraphRAGService()
+        snapshot = await service.get_graph_snapshot(1, session_factory=factory)
+        node_ids = {node["id"] for node in snapshot["nodes"]}
+        assert {"张伟", "蓝湖项目", "蓝湖市"} <= node_ids
+        edges = {(edge["source"], edge["target"], edge["relation"]) for edge in snapshot["edges"]}
+        assert ("张伟", "蓝湖项目", "RELATED_TO") in edges
+        assert ("蓝湖项目", "蓝湖市", "RELATED_TO") in edges
+        occurrences = {node["id"]: node["occurrences"] for node in snapshot["nodes"]}
+        assert occurrences["蓝湖项目"] == 1
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_search_graph_degrades_when_llm_unavailable(monkeypatch):
-    """llm_client 拿不到（无 key）时不得崩溃：降级为 None → 规则回退。"""
-    fake = _FakeRedis()
-    monkeypatch.setattr("app.core.redis.redis_client", fake)
+async def test_clear_only_removes_target_organization():
+    engine, factory = await make_graph_factory()
+    try:
+        await _seed(factory, org=1)
+        await _seed(factory, org=2)
+        service = GraphRAGService()
+        await service.clear(1, session_factory=factory)
 
+        async with factory() as session:
+            org1_entities = (
+                await session.execute(
+                    select(func.count(GraphEntity.id)).where(GraphEntity.organization_id == 1)
+                )
+            ).scalar_one()
+            org2_entities = (
+                await session.execute(
+                    select(func.count(GraphEntity.id)).where(GraphEntity.organization_id == 2)
+                )
+            ).scalar_one()
+            org1_relations = (
+                await session.execute(
+                    select(func.count(GraphRelation.id)).where(GraphRelation.organization_id == 1)
+                )
+            ).scalar_one()
+        assert org1_entities == 0 and org1_relations == 0
+        assert org2_entities == 3, "清空 org1 不得触碰 org2"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stats_and_explain_exclude_stale_rows_after_document_removal():
+    """删除/非 INDEXED 文档的遗留 mention/关系不得虚增统计或解释证据。"""
+    engine, factory = await make_graph_factory()
+    try:
+        await _seed(factory)
+        service = GraphRAGService()
+        assert (await service.get_analytics(1, session_factory=factory))["total_mentions"] == 3
+
+        async with factory() as session:
+            await session.execute(
+                update(Document).where(Document.id == "doc-1").values(status=DocumentStatus.FAILED)
+            )
+            await session.commit()
+        failed = await service.get_analytics(1, session_factory=factory)
+        assert failed["total_entities"] == 0
+        assert failed["total_mentions"] == 0
+        assert failed["total_relations"] == 0
+        explanation = await service.explain_retrieval_path(
+            "张伟负责的项目", 1, session_factory=factory
+        )
+        assert explanation["evidence"] == []
+
+        async with factory() as session:
+            await session.execute(
+                update(Document).where(Document.id == "doc-1").values(status=DocumentStatus.INDEXED)
+            )
+            await session.execute(delete(Document).where(Document.id == "doc-1"))
+            await session.commit()
+        removed = await service.get_analytics(1, session_factory=factory)
+        assert removed["total_entities"] == 0
+        assert removed["total_mentions"] == 0
+        assert removed["total_relations"] == 0
+        # 物理行仍在（孤儿），只是统计/证据不再计入。
+        async with factory() as session:
+            orphan_mentions = (
+                await session.execute(select(func.count(GraphEntityMention.id)))
+            ).scalar_one()
+        assert orphan_mentions == 3
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_missing_organization_is_fail_closed():
     service = GraphRAGService()
-    captured = {}
-
-    async def fake_extract(text, llm_client=None):
-        captured["client"] = llm_client
-        return []
-
-    monkeypatch.setattr(service, "extract_entities_with_llm", fake_extract)
-    monkeypatch.setattr(
-        "app.services.rag_service.rag_service",
-        SimpleNamespace(openai_client=None),
-    )
-
-    assert await service.search_graph("任意查询", 1) == []
-    assert captured["client"] is None
+    for call in (
+        service.get_analytics(None),
+        service.get_graph_snapshot(None),
+        service.explain_retrieval_path("查询", None),
+        service.ingest_document(document_id="d", organization_id=None, chunks=[]),
+    ):
+        with pytest.raises(ValueError):
+            await call

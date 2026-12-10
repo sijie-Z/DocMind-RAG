@@ -150,12 +150,26 @@ def build_parser() -> argparse.ArgumentParser:
     sp_run.add_argument("--top-k", type=int, default=None, help="覆盖数据集 top_k")
     sp_run.add_argument("--out", default=DEFAULT_OUT_DIR, help="报告输出目录")
     sp_run.add_argument(
+        "--type",
+        action="append",
+        dest="types",
+        default=None,
+        help="只跑指定 golden 类型（可重复；如 --type graph_multihop）",
+    )
+    sp_run.add_argument(
+        "--graph-db",
+        default=None,
+        help="graph 检索臂使用的 SQLite 图谱库路径（默认临时目录，跑完清理）",
+    )
+    sp_run.add_argument(
         "--retriever",
-        choices=("hybrid", "dense"),
+        choices=("hybrid", "dense", "graph", "lexical"),
         default="hybrid",
         help=(
             "检索基线：hybrid=HybridRetriever（关键词+向量+RRF/MMR+后处理，CI 门禁口径）；"
-            "dense=纯向量余弦 top-k（无关键词/RRF/后处理，v1.5 对照基线）"
+            "dense=纯向量余弦 top-k（无关键词/RRF/后处理，v1.5 对照基线）；"
+            "graph=GraphRAG 图谱臂（SQLite 图谱真源，离线）；"
+            "lexical=离线字符 bigram 基线（ES 不可用时对照）"
         ),
     )
     sp_run.add_argument(
@@ -702,69 +716,127 @@ def _cmd_run_preflight(client_count: int, args: argparse.Namespace) -> int | Non
     return 2
 
 
+def _selected_items(golden: GoldenSet, types: list[str] | None) -> list:
+    """按 golden 类型切片（`--type`）；空 = 全套。"""
+    wanted = {value for value in (types or []) if value}
+    if not wanted:
+        return list(golden.items)
+    return [item for item in golden.items if item.type in wanted]
+
+
 async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
+    import shutil
+    import tempfile
+
     from app.core.config import settings
-    from app.core.elasticsearch import (
-        get_elasticsearch,
-        get_index_error,
-        init_elasticsearch,
-    )
-    from app.rag.retriever import HybridRetriever
+    from evals.harness import RetrievalObservation
 
-    await init_elasticsearch()
-    err = get_index_error()
-    if err:
-        print(f"[evals] ES 索引不可用: {err}", file=sys.stderr)
+    retriever_mode = getattr(args, "retriever", "hybrid")
+    items = _selected_items(golden, getattr(args, "types", None))
+    if not items:
+        print("[evals] --type 过滤后无可用用例", file=sys.stderr)
         return 2
+    top_k = args.top_k or golden.top_k
     mode = getattr(args, "embedding", "live")
-    embed = _require_embedding_service(mode)
-    if embed is None:
-        return 2
-    try:
-        client = await get_elasticsearch()
+    embed = None
+    graph_engine = None
+    temp_graph_dir: Path | None = None
+    es_version: str | None = None
+    index_name = settings.ELASTICSEARCH_INDEX_NAME
+    doc_count = len(golden.corpus_files)
 
-        count = await client.count(
-            index=settings.ELASTICSEARCH_INDEX_NAME,
-            query={"term": {"organization_id": str(args.org_id)}},
+    if retriever_mode in ("graph", "lexical"):
+        from evals.graph_harness import (
+            build_graph_database,
+            fused_retrieve_fn,
+            lexical_retrieve_fn,
         )
-        doc_count = int(count.get("count", 0))
-        rc = _cmd_run_preflight(doc_count, args)
-        if rc is not None:
-            return rc
 
-        try:
-            info = await client.info()
-            es_version = str((info.get("version") or {}).get("number") or "") or None
-        except Exception:  # noqa: BLE001 — 版本只是 provenance，拿不到不阻断
-            es_version = None
-
-        top_k = args.top_k or golden.top_k
-        retriever_mode = getattr(args, "retriever", "hybrid")
-        if retriever_mode == "dense":
-
-            async def retrieve(query: str, k: int) -> RetrievalObservation:
-                return await _dense_retrieve(embed, query, args.org_id, k)
-
+        if retriever_mode == "graph":
+            if getattr(args, "graph_db", None):
+                db_path = Path(args.graph_db)
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                temp_graph_dir = Path(tempfile.mkdtemp(prefix="docmind-graph-eval-"))
+                db_path = temp_graph_dir / "graph_eval.db"
+            graph_engine, factory = await build_graph_database(golden, db_path)
+            retrieve = fused_retrieve_fn(golden, factory)
+            index_name = f"sqlite-graph-eval:{db_path.name}"
+            mode = "fake"
         else:
-            retriever = HybridRetriever(openai_client=None, embedding_provider=embed)
-
-            async def retrieve(query: str, k: int) -> RetrievalObservation:
-                docs, _qv, debug, degraded = await retriever.retrieve(
-                    query, args.org_id, k, debug=True
-                )
-                strategy = debug.get("strategy") if isinstance(debug, dict) else None
-                return RetrievalObservation(
-                    results=list(docs or []), strategy=strategy, degraded=list(degraded or [])
-                )
-
+            retrieve = lexical_retrieve_fn(golden)
+            index_name = "offline-lexical"
+            mode = "fake"
         print(
-            f"[evals] 跑分中：{len(golden.items)} 条 × top_k={top_k} "
-            f"（index={settings.ELASTICSEARCH_INDEX_NAME} org={args.org_id} "
-            f"org 文档数={doc_count}，检索器={retriever_mode}，无 LLM 辅助，嵌入={mode}）"
+            f"[evals] 跑分中：{len(items)} 条 × top_k={top_k} "
+            f"（检索器={retriever_mode}，无 LLM 辅助，嵌入={mode}）"
         )
-        runs = await run_eval(golden.items, retrieve, top_k)
-    finally:
-        await _close_clients(embed)
+        runs = await run_eval(items, retrieve, top_k)
+        if graph_engine is not None:
+            await graph_engine.dispose()
+        if temp_graph_dir is not None:
+            shutil.rmtree(temp_graph_dir, ignore_errors=True)
+    else:
+        from app.core.elasticsearch import (
+            get_elasticsearch,
+            get_index_error,
+            init_elasticsearch,
+        )
+        from app.rag.retriever import HybridRetriever
+
+        await init_elasticsearch()
+        err = get_index_error()
+        if err:
+            print(f"[evals] ES 索引不可用: {err}", file=sys.stderr)
+            return 2
+        embed = _require_embedding_service(mode)
+        if embed is None:
+            return 2
+        try:
+            client = await get_elasticsearch()
+
+            count = await client.count(
+                index=settings.ELASTICSEARCH_INDEX_NAME,
+                query={"term": {"organization_id": str(args.org_id)}},
+            )
+            doc_count = int(count.get("count", 0))
+            rc = _cmd_run_preflight(doc_count, args)
+            if rc is not None:
+                return rc
+
+            try:
+                info = await client.info()
+                es_version = str((info.get("version") or {}).get("number") or "") or None
+            except Exception:  # noqa: BLE001 — 版本只是 provenance，拿不到不阻断
+                es_version = None
+
+            if retriever_mode == "dense":
+
+                async def retrieve(query: str, k: int) -> RetrievalObservation:
+                    return await _dense_retrieve(embed, query, args.org_id, k)
+
+            else:
+                retriever = HybridRetriever(openai_client=None, embedding_provider=embed)
+
+                async def retrieve(query: str, k: int) -> RetrievalObservation:
+                    docs, _qv, debug, degraded = await retriever.retrieve(
+                        query, args.org_id, k, debug=True
+                    )
+                    strategy = debug.get("strategy") if isinstance(debug, dict) else None
+                    return RetrievalObservation(
+                        results=list(docs or []),
+                        strategy=strategy,
+                        degraded=list(degraded or []),
+                    )
+
+            print(
+                f"[evals] 跑分中：{len(items)} 条 × top_k={top_k} "
+                f"（index={settings.ELASTICSEARCH_INDEX_NAME} org={args.org_id} "
+                f"org 文档数={doc_count}，检索器={retriever_mode}，无 LLM 辅助，嵌入={mode}）"
+            )
+            runs = await run_eval(items, retrieve, top_k)
+        finally:
+            await _close_clients(embed)
 
     # 分块数（协议记录：CI 基线的 seed 回读断言正是按这些数校验的）
     corpus_chunks = {
@@ -775,7 +847,11 @@ async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
     for fname in golden.corpus_files:
         chunks = split_corpus_file((golden.corpus_dir / fname).read_text(encoding="utf-8"))
         corpus_defs += len(set().union(*(clause_definitions(c) for c in chunks))) if chunks else 0
-    if retriever_mode == "dense":
+    if retriever_mode == "graph":
+        retriever_label = "LexicalProxyHybrid+GraphRetriever RRF (SQLite graph truth, LLM off)"
+    elif retriever_mode == "lexical":
+        retriever_label = "OfflineLexicalRetriever (char-bigram overlap, no ES)"
+    elif retriever_mode == "dense":
         retriever_label = (
             f"DenseRetriever (cosine only, {mode} embedding {CI_EMBEDDING_ID}, LLM off)"
             if mode == "fake"
@@ -788,7 +864,7 @@ async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
     report = build_report(
         golden,
         runs,
-        index=settings.ELASTICSEARCH_INDEX_NAME,
+        index=index_name,
         org_id=args.org_id,
         top_k=top_k,
         retriever_label=retriever_label,

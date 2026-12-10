@@ -1,0 +1,187 @@
+{
+  "dataset_id": "docmind_graph_multihop_v1",
+  "version": 1,
+  "description": "批次五十四 GraphRAG 多跳检索切片：4 份合成制度文本（含同名前缀干扰项），16 条查询（14 正例 + 2 负例），覆盖跨文档实体桥接、2 跳关系与干扰项。证据口径与 v1.5 相同（file:clause 定义位），图谱候选另要求真实 chunk provenance。",
+  "corpus_dir": "graph_corpus",
+  "corpus_files": [
+    "01-xinghe-project.md",
+    "02-lanhu-environment.md",
+    "03-huaguang-compliance.md",
+    "04-xinghe-logistics.md"
+  ],
+  "top_k": 5,
+  "items": [
+    {
+      "id": "graph_zhangwei_city_environment",
+      "type": "graph_multihop",
+      "query": "张伟负责的试点城市执行什么环境准入条件？",
+      "expect": "hit",
+      "gold": [{ "file": "02-lanhu-environment.md", "clause": "第1条" }],
+      "near_miss": [
+        { "file": "01-xinghe-project.md", "clause": "第3条", "why": "同项目城市信息，但未涉及环境准入" }
+      ],
+      "notes": "2 跳：张伟→蓝湖项目→蓝湖市/环保审批；gold chunk 不含“张伟”"
+    },
+    {
+      "id": "graph_zhangwei_project_approval",
+      "type": "graph_multihop",
+      "query": "张伟参与的项目需要办理哪项审批？",
+      "expect": "hit",
+      "gold": [{ "file": "01-xinghe-project.md", "clause": "第4条" }],
+      "near_miss": [
+        { "file": "02-lanhu-environment.md", "clause": "第6条", "why": "审批结果，不是要求本身" }
+      ],
+      "notes": "1 跳：张伟→蓝湖项目→环保审批"
+    },
+    {
+      "id": "graph_wangfang_city",
+      "type": "graph_multihop",
+      "query": "王芳负责的项目在哪个城市试点？",
+      "expect": "hit",
+      "gold": [{ "file": "01-xinghe-project.md", "clause": "第3条" }],
+      "near_miss": [
+        { "file": "02-lanhu-environment.md", "clause": "第1条", "why": "同样提到城市，但问题问试点地点" }
+      ],
+      "notes": "跨文档：王芳在文档 02，目标地点在文档 01"
+    },
+    {
+      "id": "graph_lanhu_approval_owner",
+      "type": "graph_multihop",
+      "query": "蓝湖项目的环保审批由谁负责？",
+      "expect": "hit",
+      "gold": [{ "file": "02-lanhu-environment.md", "clause": "第3条" }],
+      "near_miss": [
+        { "file": "02-lanhu-environment.md", "clause": "第2条", "why": "提到对接人，但问题是负责人" }
+      ],
+      "notes": "蓝湖项目→王芳"
+    },
+    {
+      "id": "graph_lina_compliance",
+      "type": "graph_multihop",
+      "query": "李娜所在研究院需要满足什么合规要求？",
+      "expect": "hit",
+      "gold": [{ "file": "03-huaguang-compliance.md", "clause": "第2条" }],
+      "near_miss": [
+        { "file": "03-huaguang-compliance.md", "clause": "第3条", "why": "人员职责，不是机构要求" }
+      ],
+      "notes": "李娜→华光研究院→数据合规"
+    },
+    {
+      "id": "graph_zhangwei_li_na",
+      "type": "graph_multihop",
+      "query": "张伟认识的研究院合规负责人是谁？",
+      "expect": "hit",
+      "gold": [{ "file": "03-huaguang-compliance.md", "clause": "第3条" }],
+      "near_miss": [
+        { "file": "03-huaguang-compliance.md", "clause": "第1条", "why": "共同参会，不是负责人信息" }
+      ],
+      "notes": "张伟→李娜→华光研究院/数据合规"
+    },
+    {
+      "id": "graph_xinghe_partner",
+      "type": "graph_multihop",
+      "query": "星河科技与哪家机构开展合作？",
+      "expect": "hit",
+      "gold": [{ "file": "01-xinghe-project.md", "clause": "第5条" }],
+      "near_miss": [
+        { "file": "03-huaguang-compliance.md", "clause": "第1条", "why": "合作研讨会，但未直接回答合作机构" }
+      ],
+      "notes": "星河科技公司→华光研究院（别名匹配）"
+    },
+    {
+      "id": "graph_lanhu_city_requirements",
+      "type": "graph_multihop",
+      "query": "蓝湖市对项目实施提出了什么补充要求？",
+      "expect": "hit",
+      "gold": [{ "file": "02-lanhu-environment.md", "clause": "第2条" }],
+      "near_miss": [
+        { "file": "02-lanhu-environment.md", "clause": "第4条", "why": "环境准入条件，不是补充材料要求" }
+      ],
+      "notes": "蓝湖市→环保审批"
+    },
+    {
+      "id": "graph_huaguang_owner",
+      "type": "graph_multihop",
+      "query": "华光研究院的合规负责人是谁？",
+      "expect": "hit",
+      "gold": [{ "file": "03-huaguang-compliance.md", "clause": "第3条" }],
+      "near_miss": [
+        { "file": "03-huaguang-compliance.md", "clause": "第4条", "why": "培训安排，不是负责人" }
+      ],
+      "notes": "华光研究院→李娜"
+    },
+    {
+      "id": "graph_wangfang_project",
+      "type": "graph_multihop",
+      "query": "王芳与哪个项目相关？",
+      "expect": "hit",
+      "gold": [{ "file": "02-lanhu-environment.md", "clause": "第3条" }],
+      "near_miss": [
+        { "file": "02-lanhu-environment.md", "clause": "第4条", "why": "提到王芳职责，但未点名项目" }
+      ],
+      "notes": "王芳→蓝湖项目"
+    },
+    {
+      "id": "graph_lanhu_city_location",
+      "type": "graph_multihop",
+      "query": "蓝湖项目落地城市在哪里？",
+      "expect": "hit",
+      "gold": [{ "file": "01-xinghe-project.md", "clause": "第3条" }],
+      "near_miss": [
+        { "file": "04-xinghe-logistics.md", "clause": "第2条", "why": "蓝湖镇是干扰项，不是项目落地城市" }
+      ],
+      "notes": "同名/近名干扰：蓝湖市 vs 蓝湖镇"
+    },
+    {
+      "id": "graph_xinghe_project_owner",
+      "type": "graph_multihop",
+      "query": "星河科技负责蓝湖项目的人员是谁？",
+      "expect": "hit",
+      "gold": [{ "file": "01-xinghe-project.md", "clause": "第1条" }],
+      "near_miss": [
+        { "file": "03-huaguang-compliance.md", "clause": "第1条", "why": "张伟出现在另一文档，但不是项目任命条款" }
+      ],
+      "notes": "星河科技公司→张伟（别名）"
+    },
+    {
+      "id": "graph_logistics_owner",
+      "type": "graph_multihop",
+      "query": "蓝湖镇的物流园由谁负责？",
+      "expect": "hit",
+      "gold": [{ "file": "04-xinghe-logistics.md", "clause": "第1条" }],
+      "near_miss": [
+        { "file": "04-xinghe-logistics.md", "clause": "第3条", "why": "运营职责，不是园区任命" }
+      ],
+      "notes": "同名前缀干扰：张伟明 vs 张伟；蓝湖镇 vs 蓝湖市"
+    },
+    {
+      "id": "graph_logistics_location",
+      "type": "graph_multihop",
+      "query": "张伟明负责的园区在哪里？",
+      "expect": "hit",
+      "gold": [{ "file": "04-xinghe-logistics.md", "clause": "第2条" }],
+      "near_miss": [
+        { "file": "04-xinghe-logistics.md", "clause": "第3条", "why": "运营管理，不含地点" }
+      ],
+      "notes": "张伟明→物流园→蓝湖镇"
+    },
+    {
+      "id": "graph_empty_unknown_entity",
+      "type": "graph_multihop",
+      "query": "火星基地的年度预算由谁审批？",
+      "expect": "empty",
+      "gold": [],
+      "near_miss": [],
+      "notes": "负例：图谱中无相关实体，检索应为空"
+    },
+    {
+      "id": "graph_empty_unrelated_topic",
+      "type": "graph_multihop",
+      "query": "量子计算机的制冷系统采用什么工质？",
+      "expect": "empty",
+      "gold": [],
+      "near_miss": [],
+      "notes": "负例：语料无关主题"
+    }
+  ]
+}

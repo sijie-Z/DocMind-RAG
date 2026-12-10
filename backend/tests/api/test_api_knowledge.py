@@ -783,52 +783,54 @@ class TestKnowledgeGraphNodeAttribution:
     变异点：还原单遍循环 → 本用例红（数据层 type 变成 UNKNOWN）。
     """
 
-    def test_entity_type_survives_relation_target_prebinding(self, client: TestClient):
+    def test_graph_endpoint_returns_service_snapshot_with_types(self, client: TestClient):
+        """API 只做投影：真实实体 type/description 由 DB 快照提供，不得被占位吞掉。"""
         from app.main import app
         from app.services.auth_service import auth_service
         from app.services.graph_rag_service import graph_rag_service
 
         org = 5
-        graph = graph_rag_service._graph_for(org)
-        graph.clear()
-        hub_key = graph_rag_service._normalize_entity("Hub")
-        layer_key = graph_rag_service._normalize_entity("数据层")
-        graph[hub_key].update(
-            {
-                "entity_name": "Hub",
-                "entity_type": "PRODUCT",
-                "description": "中枢实体",
-                "occurrences": 1,
-            }
-        )
-        graph[hub_key]["relationships"].append({"target": layer_key, "relation": "PART_OF"})
-        graph[layer_key].update(
-            {
-                "entity_name": "数据层",
-                "entity_type": "CONCEPT",
-                "description": "存储层描述",
-                "occurrences": 1,
-            }
-        )
-
         mock_user = _make_mock_user(is_superuser=True)
         mock_user.organization_id = org
 
         async def _override_user():
             return mock_user
 
+        async def _blocked(_db, organization_id, viewer_user_id):
+            assert organization_id == org
+            return []
+
+        async def _snapshot(org_id, **kwargs):
+            assert org_id == org
+            return {
+                "nodes": [
+                    {"id": "Hub", "type": "PRODUCT", "description": "中枢实体", "occurrences": 1},
+                    {
+                        "id": "数据层",
+                        "type": "CONCEPT",
+                        "description": "存储层描述",
+                        "occurrences": 1,
+                    },
+                ],
+                "edges": [{"source": "Hub", "target": "数据层", "relation": "PART_OF"}],
+                "analytics": {"total_entities": 2},
+            }
+
         app.dependency_overrides[get_current_user] = _override_user
         app.dependency_overrides[auth_service.get_current_user] = _override_user
 
         try:
-            r = client.get(
-                "/api/v1/knowledge/graph",
-                headers={"Authorization": "Bearer test_token"},
-            )
+            with (
+                patch("app.services.document_acl.get_blocked_document_ids", _blocked),
+                patch.object(graph_rag_service, "get_graph_snapshot", _snapshot),
+            ):
+                r = client.get(
+                    "/api/v1/knowledge/graph",
+                    headers={"Authorization": "Bearer test_token"},
+                )
         finally:
             app.dependency_overrides.pop(get_current_user, None)
             app.dependency_overrides.pop(auth_service.get_current_user, None)
-            graph.clear()
 
         assert r.status_code == 200, r.text
         body = r.json()

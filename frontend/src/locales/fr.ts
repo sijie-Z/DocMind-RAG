@@ -828,7 +828,20 @@ export default {
       loadFailed: 'Échec du chargement du graphe, veuillez réessayer plus tard',
       zoomIn: 'Zoom avant',
       zoomOut: 'Zoom arrière',
-      fitView: 'Réinitialiser la vue'
+      fitView: 'Réinitialiser la vue',
+      path: {
+        title: 'Chemin de récupération et preuves',
+        subtitle: 'Entités de la requête reliées par 1–2 sauts à des preuves de chunks réelles (ACL documentaire appliquée)',
+        enabled: 'Récupération graphique activée',
+        disabled: 'Récupération graphique désactivée (explication seule)',
+        queryEntities: 'Entités de la requête',
+        noEntities: 'Aucune entité du graphe correspondante',
+        hops: 'Sauts',
+        visited: 'Entités visitées',
+        evidence: 'Preuves',
+        noEvidence: 'Aucun chunk de preuve trouvé',
+        truncated: 'Résultats tronqués'
+      }
     },
     uploadFirst: 'Télécharger votre premier fichier',
     empty: 'Aucun document',

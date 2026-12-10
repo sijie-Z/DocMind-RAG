@@ -541,6 +541,9 @@ async def get_graph_rag_stats(
             "success": True,
             "data": {
                 "total_entities": analytics["total_entities"],
+                "total_relations": analytics.get("total_relations", 0),
+                "total_mentions": analytics.get("total_mentions", 0),
+                "last_build_at": analytics.get("last_build_at"),
                 "type_distribution": analytics["type_distribution"],
                 "entity_types": analytics["entity_types"],
                 "entity_type_labels_cn": {k: v for k, v in analytics["entity_types"].items()},
@@ -1177,7 +1180,8 @@ async def get_knowledge_graph(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取知识图谱数据，用于前端可视化。"""
+    """获取知识图谱数据（DB 真源），query 时附检索路径/证据解释。"""
+    from app.services.document_acl import get_blocked_document_ids
     from app.services.graph_rag_service import graph_rag_service
 
     # S3 安全加固：无组织用户直接 403，不再兜底到 1 号组织
@@ -1188,87 +1192,27 @@ async def get_knowledge_graph(
         if not current_user.is_superuser and organization_id != effective_org:
             organization_id = effective_org
 
-        await graph_rag_service.load(effective_org)
-        graph = graph_rag_service._graph_for(effective_org)
-        if query:
-            # Search for specific entities
-            results = await graph_rag_service.search_graph(query, effective_org, max_hops=2)
-        else:
-            # Return all entities (up to max_nodes)
-            results = []
-            for key, node in list(graph.items())[:max_nodes]:
-                results.append(
-                    {
-                        "entity": node.get("entity_name", key),
-                        "type": node.get("entity_type", "UNKNOWN"),
-                        "description": node.get("description", ""),
-                        "occurrences": node.get("occurrences", 0),
-                        "relationships": node.get("relationships", [])[:10],
-                    }
-                )
-
-        # Build graph data for visualization
-        # 两遍处理（写链打通后数据一有就现形的漂移修复）：真实实体（带
-        # type/description）必须先于关系目标占位——旧单遍循环里，先被处理的实体
-        # 会把它的关系目标以 UNKNOWN 预插进 nodes，等循环走到目标自己的实体条目
-        # 时又因按名去重被跳过，真实类型/描述永久丢失。
-        nodes = []
-        edges = []
-        node_ids = set()
-
-        for ent in results:
-            entity_name = ent.get("entity", "")
-            if not entity_name or entity_name in node_ids:
-                continue
-            node_ids.add(entity_name)
-            nodes.append(
-                {
-                    "id": entity_name,
-                    "type": ent.get("type", "UNKNOWN"),
-                    "description": ent.get("description", ""),
-                    "occurrences": ent.get("occurrences", 1),
-                }
-            )
-
-        for ent in results:
-            entity_name = ent.get("entity", "")
-            if not entity_name:
-                continue
-            for rel in ent.get("relationships", []):
-                target_key = rel.get("target", "")
-                # Find target entity name
-                target_name = None
-                for k, v in graph.items():
-                    if k == target_key:
-                        target_name = v.get("entity_name", target_key)
-                        break
-                if target_name and target_name not in node_ids:
-                    # 仅真实实体之外的目标才落 UNKNOWN 补位
-                    node_ids.add(target_name)
-                    nodes.append(
-                        {
-                            "id": target_name,
-                            "type": "UNKNOWN",
-                            "description": "",
-                            "occurrences": 1,
-                        }
-                    )
-                if target_name:
-                    edges.append(
-                        {
-                            "source": entity_name,
-                            "target": target_name,
-                            "relation": rel.get("relation", "RELATED_TO"),
-                        }
-                    )
-
-        analytics = await graph_rag_service.get_analytics(effective_org)
-
-        return {
-            "nodes": nodes[:max_nodes],
-            "edges": edges,
-            "analytics": analytics,
+        # viewer ACL 在节点/边/证据任何展示之前应用（批次五十四）。
+        blocked_ids = await get_blocked_document_ids(db, effective_org, current_user.id)
+        snapshot = await graph_rag_service.get_graph_snapshot(
+            effective_org,
+            query=query,
+            max_nodes=max_nodes,
+            blocked_document_ids=blocked_ids,
+        )
+        payload = {
+            "nodes": snapshot["nodes"],
+            "edges": snapshot["edges"],
+            "analytics": snapshot["analytics"],
         }
+        if query:
+            payload["retrieval_path"] = await graph_rag_service.explain_retrieval_path(
+                query,
+                effective_org,
+                blocked_document_ids=blocked_ids,
+                max_hops=2,
+            )
+        return payload
     except Exception as e:
         # issue #301（批 C）：图谱加载/分析失败不再回落空图谱 200 ——
         # 「页面空白」此前与「知识库确实没有实体」不可区分（假空图谱）。

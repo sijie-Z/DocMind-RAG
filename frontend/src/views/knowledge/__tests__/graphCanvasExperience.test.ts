@@ -113,8 +113,8 @@ const API_DATA = {
   analytics: {},
 }
 
-async function mountGraph(opts: { dark?: boolean } = {}) {
-  mockedGetGraph.mockResolvedValue(API_DATA as never)
+async function mountGraph(opts: { dark?: boolean; data?: unknown } = {}) {
+  mockedGetGraph.mockResolvedValue((opts.data ?? API_DATA) as never)
   const Host = defineComponent({
     render: () =>
       opts.dark
@@ -250,6 +250,50 @@ describe('E13 · 标签防叠（缩放阈值隐藏）', () => {
     // 旧实现恒绘标签 → 此断言先红
     expect(texts).not.toContain('node-a')
     expect(texts).not.toContain('rel')
+  })
+})
+
+describe('E13 · 检索路径/证据面板', () => {
+  const PATH_DATA = {
+    ...API_DATA,
+    retrieval_path: {
+      enabled: true,
+      query_entities: ['张伟', '蓝湖项目'],
+      seeds: [{ entity_id: 1, name: '张伟', type: 'PERSON', mentions: 1 }],
+      max_hops: 2,
+      visited_entities: 3,
+      evidence: [
+        {
+          entity: '蓝湖市',
+          chunk_id: 'c2',
+          document_id: 'd2',
+          filename: '02-lanhu-environment.md',
+          chunk_index: 1,
+          quote: '蓝湖项目在蓝湖市开展试点，环保审批由王芳牵头办理。',
+          confidence: 0.9,
+          hops: 2,
+          path: ['张伟', '蓝湖项目', '蓝湖市'],
+          relations: ['PARTICIPATES', 'LOCATED_IN'],
+        },
+      ],
+      truncated: false,
+    },
+  }
+
+  it('渲染查询实体/跳数/证据 chunk 与来源文档（只读）', async () => {
+    const wrapper = await mountGraph({ data: PATH_DATA })
+    const panel = wrapper.get('[data-testid="graph-retrieval-path"]')
+    expect(panel.text()).toContain('检索路径与证据')
+    expect(panel.text()).toContain('张伟')
+    expect(panel.text()).toContain('蓝湖市')
+    expect(panel.text()).toContain('02-lanhu-environment.md')
+    expect(panel.text()).toContain('#1')
+    expect(panel.text()).toContain('张伟 → 蓝湖项目 → 蓝湖市')
+  })
+
+  it('无 retrieval_path 时不渲染面板', async () => {
+    const wrapper = await mountGraph()
+    expect(wrapper.find('[data-testid="graph-retrieval-path"]').exists()).toBe(false)
   })
 })
 

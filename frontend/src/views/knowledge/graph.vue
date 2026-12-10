@@ -167,6 +167,60 @@
           </div>
         </div>
       </div>
+
+      <!-- 检索路径/证据面板（批次五十四）：只读；ACL 已在后端取 chunk 前过滤 -->
+      <div
+        v-if="retrievalPath"
+        class="w-80 border-l border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4 overflow-y-auto"
+        data-testid="graph-retrieval-path"
+      >
+        <div class="flex items-center justify-between mb-3">
+          <h3 class="font-semibold text-gray-900 dark:text-white text-sm">{{ t('knowledge.graph.path.title') }}</h3>
+          <n-tag size="small" :bordered="false" :type="retrievalPath.enabled ? 'success' : 'default'">
+            {{ retrievalPath.enabled ? t('knowledge.graph.path.enabled') : t('knowledge.graph.path.disabled') }}
+          </n-tag>
+        </div>
+        <p class="text-xs text-gray-500 dark:text-gray-400 mb-3">{{ t('knowledge.graph.path.subtitle') }}</p>
+        <div class="mb-3">
+          <div class="text-xs text-gray-500 dark:text-gray-400 mb-1">{{ t('knowledge.graph.path.queryEntities') }}</div>
+          <div class="flex flex-wrap gap-1">
+            <n-tag v-for="name in retrievalPath.query_entities" :key="name" size="small" :bordered="false">{{ name }}</n-tag>
+            <span v-if="retrievalPath.query_entities.length === 0" class="text-xs text-gray-400">
+              {{ t('knowledge.graph.path.noEntities') }}
+            </span>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 gap-2 mb-3 text-xs text-gray-600 dark:text-gray-300">
+          <div><span class="text-gray-500">{{ t('knowledge.graph.path.hops') }}:</span> {{ retrievalPath.max_hops }}</div>
+          <div><span class="text-gray-500">{{ t('knowledge.graph.path.visited') }}:</span> {{ retrievalPath.visited_entities }}</div>
+        </div>
+        <div class="text-xs text-gray-500 dark:text-gray-400 mb-2">{{ t('knowledge.graph.path.evidence') }}</div>
+        <div class="space-y-2">
+          <div
+            v-for="item in retrievalPath.evidence"
+            :key="item.chunk_id + item.entity"
+            class="rounded-lg border border-gray-200 dark:border-gray-700 p-2"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-medium text-gray-800 dark:text-gray-200 truncate">{{ item.filename }}</span>
+              <span class="text-[11px] text-gray-400 shrink-0">
+                #{{ item.chunk_index }} · {{ Math.round(item.confidence * 100) }}%
+              </span>
+            </div>
+            <div class="text-[11px] text-gray-500 dark:text-gray-400 mt-1">
+              {{ item.path.join(' → ') }}
+              <span v-if="item.relations.length">({{ item.relations.join(' / ') }})</span>
+            </div>
+            <div class="text-xs text-gray-700 dark:text-gray-300 mt-1">{{ item.quote }}</div>
+          </div>
+          <div v-if="retrievalPath.evidence.length === 0" class="text-xs text-gray-400">
+            {{ t('knowledge.graph.path.noEvidence') }}
+          </div>
+        </div>
+        <div v-if="retrievalPath.truncated" class="text-[11px] text-gray-400 mt-2">
+          {{ t('knowledge.graph.path.truncated') }}
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -176,7 +230,7 @@ import { ref, onMounted, onUnmounted, computed, watch, nextTick } from 'vue'
 import { NInput, NButton, NIcon, NTag, useThemeVars } from 'naive-ui'
 import { AddOutline, RemoveOutline, ExpandOutline, GitNetworkOutline, SearchOutline, RefreshOutline, CloseOutline, WarningOutline } from '@vicons/ionicons5'
 import { useI18n } from 'vue-i18n'
-import { getKnowledgeGraph, type GraphNode, type GraphEdge, type GraphData } from '@/api/knowledge'
+import { getKnowledgeGraph, type GraphNode, type GraphEdge, type GraphData, type GraphRetrievalPath } from '@/api/knowledge'
 import { apiUnwrap } from '@/utils/apiUnwrap'
 import PageBreadcrumb from '@/components/common/PageBreadcrumb.vue'
 
@@ -192,6 +246,7 @@ const loadFailed = ref(false)
 const graphNodes = ref<(GraphNode & { x: number; y: number; vx: number; vy: number })[]>([])
 const graphEdges = ref<GraphEdge[]>([])
 const selectedNode = ref<(GraphNode & { x: number; y: number }) | null>(null)
+const retrievalPath = ref<GraphRetrievalPath | null>(null)
 
 const typeColors: Record<string, string> = {
   PERSON: '#F59E0B',
@@ -305,7 +360,7 @@ const fetchGraph = async () => {
   loadFailed.value = false
   try {
     const res = await getKnowledgeGraph(searchQuery.value || undefined, 80)
-    // 该端点为裸结构（{nodes, edges, analytics}）：apiUnwrap 原样透传
+    // 该端点为裸结构（{nodes, edges, analytics, retrieval_path?}）：apiUnwrap 原样透传
     const data = apiUnwrap<GraphData>(res)
     if (data) {
       graphNodes.value = (data.nodes || []).map((n: GraphNode) => ({
@@ -316,9 +371,11 @@ const fetchGraph = async () => {
         vy: 0,
       }))
       graphEdges.value = data.edges || []
+      retrievalPath.value = data.retrieval_path || null
     } else {
       graphNodes.value = []
       graphEdges.value = []
+      retrievalPath.value = null
     }
     // 数据加载后自动适配视图，首屏完整框住节点
     fitView()

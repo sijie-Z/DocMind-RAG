@@ -827,7 +827,20 @@ export default {
       loadFailed: 'グラフデータの読み込みに失敗しました。しばらくしてから再試行してください',
       zoomIn: '拡大',
       zoomOut: '縮小',
-      fitView: '表示をリセット'
+      fitView: '表示をリセット',
+      path: {
+        title: '検索パスと証拠',
+        subtitle: 'クエリ実体を 1〜2 ホップで実際の chunk 証拠に接続（ドキュメント権限でフィルタ済み）',
+        enabled: 'グラフ検索は有効',
+        disabled: 'グラフ検索は無効（説明のみ）',
+        queryEntities: 'クエリ実体',
+        noEntities: '一致するグラフ実体がありません',
+        hops: 'ホップ数',
+        visited: '訪問実体',
+        evidence: '証拠',
+        noEvidence: '証拠 chunk が見つかりません',
+        truncated: '結果は切り詰められました'
+      }
     },
     uploadFirst: '最初のファイルをアップロード',
     empty: 'ドキュメントがありません',

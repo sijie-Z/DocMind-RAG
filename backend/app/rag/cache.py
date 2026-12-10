@@ -548,6 +548,10 @@ class RetrievalCache:
             "viewer": viewer_seg,
             "acl_generation": int(acl_generation) if acl_generation is not None else None,
         }
+        # 批次五十四：图谱臂开启时结果集合不同，缓存必须分域；关闭时键与历史
+        # 逐字节一致（不因新增字段让全部旧缓存失效）。
+        if getattr(settings, "GRAPH_RAG_ENABLED", False):
+            payload["graph_rag"] = True
         digest = _opaque_token(
             json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
             40,

@@ -388,7 +388,7 @@ DocMind 的 Agent 不是「LLM 自由循环」，而是一个有明确阶段的�
 - 聊天严格模式收到检索失败时发 SSE `error` 事件；非严格模式注入「检索不可用」提示，让模型诚实回答而不是编造。
 - **Rerank 是 fail-open 的**：本地模型不可用、API 失败、LLM 重排失败都会降级为「保持融合后的原顺序」，不会让整次检索失败；降级结果不会被写入缓存（`backend/app/rag/reranker.py`、`pipeline.py`）。
 - **关键词臂失败会中止该次混合检索尝试**（向量臂成功也不够），流水线会按子查询重试（`RAG_RETRIEVAL_MAX_RETRIES` 默认 2，即最多 3 次）。
-- **GraphRAG 不在 RAG 检索链路里**：图谱抽取在索引成功后非阻塞执行，失败只告警；检索仍由 HybridRetriever 完成（`README.md`、`backend/app/worker/doc_processor.py`）。图谱可在知识库页面查看，或通过 `/api/v1/knowledge/graph*` 查询。
+- **GraphRAG 是可选第三路检索臂**（`GRAPH_RAG_ENABLED` 默认关闭）：索引成功后按 chunk 批量抽取并写入 MySQL 真源（实体/mention/关系均带可回读的 quote 证据）；检索时查询实体链接 → 1–2 跳 BFS → 真实 chunk 经 viewer/org ACL 过滤后进入 RRF。图谱臂失败/超时降级为空，不影响关键词/向量臂。图谱可在知识库页面查看（含检索路径/证据面板），或通过 `/api/v1/knowledge/graph*` 查询。
 
 ### 3.3 组织与多租户：组织是租户根，知识库是组织内实体
 
@@ -507,7 +507,7 @@ python scripts/reconcile_knowledge_index.py --reindex --limit 10
 
 **单篇重建**：`POST /api/v1/knowledge/rebuild/{document_id}`（会先删该文档的 ES chunk，再走 Kafka / 进程内处理）。
 
-**图谱**：索引成功后会非阻塞地抽取知识图谱，按组织存 Redis（30 天 TTL）。它不参与检索排序，失败也不会把文档标成 FAILED。历史文档可用 `backend/scripts/backfill_graph.py` 回填；图谱页按 `max_nodes`（后端 5–200，默认 50）截断展示。
+**图谱**：索引成功后会非阻塞地抽取知识图谱，按组织写入 MySQL 真源（`graph_entities` / `graph_entity_mentions` / `graph_relations`；Redis 仅作读缓存并保留 30 天 TTL 兼容）。`GRAPH_RAG_ENABLED=true` 时图谱候选作为第三路 RRF 臂参与检索（默认关闭）；证据不能回真实 chunk、viewer 无权或图谱臂失败/超时都不会影响关键词/向量臂，也不会把文档标成 FAILED。历史文档可用 `backend/scripts/backfill_graph.py` 回填；图谱页按 `max_nodes`（后端 5–200，默认 50）截断展示，并在查询时给出实体/跳数/证据 chunk 的解释面板。
 
 ### 4.2 检索评测用例：从 bad case 直接保存
 
