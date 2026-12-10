@@ -234,6 +234,12 @@ class ExecutionContext:
     # 成本归因：按模型累计输入/输出拆分，由 usage 单一入口写入。
     # 不进 to_dict()/checkpoint 契约；resume 只记本次 run 的增量用量。
     usage_by_model: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # 批次五十九：LLM provider/model/failover 归因（run 级聚合）。
+    # 由 usage.record_llm_usage 在每次成功调用后写入；与 usage_by_model 一样
+    # **不进 to_dict()/checkpoint**（resume 是另一段请求，不继承上一段归因）。
+    # 形状：{"providers": {name: count}, "models": {model: count},
+    #        "failover_calls": int, "calls": int}
+    llm_attribution: dict[str, Any] = field(default_factory=dict)
     start_time: float = field(default_factory=lambda: datetime.now().timestamp())
     duration_ms: float = 0.0
 
@@ -271,6 +277,8 @@ class ExecutionContext:
         prompt_hash: str | None = None,
         tool_calls: int = 0,
         error: str | None = None,
+        llm_provider: str | None = None,
+        llm_failover: bool | None = None,
         **prompt_metadata: str | None,
     ) -> bool:
         """追加一行 LLM 调用级 JSONL（issue #510 第一步）。
@@ -306,6 +314,8 @@ class ExecutionContext:
                 prompt_hash=prompt_hash,
                 tool_calls=tool_calls,
                 error=error,
+                llm_provider=llm_provider,
+                llm_failover=llm_failover,
                 **merged,
             )
             return append_llm_call_record(record)
@@ -321,6 +331,25 @@ class ExecutionContext:
         """
         if n and n > 0:
             self.total_tokens += int(n)
+
+    def record_llm_attribution(
+        self, *, provider: str | None, model: str | None, failover: bool
+    ) -> None:
+        """累计一次成功 LLM 调用的 provider/model/failover（批次五十九）。
+
+        只存固定标识（provider 名 / 模型名 / 布尔），不含密钥、URL、提示词或
+        响应正文；run_report 与 JSONL 从这里/同源字段投影，可查询可对账。
+        """
+        bucket = self.llm_attribution
+        provider_name = (provider or "").strip() or "unknown"
+        model_name = (model or "").strip() or "unknown"
+        providers = bucket.setdefault("providers", {})
+        models = bucket.setdefault("models", {})
+        providers[provider_name] = int(providers.get(provider_name, 0)) + 1
+        models[model_name] = int(models.get(model_name, 0)) + 1
+        bucket["calls"] = int(bucket.get("calls", 0)) + 1
+        if failover:
+            bucket["failover_calls"] = int(bucket.get("failover_calls", 0)) + 1
 
     def add_finding(
         self,

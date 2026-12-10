@@ -510,6 +510,10 @@ export default {
     thinkingLabel: '思考プロセス',
     generationStopped: '停止しました',
     stoppedHint: '続けて質問するか、回答を再生成できます',
+    // 批次五十九：ストリーム中断 / 検索の部分劣化
+    generationInterrupted: '回答中断',
+    interruptedHint: '生成された一部は保存されていません。回答を再生成できます',
+    degradedNotice: '検索機能の一部が低下しています。回答が不完全な可能性があります',
     suggestions: {
       summarize: 'ドキュメントの要点を要約',
       summarizeDesc: 'ナレッジベースのドキュメントから重要な結論と出典を抽出します',

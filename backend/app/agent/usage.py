@@ -78,6 +78,8 @@ def _record_jsonl(
     tool_calls: int | None,
     error: str | None,
     prompt_metadata: dict[str, str] | None = None,
+    llm_provider: str | None = None,
+    llm_failover: bool | None = None,
 ) -> None:
     """写一行调用级 JSONL（ctx 缺失/鸭子类型不匹配时静默跳过）。
 
@@ -101,6 +103,8 @@ def _record_jsonl(
             prompt_hash=prompt_hash,
             tool_calls=_tool_call_count(response) if tool_calls is None else tool_calls,
             error=error,
+            llm_provider=llm_provider,
+            llm_failover=llm_failover,
             **(prompt_metadata or {}),
         )
     except Exception as exc:  # noqa: BLE001 — 观测绝不阻断主流程
@@ -117,6 +121,7 @@ def record_llm_usage(
     tool_calls: int | None = None,
     error: str | None = None,
     prompt_metadata: dict[str, str] | None = None,
+    attribution: Any = None,
 ) -> int:
     """提取 response.usage → Prometheus 指标 + ctx.total_tokens + 调用级 JSONL。
 
@@ -133,6 +138,11 @@ def record_llm_usage(
         error: 失败调用的错误文本（成功调用为 None）。
         prompt_metadata: 可选的版本/实验标识字典（键见 PROMPT_METADATA_FIELDS）；
                  不传则由 ctx 的 run 级字段提供，绝不接收提示词正文。
+        attribution: 批次五十九：`create_chat_completion` 成功后读取的
+                 `LLMAttribution`（provider/model/failover）。run 级聚合写入
+                 `ctx.record_llm_attribution`；只有 **failover=True** 时才把
+                 provider/failover 写进本行 JSONL（普通主调用保持旧键集）。
+                 只存标识，不含密钥/URL/响应正文。
 
     返回本次计入的 token 总数（prompt + completion；无 usage 时 0）——
     供 step 级记账（`complete_step(tokens=...)`）使用。
@@ -164,6 +174,28 @@ def record_llm_usage(
         if isinstance(bucket, dict):
             in_tokens, out_tokens = bucket.get(model, (0, 0))
             bucket[model] = (in_tokens + prompt, out_tokens + completion)
+    # 批次五十九：provider/model/failover 归因。只信任调用方在同一上下文
+    # 紧随 create_chat_completion 之后传入的对象（不主动读 contextvar，避免
+    # 直连 SDK 的工具调用读到上一条调用的陈旧归因）。
+    llm_provider: str | None = None
+    llm_failover: bool | None = None
+    if attribution is not None:
+        attr_provider = getattr(attribution, "provider", None)
+        attr_model = getattr(attribution, "model", None)
+        attr_failover = bool(getattr(attribution, "failover", False))
+        record_attr = getattr(ctx, "record_llm_attribution", None) if ctx is not None else None
+        if callable(record_attr):
+            try:
+                record_attr(
+                    provider=attr_provider,
+                    model=attr_model or model,
+                    failover=attr_failover,
+                )
+            except Exception as exc:  # noqa: BLE001 — 归因绝不阻断主流程
+                logger.debug("LLM attribution record skipped: %s", exc)
+        if attr_failover:
+            llm_provider = attr_provider if isinstance(attr_provider, str) else None
+            llm_failover = True
     _record_jsonl(
         ctx,
         response=response,
@@ -176,6 +208,8 @@ def record_llm_usage(
         tool_calls=tool_calls,
         error=error,
         prompt_metadata=prompt_metadata,
+        llm_provider=llm_provider,
+        llm_failover=llm_failover,
     )
     return total
 

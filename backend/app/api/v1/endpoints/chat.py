@@ -4,6 +4,7 @@ import logging
 import os
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -91,6 +92,41 @@ from app.services.share_link_service import new_share_token, share_token_digest
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+# ── 批次五十九：RAGEvent → SSE/WS 载荷投影（单一入口，可单测）──────────────
+# 降级/引用校验/流中断都必须以**结构化字段**下发；只要 content 或 debug_data
+# 的原始错误正文混进帧里，就会出现「结构化面说降级、人读面泄露异常」的分裂。
+# 纯函数、无 IO；WS 在此之上加 "type" 键。
+def rag_warning_sse_payload(event: RAGEvent) -> dict[str, Any]:
+    """warning 帧投影：固定 content + 可选结构化 degradation/citation 字段。"""
+    payload: dict[str, Any] = {
+        "content": event.content,
+        "conversationId": event.conversation_id,
+    }
+    debug_data = event.debug_data if isinstance(event.debug_data, dict) else {}
+    degradation = debug_data.get("degradation")
+    if isinstance(degradation, dict) and degradation:
+        payload["degradation"] = degradation
+    citation_validation = debug_data.get("citation_validation")
+    if isinstance(citation_validation, str) and citation_validation:
+        payload["citationValidation"] = citation_validation
+    if debug_data.get("best_effort"):
+        payload["bestEffort"] = True
+    return payload
+
+
+def rag_error_sse_payload(event: RAGEvent) -> dict[str, Any]:
+    """error 帧投影：白名单 content + 机器码 + 中断已产出字符数（无原始异常）。"""
+    payload: dict[str, Any] = {"content": public_rag_error_content(event.content)}
+    debug_data = event.debug_data if isinstance(event.debug_data, dict) else {}
+    error_code = debug_data.get("error_code")
+    if isinstance(error_code, str) and error_code:
+        payload["code"] = error_code
+    partial_chars = debug_data.get("partial_chars")
+    if isinstance(partial_chars, int) and not isinstance(partial_chars, bool):
+        payload["partial_chars"] = max(0, partial_chars)
+    return payload
 
 
 def _guard_enabled_from_env(value: str | None) -> bool:
@@ -1179,13 +1215,10 @@ async def websocket_endpoint(
                                 )
                             elif event.type == "warning":
                                 # 回答已生成但落库失败：如实告知，不把未保存说成已保存。
+                                # 批次五十九：结构化降级/引用字段由统一投影给出。
                                 await manager.send_personal_message(
                                     json.dumps(
-                                        {
-                                            "type": "warning",
-                                            "content": event.content,
-                                            "conversationId": event.conversation_id,
-                                        },
+                                        {"type": "warning", **rag_warning_sse_payload(event)},
                                         ensure_ascii=False,
                                     ),
                                     websocket,
@@ -1194,16 +1227,17 @@ async def websocket_endpoint(
                                 # issue #268：RAG 链路的显式拒绝（如无组织）经此事件
                                 # 转发。此前无此 case，错误事件会被静默丢弃、客户端
                                 # 只等到一个无回应的空转。
-                                # W0-5：RAG error 内容同样过白名单（与 SSE 同口径）。
-                                error_payload = {
-                                    "type": "error",
-                                    "content": public_rag_error_content(event.content),
-                                    "conversationId": event.conversation_id,
-                                }
-                                if event.debug_data and event.debug_data.get("error_code"):
-                                    error_payload["code"] = event.debug_data["error_code"]
+                                # W0-5：RAG error 内容同样过白名单（与 SSE 同口径）；
+                                # 批次五十九：机器码/中断字符数由统一投影附加。
                                 await manager.send_personal_message(
-                                    json.dumps(error_payload, ensure_ascii=False),
+                                    json.dumps(
+                                        {
+                                            "type": "error",
+                                            "conversationId": event.conversation_id,
+                                            **rag_error_sse_payload(event),
+                                        },
+                                        ensure_ascii=False,
+                                    ),
                                     websocket,
                                 )
                         except TimeoutError:
@@ -1230,25 +1264,22 @@ async def websocket_endpoint(
                                             json.dumps(
                                                 {
                                                     "type": "warning",
-                                                    "content": event.content,
-                                                    "conversationId": event.conversation_id,
+                                                    **rag_warning_sse_payload(event),
                                                 },
                                                 ensure_ascii=False,
                                             ),
                                             websocket,
                                         )
                                     elif event.type == "error":
-                                        drain_error_payload = {
-                                            "type": "error",
-                                            "content": public_rag_error_content(event.content),
-                                            "conversationId": event.conversation_id,
-                                        }
-                                        if event.debug_data and event.debug_data.get("error_code"):
-                                            drain_error_payload["code"] = event.debug_data[
-                                                "error_code"
-                                            ]
                                         await manager.send_personal_message(
-                                            json.dumps(drain_error_payload),
+                                            json.dumps(
+                                                {
+                                                    "type": "error",
+                                                    "conversationId": event.conversation_id,
+                                                    **rag_error_sse_payload(event),
+                                                },
+                                                ensure_ascii=False,
+                                            ),
                                             websocket,
                                         )
                                 break
@@ -1989,21 +2020,14 @@ async def chat_stream_endpoint(
                             )
                         elif event.type == "warning":
                             # 回答已生成但落库失败：如实告知，不静默。
-                            yield await emitter.emit(
-                                "warning",
-                                {
-                                    "content": event.content,
-                                    "conversationId": event.conversation_id,
-                                },
-                            )
+                            # 批次五十九：结构化降级/引用字段由统一投影给出。
+                            yield await emitter.emit("warning", rag_warning_sse_payload(event))
                         elif event.type == "error":
                             # issue #268：RAG 链路的显式拒绝（如无组织）经此事件
                             # 转发（与 WS 路径同一语义）。此前无此 case，错误会被
-                            # 静默丢弃。W0-5：内容过 RAG 白名单（白名单外通用文案）。
-                            error_data = {"content": public_rag_error_content(event.content)}
-                            if event.debug_data and event.debug_data.get("error_code"):
-                                error_data["code"] = event.debug_data["error_code"]
-                            yield await emitter.emit("error", error_data)
+                            # 静默丢弃。W0-5：内容过 RAG 白名单（白名单外通用文案）；
+                            # 批次五十九：机器码/中断字符数由统一投影附加。
+                            yield await emitter.emit("error", rag_error_sse_payload(event))
                     except TimeoutError:
                         if pipeline_task.done():
                             # Drain remaining events
@@ -2022,19 +2046,10 @@ async def chat_stream_endpoint(
                                     )
                                 elif event.type == "warning":
                                     yield await emitter.emit(
-                                        "warning",
-                                        {
-                                            "content": event.content,
-                                            "conversationId": event.conversation_id,
-                                        },
+                                        "warning", rag_warning_sse_payload(event)
                                     )
                                 elif event.type == "error":
-                                    drain_sse_payload = {
-                                        "content": public_rag_error_content(event.content),
-                                    }
-                                    if event.debug_data and event.debug_data.get("error_code"):
-                                        drain_sse_payload["code"] = event.debug_data["error_code"]
-                                    yield await emitter.emit("error", drain_sse_payload)
+                                    yield await emitter.emit("error", rag_error_sse_payload(event))
                             break
 
                 await pipeline_task

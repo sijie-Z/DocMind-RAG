@@ -619,6 +619,7 @@ class _LeakyRetryExecutor(Executor):
         enable_thinking,
         error_context="",
         ctx=None,
+        **kwargs,
     ):
         yield AgentEvent(
             type="tool_error",

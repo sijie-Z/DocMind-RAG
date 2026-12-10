@@ -1091,7 +1091,8 @@ def test_public_citations_are_hashed_stable_and_deduped():
 
 
 async def test_real_pipeline_raises_upstream_error_when_client_override_given(monkeypatch):
-    """与 finding #1 对应的合同：有 client_override 时上游异常必须抛出而非当正文。"""
+    """与 finding #1 对应的合同：个人模型 client_override 时上游异常必须抛出而非当正文。"""
+    from app.core.llm_failures import mark_user_llm_client
     from app.rag.pipeline import RAGPipeline
 
     async def _boom(*args, **kwargs):
@@ -1099,9 +1100,11 @@ async def test_real_pipeline_raises_upstream_error_when_client_override_given(mo
 
     monkeypatch.setattr("app.rag.pipeline.create_chat_completion", _boom)
     pipeline = RAGPipeline(openai_client=object())
+    user_client = SimpleNamespace()
+    mark_user_llm_client(user_client)
     with pytest.raises(UserLLMRequestError):
         async for _chunk in pipeline.chat_stream(
-            "q", [], client_override=object(), raise_user_errors=True
+            "q", [], client_override=user_client, raise_user_errors=True
         ):
             pass  # pragma: no cover
 
@@ -1317,7 +1320,11 @@ async def test_asgi_disconnect_records_usage_once_with_real_pipeline(env, monkey
 
 
 async def test_real_pipeline_upstream_failure_is_openai_502(env, monkeypatch):
-    """M2：真实 pipeline + 非流式，上游失败必须 502，绝不能 200 正文。"""
+    """M2：真实 pipeline + 非流式，上游失败必须 502，绝不能 200 正文。
+
+    批次五十九：服务端客户端中断走 typed ``COMPLETION_INTERRUPTED``（仍为 502），
+    与个人模型 ``LLM_REQUEST_FAILED`` 区分；原始异常文本不得外泄。
+    """
     import app.rag.pipeline as pipeline_module
     from app.rag.pipeline import RAGPipeline
     from app.services import rag_service as rag_service_module
@@ -1336,7 +1343,7 @@ async def test_real_pipeline_upstream_failure_is_openai_502(env, monkeypatch):
     monkeypatch.setattr(openai_compat_service, "retrieve_context", _retrieve)
 
     response = await _post(env)
-    payload = _assert_openai_error(response, 502, code="LLM_REQUEST_FAILED")
+    payload = _assert_openai_error(response, 502, code="COMPLETION_INTERRUPTED")
     assert "upstream stack" not in json.dumps(payload)
 
 
