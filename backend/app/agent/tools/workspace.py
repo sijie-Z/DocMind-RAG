@@ -134,6 +134,9 @@ def _safe_error(exc: Exception) -> str:
         "required": ["action"],
     },
     tags=["workspace", "file"],
+    # 批次五十九：同一工具含 write/delete/rename 副作用；不能因 list/read 是
+    # 只读就继承默认 read_only/idempotent——失败一律不得自动重试/模型恢复重放。
+    semantic={"type": "mutating", "idempotent": False, "retry_safe": False},
     enabled_predicate=extended_surface_enabled,
     risk_level="medium",
     timeout=60.0,

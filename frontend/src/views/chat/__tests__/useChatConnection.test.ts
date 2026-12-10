@@ -136,6 +136,39 @@ describe('useChatConnection · 批次五十九中断/降级（WS 与 SSE 同构�
     )
   })
 
+  it('warning 先于首个 chunk：降级标记挂起并落到随后创建的助手气泡', async () => {
+    await connect()
+    // 真实 WS 顺序：后端在生成前发 degradation warning，助手气泡由首个 chunk
+    // 才创建（与 SSE 预置占位不同）。warning 到达时 messages 仍为空。
+    wsHandlers.warning({
+      type: 'warning',
+      content: '检索能力部分降级（重排或部分召回路径未生效），回答可能不完整',
+      degradation: {
+        retrieval: {
+          phase: 'retrieval',
+          code: 'retrieval_degraded',
+          status: 'degraded',
+          degraded_arms: ['vector_arm_error'],
+        },
+      },
+    })
+    expect(messages.value).toHaveLength(0)
+
+    wsHandlers.chunk({
+      type: 'chunk',
+      content: '答案正文',
+      messageId: 'm1',
+      conversationId: 1,
+    })
+
+    expect(messages.value).toHaveLength(1)
+    expect(messages.value[0].messageType).toBe('assistant')
+    expect(messages.value[0].degraded).toBe(true)
+    expect(messageSpies.warning).toHaveBeenCalledWith(
+      '检索能力部分降级（重排或部分召回路径未生效），回答可能不完整'
+    )
+  })
+
   it('LLM_STREAM_INTERRUPTED：保留部分正文、interrupted=true、本地化提示', async () => {
     await connect()
     messages.value = [

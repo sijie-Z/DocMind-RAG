@@ -556,7 +556,14 @@ def test_tool_failure_classification_by_tool_risk(local_registry):
 
 @pytest.mark.parametrize(
     "tool_name",
-    ["create_artifact", "delegate_subtask", "mcp_call", "execute_python", "execute_sql"],
+    [
+        "create_artifact",
+        "delegate_subtask",
+        "mcp_call",
+        "execute_python",
+        "execute_sql",
+        "workspace",
+    ],
 )
 def test_side_effecting_tools_are_never_model_recoverable(tool_name):
     """默认 semantic 曾是 read_only/idempotent；副作用工具必须显式声明。"""

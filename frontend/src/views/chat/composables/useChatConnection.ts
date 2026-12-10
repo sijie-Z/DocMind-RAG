@@ -34,12 +34,34 @@ export function useChatConnection(
   const isLoading = ref(false)
   const isRetrieving = ref(false)
 
+  // 批次五十九：WS 的 degradation warning 先于首个 chunk 到达（后端在生成前
+  // 发 warning，而 WS 助手气泡由首个 chunk 创建）。warning 到达时若还没有助手
+  // 气泡，先把标记挂起，等气泡创建时补上——否则「部分能力降级」角标永远丢失。
+  let pendingDegraded = false
+
+  const markOrQueueDegraded = () => {
+    const lastMsg = messages.value[messages.value.length - 1]
+    if (lastMsg && lastMsg.messageType === 'assistant') {
+      lastMsg.degraded = true
+      pendingDegraded = false
+    } else {
+      pendingDegraded = true
+    }
+  }
+
+  const applyPendingDegraded = (msg: ChatMessage | undefined) => {
+    if (!pendingDegraded || !msg) return
+    msg.degraded = true
+    pendingDegraded = false
+  }
+
   const effectiveConnectionStatus = computed(() => {
     if (useSSE.value) return sseStatus.value
     return connectionStatus.value
   })
 
   const connectWebSocket = async () => {
+    pendingDegraded = false
     const generation = getGeneration()
     const ownsGeneration = () => generation === getGeneration()
     if (useSSE.value) return
@@ -114,12 +136,7 @@ export function useChatConnection(
     // 固定文案提示给用户。
     wsService.on('warning', (data: WebSocketMessage) => {
       if (!ownsGeneration()) return
-      if (data.degradation) {
-        const lastMsg = messages.value[messages.value.length - 1]
-        if (lastMsg && lastMsg.messageType === 'assistant') {
-          lastMsg.degraded = true
-        }
-      }
+      if (data.degradation) markOrQueueDegraded()
       message.warning(data.content || t('chat.sseWarning'))
     })
 
@@ -147,8 +164,11 @@ export function useChatConnection(
       const lastMsg = messages.value[messages.value.length - 1]
       if (lastMsg && lastMsg.messageType === 'assistant' && lastMsg.id === data.messageId) {
         lastMsg.content += (data.content || '')
+        applyPendingDegraded(lastMsg)
       } else {
-        messages.value.push({ id: data.messageId, content: data.content || '', messageType: 'assistant', conversationId: data.conversationId || 0, sources: data.sources as KnowledgeSource[] | undefined })
+        const created: ChatMessage = { id: data.messageId, content: data.content || '', messageType: 'assistant', conversationId: data.conversationId || 0, sources: data.sources as KnowledgeSource[] | undefined }
+        applyPendingDegraded(created)
+        messages.value.push(created)
       }
       scrollToBottom()
     })
@@ -160,18 +180,21 @@ export function useChatConnection(
         const lastMsg = messages.value[messages.value.length - 1]
         const isCached = data.is_cached
         if (!lastMsg || lastMsg.id !== data.messageId) {
-          messages.value.push({
+          const created: ChatMessage = {
             id: data.messageId,
             content: data.content,
             messageType: 'assistant',
             conversationId: data.conversationId || chatStore.currentConversation?.id || 0,
             sources: data.sources as KnowledgeSource[] | undefined,
             isCached
-          })
+          }
+          applyPendingDegraded(created)
+          messages.value.push(created)
         } else {
           lastMsg.content = data.content
           if (data.sources) lastMsg.sources = data.sources as KnowledgeSource[]
           if (isCached) lastMsg.isCached = true
+          applyPendingDegraded(lastMsg)
         }
         isLoading.value = false
         scrollToBottom()
