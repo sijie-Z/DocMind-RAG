@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -43,7 +42,6 @@ from app.services.im_gateway.crypto import (
     verify_slack_signature,
 )
 
-_SLACK_MENTION_RE = re.compile(r"<@[^>]+>")
 STORED_EVENT_VERSION = 1
 STORED_EVENT_KEY = "_im_event_version"
 
@@ -382,10 +380,33 @@ def _extract_dingtalk(payload: dict[str, Any], raw_body: bytes) -> ParsedEvent:
 # ── Slack ──────────────────────────────────────────────────────────────
 
 
+def _strip_slack_mentions(text: str) -> str:
+    """去掉 Slack `<@U123>` mention，单次线性扫描（无正则回溯 / ReDoS）。
+
+    每个 ``<@`` 的结束位置只向后查找一次；未闭合的 ``<@`` 直接追加剩余文本
+    并结束，避免 ``<@[^>]+>`` 在多段 ``<@`` 无 ``>`` 时的二次复杂度。
+    """
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if text.startswith("<@", index):
+            end = text.find(">", index + 2)
+            if end == -1:
+                out.append(text[index:])
+                break
+            out.append(" ")
+            index = end + 1
+        else:
+            out.append(text[index])
+            index += 1
+    return "".join(out)
+
+
 def _slack_text(event: dict[str, Any]) -> str:
     text = _clean_text(event.get("text"))
     # app_mention 的文本包含 <@U123>；去掉后再交给 Agent。
-    text = _SLACK_MENTION_RE.sub(" ", text)
+    text = _strip_slack_mentions(text)
     return " ".join(text.split())
 
 
