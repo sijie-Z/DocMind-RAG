@@ -622,6 +622,7 @@ class _FakeRag:
         search_mode=None,
         debug=False,
         viewer_user_id=None,
+        **kwargs,
     ):
         return [], None
 

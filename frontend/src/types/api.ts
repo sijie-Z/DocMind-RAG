@@ -137,6 +137,14 @@ export interface SSEMessage {
   content?: string
   /** 后端错误码（如 USER_LLM_REQUEST_FAILED）；前端按码映射四语文案。 */
   code?: string
+  /** 批次五十九：流中断时服务端已产出的正文字符数（error 帧诊断字段）。 */
+  partial_chars?: number
+  /** 批次五十九：检索/重排部分降级（warning 帧结构化字段，SSE camelCase）。 */
+  degradation?: RetrievalDegradation
+  /** 批次五十九：strict 引用校验结果（ok / missing / invalid）。 */
+  citationValidation?: string
+  /** 批次五十九：strict 无有效引用时明确标记的尽力回答。 */
+  bestEffort?: boolean
   /** 后端结构化错误明细（如配额 429 的 used/quota/reset_at）。 */
   detail?: Record<string, unknown>
   conversationId?: string | number
@@ -178,6 +186,26 @@ export interface RateLimitInfo {
   limit?: number
   remaining?: number
   reset?: number
+}
+
+/** 批次五十九：检索/重排部分降级的结构化机器码（后端 degradation_sink）。 */
+export interface RetrievalDegradation {
+  rerank?: {
+    /** 降级阶段标识（rerank）/机器码（rerank_degraded），批次五十九。 */
+    phase?: string
+    code?: string
+    status?: string
+    path?: string
+    reason?: string
+  }
+  retrieval?: {
+    /** 降级阶段标识（retrieval）/机器码（retrieval_degraded），批次五十九。 */
+    phase?: string
+    code?: string
+    status?: string
+    degraded_arms?: string[]
+    failed_sub_queries?: string[]
+  }
 }
 
 // ── 通知 ────────────────────────────────────────────────

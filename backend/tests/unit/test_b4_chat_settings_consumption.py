@@ -40,6 +40,7 @@ class FakeRag:
         search_mode=None,
         debug=False,
         viewer_user_id=None,
+        **kwargs,
     ):
         self.search_calls.append(
             {

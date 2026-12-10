@@ -40,12 +40,21 @@ from app.agent.registry import (
 )
 from app.agent.retry_policy import compute_backoff, get_policy
 from app.agent.run_context import RunContext
+from app.agent.tool_observation import (
+    RECOVERY_BUDGET_PER_STEP,
+    build_tool_observation,
+    classify_tool_failure,
+    render_tool_observation,
+    tool_allows_model_recovery,
+)
 from app.agent.usage import record_llm_call_error, record_llm_usage
 from app.core.circuit_breaker import CircuitBreaker
 from app.core.config import ai as ai_config
+from app.core.llm_failfast import create_chat_completion, get_last_llm_attribution
 from app.core.llm_failures import (
     USER_LLM_REQUEST_FAILED_MESSAGE,
     UserLLMRequestError,
+    classify_llm_exception,
     is_provider_call_error,
     is_user_llm_client,
 )
@@ -66,6 +75,13 @@ STEP_FAILURE_PLACEHOLDER = "[该步骤因 API 连接问题未能完成，已跳�
 # 文案必须是可执行的下一步。实测：key 失效时全链路 401，但用户只收到
 # 「因 API 连接问题未能完成」——把"配置错了"说成"网络不好"，属于静默误导。
 STEP_AUTH_FAILURE_PLACEHOLDER = "[模型凭据无效：该步骤未能执行，请检查 LLM API Key 配置]"
+
+# 批次五十九：工具失败后的"同轮模型恢复"指令。恢复轮只允许只读/幂等工具
+# （schemas 已在 _execute_step_once 过滤；幻觉名在执行层兜底阻断）。
+RECOVERY_INSTRUCTION = (
+    "以上工具调用失败。你最多有一次恢复机会：只能换参数或改用只读/幂等工具；"
+    "不得重复完全相同的调用。若无法在当前步骤内恢复，请直接给出如实的最小结论。"
+)
 
 _AUTH_ERROR_MARKERS = (
     "401",
@@ -1411,6 +1427,90 @@ class Executor:
         idempotent = metadata.get("idempotent")
         return retry_safe is False or (idempotent is False and retry_safe is not True)
 
+    def _observe_tool_failure(
+        self,
+        *,
+        tool_name: str,
+        tool_call_id: str,
+        arguments: Any,
+        arguments_text: str,
+        error_type: str,
+        detail: Any,
+        recovery_sink: list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        """构造一次工具失败观察；可恢复且未被去重时登记到恢复上下文。
+
+        ``recovery_sink`` 只在首个 attempt 传入（每步恢复预算 = 1 轮）。观察
+        本身始终返回，供合成提示词使用（mutating 失败也带 recoverable=False）。
+        """
+        observation = build_tool_observation(
+            tool_name=tool_name,
+            error_type=error_type,
+            detail=detail,
+            arguments=arguments if arguments is not None else arguments_text,
+        )
+        if recovery_sink is not None and observation.get("recoverable_by_model"):
+            signature = observation.get("signature")
+            duplicate = any(
+                item.get("observation", {}).get("signature") == signature for item in recovery_sink
+            )
+            # 相同 (tool, args, error) 只注入一次；不同失败都保留（有界：
+            # 单轮工具调用数由 max_tool_calls_per_turn 截断）。
+            if not duplicate:
+                recovery_sink.append(
+                    {
+                        "tool_call_id": tool_call_id,
+                        "tool_name": observation.get("tool") or tool_name,
+                        "arguments": arguments,
+                        "arguments_text": arguments_text,
+                        "observation": observation,
+                    }
+                )
+        return observation
+
+    @staticmethod
+    def _build_recovery_messages(observations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """把失败观察构造成合法的 assistant(tool_calls) + tool 消息对。
+
+        OpenAI 兼容协议要求 ``role="tool"`` 必须回应前一条 assistant 的
+        ``tool_calls``；本轮尝试的 call id 当时已生成/登记，这里原样复用，
+        不伪造新的调用记录。
+        """
+        tool_calls: list[dict[str, Any]] = []
+        tool_messages: list[dict[str, Any]] = []
+        for item in observations:
+            call_id = str(item.get("tool_call_id") or "").strip() or uuid.uuid4().hex[:16]
+            arguments_text = item.get("arguments_text")
+            if not isinstance(arguments_text, str) or not arguments_text:
+                try:
+                    arguments_text = json.dumps(
+                        item.get("arguments") or {}, ensure_ascii=False, default=str
+                    )
+                except (TypeError, ValueError):  # pragma: no cover - 工具参数为 JSON 可序列化
+                    arguments_text = "{}"
+            tool_calls.append(
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": str(item.get("tool_name") or ""),
+                        "arguments": arguments_text,
+                    },
+                }
+            )
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": render_tool_observation(item.get("observation") or {}),
+                }
+            )
+        return [
+            {"role": "assistant", "content": "", "tool_calls": tool_calls},
+            *tool_messages,
+            {"role": "user", "content": RECOVERY_INSTRUCTION},
+        ]
+
     async def _execute_step_with_retry(
         self,
         step: PlanStep,
@@ -1440,6 +1540,10 @@ class Executor:
             if step.retry_strategy in ("ask_user", "skip")
             else self.config.max_retries_per_step + 1
         )
+        # 批次五十九：每步恢复预算（工具失败 → 同轮模型观察）——只在第一个
+        # 重试 attempt 注入一次；观察来自首次 attempt 中可恢复的只读工具失败。
+        recovery_observations: list[dict[str, Any]] = []
+        recovery_used = False
 
         for attempt in range(max_attempts):
             # ── Issue #203 ②: token 预算熔断 —— 每次 attempt（含重试）前检查，
@@ -1528,6 +1632,20 @@ class Executor:
             # tool_call 在真实派发点发出：按本 attempt 记录全部已派发工具，
             # 不能用最后一个失败工具的元数据代表整个混合批次。
             dispatched_retry_metadata: list[dict[str, Any]] = []
+            # 恢复注入只发生在预算内的 attempt（当前预算 1 → attempt 1）且
+            # 预算未用尽；收集只在 attempt 0。
+            inject_recovery = (
+                recovery_observations
+                if (
+                    attempt == RECOVERY_BUDGET_PER_STEP
+                    and not recovery_used
+                    and recovery_observations
+                )
+                else None
+            )
+            if inject_recovery is not None:
+                recovery_used = True
+            attempt_recovery_sink: list[dict[str, Any]] | None = [] if attempt == 0 else None
 
             async for event in self._execute_step_once(
                 step=step,
@@ -1538,6 +1656,8 @@ class Executor:
                 enable_thinking=enable_thinking,
                 error_context=last_error if attempt > 0 else "",
                 ctx=ctx,
+                recovery_observations=inject_recovery,
+                recovery_sink=attempt_recovery_sink,
             ):
                 if outcome is not None:
                     outcome.observe(event)
@@ -1549,11 +1669,24 @@ class Executor:
                     had_error = True
                     last_error = event.content
                     # Capture error_type from the ToolResult when available
-                    if getattr(event, "error_type", None):
-                        last_error_type = event.error_type
+                    raw_error_type = getattr(event, "error_type", None)
+                    if raw_error_type:
+                        if getattr(event, "tool_call_id", ""):
+                            # 批次五十九：未知工具错误码按工具风险分类；只读/
+                            # 幂等工具的未知失败允许一次模型恢复，mutating
+                            # 保持原码（retry_policy 默认 fatal）。
+                            last_error_type = classify_tool_failure(
+                                event.tool_name or "", raw_error_type
+                            ).runner_retry_type
+                        else:
+                            # LLM 调用失败（无 tool_call_id）：已是稳定错误码。
+                            last_error_type = raw_error_type
                 elif event.type == "chunk":
                     result_text += event.content
                 yield event
+
+            if attempt_recovery_sink:
+                recovery_observations.extend(attempt_recovery_sink)
 
             if outcome is not None:
                 outcome.finish(
@@ -1758,8 +1891,17 @@ class Executor:
         enable_thinking: bool,
         error_context: str = "",
         ctx=None,
+        recovery_observations: list[dict[str, Any]] | None = None,
+        recovery_sink: list[dict[str, Any]] | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
-        """Execute a single attempt of a plan step."""
+        """Execute a single attempt of a plan step.
+
+        ``recovery_observations``（批次五十九）：上一 attempt 中可恢复的只读
+        工具失败；非空即进入「恢复轮」——只向模型暴露只读/幂等工具，并把失败
+        观察以 assistant(tool_calls)+tool 消息对注入同一轮对话。
+        ``recovery_sink``：本 attempt 收集新的可恢复失败观察（仅首轮传入）。
+        """
+        recovery_mode = bool(recovery_observations)
         step_start = time.perf_counter()
         # 个人模型（用户自带 key/base URL）：失败即本次运行终态——重试无意义，
         # 且不得计入/受制于服务端模型的进程级熔断器。
@@ -1947,8 +2089,21 @@ class Executor:
             elif pre_decision.action == "modify":
                 logger.warning("hook 修改 agent/pre_step 的 messages 形状非法，忽略改写")
 
+        # 批次五十九：恢复轮注入失败观察（assistant tool_calls + tool 消息 +
+        # 恢复指令）。放在 pre_step hook 之后：hook 的 messages 改写是最终载体。
+        if recovery_observations:
+            messages.extend(self._build_recovery_messages(recovery_observations))
+
         # Get tools
         tools = self._get_step_tools(step)
+        if recovery_mode:
+            # 恢复轮只暴露只读/幂等工具；模型幻觉出 mutating 名字时下方执行层
+            # 兜底阻断（不派发，避免重复副作用）。
+            tools = [
+                schema
+                for schema in (tools or [])
+                if tool_allows_model_recovery(schema["function"]["name"])
+            ] or None
 
         try:
             # Trace LLM generation
@@ -1956,7 +2111,7 @@ class Executor:
             if lf:
                 llm_span = lf.generation(
                     name="llm_call",
-                    model=self.config.get_quick_model(),
+                    model=self.config.resolve_agent_model("quick"),
                     messages=messages,
                     input={"tool_count": len(tools) if tools else 0, "step_id": step.id},
                 )
@@ -1990,19 +2145,28 @@ class Executor:
             # retrying here would re-multiply the attempt count.
             step_tokens = 0  # 本步骤 LLM 用量：仅主调，不含工具内部的 LLM 调用（issue #202/#239）
             call_attempted = True
+            # StepRunner 经 asyncio.wait_for 在独立 Task 内执行，Task 内 contextvar
+            # 写入不会回传——归因必须用可变 sink 跨任务承接（批次五十九）。
+            llm_attribution_sink: dict[str, Any] = {}
             call = await StepRunner(
                 timeout=self.config.timeout + self.LLM_HARD_TIMEOUT_MARGIN_SECONDS,
                 max_retries=0,
                 step_id=f"llm:{step.id}",
             ).run(
-                self.client.chat.completions.create,
-                model=self.config.get_quick_model(),
+                # 批次五十九：统一走 failover 入口（保留 StepRunner 的硬超时与
+                # 错误分类；个人模型客户端禁用切换链）。重试仍由外层策略循环
+                # 拥有（max_retries=0），这里不重复放大尝试次数。
+                create_chat_completion,
+                self.client,
+                read_timeout=self.config.timeout,
+                allow_failover=not user_llm,
+                attribution_sink=llm_attribution_sink,
+                model=self.config.resolve_agent_model("quick"),
                 messages=messages,
                 tools=tools if tools else None,
                 tool_choice="auto" if tools else None,
                 temperature=self.config.temperature,
                 max_tokens=self.config.max_tokens,
-                timeout=self.config.timeout,
             )
 
             if not call.success:
@@ -2014,7 +2178,7 @@ class Executor:
                 # issue #510：失败调用写调用级 JSONL（error 字段，tokens=0）。
                 record_llm_call_error(
                     ctx,
-                    model=self.config.get_quick_model(),
+                    model=self.config.resolve_agent_model("quick"),
                     error=call.error or call.error_type,
                     latency_ms=call.latency * 1000,
                     messages=messages,
@@ -2050,6 +2214,7 @@ class Executor:
                 ctx,
                 latency_ms=call.latency * 1000,
                 messages=messages,
+                attribution=llm_attribution_sink.get("attribution") or get_last_llm_attribution(),
             )
             llm_recorded = True
 
@@ -2074,19 +2239,23 @@ class Executor:
             if call_attempted and not llm_recorded:
                 record_llm_call_error(
                     ctx,
-                    model=self.config.get_quick_model(),
+                    model=self.config.resolve_agent_model("quick"),
                     error=e,
                     latency_ms=(time.perf_counter() - step_start) * 1000,
                     messages=messages,
                 )
             if lf and step_span:
                 step_span.end(output=f"llm_error: {e}", level="ERROR")
+            # 批次五十九：StepRunner 之外逃出的异常同样补稳定错误码，绝不把
+            # 5xx/429/不可达等可重试失败压成无 error_type 的 generic fatal。
+            classified = classify_llm_exception(e)
             yield AgentEvent(
                 type="tool_error",
                 tool_name=step.tool_hint or "llm",
                 content=f"LLM 调用失败: {e}",
                 plan_id=plan.id,
                 plan_step_id=step.id,
+                error_type=classified[0] if classified is not None else "unexpected",
             )
             return
 
@@ -2243,11 +2412,21 @@ class Executor:
             if allowed_tool_names is not None and func.name not in allowed_tool_names:
                 logger.warning("拒绝执行不在当前上下文工具集内的工具: %s", func.name)
                 AGENT_TOOL_CALLS.labels(tool=func.name, result="error").inc()
+                not_allowed_detail = f"工具 {func.name} 不在当前上下文允许的工具集内，已拒绝执行"
+                observation = self._observe_tool_failure(
+                    tool_name=func.name,
+                    tool_call_id=tool_call_id,
+                    arguments=None,
+                    arguments_text=func.arguments or "",
+                    error_type="tool_not_allowed",
+                    detail=not_allowed_detail,
+                    recovery_sink=recovery_sink,
+                )
                 yield AgentEvent(
                     type="tool_error",
                     tool_name=func.name,
                     tool_call_id=tool_call_id,
-                    content=f"工具 {func.name} 不在当前上下文允许的工具集内，已拒绝执行",
+                    content=not_allowed_detail,
                     plan_id=plan.id,
                     plan_step_id=step.id,
                     error_type="tool_not_allowed",
@@ -2255,7 +2434,7 @@ class Executor:
                 tool_results.append(
                     {
                         "tool": func.name,
-                        "result": "工具不被允许（未执行）",
+                        "result": render_tool_observation(observation),
                         "error_type": "tool_not_allowed",
                     }
                 )
@@ -2280,6 +2459,15 @@ class Executor:
                 )
                 logger.warning("拒绝执行配置禁用清单中的工具: %s (origin=%s)", func.name, origin)
                 AGENT_TOOL_CALLS.labels(tool=func.name, result="error").inc()
+                observation = self._observe_tool_failure(
+                    tool_name=func.name,
+                    tool_call_id=tool_call_id,
+                    arguments=None,
+                    arguments_text=func.arguments or "",
+                    error_type="tool_disabled",
+                    detail=detail,
+                    recovery_sink=recovery_sink,
+                )
                 yield AgentEvent(
                     type="tool_error",
                     tool_name=func.name,
@@ -2292,7 +2480,7 @@ class Executor:
                 tool_results.append(
                     {
                         "tool": func.name,
-                        "result": "工具在禁用清单中（未执行）",
+                        "result": render_tool_observation(observation),
                         "error_type": "tool_disabled",
                     }
                 )
@@ -2308,6 +2496,15 @@ class Executor:
                     f"工具 {func.name} 当前未启用（未在可选工具面 / enabled_predicate=false），"
                     "已拒绝执行"
                 )
+                observation = self._observe_tool_failure(
+                    tool_name=func.name,
+                    tool_call_id=tool_call_id,
+                    arguments=None,
+                    arguments_text=func.arguments or "",
+                    error_type="tool_gated",
+                    detail=gated_detail,
+                    recovery_sink=recovery_sink,
+                )
                 yield AgentEvent(
                     type="tool_error",
                     tool_name=func.name,
@@ -2320,7 +2517,7 @@ class Executor:
                 tool_results.append(
                     {
                         "tool": func.name,
-                        "result": "工具当前未启用（未执行）",
+                        "result": render_tool_observation(observation),
                         "error_type": "tool_gated",
                     }
                 )
@@ -2342,11 +2539,21 @@ class Executor:
             except (json.JSONDecodeError, TypeError, ValueError) as e:
                 logger.warning(f"Tool {func.name} 的 arguments 不是合法 JSON 对象，已拒绝执行: {e}")
                 AGENT_TOOL_CALLS.labels(tool=func.name, result="error").inc()
+                serialization_detail = f"工具参数不是合法 JSON 对象，已拒绝执行：{e}"
+                observation = self._observe_tool_failure(
+                    tool_name=func.name,
+                    tool_call_id=tool_call_id,
+                    arguments=None,
+                    arguments_text=func.arguments or "",
+                    error_type="serialization_error",
+                    detail=serialization_detail,
+                    recovery_sink=recovery_sink,
+                )
                 yield AgentEvent(
                     type="tool_error",
                     tool_name=func.name,
                     tool_call_id=tool_call_id,
-                    content=f"工具参数不是合法 JSON 对象，已拒绝执行：{e}",
+                    content=serialization_detail,
                     plan_id=plan.id,
                     plan_step_id=step.id,
                     retry_attempt=getattr(step, "retry_count", 0),
@@ -2355,16 +2562,52 @@ class Executor:
                 tool_results.append(
                     {
                         "tool": func.name,
-                        "result": f"参数解析失败，工具未执行：{e}",
+                        "result": render_tool_observation(observation),
                         "error_type": "serialization_error",
                     }
                 )
-                attempt_error_detail = f"工具参数不是合法 JSON 对象，已拒绝执行：{e}"
+                attempt_error_detail = serialization_detail
                 continue
 
             # ── Hooks（issue #474）：pre_execute 改写后的参数生效 ─────────────
             # 审批判定与真实派发都使用改写后的参数（人类批准的是"这次调用"）。
             args = hooked_args.get(tool_call_id, args)
+
+            # 批次五十九：恢复轮执行层兜底——只读/幂等之外的工具一律不派发
+            # （模型可能幻觉出未出现在恢复轮 schema 里的 mutating 工具名）。
+            if recovery_mode and not tool_allows_model_recovery(func.name):
+                blocked_detail = (
+                    f"恢复轮仅允许只读/幂等工具；工具 {func.name} 未执行（防重复副作用）"
+                )
+                logger.warning("恢复轮阻断非只读工具调用: %s", func.name)
+                AGENT_TOOL_CALLS.labels(tool=func.name, result="error").inc()
+                observation = self._observe_tool_failure(
+                    tool_name=func.name,
+                    tool_call_id=tool_call_id,
+                    arguments=args,
+                    arguments_text=func.arguments or "",
+                    error_type="recovery_unsafe_tool_blocked",
+                    detail=blocked_detail,
+                    recovery_sink=None,
+                )
+                yield AgentEvent(
+                    type="tool_error",
+                    tool_name=func.name,
+                    tool_call_id=tool_call_id,
+                    content=blocked_detail,
+                    plan_id=plan.id,
+                    plan_step_id=step.id,
+                    error_type="recovery_unsafe_tool_blocked",
+                )
+                tool_results.append(
+                    {
+                        "tool": func.name,
+                        "result": render_tool_observation(observation),
+                        "error_type": "recovery_unsafe_tool_blocked",
+                    }
+                )
+                attempt_error_detail = blocked_detail
+                continue
 
             # pre_execute deny：不进入审批、不执行；结构化失败喂给反思链路。
             denied_reason = hook_denied_reasons.get(tool_call_id)
@@ -2389,8 +2632,21 @@ class Executor:
                     retry_attempt=getattr(step, "retry_count", 0),
                     error_type="hook_denied",
                 )
+                observation = self._observe_tool_failure(
+                    tool_name=func.name,
+                    tool_call_id=tool_call_id,
+                    arguments=args,
+                    arguments_text=func.arguments or "",
+                    error_type="hook_denied",
+                    detail=denial,
+                    recovery_sink=recovery_sink,
+                )
                 tool_results.append(
-                    {"tool": func.name, "result": denial, "error_type": "hook_denied"}
+                    {
+                        "tool": func.name,
+                        "result": render_tool_observation(observation),
+                        "error_type": "hook_denied",
+                    }
                 )
                 attempt_error_detail = denial
                 continue
@@ -2435,10 +2691,19 @@ class Executor:
                     retry_attempt=getattr(step, "retry_count", 0),
                     error_type=error_type,
                 )
+                observation = self._observe_tool_failure(
+                    tool_name=func.name,
+                    tool_call_id=tool_call_id,
+                    arguments=args,
+                    arguments_text=func.arguments or "",
+                    error_type=error_type,
+                    detail=denial,
+                    recovery_sink=recovery_sink,
+                )
                 tool_results.append(
                     {
                         "tool": func.name,
-                        "result": denial,
+                        "result": render_tool_observation(observation),
                         "error_type": error_type,
                     }
                 )
@@ -2570,6 +2835,15 @@ class Executor:
                 if not success:
                     error_type = error_type or "unknown"
                     AGENT_TOOL_CALLS.labels(tool=func.name, result="error").inc()
+                    observation = self._observe_tool_failure(
+                        tool_name=func.name,
+                        tool_call_id=tool_call_id,
+                        arguments=args,
+                        arguments_text=func.arguments or "",
+                        error_type=error_type,
+                        detail=result,
+                        recovery_sink=recovery_sink,
+                    )
                     # C3a：结果先落账再外发（消费方在 yield 处断流也不丢账）。
                     await self._ledger_result(
                         tool_call_id,
@@ -2590,7 +2864,11 @@ class Executor:
                         error_type=error_type,
                     )
                     tool_results.append(
-                        {"tool": func.name, "result": result, "error_type": error_type}
+                        {
+                            "tool": func.name,
+                            "result": render_tool_observation(observation),
+                            "error_type": error_type,
+                        }
                     )
                     attempt_error_detail = result
                 else:
@@ -2692,7 +2970,22 @@ class Executor:
                     plan_step_id=step.id,
                     error_type=exception_error_type,
                 )
-                tool_results.append({"tool": func.name, "result": f"Exception: {e}"})
+                observation = self._observe_tool_failure(
+                    tool_name=func.name,
+                    tool_call_id=tool_call_id,
+                    arguments=args,
+                    arguments_text=func.arguments or "",
+                    error_type=exception_error_type,
+                    detail=exception_result,
+                    recovery_sink=recovery_sink,
+                )
+                tool_results.append(
+                    {
+                        "tool": func.name,
+                        "result": render_tool_observation(observation),
+                        "error_type": exception_error_type,
+                    }
+                )
                 attempt_error_detail = f"{type(e).__name__}: {e}"
 
         # Synthesize tool results into a natural language answer
@@ -2777,12 +3070,16 @@ class Executor:
         try:
             llm_client = self.client
             call_attempted = True
-            response = await llm_client.chat.completions.create(
-                model=self.config.get_quick_model(),
+            # 批次五十九：合成调用统一走 failover 入口；个人模型客户端禁用
+            # 切换链（用户提示词不得落到服务端备用 provider）。
+            response = await create_chat_completion(
+                llm_client,
+                read_timeout=10.0,
+                allow_failover=not is_user_llm_client(llm_client),
+                model=self.config.resolve_agent_model("quick"),
                 messages=messages,
                 temperature=0.3,
                 max_tokens=1024,
-                timeout=10,
             )
             # issue #510：合成调用同样写调用级 JSONL（延迟 + 提示词摘要）。
             record_llm_usage(
@@ -2790,6 +3087,7 @@ class Executor:
                 ctx,
                 latency_ms=(time.perf_counter() - synthesis_started) * 1000,
                 messages=messages,
+                attribution=get_last_llm_attribution(),
             )
             llm_recorded = True
             return response.choices[0].message.content or ""
@@ -2798,7 +3096,7 @@ class Executor:
             if call_attempted and not llm_recorded:
                 record_llm_call_error(
                     ctx,
-                    model=self.config.get_quick_model(),
+                    model=self.config.resolve_agent_model("quick"),
                     error=e,
                     latency_ms=(time.perf_counter() - synthesis_started) * 1000,
                     messages=messages,

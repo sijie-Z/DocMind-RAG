@@ -125,6 +125,9 @@ const i18n = createI18n({
         thinkingLabel: '思考过程',
         generationStopped: '已停止',
         stoppedHint: '可继续提问或重新生成',
+        generationInterrupted: '回答中断',
+        interruptedHint: '已生成的部分未保存，可重新生成回答',
+        degradedNotice: '检索能力部分降级，回答可能不完整',
         sourcesLabel: '来源',
         sourceDoc: '文档',
         unknownDoc: '未知文档',
@@ -254,6 +257,30 @@ describe('E7 · ChatMessages 三态可见性（历史加载 / 生成中 / 已停
 
     const normal = mountMessages([assistantMsg()])
     expect(normal.find('[data-testid="stopped-notice"]').exists()).toBe(false)
+    normal.unmount()
+  })
+
+  it('回答中断态：显示「回答中断」标记与部分内容提示；未中断消息不显示', () => {
+    const interrupted = mountMessages([assistantMsg({ content: '部分回答', interrupted: true })])
+    expect(interrupted.find('[data-testid="interrupted-notice"]').exists()).toBe(true)
+    expect(interrupted.text()).toContain('回答中断')
+    expect(interrupted.text()).toContain('部分回答')
+    expect(interrupted.text()).toContain('未保存')
+    interrupted.unmount()
+
+    const normal = mountMessages([assistantMsg()])
+    expect(normal.find('[data-testid="interrupted-notice"]').exists()).toBe(false)
+    normal.unmount()
+  })
+
+  it('检索降级态：显示「部分能力降级」标记；正常消息不显示', () => {
+    const degraded = mountMessages([assistantMsg({ degraded: true })])
+    expect(degraded.find('[data-testid="degraded-notice"]').exists()).toBe(true)
+    expect(degraded.text()).toContain('部分降级')
+    degraded.unmount()
+
+    const normal = mountMessages([assistantMsg()])
+    expect(normal.find('[data-testid="degraded-notice"]').exists()).toBe(false)
     normal.unmount()
   })
 })
@@ -423,5 +450,51 @@ describe('E7 · useChatSend 停止生成落标记', () => {
     ]
     stop()
     expect(messages.value[0].stopped).toBeUndefined()
+  })
+
+  it('流中断（有部分正文）：保留气泡、interrupted=true，并带上服务端 chars', async () => {
+    await send('测试问题')
+    await nextTick()
+    sseHandlers['chunk']!({ content: '部分回答正文' })
+    sseHandlers['error']!({
+      code: 'LLM_STREAM_INTERRUPTED',
+      content: '回答生成中断，已生成的部分内容未保存；请重试',
+      partial_chars: 6,
+    })
+    await nextTick()
+
+    const last = messages.value[messages.value.length - 1]
+    expect(last.messageType).toBe('assistant')
+    expect(last.content).toBe('部分回答正文')
+    expect(last.interrupted).toBe(true)
+    expect(last.interruptedChars).toBe(6)
+    expect(messageSpies.error).toHaveBeenCalled()
+  })
+
+  it('流中断（无任何正文）：移除空 assistant 占位，不留下空回答', async () => {
+    await send('测试问题')
+    await nextTick()
+    sseHandlers['error']!({
+      code: 'LLM_STREAM_INTERRUPTED',
+      content: '回答生成中断，已生成的部分内容未保存；请重试',
+      partial_chars: 0,
+    })
+    await nextTick()
+
+    expect(messages.value.some(m => m.messageType === 'assistant')).toBe(false)
+  })
+
+  it('降级 warning：给当前 assistant 消息打 degraded 标记', async () => {
+    await send('测试问题')
+    await nextTick()
+    sseHandlers['warning']!({
+      content: '检索能力部分降级（重排或部分召回路径未生效），回答可能不完整',
+      degradation: { rerank: { status: 'degraded', path: 'noop', reason: 'all_rerank_paths_failed' } },
+    })
+    await nextTick()
+
+    const last = messages.value[messages.value.length - 1]
+    expect(last.messageType).toBe('assistant')
+    expect(last.degraded).toBe(true)
   })
 })

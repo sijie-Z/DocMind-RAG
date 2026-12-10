@@ -243,6 +243,26 @@ class AgentConfig:
         """模型用于信息收集/工具调用（Executor step, synthesis）"""
         return self.quick_think_model or self.model
 
+    def resolve_agent_model(self, role: Literal["deep", "quick"]) -> str:
+        """按角色解析本次调用实际使用的模型（批次五十九降级路由）。
+
+        默认（``AGENT_MODEL_DOWNGRADE_ENABLED=false``）与
+        :meth:`get_deep_model` / :meth:`get_quick_model` 完全同值——行为零变化。
+        开启后 deep 角色改走 ``AGENT_MODEL_DOWNGRADE_TARGET``（空串回退
+        quick 模型），用于成本/容量受限时把综合推理路由到轻量模型。
+        """
+        if role == "quick":
+            return self.get_quick_model()
+        try:
+            from app.core.config import settings
+
+            if bool(getattr(settings, "AGENT_MODEL_DOWNGRADE_ENABLED", False)):
+                target = str(getattr(settings, "AGENT_MODEL_DOWNGRADE_TARGET", "") or "").strip()
+                return target or self.get_quick_model()
+        except Exception:  # pragma: no cover - 配置不可用时保持默认路由
+            pass
+        return self.get_deep_model()
+
     # ── Budget (issue #203 ②) ──
 
     def over_budget(self, ctx) -> bool:

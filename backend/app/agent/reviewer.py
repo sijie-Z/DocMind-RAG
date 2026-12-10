@@ -23,6 +23,8 @@ from app.agent.config import AgentConfig
 from app.agent.final_synthesis import FINAL_SYSTEM_PROMPT, FinalInputPacket
 from app.agent.planner import Plan
 from app.agent.usage import record_llm_call_error, record_llm_usage
+from app.core.llm_failfast import create_chat_completion, get_last_llm_attribution
+from app.core.llm_failures import is_user_llm_client
 
 logger = logging.getLogger(__name__)
 
@@ -137,12 +139,14 @@ class Reviewer:
         llm_started = time.perf_counter()
         llm_recorded = False
         try:
-            response = await self.client.chat.completions.create(
-                model=self.config.get_deep_model(),
+            response = await create_chat_completion(
+                self.client,
+                read_timeout=30.0,
+                allow_failover=not is_user_llm_client(self.client),
+                model=self.config.resolve_agent_model("deep"),
                 messages=messages,
                 temperature=0.2,
                 max_tokens=self.config.reflection_max_tokens,
-                timeout=30.0,
                 response_format={"type": "json_object"},
             )
             # issue #510：调用级 JSONL（延迟 + 提示词摘要，不落正文）。
@@ -151,6 +155,7 @@ class Reviewer:
                 ctx,
                 latency_ms=(time.perf_counter() - llm_started) * 1000,
                 messages=messages,
+                attribution=get_last_llm_attribution(),
             )
             llm_recorded = True
             content = response.choices[0].message.content or "{}"
@@ -159,7 +164,7 @@ class Reviewer:
             if not llm_recorded:
                 record_llm_call_error(
                     ctx,
-                    model=self.config.get_deep_model(),
+                    model=self.config.resolve_agent_model("deep"),
                     error=e,
                     latency_ms=(time.perf_counter() - llm_started) * 1000,
                     messages=messages,
