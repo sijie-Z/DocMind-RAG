@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -240,6 +241,148 @@ def approval_expired(pending: dict[str, Any] | None, *, now: float | None = None
     if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):
         return False
     return (now or time.time()) > float(expires_at)
+
+
+# ── 审批参数摘要（组织级收件箱批次五十六）──────────────────────────────────
+#
+# 收件箱是**跨会话的只读投影**：列表/详情绝不能把 pending_approval.tool_args
+# 原样带出（参数里可能有 API key、DB 密码、Bearer token、连接串）。这里提供
+# 唯一的脱敏/截断实现：
+#   - 敏感键（password/secret/token/api_key/authorization/...）值一律 [REDACTED]；
+#   - 字符串里内嵌的密钥形态（Bearer、sk-、长 hex/base64、user:pass@）再脱敏；
+#   - 每个值截断、条目数/总长有界——摘要永远不是完整参数。
+# 决策写路径把摘要冻结进 approval_decisions（历史决定可回看），列表读路径对
+# 当前 pending 现算摘要。两侧共用本函数，避免两套脱敏逻辑漂移。
+
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|"
+    r"private[_-]?key|authorization|cookie|credential|client[_-]?secret|"
+    r"refresh[_-]?token|bearer|signature|connection[_-]?string|"
+    r"(?:^|[_-])auth(?:$|[_-]))"
+)
+
+# 顺序有语义：先处理 key=value / user:pass@ 形态，再处理独立 token 形态。
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+    re.compile(
+        r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|"
+        r"private[_-]?key|client[_-]?secret|authorization|cookie|signature)"
+        r"\s*[=:]\s*[^\s,;]+"
+    ),
+    re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{6,}"),
+    re.compile(r"(?i)(://[^/\s:@]+:)[^@\s/]+@"),
+    re.compile(r"\b[0-9a-fA-F]{32,}\b"),
+    re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}\b"),
+)
+
+_MAX_ARGS_ENTRIES = 8
+_MAX_ENTRY_CHARS = 120
+_MAX_SUMMARY_CHARS = 600
+_MAX_VALUE_CHARS = 80
+_MAX_NESTED_ITEMS = 3
+_MAX_DEPTH = 2
+
+
+def _redact_text(value: str) -> tuple[str, bool]:
+    """字符串脱敏 + 截断；返回 (预览, 是否发生脱敏/截断)。"""
+    redacted = False
+    text = value.replace("\r", " ").replace("\n", " ").strip()
+    for pattern in _SECRET_PATTERNS:
+        replaced = pattern.sub("[REDACTED]", text)
+        if replaced != text:
+            redacted = True
+            text = replaced
+    if len(text) > _MAX_VALUE_CHARS:
+        text = text[:_MAX_VALUE_CHARS] + "…"
+        redacted = True
+    return text, redacted
+
+
+def _preview_value(value: Any, depth: int = 0) -> tuple[str, bool]:
+    """单值预览：标量脱敏；容器有界递归（深度/条目上限）。"""
+    if value is None:
+        return "null", False
+    if isinstance(value, bool):
+        return ("true" if value else "false"), False
+    if isinstance(value, (int, float)):
+        return str(value), False
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, dict):
+        if depth >= _MAX_DEPTH:
+            return f"{{…{len(value)} keys}}", bool(value)
+        parts: list[str] = []
+        redacted = len(value) > _MAX_NESTED_ITEMS
+        for key, item in sorted(value.items(), key=lambda kv: str(kv[0]))[:_MAX_NESTED_ITEMS]:
+            key_text = str(key)[:40]
+            if _SENSITIVE_KEY_RE.search(key_text):
+                parts.append(f"{key_text}=[REDACTED]")
+                redacted = True
+                continue
+            preview, item_redacted = _preview_value(item, depth + 1)
+            redacted = redacted or item_redacted
+            parts.append(f"{key_text}: {preview}")
+        text = "{" + ", ".join(parts)
+        if len(value) > _MAX_NESTED_ITEMS:
+            text += f", +{len(value) - _MAX_NESTED_ITEMS} more"
+        return text + "}", redacted
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+        if depth >= _MAX_DEPTH:
+            return f"[…{len(items)} items]", bool(items)
+        parts = []
+        redacted = len(items) > _MAX_NESTED_ITEMS
+        for item in items[:_MAX_NESTED_ITEMS]:
+            preview, item_redacted = _preview_value(item, depth + 1)
+            redacted = redacted or item_redacted
+            parts.append(preview)
+        text = "[" + ", ".join(parts)
+        if len(items) > _MAX_NESTED_ITEMS:
+            text += f", +{len(items) - _MAX_NESTED_ITEMS} more"
+        return text + "]", redacted
+    return _redact_text(str(value))
+
+
+def summarize_tool_args(args: Any) -> dict[str, Any]:
+    """工具参数 → 有界、脱敏的摘要（收件箱列表/详情与决策账本共用）。
+
+    返回 ``{"args_summary": [str, ...], "args_redacted": bool}``。摘要只含
+    ``key=preview`` 条目，不是可还原参数的 JSON；任何敏感键/密钥形态都会被
+    替换为 ``[REDACTED]``，发生脱敏或截断时 ``args_redacted=True``。
+    """
+    if not isinstance(args, dict) or not args:
+        return {"args_summary": [], "args_redacted": bool(args)}
+    entries: list[str] = []
+    redacted = False
+    items = sorted(args.items(), key=lambda kv: str(kv[0]))
+    for key, value in items[:_MAX_ARGS_ENTRIES]:
+        key_text = str(key)[:40]
+        if _SENSITIVE_KEY_RE.search(key_text):
+            entries.append(f"{key_text}=[REDACTED]")
+            redacted = True
+            continue
+        preview, preview_redacted = _preview_value(value)
+        redacted = redacted or preview_redacted
+        entry = f"{key_text}={preview}"
+        if len(entry) > _MAX_ENTRY_CHARS:
+            entry = entry[:_MAX_ENTRY_CHARS] + "…"
+            redacted = True
+        entries.append(entry)
+    if len(items) > _MAX_ARGS_ENTRIES:
+        entries.append(f"+{len(items) - _MAX_ARGS_ENTRIES} more")
+        redacted = True
+    bounded: list[str] = []
+    used = 0
+    for entry in entries:
+        if used + len(entry) > _MAX_SUMMARY_CHARS:
+            redacted = True
+            break
+        bounded.append(entry)
+        used += len(entry) + 2
+    if len(bounded) < len(entries):
+        redacted = True
+    return {"args_summary": bounded, "args_redacted": redacted}
 
 
 # ── 控制流异常（executor → loop）────────────────────────────────────────────

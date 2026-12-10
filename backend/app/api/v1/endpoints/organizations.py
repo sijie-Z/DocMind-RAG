@@ -8,7 +8,7 @@ import io
 import json
 import re
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
@@ -48,6 +48,19 @@ from app.models.user import User
 from app.schemas.knowledge_source import ConnectorHealthOverviewResponse
 from app.schemas.organization import OrganizationCreate, OrganizationUpdate
 from app.scim import groups as scim_groups
+from app.services.approval_inbox_service import (
+    DEFAULT_PAGE_SIZE as APPROVAL_DEFAULT_PAGE_SIZE,
+)
+from app.services.approval_inbox_service import (
+    MAX_PAGE_SIZE as APPROVAL_MAX_PAGE_SIZE,
+)
+from app.services.approval_inbox_service import (
+    get_approval,
+    is_org_approval_supervisor,
+    list_approvals,
+    pending_counts,
+    resolve_scope,
+)
 from app.services.audit_service import audit_service
 from app.services.connector_service import connector_service
 from app.services.organization_service import organization_service
@@ -1442,3 +1455,129 @@ async def export_agent_run_trace(
     )
     filename = f"agent-trace-{_safe_task_token(task_id)}.csv"
     return _csv_response(_AGENT_TRACE_CSV_HEADER, csv_rows, filename)
+
+
+# ── 统一审批收件箱（批次五十六）─────────────────────────────────────────────
+# 路径：/api/v1/organizations/{org_id}/approvals[/counts|/{approval_id}]
+#
+# 真源是批次五十三的 durable HITL 状态机（agent_tasks.context_snapshot），本组
+# 端点只做**只读投影**：列表/详情/计数；决策仍复用 POST
+# /api/v1/agent/tasks/{task_id}/approval（批量五十六仅放宽"组织管理员可应答
+# 本组织他人审批"的授权，不复制记账/CAS 逻辑）。
+#
+# 可见性：平台管理员，或组织管理员 + VIEW_ORGANIZATION → 全组织；其余成员
+# 只看自己发起的审批。跨组织/不存在统一 404；组织绑定 API Key 不得漂移。
+
+ApprovalStatusQuery = Literal[
+    "pending", "approved", "rejected", "decided", "expired", "cancelled", "all"
+]
+
+
+@router.get(
+    "/{org_id}/approvals",
+    response_model=dict,
+    summary="组织级统一审批收件箱（只读列表）",
+    description=(
+        "批次五十六：跨会话/跨 Run 的 HITL 审批列表。默认 pending；支持 "
+        "pending/approved/rejected/decided/expired/cancelled/all 过滤、分页"
+        "（默认 20、上限 50）、task/session/tool/requester/时间过滤，按审批"
+        "创建时间倒序。返回脱敏/截断的参数摘要（绝不含完整参数/密钥/query/"
+        "回答/prompt）。组织管理员 + VIEW_ORGANIZATION 可见全组织；普通成员"
+        "只看自己的审批；跨组织/不存在统一 404。"
+    ),
+    dependencies=[Depends(_ensure_org_visible_or_404)],
+)
+async def list_organization_approvals(
+    org_id: int,
+    status: ApprovalStatusQuery = Query("pending", description="审批状态过滤"),
+    page: int = Query(1, ge=1, le=10_000, description="页码（从 1 开始）"),
+    page_size: int = Query(
+        APPROVAL_DEFAULT_PAGE_SIZE,
+        ge=1,
+        description="每页条数（默认 20，上限 50，超出收敛）",
+    ),
+    task_id: str | None = Query(None, max_length=64, description="task_id 精确过滤"),
+    session_id: str | None = Query(None, max_length=36, description="会话 ID 精确过滤"),
+    tool_name: str | None = Query(None, max_length=128, description="工具名精确过滤"),
+    requester_id: int | None = Query(None, ge=1, description="请求人过滤（普通成员只能看本人）"),
+    created_after: datetime | None = Query(None, description="审批创建时间下界（含）"),
+    created_before: datetime | None = Query(None, description="审批创建时间上界（含）"),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    after = _naive_utc(created_after)
+    before = _naive_utc(created_before)
+    if after is not None and before is not None and after > before:
+        raise ValidationError("时间范围无效：created_after 不能晚于 created_before")
+    org_wide = await is_org_approval_supervisor(db, current_user, org_id)
+    scope = resolve_scope(current_user, org_id, org_wide=org_wide)
+    data = await list_approvals(
+        db,
+        scope,
+        actor_id=current_user.id,
+        status_filter=status,
+        page=page,
+        page_size=min(page_size, APPROVAL_MAX_PAGE_SIZE),
+        tool_name=tool_name,
+        requester_id=requester_id,
+        task_id=task_id,
+        session_id=session_id,
+        created_after=after,
+        created_before=before,
+    )
+    return {"success": True, "data": data}
+
+
+@router.get(
+    "/{org_id}/approvals/counts",
+    response_model=dict,
+    summary="组织级审批角标计数（轻量轮询）",
+    description=(
+        "批次五十六：返回同一可见范围内的 pending_count（未过期、可操作）、"
+        "pending_total（含过期残留）与 expired_count。供前端菜单角标有界频率"
+        "轮询；普通成员只统计自己的审批，组织管理员统计全组织。跨组织 404。"
+    ),
+    dependencies=[Depends(_ensure_org_visible_or_404)],
+)
+async def get_organization_approval_counts(
+    org_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    org_wide = await is_org_approval_supervisor(db, current_user, org_id)
+    scope = resolve_scope(current_user, org_id, org_wide=org_wide)
+    pending_total, pending_count = await pending_counts(db, scope)
+    return {
+        "success": True,
+        "data": {
+            "pending_count": pending_count,
+            "pending_total": pending_total,
+            "expired_count": max(0, pending_total - pending_count),
+            "scope": "organization" if org_wide else "self",
+        },
+    }
+
+
+@router.get(
+    "/{org_id}/approvals/{approval_id}",
+    response_model=dict,
+    summary="组织级审批详情（只读、脱敏）",
+    description=(
+        "批次五十六：approval_id 形如 <task_id>:<args_hash>。返回与列表同形的"
+        "脱敏摘要与关联 run 元数据；跨组织/不存在/无权查看统一 404（不泄露"
+        "归属）。不返回 query/回答/prompt/完整参数。"
+    ),
+    dependencies=[Depends(_ensure_org_visible_or_404)],
+)
+async def get_organization_approval_detail(
+    org_id: int,
+    approval_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    org_wide = await is_org_approval_supervisor(db, current_user, org_id)
+    scope = resolve_scope(current_user, org_id, org_wide=org_wide)
+    item = await get_approval(db, scope, approval_id, actor_id=current_user.id)
+    if item is None:
+        raise NotFoundError("审批不存在或无权访问")
+    return {"success": True, "data": item}

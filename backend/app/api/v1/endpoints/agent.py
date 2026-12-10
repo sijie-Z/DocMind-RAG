@@ -81,6 +81,7 @@ from app.models.chat import (
     MessageType,
 )
 from app.models.user import User
+from app.services.approval_inbox_service import is_org_approval_supervisor
 from app.services.llm_settings_service import resolve_for_user
 from app.services.organization_settings_service import organization_settings_service
 from app.services.session_service import (
@@ -1384,6 +1385,19 @@ async def decide_agent_task_approval(
     await organization_settings_service.ensure_monthly_quota(
         db, effective_org_id, user=current_user, request=request
     )
+    # 批次五十六：统一审批收件箱允许组织管理员（+VIEW_ORGANIZATION）应答本组织
+    # 他人的审批。判定先于读行：非管理员只会看到 owner-only 的 404 语义。
+    # 判定失败按 fail-closed 处理（保留 owner-only），不因权限查询故障放宽授权。
+    try:
+        allow_org_admin = await is_org_approval_supervisor(db, current_user, effective_org_id)
+    except Exception as exc:  # noqa: BLE001 — 授权查询故障绝不放大权限
+        logger.warning(
+            "组织管理员审批判定失败，按 owner-only 处理 (user=%s org=%s): %s",
+            log_safe(str(current_user.id)),
+            log_safe(str(effective_org_id)),
+            log_safe(exc),
+        )
+        allow_org_admin = False
     queue_mode = runtime_mode() == "queue"
     if queue_mode:
         # Ownership/org check BEFORE the lease probe: a non-owner must get 404
@@ -1392,6 +1406,7 @@ async def decide_agent_task_approval(
             task_id=task_id,
             user_id=current_user.id,
             organization_id=effective_org_id,
+            allow_org_admin=allow_org_admin,
         )
         if await runtime_store.lease_exists(task_id):
             # The pause path releases the worker lease before the decision is
@@ -1411,6 +1426,7 @@ async def decide_agent_task_approval(
         note=body.note,
         approval_id=body.approval_id,
         queue_resume=queue_mode,
+        allow_org_admin=allow_org_admin,
     )
     session_id = (payload or {}).get("session_id") or getattr(task, "session_id", None)
     logger.info(
