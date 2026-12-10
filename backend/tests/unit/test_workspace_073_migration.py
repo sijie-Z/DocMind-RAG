@@ -13,6 +13,7 @@ from pathlib import Path
 
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from sqlalchemy import create_engine, inspect
 
 from alembic import command
 
@@ -60,6 +61,29 @@ def _columns(db_path: Path, table: str) -> set[str]:
         return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def _index_names(db_path: Path, table: str) -> set[str]:
+    with sqlite3.connect(str(db_path)) as conn:
+        return {row[1] for row in conn.execute(f"PRAGMA index_list({table})")}
+
+
+def _unique_names(db_path: Path, table: str) -> set[str]:
+    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    try:
+        constraints = {
+            item["name"]
+            for item in inspect(engine).get_unique_constraints(table)
+            if item.get("name")
+        }
+        unique_indexes = {
+            item["name"]
+            for item in inspect(engine).get_indexes(table)
+            if item.get("unique") and item.get("name")
+        }
+        return constraints | unique_indexes
+    finally:
+        engine.dispose()
+
+
 def _seed(db_path: Path) -> None:
     _exec(
         db_path,
@@ -104,6 +128,8 @@ def test_migration_073_single_head_roundtrip_and_backfill(tmp_path, monkeypatch)
 
     assert OBJECTS in _tables(db_path)
     assert _columns(db_path, OBJECTS) == COLUMNS
+    assert "ix_workspace_objects_created" in _index_names(db_path, OBJECTS)
+    assert "uq_workspace_objects_key_hash" in _unique_names(db_path, OBJECTS)
     # 回填：既有 manifest 对象 key 生成 hash 登记。
     expected_hash = hashlib.sha256(b"workspaces/1/s1/a.txt/abcdef0123456789").hexdigest()
     assert (
@@ -132,6 +158,43 @@ def test_migration_073_single_head_roundtrip_and_backfill(tmp_path, monkeypatch)
     command.upgrade(cfg, NEW_REV)
     command.upgrade(cfg, NEW_REV)
     assert _columns(db_path, OBJECTS) == COLUMNS
+
+
+def test_migration_073_backfills_indexes_when_table_exists(tmp_path, monkeypatch):
+    """M1/M2 迁移守卫：表已存在但索引缺失（崩溃重放）必须补建命名索引。"""
+    from app.core.config import settings
+
+    db_path = tmp_path / "mig_workspace_073_partial.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    cfg = _cfg()
+    command.upgrade(cfg, PREV_REV)
+    _seed(db_path)
+    # 模拟 CREATE TABLE 后进程崩溃：列齐全、无唯一约束/索引。
+    _exec(
+        db_path,
+        f"""CREATE TABLE {OBJECTS} (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            object_key_hash VARCHAR(64) NOT NULL,
+            object_name VARCHAR(1024) NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_touched_at DATETIME,
+            updated_at DATETIME
+        )""",
+    )
+    assert "ix_workspace_objects_created" not in _index_names(db_path, OBJECTS)
+    assert "uq_workspace_objects_key_hash" not in _unique_names(db_path, OBJECTS)
+
+    command.upgrade(cfg, NEW_REV)
+    assert "ix_workspace_objects_created" in _index_names(db_path, OBJECTS)
+    assert "uq_workspace_objects_key_hash" in _unique_names(db_path, OBJECTS)
+    assert (
+        _scalar(
+            db_path,
+            f"SELECT COUNT(*) FROM {OBJECTS} WHERE object_name=?",
+            ("workspaces/1/s1/a.txt/abcdef0123456789",),
+        )
+        == 1
+    )
 
 
 def test_workspace_object_model_matches_migration():
