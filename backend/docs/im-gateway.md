@@ -73,7 +73,8 @@ received ──claim──▶ processing ──Agent 成功──▶ replying �
   `sha256(timestamp + nonce + encrypt_key + raw_body)`（`X-Lark-*` 头，±300s）。
   事件 v2 `header.token` 匹配 verification token；只处理
   `im.message.receive_v1` 文本，剥离 mention 占位符。回复走
-  `im/v1/messages`（tenant_access_token，`uuid=事件行 id`）。
+  `im/v1/messages`（tenant_access_token，`uuid=事件行 id`；API 基址必须是
+  `open.feishu.cn` / `open.larksuite.com`）。
 - **钉钉**：事件订阅（推荐）走官方回调加密：`verification_token` 存
   EncodingAESKey（base64 43 字符，解码 32B），`signing_secret` 存回调 Token
   （签名密钥）。请求 `{"encrypt": ...}` 用 AES-256-CBC（IV=AES key 前 16B，
@@ -82,15 +83,20 @@ received ──claim──▶ processing ──Agent 成功──▶ replying �
   十六进制，±300s。`check_url` 挑战用同一密钥加密 `"success"` 并回
   `{msg_signature,timeStamp,nonce,encrypt}`。自定义机器人明文回调（无 encrypt）
   走 `timestamp` + `sign` 头 HMAC（secret=signing_secret 或 app_secret），
-  机器人消息取 `sessionWebhook` 回复；发送前校验 URL 必须 https 且主机属于
-  `*.dingtalk.com`（防 SSRF），不跟随重定向。同一渠道的 `signing_secret`
-  在“事件订阅 Token”与“机器人回调 secret”间二选一（文档边界）。
+  机器人消息取 `sessionWebhook` 回复；发送前校验 URL 必须 https、默认端口
+  443、无 userinfo/fragment，且主机命中**精确** allowlist
+  （`oapi.dingtalk.com` / `api.dingtalk.com` / `dingtalk.com`；不做后缀通配），
+  不跟随重定向。同一渠道的 `signing_secret` 在“事件订阅 Token”与“机器人回调
+  secret”间二选一（文档边界）。
 - **Slack**：`url_verification` 同步回 challenge（3s 内）；事件请求
   `X-Slack-Signature: v0=HMAC-SHA256(signing_secret, "v0:ts:"+body)`（±300s）。
   只处理 `app_mention` 与 DM `message`，忽略 bot/编辑/删除子类型。回复优先
-  `response_url`（主机 `*.slack.com` 白名单），否则 `chat.postMessage`。
+  `response_url`（精确主机 `hooks.slack.com` / `slack.com`），否则
+  `chat.postMessage`；配置基址同样走精确 allowlist。
 - 三者共同：body 上限、channel+IP 限流（先于验签，坏签名同样消耗配额）、
-  验签失败 401 不落业务行、错误不泄露密钥/正文。
+  验签失败 401 不落业务行、错误不泄露密钥/正文；SSRF 校验拒绝元数据/环回/
+  任意外域/非 https/非默认端口/userinfo/fragment，本地假 provider 仅在
+  `IM_HTTP_ALLOW_PRIVATE=true` 时允许 dev host。
 
 ## 6. HITL 审批
 
