@@ -30,6 +30,29 @@ pytestmark = pytest.mark.skipif(
     not MYSQL_URL, reason="WORKSPACE_MYSQL_TEST_URL 未设置：跳过 MySQL 并发用例"
 )
 
+
+def _fresh_database_url() -> str:
+    """为 TOCTOU 探针创建独立空库（避免依赖前序用例的快照/数据）。"""
+    import pymysql
+    from sqlalchemy.engine import make_url
+
+    url = make_url(MYSQL_URL)
+    db_name = f"b58_ws_race_{uuid.uuid4().hex[:10]}"
+    connection = pymysql.connect(
+        host=url.host or "localhost",
+        user=url.username or "root",
+        password=url.password or "",
+        port=url.port or 3306,
+    )
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(f"CREATE DATABASE `{db_name}`")
+        connection.commit()
+    finally:
+        connection.close()
+    return url.set(database=db_name).render_as_string(hide_password=False)
+
+
 ORG = 5802
 USER = 5802
 
@@ -195,7 +218,7 @@ async def test_mysql_ten_way_concurrent_writes_are_stable():
 
 async def test_mysql_gc_rechecks_reference_after_scan():
     """M2 MySQL 探针：候选扫描后插入 manifest 引用，GC 锁行重数后不得删除。"""
-    engine = create_async_engine(MYSQL_URL)
+    engine = create_async_engine(_fresh_database_url())
     maker = async_sessionmaker(engine, expire_on_commit=False)
     import app.core.database as db_module
 
@@ -243,6 +266,8 @@ async def test_mysql_gc_rechecks_reference_after_scan():
             await db.execute(text("SET FOREIGN_KEY_CHECKS=1"))
             await db.commit()
         async with maker() as db:
+            isolation = (await db.execute(text("SELECT @@transaction_isolation"))).scalar_one()
+            assert str(isolation).upper() == "REPEATABLE-READ"
             store.objects[key] = b"payload"
             db.add(
                 WorkspaceObject(
