@@ -119,6 +119,11 @@ async def test_get_defaults_for_member(api):
         "retrieval_top_k",
         "allow_privacy_mode",
         "monthly_token_quota",
+        # 批次六十一：成本配额 / 告警阈值 / 开关 / 接收人。
+        "monthly_cost_quota_usd",
+        "budget_warning_thresholds",
+        "budget_alert_enabled",
+        "budget_alert_recipients",
         "tool_whitelist",
         "skill_scripts_enabled",
     }
@@ -128,9 +133,19 @@ async def test_get_defaults_for_member(api):
     assert body["settings"]["retrieval_top_k"]["value"] == settings.TOP_K_RESULTS
     assert body["settings"]["allow_privacy_mode"]["value"] is True
     assert body["settings"]["monthly_token_quota"]["value"] is None
+    assert body["settings"]["monthly_cost_quota_usd"]["value"] is None
+    assert body["settings"]["budget_warning_thresholds"]["value"] == [80, 100]
+    assert body["settings"]["budget_alert_enabled"]["value"] is True
+    assert body["settings"]["budget_alert_recipients"]["value"] is None
     assert body["settings"]["tool_whitelist"]["value"] is None
     assert body["settings"]["skill_scripts_enabled"]["value"] is False
     assert body["usage"]["month_tokens"] == 0
+    assert body["usage"]["month_cost_usd"] == 0
+    assert body["usage"]["monthly_cost_quota_usd"] is None
+    assert body["usage"]["token_usage_percent"] is None
+    assert body["usage"]["cost_usage_percent"] is None
+    assert body["usage"]["budget_warning_thresholds"] == [80, 100]
+    assert body["usage"]["budget_alert_enabled"] is True
 
 
 # ── PUT：权限 / 持久化 / 审计 ───────────────────────────────────────────

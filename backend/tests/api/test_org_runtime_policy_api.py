@@ -284,7 +284,7 @@ def test_websocket_quota_sends_error_frame_not_500(client):
     row_result = SimpleNamespace(
         scalars=lambda: SimpleNamespace(first=lambda: SimpleNamespace(monthly_token_quota=100))
     )
-    usage_result = SimpleNamespace(scalar=lambda: 150)
+    usage_result = SimpleNamespace(one=lambda: (150, 0.0))
     fake_session = SimpleNamespace(execute=AsyncMock(side_effect=[row_result, usage_result]))
 
     class _Ctx:
