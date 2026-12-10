@@ -83,7 +83,7 @@ class FakeStorage:
 
 
 @pytest.fixture
-async def factory(tmp_path):
+async def factory(tmp_path, monkeypatch):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'workspace-api.db'}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -115,6 +115,9 @@ async def factory(tmp_path):
             )
         )
         await db.commit()
+    import app.core.database as db_module
+
+    monkeypatch.setattr(db_module, "AsyncSessionLocal", maker)
     yield maker
     await engine.dispose()
 

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -26,7 +27,7 @@ from app.exceptions import ConflictError, NotFoundError, PayloadTooLargeError
 from app.models.chat import ChatSession
 from app.models.organization import Organization
 from app.models.user import User
-from app.models.workspace import WorkspaceFile
+from app.models.workspace import WorkspaceFile, WorkspaceObject
 from app.services import workspace_service as ws
 
 ORG = 1
@@ -135,6 +136,9 @@ async def factory(tmp_path, monkeypatch):
             )
         )
         await db.commit()
+    import app.core.database as db_module
+
+    monkeypatch.setattr(db_module, "AsyncSessionLocal", maker)
     yield maker
     await engine.dispose()
 
@@ -332,8 +336,8 @@ async def test_atomic_write_cleanup_when_manifest_flush_fails(factory, fake_stor
 
         async def flaky_flush():
             calls["n"] += 1
-            # 第 1 次 = 用量计数落库；第 2 次 = manifest 行落库；让它失败。
-            if calls["n"] >= 2:
+            # 1 = 对象登记行 touch；2 = 用量计数；3 = manifest 行（失败点）。
+            if calls["n"] >= 3:
                 raise RuntimeError("simulated manifest failure")
             await original_flush()
 
@@ -363,6 +367,155 @@ async def test_atomic_write_cleanup_when_manifest_flush_fails(factory, fake_stor
             .all()
         )
         assert rows == []
+
+
+async def test_rollback_never_deletes_shared_content_addressed_object(
+    factory, fake_storage, monkeypatch
+):
+    """F1：回滚不得删除最终对象——并发同内容写者可能已提交引用它。"""
+    # 写者 A：模拟「已复制最终对象、manifest flush 失败」；不碰真实 DB 事务。
+    fake_db = MagicMock()
+    fake_db.add = MagicMock()
+    fake_db.rollback = AsyncMock()
+    monkeypatch.setattr(ws, "lock_object_row", AsyncMock(return_value=None))
+    monkeypatch.setattr(ws, "_upsert_object_row", AsyncMock(return_value=None))
+    winner_key: dict[str, str] = {}
+
+    async def _interleaved_flush():
+        # 写者 A 已复制最终对象；在它 flush 失败/回滚之前，写者 B 用真实 DB
+        # 写入同路径同内容并提交（这正是内容寻址共享窗口）。
+        async with factory() as db_b:
+            row_b = await _write(db_b, "shared.txt", b"same")
+            await db_b.commit()
+            winner_key["key"] = row_b.storage_object_name
+        raise RuntimeError("manifest failure")
+
+    fake_db.flush = _interleaved_flush
+
+    async def _no_usage(*args, **kwargs):
+        return {}
+
+    async def _no_row(*args, **kwargs):
+        return None
+
+    original_usage = ws.apply_usage_delta
+    original_find = ws._find_row
+    ws.apply_usage_delta = _no_usage
+    ws._find_row = _no_row
+    try:
+        with pytest.raises(RuntimeError):
+            await ws.write_file(
+                fake_db,
+                organization_id=ORG,
+                user_id=USER,
+                session_id=SESSION,
+                path="shared.txt",
+                content=b"same",
+                verify_session=False,
+            )
+    finally:
+        ws.apply_usage_delta = original_usage
+        ws._find_row = original_find
+
+    key = winner_key["key"]
+    assert key in fake_storage.objects, "A 的回滚不得删除 B 已提交引用的最终对象"
+    async with factory() as db:
+        _, payload = await ws.read_file(
+            db, organization_id=ORG, user_id=USER, session_id=SESSION, path="shared.txt"
+        )
+        assert payload == b"same"
+
+
+async def test_overwrite_cleans_old_object_after_commit_and_zero_refs(factory, fake_storage):
+    async with factory() as db:
+        first = await _write(db, "doc.txt", b"v1")
+        await db.commit()
+        old_key = first.storage_object_name
+
+        second = await _write(db, "doc.txt", b"v2")
+        await db.commit()
+        await db.refresh(second)
+        assert second.storage_object_name != old_key
+        # 提交前旧对象仍在（rollback 安全）；提交后 cleanup 才删除。
+        assert old_key in fake_storage.objects
+        assert await ws.cleanup_replaced_object(db, second) is True
+        await db.commit()
+        assert old_key not in fake_storage.objects
+        assert second.storage_object_name in fake_storage.objects
+
+
+async def test_orphan_gc_grace_and_reference_count(factory, fake_storage):
+    now = datetime.now(UTC)
+    async with factory() as db:
+        row = await _write(db, "kept.txt", b"kept")
+        await db.commit()
+        referenced = row.storage_object_name
+        # 直接注入两个孤儿对象：一个旧（可删）、一个新（宽限期内保留）。
+        for key, touched in (
+            ("workspaces/1/s/orphan-old", now - timedelta(days=1)),
+            ("workspaces/1/s/orphan-young", now),
+        ):
+            fake_storage.objects[key] = b"orphan"
+            fake_storage.last_modified[key] = touched
+            db.add(
+                WorkspaceObject(
+                    object_key_hash=ws.object_key_hash(key),
+                    object_name=key,
+                    created_at=touched,
+                    last_touched_at=touched,
+                )
+            )
+        await db.commit()
+
+        result = await ws.purge_orphan_objects(db, now=now, grace_seconds=3600)
+        await db.commit()
+        assert result["deleted"] == 1
+        assert "workspaces/1/s/orphan-old" not in fake_storage.objects
+        assert "workspaces/1/s/orphan-young" in fake_storage.objects
+        assert referenced in fake_storage.objects, "仍被 manifest 引用的对象绝不能删"
+
+
+async def test_purge_conditional_delete_never_removes_reactivated_row(
+    factory, fake_storage, monkeypatch
+):
+    """F4：状态在读取后被并发改回 active → 条件 DELETE 必须 0 行。"""
+    async with factory() as db:
+        await _write(db, "race.txt", b"x")
+        await db.commit()
+        deleted = await ws.delete_file(
+            db, organization_id=ORG, user_id=USER, session_id=SESSION, path="race.txt"
+        )
+        await db.commit()
+        file_id = deleted.id
+        storage = deleted.storage_object_name
+
+        # 并发重新激活（另一事务已提交 active 状态）。
+        reactivated = (
+            (await db.execute(select(WorkspaceFile).where(WorkspaceFile.id == file_id)))
+            .scalars()
+            .first()
+        )
+        reactivated.status = "active"
+        reactivated.deleted_at = None
+        await db.commit()
+
+        # 模拟清理方看到一个陈旧的 deleted 快照（读取与 DELETE 之间的窗口）。
+        stale = SimpleNamespace(id=file_id, status="deleted", storage_object_name=storage)
+
+        async def _stale_loader(_db, _file_id):
+            return stale
+
+        monkeypatch.setattr(ws, "_load_purge_row", _stale_loader)
+        assert await ws.purge_tombstone(db, file_id=file_id) is False
+        await db.commit()
+
+        still = (
+            (await db.execute(select(WorkspaceFile).where(WorkspaceFile.id == file_id)))
+            .scalars()
+            .first()
+        )
+        assert still is not None and still.status == "active"
+        assert storage in fake_storage.objects
 
 
 async def test_rename_delete_releases_and_cleans_objects(factory, fake_storage):
@@ -504,141 +657,6 @@ async def test_session_delete_hook_releases_usage_and_purges(factory, fake_stora
         assert again["files"] == 0
 
 
-async def test_rollback_never_deletes_shared_content_addressed_object(factory, fake_storage):
-    """F1：回滚不得删除最终对象——并发同内容写者可能已提交引用它。"""
-    # 写者 A：模拟「已复制最终对象、manifest flush 失败」；不碰真实 DB 事务。
-    fake_db = MagicMock()
-    fake_db.add = MagicMock()
-    fake_db.rollback = AsyncMock()
-    winner_key: dict[str, str] = {}
-
-    async def _interleaved_flush():
-        # 写者 A 已复制最终对象；在它 flush 失败/回滚之前，写者 B 用真实 DB
-        # 写入同路径同内容并提交（这正是内容寻址共享窗口）。
-        async with factory() as db_b:
-            row_b = await _write(db_b, "shared.txt", b"same")
-            await db_b.commit()
-            winner_key["key"] = row_b.storage_object_name
-        raise RuntimeError("manifest failure")
-
-    fake_db.flush = _interleaved_flush
-
-    async def _no_usage(*args, **kwargs):
-        return {}
-
-    async def _no_row(*args, **kwargs):
-        return None
-
-    original_usage = ws.apply_usage_delta
-    original_find = ws._find_row
-    ws.apply_usage_delta = _no_usage
-    ws._find_row = _no_row
-    try:
-        with pytest.raises(RuntimeError):
-            await ws.write_file(
-                fake_db,
-                organization_id=ORG,
-                user_id=USER,
-                session_id=SESSION,
-                path="shared.txt",
-                content=b"same",
-                verify_session=False,
-            )
-    finally:
-        ws.apply_usage_delta = original_usage
-        ws._find_row = original_find
-
-    key = winner_key["key"]
-    assert key in fake_storage.objects, "A 的回滚不得删除 B 已提交引用的最终对象"
-    async with factory() as db:
-        _, payload = await ws.read_file(
-            db, organization_id=ORG, user_id=USER, session_id=SESSION, path="shared.txt"
-        )
-        assert payload == b"same"
-
-
-async def test_overwrite_cleans_old_object_after_commit_and_zero_refs(factory, fake_storage):
-    async with factory() as db:
-        first = await _write(db, "doc.txt", b"v1")
-        await db.commit()
-        old_key = first.storage_object_name
-
-        second = await _write(db, "doc.txt", b"v2")
-        await db.commit()
-        await db.refresh(second)
-        assert second.storage_object_name != old_key
-        # 提交前旧对象仍在（rollback 安全）；提交后 cleanup 才删除。
-        assert old_key in fake_storage.objects
-        assert await ws.cleanup_replaced_object(db, second) is True
-        await db.commit()
-        assert old_key not in fake_storage.objects
-        assert second.storage_object_name in fake_storage.objects
-
-
-async def test_orphan_gc_grace_and_reference_count(factory, fake_storage):
-    now = datetime.now(UTC)
-    async with factory() as db:
-        row = await _write(db, "kept.txt", b"kept")
-        await db.commit()
-        referenced = row.storage_object_name
-        # 直接注入两个孤儿对象：一个旧（可删）、一个新（宽限期内保留）。
-        fake_storage.objects["workspaces/1/s/orphan-old"] = b"old"
-        fake_storage.objects["workspaces/1/s/orphan-young"] = b"young"
-        fake_storage.last_modified["workspaces/1/s/orphan-old"] = now - timedelta(days=1)
-        fake_storage.last_modified["workspaces/1/s/orphan-young"] = now
-        fake_storage.last_modified[referenced] = now - timedelta(days=1)
-
-        result = await ws.purge_orphan_objects(db, now=now, grace_seconds=3600)
-        await db.commit()
-        assert result["deleted"] == 1
-        assert "workspaces/1/s/orphan-old" not in fake_storage.objects
-        assert "workspaces/1/s/orphan-young" in fake_storage.objects
-        assert referenced in fake_storage.objects, "仍被 manifest 引用的对象绝不能删"
-
-
-async def test_purge_conditional_delete_never_removes_reactivated_row(
-    factory, fake_storage, monkeypatch
-):
-    """F4：状态在读取后被并发改回 active → 条件 DELETE 必须 0 行。"""
-    async with factory() as db:
-        await _write(db, "race.txt", b"x")
-        await db.commit()
-        deleted = await ws.delete_file(
-            db, organization_id=ORG, user_id=USER, session_id=SESSION, path="race.txt"
-        )
-        await db.commit()
-        file_id = deleted.id
-        storage = deleted.storage_object_name
-
-        # 并发重新激活（另一事务已提交 active 状态）。
-        reactivated = (
-            (await db.execute(select(WorkspaceFile).where(WorkspaceFile.id == file_id)))
-            .scalars()
-            .first()
-        )
-        reactivated.status = "active"
-        reactivated.deleted_at = None
-        await db.commit()
-
-        # 模拟清理方看到一个陈旧的 deleted 快照（读取与 DELETE 之间的窗口）。
-        stale = SimpleNamespace(id=file_id, status="deleted", storage_object_name=storage)
-
-        async def _stale_loader(_db, _file_id):
-            return stale
-
-        monkeypatch.setattr(ws, "_load_purge_row", _stale_loader)
-        assert await ws.purge_tombstone(db, file_id=file_id) is False
-        await db.commit()
-
-        still = (
-            (await db.execute(select(WorkspaceFile).where(WorkspaceFile.id == file_id)))
-            .scalars()
-            .first()
-        )
-        assert still is not None and still.status == "active"
-        assert storage in fake_storage.objects
-
-
 async def test_write_file_retries_mysql_deadlock_with_rollback(monkeypatch):
     """F3：死锁 1213 先 rollback 再有界重试，不能把坏事务继续用。"""
     fake_db = MagicMock()
@@ -710,3 +728,102 @@ async def test_write_file_non_deadlock_operational_error_is_not_retried(monkeypa
             content=b"x",
         )
     assert calls["n"] == 1
+
+
+async def test_orphan_gc_cursor_reaches_orphan_after_200_referenced(factory, fake_storage):
+    """M1：前 200 个对象全被引用时，下一轮游标必须继续扫到后面的孤儿。"""
+    now = datetime.now(UTC)
+    async with factory() as db:
+        referenced_keys = []
+        for i in range(200):
+            key = f"workspaces/1/ref/{i:04d}"
+            referenced_keys.append(key)
+            fake_storage.objects[key] = b"ref"
+            db.add(
+                WorkspaceFile(
+                    id=str(uuid.uuid4()),
+                    organization_id=ORG,
+                    user_id=USER,
+                    session_id=SESSION,
+                    path=f"ref/{i:04d}.txt",
+                    size=3,
+                    sha256="a" * 64,
+                    mime_type="text/plain; charset=utf-8",
+                    storage_object_name=key,
+                    status="active",
+                )
+            )
+            db.add(
+                WorkspaceObject(
+                    object_key_hash=ws.object_key_hash(key),
+                    object_name=key,
+                    created_at=now - timedelta(days=1),
+                    last_touched_at=now - timedelta(days=1),
+                )
+            )
+        orphan = "workspaces/1/zzz-orphan"
+        fake_storage.objects[orphan] = b"orphan"
+        db.add(
+            WorkspaceObject(
+                object_key_hash=ws.object_key_hash(orphan),
+                object_name=orphan,
+                created_at=now - timedelta(days=1),
+                last_touched_at=now - timedelta(days=1),
+            )
+        )
+        await db.commit()
+
+        first = await ws.purge_orphan_objects(db, grace_seconds=0, limit=200)
+        await db.commit()
+        assert first["scanned"] == 200
+        assert first["deleted"] == 0
+        assert first["next_cursor"] is not None
+
+        second = await ws.purge_orphan_objects(
+            db, grace_seconds=0, limit=200, cursor=first["next_cursor"]
+        )
+        await db.commit()
+        assert second["deleted"] == 1
+        assert orphan not in fake_storage.objects
+        assert all(key in fake_storage.objects for key in referenced_keys)
+
+
+async def test_gc_rechecks_refs_after_initial_scan(factory, fake_storage, monkeypatch):
+    """M2：候选扫描后、锁行删除前出现的 manifest 引用必须阻止删除。"""
+    now = datetime.now(UTC)
+    key = "workspaces/1/race/tombstone"
+    async with factory() as db:
+        fake_storage.objects[key] = b"payload"
+        db.add(
+            WorkspaceObject(
+                object_key_hash=ws.object_key_hash(key),
+                object_name=key,
+                created_at=now - timedelta(days=1),
+                last_touched_at=now - timedelta(days=1),
+            )
+        )
+        await db.commit()
+
+        async def _racing_reference():
+            async with factory() as other:
+                other.add(
+                    WorkspaceFile(
+                        id=str(uuid.uuid4()),
+                        organization_id=ORG,
+                        user_id=USER,
+                        session_id=SESSION,
+                        path="race/winner.txt",
+                        size=7,
+                        sha256="b" * 64,
+                        mime_type="text/plain; charset=utf-8",
+                        storage_object_name=key,
+                        status="active",
+                    )
+                )
+                await other.commit()
+
+        monkeypatch.setattr(ws, "gc_before_row_lock", _racing_reference)
+        result = await ws.purge_orphan_objects(db, grace_seconds=0, limit=10)
+        await db.commit()
+        assert result["deleted"] == 0
+        assert key in fake_storage.objects, "锁行后重数引用必须看到并发写入的引用"

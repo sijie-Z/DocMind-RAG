@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select, text
@@ -21,7 +22,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401
 from app.core.database import Base
-from app.models.workspace import WorkspaceFile, WorkspaceUsage
+from app.models.workspace import WorkspaceFile, WorkspaceObject, WorkspaceUsage
 from app.services import workspace_service as ws
 
 MYSQL_URL = os.environ.get("WORKSPACE_MYSQL_TEST_URL", "").strip()
@@ -77,6 +78,10 @@ class FakeStorage:
 async def test_mysql_ten_way_concurrent_writes_are_stable():
     engine = create_async_engine(MYSQL_URL)
     maker = async_sessionmaker(engine, expire_on_commit=False)
+    import app.core.database as db_module
+
+    original_session_local = db_module.AsyncSessionLocal
+    db_module.AsyncSessionLocal = maker
     store = FakeStorage()
     ws.minio_client.put_object = store.put_object
     ws.minio_client.get_object = store.get_object
@@ -184,4 +189,104 @@ async def test_mysql_ten_way_concurrent_writes_are_stable():
         assert int(usage.total_files) == int(active)
         assert int(usage.total_bytes) == int(total_bytes)
     finally:
+        db_module.AsyncSessionLocal = original_session_local
+        await engine.dispose()
+
+
+async def test_mysql_gc_rechecks_reference_after_scan():
+    """M2 MySQL 探针：候选扫描后插入 manifest 引用，GC 锁行重数后不得删除。"""
+    engine = create_async_engine(MYSQL_URL)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    import app.core.database as db_module
+
+    original_session_local = db_module.AsyncSessionLocal
+    db_module.AsyncSessionLocal = maker
+    store = FakeStorage()
+    ws.minio_client.put_object = store.put_object
+    ws.minio_client.get_object = store.get_object
+    ws.minio_client.copy_object = store.copy_object
+    ws.minio_client.remove_object = store.remove_object
+    ws.minio_client.list_objects = store.list_objects
+    ws.minio_client.stat_object = store.stat_object
+
+    org, user = 5803, 5803
+    session_id = f"mysql-race-{uuid.uuid4().hex[:8]}"
+    key = f"workspaces/{org}/{session_id}/race/win"
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with maker() as db:
+            await db.execute(text("SET FOREIGN_KEY_CHECKS=0"))
+            await db.execute(
+                text(
+                    "INSERT INTO organizations (id, name, color, is_private, level, sort_order, owner_id, created_at, updated_at) "
+                    "VALUES (:id, 'probe5803', '#18a058', 0, 1, 0, :owner, NOW(), NOW()) "
+                    "ON DUPLICATE KEY UPDATE name=name"
+                ),
+                {"id": org, "owner": user},
+            )
+            await db.execute(
+                text(
+                    "INSERT INTO users (id, username, email, hashed_password, organization_id, role, is_active, is_superuser, scim_managed, created_at, updated_at) "
+                    "VALUES (:id, 'probe5803', 'probe5803@example.com', 'h', :org, 'user', 1, 0, 0, NOW(), NOW()) "
+                    "ON DUPLICATE KEY UPDATE username=username"
+                ),
+                {"id": user, "org": org},
+            )
+            await db.execute(
+                text(
+                    "INSERT INTO chat_sessions (id, user_id, organization_id, title, status, message_count, next_message_seq, created_at, updated_at) "
+                    "VALUES (:sid, :uid, :org, 'probe5803', 'ACTIVE', 0, 0, NOW(), NOW())"
+                ),
+                {"sid": session_id, "uid": user, "org": org},
+            )
+            await db.execute(text("SET FOREIGN_KEY_CHECKS=1"))
+            await db.commit()
+        async with maker() as db:
+            store.objects[key] = b"payload"
+            db.add(
+                WorkspaceObject(
+                    object_key_hash=ws.object_key_hash(key),
+                    object_name=key,
+                    created_at=datetime.now(UTC) - timedelta(days=1),
+                    last_touched_at=datetime.now(UTC) - timedelta(days=1),
+                )
+            )
+            await db.commit()
+
+            inserted = {"done": False}
+
+            async def _racing_reference():
+                # 候选集可能包含同库其它用例的登记行；只插入一次引用。
+                if inserted["done"]:
+                    return
+                inserted["done"] = True
+                async with maker() as other:
+                    other.add(
+                        WorkspaceFile(
+                            id=str(uuid.uuid4()),
+                            organization_id=org,
+                            user_id=user,
+                            session_id=session_id,
+                            path="race/winner.txt",
+                            size=7,
+                            sha256="b" * 64,
+                            mime_type="text/plain; charset=utf-8",
+                            storage_object_name=key,
+                            status="active",
+                        )
+                    )
+                    await other.commit()
+
+            original_hook = ws.gc_before_row_lock
+            ws.gc_before_row_lock = _racing_reference
+            try:
+                result = await ws.purge_orphan_objects(db, grace_seconds=0, limit=10)
+                await db.commit()
+                assert "deleted" in result
+            finally:
+                ws.gc_before_row_lock = original_hook
+            assert key in store.objects, "GC 锁行重数必须看到扫描后提交的引用"
+    finally:
+        db_module.AsyncSessionLocal = original_session_local
         await engine.dispose()
