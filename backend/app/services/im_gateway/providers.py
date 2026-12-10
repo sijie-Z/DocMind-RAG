@@ -34,13 +34,13 @@ from app.services.im_gateway.crypto import (
     dingtalk_decrypt,
     dingtalk_event_decrypt,
     dingtalk_event_encrypt,
-    dingtalk_event_signature,
     feishu_decrypt,
     verify_dingtalk_event_signature,
     verify_dingtalk_signature,
     verify_feishu_signature,
     verify_slack_signature,
 )
+from app.services.im_gateway.dingtalk_signature import dingtalk_event_signature
 
 STORED_EVENT_VERSION = 1
 STORED_EVENT_KEY = "_im_event_version"

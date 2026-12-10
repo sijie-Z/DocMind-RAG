@@ -30,6 +30,9 @@ from app.core.config import settings
 from app.core.database import Base
 from app.models.im_gateway import IMChannelConfig, IMInboundEvent
 from app.services.im_gateway import crypto
+from app.services.im_gateway.dingtalk_signature import (
+    dingtalk_event_signature as _dingtalk_event_sig,
+)
 from app.services.im_gateway.senders import SendOutcome
 
 BASE = "/api/v1/im"
@@ -90,14 +93,6 @@ def _dingtalk_event_encrypt(payload: dict, owner_key: str = "ding-app-key") -> s
     plain += bytes([pad]) * pad
     encryptor = Cipher(algorithms.AES(key), modes.CBC(key[:16])).encryptor()
     return base64.b64encode(encryptor.update(plain) + encryptor.finalize()).decode()
-
-
-def _dingtalk_event_sig(token: str, ts: str, nonce: str, encrypted: str) -> str:
-    # 测试复刻钉钉官方 SHA-1 签名协议（协议固定、非密码学用途）。
-    return hashlib.sha1(  # lgtm[py/weak-sensitive-data-hashing]
-        "".join(sorted([token, ts, nonce, encrypted])).encode(),
-        usedforsecurity=False,
-    ).hexdigest()
 
 
 def _dingtalk_event_decrypt(encrypted: str) -> str:
