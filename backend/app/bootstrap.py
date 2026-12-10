@@ -732,6 +732,31 @@ def build_lifespan(deps: LifespanDeps):
                     "OUTBOUND_WEBHOOKS_ENABLED=false 或入口不适用，出站 Webhook poll 不启动"
                 )
 
+            # 批次五十七：IM 网关 outbox poll（IM_GATEWAY_ENABLED 门控，默认关）。
+            # 入站端点只验签登记（202），本循环负责绑定解析/Agent 运行/回复发送；
+            # web/worker 入口都启动，多实例靠 FOR UPDATE SKIP LOCKED + token fencing
+            # 互斥（与入站 webhook 同语义）。启用时先做 fail-closed key 校验。
+            im_gateway_task: asyncio.Task | None = None
+            if settings.IM_GATEWAY_ENABLED:
+                from app.services.im_gateway.crypto import validate_im_settings
+                from app.services.im_gateway.service import im_gateway_service
+
+                validate_im_settings()
+                if get_active_entrypoint() in ("web", "worker"):
+                    im_gateway_task = asyncio.create_task(im_gateway_service.poll_loop())
+                    logger.info(
+                        "IM 网关 outbox poll 已启动（entrypoint=%s, interval=%ss）",
+                        get_active_entrypoint(),
+                        settings.IM_WORKER_POLL_SECONDS,
+                    )
+                else:
+                    logger.info(
+                        "IM 网关 outbox poll 仅在 web/worker 入口启动（当前 entrypoint=%s）",
+                        get_active_entrypoint(),
+                    )
+            else:
+                logger.info("IM_GATEWAY_ENABLED=false，IM 网关 outbox poll 不启动")
+
             logger.info("所有服务初始化完成")
 
             # issue #477：持久终端回收循环（web 入口；worker 不跑）。
@@ -817,6 +842,15 @@ def build_lifespan(deps: LifespanDeps):
                 logger.info("出站 Webhook 投递 poll 已取消")
         except Exception as e:
             logger.warning(f"取消出站 Webhook 投递 poll 失败: {e}")
+
+        # 取消 IM 网关 outbox poll（在途处理随事件循环终止；processing/replying
+        # 行由租约超时后重新领取，不丢事件）
+        try:
+            if im_gateway_task:
+                im_gateway_task.cancel()
+                logger.info("IM 网关 outbox poll 已取消")
+        except Exception as e:
+            logger.warning(f"取消 IM 网关 outbox poll 失败: {e}")
 
         # 持久终端收尾（issue #477）：停回收循环 + 关闭本地会话（尽力而为）
         try:

@@ -30,6 +30,7 @@ from app.api.v1.endpoints import (
     documents,
     eval_rubrics,
     files,
+    im_gateway,
     knowledge,
     knowledge_bases,
     knowledge_sources,
@@ -141,6 +142,9 @@ ROUTER_SPECS: dict[str, tuple[APIRouter, str, list[str], str]] = {
     # issue #478：入站 webhook + 规则管理。入站端点无需 JWT（HMAC 验签），
     # 管理端点 require_org_admin；归 agent bundle（投递最终跑 Agent 会话）。
     "webhooks": (webhooks.router, "/webhooks", ["Webhook"], "agent"),
+    # 批次五十七：IM 网关（飞书/钉钉/Slack）。入站端点只认证 provider 签名 +
+    # channel 绑定（无 JWT）；管理端点 require_org_admin；归 agent bundle。
+    "im_gateway": (im_gateway.router, "/im", ["IM网关"], "agent"),
 }
 
 ALL_BUNDLES: list[str] = ["core", "rag", "agent", "observability"]
