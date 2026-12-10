@@ -370,6 +370,27 @@ def _is_safe_select_sql(sql: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _workspace_session(run_context: Any) -> str | None:
+    """从 RunContext 取**原始**聊天会话 id；前缀形态/缺省一律视为无工作区。"""
+    session_id = getattr(run_context, "session_id", None) if run_context else None
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    if session_id.startswith("session:"):
+        return None
+    return session_id
+
+
+def _workspace_policy(run_context: Any) -> str:
+    extra = getattr(run_context, "extra", None) if run_context else None
+    policy = extra.get("workspace_access", "rw") if isinstance(extra, dict) else "rw"
+    return policy if policy in ("rw", "ro", "none") else "none"
+
+
+def _references_workspace(code: str) -> bool:
+    """AST 模式的工作区引用检测（拒绝宿主路径直通，不是内容审查）。"""
+    return "/workspace" in code or "DOCMIND_WORKSPACE" in code
+
+
 def _ast_safety_check(code: str) -> tuple[bool, str]:
     """AST-level safety validation for the in-process Python sandbox.
 
@@ -575,7 +596,13 @@ async def _run_ast_subprocess(
     # HITL：宿主进程内执行任意代码 —— 声明高危，审批门（approval.py）据此判定。
     risk_level="high",
 )
-async def execute_python(code: str, **_: Any) -> str | ToolResult:
+async def execute_python(
+    code: str,
+    organization_id: int | None = None,
+    user_id: int | None = None,
+    run_context: Any = None,
+    **_: Any,
+) -> str | ToolResult:
     from app.agent.tools.docker_sandbox import (
         DockerSandboxError,
         DockerSandboxTimeout,
@@ -596,6 +623,41 @@ async def execute_python(code: str, **_: Any) -> str | ToolResult:
         return ToolResult.fail(code="sandbox_unavailable", message=str(e))
 
     if mode == "docker":
+        workspace = None
+        workspace_session = _workspace_session(run_context)
+        if workspace_session:
+            from app.core.database import AsyncSessionLocal
+            from app.services import workspace_service
+
+            if organization_id is None or user_id is None:
+                return ToolResult.fail(
+                    code="workspace_forbidden",
+                    message="缺少组织/用户上下文，拒绝挂载会话工作区",
+                    meta=ToolMeta(sandbox="docker"),
+                )
+            try:
+                async with AsyncSessionLocal() as db:
+                    workspace = await workspace_service.materialize_execution_workspace(
+                        db,
+                        organization_id=int(organization_id),
+                        user_id=int(user_id),
+                        session_id=workspace_session,
+                        policy=_workspace_policy(run_context),
+                    )
+            except Exception as exc:  # noqa: BLE001 — 工作区不可用时 fail-closed
+                from app.exceptions import AppError
+
+                message = (
+                    exc.message
+                    if isinstance(exc, AppError)
+                    else f"会话工作区不可用（{type(exc).__name__}）"
+                )
+                logger.warning("workspace mount refused: %s: %s", type(exc).__name__, exc)
+                return ToolResult.fail(
+                    code="workspace_unavailable",
+                    message=message,
+                    meta=ToolMeta(sandbox="docker"),
+                )
         try:
             output = await run_in_docker(
                 code,
@@ -607,6 +669,8 @@ async def execute_python(code: str, **_: Any) -> str | ToolResult:
                 # 因此 Docker 运行时失败也以 ToolResult.fail 呈现（不落进程内、
                 # 也不伪装成功）。默认字符串契约保留给 workflow 节点。
                 raise_on_error=True,
+                workspace_dir=workspace.host_dir if workspace else None,
+                workspace_writable=workspace.writable if workspace else True,
             )
         except DockerSandboxTimeout as e:
             return ToolResult.fail(
@@ -626,9 +690,36 @@ async def execute_python(code: str, **_: Any) -> str | ToolResult:
                 message=str(e),
                 meta=ToolMeta(sandbox="docker"),
             )
+        finally:
+            # copy-out：容器正常/异常退出都同步已写回的文件；随后必清理宿主
+            # 临时目录（不把会话内容留在宿主临时空间）。
+            sync_error = ""
+            if workspace is not None:
+                try:
+                    result = await workspace.sync_back()
+                    if result.get("errors"):
+                        sync_error = "; ".join(str(item) for item in result["errors"][:5])
+                        logger.warning("workspace sync-back partial: %s", sync_error)
+                except Exception:  # noqa: BLE001 — 同步失败不掩盖执行结果
+                    sync_error = "workspace_sync_failed"
+                    logger.warning("workspace sync-back failed", exc_info=True)
+                finally:
+                    workspace.cleanup()
+            if sync_error:
+                logger.info("workspace sync note: %s", sync_error)
+        if len(output) > 10000:
+            output = output[:10000] + "\n...[output truncated]"
         return ToolResult.ok(data=output, meta=ToolMeta(sandbox="docker"))
 
     # ── Explicit "ast": parent-side AST gate, child-process execution ─
+    # AST 模式没有宿主路径直通：代码引用工作区路径时明确拒绝（不把宿主目录
+    # 暴露给进程内沙箱）。正常代码不受影响。
+    if _workspace_session(run_context) and _references_workspace(code):
+        return ToolResult.fail(
+            code="workspace_requires_docker",
+            message="会话工作区读写需要 Docker 沙箱；AST 模式不提供宿主路径直通",
+            meta=ToolMeta(sandbox="ast"),
+        )
     ok, reason = _ast_safety_check(code)
     if not ok:
         # 保持旧契约：AST 拒绝与子进程内的运行时错误一样，都是内容型错误串

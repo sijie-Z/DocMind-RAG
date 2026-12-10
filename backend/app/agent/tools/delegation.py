@@ -103,6 +103,8 @@ async def delegate_subtask(
     # 批次十四 C4：父运行的组织工具白名单随 RunContext 下传；子代理在
     # SUBAGENT_ALLOWED_TAGS 之上再叠加该名单（永不比父更宽）。
     tool_whitelist: list[str] | None = None
+    session_id: str | None = None
+    workspace_access = "none"
     if run_context is not None:
         extra = getattr(run_context, "extra", None)
         if isinstance(extra, dict):
@@ -111,6 +113,14 @@ async def delegate_subtask(
                 isinstance(name, str) for name in raw_whitelist
             ):
                 tool_whitelist = raw_whitelist
+            # 批次五十八：子代理继承父运行的会话工作区策略（缺省 none 是
+            # fail-closed；父为 rw/ro 时与父一致，绝不放大）。
+            raw_access = extra.get("workspace_access", "none")
+            if raw_access in ("rw", "ro", "none"):
+                workspace_access = raw_access
+        raw_session = getattr(run_context, "session_id", None)
+        if isinstance(raw_session, str) and raw_session and not raw_session.startswith("session:"):
+            session_id = raw_session
     if not user_id and not internal_system_task:
         return ToolResult.fail(
             code="auth_required",
@@ -142,6 +152,8 @@ async def delegate_subtask(
         parent_context=context,
         per_task_timeout=PER_TASK_TIMEOUT,
         tool_whitelist=tool_whitelist,
+        session_id=session_id,
+        workspace_access=workspace_access,
     )
     elapsed = time.perf_counter() - start
 

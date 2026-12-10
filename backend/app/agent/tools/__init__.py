@@ -26,4 +26,5 @@ from app.agent.tools import (
     translation,  # noqa: F401
     utility,  # noqa: F401
     web_search,  # noqa: F401
+    workspace,  # noqa: F401  — 会话工作区（批次五十八；扩展面 enabled_predicate）
 )

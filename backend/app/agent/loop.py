@@ -199,6 +199,7 @@ class PERAgentLoop:
         execution_mode: str = "dag",
         *,
         internal_system_task: bool = False,
+        workspace_access: str = "rw",
     ):
         # A2 P0（fail-closed）：PER 运行必须有组织上下文；默认值不再回落到 1 号组织。
         if organization_id is None:
@@ -227,6 +228,11 @@ class PERAgentLoop:
         # 仅显式标记的系统任务可在无 viewer 时按组织级可见性读取；
         # 该标记经 executor → RunContext → 工具 ACL 守门向下传递。
         self.internal_system_task = internal_system_task
+        # 批次五十八：会话工作区访问策略（rw/ro/none）。非法值一律降级为
+        # none（fail-closed），子代理由 delegation 显式继承父策略。
+        self.workspace_access = (
+            workspace_access if workspace_access in ("rw", "ro", "none") else "none"
+        )
         self._execution_mode = execution_mode
         # 提示词版本追踪（P1）：真实 PromptTemplate 行可由 set_prompt_template
         # 注入，run() 起点据此派生 prompt_id/version。**当前生产路径无调用者**
@@ -923,6 +929,9 @@ class PERAgentLoop:
                 self.executor.reset_for_request()
                 self._arm_executor_hitl()
                 self.executor.internal_system_task = self.internal_system_task
+                # 批次五十八：原始会话 id / 工作区策略经执行器进入 RunContext。
+                self.executor.session_id = session_id
+                self.executor.workspace_access = self.workspace_access
                 execution_output = ""
                 legacy_chunks: dict[str, list[str]] = {}
                 try:
