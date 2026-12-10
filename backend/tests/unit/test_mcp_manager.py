@@ -315,7 +315,7 @@ async def test_status_view_started_tool_names_and_description(registry_isolation
 @pytest.mark.asyncio
 async def test_status_reports_connect_failure_and_clears_stale_error(registry_isolation):
     """接入失败原文进状态视图；成功接入清除历史错误；shutdown 清空。"""
-    broken = make_config("broken", args=["-c", "import sys; sys.exit(1)"])
+    broken = make_config("broken", args=["-c", "raise SystemExit(1)"])
     good = make_config("good")
     mgr = MCPManager(configs=[broken, good])
     mgr._last_errors["good"] = "stale-from-previous-run"  # 预置脏状态：成功接入必须清除

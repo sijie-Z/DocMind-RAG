@@ -123,6 +123,95 @@ def test_dns_rebinding_is_closed_by_ip_pinning():
     assert target.host == "example.com"
 
 
+async def _serve_http_once():
+    """本地一次性 HTTP server：返回 200 ok，用于证明连接落到了 pinned IP。"""
+
+    async def handler(reader, writer):
+        try:
+            await asyncio.wait_for(reader.read(4096), timeout=0.5)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            await writer.drain()
+        except Exception:  # noqa: BLE001
+            pass
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:  # noqa: BLE001
+            pass
+
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
+    port = int(server.sockets[0].getsockname()[1])
+    return server, port
+
+
+def test_pinned_transport_refuses_unpinned_host():
+    """传输层 fail-closed：未登记的 host 必须拒绝，即使它能被本地解析/连接。
+
+    变异杀伤力：把 ``if pinned is None: raise`` 改成回退到 host（或直接传 None）
+    时，本测试会真的连上本地 server / 抛非 ConnectError，从而 RED。
+    """
+
+    async def scenario():
+        import httpcore2
+
+        server, port = await _serve_http_once()
+        try:
+            parsed = _parse("https://pinned.example/mcp")
+            client = security.build_pinned_client(parsed, "127.0.0.1", timeout=2, verify_tls=False)
+            try:
+                backend = client._transport._pool._network_backend
+                with pytest.raises(httpcore2.ConnectError):
+                    await backend.connect_tcp("127.0.0.1", port, timeout=0.5)
+            finally:
+                await client.aclose()
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(scenario())
+
+
+def test_pinned_client_uses_validated_ip_without_re_resolution():
+    """DNS rebinding：首次解析只发生一次；请求期使用已固定 IP（不再解析 host）。
+
+    解析器第一次给公网地址、若再次解析会给私网地址；实际请求落到本地 pinned
+    IP 并成功，且解析器调用次数保持 1 —— 证明没有校验后的二次解析窗口。
+    """
+
+    async def scenario():
+        server, port = await _serve_http_once()
+        try:
+            calls: list[tuple[str, int]] = []
+
+            async def resolver(host: str, p: int) -> list[str]:
+                calls.append((host, p))
+                return ["93.184.216.34"] if len(calls) == 1 else ["10.0.0.5"]
+
+            parsed, pinned = await security.resolve_connect_target(
+                f"http://rebind.invalid:{port}/mcp", resolver=resolver, allow_http=True
+            )
+            assert pinned == "93.184.216.34"
+            assert len(calls) == 1
+
+            client = security.build_pinned_client(parsed, "127.0.0.1", timeout=3, verify_tls=False)
+            try:
+                response = await client.get(f"http://rebind.invalid:{port}/ping")
+                assert response.status_code == 200
+                assert response.text == "ok"
+                # 请求期间没有任何二次 DNS 解析。
+                assert len(calls) == 1
+            finally:
+                await client.aclose()
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(scenario())
+
+
 def test_redirects_not_followed_and_tls_default():
     parsed = _parse("https://example.com/mcp")
     client = security.build_pinned_client(parsed, "93.184.216.34", timeout=5, verify_tls=True)
@@ -213,6 +302,23 @@ def test_stdio_arg_bounds(monkeypatch):
         security.validate_stdio_config(
             command="npx", args=["ok\x00bad"], env={}, cwd=None, platform_admin=True
         )
+
+
+def test_stdio_shell_metacharacters_in_args_rejected(monkeypatch):
+    """allowlisted command + 含 shell 元字符的参数也必须拒绝（独立于 allowlist）。"""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "MCP_STDIO_COMMAND_ALLOWLIST", ["npx"])
+    # 正常参数仍允许，确保不是 allowlist/长度分支误杀。
+    security.validate_stdio_config(
+        command="npx", args=["-y", "pkg"], env={}, cwd=None, platform_admin=True
+    )
+    for bad in ("pkg; rm -rf /", "a | b", "`id`", "$(id)", "x > out", "a && b"):
+        with pytest.raises(security.MCPValidationError) as excinfo:
+            security.validate_stdio_config(
+                command="npx", args=["-y", bad], env={}, cwd=None, platform_admin=True
+            )
+        assert excinfo.value.code == "invalid_args", bad
 
 
 # ── 密钥 ─────────────────────────────────────────────────────────────

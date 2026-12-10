@@ -92,7 +92,8 @@ POST /api/v1/mcp/servers
 - **SSRF/传输**：DNS 全解析后逐地址校验，连接固定到已校验 IP（httpcore2
   pinned backend，HTTPS SNI/证书校验仍用原 hostname）；不跟随重定向；
   TLS 默认 verify；http 仅 `MCP_ALLOW_HTTP` 开发开关；stdio 仅平台管理员 +
-  `MCP_STDIO_COMMAND_ALLOWLIST`（默认空 = 全拒），命令不走 shell。
+  `MCP_STDIO_COMMAND_ALLOWLIST`（默认空 = 全拒），命令与参数均拒绝 shell
+  元字符（`; | & \` $ < >` 等），且命令不走 shell。
 - **老 `mcp_call` 工具**（tools/mcp_bridge.py）保持原样（默认禁用、硬编码 2 server），
   属历史通道；新接入一律走本模块。
 
@@ -122,3 +123,5 @@ POST /api/v1/mcp/servers
 - 组织私有 server 的连接/工具在每个进程都注册（谓词按 ContextVar 隔离）；
   单组织 server 数受 `MCP_MAX_SERVERS` 约束，单 server 工具数受
   `MCP_MAX_TOOLS_PER_SERVER` 约束。
+- stdio 参数中的 shell 元字符（`; | & \` $ < >`）会被拒绝（防御纵深）；确需
+  此类字面量参数时请使用 http transport 或封装脚本。

@@ -446,6 +446,10 @@ def validate_stdio_config(
             raise MCPValidationError("invalid_args", "单个参数长度超过上限")
         if "\x00" in text or "\n" in text or "\r" in text:
             raise MCPValidationError("invalid_args", "参数含非法控制字符")
+        # 防御纵深：虽然 SDK 用 exec 数组、永不经过 shell，仍拒绝 shell 元字符，
+        # 避免任何未来接线（或被误当成 shell 的调用方）引入命令拼接面。
+        if _SHELL_META_RE.search(text):
+            raise MCPValidationError("invalid_args", "参数含 shell 元字符（不支持 shell 展开）")
 
     for key in list((env or {}).keys()):
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(key)):
