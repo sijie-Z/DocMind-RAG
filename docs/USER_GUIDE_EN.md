@@ -4,7 +4,7 @@
 >
 > This guide only *references* the sources of truth:
 > - ports, credentials, and service orchestration: `backend/docker-compose.yml` and `backend/.env.docker.example`;
-> - headline numbers (32 built-in tools / 10 tools injected by default / 38 endpoint modules / 52 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
+> - headline numbers (33 built-in tools / 10 tools injected by default / 40 endpoint modules / 52 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
 > - architecture and design rationale: `README.md`, `AGENT_ARCHITECTURE.md`, `docs/decisions/`.
 >
 > 中文版：[USER_GUIDE.md](USER_GUIDE.md)
@@ -398,7 +398,7 @@ ADR-001 once froze "organization = knowledge base" as the product semantic (`doc
 
 ### 3.4 Tools and HITL approval
 
-**Tools**: every tool self-registers via `@register_tool(name=...)`. There are **32 built-in tools** (`docs/facts.json` → `registered_tools`; 11 in `core_tools.py`, 21 in `tools/`; 10 tools injected by default), plus dynamic MCP tools. Parameters use JSON Schema and are converted to OpenAI function-calling format; `tags` drive configuration filtering, and sensitive tools are disabled by default in `DEFAULT_DISABLED_TOOLS`.
+**Tools**: every tool self-registers via `@register_tool(name=...)`. There are **33 built-in tools** (`docs/facts.json` → `registered_tools`; 11 in `core_tools.py`, 21 in `tools/`; 10 tools injected by default), plus dynamic MCP tools. Parameters use JSON Schema and are converted to OpenAI function-calling format; `tags` drive configuration filtering, and sensitive tools are disabled by default in `DEFAULT_DISABLED_TOOLS`.
 
 **HITL (human-in-the-loop)** lets the agent pause before a risky next action:
 
@@ -693,7 +693,7 @@ Successful login returns an envelope:
 
 ### 5.2 Endpoint modules
 
-There are **39 endpoint modules** (`docs/facts.json` → `endpoint_modules`, derived from the `ROUTER_SPECS` table in `backend/app/api/v1/router.py`):
+There are **40 endpoint modules** (`docs/facts.json` → `endpoint_modules`, derived from the `ROUTER_SPECS` table in `backend/app/api/v1/router.py`):
 
 | Module | Prefix | Purpose |
 |--------|--------|---------|
