@@ -29,6 +29,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -123,6 +124,17 @@ class OrgSkillVersion(Base):
     )
     provenance_json: Mapped[Any | None] = mapped_column(
         JSON, comment="来源元数据（如来源任务 id；不存 payload 正文）"
+    )
+    # 批次六十：可选脚本。脚本与结构化 payload 分离保存（payload 哈希不覆盖
+    # 脚本），版本内另有独立 sha256；仅当组织开启 skill_scripts_enabled 时可写。
+    script_entry: Mapped[str | None] = mapped_column(
+        String(64), comment="脚本入口文件名（仅 .py；NULL=无脚本）"
+    )
+    script_source: Mapped[str | None] = mapped_column(
+        Text, comment="脚本源码（有界；仅 Docker 沙箱执行，绝不进程内执行）"
+    )
+    script_sha256: Mapped[str | None] = mapped_column(
+        String(64), comment="脚本源码的 SHA-256（读取/执行前复验）"
     )
     review_status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="pending", comment="pending/approved/rejected"

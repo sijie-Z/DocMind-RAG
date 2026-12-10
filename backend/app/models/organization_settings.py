@@ -65,6 +65,11 @@ class OrganizationSettings(Base):
     tool_whitelist: Mapped[str | None] = mapped_column(
         Text, comment="工具白名单 JSON 数组；NULL=不限制"
     )
+    # 批次六十 D：技能脚本开关（NULL/False=关闭）。只有显式 True 才允许提交/
+    # 执行 skill_script；执行仍然要求 Docker 沙箱可用（AST 模式明确拒绝）。
+    skill_scripts_enabled: Mapped[bool | None] = mapped_column(
+        Boolean, comment="是否允许组织技能携带/执行脚本；NULL/False=关闭"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), onupdate=func.now()

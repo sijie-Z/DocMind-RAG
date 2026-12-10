@@ -205,6 +205,22 @@ def _prepare_script_permissions(script_path: str) -> None:
         ) from exc
 
 
+def _truncate_output(value: str, limit: int) -> str:
+    """响应级输出截断（批次六十）：超限保留尾部并附明确标记。
+
+    注意：这是**返回面**上限，不是容器内写盘/内存上限（后者由 cgroups 的
+    memory/pids 限制承接）；标记让调用方知道内容不完整，绝不静默截断。
+    """
+    if limit <= 0:
+        return ""
+    encoded = value.encode("utf-8")
+    if len(encoded) <= limit:
+        return value
+    marker = "\n...[output truncated]"
+    tail = encoded[-max(0, limit - len(marker.encode("utf-8"))) :]
+    return tail.decode("utf-8", errors="ignore").lstrip("\n") + marker
+
+
 async def _execute_in_docker(
     code: str,
     *,
@@ -215,6 +231,7 @@ async def _execute_in_docker(
     read_only: bool = True,
     workspace_dir: str | None = None,
     workspace_writable: bool = True,
+    max_output_bytes: int | None = None,
 ) -> str:
     """Run code in a container; raise DockerSandboxError on any failure.
 
@@ -315,6 +332,9 @@ async def _execute_in_docker(
 
         out = stdout.decode("utf-8", errors="replace").strip()
         err = stderr.decode("utf-8", errors="replace").strip()
+        if max_output_bytes is not None:
+            out = _truncate_output(out, max_output_bytes)
+            err = _truncate_output(err, max_output_bytes)
 
         if proc.returncode != 0:
             detail = err or out
@@ -352,6 +372,7 @@ async def run_in_docker(
     raise_on_error: bool = False,
     workspace_dir: str | None = None,
     workspace_writable: bool = True,
+    max_output_bytes: int | None = None,
 ) -> str:
     """Execute Python code in an isolated Docker container.
 
@@ -379,6 +400,7 @@ async def run_in_docker(
             read_only=read_only,
             workspace_dir=workspace_dir,
             workspace_writable=workspace_writable,
+            max_output_bytes=max_output_bytes,
         )
     except DockerSandboxError as e:
         if raise_on_error:

@@ -49,6 +49,7 @@ from app.api.v1.endpoints import (
     reviews,
     scheduled_tasks,
     sessions,
+    skill_drafts,
     terminal,
     token_usage,
     user_settings,
@@ -102,6 +103,8 @@ ROUTER_SPECS: dict[str, tuple[APIRouter, str, list[str], str]] = {
     "organizations": (organizations.router, "/organizations", ["组织管理"], "core"),
     # 批次十：评审门控的组织技能库（提议/审核/启用/回滚/归档）。
     "org_skills": (org_skills.router, "/org-skills", ["组织技能"], "agent"),
+    # 批次六十：个人技能草稿（作者私有；提交 → 组织 pending 评审）。
+    "skill_drafts": (skill_drafts.router, "/skill-drafts", ["个人技能草稿"], "agent"),
     "organization_settings": (
         organization_settings.router,
         "/organizations",

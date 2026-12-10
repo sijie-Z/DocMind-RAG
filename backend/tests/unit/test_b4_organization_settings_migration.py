@@ -32,6 +32,8 @@ ORG_SETTINGS_COLUMNS = {
     "allow_privacy_mode",
     "monthly_token_quota",
     "tool_whitelist",
+    # 批次六十 075：技能脚本开关。
+    "skill_scripts_enabled",
     "created_at",
     "updated_at",
 }

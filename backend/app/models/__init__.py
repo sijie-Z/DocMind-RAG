@@ -71,6 +71,7 @@ from app.models.token_usage import TokenUsageRecord
 from app.models.user import User
 from app.models.user_audit import UserActivityLog, UserLoginSession
 from app.models.user_settings import UserSettings
+from app.models.user_skill_draft import USER_SKILL_DRAFT_STATUSES, UserSkillDraft
 from app.models.webhook import (
     WebhookDelivery,
     WebhookDeliveryStatus,
@@ -104,6 +105,8 @@ __all__ = [
     "WORKSPACE_FILE_STATUSES",
     "OrgSkill",
     "OrgSkillVersion",
+    "UserSkillDraft",
+    "USER_SKILL_DRAFT_STATUSES",
     "Organization",
     "OrganizationSettings",
     "OutboundWebhookEndpoint",

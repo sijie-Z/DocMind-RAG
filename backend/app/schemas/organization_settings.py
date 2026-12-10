@@ -15,6 +15,8 @@ class OrganizationSettingsUpdate(BaseModel):
     allow_privacy_mode: bool | None = None
     monthly_token_quota: int | None = Field(None, ge=0)
     tool_whitelist: list[str] | None = None
+    # 批次六十 D：技能脚本开关；NULL/False=关闭（默认），显式 True 才允许。
+    skill_scripts_enabled: bool | None = None
 
     @field_validator("default_provider", "default_model")
     @classmethod

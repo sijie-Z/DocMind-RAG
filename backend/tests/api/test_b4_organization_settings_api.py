@@ -120,6 +120,7 @@ async def test_get_defaults_for_member(api):
         "allow_privacy_mode",
         "monthly_token_quota",
         "tool_whitelist",
+        "skill_scripts_enabled",
     }
     for entry in body["settings"].values():
         assert entry["source"] == "default"
@@ -128,6 +129,7 @@ async def test_get_defaults_for_member(api):
     assert body["settings"]["allow_privacy_mode"]["value"] is True
     assert body["settings"]["monthly_token_quota"]["value"] is None
     assert body["settings"]["tool_whitelist"]["value"] is None
+    assert body["settings"]["skill_scripts_enabled"]["value"] is False
     assert body["usage"]["month_tokens"] == 0
 
 

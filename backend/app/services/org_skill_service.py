@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import logging
@@ -51,6 +52,7 @@ from app.models.org_skill import (
     OrgSkill,
     OrgSkillVersion,
 )
+from app.services.organization_settings_service import organization_settings_service
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +65,11 @@ MAX_DESCRIPTION_CHARS = 300
 MAX_REVIEW_NOTE_CHARS = 200
 MAX_VERSIONS_PER_SKILL = 100
 MAX_TOOL_NAME_CHARS = 64
+MAX_SCRIPT_BYTES = 60 * 1024
+MAX_SCRIPT_ENTRY_CHARS = 64
+
+_SCRIPT_ENTRY_RE = re.compile(r"^[A-Za-z0-9_-]{1,60}\.py$")
+_SCRIPT_FORBIDDEN_CHARS = frozenset("\x00")
 
 PAYLOAD_KEYS = frozenset({"schema_version", "trigger_phrases", "tool_sequence"})
 TOOL_STEP_KEYS = frozenset({"tool_name"})
@@ -148,6 +155,68 @@ def _canonical_json(payload: Any) -> str:
 def payload_digest(payload: Any) -> str:
     """payload 的规范化 SHA-256（用于落库与读取时完整性校验）。"""
     return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def script_digest(source: str) -> str:
+    """脚本源码的 SHA-256（UTF-8）；与 payload 哈希分离。"""
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+def normalize_script(raw: Any) -> dict[str, str] | None:
+    """校验可选脚本条目；``None`` = 无脚本。
+
+    脚本与结构化 payload 分离：这里只做有界性/语法/秘密扫描的前置校验，
+    真正的隔离由 Docker 沙箱执行路径保证。拒绝 NUL 与控制字符（除换行/制表），
+    拒绝超过 64KB、非 UTF-8、非法入口文件名、Python 语法错误与疑似秘密。
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise SkillPayloadError("script 必须是对象", field="script")
+    if set(raw) != {"entry", "source"}:
+        raise SkillPayloadError("script 只允许 entry/source", field="script")
+    entry_raw = raw.get("entry")
+    source_raw = raw.get("source")
+    if not isinstance(entry_raw, str) or not _SCRIPT_ENTRY_RE.match(entry_raw):
+        raise SkillPayloadError(
+            "script.entry 必须是安全的 .py 文件名（字母/数字/下划线/连字符）", field="script"
+        )
+    if not isinstance(source_raw, str) or not source_raw.strip():
+        raise SkillPayloadError("script.source 不能为空", field="script")
+    try:
+        encoded = source_raw.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SkillPayloadError("script.source 必须是合法 UTF-8 文本", field="script") from exc
+    if len(encoded) > MAX_SCRIPT_BYTES:
+        raise SkillPayloadError(f"脚本不得超过 {MAX_SCRIPT_BYTES // 1024}KB", field="script")
+    for ch in source_raw:
+        if ch in _SCRIPT_FORBIDDEN_CHARS:
+            raise SkillPayloadError("script.source 不得包含 NUL 字符", field="script")
+        category = unicodedata.category(ch)
+        if category == "Cc" and ch not in ("\n", "\r", "\t"):
+            raise SkillPayloadError("script.source 不得包含控制字符", field="script")
+    try:
+        ast.parse(source_raw, filename=entry_raw)
+    except SyntaxError as exc:
+        raise SkillPayloadError("script.source Python 语法错误，拒绝保存", field="script") from exc
+    if any(pattern.search(source_raw) for pattern in _SECRET_PATTERNS):
+        raise SkillPayloadError("script.source 疑似包含秘密凭据，拒绝保存", field="script")
+    return {"entry": entry_raw, "source": source_raw, "sha256": script_digest(source_raw)}
+
+
+def _verify_script_integrity(version: OrgSkillVersion) -> None:
+    """脚本字段三态一致性 + 哈希 fail-closed（读/启用/执行前调用）。"""
+    entry = version.script_entry
+    source = version.script_source
+    digest = version.script_sha256
+    if entry is None and source is None and digest is None:
+        return
+    if not entry or source is None or not digest:
+        raise ConflictError("技能脚本元数据不完整", error_code="ORG_SKILL_SCRIPT_CORRUPT")
+    if script_digest(source) != digest:
+        raise ConflictError(
+            "技能脚本内容校验失败（哈希不符）", error_code="ORG_SKILL_SCRIPT_HASH_MISMATCH"
+        )
 
 
 def _reject_unsafe_text(value: str, *, field: str, allow_newlines: bool = False) -> str:
@@ -284,6 +353,16 @@ def _check_description(raw: Any) -> str | None:
     return description
 
 
+def normalize_name(raw: Any) -> str:
+    """公开的名称校验入口（个人草稿/导入导出复用同一规则）。"""
+    return _check_name(raw)
+
+
+def normalize_description(raw: Any) -> str | None:
+    """公开的说明校验入口（仅 UI 字段；仍拒绝秘密/注入标记）。"""
+    return _check_description(raw)
+
+
 def skill_to_dict(skill: OrgSkill) -> dict[str, Any]:
     return {
         "id": skill.id,
@@ -303,7 +382,9 @@ def skill_to_dict(skill: OrgSkill) -> dict[str, Any]:
     }
 
 
-def version_to_dict(version: OrgSkillVersion, *, include_payload: bool = True) -> dict[str, Any]:
+def version_to_dict(
+    version: OrgSkillVersion, *, include_payload: bool = True, include_script_source: bool = False
+) -> dict[str, Any]:
     data: dict[str, Any] = {
         "id": version.id,
         "skill_id": version.skill_id,
@@ -311,6 +392,8 @@ def version_to_dict(version: OrgSkillVersion, *, include_payload: bool = True) -
         "payload_sha256": version.payload_sha256,
         "source": version.source,
         "provenance": version.provenance_json,
+        "script_entry": version.script_entry,
+        "script_sha256": version.script_sha256,
         "review_status": version.review_status,
         "reviewed_by": version.reviewed_by,
         "reviewed_at": version.reviewed_at.isoformat() if version.reviewed_at else None,
@@ -320,6 +403,8 @@ def version_to_dict(version: OrgSkillVersion, *, include_payload: bool = True) -
     }
     if include_payload:
         data["payload"] = version.payload_json
+    if include_script_source:
+        data["script_source"] = version.script_source
     return data
 
 
@@ -366,7 +451,7 @@ async def _get_version(
 
 
 def _verify_version_integrity(version: OrgSkillVersion) -> None:
-    """哈希与归属 fail-closed：内容被篡改的版本拒绝启用/注入。"""
+    """哈希与归属 fail-closed：内容被篡改的版本拒绝启用/注入/执行。"""
     try:
         digest = payload_digest(version.payload_json)
     except (TypeError, ValueError) as exc:
@@ -377,6 +462,7 @@ def _verify_version_integrity(version: OrgSkillVersion) -> None:
         raise ConflictError(
             "技能版本内容校验失败（哈希不符）", error_code="ORG_SKILL_VERSION_HASH_MISMATCH"
         )
+    _verify_script_integrity(version)
 
 
 async def list_skills(
@@ -488,6 +574,25 @@ async def get_skill_detail(
     return item
 
 
+async def load_version(
+    session: AsyncSession,
+    *,
+    organization_id: int,
+    skill_id: str,
+    version_no: int,
+) -> tuple[OrgSkill, OrgSkillVersion, dict[str, Any]]:
+    """读取并校验一个版本（payload + 脚本哈希）；导出/脚本执行共用入口。"""
+    skill = await _get_skill(session, organization_id=organization_id, skill_id=skill_id)
+    version = await _get_version(
+        session,
+        organization_id=organization_id,
+        skill_id=skill_id,
+        version_no=version_no,
+    )
+    normalized = _load_payload_or_conflict(version)
+    return skill, version, normalized
+
+
 async def get_version_detail(
     session: AsyncSession,
     *,
@@ -512,7 +617,7 @@ async def get_version_detail(
         raise ConflictError(
             "技能版本数据损坏，请联系管理员", error_code="ORG_SKILL_VERSION_CORRUPT"
         ) from exc
-    return version_to_dict(version)
+    return version_to_dict(version, include_script_source=True)
 
 
 def diff_versions(base: OrgSkillVersion, target: OrgSkillVersion) -> dict[str, Any]:
@@ -690,6 +795,13 @@ async def _find_skill_id_by_name(
     ).scalar_one_or_none()
 
 
+async def find_skill_id_by_name(
+    session: AsyncSession, *, organization_id: int, name: str
+) -> str | None:
+    """公开的同名查询入口（个人草稿提交时决定新建/追加版本）。"""
+    return await _find_skill_id_by_name(session, organization_id=organization_id, name=name)
+
+
 async def create_proposal(
     session: AsyncSession,
     *,
@@ -700,6 +812,8 @@ async def create_proposal(
     skill_id: str | None = None,
     name: str | None = None,
     description: str | None = None,
+    script: Any | None = None,
+    provenance_extra: dict[str, Any] | None = None,
     commit: bool = True,
 ) -> tuple[OrgSkill, OrgSkillVersion]:
     """写一个 pending 版本（新技能或已有技能追加）。
@@ -708,7 +822,9 @@ async def create_proposal(
     - ``source_task_id`` 必须是**本人 + 本组织 + COMPLETED** 的任务；payload
       缺省时从任务执行快照（checkpoint v1 信封）派生；
     - ``payload`` 与 ``source_task_id`` 只能二选一（来源语义必须唯一）；
-    - 服务端重新校验 payload、计算 sha256，并维护 ``latest_version``。
+    - ``script`` 可选（entry/source）；只有组织 ``skill_scripts_enabled=true``
+      时才允许写入。脚本哈希独立于 payload 哈希；
+    - 服务端重新校验 payload/脚本、计算 sha256，并维护 ``latest_version``。
     """
     if payload is not None and source_task_id is not None:
         raise SkillPayloadError("payload 与 source_task_id 只能二选一", field="payload")
@@ -727,6 +843,18 @@ async def create_proposal(
         normalized = _derive_payload_from_task(task, snapshot)
     else:
         normalized = normalize_payload(payload)
+
+    normalized_script = normalize_script(script)
+    if normalized_script is not None:
+        # 组织级开关是提交门的唯一真源：内部调用同样绕不过去。默认关闭。
+        scripts_enabled = await organization_settings_service.skill_scripts_enabled(
+            session, organization_id
+        )
+        if not scripts_enabled:
+            raise SkillPayloadError(
+                "组织未开启技能脚本（skill_scripts_enabled），不能提交脚本",
+                field="script",
+            )
 
     if skill_id is not None:
         skill = await _get_skill(session, organization_id=organization_id, skill_id=skill_id)
@@ -790,6 +918,8 @@ async def create_proposal(
     provenance: dict[str, Any] = {"source": source}
     if task is not None:
         provenance["source_task_id"] = task.id
+    if provenance_extra:
+        provenance.update(provenance_extra)
     version = OrgSkillVersion(
         id=str(uuid.uuid4()),
         skill_id=skill.id,
@@ -799,6 +929,9 @@ async def create_proposal(
         payload_sha256=payload_digest(normalized),
         source=source,
         provenance_json=provenance,
+        script_entry=normalized_script["entry"] if normalized_script else None,
+        script_source=normalized_script["source"] if normalized_script else None,
+        script_sha256=normalized_script["sha256"] if normalized_script else None,
         review_status=REVIEW_PENDING,
         created_by=user_id,
     )
@@ -817,6 +950,57 @@ async def create_proposal(
         await session.refresh(skill)
         await session.refresh(version)
     return skill, version
+
+
+async def clone_version(
+    session: AsyncSession,
+    *,
+    organization_id: int,
+    user_id: int,
+    source_skill_id: str,
+    source_version_no: int,
+    skill_id: str | None = None,
+    name: str | None = None,
+    description: str | None = None,
+    commit: bool = True,
+) -> tuple[OrgSkill, OrgSkillVersion]:
+    """把任意不可变版本克隆为新的 pending 版本（同组织）。
+
+    - ``skill_id`` 给出 = 向目标技能追加版本；否则用 ``name`` 新建技能；
+    - 源版本 payload/脚本必须通过完整性校验（哈希不符即拒绝）；
+    - 克隆只复制结构化内容，不复制审核结论；新版本仍是 pending，仍需他人审核。
+    """
+    await _get_skill(session, organization_id=organization_id, skill_id=source_skill_id)
+    source_version = await _get_version(
+        session,
+        organization_id=organization_id,
+        skill_id=source_skill_id,
+        version_no=source_version_no,
+    )
+    normalized = _load_payload_or_conflict(source_version)
+    script: dict[str, str] | None = None
+    if source_version.script_entry is not None:
+        if source_version.script_source is None:
+            raise ConflictError("技能脚本元数据不完整", error_code="ORG_SKILL_SCRIPT_CORRUPT")
+        script = {
+            "entry": source_version.script_entry,
+            "source": source_version.script_source,
+        }
+    return await create_proposal(
+        session,
+        organization_id=organization_id,
+        user_id=user_id,
+        payload=normalized,
+        skill_id=skill_id,
+        name=name,
+        description=description,
+        script=script,
+        provenance_extra={
+            "cloned_from_skill_id": source_skill_id,
+            "cloned_from_version_no": source_version_no,
+        },
+        commit=commit,
+    )
 
 
 async def _conditional_header_update(
@@ -1251,20 +1435,27 @@ __all__ = [
     "ORG_SKILL_SOURCES",
     "ORG_SKILL_STATUSES",
     "archive_skill",
+    "clone_version",
     "create_proposal",
     "diff_skill_versions",
     "diff_versions",
     "disable_skill",
     "enable_version",
+    "find_skill_id_by_name",
     "get_skill_detail",
     "get_version_detail",
     "list_runtime_skills",
     "list_skills",
+    "load_version",
     "match_skill",
+    "normalize_description",
+    "normalize_name",
     "normalize_payload",
+    "normalize_script",
     "payload_digest",
     "review_version",
     "rollback_skill",
+    "script_digest",
     "skill_to_dict",
     "version_to_dict",
 ]
