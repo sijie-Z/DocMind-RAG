@@ -265,6 +265,11 @@ async def _op_write(org_id: int, uid: int, session_id: str, path: str, content: 
         )
         await db.commit()
         await db.refresh(row)
+        try:
+            await workspace_service.cleanup_replaced_object(db, row)
+            await db.commit()
+        except Exception:  # noqa: BLE001 — 旧对象留给孤儿 GC
+            await db.rollback()
         await workspace_service.audit_file_action(
             user_id=uid,
             action="file_write",

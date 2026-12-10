@@ -68,6 +68,19 @@ class FakeStorage:
     def remove_object(self, object_name, bucket_name=None):
         self.objects.pop(object_name, None)
 
+    def list_objects(self, prefix="", *, max_items=None):
+        items = [(key, None) for key in sorted(self.objects) if key.startswith(prefix)]
+        return items[:max_items] if max_items is not None else items
+
+    def stat_object(self, object_name, **kwargs):
+        if object_name not in self.objects:
+            raise KeyError(object_name)
+
+        class _Stat:
+            last_modified = None
+
+        return _Stat()
+
 
 @pytest.fixture
 async def factory(tmp_path):
@@ -113,6 +126,11 @@ def fake_storage(monkeypatch):
     monkeypatch.setattr(workspace_service.minio_client, "get_object", storage.get_object)
     monkeypatch.setattr(workspace_service.minio_client, "copy_object", storage.copy_object)
     monkeypatch.setattr(workspace_service.minio_client, "remove_object", storage.remove_object)
+    monkeypatch.setattr(workspace_service.minio_client, "list_objects", storage.list_objects)
+    monkeypatch.setattr(workspace_service.minio_client, "stat_object", storage.stat_object)
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "WORKSPACE_ORPHAN_GRACE_SECONDS", 0)
     return storage
 
 

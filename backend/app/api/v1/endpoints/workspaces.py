@@ -194,6 +194,11 @@ async def write_workspace_file(
         )
         await db.commit()
         await db.refresh(row)
+        try:
+            await workspace_service.cleanup_replaced_object(db, row)
+            await db.commit()
+        except Exception:  # noqa: BLE001 — 旧对象留给孤儿 GC
+            await db.rollback()
         await workspace_service.audit_file_action(
             user_id=current_user.id,
             action="file_write",
@@ -262,6 +267,11 @@ async def upload_workspace_file(
         )
         await db.commit()
         await db.refresh(row)
+        try:
+            await workspace_service.cleanup_replaced_object(db, row)
+            await db.commit()
+        except Exception:  # noqa: BLE001 — 旧对象留给孤儿 GC
+            await db.rollback()
         await workspace_service.audit_file_action(
             user_id=current_user.id,
             action="file_write",

@@ -397,6 +397,13 @@ class AISettings(BaseSettings):
     WORKSPACE_MAX_READ_BYTES: int = 512 * 1024
     # 沙箱挂载时 copy-in 的总字节上限；超过则拒绝执行（不静默给部分快照）。
     WORKSPACE_SANDBOX_MAX_BYTES: int = 64 * 1024 * 1024
+    # 孤儿对象 GC：覆盖写/回滚失败留下的无引用对象，必须超过宽限期才删除，
+    # 避免删掉并发写者刚复制、尚未提交 manifest 的最终对象。
+    WORKSPACE_ORPHAN_GRACE_SECONDS: int = 3600
+    WORKSPACE_ORPHAN_GC_BATCH: int = 200
+    # 事务级并发重试（MySQL 死锁 1213/1205、SQLite locked、唯一键冲突）。
+    # 10 路上限压测下 3 次不够；10 次指数退避是仍可解释的有界值。
+    WORKSPACE_WRITE_RETRY_ATTEMPTS: int = 10
 
     # Persistent terminal（issue #477）：容器持久 PTY + WebSocket。
     # 默认关闭——开启后 backend 进程需要 Docker socket（= 宿主 root 等价权限），

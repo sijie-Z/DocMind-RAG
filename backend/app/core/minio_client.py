@@ -157,5 +157,20 @@ class MinioClient:
             logger.error(f"Error copying object: {e}")
             raise
 
+    def list_objects(self, prefix: str = "", *, max_items: int | None = None):
+        """列出对象 ``(object_name, last_modified)``（孤儿 GC 用）。"""
+        self._ensure_bucket_exists()
+        try:
+            iterator = self.client.list_objects(self.bucket_name, prefix=prefix, recursive=True)
+            out = []
+            for obj in iterator:
+                out.append((obj.object_name, getattr(obj, "last_modified", None)))
+                if max_items is not None and len(out) >= max_items:
+                    break
+            return out
+        except S3Error as e:
+            logger.error(f"Error listing objects: {e}")
+            raise
+
 
 minio_client = MinioClient()

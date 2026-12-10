@@ -12,9 +12,12 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401
@@ -39,6 +42,7 @@ SESSION_OTHER_ORG = "sess-3"
 class FakeStorage:
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
+        self.last_modified: dict[str, object] = {}
 
     def put_object(
         self, object_name, data, length, content_type="application/octet-stream", **kwargs
@@ -71,6 +75,23 @@ class FakeStorage:
 
     def remove_object(self, object_name, bucket_name=None):
         self.objects.pop(object_name, None)
+
+    def list_objects(self, prefix="", *, max_items=None):
+        items = [
+            (key, self.last_modified.get(key))
+            for key in sorted(self.objects)
+            if key.startswith(prefix)
+        ]
+        return items[:max_items] if max_items is not None else items
+
+    def stat_object(self, object_name, **kwargs):
+        if object_name not in self.objects:
+            raise KeyError(object_name)
+
+        class _Stat:
+            last_modified = self.last_modified.get(object_name)
+
+        return _Stat()
 
 
 @pytest.fixture
@@ -125,6 +146,8 @@ def fake_storage(monkeypatch):
     monkeypatch.setattr(ws.minio_client, "get_object", storage.get_object)
     monkeypatch.setattr(ws.minio_client, "copy_object", storage.copy_object)
     monkeypatch.setattr(ws.minio_client, "remove_object", storage.remove_object)
+    monkeypatch.setattr(ws.minio_client, "list_objects", storage.list_objects)
+    monkeypatch.setattr(ws.minio_client, "stat_object", storage.stat_object)
     return storage
 
 
@@ -140,6 +163,8 @@ def reset_limits(monkeypatch):
     monkeypatch.setattr(settings, "WORKSPACE_MAX_BYTES_PER_ORG", 2 * 1024 * 1024 * 1024)
     monkeypatch.setattr(settings, "WORKSPACE_TTL_DAYS", 30)
     monkeypatch.setattr(settings, "WORKSPACE_REAPER_BATCH_SIZE", 100)
+    monkeypatch.setattr(settings, "WORKSPACE_ORPHAN_GRACE_SECONDS", 0)
+    monkeypatch.setattr(settings, "WORKSPACE_WRITE_RETRY_ATTEMPTS", 3)
 
 
 async def _write(db, path, content=b"hello", **kwargs):
@@ -318,7 +343,12 @@ async def test_atomic_write_cleanup_when_manifest_flush_fails(factory, fake_stor
         await db.rollback()
         db.flush = original_flush  # type: ignore[method-assign]
 
-        # 临时对象与最终对象都不得残留；用量计数回滚为 0。
+        # 临时对象必须回收；最终对象是内容寻址共享资源，回滚时**不得**删除
+        # （并发同内容写者可能已提交引用），由引用检查+宽限期的孤儿 GC 回收。
+        assert not any("/.tmp/" in key for key in fake_storage.objects)
+        assert fake_storage.objects
+        await ws.purge_orphan_objects(db, grace_seconds=0)
+        await db.commit()
         assert fake_storage.objects == {}
         usage = await ws.get_usage(db, organization_id=ORG, session_id=SESSION)
         assert usage["session"] == {
@@ -472,3 +502,205 @@ async def test_session_delete_hook_releases_usage_and_purges(factory, fake_stora
         # 幂等：再次调用不产生副作用。
         again = await ws.delete_session_workspace(db, organization_id=ORG, session_id=SESSION)
         assert again["files"] == 0
+
+
+async def test_rollback_never_deletes_shared_content_addressed_object(factory, fake_storage):
+    """F1：回滚不得删除最终对象——并发同内容写者可能已提交引用它。"""
+    # 写者 A：模拟「已复制最终对象、manifest flush 失败」；不碰真实 DB 事务。
+    fake_db = MagicMock()
+    fake_db.flush = AsyncMock(side_effect=RuntimeError("manifest failure"))
+    fake_db.add = MagicMock()
+    fake_db.rollback = AsyncMock()
+
+    async def _no_usage(*args, **kwargs):
+        return {}
+
+    async def _no_row(*args, **kwargs):
+        return None
+
+    original_usage = ws.apply_usage_delta
+    original_find = ws._find_row
+    ws.apply_usage_delta = _no_usage
+    ws._find_row = _no_row
+    try:
+        with pytest.raises(RuntimeError):
+            await ws.write_file(
+                fake_db,
+                organization_id=ORG,
+                user_id=USER,
+                session_id=SESSION,
+                path="shared.txt",
+                content=b"same",
+                verify_session=False,
+            )
+    finally:
+        ws.apply_usage_delta = original_usage
+        ws._find_row = original_find
+
+    # 写者 B（真实 DB）写入同路径同内容并提交。
+    async with factory() as db:
+        row = await _write(db, "shared.txt", b"same")
+        await db.commit()
+        key = row.storage_object_name
+        assert key in fake_storage.objects
+        _, payload = await ws.read_file(
+            db, organization_id=ORG, user_id=USER, session_id=SESSION, path="shared.txt"
+        )
+        assert payload == b"same"
+    # A 的回滚没有删除 B 的对象。
+    assert key in fake_storage.objects
+
+
+async def test_overwrite_cleans_old_object_after_commit_and_zero_refs(factory, fake_storage):
+    async with factory() as db:
+        first = await _write(db, "doc.txt", b"v1")
+        await db.commit()
+        old_key = first.storage_object_name
+
+        second = await _write(db, "doc.txt", b"v2")
+        await db.commit()
+        await db.refresh(second)
+        assert second.storage_object_name != old_key
+        # 提交前旧对象仍在（rollback 安全）；提交后 cleanup 才删除。
+        assert old_key in fake_storage.objects
+        assert await ws.cleanup_replaced_object(db, second) is True
+        await db.commit()
+        assert old_key not in fake_storage.objects
+        assert second.storage_object_name in fake_storage.objects
+
+
+async def test_orphan_gc_grace_and_reference_count(factory, fake_storage):
+    now = datetime.now(UTC)
+    async with factory() as db:
+        row = await _write(db, "kept.txt", b"kept")
+        await db.commit()
+        referenced = row.storage_object_name
+        # 直接注入两个孤儿对象：一个旧（可删）、一个新（宽限期内保留）。
+        fake_storage.objects["workspaces/1/s/orphan-old"] = b"old"
+        fake_storage.objects["workspaces/1/s/orphan-young"] = b"young"
+        fake_storage.last_modified["workspaces/1/s/orphan-old"] = now - timedelta(days=1)
+        fake_storage.last_modified["workspaces/1/s/orphan-young"] = now
+        fake_storage.last_modified[referenced] = now - timedelta(days=1)
+
+        result = await ws.purge_orphan_objects(db, now=now, grace_seconds=3600)
+        await db.commit()
+        assert result["deleted"] == 1
+        assert "workspaces/1/s/orphan-old" not in fake_storage.objects
+        assert "workspaces/1/s/orphan-young" in fake_storage.objects
+        assert referenced in fake_storage.objects, "仍被 manifest 引用的对象绝不能删"
+
+
+async def test_purge_conditional_delete_never_removes_reactivated_row(
+    factory, fake_storage, monkeypatch
+):
+    """F4：状态在读取后被并发改回 active → 条件 DELETE 必须 0 行。"""
+    async with factory() as db:
+        await _write(db, "race.txt", b"x")
+        await db.commit()
+        deleted = await ws.delete_file(
+            db, organization_id=ORG, user_id=USER, session_id=SESSION, path="race.txt"
+        )
+        await db.commit()
+        file_id = deleted.id
+        storage = deleted.storage_object_name
+
+        # 并发重新激活（另一事务已提交 active 状态）。
+        reactivated = (
+            (await db.execute(select(WorkspaceFile).where(WorkspaceFile.id == file_id)))
+            .scalars()
+            .first()
+        )
+        reactivated.status = "active"
+        reactivated.deleted_at = None
+        await db.commit()
+
+        # 模拟清理方看到一个陈旧的 deleted 快照（读取与 DELETE 之间的窗口）。
+        stale = SimpleNamespace(id=file_id, status="deleted", storage_object_name=storage)
+
+        async def _stale_loader(_db, _file_id):
+            return stale
+
+        monkeypatch.setattr(ws, "_load_purge_row", _stale_loader)
+        assert await ws.purge_tombstone(db, file_id=file_id) is False
+        await db.commit()
+
+        still = (
+            (await db.execute(select(WorkspaceFile).where(WorkspaceFile.id == file_id)))
+            .scalars()
+            .first()
+        )
+        assert still is not None and still.status == "active"
+        assert storage in fake_storage.objects
+
+
+async def test_write_file_retries_mysql_deadlock_with_rollback(monkeypatch):
+    """F3：死锁 1213 先 rollback 再有界重试，不能把坏事务继续用。"""
+    fake_db = MagicMock()
+    fake_db.rollback = AsyncMock()
+    sentinel = object()
+    calls = {"n": 0}
+
+    async def _flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OperationalError("SELECT ...", {}, Exception(1213, "Deadlock found"))
+        return sentinel
+
+    monkeypatch.setattr(ws, "_write_file_once", _flaky)
+    result = await ws.write_file(
+        fake_db,
+        organization_id=ORG,
+        user_id=USER,
+        session_id=SESSION,
+        path="retry.txt",
+        content=b"x",
+    )
+    assert result is sentinel
+    assert calls["n"] == 2
+    fake_db.rollback.assert_awaited()
+
+
+async def test_write_file_integrity_conflict_retries_then_409(monkeypatch):
+    """F3：唯一键冲突重试耗尽 → 回滚 + 409 Conflict，不是 PendingRollback。"""
+    fake_db = MagicMock()
+    fake_db.rollback = AsyncMock()
+    calls = {"n": 0}
+
+    async def _conflict(*args, **kwargs):
+        calls["n"] += 1
+        raise IntegrityError("INSERT", {}, Exception(1062, "Duplicate entry"))
+
+    monkeypatch.setattr(ws, "_write_file_once", _conflict)
+    with pytest.raises(ConflictError):
+        await ws.write_file(
+            fake_db,
+            organization_id=ORG,
+            user_id=USER,
+            session_id=SESSION,
+            path="conflict.txt",
+            content=b"x",
+        )
+    assert calls["n"] == 3
+    assert fake_db.rollback.await_count == 3
+
+
+async def test_write_file_non_deadlock_operational_error_is_not_retried(monkeypatch):
+    fake_db = MagicMock()
+    fake_db.rollback = AsyncMock()
+    calls = {"n": 0}
+
+    async def _down(*args, **kwargs):
+        calls["n"] += 1
+        raise OperationalError("SELECT ...", {}, Exception(2003, "Can't connect"))
+
+    monkeypatch.setattr(ws, "_write_file_once", _down)
+    with pytest.raises(OperationalError):
+        await ws.write_file(
+            fake_db,
+            organization_id=ORG,
+            user_id=USER,
+            session_id=SESSION,
+            path="down.txt",
+            content=b"x",
+        )
+    assert calls["n"] == 1
