@@ -22,8 +22,20 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401
 from app.core.database import Base
+from app.models.chat import ChatSession
+from app.models.organization import Organization
+from app.models.user import User
 from app.models.workspace import WorkspaceFile, WorkspaceObject, WorkspaceUsage
 from app.services import workspace_service as ws
+
+_TABLES = [
+    Organization.__table__,
+    User.__table__,
+    ChatSession.__table__,
+    WorkspaceFile.__table__,
+    WorkspaceUsage.__table__,
+    WorkspaceObject.__table__,
+]
 
 MYSQL_URL = os.environ.get("WORKSPACE_MYSQL_TEST_URL", "").strip()
 pytestmark = pytest.mark.skipif(
@@ -116,7 +128,7 @@ async def test_mysql_ten_way_concurrent_writes_are_stable():
     session_id = f"mysql-probe-{uuid.uuid4().hex[:8]}"
     try:
         async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(lambda sc: Base.metadata.create_all(sc, tables=_TABLES))
         async with maker() as db:
             await db.execute(text("SET FOREIGN_KEY_CHECKS=0"))
             await db.execute(
@@ -237,7 +249,7 @@ async def test_mysql_gc_rechecks_reference_after_scan():
     key = f"workspaces/{org}/{session_id}/race/win"
     try:
         async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(lambda sc: Base.metadata.create_all(sc, tables=_TABLES))
         async with maker() as db:
             await db.execute(text("SET FOREIGN_KEY_CHECKS=0"))
             await db.execute(
