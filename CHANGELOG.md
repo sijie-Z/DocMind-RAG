@@ -14,11 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `script_entry` / `script_source` / `script_sha256`；组织设置
   `skill_scripts_enabled` 默认关闭）。组织技能库新增手工创作（空草稿 1–8
   触发短语 + 1–8 工具）、不可变版本克隆、结构化 diff/回滚（复用既有
-  pending→approved 状态机与作者不可自审）；个人草稿仅本人可读写（跨用户/
-  跨组织 404、API Key 403），提交只落组织 pending 版本。技能包导出
-  JSON/zip（manifest + 确定性 SKILL.md + 可选脚本，≤5MB、zip 路径白名单/
-  总量上限），导入复验 schema/payload 与脚本哈希、组织工具白名单，只落
-  pending、绝不自动启用；跨组织导入必须显式目标组织 + 管理员。脚本仅在
+  pending→approved 状态机与作者不可自审；只改脚本的版本在 diff 中显示
+  entry/hash 变更，审核 UI 可查看脚本正文）。个人草稿仅本人可读写（跨用户/
+  跨组织 404、API Key 403），提交只落组织 pending 版本；丢弃为终态留档并
+  释放配额。技能包导出 JSON/zip（manifest + 确定性 SKILL.md + 可选脚本，
+  ≤5MB、zip 路径白名单/条目数/解压总量/单脚本条目），导入端点先按原始
+  字节限制 8MB 再解析 JSON（损坏 zip 收敛 400），复验 schema/payload 与脚本
+  哈希、组织工具白名单，只落 pending、绝不自动启用；跨组织导入必须显式
+  目标组织 + 管理员。脚本仅在
   组织开关开启且版本已批准时可提交/执行，执行固定走 Docker 沙箱
   （network=none、只读 rootfs、非 root、128MB/1CPU/128 pids/10s、32KB
   输出截断），AST/不可用一律拒绝且无宿主回退；审计 `script_execute` 只记

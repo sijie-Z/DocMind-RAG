@@ -65,6 +65,7 @@ vi.mock('@/api/skillDrafts', () => ({
     get: vi.fn(),
     update: vi.fn(),
     submit: vi.fn(),
+    discard: vi.fn(),
   },
 }))
 
@@ -121,6 +122,7 @@ const V2 = {
   created_at: '2026-11-21T00:00:00Z',
   script_entry: 'main.py',
   script_sha256: 'd'.repeat(64),
+  script_source: "print('v2')\n",
   payload: {
     schema_version: 1,
     trigger_phrases: ['季度财务总结', '分析现金流'],
@@ -179,6 +181,11 @@ beforeEach(() => {
         target_sha256: 'b'.repeat(64),
         trigger_phrases: { base: ['季度财务总结'], target: ['季度财务总结', '分析现金流'], added: ['分析现金流'], removed: [] },
         tool_sequence: { base: ['search_knowledge_base'], target: ['search_knowledge_base', 'web_search'], added: ['web_search'], removed: [] },
+        script: {
+          base: { entry: null, sha256: null },
+          target: { entry: 'main.py', sha256: 'd'.repeat(64) },
+          changed: true,
+        },
       },
     },
   } as never)
@@ -219,6 +226,7 @@ beforeEach(() => {
   draftsApi.update.mockResolvedValue({ data: { success: true, data: {} } } as never)
   draftsApi.get.mockResolvedValue({ data: { success: true, data: {} } } as never)
   draftsApi.submit.mockResolvedValue({ data: { success: true, data: {} } } as never)
+  draftsApi.discard.mockResolvedValue({ data: { success: true, data: {} } } as never)
 })
 
 describe('OrgSkillsView', () => {
@@ -302,6 +310,7 @@ describe('OrgSkillsView', () => {
     expect(diff.exists()).toBe(true)
     expect(diff.text()).toContain('分析现金流')
     expect(diff.text()).toContain('web_search')
+    expect(wrapper.find('[data-testid="org-skill-diff-script"]').text()).toContain('脚本已变更')
   })
 
   it('启用 / 禁用 / 回滚（更早 approved）/ 归档调用正确', async () => {
@@ -443,10 +452,56 @@ describe('OrgSkillsView', () => {
     await flushPromises()
     expect(api.exportBundle).toHaveBeenCalledWith('sk-1', 2)
 
+    await wrapper.find('[data-testid="org-skill-script-view-2"]').trigger('click')
+    await flushPromises()
+    expect(api.getVersion).toHaveBeenCalledWith('sk-1', 2)
+    expect(wrapper.find('[data-testid="org-skill-script-source"]').text()).toContain("print('v2')")
+
     await wrapper.find('[data-testid="org-skill-script-run-2"]').trigger('click')
     await flushPromises()
     expect(api.runScript).toHaveBeenCalledWith('sk-1', 2)
     expect(wrapper.find('[data-testid="skill-script-output"]').text()).toContain('sandbox output')
+  })
+
+  it('批次六十：丢弃个人草稿调用 discard 并刷新列表', async () => {
+    draftsApi.list.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          items: [
+            {
+              id: 'draft-1',
+              organization_id: 1,
+              user_id: 2,
+              source_skill_id: null,
+              source_version_no: null,
+              name: '可丢弃草稿',
+              description: null,
+              payload: {
+                schema_version: 1,
+                trigger_phrases: ['整理会议纪要'],
+                tool_sequence: [{ tool_name: 'web_search' }],
+              },
+              payload_sha256: 'e'.repeat(64),
+              script_entry: null,
+              script_sha256: null,
+              status: 'draft',
+              submitted_skill_id: null,
+              submitted_version_no: null,
+              created_at: null,
+              updated_at: null,
+            },
+          ],
+          total: 1,
+        },
+      },
+    } as never)
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.find('[data-testid="skill-draft-discard-draft-1"]').trigger('click')
+    await flushPromises()
+    expect(draftsApi.discard).toHaveBeenCalledWith('draft-1')
+    expect(messageMocks.success).toHaveBeenCalled()
   })
 
   it('页面不出现紫色系（check:no-purple 之外的本地兜底）', () => {

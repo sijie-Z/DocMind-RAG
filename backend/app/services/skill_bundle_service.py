@@ -17,9 +17,11 @@
 
 安全边界：
 
-- **有界**：整包 ≤5MB；guide ≤256KB；脚本 ≤64KB；zip 解压总量 ≤1MB、条目
-  ≤10；zip 条目名白名单（``manifest.json`` / ``SKILL.md`` / ``scripts/<safe>.py``），
-  拒绝绝对路径、``..``、反斜杠与重复条目（zip-slip / zip-bomb）；
+- **有界**：导入请求体 ≤8MB（端点读取原始字节后先判长再解析 JSON）；整包
+  ≤5MB；guide ≤512KB；脚本 ≤60KB；zip 解压总量 ≤1MB、条目 ≤10、脚本条目
+  恰好 0 或 1 个；zip 条目名白名单（``manifest.json`` / ``SKILL.md`` /
+  ``scripts/<safe>.py``），拒绝绝对路径、``..``、反斜杠与重复条目
+  （zip-slip / zip-bomb）；损坏/不受支持的 zip 一律收敛为 400；
 - **完整性**：manifest 的 payload sha256 必须等于服务端规范化重算值；脚本
   哈希同理；SKILL.md 必须与结构化 payload 确定性生成的内容完全一致；
 - **不自动启用**：导入只创建/追加 **pending** 版本，绝不写 enabled 指针；
@@ -34,6 +36,7 @@ import io
 import json
 import re
 import zipfile
+import zlib
 from typing import Any
 
 from sqlalchemy import select
@@ -47,6 +50,9 @@ from app.services.organization_settings_service import organization_settings_ser
 BUNDLE_FORMAT = "docmind.skill.bundle"
 BUNDLE_SCHEMA_VERSION = 1
 MAX_BUNDLE_BYTES = 5 * 1024 * 1024
+# 导入 HTTP 请求体上限（JSON 或 base64 zip）。端点必须在 Pydantic/JSON 解析
+# 之前按原始字节拒绝，避免超大体在解析阶段吃满内存。
+MAX_IMPORT_REQUEST_BYTES = 8 * 1024 * 1024
 # SKILL.md 在 zip 内允许到 512KB；导入仍会与结构化 payload 的确定性投影
 # 逐字节比对，超出实际生成大小的指南必然被拒绝。上限留足余量是为了让
 # 「解压总量 ≤1MB」的 zip-bomb 守卫对 8 个合法脚本 + 1 份较大指南的组合
@@ -275,7 +281,11 @@ def bundle_to_zip(bundle: dict[str, Any]) -> bytes:
 
 
 def parse_bundle_archive(data: bytes) -> dict[str, Any]:
-    """解析 zip 包（zip-slip / zip-bomb 防护；条目名严格白名单）。"""
+    """解析 zip 包（zip-slip / zip-bomb 防护；条目名严格白名单）。
+
+    损坏、截断、加密或不支持的压缩算法一律收敛为 :class:`SkillBundleError`
+    （端点映射 400），绝不把 ``BadZipFile``/``zlib.error`` 漏成 500。
+    """
     if len(data) > MAX_BUNDLE_BYTES:
         raise SkillBundleError("技能包超过 5MB 上限", field="archive")
     if not zipfile.is_zipfile(io.BytesIO(data)):
@@ -283,63 +293,80 @@ def parse_bundle_archive(data: bytes) -> dict[str, Any]:
     bundle: dict[str, Any] = {"manifest": None, "skill_md": None, "script": None}
     seen: set[str] = set()
     total = 0
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        infos = archive.infolist()
-        if len(infos) > MAX_ZIP_ENTRIES:
-            raise SkillBundleError("zip 条目数超限", field="archive")
-        for info in infos:
-            name = info.filename
-            if (
-                not name
-                or name in seen
-                or "\\" in name
-                or name.startswith("/")
-                or ".." in name.split("/")
-            ):
-                raise SkillBundleError("zip 包含非法/重复条目", field="archive")
-            seen.add(name)
-            if name == "manifest.json":
-                if info.file_size > MAX_MANIFEST_BYTES:
-                    raise SkillBundleError("manifest 超出上限", field="archive")
-            elif name == "SKILL.md":
-                if info.file_size > MAX_GUIDE_BYTES:
-                    raise SkillBundleError("SKILL.md 超出上限", field="archive")
-            elif name.startswith("scripts/"):
-                entry = name[len("scripts/") :]
-                if "/" in entry or not _ZIP_ENTRY_RE.match(entry):
-                    raise SkillBundleError("脚本条目名非法", field="archive")
-                if info.file_size > skill_service.MAX_SCRIPT_BYTES:
-                    raise SkillBundleError("脚本超出上限", field="archive")
-            else:
-                raise SkillBundleError(f"zip 包含未知条目: {name}", field="archive")
-            total += info.file_size
-            if total > MAX_ZIP_UNCOMPRESSED:
-                raise SkillBundleError("zip 解压总量超限", field="archive")
-        if "manifest.json" not in seen or "SKILL.md" not in seen:
-            raise SkillBundleError("zip 缺少 manifest.json 或 SKILL.md", field="archive")
-        with archive.open("manifest.json") as handle:
-            try:
-                bundle["manifest"] = json.loads(handle.read().decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise SkillBundleError(
-                    "manifest.json 不是合法 UTF-8 JSON", field="archive"
-                ) from exc
-        with archive.open("SKILL.md") as handle:
-            try:
-                bundle["skill_md"] = handle.read().decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise SkillBundleError("SKILL.md 不是合法 UTF-8", field="archive") from exc
-        script_names = [name for name in seen if name.startswith("scripts/")]
-        if script_names:
-            with archive.open(script_names[0]) as handle:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            infos = archive.infolist()
+            if len(infos) > MAX_ZIP_ENTRIES:
+                raise SkillBundleError("zip 条目数超限", field="archive")
+            for info in infos:
+                name = info.filename
+                if (
+                    not name
+                    or name in seen
+                    or "\\" in name
+                    or name.startswith("/")
+                    or ".." in name.split("/")
+                ):
+                    raise SkillBundleError("zip 包含非法/重复条目", field="archive")
+                seen.add(name)
+                if name == "manifest.json":
+                    if info.file_size > MAX_MANIFEST_BYTES:
+                        raise SkillBundleError("manifest 超出上限", field="archive")
+                elif name == "SKILL.md":
+                    if info.file_size > MAX_GUIDE_BYTES:
+                        raise SkillBundleError("SKILL.md 超出上限", field="archive")
+                elif name.startswith("scripts/"):
+                    entry = name[len("scripts/") :]
+                    if "/" in entry or not _ZIP_ENTRY_RE.match(entry):
+                        raise SkillBundleError("脚本条目名非法", field="archive")
+                    if info.file_size > skill_service.MAX_SCRIPT_BYTES:
+                        raise SkillBundleError("脚本超出上限", field="archive")
+                else:
+                    raise SkillBundleError(f"zip 包含未知条目: {name}", field="archive")
+                total += info.file_size
+                if total > MAX_ZIP_UNCOMPRESSED:
+                    raise SkillBundleError("zip 解压总量超限", field="archive")
+            if "manifest.json" not in seen or "SKILL.md" not in seen:
+                raise SkillBundleError("zip 缺少 manifest.json 或 SKILL.md", field="archive")
+            script_names = [name for name in seen if name.startswith("scripts/")]
+            if len(script_names) > 1:
+                # 不允许「多个脚本里悄悄挑一个」：歧义即拒绝。
+                raise SkillBundleError("zip 只能包含一个脚本条目", field="archive")
+            with archive.open("manifest.json") as handle:
                 try:
-                    source = handle.read().decode("utf-8")
+                    bundle["manifest"] = json.loads(handle.read().decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise SkillBundleError(
+                        "manifest.json 不是合法 UTF-8 JSON", field="archive"
+                    ) from exc
+            with archive.open("SKILL.md") as handle:
+                try:
+                    bundle["skill_md"] = handle.read().decode("utf-8")
                 except UnicodeDecodeError as exc:
-                    raise SkillBundleError("脚本不是合法 UTF-8", field="archive") from exc
-                bundle["script"] = {
-                    "entry": script_names[0][len("scripts/") :],
-                    "source": source,
-                }
+                    raise SkillBundleError("SKILL.md 不是合法 UTF-8", field="archive") from exc
+            if script_names:
+                with archive.open(script_names[0]) as handle:
+                    try:
+                        source = handle.read().decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise SkillBundleError("脚本不是合法 UTF-8", field="archive") from exc
+                    bundle["script"] = {
+                        "entry": script_names[0][len("scripts/") :],
+                        "source": source,
+                    }
+    except SkillBundleError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        EOFError,
+        RuntimeError,
+        NotImplementedError,
+        OSError,
+        ValueError,
+        zlib.error,
+    ) as exc:
+        raise SkillBundleError("zip 包损坏或不受支持", field="archive") from exc
     return bundle
 
 

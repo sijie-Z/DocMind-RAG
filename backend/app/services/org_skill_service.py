@@ -14,10 +14,14 @@
 
 安全校验（payload v1）：
 
+- ``name`` / ``description`` / ``review_note``：无控制字符；拒绝 URL / 路径 /
+  命令 / 常见秘密模式 / 常见提示注入标记（名称也会进入 bundle manifest）。
 - ``trigger_phrases``：1–8 条、单行、≤40 字符、无控制字符；拒绝 URL / 路径 /
   命令 / 常见秘密模式 / 常见提示注入标记。
 - ``tool_sequence``：1–8 步；工具必须已注册、非 hidden、非别名、非高风险
   （``execute_python`` / ``execute_sql`` / ``mcp_call`` 等）。
+- 可选脚本：入口安全文件名、≤60KB、Python 语法校验、秘密扫描；只有组织
+  ``skill_scripts_enabled=true`` 时可写；脚本哈希独立于 payload 哈希。
 - 每行内容哈希 ``sha256(canonical_json(payload))``；读取时重算，哈希不符即
   fail-closed（启用拒绝、运行时跳过）。
 """
@@ -336,6 +340,9 @@ def _check_name(raw: Any) -> str:
         raise ValidationError(f"技能名称必须为 1–{MAX_NAME_CHARS} 个字符", field="name")
     if _has_forbidden_char(name, allow_newlines=False):
         raise ValidationError("技能名称不得包含控制字符", field="name")
+    # 名称与说明/触发词同口径：拒绝 URL/路径/命令/秘密/注入标记（名称会进入
+    # bundle manifest 与界面，不能成为秘密外泄或注入通道）。
+    _reject_unsafe_text(name, field="name")
     return name
 
 
@@ -638,6 +645,14 @@ def diff_versions(base: OrgSkillVersion, target: OrgSkillVersion) -> dict[str, A
     ]
     base_set, target_set = set(base_triggers), set(target_triggers)
     base_tool_set, target_tool_set = set(base_tools), set(target_tools)
+    base_script = {
+        "entry": base.script_entry,
+        "sha256": base.script_sha256,
+    }
+    target_script = {
+        "entry": target.script_entry,
+        "sha256": target.script_sha256,
+    }
     return {
         "skill_id": base.skill_id,
         "base_version_no": base.version_no,
@@ -655,6 +670,14 @@ def diff_versions(base: OrgSkillVersion, target: OrgSkillVersion) -> dict[str, A
             "target": target_tools,
             "added": [item for item in target_tools if item not in base_tool_set],
             "removed": [item for item in base_tools if item not in target_tool_set],
+        },
+        # 脚本变更必须进 diff：否则「只改脚本」的版本会显示为空 diff，
+        # 审核者可能在看不到代码的情况下批准。正文由版本详情/审核 UI 展示，
+        # diff 只暴露入口与哈希（有界、可比较）。
+        "script": {
+            "base": base_script,
+            "target": target_script,
+            "changed": base_script != target_script,
         },
     }
 

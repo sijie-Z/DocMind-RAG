@@ -9,8 +9,8 @@
 - 内容校验复用组织技能同一套规则（1–8 触发短语、1–8 工具、高风险工具拒绝、
   URL/路径/命令/秘密/注入标记拒绝）；脚本另受组织 ``skill_scripts_enabled``
   开关约束；
-- 不物理删除：提交后草稿标记 ``submitted`` 只读留档；重复提交用条件 UPDATE
-  收敛为 409。
+- 不物理删除：提交后草稿标记 ``submitted`` 只读留档；作者可 ``discard`` 为
+  终态并释放配额；重复提交用条件 UPDATE 收敛为 409。
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 STATUS_DRAFT = "draft"
 STATUS_SUBMITTED = "submitted"
+STATUS_DISCARDED = "discarded"
 
 MAX_DRAFTS_PER_USER = 100
 _UNSET = object()
@@ -208,13 +209,16 @@ async def list_drafts(
     status: str | None = None,
 ) -> list[UserSkillDraft]:
     if status is not None and status not in USER_SKILL_DRAFT_STATUSES:
-        raise ValidationError("status 必须是 draft/submitted", field="status")
+        raise ValidationError("status 必须是 draft/submitted/discarded", field="status")
     stmt = select(UserSkillDraft).where(
         UserSkillDraft.organization_id == organization_id,
         UserSkillDraft.user_id == user_id,
     )
     if status:
         stmt = stmt.where(UserSkillDraft.status == status)
+    else:
+        # 默认不展示已丢弃草稿（终态留档，但不再占用配额/界面）。
+        stmt = stmt.where(UserSkillDraft.status != STATUS_DISCARDED)
     stmt = stmt.order_by(
         func.coalesce(UserSkillDraft.updated_at, UserSkillDraft.created_at).desc()
     ).limit(MAX_DRAFTS_PER_USER)
@@ -342,11 +346,48 @@ async def submit_draft(
     return skill, version
 
 
+async def discard_draft(
+    session: AsyncSession,
+    *,
+    organization_id: int,
+    user_id: int,
+    draft_id: str,
+    commit: bool = True,
+) -> UserSkillDraft:
+    """作者丢弃自己的草稿（终态留档，不物理删除；释放每用户 100 条配额）。"""
+    draft = await _get_own_draft(
+        session, organization_id=organization_id, user_id=user_id, draft_id=draft_id
+    )
+    if draft.status != STATUS_DRAFT:
+        raise ConflictError("只有草稿状态可以丢弃", error_code="USER_SKILL_DRAFT_NOT_DISCARDABLE")
+    result = await session.execute(
+        update(UserSkillDraft)
+        .where(
+            UserSkillDraft.id == draft.id,
+            UserSkillDraft.organization_id == organization_id,
+            UserSkillDraft.user_id == user_id,
+            UserSkillDraft.status == STATUS_DRAFT,
+        )
+        .values(status=STATUS_DISCARDED, updated_at=_now())
+    )
+    if result.rowcount != 1:
+        await session.rollback()
+        raise ConflictError("草稿状态已变化，请刷新后重试", error_code="USER_SKILL_DRAFT_CONFLICT")
+    if commit:
+        await session.commit()
+        await session.refresh(draft)
+    else:
+        await session.flush()
+    return draft
+
+
 __all__ = [
+    "STATUS_DISCARDED",
     "STATUS_DRAFT",
     "STATUS_SUBMITTED",
     "create_draft",
     "create_draft_from_version",
+    "discard_draft",
     "draft_to_dict",
     "get_draft",
     "list_drafts",

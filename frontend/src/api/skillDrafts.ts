@@ -12,7 +12,7 @@ import type {
   OrgSkillReviewStatus,
 } from '@/api/orgSkills'
 
-export type SkillDraftStatus = 'draft' | 'submitted'
+export type SkillDraftStatus = 'draft' | 'submitted' | 'discarded'
 
 export interface SkillDraft {
   id: string
@@ -82,5 +82,10 @@ export const skillDraftsApi = {
 
   submit(draftId: string) {
     return request.post(`/skill-drafts/${encodeURIComponent(draftId)}/submit`, {}, SILENT_HEADERS)
+  },
+
+  /** 丢弃草稿（终态留档、释放每用户配额；不物理删除）。 */
+  discard(draftId: string) {
+    return request.post(`/skill-drafts/${encodeURIComponent(draftId)}/discard`, {}, SILENT_HEADERS)
   },
 }

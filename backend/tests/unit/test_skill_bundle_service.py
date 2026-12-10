@@ -185,6 +185,19 @@ async def test_tamper_detection_rejects_all_variants(factory):
             await bundle_svc.import_bundle(db, organization_id=ORG, user_id=OWNER, bundle=extra_key)
 
 
+async def test_import_rejects_secret_in_manifest_name(factory):
+    """名称也走秘密扫描：manifest 名称不能成为凭据外泄通道。"""
+    skill_id, version_no = await _seed_approved(factory)
+    async with factory() as db:
+        bundle = await bundle_svc.export_skill_bundle(
+            db, organization_id=ORG, skill_id=skill_id, version_no=version_no
+        )
+        bundle["manifest"]["name"] = "联系 sk-" + "a" * 24
+        with pytest.raises(ValidationError) as excinfo:
+            await bundle_svc.import_bundle(db, organization_id=ORG, user_id=OWNER, bundle=bundle)
+        assert excinfo.value.error_code == "ORG_SKILL_PAYLOAD_INVALID"
+
+
 async def test_zip_path_traversal_and_unknown_entries_rejected(factory):
     def _zip(entries: dict[str, bytes]) -> bytes:
         buffer = io.BytesIO()
@@ -215,6 +228,39 @@ async def test_zip_path_traversal_and_unknown_entries_rejected(factory):
     # 缺少 manifest/SKILL.md。
     with pytest.raises(bundle_svc.SkillBundleError):
         bundle_svc.parse_bundle_archive(_zip({"manifest.json": b"{}"}))
+    # 多个脚本条目：歧义即拒绝，绝不悄悄挑第一个。
+    with pytest.raises(bundle_svc.SkillBundleError) as excinfo:
+        bundle_svc.parse_bundle_archive(
+            _zip(
+                {
+                    "manifest.json": b"{}",
+                    "SKILL.md": b"x",
+                    "scripts/a.py": b"print(1)\n",
+                    "scripts/b.py": b"print(2)\n",
+                }
+            )
+        )
+    assert "一个脚本" in excinfo.value.message
+
+
+def test_corrupt_or_unsupported_zip_is_bundle_error():
+    """损坏/不支持的 zip 必须收敛为 400 语义（SkillBundleError），不漏成 500。"""
+    with pytest.raises(bundle_svc.SkillBundleError):
+        bundle_svc.parse_bundle_archive(b"not a zip at all")
+    # EOCD 完整、但条目内容被破坏（CRC 不符）：读取时 BadZipFile 必须被收敛。
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("manifest.json", b"{}")
+        archive.writestr("SKILL.md", b"guide")
+    data = bytearray(buffer.getvalue())
+    name_start = data.index(b"SKILL.md")
+    extra_len = int.from_bytes(data[name_start - 2 : name_start], "little")
+    content_start = name_start + len(b"SKILL.md") + extra_len
+    data[content_start] ^= 0xFF
+    assert zipfile.is_zipfile(io.BytesIO(bytes(data)))
+    with pytest.raises(bundle_svc.SkillBundleError) as excinfo:
+        bundle_svc.parse_bundle_archive(bytes(data))
+    assert "损坏或不受支持" in excinfo.value.message
 
 
 def _zip_entries(entries: dict[str, bytes]) -> bytes:

@@ -8,10 +8,20 @@
 from app.agent.curated_skills import curated_skill_registry
 
 
-def build_skills_index(*, max_skills: int = 10) -> str:
-    """构造可注入系统提示词的技能索引；无技能时返回空串（调用方按需追加）。"""
+def build_skills_index(*, max_skills: int = 10, excluded_names: set[str] | None = None) -> str:
+    """构造可注入系统提示词的技能索引；无技能时返回空串（调用方按需追加）。
+
+    ``excluded_names``：组织已批准/启用技能的名称（casefold 比较）。同名时组织
+    技能优先于 curated 全局技能——被遮蔽的 curated 条目不得再出现在提示词里
+    （批次六十优先级在真实规划注入点落地，而不只是目录接口）。
+    """
     curated_skill_registry.load_all()
-    summaries = curated_skill_registry.list_summaries()[:max_skills]
+    excluded = {str(name).casefold() for name in (excluded_names or set()) if str(name).strip()}
+    summaries = [
+        summary
+        for summary in curated_skill_registry.list_summaries()
+        if str(summary.get("name") or "").casefold() not in excluded
+    ][:max_skills]
     if not summaries:
         return ""
     lines = [

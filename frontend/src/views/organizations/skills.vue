@@ -188,6 +188,17 @@
               >
                 {{ t('orgSkills.drafts.submit') }}
               </n-button>
+              <n-button
+                size="tiny"
+                secondary
+                type="error"
+                :disabled="draft.status !== 'draft'"
+                :loading="draftBusy === `discard-${draft.id}`"
+                :data-testid="`skill-draft-discard-${draft.id}`"
+                @click="discardDraft(draft)"
+              >
+                {{ t('orgSkills.drafts.discard') }}
+              </n-button>
             </div>
           </div>
         </div>
@@ -422,6 +433,15 @@
                       {{ t('orgSkills.detail.comparePrevious') }}
                     </n-button>
                     <n-button
+                      v-if="version.script_entry"
+                      size="tiny"
+                      secondary
+                      :data-testid="`org-skill-script-view-${version.version_no}`"
+                      @click="viewScript(version)"
+                    >
+                      {{ t('orgSkills.detail.viewScript') }}
+                    </n-button>
+                    <n-button
                       size="tiny"
                       secondary
                       :data-testid="`org-skill-edit-${version.version_no}`"
@@ -509,6 +529,23 @@
                     <span v-if="diff.tool_sequence.added.length === 0 && diff.tool_sequence.removed.length === 0" class="text-slate-500 dark:text-slate-400">
                       {{ t('orgSkills.detail.diffNone') }}
                     </span>
+                  </div>
+                </div>
+                <div v-if="diff.script" data-testid="org-skill-diff-script">
+                  <div class="mb-1 font-medium text-slate-700 dark:text-slate-200">{{ t('orgSkills.detail.script') }}</div>
+                  <div class="flex flex-wrap items-center gap-1">
+                    <n-tag v-if="diff.script.base.entry" size="small" :bordered="false">
+                      {{ diff.script.base.entry }} · {{ (diff.script.base.sha256 || '').slice(0, 12) }}…
+                    </n-tag>
+                    <span v-else class="text-slate-500 dark:text-slate-400">{{ t('orgSkills.detail.noScript') }}</span>
+                    <span class="text-slate-400">→</span>
+                    <n-tag v-if="diff.script.target.entry" size="small" :bordered="false">
+                      {{ diff.script.target.entry }} · {{ (diff.script.target.sha256 || '').slice(0, 12) }}…
+                    </n-tag>
+                    <span v-else class="text-slate-500 dark:text-slate-400">{{ t('orgSkills.detail.noScript') }}</span>
+                    <n-tag size="small" :type="diff.script.changed ? 'warning' : 'default'" :bordered="false">
+                      {{ diff.script.changed ? t('orgSkills.detail.scriptChanged') : t('orgSkills.detail.scriptUnchanged') }}
+                    </n-tag>
                   </div>
                 </div>
               </div>
@@ -717,6 +754,25 @@
           >{{ scriptResult?.output }}</pre>
         </div>
       </n-modal>
+
+      <!-- 批次六十 A：审核者查看脚本正文（只改脚本的 diff 必须可见） -->
+      <n-modal
+        v-model:show="scriptSourceVisible"
+        preset="card"
+        :title="t('orgSkills.detail.scriptTitle', { entry: scriptSourceEntry })"
+        class="max-w-3xl"
+        data-testid="org-skill-script-source-modal"
+      >
+        <n-spin :show="scriptSourceLoading">
+          <p class="mb-2 text-xs text-slate-500 dark:text-slate-400">
+            {{ t('orgSkills.detail.scriptHash') }}: {{ scriptSourceSha }}
+          </p>
+          <pre
+            class="max-h-[28rem] overflow-auto rounded-xl bg-slate-50 p-3 text-xs text-slate-800 dark:bg-slate-950 dark:text-slate-100"
+            data-testid="org-skill-script-source"
+          >{{ scriptSourceText }}</pre>
+        </n-spin>
+      </n-modal>
     </div>
   </div>
 </template>
@@ -820,6 +876,11 @@ const importArchiveBase64 = ref('')
 const scriptOutputVisible = ref(false)
 const scriptRunning = ref(false)
 const scriptResult = ref<OrgSkillScriptRunResult | null>(null)
+const scriptSourceVisible = ref(false)
+const scriptSourceLoading = ref(false)
+const scriptSourceEntry = ref('')
+const scriptSourceText = ref('')
+const scriptSourceSha = ref('')
 
 const currentUserId = computed(() => userStore.userInfo?.id ?? null)
 const isAdmin = computed(() => userStore.isAdmin)
@@ -1335,6 +1396,41 @@ async function exportBundle(version: OrgSkillVersion, format: 'json' | 'zip'): P
     message.success(t('orgSkills.export.success'))
   } catch (error) {
     message.error(getErrorMessage(error) || t('orgSkills.export.failed'))
+  }
+}
+
+async function discardDraft(draft: SkillDraft): Promise<void> {
+  if (draftBusy.value) return
+  draftBusy.value = `discard-${draft.id}`
+  try {
+    await skillDraftsApi.discard(draft.id)
+    message.success(t('orgSkills.drafts.discarded'))
+    await loadDrafts()
+  } catch (error) {
+    message.error(getErrorMessage(error) || t('orgSkills.actionFailed'))
+  } finally {
+    draftBusy.value = ''
+  }
+}
+
+async function viewScript(version: OrgSkillVersion): Promise<void> {
+  if (!selected.value) return
+  scriptSourceEntry.value = version.script_entry || ''
+  scriptSourceText.value = version.script_source || ''
+  scriptSourceSha.value = version.script_sha256 || ''
+  scriptSourceVisible.value = true
+  scriptSourceLoading.value = true
+  try {
+    const full = apiUnwrap<OrgSkillVersion>(
+      await orgSkillsApi.getVersion(selected.value.id, version.version_no),
+    )
+    scriptSourceEntry.value = full?.script_entry || scriptSourceEntry.value
+    scriptSourceText.value = full?.script_source || ''
+    scriptSourceSha.value = full?.script_sha256 || scriptSourceSha.value
+  } catch (error) {
+    message.error(getErrorMessage(error) || t('orgSkills.actionFailed'))
+  } finally {
+    scriptSourceLoading.value = false
   }
 }
 

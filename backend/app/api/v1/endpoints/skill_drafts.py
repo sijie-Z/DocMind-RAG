@@ -195,6 +195,48 @@ async def update_skill_draft(
         raise AppError("更新草稿失败") from e
 
 
+@router.post("/{draft_id}/discard", response_model=dict)
+async def discard_skill_draft(
+    draft_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_jwt_user),
+):
+    """丢弃自己的草稿（终态留档不删除；释放每用户配额）。"""
+    try:
+        org_id = await require_organization(current_user, db)
+        draft = await draft_service.discard_draft(
+            db,
+            organization_id=org_id,
+            user_id=current_user.id,
+            draft_id=draft_id,
+        )
+        await audit_service.log_activity(
+            user_id=current_user.id,
+            action="discard_user_skill_draft",
+            target_type="user_skill_draft",
+            target_id=draft.id,
+            detail=_audit_detail(
+                org_id,
+                current_user.id,
+                draft_id=draft.id,
+                status=draft.status,
+            ),
+            request=request,
+            db=db,
+        )
+        return {
+            "success": True,
+            "data": draft_service.draft_to_dict(draft),
+        }
+    except AppError:
+        raise
+    except Exception as e:
+        await db.rollback()
+        logger.error("Discard skill draft failed: %s", type(e).__name__)
+        raise AppError("丢弃草稿失败") from e
+
+
 @router.post("/{draft_id}/submit", response_model=dict)
 async def submit_skill_draft(
     draft_id: str,

@@ -16,6 +16,7 @@ import contextlib
 import logging
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -221,6 +222,40 @@ def _truncate_output(value: str, limit: int) -> str:
     return tail.decode("utf-8", errors="ignore").lstrip("\n") + marker
 
 
+async def _kill_named_container(container_name: str) -> None:
+    """超时/取消时按容器名杀掉真实容器（只杀 docker CLI 会留下孤儿容器）。"""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "docker",
+            "kill",
+            container_name,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except Exception as exc:  # noqa: BLE001 — best-effort 清理，不得掩盖原始错误
+        logger.warning(
+            "Failed to kill sandbox container %s: %s", container_name, type(exc).__name__
+        )
+
+
+async def _read_capped(stream: asyncio.StreamReader | None, cap: int) -> bytes:
+    """按上限收集子进程输出，边读边丢弃超额部分（避免 communicate 全量缓冲）。"""
+    if stream is None:
+        return b""
+    kept: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        if total < cap:
+            piece = chunk[: cap - total]
+            kept.append(piece)
+            total += len(piece)
+    return b"".join(kept)
+
+
 async def _execute_in_docker(
     code: str,
     *,
@@ -251,10 +286,14 @@ async def _execute_in_docker(
     try:
         # 容器以 sandbox_identity 运行：脚本 owner-only 且归属该 uid；失败 fail-closed。
         _prepare_script_permissions(script_path)
+        container_name = f"docmind-sbx-{uuid.uuid4().hex[:12]}"
         cmd = [
             "docker",
             "run",
             "--rm",
+            # 命名容器：超时/取消时按名 docker kill，避免只杀 CLI 留下孤儿容器。
+            "--name",
+            container_name,
             "--network",
             network,
             f"--memory={memory_mb}m",
@@ -306,14 +345,29 @@ async def _execute_in_docker(
                 ),
             ) from e
         try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=timeout,
-            )
+            if max_output_bytes is not None:
+                # 有上限时边读边丢弃：绝不把无界输出先全量缓冲进内存。
+                # 多读 1 字节用于识别「确实超限」，随后由 _truncate_output 加标记。
+                cap = max_output_bytes + 1
+                stdout, stderr, _ = await asyncio.wait_for(
+                    asyncio.gather(
+                        _read_capped(proc.stdout, cap),
+                        _read_capped(proc.stderr, cap),
+                        proc.wait(),
+                    ),
+                    timeout=timeout,
+                )
+            else:
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(),
+                    timeout=timeout,
+                )
         except TimeoutError:
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
+            await _kill_named_container(container_name)
+            if proc.returncode is None:
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(proc.wait())
             raise DockerSandboxTimeout(
@@ -321,11 +375,14 @@ async def _execute_in_docker(
                 legacy_text="Error: code execution timed out in Docker sandbox.",
             ) from None
         except BaseException:
-            # 任务取消（客户端断连/关停）或任意异常：docker CLI 必须被回收
-            # （评审 M1 同源）。kill 同步发出，reap 放后台尽力完成。
+            # 任务取消（客户端断连/关停）或任意异常：docker CLI 与命名容器
+            # 都必须被回收（评审 M1 同源）。kill 同步发出，reap 放后台尽力完成。
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(_kill_named_container(container_name))
+            if proc.returncode is None:
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(proc.wait())
             raise

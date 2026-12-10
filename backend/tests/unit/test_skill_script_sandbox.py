@@ -218,11 +218,27 @@ async def test_docker_timeout_maps_to_structured_error(factory, monkeypatch):
 
 
 async def test_docker_output_is_truncated_with_marker(monkeypatch):
+    class _Stream:
+        def __init__(self, data: bytes):
+            self.data = data
+            self.pos = 0
+
+        async def read(self, size: int) -> bytes:
+            if self.pos >= len(self.data):
+                return b""
+            chunk = self.data[self.pos : self.pos + min(size, 4096)]
+            self.pos += len(chunk)
+            return chunk
+
     class _Proc:
         returncode = 0
 
-        async def communicate(self):
-            return b"a" * 100_000, b""
+        def __init__(self):
+            self.stdout = _Stream(b"a" * 100_000)
+            self.stderr = _Stream(b"")
+
+        async def wait(self):
+            return 0
 
     async def _fake_subprocess(*args, **kwargs):
         return _Proc()

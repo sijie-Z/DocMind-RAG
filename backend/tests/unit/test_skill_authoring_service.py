@@ -18,7 +18,7 @@ import app.agent.service  # noqa: F401 — 触发全部工具注册
 import app.agent.tools  # noqa: F401
 import app.models  # noqa: F401
 from app.core.database import Base
-from app.exceptions import AuthorizationError, ConflictError
+from app.exceptions import AuthorizationError, ConflictError, ValidationError
 from app.models.org_skill import OrgSkillVersion
 from app.models.organization import Organization
 from app.models.user import User
@@ -287,3 +287,59 @@ async def test_script_source_is_not_in_integrity_hash_of_payload(factory):
         )
         assert first.payload_sha256 == second.payload_sha256
         assert first.script_sha256 != second.script_sha256
+
+
+async def test_script_only_change_appears_in_version_diff(factory):
+    """只改脚本的版本必须在 diff 中可见（否则审核者会批准未看过的代码）。"""
+    async with factory() as db:
+        await organization_settings_service.update_settings(
+            db, ORG, {"skill_scripts_enabled": True}
+        )
+        skill, first = await svc.create_proposal(
+            db,
+            organization_id=ORG,
+            user_id=AUTHOR,
+            name="脚本差异技能",
+            payload=PAYLOAD,
+            script={"entry": "main.py", "source": "print(1)\n"},
+        )
+        _, second = await svc.create_proposal(
+            db,
+            organization_id=ORG,
+            user_id=AUTHOR,
+            skill_id=skill.id,
+            payload=PAYLOAD,
+            script={"entry": "main.py", "source": "print(2)\n"},
+        )
+        diff = await svc.diff_skill_versions(
+            db, organization_id=ORG, skill_id=skill.id, base_version_no=1, target_version_no=2
+        )
+        assert diff["script"]["changed"] is True
+        assert diff["script"]["base"]["entry"] == "main.py"
+        assert diff["script"]["base"]["sha256"] == first.script_sha256
+        assert diff["script"]["target"]["sha256"] == second.script_sha256
+        # payload 没变：触发词/工具 diff 必须为空，脚本差异是唯一变化。
+        assert diff["trigger_phrases"]["added"] == []
+        assert diff["tool_sequence"]["added"] == []
+
+
+async def test_skill_name_rejects_secret_patterns(factory):
+    """名称与说明同口径：秘密凭据不得通过技能名进入 manifest/UI。"""
+    async with factory() as db:
+        with pytest.raises(ValidationError):
+            await svc.create_proposal(
+                db,
+                organization_id=ORG,
+                user_id=AUTHOR,
+                name="联系 sk-" + "a" * 24,
+                payload=PAYLOAD,
+            )
+        await db.rollback()
+        with pytest.raises(ValidationError):
+            await svc.create_proposal(
+                db,
+                organization_id=ORG,
+                user_id=AUTHOR,
+                name="https://example.com/skill",
+                payload=PAYLOAD,
+            )

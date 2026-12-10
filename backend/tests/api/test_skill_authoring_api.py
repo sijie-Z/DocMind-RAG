@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.agent.service  # noqa: F401 — 触发全部工具注册
@@ -24,9 +25,12 @@ import app.models  # noqa: F401
 from app.api.v1.endpoints import org_skills as org_skills_ep
 from app.core.database import Base, get_db
 from app.core.security import get_current_user
-from app.exceptions import AuthorizationError
+from app.core.security import require_org_admin as real_require_org_admin
+from app.exceptions import AuthorizationError, PayloadTooLargeError
 from app.models.organization import Organization
+from app.models.rbac import ORG_ADMIN_ROLE_NAME, Role, user_organization_role_association
 from app.models.user import User
+from app.services import org_skill_service as skill_service
 from app.services import skill_bundle_service
 from app.services.audit_service import audit_service
 from app.services.organization_settings_service import organization_settings_service
@@ -257,6 +261,18 @@ async def test_personal_draft_isolation_and_submit(factory):
         assert payload["skill"]["enabled_version_no"] is None
         assert (await ac.post(f"/api/v1/skill-drafts/{draft_id}/submit")).status_code == 409
 
+        # 丢弃草稿：终态留档、默认列表隐藏、重复丢弃 409。
+        extra = await ac.post(
+            "/api/v1/skill-drafts", json={"name": "可丢弃草稿", "payload": PAYLOAD}
+        )
+        extra_id = extra.json()["data"]["id"]
+        discarded = await ac.post(f"/api/v1/skill-drafts/{extra_id}/discard")
+        assert discarded.status_code == 200, discarded.text
+        assert discarded.json()["data"]["status"] == "discarded"
+        assert (await ac.post(f"/api/v1/skill-drafts/{extra_id}/discard")).status_code == 409
+        listed_after = await ac.get("/api/v1/skill-drafts")
+        assert listed_after.json()["data"]["total"] == 1
+
     # 同组织其他用户：列表空、详情 404。
     async with _Ctx(_user(MEMBER), factory) as other:
         listed = await other.get("/api/v1/skill-drafts")
@@ -371,6 +387,106 @@ async def test_script_execution_api_fail_closed_and_audit(factory, captured_audi
     ]
     assert failed_audits
     assert generated_error_detail_is_metadata_only(failed_audits[-1]["detail"])
+
+
+def _valid_bundle(name: str = "跨组织导入技能") -> dict:
+    manifest = {
+        "format": skill_bundle_service.BUNDLE_FORMAT,
+        "schema_version": 1,
+        "name": name,
+        "description": None,
+        "version": 1,
+        "triggers": PAYLOAD["trigger_phrases"],
+        "tools": [step["tool_name"] for step in PAYLOAD["tool_sequence"]],
+        "payload_sha256": skill_service.payload_digest(PAYLOAD),
+        "script": None,
+    }
+    return {
+        "manifest": manifest,
+        "skill_md": skill_bundle_service.build_skill_md(
+            name=name, description=None, payload=PAYLOAD
+        ),
+        "script": None,
+    }
+
+
+async def test_import_request_body_is_bounded_before_json_parse(factory):
+    """原始请求体 >8MB：必须在 JSON 解析前拒绝（413，而非解析/500）。"""
+    async with _Ctx(_user(ADMIN), factory) as ac:
+        raw = b'{"bundle": {"x": "' + b"a" * (8 * 1024 * 1024) + b'"}}'
+        resp = await ac.post(
+            "/api/v1/org-skills/import",
+            content=raw,
+            headers={"content-type": "application/json"},
+        )
+        assert resp.status_code == 413
+        assert resp.json()["error_code"] == "PAYLOAD_TOO_LARGE"
+
+
+async def test_import_body_bytes_bound_without_content_length(factory):
+    """无 Content-Length（chunked/伪造头）时仍按实际读取字节拒绝 >8MB。
+
+    该用例刻意不经过 ASGI 客户端：httpx 会为 bytes 自动带 Content-Length，
+    只测 header 分支无法杀死「移除实际字节判长」的变异。
+    """
+
+    class _FakeRequest:
+        headers: dict[str, str] = {}
+
+        async def body(self) -> bytes:
+            return b"x" * (skill_bundle_service.MAX_IMPORT_REQUEST_BYTES + 1)
+
+    async with factory() as db:
+        with pytest.raises(PayloadTooLargeError) as excinfo:
+            await org_skills_ep.import_org_skill_bundle(
+                _FakeRequest(), db=db, current_user=_user(ADMIN)
+            )
+        assert excinfo.value.error_code == "PAYLOAD_TOO_LARGE"
+
+
+async def test_corrupt_zip_import_returns_400_not_500(factory):
+    async with _Ctx(_user(ADMIN), factory) as ac:
+        resp = await ac.post(
+            "/api/v1/org-skills/import",
+            json={"archive_base64": base64.b64encode(b"not a zip").decode()},
+        )
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["error_code"] == "SKILL_BUNDLE_INVALID"
+
+
+async def test_cross_org_import_uses_real_org_admin_gate(factory, monkeypatch):
+    """跨组织导入走真实 require_org_admin（非 stub）：角色在目标组织才放行。"""
+    monkeypatch.setattr(org_skills_ep, "require_org_admin", real_require_org_admin)
+    async with factory() as db:
+        db.add(Role(id=99, name=ORG_ADMIN_ROLE_NAME, is_system_role=True))
+        await db.flush()
+        await db.execute(
+            insert(user_organization_role_association).values(
+                user_id=ADMIN, organization_id=OTHER_ORG, role_id=99
+            )
+        )
+        await db.commit()
+
+    bundle = _valid_bundle()
+    # 普通成员：跨组织 403。
+    async with _Ctx(_user(MEMBER, org=ORG), factory) as ac:
+        denied = await ac.post(
+            "/api/v1/org-skills/import",
+            json={"bundle": bundle, "target_organization_id": OTHER_ORG},
+        )
+        assert denied.status_code == 403
+
+    # ADMIN 虽以 ORG 为当前组织，但在 OTHER_ORG 拥有 OrgAdmin 角色 → 放行。
+    async with _Ctx(_user(ADMIN, org=ORG), factory) as ac:
+        imported = await ac.post(
+            "/api/v1/org-skills/import",
+            json={"bundle": bundle, "target_organization_id": OTHER_ORG},
+        )
+        assert imported.status_code == 200, imported.text
+        data = imported.json()["data"]
+        assert data["skill"]["organization_id"] == OTHER_ORG
+        assert data["review_status"] == "pending"
+        assert data["skill"]["enabled_version_no"] is None
 
 
 async def test_effective_catalog_precedence(factory, monkeypatch):

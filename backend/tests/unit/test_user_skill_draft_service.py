@@ -289,3 +289,42 @@ def test_precedence_org_over_curated_and_drafts_never_effective():
         < skill_precedence.PRECEDENCE_CURATED
         < skill_precedence.PRECEDENCE_ORG_APPROVED
     )
+
+
+async def test_discard_frees_quota_and_is_author_private(factory, monkeypatch):
+    """丢弃草稿：终态留档、默认列表隐藏、释放 100 条配额；不能跨用户。"""
+    monkeypatch.setattr(draft_svc, "MAX_DRAFTS_PER_USER", 1)
+    async with factory() as db:
+        first = await draft_svc.create_draft(
+            db, organization_id=ORG, user_id=OWNER, name="丢弃我", payload=PAYLOAD
+        )
+        first_id = first.id
+        with pytest.raises(ConflictError):
+            await draft_svc.create_draft(
+                db, organization_id=ORG, user_id=OWNER, name="超限", payload=PAYLOAD
+            )
+        await db.rollback()
+
+        discarded = await draft_svc.discard_draft(
+            db, organization_id=ORG, user_id=OWNER, draft_id=first_id
+        )
+        assert discarded.status == "discarded"
+        assert await draft_svc.list_drafts(db, organization_id=ORG, user_id=OWNER) == []
+        kept = await draft_svc.list_drafts(
+            db, organization_id=ORG, user_id=OWNER, status="discarded"
+        )
+        assert [draft.id for draft in kept] == [first_id]
+
+        # 配额已释放；提交后的草稿不能再丢弃；跨用户丢弃 404。
+        second = await draft_svc.create_draft(
+            db, organization_id=ORG, user_id=OWNER, name="新草稿", payload=PAYLOAD
+        )
+        await draft_svc.submit_draft(db, organization_id=ORG, user_id=OWNER, draft_id=second.id)
+        with pytest.raises(ConflictError):
+            await draft_svc.discard_draft(
+                db, organization_id=ORG, user_id=OWNER, draft_id=second.id
+            )
+        with pytest.raises(NotFoundError):
+            await draft_svc.discard_draft(
+                db, organization_id=ORG, user_id=OTHER_USER, draft_id=first_id
+            )

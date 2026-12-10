@@ -6,8 +6,8 @@
 - 草稿永远不进入运行时：只有提交并通过组织评审 + 启用后，技能才生效；
 - payload 复用组织技能的结构化校验（1–8 触发短语、1–8 工具名、拒绝高风险
   工具/URL/路径/命令/秘密）；脚本仅在组织开启 ``skill_scripts_enabled`` 时可写；
-- 提交后草稿标记为 ``submitted``（只读留档），不物理删除；重复提交用条件
-  UPDATE 收敛为 409。
+- 提交后草稿标记为 ``submitted``（只读留档），作者可 ``discard``（终态留档并
+  释放配额），均不物理删除；重复提交用条件 UPDATE 收敛为 409。
 
 优先级（文档与测试共同固定，见 ``app.services.skill_precedence``）：
 个人草稿（无运行时效果） < curated 全局技能（背景索引） < 组织已批准技能
@@ -33,8 +33,8 @@ from sqlalchemy.sql import func
 
 from app.core.database import Base
 
-USER_SKILL_DRAFT_STATUSES = ("draft", "submitted")
-"""draft=可编辑；submitted=已提交组织评审（只读留档）。"""
+USER_SKILL_DRAFT_STATUSES = ("draft", "submitted", "discarded")
+"""draft=可编辑；submitted=已提交组织评审（只读留档）；discarded=作者丢弃（终态留档，释放配额）。"""
 
 
 class UserSkillDraft(Base):
@@ -78,7 +78,7 @@ class UserSkillDraft(Base):
     script_source: Mapped[str | None] = mapped_column(Text, comment="可选脚本源码")
     script_sha256: Mapped[str | None] = mapped_column(String(64), comment="脚本内容哈希")
     status: Mapped[str] = mapped_column(
-        String(16), nullable=False, default="draft", comment="draft/submitted"
+        String(16), nullable=False, default="draft", comment="draft/submitted/discarded"
     )
     submitted_skill_id: Mapped[str | None] = mapped_column(
         String(36), comment="提交后落到的组织技能 id"

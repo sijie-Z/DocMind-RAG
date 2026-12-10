@@ -94,6 +94,12 @@ export interface OrgSkillDiff {
     added: string[]
     removed: string[]
   }
+  /** 批次六十：脚本入口/哈希差异（正文由版本详情展示）。 */
+  script?: {
+    base: { entry: string | null; sha256: string | null }
+    target: { entry: string | null; sha256: string | null }
+    changed: boolean
+  }
 }
 
 export interface OrgSkillProposalPayload {

@@ -22,6 +22,7 @@ import logging
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -32,7 +33,7 @@ from app.core.security import (
     require_organization,
     require_scope,
 )
-from app.exceptions import AppError, ValidationError
+from app.exceptions import AppError, PayloadTooLargeError, ValidationError
 from app.models.organization import Organization
 from app.models.user import User
 from app.schemas.org_skill import (
@@ -629,12 +630,38 @@ async def _resolve_import_target_org(
 
 @router.post("/import", response_model=dict, dependencies=_WRITE_DEPS)
 async def import_org_skill_bundle(
-    body: SkillBundleImportRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_jwt_user),
 ):
-    """导入技能包 → 只落 pending 版本（绝不自动启用；跨组织需显式目标+管理员）。"""
+    """导入技能包 → 只落 pending 版本（绝不自动启用；跨组织需显式目标+管理员）。
+
+    请求体按**原始字节**先判长（≤8MB）再解析 JSON：避免超大/恶意 JSON 在
+    Pydantic 解析阶段吃满内存；损坏 zip 由 ``parse_bundle_archive`` 收敛为 400。
+    """
+    max_bytes = skill_bundle_service.MAX_IMPORT_REQUEST_BYTES
+    declared = request.headers.get("content-length")
+    if declared:
+        try:
+            if int(declared) > max_bytes:
+                raise PayloadTooLargeError(
+                    "技能包请求体超过 8MB 上限", detail={"max_body_bytes": max_bytes}
+                )
+        except ValueError:
+            # 非法 Content-Length 不信任；继续按实际读取字节判长。
+            pass
+    raw = await request.body()
+    if len(raw) > max_bytes:
+        raise PayloadTooLargeError(
+            "技能包请求体超过 8MB 上限", detail={"max_body_bytes": max_bytes}
+        )
+    try:
+        body = SkillBundleImportRequest.model_validate_json(raw)
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            "技能包请求不合法（需要 bundle 或 archive_base64 二选一）",
+            error_code="SKILL_BUNDLE_INVALID",
+        ) from exc
     try:
         target_org = await _resolve_import_target_org(db, current_user, body.target_organization_id)
         if body.archive_base64 is not None:

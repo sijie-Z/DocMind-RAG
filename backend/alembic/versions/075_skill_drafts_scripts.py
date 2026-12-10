@@ -84,7 +84,7 @@ DRAFT_COLUMNS: list[sa.Column] = [
         "status",
         sa.String(length=16),
         nullable=False,
-        comment="draft/submitted",
+        comment="draft/submitted/discarded",
     ),
     sa.Column("submitted_skill_id", sa.String(length=36), nullable=True),
     sa.Column("submitted_version_no", sa.Integer(), nullable=True),
