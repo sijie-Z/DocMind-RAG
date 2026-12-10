@@ -26,7 +26,7 @@ from typing import Any
 import httpx
 
 from app.core.config import settings
-from app.core.outbound_url import OutboundUrlError, parse_outbound_url
+from app.core.outbound_url import DEV_HOSTS, OutboundUrlError, parse_outbound_url
 from app.models.im_gateway import IMProvider
 from app.services.im_gateway.crypto import bounded_reply_text
 from app.services.im_gateway.providers import ChannelSecrets
@@ -34,10 +34,17 @@ from app.services.im_gateway.providers import ChannelSecrets
 logger = logging.getLogger(__name__)
 
 MAX_RESPONSE_BYTES = 65536
-_DINGTALK_ALLOWED_SUFFIXES = (".dingtalk.com",)
+# 精确主机 allowlist（不做后缀通配）：provider 回调/API 只用官方主机；后缀
+# 通配会扩大 SSRF 面（例如任何 <x>.dingtalk.com）。本地联调走显式
+# IM_HTTP_ALLOW_PRIVATE + dev host 例外。
+_FEISHU_ALLOWED_HOSTS = frozenset({"open.feishu.cn", "open.larksuite.com"})
 _DINGTALK_ALLOWED_HOSTS = frozenset({"dingtalk.com", "oapi.dingtalk.com", "api.dingtalk.com"})
 _SLACK_ALLOWED_HOSTS = frozenset({"slack.com", "hooks.slack.com"})
-_SLACK_ALLOWED_SUFFIXES = (".slack.com",)
+_ALLOWED_PROVIDER_HOSTS: dict[str, frozenset[str]] = {
+    "feishu": _FEISHU_ALLOWED_HOSTS,
+    "dingtalk": _DINGTALK_ALLOWED_HOSTS,
+    "slack": _SLACK_ALLOWED_HOSTS,
+}
 
 _feishu_token_cache: dict[str, tuple[str, float]] = {}
 _feishu_token_locks: dict[str, asyncio.Lock] = {}
@@ -55,35 +62,38 @@ def _retryable_http(status: int) -> bool:
     return status == 429 or status >= 500
 
 
-def _host_allowed(host: str, *, allowed: frozenset[str], suffixes: tuple[str, ...]) -> bool:
-    return host in allowed or any(host.endswith(suffix) for suffix in suffixes)
+def _host_allowed(host: str, *, allowed: frozenset[str]) -> bool:
+    """精确主机匹配（大小写已在 parse_outbound_url 归一为小写）。"""
+    return host in allowed
 
 
 def _validate_provider_url(raw: str, *, kind: str) -> str | None:
-    """校验来自 payload 的回调 URL；非法返回 None（调用方按终态失败）。"""
+    """校验出站 provider URL（payload 回调或配置基址）；非法返回 None。
+
+    规则（fail-closed）：
+    - scheme 必须 https、默认端口 443、无 userinfo、无 fragment；
+    - 主机必须命中该 provider 的**精确** allowlist；
+    - 仅当 ``IM_HTTP_ALLOW_PRIVATE=true`` 时允许 localhost/127.0.0.1/::1 的
+      http 本地假 provider（测试/联调），其它私网/元数据地址一律拒绝。
+    """
+    allowed_hosts = _ALLOWED_PROVIDER_HOSTS.get(kind)
+    if not allowed_hosts:
+        return None
+    allow_private = bool(getattr(settings, "IM_HTTP_ALLOW_PRIVATE", False))
     try:
         parsed = parse_outbound_url(
             raw,
-            allow_localhost_http=bool(getattr(settings, "IM_HTTP_ALLOW_PRIVATE", False)),
+            allow_localhost_http=allow_private,
             require_no_query=False,
             require_no_fragment=True,
         )
     except OutboundUrlError:
         return None
-    if kind == "dingtalk":
-        allowed = _host_allowed(
-            parsed.host, allowed=_DINGTALK_ALLOWED_HOSTS, suffixes=_DINGTALK_ALLOWED_SUFFIXES
-        )
-    elif kind == "slack":
-        allowed = _host_allowed(
-            parsed.host, allowed=_SLACK_ALLOWED_HOSTS, suffixes=_SLACK_ALLOWED_SUFFIXES
-        )
-    else:  # pragma: no cover - 内部调用只传两种 kind
-        allowed = False
-    if not allowed and not (
-        getattr(settings, "IM_HTTP_ALLOW_PRIVATE", False)
-        and parsed.host in ("localhost", "127.0.0.1", "::1")
-    ):
+    if allow_private and parsed.host in DEV_HOSTS:
+        return raw
+    if parsed.scheme != "https" or parsed.port != 443:
+        return None
+    if not _host_allowed(parsed.host, allowed=allowed_hosts):
         return None
     return raw
 
@@ -148,6 +158,17 @@ class IMReplySender:
         text = bounded_reply_text(text)
         if not text.strip():
             return SendOutcome(False, False, None, "empty_reply")
+        # 配置基址也做 allowlist（纵深防御：配置错误/被篡改不得把请求导向任意主机）。
+        if (
+            provider == IMProvider.FEISHU
+            and _validate_provider_url(self._feishu_base, kind="feishu") is None
+        ):
+            return SendOutcome(False, False, None, "feishu_base_blocked")
+        if (
+            provider == IMProvider.SLACK
+            and _validate_provider_url(self._slack_base, kind="slack") is None
+        ):
+            return SendOutcome(False, False, None, "slack_base_blocked")
         try:
             if provider == IMProvider.FEISHU:
                 return await self._send_feishu(secrets, context, text, idempotency_key)
