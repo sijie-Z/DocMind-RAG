@@ -79,6 +79,11 @@ from app.models.webhook import (
     WebhookSessionMode,
 )
 from app.models.workflow import NodeDefinition, Workflow, WorkflowExecution, WorkflowVersion
+from app.models.workspace import (
+    WORKSPACE_FILE_STATUSES,
+    WorkspaceFile,
+    WorkspaceUsage,
+)
 
 __all__ = [
     "Base",
@@ -92,6 +97,9 @@ __all__ = [
     "ARTIFACT_KINDS",
     "ARTIFACT_STATUSES",
     "AgentArtifactShare",
+    "WorkspaceFile",
+    "WorkspaceUsage",
+    "WORKSPACE_FILE_STATUSES",
     "OrgSkill",
     "OrgSkillVersion",
     "Organization",
