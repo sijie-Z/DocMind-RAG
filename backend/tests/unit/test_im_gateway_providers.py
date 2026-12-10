@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -10,6 +11,7 @@ from app.exceptions import AuthenticationError, ValidationError
 from app.services.im_gateway.providers import (
     ChannelSecrets,
     ParsedEvent,
+    _slack_text,
     parse_feishu,
     parsed_from_stored_event,
     stored_event_payload,
@@ -78,3 +80,13 @@ def test_parsed_from_stored_event_rejects_unknown_shape():
         parsed_from_stored_event({"event_id": "legacy"})
     with pytest.raises(ValidationError):
         parsed_from_stored_event({"_im_event_version": 1})
+
+
+def test_slack_mention_stripping_is_linear_for_unclosed_prefixes():
+    assert _slack_text({"text": "<@U1> hello <@U2>"}) == "hello"
+    adversarial = "<@" * 20000 + "payload"
+    started = time.monotonic()
+    result = _slack_text({"text": adversarial})
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0, f"mention stripping not linear: {elapsed:.3f}s"
+    assert result

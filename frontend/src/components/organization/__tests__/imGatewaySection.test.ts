@@ -12,7 +12,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
-import naive from 'naive-ui'
+import naive, { NSelect } from 'naive-ui'
 import zh from '@/locales/zh'
 
 vi.mock('@/stores/user', () => ({
@@ -86,6 +86,17 @@ beforeEach(() => {
 })
 
 describe('ImGatewaySection', () => {
+  it('provider 选项使用 i18n 词条而不是硬编码中文', async () => {
+    const wrapper = mountSection()
+    await flushPromises()
+    const providerSelect = wrapper.findAllComponents(NSelect)[0]
+    expect(providerSelect).toBeTruthy()
+    const labels = (providerSelect.props('options') as { label: string }[]).map(
+      (option) => option.label
+    )
+    expect(labels).toEqual(['飞书', '钉钉', 'Slack'])
+  })
+
   it('功能未启用（404）显示禁用提示而不是加载失败', async () => {
     apiMock.listImChannels.mockRejectedValue({ response: { status: 404 } })
     const wrapper = mountSection()

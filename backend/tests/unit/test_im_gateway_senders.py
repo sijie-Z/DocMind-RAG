@@ -31,17 +31,17 @@ def _clean_sender_state(monkeypatch):
 UNTRUSTED_DINGTALK_URLS = [
     "https://169.254.169.254/latest/meta-data",  # 云元数据
     "https://127.0.0.1/hook",  # 环回
-    "https://evil.example.com/hook",  # 任意外域
-    "https://oapi.dingtalk.com.evil.example.com/hook",  # 后缀伪装
-    "https://evil.dingtalk.com/hook",  # 子域不在精确 allowlist
+    "https://evil.example.com/robot/sendBySession",  # 任意外域 + 合法路径
+    "https://oapi.dingtalk.com.evil.example.com/robot/sendBySession",  # 后缀伪装
+    "https://evil.dingtalk.com/robot/sendBySession",  # 子域不在精确 allowlist
     "https://oapi.dingtalk.com\\@evil.example.com/hook",  # userinfo/反斜杠技巧
-    "https://oapi.dingtalk.com:444/hook",  # 非默认端口
-    "https://user:pass@oapi.dingtalk.com/hook",  # userinfo
-    "https://oapi.dingtalk.com/hook#@evil.example.com",  # fragment 技巧
-    "http://oapi.dingtalk.com/hook",  # 非 https
-    "ftp://oapi.dingtalk.com/hook",  # 非 http(s) scheme
-    "//oapi.dingtalk.com/hook",  # scheme-relative
-    "https:///oapi.dingtalk.com/hook",  # 空 host
+    "https://oapi.dingtalk.com:444/robot/sendBySession",  # 非默认端口
+    "https://user:pass@oapi.dingtalk.com/robot/sendBySession",  # userinfo
+    "https://oapi.dingtalk.com/robot/sendBySession#@evil.example.com",  # fragment
+    "http://oapi.dingtalk.com/robot/sendBySession",  # 非 https
+    "ftp://oapi.dingtalk.com/robot/sendBySession",  # 非 http(s) scheme
+    "//oapi.dingtalk.com/robot/sendBySession",  # scheme-relative
+    "https:///oapi.dingtalk.com/robot/sendBySession",  # 空 host
     "javascript:alert(1)",
     "",
 ]
@@ -54,13 +54,13 @@ def test_validate_provider_url_rejects_untrusted_hosts():
 
 def test_validate_provider_url_rejects_non_https_schemes():
     for url in (
-        "http://oapi.dingtalk.com/hook",
+        "http://oapi.dingtalk.com/robot/sendBySession",
         "http://open.feishu.cn/open-apis/im/v1/messages",
         "http://hooks.slack.com/actions/x",
-        "ftp://oapi.dingtalk.com/hook",
-        "ws://oapi.dingtalk.com/hook",
-        "//oapi.dingtalk.com/hook",
-        "oapi.dingtalk.com/hook",
+        "ftp://oapi.dingtalk.com/robot/sendBySession",
+        "ws://oapi.dingtalk.com/robot/sendBySession",
+        "//oapi.dingtalk.com/robot/sendBySession",
+        "oapi.dingtalk.com/robot/sendBySession",
     ):
         assert _validate_provider_url(url, kind="dingtalk") is None, url
 
@@ -74,7 +74,7 @@ def test_validate_provider_url_accepts_exact_provider_hosts():
         "dingtalk": [
             "https://oapi.dingtalk.com/robot/sendBySession?session=x",
             "https://api.dingtalk.com/v1.0/robot/groupMessages/send",
-            "https://dingtalk.com/hook",
+            "https://dingtalk.com/robot/send",
         ],
         "slack": [
             "https://hooks.slack.com/actions/x",
@@ -84,6 +84,19 @@ def test_validate_provider_url_accepts_exact_provider_hosts():
     for kind, urls in accepted.items():
         for url in urls:
             assert _validate_provider_url(url, kind=kind) == url
+
+
+def test_validate_provider_url_rejects_non_provider_paths():
+    assert _validate_provider_url("https://oapi.dingtalk.com/admin", kind="dingtalk") is None
+    assert (
+        _validate_provider_url("https://oapi.dingtalk.com/robot/../admin", kind="dingtalk") is None
+    )
+    assert _validate_provider_url("https://hooks.slack.com/services/x", kind="slack") is None
+    assert _validate_provider_url("https://open.feishu.cn/admin", kind="feishu") is None
+    assert (
+        _validate_provider_url("https://slack.com/api/chat.postMessage", kind="slack")
+        == "https://slack.com/api/chat.postMessage"
+    )
 
 
 def test_validate_provider_url_rejects_unknown_kind_and_subdomains():
