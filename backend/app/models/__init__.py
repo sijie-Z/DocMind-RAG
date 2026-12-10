@@ -9,6 +9,15 @@ from app.models.chat import ChatMessage, ChatSession, DeletedChatSession
 from app.models.document import Document
 from app.models.eval_rubric import EvalRubric, EvalRubricRun, EvalRubricVersion
 from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
+from app.models.im_gateway import (
+    IMChannelBinding,
+    IMChannelConfig,
+    IMInboundEvent,
+    IMInboundStatus,
+    IMProvider,
+    IMReplyKind,
+    IMSessionMode,
+)
 from app.models.knowledge_base import KnowledgeBase
 from app.models.knowledge_job import KnowledgeJobStatus, KnowledgeProcessingJob
 from app.models.knowledge_source import KnowledgeSource, KnowledgeSourceItem, KnowledgeSourceSyncRun
@@ -155,6 +164,13 @@ __all__ = [
     "GraphEntity",
     "GraphEntityMention",
     "GraphRelation",
+    "IMChannelConfig",
+    "IMChannelBinding",
+    "IMInboundEvent",
+    "IMInboundStatus",
+    "IMProvider",
+    "IMReplyKind",
+    "IMSessionMode",
     "MCPServerConfig",
     "MCPOrgEnablement",
     "MCPOutboundAudit",

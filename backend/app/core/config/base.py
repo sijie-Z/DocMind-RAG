@@ -350,6 +350,45 @@ class BaseAppSettings(BaseSettings):
     # 终态（succeeded/terminal）投递行保留天数；到期由 poll 循环有界清理。
     OUTBOUND_WEBHOOK_RETENTION_DAYS: int = 30
 
+    # ── IM 网关（飞书/钉钉/Slack，批次五十七）──────────────────────────────
+    # 默认全关：关闭时 /api/v1/im/* 入站与管理端点一律 404，poll 循环不启动；
+    # 既有 webhook / 通知 / 聊天路径完全不受影响。开启需配置独立 Fernet key
+    # ``IM_ENCRYPTION_KEY``（SecuritySettings），缺失/非法由 config loader
+    # fail-closed（启动失败）。
+    IM_GATEWAY_ENABLED: bool = False
+    # 签名时间戳容差（秒）：三个 provider 的请求时间戳偏差超过即 401（防重放）。
+    IM_TIMESTAMP_TOLERANCE_SECONDS: int = 300
+    # 全局 body 上限（provider 事件通常 ≪ 1 MiB；超限 413，绝不先读再判）。
+    IM_MAX_BODY_BYTES: int = 1048576
+    # 每 channel+IP 每分钟入站限流（先于验签，坏签名同样消耗配额）。
+    IM_RATE_LIMIT_PER_MINUTE: int = 120
+    # outbox poll 间隔（秒）。
+    IM_WORKER_POLL_SECONDS: int = 3
+    # 处理租约（秒）：超时后事件可被其它 worker 重领；fencing token 防双写。
+    IM_PROCESSING_LEASE_SECONDS: int = 600
+    # 处理阶段有界重试上限（崩溃/租约超时重领累计）；达到后诚实 failed，绝
+    # 不无限重跑 Agent/LLM。
+    IM_MAX_PROCESSING_ATTEMPTS: int = 3
+    # 回复发送有界重试次数（含首次）；达到后 failed + next_attempt_at=NULL。
+    IM_REPLY_MAX_ATTEMPTS: int = 3
+    # 回复重试退避基数（秒）：第 n 次失败后 2^(n-1) * base。
+    IM_REPLY_RETRY_BASE_SECONDS: int = 30
+    # 每会话加载的历史消息条数上限（按 agent 聊天格式传入 history）。
+    IM_REUSE_HISTORY_LIMIT: int = 20
+    # provider HTTP 基址（可覆盖，用于本地假 provider/E2E；默认官方域名）。
+    IM_FEISHU_OPEN_BASE: str = "https://open.feishu.cn"
+    IM_DINGTALK_API_BASE: str = "https://oapi.dingtalk.com"
+    IM_SLACK_API_BASE: str = "https://slack.com"
+    # 出站 HTTP 超时（秒）。
+    IM_HTTP_TIMEOUT_SECONDS: int = 10
+    # 显式本地开发/测试例外：仅当 true 时允许向私网/环回 provider 地址发送
+    # （默认 false；生产绝不可开启）。入站 sessionWebhook/response_url 同样
+    # 受此约束。
+    IM_HTTP_ALLOW_PRIVATE: bool = False
+    # 审批通知深链基址；为空时回退 FRONTEND_URL。最终链接形如
+    # ``{base}/agent?id=<task_id>``（前端既有深链契约）。
+    IM_APPROVAL_LINK_BASE: str = ""
+
     # ── 企业 SSO（OIDC BFF MVP，批次十九）────────────────────────────────
     # 默认全关：关闭时公开 SSO 端点一律 404、管理端点 503，既有密码登录路径
     # 完全不受影响。开启需同时配置 SecuritySettings.SSO_ENCRYPTION_KEY（独立

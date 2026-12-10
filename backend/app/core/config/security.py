@@ -42,6 +42,11 @@ class SecuritySettings(BaseSettings):
     # 生成：python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
     SSO_ENCRYPTION_KEY: str = ""
 
+    # IM 网关（飞书/钉钉/Slack）渠道密钥/事件正文的 Fernet 加密密钥（批次五十七）。
+    # **独立**于 JWT / WEBHOOK / SSO 密钥，绝不混用；仅当 IM_GATEWAY_ENABLED=true
+    # 时强制非空且合法（config loader 启动校验，fail-closed）。
+    IM_ENCRYPTION_KEY: str = ""
+
     # CORS
     ALLOWED_ORIGINS: list[str] = [
         "http://localhost:3000",
