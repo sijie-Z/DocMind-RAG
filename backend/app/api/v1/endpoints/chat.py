@@ -1163,15 +1163,23 @@ async def websocket_endpoint(
                                 )
                             elif event.type == "warning":
                                 # 回答已生成但落库失败：如实告知，不把未保存说成已保存。
+                                # 批次五十九：部分降级/引用校验字段随 warning 下发。
+                                ws_warning: dict = {
+                                    "type": "warning",
+                                    "content": event.content,
+                                    "conversationId": event.conversation_id,
+                                }
+                                if event.debug_data:
+                                    if event.debug_data.get("degradation"):
+                                        ws_warning["degradation"] = event.debug_data["degradation"]
+                                    if event.debug_data.get("citation_validation"):
+                                        ws_warning["citationValidation"] = event.debug_data[
+                                            "citation_validation"
+                                        ]
+                                    if event.debug_data.get("best_effort"):
+                                        ws_warning["bestEffort"] = True
                                 await manager.send_personal_message(
-                                    json.dumps(
-                                        {
-                                            "type": "warning",
-                                            "content": event.content,
-                                            "conversationId": event.conversation_id,
-                                        },
-                                        ensure_ascii=False,
-                                    ),
+                                    json.dumps(ws_warning, ensure_ascii=False),
                                     websocket,
                                 )
                             elif event.type == "error":
@@ -1186,6 +1194,13 @@ async def websocket_endpoint(
                                 }
                                 if event.debug_data and event.debug_data.get("error_code"):
                                     error_payload["code"] = event.debug_data["error_code"]
+                                if (
+                                    event.debug_data
+                                    and event.debug_data.get("partial_chars") is not None
+                                ):
+                                    error_payload["partial_chars"] = event.debug_data[
+                                        "partial_chars"
+                                    ]
                                 await manager.send_personal_message(
                                     json.dumps(error_payload, ensure_ascii=False),
                                     websocket,
@@ -1210,15 +1225,24 @@ async def websocket_endpoint(
                                             websocket,
                                         )
                                     elif event.type == "warning":
+                                        ws_drain_warning: dict = {
+                                            "type": "warning",
+                                            "content": event.content,
+                                            "conversationId": event.conversation_id,
+                                        }
+                                        if event.debug_data:
+                                            if event.debug_data.get("degradation"):
+                                                ws_drain_warning["degradation"] = event.debug_data[
+                                                    "degradation"
+                                                ]
+                                            if event.debug_data.get("citation_validation"):
+                                                ws_drain_warning["citationValidation"] = (
+                                                    event.debug_data["citation_validation"]
+                                                )
+                                            if event.debug_data.get("best_effort"):
+                                                ws_drain_warning["bestEffort"] = True
                                         await manager.send_personal_message(
-                                            json.dumps(
-                                                {
-                                                    "type": "warning",
-                                                    "content": event.content,
-                                                    "conversationId": event.conversation_id,
-                                                },
-                                                ensure_ascii=False,
-                                            ),
+                                            json.dumps(ws_drain_warning, ensure_ascii=False),
                                             websocket,
                                         )
                                     elif event.type == "error":
@@ -1230,6 +1254,13 @@ async def websocket_endpoint(
                                         if event.debug_data and event.debug_data.get("error_code"):
                                             drain_error_payload["code"] = event.debug_data[
                                                 "error_code"
+                                            ]
+                                        if (
+                                            event.debug_data
+                                            and event.debug_data.get("partial_chars") is not None
+                                        ):
+                                            drain_error_payload["partial_chars"] = event.debug_data[
+                                                "partial_chars"
                                             ]
                                         await manager.send_personal_message(
                                             json.dumps(drain_error_payload),
@@ -1973,13 +2004,22 @@ async def chat_stream_endpoint(
                             )
                         elif event.type == "warning":
                             # 回答已生成但落库失败：如实告知，不静默。
-                            yield await emitter.emit(
-                                "warning",
-                                {
-                                    "content": event.content,
-                                    "conversationId": event.conversation_id,
-                                },
-                            )
+                            warning_data: dict = {
+                                "content": event.content,
+                                "conversationId": event.conversation_id,
+                            }
+                            # 批次五十九：部分降级/引用校验结构化字段（只在存在时附加，
+                            # 旧帧键集不变）。
+                            if event.debug_data:
+                                if event.debug_data.get("degradation"):
+                                    warning_data["degradation"] = event.debug_data["degradation"]
+                                if event.debug_data.get("citation_validation"):
+                                    warning_data["citationValidation"] = event.debug_data[
+                                        "citation_validation"
+                                    ]
+                                if event.debug_data.get("best_effort"):
+                                    warning_data["bestEffort"] = True
+                            yield await emitter.emit("warning", warning_data)
                         elif event.type == "error":
                             # issue #268：RAG 链路的显式拒绝（如无组织）经此事件
                             # 转发（与 WS 路径同一语义）。此前无此 case，错误会被
@@ -1987,6 +2027,11 @@ async def chat_stream_endpoint(
                             error_data = {"content": public_rag_error_content(event.content)}
                             if event.debug_data and event.debug_data.get("error_code"):
                                 error_data["code"] = event.debug_data["error_code"]
+                            if (
+                                event.debug_data
+                                and event.debug_data.get("partial_chars") is not None
+                            ):
+                                error_data["partial_chars"] = event.debug_data["partial_chars"]
                             yield await emitter.emit("error", error_data)
                     except TimeoutError:
                         if pipeline_task.done():
@@ -2005,19 +2050,35 @@ async def chat_stream_endpoint(
                                         },
                                     )
                                 elif event.type == "warning":
-                                    yield await emitter.emit(
-                                        "warning",
-                                        {
-                                            "content": event.content,
-                                            "conversationId": event.conversation_id,
-                                        },
-                                    )
+                                    drain_warning_data: dict = {
+                                        "content": event.content,
+                                        "conversationId": event.conversation_id,
+                                    }
+                                    if event.debug_data:
+                                        if event.debug_data.get("degradation"):
+                                            drain_warning_data["degradation"] = event.debug_data[
+                                                "degradation"
+                                            ]
+                                        if event.debug_data.get("citation_validation"):
+                                            drain_warning_data["citationValidation"] = (
+                                                event.debug_data["citation_validation"]
+                                            )
+                                        if event.debug_data.get("best_effort"):
+                                            drain_warning_data["bestEffort"] = True
+                                    yield await emitter.emit("warning", drain_warning_data)
                                 elif event.type == "error":
                                     drain_sse_payload = {
                                         "content": public_rag_error_content(event.content),
                                     }
                                     if event.debug_data and event.debug_data.get("error_code"):
                                         drain_sse_payload["code"] = event.debug_data["error_code"]
+                                    if (
+                                        event.debug_data
+                                        and event.debug_data.get("partial_chars") is not None
+                                    ):
+                                        drain_sse_payload["partial_chars"] = event.debug_data[
+                                            "partial_chars"
+                                        ]
                                     yield await emitter.emit("error", drain_sse_payload)
                             break
 

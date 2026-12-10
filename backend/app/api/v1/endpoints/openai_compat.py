@@ -39,7 +39,11 @@ from app.exceptions import (
     ServiceUnavailableError,
 )
 from app.models.user import User
-from app.rag.errors import LLMNotConfiguredError, RetrievalUnavailableError
+from app.rag.errors import (
+    LLMNotConfiguredError,
+    LLMStreamInterruptedError,
+    RetrievalUnavailableError,
+)
 from app.schemas.openai_compat import OpenAIChatCompletionRequest
 from app.services import openai_compat_service as compat
 from app.services.organization_settings_service import organization_settings_service
@@ -272,6 +276,11 @@ def _map_generation_error(exc: Exception) -> AppError:
         )
     if isinstance(exc, UserLLMRequestError):
         return ExternalServiceError("回答生成失败，请稍后重试", error_code="LLM_REQUEST_FAILED")
+    if isinstance(exc, LLMStreamInterruptedError):
+        # 批次五十九：上游流中断（建流前/中途）——如实报「中断」，不说成
+        # 「生成完成」；部分正文不进入响应（流式端点已下发的 chunk 由客户端
+        # 自行处置，本错误帧是终态信号）。
+        return PipelineError("回答生成中断，请重试", error_code="COMPLETION_INTERRUPTED")
     logger.warning("openai_compat generation failed: %s", type(exc).__name__)
     return PipelineError("回答生成失败，请稍后重试", error_code="COMPLETION_FAILED")
 
