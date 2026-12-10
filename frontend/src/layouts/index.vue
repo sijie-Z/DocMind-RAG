@@ -625,6 +625,11 @@ watch(
     void approvalsStore.refresh(id, { force: true })
   },
 )
+// 路由切换时顺手刷新角标（store 内 15s 节流，避免导航风暴放大请求）。
+watch(
+  () => route.fullPath,
+  () => refreshApprovalsBadge(),
+)
 
 onMounted(async () => {
   if (userStore.token) {

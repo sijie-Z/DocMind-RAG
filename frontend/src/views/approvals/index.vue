@@ -259,6 +259,7 @@
             <router-link
               class="run-link"
               :to="{ name: 'Agent', query: { id: selected.task_id } }"
+              @click="closeDrawer"
             >
               {{ t('approvals.drawer.openRun') }}
             </router-link>
@@ -276,7 +277,7 @@
                 <textarea
                   v-model="decisionText"
                   rows="3"
-                  maxlength="2000"
+                  :maxlength="decisionTextMax"
                   :placeholder="t('approvals.drawer.instructionPlaceholder')"
                 />
               </label>
@@ -319,7 +320,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { apiUnwrap } from '@/utils/apiUnwrap'
@@ -371,6 +372,8 @@ const decisionNotice = ref('')
 const drawerEl = ref<HTMLElement | null>(null)
 
 const pages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+// 后端 note 账本上限 500；批准指令上限 2000（与 durable 决定记录一致）。
+const decisionTextMax = computed(() => (decisionDraft.value === 'deny' ? 500 : 2000))
 
 const errorTitleKey = computed(() => {
   switch (error.value) {
@@ -441,13 +444,19 @@ function buildQuery(): Record<string, string> {
   return q
 }
 
-function syncRoute(): void {
+function syncRoute(): boolean {
   const current = route.query
   const next = buildQuery()
   const changed =
     Object.keys(next).some((key) => String(current[key] ?? '') !== next[key]) ||
     Object.keys(current).some((key) => !(key in next))
   if (changed) void router.replace({ query: next }).catch(() => {})
+  return changed
+}
+
+/** 查询变化交给 route watcher 统一 reload；未变化才立即 reload（避免双请求）。 */
+function commitRouteAndReload(): void {
+  if (!syncRoute()) void reload()
 }
 
 function dateBound(value: string, endOfDay: boolean): string | undefined {
@@ -481,6 +490,8 @@ async function reload(force = false): Promise<void> {
     items.value = data?.approvals || []
     total.value = Number(data?.total) || 0
     pendingCount.value = Number(data?.pending_count) || 0
+    // 列表 meta 与角标同源；页面先刷新时同步 store，避免菜单继续显示旧值。
+    approvalsStore.setPendingCount(pendingCount.value)
     scope.value = data?.scope === 'organization' ? 'organization' : 'self'
     page.value = Number(data?.page) || page.value
     pageSize.value = Number(data?.page_size) || pageSize.value
@@ -499,14 +510,12 @@ async function reload(force = false): Promise<void> {
 function switchTab(tab: 'pending' | 'decided' | 'all'): void {
   filters.status = tab
   page.value = 1
-  syncRoute()
-  void reload()
+  commitRouteAndReload()
 }
 
 function applyFilters(): void {
   page.value = 1
-  syncRoute()
-  void reload()
+  commitRouteAndReload()
 }
 
 function resetFilters(): void {
@@ -516,23 +525,20 @@ function resetFilters(): void {
   filters.from = ''
   filters.to = ''
   page.value = 1
-  syncRoute()
-  void reload()
+  commitRouteAndReload()
 }
 
 function goPage(target: number): void {
   if (target < 1 || target > pages.value) return
   page.value = target
-  syncRoute()
-  void reload()
+  commitRouteAndReload()
 }
 
 function changePageSize(event: Event): void {
   const value = Number((event.target as HTMLSelectElement).value)
   pageSize.value = value === 50 ? 50 : 20
   page.value = 1
-  syncRoute()
-  void reload()
+  commitRouteAndReload()
 }
 
 function onRowKeydown(event: KeyboardEvent, item: ApprovalItem): void {
@@ -550,6 +556,7 @@ async function openDetail(item: ApprovalItem): Promise<void> {
   decisionNotice.value = ''
   detailError.value = ''
   detailLoading.value = true
+  await nextTick()
   drawerEl.value?.focus?.()
   const orgId = userStore.currentOrgId
   if (!orgId) {
@@ -600,6 +607,7 @@ function onDrawerKeydown(event: KeyboardEvent): void {
 
 function beginDecision(decision: 'approve' | 'deny'): void {
   decisionDraft.value = decision
+  if (decision === 'deny') decisionText.value = decisionText.value.slice(0, 500)
   decisionNotice.value = ''
 }
 

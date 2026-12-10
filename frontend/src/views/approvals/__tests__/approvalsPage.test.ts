@@ -127,6 +127,8 @@ describe('approvals inbox page', () => {
       expect.objectContaining({ status: 'decided' }),
     )
     expect(router.currentRoute.value.query.status).toBe('decided')
+    // 路由 query 变化由 watcher 统一刷新：初始 1 次 + tab 1 次，不得双请求。
+    expect(apiMocks.listApprovals).toHaveBeenCalledTimes(2)
   })
 
   it('opens the detail drawer, shows redacted args and run link', async () => {
@@ -173,6 +175,9 @@ describe('approvals inbox page', () => {
     await wrapper.find('.approval-row').trigger('click')
     await flushPromises()
     await wrapper.findAll('button').find((b) => b.text() === '拒绝')!.trigger('click')
+    // 拒绝 note 账本上限 500，前端 textarea 必须同步收敛。
+    const textarea = wrapper.find('textarea')
+    expect((textarea.element as HTMLTextAreaElement).maxLength).toBe(500)
     await wrapper.findAll('button').find((b) => b.text() === '确认')!.trigger('click')
     await flushPromises()
     expect(wrapper.find('.decision-notice').text()).toContain('该审批已被处理或已变化')

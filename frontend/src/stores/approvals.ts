@@ -30,6 +30,13 @@ export const useApprovalsStore = defineStore('approvals', () => {
     inflight = null
   }
 
+  /** 列表响应自带 pending_count 时同步角标（避免页面已刷新、菜单仍旧值）。 */
+  function setPendingCount(count: number): void {
+    pendingCount.value = Math.max(0, Number(count) || 0)
+    lastError.value = false
+    lastLoadedAt = Date.now()
+  }
+
   async function refresh(id: number | null, options: { force?: boolean } = {}): Promise<void> {
     if (id == null) {
       reset()
@@ -57,5 +64,5 @@ export const useApprovalsStore = defineStore('approvals', () => {
     return inflight
   }
 
-  return { pendingCount, badgeValue, lastError, orgId, refresh, reset }
+  return { pendingCount, badgeValue, lastError, orgId, refresh, reset, setPendingCount }
 })
