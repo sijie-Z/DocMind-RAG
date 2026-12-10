@@ -336,6 +336,7 @@ import { useUserStore } from '@/stores/user'
 import { markAsRead, markAllAsRead, deleteNotification, type Notification } from '@/api/notification'
 import { notificationSocket, type RealtimeNotificationPayload } from '@/utils/notificationSocket'
 import { useNotificationStore } from '@/stores/notification'
+import { useApprovalsStore } from '@/stores/approvals'
 import { formatDate } from '@/utils/format'
 import { notificationTargetLocation } from '@/utils/notificationTarget'
 import type { MenuOption, MenuGroupOption, DropdownOption, DropdownGroupOption, DropdownDividerOption } from 'naive-ui'
@@ -389,6 +390,7 @@ import {
   MenuOutline,
   GlobeOutline,
   CloseOutline,
+  CheckmarkDoneOutline,
 } from '@vicons/ionicons5'
 
 const route = useRoute()
@@ -527,6 +529,7 @@ const userInfo = computed(() => userStore.userInfo)
 const isDark = computed(() => appStore.isDark)
 
 const notificationStore = useNotificationStore()
+const approvalsStore = useApprovalsStore()
 const notifications = computed(() => notificationStore.headerItems)
 const unreadCount = computed(() => notificationStore.unreadCount)
 
@@ -607,6 +610,22 @@ const handleRealtimeNotification = async (payload: RealtimeNotificationPayload) 
   notificationStore.applyRealtime(payload)
 }
 
+// 批次五十六：审批角标（60s 轮询 + 窗口重新可见时刷新；store 内 15s 节流单飞）。
+let approvalsBadgeTimer: ReturnType<typeof setInterval> | null = null
+const refreshApprovalsBadge = (force = false): void => {
+  if (!userStore.token) return
+  void approvalsStore.refresh(userStore.currentOrgId, { force })
+}
+const onApprovalsVisibility = (): void => {
+  if (document.visibilityState === 'visible') refreshApprovalsBadge()
+}
+watch(
+  () => userStore.currentOrgId,
+  (id) => {
+    void approvalsStore.refresh(id, { force: true })
+  },
+)
+
 onMounted(async () => {
   if (userStore.token) {
     // T7：组织列表由顶栏切换器与移动端用户菜单共享（store 内并发去重）。
@@ -636,12 +655,21 @@ onMounted(async () => {
 
   notificationSocket.onNotification(handleRealtimeNotification)
   window.addEventListener('keydown', handleKeydown)
+
+  refreshApprovalsBadge()
+  approvalsBadgeTimer = setInterval(() => refreshApprovalsBadge(), 60_000)
+  document.addEventListener('visibilitychange', onApprovalsVisibility)
 })
 
 onUnmounted(() => {
   notificationSocket.offNotification()
   notificationSocket.disconnect()
   window.removeEventListener('keydown', handleKeydown)
+  if (approvalsBadgeTimer) {
+    clearInterval(approvalsBadgeTimer)
+    approvalsBadgeTimer = null
+  }
+  document.removeEventListener('visibilitychange', onApprovalsVisibility)
 })
 
 const currentRouteTitle = computed(() => {
@@ -676,15 +704,27 @@ const MENU_ICONS: Record<string, Component> = {
   info: InformationCircleOutline,
   notifications: NotificationsOutline,
   logout: LogOutOutline,
+  'checkmark-done': CheckmarkDoneOutline,
 }
 
 const renderIcon = (Icon: Component) => () => h(NIcon, null, { default: () => h(Icon) })
 
-const toMenuOption = (item: MenuItemDef): MenuOption => ({
-  label: t(item.i18nKey),
-  key: item.routeName,
-  icon: renderIcon(MENU_ICONS[item.icon]),
-})
+/** 审批菜单项在展开态显示 pending 角标（折叠态保留图标本身）。 */
+const renderApprovalsLabel = (text: string, count: number) => () =>
+  h('span', { class: 'flex min-w-0 items-center justify-between gap-2' }, [
+    h('span', { class: 'truncate' }, text),
+    h(NBadge, { value: Math.min(count, 99), max: 99, type: 'info' }),
+  ])
+
+const toMenuOption = (item: MenuItemDef): MenuOption => {
+  const text = t(item.i18nKey)
+  const pending = item.routeName === 'Approvals' ? approvalsStore.pendingCount : 0
+  return {
+    label: pending > 0 ? renderApprovalsLabel(text, pending) : text,
+    key: item.routeName,
+    icon: renderIcon(MENU_ICONS[item.icon]),
+  }
+}
 
 /**
  * G2：侧栏分组标题的折叠/截断策略。

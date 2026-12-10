@@ -49,6 +49,8 @@ export const SIDEBAR_MENU_GROUPS: MenuGroupDef[] = [
     groupI18nKey: 'menu.groupWorkspace',
     items: [
       { routeName: 'Dashboard', i18nKey: 'menu.home', icon: 'home' },
+      // 批次五十六：统一审批收件箱（所有登录用户；普通成员只看本人审批）。
+      { routeName: 'Approvals', i18nKey: 'menu.approvals', icon: 'checkmark-done' },
     ],
   },
   {

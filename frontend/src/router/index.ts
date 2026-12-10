@@ -436,6 +436,16 @@ export const routes: RouteRecordRaw[] = [
         }
       },
       {
+        // 批次五十六：统一审批收件箱（所有组织成员可见；普通成员只看本人）。
+        path: 'approvals',
+        name: 'Approvals',
+        component: () => import('@/views/approvals/index.vue'),
+        meta: {
+          title: 'menu.approvals',
+          icon: 'checkmark-done'
+        }
+      },
+      {
         path: 'scheduled-tasks',
         name: 'ScheduledTasks',
         component: () => import('@/views/scheduled-tasks/index.vue'),
