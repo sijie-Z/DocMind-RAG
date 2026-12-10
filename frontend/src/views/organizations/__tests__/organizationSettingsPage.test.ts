@@ -380,4 +380,23 @@ describe('organization settings page', () => {
     expect(wrapper.find('[data-testid="audit-loading"]').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('展示会话工作区组织级用量（批次五十八）', async () => {
+    const withWorkspace = {
+      ...baseSettings,
+      usage: {
+        month_tokens: 0,
+        monthly_token_quota: null,
+        workspace: { bytes: 2048, files: 3, max_bytes: 4096, max_files: 100 },
+      },
+    }
+    mockedGet.mockResolvedValue({ data: withWorkspace } as never)
+
+    const wrapper = await mountPage()
+    const usage = wrapper.find('[data-testid="workspace-usage"]')
+    expect(usage.exists()).toBe(true)
+    expect(usage.text()).toContain('2.0 KB')
+    expect(usage.text()).toContain('3 / 100')
+    wrapper.unmount()
+  })
 })

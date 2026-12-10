@@ -4,7 +4,7 @@
 >
 > 本文只做**引述**，不做第二套真源：
 > - 端口、凭据、服务编排以 `backend/docker-compose.yml` 与 `backend/.env.docker.example` 为准；
-> - 关键数字（32 个内置工具 / 默认注入 10 个工具 / 39 个端点模块 / 53 条前端路由 / 25 种 SSE 事件）以 `docs/facts.json` 为单一事实源；README、架构页等既有锚点由 `backend/scripts/check_doc_facts.py` 在 CI 逐 PR 校验，本文数字与之一致（工具/端点/路由/SSE 锚点已纳入 CI 校验）；
+> - 关键数字（33 个内置工具 / 默认注入 10 个工具 / 40 个端点模块 / 53 条前端路由 / 25 种 SSE 事件）以 `docs/facts.json` 为单一事实源；README、架构页等既有锚点由 `backend/scripts/check_doc_facts.py` 在 CI 逐 PR 校验，本文数字与之一致（工具/端点/路由/SSE 锚点已纳入 CI 校验）；
 > - 架构与设计动机见 `README.md`、`AGENT_ARCHITECTURE.md`、`docs/decisions/`。
 >
 > 英文版：[USER_GUIDE_EN.md](USER_GUIDE_EN.md)
@@ -405,7 +405,7 @@ ADR-001 曾把「组织 = 知识库」冻结为路线语义（`docs/decisions/AD
 
 ### 3.4 工具与 HITL 审批
 
-**工具**：所有工具通过 `@register_tool(name=...)` 自注册，共 **32 个内置工具**（`docs/facts.json` 的 `registered_tools`；11 个在 `core_tools.py`，21 个在 `tools/`；默认注入 10 个工具），另有 MCP 动态接入。工具参数用 JSON Schema 描述，自动转成 OpenAI function-calling 格式；`tags` 用于配置面板筛选，敏感工具在 `DEFAULT_DISABLED_TOOLS` 中默认禁用（`AGENT_ARCHITECTURE.md`）。
+**工具**：所有工具通过 `@register_tool(name=...)` 自注册，共 **33 个内置工具**（`docs/facts.json` 的 `registered_tools`；11 个在 `core_tools.py`，21 个在 `tools/`；默认注入 10 个工具），另有 MCP 动态接入。工具参数用 JSON Schema 描述，自动转成 OpenAI function-calling 格式；`tags` 用于配置面板筛选，敏感工具在 `DEFAULT_DISABLED_TOOLS` 中默认禁用（`AGENT_ARCHITECTURE.md`）。
 
 **HITL（人在环）** 让 Agent 在「有风险的下一步」停下来等人拍板：
 
@@ -702,7 +702,7 @@ API 前缀 `/api/v1/workflows`：工作流 CRUD、执行、调试、节点定义
 
 ### 5.2 端点模块清单
 
-当前共 **39 个端点模块**（`docs/facts.json` 的 `endpoint_modules`，由 `backend/app/api/v1/router.py` 的 `ROUTER_SPECS` 路由表派生）：
+当前共 **40 个端点模块**（`docs/facts.json` 的 `endpoint_modules`，由 `backend/app/api/v1/router.py` 的 `ROUTER_SPECS` 路由表派生）：
 
 | 模块 | 前缀 | 说明 |
 |------|------|------|
@@ -718,10 +718,12 @@ API 前缀 `/api/v1/workflows`：工作流 CRUD、执行、调试、节点定义
 | answer_quality_eval | `/api/v1/eval/answer-quality` | 答案质量评测历史：固定维度连续分评委运行的不可变快照与趋势（与 rubric/检索评测是不同判定对象） |
 | reviews | `/api/v1/reviews` | 合同核验：案件/核验项/证据快照（parser 原文 + 版本哈希）；组织级模板库 `/reviews/templates`（不可变版本 + 只读 diff）；对方红线台账 `/reviews/{id}/redlines`（上传/列表/明细/乐观锁 disposition） |
 | artifacts | `/api/v1/artifacts` | Agent 工件：列表/详情/正文（内容寻址、版本链、组织+用户隔离）；创建/查询/撤销只读分享链接（绑定具体版本、owner-only） |
+| workspaces | `/api/v1/workspaces` | 会话工作区：虚拟相对路径文件列表/写入/上传/认证下载/重命名/删除 + 会话/组织用量；路径 confine、配额、TTL；跨租户/用户/会话 404（批次五十八） |
+| workspaces | `/api/v1/workspaces` | 会话工作区：虚拟相对路径文件列表/写入/上传/认证下载/重命名/删除 + 会话/组织用量；路径 confine、配额、TTL；跨租户/用户/会话 404 |
 | public_artifacts | `/api/v1/public` | 工件只读分享公开面（凭 token 免登录）：元数据与正文；字段白名单、撤销/过期/开关关闭一律 404、限流与安全响应头 |
 | public_kb | `/api/v1/kb-publications` | 公开知识库管理面（登录 + 组织管理员）：发布/轮换/撤销/白名单；token 只存摘要、只展示一次 |
 | public_kb_public | `/api/v1/public` | 公开知识库检索面 `/kb/{token}`（匿名）：只查显式白名单文档，返回 title/snippet/score；撤销/过期/开关关闭一律 404 |
-| organizations | `/api/v1/organizations` | 组织 CRUD、成员与角色 |
+| organizations | `/api/v1/organizations` | 组织 CRUD、成员与角色；组织级审批收件箱（列表/计数/详情/决定，审批监督者/管理员，跨组织 404，批次五十六） |
 | organization_settings | `/api/v1/organizations` | 组织级设置（与组织管理共用前缀） |
 | org_skills | `/api/v1/org-skills` | 评审门控的组织技能库：提议 / 审核 / 启用 / 回滚 / 归档 |
 | monitoring | `/api/v1/monitoring` | 性能指标、健康、告警、RAG 质量 |

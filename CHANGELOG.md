@@ -32,6 +32,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   验证 Token，无凭据入站一律 401；Slack queue 审批 CAS 后重建 owner/config 并
   入队 `approval_resume`；回复发送上限在领取前判定（崩溃重领不超发）；确定性
   会话复用校验组织/所有者/墓碑，停用或移出组织的映射用户只回绑定引导。
+- **Agent 会话工作区 / 沙箱挂载（竞品批次五十八）**：新增迁移 072
+  `workspace_files` / `workspace_usage`（虚拟相对路径、唯一
+  `(org,user,session,path)`、对象 key、TTL；组织/会话 bytes+files 原子配额），
+  073 `workspace_objects`（对象登记行锁，GC 锁行重数串行化）与 074 对象 key
+  引用前缀索引。会话文件 API（list/write/upload/认证下载/rename/delete）+
+  Agent `workspace` 工具（action=list/read/write/delete/rename，扩展面）；
+  路径 confine 拒绝 `..`/绝对/编码/控制字符，跨组织/用户/会话 404。写入
+  “临时对象 → 内容寻址最终对象 → manifest+用量同事务”；回滚不删共享最终
+  对象，孤儿由宽限期 + 引用计数 GC 回收；MySQL 死锁/唯一键冲突有界重试。
+  Docker `execute_python` / workflow 代码节点 copy-in/out 工作区（保留
+  network none、只读 rootfs、非 root、cap-drop、pids/mem/time、--rm），
+  AST 模式拒绝工作区路径直通。RunContext 修复为原始 chat session id，子代理
+  继承 rw/ro/none 策略。TTL/会话删除钩子/周期 reaper（游标分页）释放额度；
+  组织设置显示工作区用量；前端会话文件树（四语、no-purple、响应式）。
 - **公开知识库访问/聊天分析（竞品批次四十六）**：新增迁移 065
   `kb_publication_daily_stats`（`(publication_id, day)` 复合主键、`day` 索引、
   发布删除级联），按 UTC 自然日聚合 views / chat_requests / chat_messages /

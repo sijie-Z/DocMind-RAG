@@ -33,7 +33,7 @@ DocMind is not a chat box wrapped around an LLM. It treats an enterprise knowled
 Three typical uses:
 
 - **Knowledge Q&A with provenance** — upload PDF/Word/Excel/PowerPoint/TXT/Markdown or scanned images (OCR); the system parses, chunks, retrieves with hybrid search (BM25 + vector + RRF) and reranking, then streams an answer. Every citation comes from **parser-original text** with clause/page/character anchors, not from retrieval-augmented text.
-- **An agent that plans, executes and self-checks** — a PER (Plan → Execute → Reflect) loop with 32 tools for complex multi-step tasks; every run produces a RunReport (what was done, why, with what result), with replay and experience memory.
+- **An agent that plans, executes and self-checks** — a PER (Plan → Execute → Reflect) loop with 33 tools for complex multi-step tasks; every run produces a RunReport (what was done, why, with what result), with replay and experience memory.
 - **Contract review (vertical slice)** — bind “policy/template + contract V1 + V2” into a review case: document identity and content hashes, readiness gates, evidence snapshots, deterministic clause extraction and V1↔V2 alignment, and finally a review report with coverage and disclaimers. This is the most product-oriented part of the repo.
 
 > **Project status**: public project, completeness ahead of stability — suitable for learning, secondary development and local demos; harden security and operations before any production use. Engineering discipline comes before feature count: **numbers have a stated method, fixes come with evidence, regressions are blocked before merge** (see “Engineering quality”).
@@ -49,7 +49,7 @@ Three typical uses:
 │  FastAPI · JWT + RBAC · SSE · WebSocket · Request ID│
 ├── AI Agent Core ────────────────────────────────────┤
 │  PER Loop (Planner → Executor → Reflector)          │
-│  Tool Registry (32) · RunReport · Hooks · Replay    │
+│  Tool Registry (33) · RunReport · Hooks · Replay    │
 ├── RAG Pipeline ─────────────────────────────────────┤
 │  HybridRetriever (BM25 + vector + RRF) · Reranker   │
 │  two-level cache · PII masking · original O/E split │
@@ -79,15 +79,15 @@ register document identity → readiness gate → create case (blocked/ready + r
 | Area | What it does | Key facts |
 |------|--------------|-----------|
 | Knowledge base / RAG | multi-format parsing (OCR included), semantic chunking, hybrid retrieval, reranking, query rewriting/HyDE, semantic cache, strict mode, chunk browsing and manual correction, one-click bad case → eval case | scoring happens on enhanced text; **the evidence exit only exposes parser-original text**; unusable documents return `SOURCE_ORIGINAL_UNAVAILABLE`; manual corrections are stored in a separate audited row labeled `manual_override` and never overwrite originals or evidence hashes; eval cases deduplicate by organization-scoped query + golden set, so repeated saves return the existing case |
-| Agent | PER loop, DAG-based parallel scheduling, timeout/retry/fallback, adversarial reviewer, RunReport, replay, experience memory | **32 Built-In Tools** (10 tools are injected by default; terminal/Feishu/delegation are gated) |
+| Agent | PER loop, DAG-based parallel scheduling, timeout/retry/fallback, adversarial reviewer, RunReport, replay, experience memory | **33 Built-In Tools** (10 tools are injected by default; terminal/Feishu/delegation are gated) |
 | Contract review | document role/family/version/content hash, readiness, review cases, evidence snapshots, deterministic extraction and alignment | text facts and change types only (modified/renumbered/…); no legal conclusions; ambiguous facts are never guessed |
 | Platform | multi-tenant org isolation, RBAC + API-Key scopes, audit logs, Prometheus/Grafana, OpenTelemetry, 25 SSE event types | org isolation spans retrieval/chat/documents/cache/WS; failure semantics are decidable (4xx + error_code) |
 | Enterprise identity | Enterprise SSO (OIDC BFF, JIT provisioning, IdP role mapping, RP-initiated logout); SCIM 2.0 Users + Groups provisioning (org Bearer tokens, create/update/soft-deactivate, group membership and group → role) | SCIM tokens store only sha256 + a display prefix; plaintext is returned once on create. `/scim/v2` and the token API are gated by `SCIM_ENABLED`; Groups prefer the organization-level SCIM group → role mapping and fall back to the SSO mapping (with neither, membership only, roles unchanged) |
 
 <details>
-<summary><b>32 Built-In Tools</b> (click to expand)</summary>
+<summary><b>33 Built-In Tools</b> (click to expand)</summary>
 
-11 in `core_tools.py` + 21 under `tools/` (32 built-in tools total), with 10 tools are injected by default; see `docs/METRICS.md` for the derivation. Legacy names in `disabled_tools` act at capability granularity (e.g. `calculate` disables only the calculate operation of `utility`); canonical names disable the whole tool.
+11 in `core_tools.py` + 21 under `tools/` (33 built-in tools total), with 10 tools are injected by default; see `docs/METRICS.md` for the derivation. Legacy names in `disabled_tools` act at capability granularity (e.g. `calculate` disables only the calculate operation of `utility`); canonical names disable the whole tool.
 
 **Enterprise identity (SSO / SCIM)**: SSO lives at `/api/v1/auth/sso/*` (OIDC BFF; JIT only for explicitly allow-listed domains). SCIM 2.0 is exposed at the application root: `/scim/v2/ServiceProviderConfig`, `/scim/v2/Users` and `/scim/v2/Groups` (`GET` list/one, `POST`, `PUT`, `PATCH`, `DELETE`; the Users `DELETE` is a **soft deactivation** and never deletes users, documents or sessions). Org admins manage tokens at `/api/v1/organizations/{id}/scim/tokens`; plaintext is shown once. A token is the tenant boundary: cross-org id/userName/displayName/externalId is 404/409 and group members must belong to the token organization; owners, platform superusers and the last active org admin can be neither deactivated nor demoted; after deactivation, login and refresh are rejected by the existing `is_active` checks. Group displayName is capped at 128 characters (the mapping-key limit). The group → role mapping is independent of SSO: org admins manage the SCIM mapping at `/api/v1/organizations/{id}/scim/settings` (gated by `SCIM_ENABLED`; empty object/null clears it). Sync priority is **SCIM settings mapping > SSO `group_role_mapping` > no mapping**: a non-empty SCIM mapping gives each affected user the highest mapped role across their SCIM groups (no match → `user`); when SCIM mapping is unset, the SSO mapping applies; when both are empty, **only membership is synced and roles stay unchanged**. Group renames, membership changes and deletes recompute affected users. Roles are written only through `permission_service.set_org_admin`; `users.role` is a display label and `is_superuser` is never written.
 
@@ -220,14 +220,13 @@ DocMind/
 │   │   ├── agent/                   # PER agent: loop / planner / executor / reflector
 │   │   │   ├── events.py            #   SSE event types (25 types)
 │   │   │   ├── core_tools.py        #   base tools (11)
-│   │   │   └── tools/               #   extended tools (21; 32 built-in tools total)
+│   │   │   └── tools/               #   extended tools (22; 33 built-in tools total)
 │   │   ├── rag/                     # retriever / reranker / pipeline / cache
 │   │   ├── api/v1/
-│   │   │   ├── router.py            # main router (39 modules registered)
-│   │   │   └── endpoints/           # Endpoint implementations (39 files)
-│   │   ├── services/                # business services (65 services)
-│   │   ├── models/                  # ORM models (36 model files)
-│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   │   ├── router.py            # main router (40 modules registered)
+│   │   │   └── endpoints/           # Endpoint implementations (40 files)
+│   │   ├── services/                # business services (66 services)
+│   │   ├── models/                  # ORM models (37 model files)│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
 │   ├── tests/                       # backend tests (unit + API + integration)
 │   ├── alembic/                     # migrations
@@ -242,8 +241,7 @@ DocMind/
 
 ### 🌐 API Layer (`backend/app/api/v1/`)
 
-39 endpoint modules under `/api/v1`:
-
+40 endpoint modules under `/api/v1`:
 | Module | Prefix | Description |
 |--------|--------|-------------|
 | Auth | `/auth` | Register, login, refresh token, password reset, logout |
@@ -258,11 +256,12 @@ DocMind/
 | Rubric Eval | `/eval` | Answer-level rubric specs (weighted yes/no with NEUTRAL/STRICT/LENIENT remapping), immutable versions and read-only diff, judge/fake runs with judge-vs-human-gold calibration (agreement + confusion matrix); scores **answers**, distinct from retrieval recall@k under `/knowledge/eval` |
 | Answer Quality Eval | `/eval/answer-quality` | Immutable run snapshots and trends from fixed-dimension judge scoring; distinct from rubric (user specs) and retrieval recall@k |
 | Contract Review | `/reviews` | Review cases / items / evidence snapshots + deterministic extraction and V1/V2 alignment + per-item decisions and report export (parser-original quotes + version hashes); org template library (immutable versions + read-only diff); inbound counterparty redline fact ledger (DOCX revisions/comments parsed, explicit unparsed rows, append-only, optimistic-locking disposition) |
+| Session Workspace | `/workspaces` | Virtual-relative-path file list/write/upload/authenticated download/rename/delete plus session/org usage; path confinement, quotas and TTL; cross-tenant/user/session 404 (batch 58) |
 | Agent Artifacts | `/artifacts` | Artifact list / detail / content (content-addressed sha256, version chain, org+user isolation); create/read/revoke read-only share links bound to a specific version (owner-only, token stored as digest); HTML/SVG responses carry a CSP sandbox |
 | Public Artifacts | `/public` | Public face of artifact share links (token-only, no sign-in): metadata and content; field allowlist with no internal identifiers; revoked/expired/disabled all 404, with rate limiting and security headers |
 | Public KB (admin) | `/kb-publications` | Org admins publish/rotate/revoke read-only knowledge-base links with an explicit document allow-list (token stored as digest, shown once; org-deletion protection); usage aggregated by UTC day, 90-day retention, no personal data (batch 46) |
 | Public KB (anonymous read) | `/public` | Knowledge-base public face at `/kb/{token}` (shares the `/public` prefix with artifacts): token-only read-only search over the explicit allow-list only, returning title/snippet/score with no internal identifiers; revoked/expired/disabled all 404, rate-limited; each successful metadata read counts one view (iframe/embed shares the same rule) |
-| Organizations | `/organizations` | Org CRUD, member management, role assignment; public knowledge-base access/chat analytics at `GET /{org_id}/publications/{publication_id}/analytics` (org admin + `VIEW_ORGANIZATION`, cross-org 404, days clamped to 1–90); organization-level agent run traces/costs at `GET /{org_id}/agent-runs[/{task_id}/trace][/export]` (page ≤50, CSV ≤10k rows, cross-org 404, no query/answer/prompt) |
+| Organizations | `/organizations` | Org CRUD, member management, role assignment; public knowledge-base access/chat analytics at `GET /{org_id}/publications/{publication_id}/analytics` (org admin + `VIEW_ORGANIZATION`, cross-org 404, days clamped to 1–90); organization-level agent run traces/costs at `GET /{org_id}/agent-runs[/{task_id}/trace][/export]` (page ≤50, CSV ≤10k rows, cross-org 404, no query/answer/prompt)  ; organization approval inbox (list/counts/detail/decisions, approval supervisors/admins, cross-org 404, batch 56) |
 | Organization skills | `/org-skills` | Reviewed org skill library: proposals, review, enable, rollback, archive |
 | Organization Settings | `/organizations` | Org-level settings and audit (shared prefix with Organizations) |
 | Monitoring | `/monitoring` | Performance metrics, health checks, alerts, RAG quality scoring |

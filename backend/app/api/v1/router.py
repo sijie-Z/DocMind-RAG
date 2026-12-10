@@ -55,6 +55,7 @@ from app.api.v1.endpoints import (
     users,
     webhooks,
     workflow,
+    workspaces,
 )
 from app.rpc.http import router as rpc_http_router
 
@@ -119,6 +120,8 @@ ROUTER_SPECS: dict[str, tuple[APIRouter, str, list[str], str]] = {
     "agent": (agent.router, "/agent", ["智能Agent"], "agent"),
     # 批次七：Agent 工件（版本化产出物）的创建/列表/详情/正文下载。
     "artifacts": (artifacts.router, "/artifacts", ["Agent工件"], "agent"),
+    # 批次五十八：会话工作区（虚拟相对路径 + 认证代理下载 + 配额/TTL）。
+    "workspaces": (workspaces.router, "/workspaces", ["会话工作区"], "agent"),
     # 批次九：工件只读分享的公开面（凭 token，无 JWT）。management 端点仍在
     # /artifacts/{id}/share；公开读取独立前缀 /public，语义上不属于登录用户 API。
     "public_artifacts": (public_artifacts.router, "/public", ["公开工件"], "agent"),

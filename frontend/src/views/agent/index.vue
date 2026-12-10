@@ -100,7 +100,7 @@
             @save-skill="handleTaskSaveSkill"
           />
         </n-popover>
-        <button class="header-btn" @click="showConfig = !showConfig" :class="{ active: showConfig }">
+        <button class="header-btn" @click="toggleConfig" :class="{ active: showConfig }">
           <n-icon size="14" class="mr-1" aria-hidden="true"><SettingsOutline /></n-icon>{{ t('agent.config') }}
         </button>
         <!-- 批次七：工件右栏开关（与配置栏互斥；收到 artifact 事件可手动/自动打开） -->
@@ -111,6 +111,15 @@
           @click="toggleArtifacts"
         >
           <n-icon size="14" class="mr-1" aria-hidden="true"><DocumentTextOutline /></n-icon>{{ t('artifacts.panel.open') }}
+        </button>
+        <!-- 批次五十八：会话工作区开关（与配置/工件共用同一右栏位）。 -->
+        <button
+          class="header-btn"
+          data-testid="agent-workspace-toggle"
+          :class="{ active: showWorkspace }"
+          @click="toggleWorkspace"
+        >
+          <n-icon size="14" class="mr-1" aria-hidden="true"><FolderOpenOutline /></n-icon>{{ t('workspace.open') }}
         </button>
         <button
           v-if="agentStore.terminalEnabled"
@@ -468,6 +477,15 @@
           @close="showArtifacts = false"
         />
       </div>
+
+      <!-- 批次五十八：会话工作区右栏（ArtifactRail 旁；与配置/工件互斥）。 -->
+      <div class="right-panel workspace-panel-host" v-if="showWorkspace && !showConfig">
+        <WorkspacePanel
+          :session-id="agentStore.currentSessionId"
+          :refresh-key="agentStore.artifactRefreshKey"
+          @close="showWorkspace = false"
+        />
+      </div>
       </template>
     </div>
 
@@ -586,6 +604,7 @@ import {
   ThumbsUpOutline, ThumbsDownOutline, ArrowBackOutline, TimeOutline,
   SettingsOutline, AddOutline, AlertCircleOutline, DocumentTextOutline,
   CloseCircleOutline, GitBranchOutline, TerminalOutline, TrashOutline,
+  FolderOpenOutline,
 } from '@vicons/ionicons5'
 
 import PlanTree from '@/components/agent/PlanTree.vue'
@@ -605,6 +624,7 @@ import RecentTaskList from '@/components/agent/RecentTaskList.vue'
 import TerminalPanel from '@/components/agent/TerminalPanel.vue'
 import CommandResultCard from '@/components/agent/CommandResultCard.vue'
 import ArtifactRail from '@/components/agent/ArtifactRail.vue'
+import WorkspacePanel from '@/components/agent/WorkspacePanel.vue'
 import Markdown from '@/components/common/Markdown.vue'
 import {
   NButton,
@@ -702,6 +722,8 @@ const showConfig = ref(typeof window !== 'undefined' && window.innerWidth >= 128
 const showTerminal = ref(false)
 // 批次七：工件右栏（与配置栏互斥——同一右栏位，避免三栏挤压中央对话区）。
 const showArtifacts = ref(false)
+// 批次五十八：会话工作区右栏（与配置/工件共用同一右栏位）。
+const showWorkspace = ref(false)
 // 收到 artifact 事件时自动展开右栏（用户首次看到产出物不需要再找入口）；
 // 仅宽屏自动打开——窄屏靠页头按钮/抽屉，不抢屏。
 watch(
@@ -710,6 +732,8 @@ watch(
     if (next > prev && typeof window !== 'undefined' && window.innerWidth >= 1024) {
       showArtifacts.value = true
       showConfig.value = false
+      // 批次五十八：工件自动展开时收起工作区，保持右栏单一面板。
+      showWorkspace.value = false
     }
   },
 )
@@ -1887,7 +1911,28 @@ async function handleConfigApply(config: typeof agentStore.config) {
 function toggleArtifacts() {
   const next = !showArtifacts.value
   showArtifacts.value = next
-  if (next) showConfig.value = false
+  if (next) {
+    showConfig.value = false
+    showWorkspace.value = false
+  }
+}
+// 批次五十八：工作区右栏与配置/工件互斥。
+function toggleWorkspace() {
+  const next = !showWorkspace.value
+  showWorkspace.value = next
+  if (next) {
+    showConfig.value = false
+    showArtifacts.value = false
+  }
+}
+// 配置栏同样占用右栏位：打开时收起工件/工作区。
+function toggleConfig() {
+  const next = !showConfig.value
+  showConfig.value = next
+  if (next) {
+    showArtifacts.value = false
+    showWorkspace.value = false
+  }
 }
 // Load initial data — wrap in try/catch to prevent errors from
 // propagating through Suspense and triggering the ErrorBoundary.
@@ -2292,6 +2337,28 @@ async function loadInit() {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+/* 批次五十八：会话工作区右栏（WorkspacePanel 自带边框/内边距）。 */
+.right-panel.workspace-panel-host {
+  width: 380px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+@media (max-width: 1024px) {
+  .right-panel.workspace-panel-host {
+    width: 100%;
+    max-height: 360px;
+    border-left: none;
+    border-top: 1px solid var(--border-color, #e5e7eb);
+  }
+
+  .dark .right-panel.workspace-panel-host {
+    border-top-color: var(--border-color-dark, #1e293b);
+  }
 }
 
 @media (max-width: 1024px) {

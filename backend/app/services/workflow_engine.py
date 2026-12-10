@@ -811,6 +811,11 @@ class MemoryNodeExecutor(NodeExecutor):
 class CodeExecuteNodeExecutor(NodeExecutor):
     """代码执行节点执行器 — 始终通过 Docker 沙箱运行。"""
 
+    # 批次五十八：引擎注入的会话工作区上下文（缺省 = 不挂载）。
+    organization_id: int | None = None
+    user_id: int | None = None
+    session_id: str | None = None
+
     async def execute(self, state: WorkflowState) -> dict[str, Any]:
         code = self.node.data.get("code", "")
         language = self.node.data.get("language", "python")
@@ -885,13 +890,39 @@ class CodeExecuteNodeExecutor(NodeExecutor):
         docker_code = (
             preamble + code + '\nprint(result if result is not None else "执行完成，无返回结果")'
         )
-        output = await run_in_docker(
-            docker_code,
-            image=getattr(settings, "SANDBOX_DOCKER_IMAGE", "python:3.11-slim"),
-            memory_mb=getattr(settings, "SANDBOX_DOCKER_MEMORY_MB", 256),
-            network=getattr(settings, "SANDBOX_DOCKER_NETWORK", "none"),
-            timeout=getattr(settings, "SANDBOX_DOCKER_TIMEOUT_SECONDS", 30),
-        )
+        # 批次五十八：会话工作区挂载（copy-in/out）。归属/配额/路径由
+        # workspace_service 校验；失败即节点失败（不静默跳过工作区）。
+        workspace = None
+        if self.session_id and self.organization_id is not None and self.user_id is not None:
+            from app.core.database import AsyncSessionLocal
+            from app.services import workspace_service
+
+            async with AsyncSessionLocal() as db:
+                workspace = await workspace_service.materialize_execution_workspace(
+                    db,
+                    organization_id=int(self.organization_id),
+                    user_id=int(self.user_id),
+                    session_id=self.session_id,
+                    policy="rw",
+                )
+        try:
+            output = await run_in_docker(
+                docker_code,
+                image=getattr(settings, "SANDBOX_DOCKER_IMAGE", "python:3.11-slim"),
+                memory_mb=getattr(settings, "SANDBOX_DOCKER_MEMORY_MB", 256),
+                network=getattr(settings, "SANDBOX_DOCKER_NETWORK", "none"),
+                timeout=getattr(settings, "SANDBOX_DOCKER_TIMEOUT_SECONDS", 30),
+                workspace_dir=workspace.host_dir if workspace else None,
+                workspace_writable=workspace.writable if workspace else True,
+            )
+        finally:
+            if workspace is not None:
+                try:
+                    await workspace.sync_back()
+                except Exception:  # noqa: BLE001 — 同步失败不得掩盖节点错误
+                    logger.warning("workflow workspace sync-back failed", exc_info=True)
+                finally:
+                    workspace.cleanup()
 
         return {
             "node_outputs": {
@@ -1108,6 +1139,7 @@ class WorkflowEngine:
         llm_config: dict[str, Any] = None,
         organization_id: int | None = None,
         user_id: int | None = None,
+        session_id: str | None = None,
     ):
         self.config = workflow_config
         self.llm_config = llm_config or {}
@@ -1117,6 +1149,14 @@ class WorkflowEngine:
         # 安全修复（A1）：调用者用户 ID，用于记忆节点的租户命名空间
         # （org:user:agent），同样由 API 层从认证用户推导后注入。
         self.user_id = user_id
+        # 批次五十八：可选的会话工作区（代码节点挂载用）。只接受原始会话 id；
+        # 挂载前由 workspace_service 校验 org/user 归属，失败即节点失败。
+        raw_session = session_id if isinstance(session_id, str) else None
+        self.session_id = (
+            raw_session
+            if raw_session and not raw_session.startswith("session:") and len(raw_session) <= 36
+            else None
+        )
         self.nodes = {node.id: node for node in workflow_config.nodes}
         self.edges = workflow_config.edges
         self.node_results: dict[str, NodeResult] = {}
@@ -1238,6 +1278,11 @@ class WorkflowEngine:
         if isinstance(executor, MemoryNodeExecutor):
             executor.organization_id = self.organization_id
             executor.user_id = self.user_id
+        # 批次五十八：代码节点的工作区挂载上下文（归属在挂载前校验）。
+        if isinstance(executor, CodeExecuteNodeExecutor):
+            executor.organization_id = self.organization_id
+            executor.user_id = self.user_id
+            executor.session_id = self.session_id
         return executor
 
     def build_graph(self) -> StateGraph:

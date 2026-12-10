@@ -494,7 +494,23 @@ async def delete_conversation(
                 organization_id=session.organization_id,
             )
         )
+        # 批次五十八：会话删除钩子（同事务释放工作区配额；对象提交后清理）。
+        workspace_cleanup = None
+        if session.organization_id is not None:
+            from app.services import workspace_service
+
+            workspace_cleanup = await workspace_service.delete_session_workspace(
+                db,
+                organization_id=int(session.organization_id),
+                session_id=conversation_id,
+            )
         await db.commit()
+        if workspace_cleanup and workspace_cleanup["file_ids"]:
+            try:
+                await workspace_service.purge_tombstones(db, file_ids=workspace_cleanup["file_ids"])
+                await db.commit()
+            except Exception:  # noqa: BLE001
+                await db.rollback()
         return {"success": True, "message": "会话删除成功"}
     except NotFoundError:
         raise

@@ -378,6 +378,12 @@ class Executor:
         # Hooks（issue #474）：agent/pre_step deny 后本轮不再执行——置位后
         # 重试/fallback/并行兄弟步骤一律跳过，轮次正常收尾（每 run 复位）。
         self._hook_turn_denied: bool = False
+        # 批次五十八：原始聊天会话 id（由 loop 在 run 起点注入；裸执行为 None）。
+        # RunContext 必须携带它而不是 config.agent_id（`session:<id>` 前缀/默认值
+        # 都不是工作区可用的会话主键）。
+        self.session_id: str | None = None
+        # 工作区访问策略（rw/ro/none），由 loop 从运行配置注入、子代理继承。
+        self.workspace_access: str = "rw"
 
     def reset_for_request(self) -> None:
         """Clear per-request state so a reused Executor doesn't leak across calls."""
@@ -2459,7 +2465,11 @@ class Executor:
                 run_context = RunContext(
                     user_id=user_id,
                     organization_id=organization_id,
-                    session_id=getattr(self.config, "agent_id", None),
+                    # 批次五十八修复：这里必须是**原始聊天会话 id**，不能再取
+                    # config.agent_id（service 把它设成 `session:<id>` 或默认
+                    # `default`）——工作区工具按原始 id 查会话归属，前缀形态
+                    # 会 fail-closed。loop 在每次 run 起点注入 self.session_id。
+                    session_id=self.session_id or self._hook_session_id(),
                     agent_id=getattr(self.config, "agent_id", "default"),
                     config=getattr(self.config, "model_config", {}) or {},
                     # 工具内 LLM 记账（issue #239 minor-2）：把本轮 ExecutionContext
@@ -2481,6 +2491,9 @@ class Executor:
                         # 这样行上能挂 task_id / call_id（版本链与幂等键）。没有任务
                         # 行（裸执行器/子代理）时工具自行落库（见 tools/artifacts.py）。
                         "artifact_capture": bool(self.tool_ledger_task_id),
+                        # 批次五十八：工作区访问策略随运行上下文下传；子代理继承
+                        # 父策略（delegation 读取本字段），只读/禁用不可被提权。
+                        "workspace_access": self.workspace_access,
                     },
                 )
                 raw_result = await asyncio.wait_for(

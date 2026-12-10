@@ -374,6 +374,37 @@ class AISettings(BaseSettings):
     SANDBOX_DOCKER_NETWORK: str = "none"
     SANDBOX_DOCKER_TIMEOUT_SECONDS: int = 30
 
+    # ── 会话工作区（批次五十八）────────────────────────────────────────────
+    # 每个聊天会话一个持久、租户/用户隔离的虚拟文件空间（MinIO 对象 + MySQL
+    # manifest）。配额在写入前按 session/org 两级原子校验；TTL 到期由 reaper
+    # 标记删除并释放额度（对象只在其最后引用消失后移除）。
+    WORKSPACE_ENABLED: bool = True
+    # 单文件上限（字节）；API 与工具层同源校验，超限 413/结构化失败。
+    WORKSPACE_MAX_FILE_BYTES: int = 10 * 1024 * 1024
+    # 单会话文件数 / 字节上限。
+    WORKSPACE_MAX_FILES_PER_SESSION: int = 500
+    WORKSPACE_MAX_BYTES_PER_SESSION: int = 100 * 1024 * 1024
+    # 组织级文件数 / 字节上限（跨所有会话）。
+    WORKSPACE_MAX_FILES_PER_ORG: int = 20000
+    WORKSPACE_MAX_BYTES_PER_ORG: int = 2 * 1024 * 1024 * 1024
+    # 文件 TTL（天）；0 = 不自动过期。写入/重命名时刷新。
+    WORKSPACE_TTL_DAYS: int = 30
+    # 周期 reaper（web 入口启动；多实例靠条件 UPDATE 互斥）。
+    WORKSPACE_REAPER_ENABLED: bool = True
+    WORKSPACE_REAPER_INTERVAL_SECONDS: int = 3600
+    WORKSPACE_REAPER_BATCH_SIZE: int = 100
+    # workspace_read 工具单次返回上限（超出按结构化失败，绝不静默截断正文）。
+    WORKSPACE_MAX_READ_BYTES: int = 512 * 1024
+    # 沙箱挂载时 copy-in 的总字节上限；超过则拒绝执行（不静默给部分快照）。
+    WORKSPACE_SANDBOX_MAX_BYTES: int = 64 * 1024 * 1024
+    # 孤儿对象 GC：覆盖写/回滚失败留下的无引用对象，必须超过宽限期才删除，
+    # 避免删掉并发写者刚复制、尚未提交 manifest 的最终对象。
+    WORKSPACE_ORPHAN_GRACE_SECONDS: int = 3600
+    WORKSPACE_ORPHAN_GC_BATCH: int = 200
+    # 事务级并发重试（MySQL 死锁 1213/1205、SQLite locked、唯一键冲突）。
+    # 10 路上限压测下 3 次不够；10 次指数退避是仍可解释的有界值。
+    WORKSPACE_WRITE_RETRY_ATTEMPTS: int = 10
+
     # Persistent terminal（issue #477）：容器持久 PTY + WebSocket。
     # 默认关闭——开启后 backend 进程需要 Docker socket（= 宿主 root 等价权限），
     # 只应通过显式 overlay（backend/docker-compose.terminal.yml）启用。

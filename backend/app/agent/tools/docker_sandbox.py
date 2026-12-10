@@ -20,6 +20,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+from app.core import sandbox_identity as sandbox_identity_module
+
 # 默认镜像：仅当调用方未显式传 image 时使用。仓库内主调用侧（code_execution.py /
 # workflow_engine.py）都显式传 settings.SANDBOX_DOCKER_IMAGE —— 此处不再读
 # os.environ：宿主直跑时 .env 不注入 os.environ，该通道永远看不到 .env 值，
@@ -148,6 +150,61 @@ class DockerSandboxUnavailable(DockerSandboxError):
     code = "sandbox_unavailable"
 
 
+def sandbox_user_spec() -> str:
+    """Docker ``--user`` 值：与沙箱文件 owner 一致（Windows 无身份用 65534）。"""
+    identity = sandbox_identity_module.sandbox_identity()
+    if identity is None:
+        return (
+            f"{sandbox_identity_module.SANDBOX_FALLBACK_UID}:"
+            f"{sandbox_identity_module.SANDBOX_FALLBACK_GID}"
+        )
+    return f"{identity[0]}:{identity[1]}"
+
+
+def _prepare_script_permissions(script_path: str) -> None:
+    """把用户脚本设为 sandbox 身份的 owner-only；失败则拒绝执行。
+
+    非 root 部署由当前进程拥有脚本（无需 chown）；root 部署 chown 到 65534。
+    绝不回退到 world-readable。
+    """
+    import os
+
+    identity = sandbox_identity_module.sandbox_identity()
+    if identity is None:
+        # Windows：Docker 沙箱不可用；保留可删除性（owner-only）。
+        try:
+            os.chmod(script_path, 0o600)
+        except OSError as exc:
+            raise DockerSandboxUnavailable(
+                "Docker 沙箱不可用：无法设置用户脚本权限",
+                legacy_text=(
+                    "Error: Docker sandbox unavailable: cannot restrict user script permissions"
+                ),
+            ) from exc
+        return
+    target_uid, target_gid = identity
+    current_uid = int(os.getuid())
+    if current_uid != target_uid:
+        try:
+            os.chown(script_path, target_uid, target_gid)
+        except OSError as exc:
+            raise DockerSandboxUnavailable(
+                "Docker 沙箱不可用：无法把用户脚本交给沙箱 uid/gid",
+                legacy_text=(
+                    "Error: Docker sandbox unavailable: cannot chown user script to sandbox uid"
+                ),
+            ) from exc
+    try:
+        os.chmod(script_path, 0o400)
+    except OSError as exc:
+        raise DockerSandboxUnavailable(
+            "Docker 沙箱不可用：无法设置用户脚本权限",
+            legacy_text=(
+                "Error: Docker sandbox unavailable: cannot restrict user script permissions"
+            ),
+        ) from exc
+
+
 async def _execute_in_docker(
     code: str,
     *,
@@ -156,8 +213,15 @@ async def _execute_in_docker(
     network: str = "none",
     timeout: int = 30,
     read_only: bool = True,
+    workspace_dir: str | None = None,
+    workspace_writable: bool = True,
 ) -> str:
-    """Run code in a container; raise DockerSandboxError on any failure."""
+    """Run code in a container; raise DockerSandboxError on any failure.
+
+    ``workspace_dir`` 是服务层物化好的会话工作区宿主目录（仅该目录被挂载到
+    ``/workspace``）；``workspace_writable=False`` 时按只读挂载（AST/只读策略
+    的容器路径同样不开放写）。所有权/路径 confine 由调用方在物化前完成。
+    """
     with tempfile.NamedTemporaryFile(
         mode="w",
         suffix=".py",
@@ -168,6 +232,8 @@ async def _execute_in_docker(
         script_path = f.name
 
     try:
+        # 容器以 sandbox_identity 运行：脚本 owner-only 且归属该 uid；失败 fail-closed。
+        _prepare_script_permissions(script_path)
         cmd = [
             "docker",
             "run",
@@ -176,7 +242,26 @@ async def _execute_in_docker(
             network,
             f"--memory={memory_mb}m",
             "--cpus=1",
+            # 批次五十八安全基线：非 root、降权、进程数上限、无新特权。
+            "--user",
+            sandbox_user_spec(),
+            "--cap-drop=ALL",
+            "--pids-limit=128",
             "--security-opt=no-new-privileges",
+        ]
+        if read_only:
+            cmd += ["--read-only", "--tmpfs=/tmp:exec,mode=1777"]
+        if workspace_dir:
+            mode = "rw" if workspace_writable else "ro"
+            cmd += [
+                "-v",
+                f"{workspace_dir}:/workspace:{mode}",
+                "--env",
+                "DOCMIND_WORKSPACE=/workspace",
+                "--workdir",
+                "/workspace",
+            ]
+        cmd += [
             "-v",
             f"{script_path}:/code/user_script.py:ro",
             image,
@@ -184,9 +269,6 @@ async def _execute_in_docker(
             "-u",
             "/code/user_script.py",
         ]
-        if read_only:
-            cmd.insert(5, "--read-only")
-            cmd.insert(6, "--tmpfs=/tmp:exec")
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -268,6 +350,8 @@ async def run_in_docker(
     timeout: int = 30,
     read_only: bool = True,
     raise_on_error: bool = False,
+    workspace_dir: str | None = None,
+    workspace_writable: bool = True,
 ) -> str:
     """Execute Python code in an isolated Docker container.
 
@@ -293,6 +377,8 @@ async def run_in_docker(
             network=network,
             timeout=timeout,
             read_only=read_only,
+            workspace_dir=workspace_dir,
+            workspace_writable=workspace_writable,
         )
     except DockerSandboxError as e:
         if raise_on_error:

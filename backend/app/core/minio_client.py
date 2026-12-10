@@ -135,5 +135,42 @@ class MinioClient:
             logger.error(f"Error removing object: {e}")
             raise
 
+    def copy_object(
+        self,
+        source_object_name: str,
+        target_object_name: str,
+        *,
+        bucket_name: str | None = None,
+    ):
+        """服务端复制对象（工作区重命名用；不把字节拉到应用进程）。"""
+        from minio.commonconfig import CopySource
+
+        target_bucket = bucket_name or self.bucket_name
+        self._ensure_bucket_exists()
+        try:
+            return self.client.copy_object(
+                target_bucket,
+                target_object_name,
+                CopySource(target_bucket, source_object_name),
+            )
+        except S3Error as e:
+            logger.error(f"Error copying object: {e}")
+            raise
+
+    def list_objects(self, prefix: str = "", *, max_items: int | None = None):
+        """列出对象 ``(object_name, last_modified)``（孤儿 GC 用）。"""
+        self._ensure_bucket_exists()
+        try:
+            iterator = self.client.list_objects(self.bucket_name, prefix=prefix, recursive=True)
+            out = []
+            for obj in iterator:
+                out.append((obj.object_name, getattr(obj, "last_modified", None)))
+                if max_items is not None and len(out) >= max_items:
+                    break
+            return out
+        except S3Error as e:
+            logger.error(f"Error listing objects: {e}")
+            raise
+
 
 minio_client = MinioClient()

@@ -33,7 +33,7 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 三个典型用法：
 
 - **带出处的知识问答** — 上传 PDF/Word/Excel/PowerPoint/TXT/Markdown、扫描件（OCR），系统解析、分块、混合检索（BM25 + 向量 + RRF）、重排后流式回答；每个引用都来自**未加工的解析原文**，可溯源到条款/页码/字符区间，而不是检索用的增强文本。
-- **能规划、能执行、能自检的 Agent** — PER（Plan → Execute → Reflect）循环，可调用 32 个工具完成多步任务；每轮运行产出 RunReport（做了什么、为何这么做、结果如何），支持执行回放与经验记忆。
+- **能规划、能执行、能自检的 Agent** — PER（Plan → Execute → Reflect）循环，可调用 33 个工具完成多步任务；每轮运行产出 RunReport（做了什么、为何这么做、结果如何），支持执行回放与经验记忆。
 - **合同核验（垂直场景）** — 把「制度/模板 + 合同 V1 + V2」绑成核验案件：文档版本身份与内容哈希、readiness 门禁、原文证据快照、确定性条款抽取与差异对齐，最后交付带覆盖范围与免责声明的核验单。这是本仓库最「产品化」的一块，见下文。
 
 > **项目状态**：公开项目，功能完整度高于稳定度，适合学习、二次开发与本地演示；生产部署前请按自己的合规要求加固。工程纪律先于功能数量：**数字带口径、修复带证据、退化拦在合并前**（见「工程质量」）。
@@ -49,7 +49,7 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 │  FastAPI · JWT + RBAC · SSE · WebSocket · 请求 ID    │
 ├── AI Agent 核心 ────────────────────────────────────┤
 │  PER Loop (Planner → Executor → Reflector)          │
-│  Tool Registry (32) · RunReport · Hooks · 回放        │
+│  Tool Registry (33) · RunReport · Hooks · 回放        │
 ├── RAG 管线 ─────────────────────────────────────────┤
 │  HybridRetriever (BM25 + 向量 + RRF) · Reranker      │
 │  二级缓存 · PII 掩码 · 原文/检索文本分离(O/E)          │
@@ -78,13 +78,13 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 | 方向 | 能力 | 关键事实 |
 |------|------|----------|
 | 知识库 / RAG | 多格式解析（含 OCR）、语义分块、混合检索、重排、查询改写/HyDE、语义缓存、严格模式、分块浏览与人工纠正、bad case 一键存为评测用例 | 检索评分按增强文本、**证据出口只放 parser 原文**；不可用文档显式 `SOURCE_ORIGINAL_UNAVAILABLE`；人工修正只写独立审计行并标 `manual_override`，永不覆盖原文/证据哈希；评测用例按组织内 query+金标集合去重，重复保存幂等返回既有用例 |
-| Agent | PER 三阶段循环、DAG 并行调度、超时/重试/回退、对抗式 Reviewer、RunReport、执行回放、经验记忆 | **32 个内置工具**（默认注入 10 个工具，终端/飞书/委派按门控开放） |
+| Agent | PER 三阶段循环、DAG 并行调度、超时/重试/回退、对抗式 Reviewer、RunReport、执行回放、经验记忆 | **33 个内置工具**（默认注入 10 个工具，终端/飞书/委派按门控开放） |
 | 合同核验 | 文档角色/版本族/版本序/内容哈希、readiness、核验案件、原文证据快照、确定性抽取与对齐 | 只输出文本事实与差异类型（modified/renumbered/…），不输出任何法律结论；未识别不猜值 |
 | 平台化 | 多租户组织隔离、RBAC + API Key scope、审计日志、Prometheus/Grafana、OpenTelemetry、25 种 SSE 事件 | 组织隔离贯穿检索/会话/文档/缓存/WS；失败语义可判定（4xx + error_code） |
 | 企业身份 | 企业 SSO（OIDC BFF，JIT 开户、IdP 角色映射、RP-initiated logout）；SCIM 2.0 Users + Groups 供应（组织 Bearer 令牌、创建/更新/软禁用、组成员与组→角色） | SCIM 令牌库中只存 sha256 + 展示前缀，明文仅创建时返回一次；`/scim/v2` 与令牌管理 API 由 `SCIM_ENABLED` 门控；Groups 优先使用组织级 SCIM 组→角色映射，未配置时回退 SSO 映射（都没有则只同步成员、不改角色） |
 
 <details>
-<summary><b>32 个内置工具一览</b>（点击展开）</summary>
+<summary><b>33 个内置工具一览</b>（点击展开）</summary>
 
 `core_tools.py` 11 个 + `tools/` 21 个，默认注入 10 个；口径见 `docs/METRICS.md`。兼容口径：`disabled_tools` 中的旧工具名按**能力粒度**生效（如 `calculate` 只禁用 `utility` 的 calculate operation），写规范名则禁用整个工具。
 
@@ -219,14 +219,13 @@ DocMind/
 │   │   ├── agent/                   # PER Agent：loop / planner / executor / reflector
 │   │   │   ├── events.py            #   SSE 事件类型（25 种）
 │   │   │   ├── core_tools.py        #   基础工具（11 个）
-│   │   │   └── tools/               #   扩展工具（21 个；合计 32 个内置工具）
+│   │   │   └── tools/               #   扩展工具（22 个；合计 33 个内置工具）
 │   │   ├── rag/                     # 检索管线：retriever / reranker / pipeline / cache
 │   │   ├── api/v1/
-│   │   │   ├── router.py            # 主路由（注册 39 个模块）
-│   │   │   └── endpoints/           # 端点实现（39 个文件）
-│   │   ├── services/                # 业务服务层（65 个服务）
-│   │   ├── models/                  # ORM 模型（36 个模型文件）
-│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   │   ├── router.py            # 主路由（注册 40 个模块）
+│   │   │   └── endpoints/           # 端点实现（40 个文件）
+│   │   ├── services/                # 业务服务层（66 个服务）
+│   │   ├── models/                  # ORM 模型（37 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）
 │   ├── alembic/                     # 数据库迁移
@@ -241,8 +240,7 @@ DocMind/
 
 ### 🌐 API 层 (`backend/app/api/v1/`)
 
-39 个端点模块，统一 `/api/v1` 前缀：
-
+40 个端点模块，统一 `/api/v1` 前缀：
 | 模块 | 路由前缀 | 说明 |
 |------|----------|------|
 | 认证 | `/auth` | 注册、登录、刷新 Token、密码重置、登出 |
@@ -257,11 +255,12 @@ DocMind/
 | Rubric 评测 | `/eval` | 回答级 rubric 评分表（加权 yes/no + NEUTRAL/STRICT/LENIENT 重映射）、不可变版本与只读 diff、judge/fake 运行与 judge 人工金标校准（一致率 + 混淆矩阵）；评的是**答案**，与 `/knowledge/eval` 的检索 recall@k 不同口径 |
 | 答案质量评测 | `/eval/answer-quality` | 固定维度连续分评委运行的不可变历史快照与趋势；与 rubric（用户评分表）和检索 recall@k 是三套判定对象 |
 | 合同核验 | `/reviews` | 核验案件/核验项/证据快照 + 确定性抽取与 V1/V2 对齐 + 逐项决策与核验单导出（原文证据 + 版本哈希）；组织级模板库（不可变版本 + 只读 diff）；对方红线事实台账（DOCX 修订/批注解析、显式 unparsed、append-only、乐观锁 disposition） |
+| 会话工作区 | `/workspaces` | 会话内虚拟相对路径文件列表/写入/上传/认证下载/重命名/删除 + 会话/组织用量；路径 confine、配额、TTL；跨租户/用户/会话 404（批次五十八） |
 | Agent 工件 | `/artifacts` | 工件列举/详情/内容流（内容寻址 sha256、版本链、组织+用户隔离）；创建/查询/撤销只读分享链接（绑定具体版本、owner-only，token 只存摘要）；HTML/SVG 内容响应带 CSP sandbox，仅允许在无同源沙箱中渲染 |
 | 公开工件 | `/public` | 工件只读分享的公开面（凭 token 免登录）：元数据与正文；字段白名单不含内部标识；撤销/过期/开关关闭一律 404，带限流与安全响应头 |
 | 公开知识库（管理） | `/kb-publications` | 组织管理员发布/轮换/撤销知识库只读链接与显式文档白名单（token 只存摘要、一次性展示；组织删除保护）；使用情况按 UTC 日聚合、仅保留 90 天、无个人数据（批次四十六） |
 | 公开知识库（公开检索） | `/public` | 知识库公开面 `/kb/{token}`（与公开工件共用前缀）：匿名凭 token 的只读检索，只查显式白名单文档，返回 title/snippet/score，不含内部标识；撤销/过期/开关关闭一律 404，带限流；成功元数据读取计一次访问（iframe/嵌入同口径） |
-| 组织管理 | `/organizations` | 组织 CRUD、成员管理、角色分配；公开知识库访问/聊天聚合分析 `GET /{org_id}/publications/{publication_id}/analytics`（组织管理员 + `VIEW_ORGANIZATION`，跨组织 404，days clamp 1–90）；组织级 Agent Run Trace/成本 `GET /{org_id}/agent-runs[/{task_id}/trace][/export]`（分页 ≤50，CSV ≤10k 行，跨组织 404，不含 query/回答/prompt） |
+| 组织管理 | `/organizations` | 组织 CRUD、成员管理、角色分配；组织级审批收件箱（列表/计数/详情/决定，审批监督者/管理员，跨组织 404，批次五十六）；公开知识库访问/聊天聚合分析 `GET /{org_id}/publications/{publication_id}/analytics`（组织管理员 + `VIEW_ORGANIZATION`，跨组织 404，days clamp 1–90）；组织级 Agent Run Trace/成本 `GET /{org_id}/agent-runs[/{task_id}/trace][/export]`（分页 ≤50，CSV ≤10k 行，跨组织 404，不含 query/回答/prompt） |
 | 组织设置 | `/organizations` | 组织级设置读写与审计（与组织管理共用前缀） |
 | 组织技能 | `/org-skills` | 评审门控的组织技能库：提议 / 审核 / 启用 / 回滚 / 归档 |
 | 系统监控 | `/monitoring` | 性能指标、健康检查、告警、RAG 质量评估 |

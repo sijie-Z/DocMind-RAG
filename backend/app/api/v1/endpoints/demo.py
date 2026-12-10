@@ -533,6 +533,8 @@ async def clear_demo_data(
                 ChatSession.title == DEMO_CONVERSATION["title"],
             )
         )
+        # 批次五十八：会话删除钩子——示例会话工作区同事务释放配额。
+        workspace_file_ids: list[str] = []
         for session in sessions_result.scalars().all():
             # 与保存/删除端点同一锁序：先锁会话行，再删消息与会话。
             await db.execute(
@@ -550,9 +552,26 @@ async def clear_demo_data(
                     organization_id=session.organization_id,
                 )
             )
+            if session.organization_id is not None:
+                from app.services import workspace_service
+
+                cleanup = await workspace_service.delete_session_workspace(
+                    db,
+                    organization_id=int(session.organization_id),
+                    session_id=session.id,
+                )
+                workspace_file_ids.extend(cleanup["file_ids"])
 
         demo_org_ids = {doc.organization_id for doc in docs if doc.organization_id is not None}
         await db.commit()
+        if workspace_file_ids:
+            try:
+                from app.services import workspace_service
+
+                await workspace_service.purge_tombstones(db, file_ids=workspace_file_ids)
+                await db.commit()
+            except Exception:  # noqa: BLE001 — 回收失败由 reaper 重试
+                await db.rollback()
 
         # 批次四十九：示例文档删除后推进组织 ACL 代次（旧缓存键立即不可达）。
         for demo_org_id in demo_org_ids:

@@ -770,6 +770,28 @@ def build_lifespan(deps: LifespanDeps):
             else:
                 logger.info("worker 入口不启动终端回收循环")
 
+            # 批次五十八：会话工作区 TTL/tombstone reaper（web 入口；默认开启）。
+            # 多实例靠 tombstone 条件状态与幂等对象删除收敛；失败只告警。
+            workspace_reaper_task: asyncio.Task | None = None
+            if (
+                get_active_entrypoint() in ("web", "worker")
+                and getattr(settings, "WORKSPACE_ENABLED", True)
+                and getattr(settings, "WORKSPACE_REAPER_ENABLED", True)
+            ):
+                try:
+                    from app.services.workspace_service import reaper_loop
+
+                    workspace_reaper_task = asyncio.create_task(reaper_loop())
+                    logger.info(
+                        "会话工作区 reaper 已启动（entrypoint=%s, interval=%ss）",
+                        get_active_entrypoint(),
+                        getattr(settings, "WORKSPACE_REAPER_INTERVAL_SECONDS", 3600),
+                    )
+                except Exception as e:
+                    logger.warning(f"会话工作区 reaper 启动失败（不影响启动）: {e}")
+            else:
+                logger.info("会话工作区 reaper 未启用")
+
         except Exception as e:
             logger.error(f"服务初始化失败: {str(e)}")
             try:
@@ -857,6 +879,14 @@ def build_lifespan(deps: LifespanDeps):
             await deps.terminal_service_stop()
         except Exception as e:
             logger.warning(f"关闭终端服务失败: {e}")
+
+        # 批次五十八：取消工作区 reaper（在途单轮随事件循环终止，tombstone 可重试）
+        try:
+            if workspace_reaper_task:
+                workspace_reaper_task.cancel()
+                logger.info("会话工作区 reaper 已取消")
+        except Exception as e:
+            logger.warning(f"取消会话工作区 reaper 失败: {e}")
 
         # 关闭Kafka Producer
         await deps.kafka_producer.stop()

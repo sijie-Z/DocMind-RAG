@@ -10,6 +10,7 @@ Uses PERAgentLoop with planning and reflection disabled for efficiency.
 import asyncio
 import logging
 from collections.abc import AsyncGenerator
+from typing import Any
 
 from openai import AsyncOpenAI
 
@@ -82,6 +83,8 @@ async def delegate_task(
     user_id: int | None = None,
     internal_system_task: bool = False,
     tool_whitelist: list[str] | None = None,
+    session_id: str | None = None,
+    workspace_access: str = "rw",
 ) -> AsyncGenerator[AgentEvent, None]:
     """Delegate a subtask to a child PER agent.
 
@@ -133,17 +136,26 @@ async def delegate_task(
         ),
     )
 
-    child = PERAgentLoop(
-        openai_client=client,
-        config=child_config,
-        organization_id=organization_id,
-        user_id=user_id,
-        internal_system_task=internal_system_task,
-    )
+    child_kwargs: dict[str, Any] = {
+        "openai_client": client,
+        "config": child_config,
+        "organization_id": organization_id,
+        "user_id": user_id,
+        "internal_system_task": internal_system_task,
+    }
+    # 兼容既有 fake/子类签名：仅非默认策略才显式下传（默认 rw 即旧行为）。
+    if workspace_access != "rw":
+        child_kwargs["workspace_access"] = workspace_access
+    child = PERAgentLoop(**child_kwargs)
 
     try:
-        async for event in child.run(task):
-            yield event
+        if session_id is not None:
+            async for event in child.run(task, session_id=session_id):
+                yield event
+        else:
+            # 兼容既有 fake/子类签名：无会话上下文时不额外传参（旧行为）。
+            async for event in child.run(task):
+                yield event
     finally:
         # 子代理 token 归因：子循环收尾后写一行（每个 model 一条），
         # 与父代理的 _record_agent_cost 互不重叠；子任务失败也按已发生用量记账。
@@ -160,6 +172,8 @@ async def run_parallel_subtasks(
     parent_context: str = "",
     per_task_timeout: float | None = 300.0,
     tool_whitelist: list[str] | None = None,
+    session_id: str | None = None,
+    workspace_access: str = "rw",
 ) -> list[str]:
     """Execute multiple subtasks in parallel and collect results.
 
@@ -188,9 +202,14 @@ async def run_parallel_subtasks(
             "user_id": user_id,
             "internal_system_task": internal_system_task,
         }
-        # 兼容既有 fake/旧签名：父未限制（None）时不额外传参。
+        # 兼容既有 fake/旧签名：默认值不额外传参；仅显式继承了会话/非 rw 策略
+        # 时才把批次五十八字段交给 delegate_task。
         if tool_whitelist is not None:
             delegate_kwargs["tool_whitelist"] = tool_whitelist
+        if session_id is not None:
+            delegate_kwargs["session_id"] = session_id
+        if workspace_access != "rw":
+            delegate_kwargs["workspace_access"] = workspace_access
         async for event in delegate_task(**delegate_kwargs):  # type: ignore[arg-type]
             if event.type == "chunk":
                 parts.append(event.content)

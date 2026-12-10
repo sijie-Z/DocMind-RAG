@@ -57,7 +57,7 @@ from app.schemas.scim import (
     ScimTokenRevoked,
 )
 from app.schemas.sso import SsoConfigResponse, SsoConfigUpdate, SsoDomainRequest
-from app.services import scim_service, scim_settings_service, sso_service
+from app.services import scim_service, scim_settings_service, sso_service, workspace_service
 from app.services.audit_service import audit_service
 from app.services.organization_settings_service import (
     organization_settings_service,
@@ -107,10 +107,17 @@ async def _build_response(db: AsyncSession, organization_id: int) -> Organizatio
     settings_map = await organization_settings_service.get_effective_settings(db, organization_id)
     usage = await organization_settings_service.get_monthly_usage(db, organization_id)
     quota = settings_map["monthly_token_quota"]["value"]
+    workspace_usage = (await workspace_service.get_usage(db, organization_id=organization_id))[
+        "organization"
+    ]
     return OrganizationSettingsResponse(
         organization_id=organization_id,
         settings=settings_map,
-        usage={"month_tokens": usage, "monthly_token_quota": quota},
+        usage={
+            "month_tokens": usage,
+            "monthly_token_quota": quota,
+            "workspace": workspace_usage,
+        },
     )
 
 

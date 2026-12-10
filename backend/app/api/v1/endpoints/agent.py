@@ -2577,7 +2577,25 @@ async def delete_session(
                 organization_id=session.organization_id,
             )
         )
+        # 批次五十八：会话删除钩子——同事务标记工作区文件并释放配额；对象在
+        # 提交后清理（失败保留 tombstone，由 reaper 重试）。
+        workspace_cleanup = None
+        if session.organization_id is not None:
+            from app.services import workspace_service
+
+            workspace_cleanup = await workspace_service.delete_session_workspace(
+                db,
+                organization_id=int(session.organization_id),
+                session_id=session_id,
+            )
         await db.commit()
+        if workspace_cleanup and workspace_cleanup["file_ids"]:
+            try:
+                await workspace_service.purge_tombstones(db, file_ids=workspace_cleanup["file_ids"])
+                await db.commit()
+            except Exception:  # noqa: BLE001 — 回收失败不反噬会话删除
+                await db.rollback()
+                logger.warning("workspace purge after session delete failed")
 
         # Clean up Redis keys
         try:

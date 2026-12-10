@@ -360,7 +360,7 @@ class _FakeWorkflowEngine:
 
     fail = False
 
-    def __init__(self, config, organization_id=None, user_id=None):
+    def __init__(self, config, organization_id=None, user_id=None, session_id=None):
         self.config = config
         self.organization_id = organization_id
         self.user_id = user_id
@@ -595,7 +595,7 @@ def _make_slow_engine(node_results):
         started = asyncio.Event()
         cancelled = asyncio.Event()
 
-        def __init__(self, config, organization_id=None, user_id=None):
+        def __init__(self, config, organization_id=None, user_id=None, session_id=None):
             self.results = list(node_results)
 
         def set_event_callback(self, callback):

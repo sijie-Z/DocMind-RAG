@@ -111,6 +111,22 @@ kubectl get svc -n docmind
   崩溃并打印 `current=... head=...`；但 worker 不经过 HTTP 启动路径，仍以
   Job + initContainer 为准。
 
+### 会话工作区与代码沙箱（Kubernetes）
+
+- 本目录 manifests **不挂载** `docker.sock`。`SANDBOX_MODE=auto/docker` 在
+  Pod 内探测不到 Docker 时会 **fail-closed**（`execute_python` / 工作流代码
+  节点返回 `sandbox_unavailable`），绝不静默降级为宿主进程执行。
+- 会话工作区（MinIO + MySQL manifest、配额/TTL/reaper）本身不依赖 Docker：
+  文件 API 与 Agent 工作区工具在 K8s 下可正常使用；只有“代码沙箱挂载工作区”
+  需要可用的容器运行时。
+- 确需在 K8s 中运行代码时，三选一：
+  1. sidecar 暴露 Docker API（挂 `docker.sock` 等价宿主 root，仅限受信集群）；
+  2. DinD sidecar（`docker:dind`，需要 privileged/适当 securityContext）；
+  3. 外部沙箱执行器（推荐的生产边界）。
+- 显式设置 `SANDBOX_MODE=ast` 只启用进程内 AST 沙箱：**不**提供工作区挂载，
+  代码引用 `/workspace` 会被拒绝（`workspace_requires_docker`）；AST 模式不是
+  宿主文件系统边界，生产环境不应把它当作 Docker 的静默替代。
+
 ### Secret 创建方式
 
 `deploy/k8s/02-secrets.yaml` 中 `SECRET_KEY` / `JWT_SECRET_KEY` / `DATABASE_URL`
