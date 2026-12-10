@@ -122,6 +122,13 @@ export interface OrganizationSettingsWorkspaceUsage {
 export interface OrganizationSettingsUsage {
   month_tokens: number
   monthly_token_quota: number | null
+  // 批次六十一：成本口径与阈值状态（只读）。
+  month_cost_usd?: number
+  monthly_cost_quota_usd?: number | null
+  token_usage_percent?: number | null
+  cost_usage_percent?: number | null
+  budget_warning_thresholds?: number[]
+  budget_alert_enabled?: boolean
   workspace?: OrganizationSettingsWorkspaceUsage
 }
 
@@ -137,8 +144,24 @@ export interface OrganizationSettingsUpdatePayload {
   retrieval_top_k?: number | null
   allow_privacy_mode?: boolean | null
   monthly_token_quota?: number | null
+  // 批次六十一：成本配额 / 告警配置。
+  monthly_cost_quota_usd?: number | null
+  budget_warning_thresholds?: number[] | null
+  budget_alert_enabled?: boolean | null
+  budget_alert_recipients?: number[] | null
   tool_whitelist?: string[] | null
   skill_scripts_enabled?: boolean | null
+}
+
+export interface OrganizationBudgetAlertItem {
+  id: number
+  period: string
+  threshold: number
+  kind: 'token' | 'cost' | string
+  status: string
+  used_value?: number | null
+  quota_value?: number | null
+  created_at?: string | null
 }
 
 export interface OrganizationSettingsAuditItem {
@@ -177,6 +200,19 @@ export const getOrganizationSettingsAudit = async (
   id: number,
 ): Promise<AxiosResponse<{ items: OrganizationSettingsAuditItem[] }>> => {
   return request.get(`/organizations/${id}/settings/audit`, {
+    headers: {
+      'X-Silent-Error': '1',
+    },
+  })
+}
+
+/** 批次六十一：预算告警历史（管理员；只含聚合值）。 */
+export const getOrganizationBudgetAlerts = async (
+  id: number,
+  params?: { period?: string; limit?: number },
+): Promise<AxiosResponse<{ items: OrganizationBudgetAlertItem[] }>> => {
+  return request.get(`/organizations/${id}/settings/budget-alerts`, {
+    params,
     headers: {
       'X-Silent-Error': '1',
     },

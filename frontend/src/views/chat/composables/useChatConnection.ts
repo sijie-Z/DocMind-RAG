@@ -73,16 +73,21 @@ export function useChatConnection(
     wsService.on('error', (data: WebSocketMessage) => {
       if (!ownsGeneration()) return
       connectionStatus.value = 'error'
-      if (data.code === 'ORG_TOKEN_QUOTA_EXCEEDED') {
-        // 批次十四：WS 配额错误帧（后端 code + detail）按四语文案呈现，
+      if (data.code === 'ORG_TOKEN_QUOTA_EXCEEDED' || data.code === 'ORG_COST_QUOTA_EXCEEDED') {
+        // 批次十四/六十一：WS 配额错误帧（后端 code + detail）按四语文案呈现，
         // 不回退成后端中文 content，也不当网络错误。
         const detail = data.detail || {}
         message.error(
-          t('errors.orgTokenQuotaExceeded', {
-            used: Number(detail.used ?? 0),
-            quota: Number(detail.quota ?? 0),
-            resetAt: formatQuotaResetAt(detail.reset_at),
-          })
+          t(
+            data.code === 'ORG_COST_QUOTA_EXCEEDED'
+              ? 'errors.orgCostQuotaExceeded'
+              : 'errors.orgTokenQuotaExceeded',
+            {
+              used: Number(detail.used ?? 0),
+              quota: Number(detail.quota ?? 0),
+              resetAt: formatQuotaResetAt(detail.reset_at),
+            },
+          )
         )
       } else if (data.code === 'USER_LLM_REQUEST_FAILED') {
         message.error(t('chat.userLlmRequestFailed'))

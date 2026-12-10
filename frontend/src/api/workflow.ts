@@ -305,19 +305,27 @@ export const executeWorkflowStream = (
           } catch {
             body = null
           }
-          if (body?.error_code === 'ORG_TOKEN_QUOTA_EXCEEDED') {
+          if (
+            body?.error_code === 'ORG_TOKEN_QUOTA_EXCEEDED' ||
+            body?.error_code === 'ORG_COST_QUOTA_EXCEEDED'
+          ) {
             const rawDetail = body.detail
             const detail =
               rawDetail && typeof rawDetail === 'object'
                 ? (rawDetail as Record<string, unknown>)
                 : {}
             onEvent('error', {
-              error: t('errors.orgTokenQuotaExceeded', {
-                used: Number(detail.used ?? 0),
-                quota: Number(detail.quota ?? 0),
-                resetAt: formatQuotaResetAt(detail.reset_at),
-              }),
-              error_code: 'ORG_TOKEN_QUOTA_EXCEEDED',
+              error: t(
+                body.error_code === 'ORG_COST_QUOTA_EXCEEDED'
+                  ? 'errors.orgCostQuotaExceeded'
+                  : 'errors.orgTokenQuotaExceeded',
+                {
+                  used: Number(detail.used ?? 0),
+                  quota: Number(detail.quota ?? 0),
+                  resetAt: formatQuotaResetAt(detail.reset_at),
+                },
+              ),
+              error_code: body.error_code,
               detail,
             })
             return
