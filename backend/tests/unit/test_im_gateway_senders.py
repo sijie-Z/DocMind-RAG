@@ -124,6 +124,32 @@ def test_validate_provider_url_rejects_encoded_path_traversal():
     assert _validate_provider_url(DINGTALK_OK, kind="dingtalk") == DINGTALK_OK
 
 
+PARAM_UNICODE_TRAVERSAL_URLS = [
+    "https://oapi.dingtalk.com/robot/..;/admin",  # path param 伪装的 ..
+    "https://oapi.dingtalk.com/robot/..%20/admin",  # 尾随空白的 dot 段
+    "https://oapi.dingtalk.com/robot/%2e%2e%20/admin",
+    "https://oapi.dingtalk.com/robot/ .. /admin",  # 字面空白包围的 dot 段
+    "https://oapi.dingtalk.com/robot/．．/admin",  # 全角点
+    "https://oapi.dingtalk.com/robot／..／admin",  # 全角斜杠
+    "https://oapi.dingtalk.com/robot＼..＼admin",  # 全角反斜杠
+    "https://oapi.dingtalk.com/robot/⁄⁄admin",  # fraction slash
+    "https://oapi.dingtalk.com/robot/∕∕admin",  # division slash
+    "https://oapi.dingtalk.com/robot/..；/admin",  # 全角分号 -> NFKC ;
+    "https://oapi.dingtalk.com/robot/%ef%bc%8e%ef%bc%8e/admin",  # 编码全角点
+    "https://oapi.dingtalk.com/robot/%e2%88%95%e2%88%95admin",  # 编码 division slash
+]
+
+
+def test_validate_provider_url_rejects_unicode_and_param_traversal():
+    """semicolon path params、空白包围 dot 段与 Unicode 点/斜杠 lookalike 不得绕过。"""
+    for url in PARAM_UNICODE_TRAVERSAL_URLS:
+        assert _validate_provider_url(url, kind="dingtalk") is None, url
+    assert (
+        _validate_provider_url("https://hooks.slack.com/actions/．．/admin", kind="slack") is None
+    )
+    assert _validate_provider_url(DINGTALK_OK, kind="dingtalk") == DINGTALK_OK
+
+
 def test_validate_provider_url_rejects_unknown_kind_and_subdomains():
     assert _validate_provider_url(DINGTALK_OK, kind="unknown") is None
     assert _validate_provider_url("https://evil.dingtalk.com/hook", kind="dingtalk") is None

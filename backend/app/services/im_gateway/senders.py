@@ -77,15 +77,21 @@ def _host_allowed(host: str, *, allowed: frozenset[str]) -> bool:
 
 
 _MAX_PATH_DECODE_ROUNDS = 5
+# 不被 NFKC 归一为 '/' 但语义上是斜杠的字符（fraction/division slash 等）。
+_UNICODE_SLASH_LOOKALIKES = frozenset("⁄∕⧸⧹")
 
 
 def _normalized_safe_path(path: str) -> str | None:
-    """迭代 percent-decode 至稳定，返回可安全重建的路径；非法返回 None。
+    """迭代 percent-decode + NFKC 归一，返回可安全重建的路径；非法返回 None。
 
-    防编码绕过：``%2e``/``%2f``/``%5c`` 及其双重编码（``%252e``）在解码时若
-    改变了点号或路径分隔符数量，直接拒绝；解码后仍含 ``%``（非法/未收敛编码）、
-    反斜杠、控制字符，或出现 ``.``/``..``/中间空段，也拒绝。返回的是**解码后**
-    的规范化路径，调用方据此重建 URL。
+    防绕过规则：
+    - ``%2e``/``%2f``/``%5c`` 及双重编码（``%252e``）在解码时若改变点号或
+      分隔符数量，直接拒绝；
+    - NFKC 归一不得把全角/兼容字符（``．``/``／``/``＼``、点引导符等）变成
+      ``.``/``/``/``\\``；fraction/division slash 等 lookalike 显式拒绝；
+    - 解码/归一后仍含 ``%``、反斜杠、分号（path params）、控制字符，或出现
+      带空白的 ``.``/``..`` 段、``.``/``..``/中间空段，一律拒绝。
+    返回的是**解码并 NFKC 归一后**的安全路径，调用方据此重建 URL。
     """
     current = path
     for _ in range(_MAX_PATH_DECODE_ROUNDS):
@@ -104,13 +110,22 @@ def _normalized_safe_path(path: str) -> str | None:
     else:
         return None  # 超过迭代上限仍不稳定（恶意多层编码）
 
-    if "%" in current or "\\" in current:
+    nfkc = unicodedata.normalize("NFKC", current)
+    if any(nfkc.count(ch) != current.count(ch) for ch in (".", "/", "\\")):
+        return None  # 全角点/斜杠、点引导符等兼容字符伪装
+    if any(ch in current for ch in _UNICODE_SLASH_LOOKALIKES):
+        return None
+    current = nfkc
+
+    if "%" in current or "\\" in current or ";" in current:
         return None
     if any(unicodedata.category(ch) == "Cc" for ch in current):
         return None
     segments = current.split("/")
     if any(segment in (".", "..") for segment in segments):
         return None
+    if any(segment.strip() in (".", "..") for segment in segments):
+        return None  # 带空白/Unicode 空白的点段（如 ".. "）
     if any(segment == "" for segment in segments[1:-1]):
         return None  # 中间空段（//）可能来自编码分隔符，拒绝
     return current

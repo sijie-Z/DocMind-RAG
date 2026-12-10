@@ -93,8 +93,10 @@ received ──claim──▶ processing ──Agent 成功──▶ replying �
   `api.dingtalk.com` / `dingtalk.com`；不做后缀通配），路径落在官方路径树
   （`/robot/`、`/v1.0/robot/`）。路径迭代 percent-decode 至稳定：拒绝编码引入的
   点/斜杠/反斜杠（`%2e`、`%2f`、`%5c`、`%252e` 双层等）、`.`/`..`/中间空段、
-  反斜杠与控制字符；用校验后的 scheme/host/port/规范化 path+query 重建 URL 后
-  再外呼，不跟随重定向。同一渠道的 `signing_secret` 在“事件订阅 Token”与“机器人回调
+  反斜杠与控制字符；再做 NFKC 归一，拒绝全角点/斜杠/反斜杠、点引导符与
+  fraction/division slash lookalike，并拒绝分号 path params（`..;/`）与带空白
+  包围的 dot 段（`..%20`）。用校验后的 scheme/host/port/规范化 path+query
+  重建 URL 后再外呼，不跟随重定向。同一渠道的 `signing_secret` 在“事件订阅 Token”与“机器人回调
   secret”间二选一（文档边界）。
 - **Slack**：`url_verification` 同步回 challenge（3s 内）；事件请求
   `X-Slack-Signature: v0=HMAC-SHA256(signing_secret, "v0:ts:"+body)`（±300s）。
