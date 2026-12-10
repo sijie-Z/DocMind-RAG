@@ -469,10 +469,12 @@ jobs:
           enable-cache: true
           cache-dependency-glob: 'backend/requirements*.txt'
 
-      # 只要 runtime 依赖：评估链不 import tests / scripts 侧的东西。
+      # runtime 依赖 + aiosqlite：graph 评测夹具使用 SQLite 异步引擎
+      # （evals/graph_harness.py），不装会让 --retriever graph 在 CI 报
+      # ModuleNotFoundError；评估链不 import tests / scripts 侧的东西。
       - name: Install dependencies
         working-directory: backend
-        run: uv pip install --system -r requirements.txt
+        run: uv pip install --system -r requirements.txt "aiosqlite>=0.22.1"
 
       # 三步：seed --recreate（先删后建 + 回读断言）→ run（伪嵌入）→ compare
       # （floor/cap 比对，非零退出码即红）。数字全部打进本 step 的 CI 日志。

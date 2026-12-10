@@ -193,8 +193,12 @@ def test_migration_068_single_head_and_round_trip(tmp_path, monkeypatch):
 
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == [NEW_REV], f"迁移必须单头且 head 为 068，实际 {heads}"
-    chain = [rev.revision for rev in script.iterate_revisions(NEW_REV, "base")]
+    # 不锁死「当前最新迁移」——068 之后新增迁移不应让本用例失效；
+    # 只要求单头、068 在 head 的祖先链上、且 067 紧邻其前。
+    assert len(heads) == 1, f"迁移必须单头，实际 {heads}"
+    chain = [rev.revision for rev in script.iterate_revisions(heads[0], "base")]
+    assert NEW_REV in chain, f"head {heads[0]} 的链上缺少 068"
+    assert PREV_REV in chain, f"head {heads[0]} 的链上缺少 067"
     assert chain.index(PREV_REV) == chain.index(NEW_REV) + 1, "068 必须紧接 067"
     assert len(NEW_REV) <= 32, "revision id 必须 <= 32（MySQL version_num VARCHAR(32)）"
 
