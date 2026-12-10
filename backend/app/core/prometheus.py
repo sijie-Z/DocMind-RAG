@@ -386,6 +386,18 @@ def _build_metrics() -> dict[str, Any]:
         "org_budget_alert_dispatch_failures_total",
         "Organization budget alert dispatches that failed (non-blocking)",
     )
+    m["BUDGET_ALERT_NOTIFY_FAILURES"] = Counter(
+        "org_budget_alert_notify_failures_total",
+        "Organization budget alert notifications that failed per recipient",
+    )
+    m["BUDGET_ALERT_COMMIT_FAILURES"] = Counter(
+        "org_budget_alert_commit_failures_total",
+        "Organization budget alert rows that could not be committed",
+    )
+    m["BUDGET_NO_ORG_CONTEXT_TOTAL"] = Counter(
+        "org_budget_no_org_context_total",
+        "Budget evaluations skipped because the caller has no organization context",
+    )
     return m
 
 
@@ -458,6 +470,9 @@ AGENT_RECONCILE_TOTAL = _LazyMetric("AGENT_RECONCILE_TOTAL")
 AGENT_WORKER_INFLIGHT_RUNS = _LazyMetric("AGENT_WORKER_INFLIGHT_RUNS")
 BUDGET_POLICY_READ_FAILURES = _LazyMetric("BUDGET_POLICY_READ_FAILURES")
 BUDGET_ALERT_DISPATCH_FAILURES = _LazyMetric("BUDGET_ALERT_DISPATCH_FAILURES")
+BUDGET_ALERT_NOTIFY_FAILURES = _LazyMetric("BUDGET_ALERT_NOTIFY_FAILURES")
+BUDGET_ALERT_COMMIT_FAILURES = _LazyMetric("BUDGET_ALERT_COMMIT_FAILURES")
+BUDGET_NO_ORG_CONTEXT_TOTAL = _LazyMetric("BUDGET_NO_ORG_CONTEXT_TOTAL")
 
 
 # issue #301：启用但构建失败时的自曝输出（注释行 + 一个 gauge 样本）。

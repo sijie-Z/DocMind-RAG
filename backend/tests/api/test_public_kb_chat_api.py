@@ -679,8 +679,9 @@ async def test_org_monthly_quota_429_before_llm(
         assert resp.status_code == 429, resp.text
         body = resp.json()
         assert body["error_code"] == "ORG_TOKEN_QUOTA_EXCEEDED"
-        assert body["detail"]["used"] == 5
-        assert body["detail"]["quota"] == 1
+        # 匿名入口不得回显组织 used/quota：只给重置时间。
+        assert "used" not in body["detail"]
+        assert "quota" not in body["detail"]
         # 固定时钟 2026-01-15 → 下月重置 2026-02-01T00:00:00Z。
         assert body["detail"]["reset_at"] == "2026-02-01T00:00:00+00:00"
         assert fake_rag.stream_calls == []
@@ -714,8 +715,9 @@ async def test_org_monthly_cost_quota_429_before_llm(
         assert resp.status_code == 429, resp.text
         body = resp.json()
         assert body["error_code"] == "ORG_COST_QUOTA_EXCEEDED"
-        assert body["detail"]["used"] == 5.0
-        assert body["detail"]["quota"] == 1.0
+        # 匿名入口不回显组织成本用量/配额（租户信息最小化）。
+        assert "used" not in body["detail"]
+        assert "quota" not in body["detail"]
         assert body["detail"]["reset_at"] == "2026-02-01T00:00:00+00:00"
         assert fake_rag.stream_calls == []
 

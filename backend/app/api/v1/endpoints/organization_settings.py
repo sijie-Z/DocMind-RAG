@@ -99,6 +99,31 @@ async def _ensure_org_admin(db: AsyncSession, current_user: User, organization_i
     await require_org_admin(db, current_user, organization_id)
 
 
+async def _ensure_membership_or_404(
+    db: AsyncSession, current_user: User, organization_id: int
+) -> None:
+    """批次六十一：跨组织访问按「组织不存在」处理（404），不做组织枚举 oracle。
+
+    与 ``_ensure_membership``（403）分开：审计/告警历史等跨租户读路径使用
+    404 语义；成员但非管理员仍由后续 ``_ensure_org_admin`` 返回 403。
+    """
+    if getattr(current_user, "is_superuser", False):
+        return
+    bound_key_org_id = get_bound_api_key_org_id(current_user)
+    if bound_key_org_id is not None and organization_id != bound_key_org_id:
+        raise NotFoundError("组织不存在")
+    if current_user.organization_id == organization_id:
+        return
+    membership = await db.execute(
+        select(user_organization.c.user_id).where(
+            user_organization.c.user_id == current_user.id,
+            user_organization.c.organization_id == organization_id,
+        )
+    )
+    if membership.scalar_one_or_none() is None:
+        raise NotFoundError("组织不存在")
+
+
 async def _org_or_404(db: AsyncSession, organization_id: int) -> Organization:
     org = await db.get(Organization, organization_id)
     if org is None:
@@ -241,8 +266,9 @@ async def get_organization_budget_alerts(
     current_user: User = Depends(get_current_user),
 ):
     """按周期/阈值去重的告警历史；响应绝不含 prompt、内容或明细。"""
+    # 批次六十一：跨组织读按 404（非成员不得探测组织存在性）；成员非管理员 403。
+    await _ensure_membership_or_404(db, current_user, organization_id)
     await _ensure_org_admin(db, current_user, organization_id)
-    await _ensure_membership(db, current_user, organization_id)
     await _org_or_404(db, organization_id)
 
     stmt = select(BudgetAlert).where(BudgetAlert.organization_id == organization_id)

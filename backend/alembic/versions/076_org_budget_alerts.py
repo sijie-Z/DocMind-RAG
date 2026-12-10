@@ -75,7 +75,10 @@ ALERT_COLUMNS: list[sa.Column] = [
     sa.Column("threshold", sa.Integer(), nullable=False, comment="告警阈值（配额百分比，1-100）"),
     sa.Column("kind", sa.String(length=8), nullable=False, comment="配额类型：token / cost"),
     sa.Column(
-        "status", sa.String(length=16), nullable=False, server_default="created", comment="告警状态"
+        "status",
+        sa.String(length=16),
+        nullable=False,
+        comment="告警状态",
     ),
     sa.Column(
         "used_value",

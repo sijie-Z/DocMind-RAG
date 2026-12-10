@@ -19,10 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   token 超限返回 429 `ORG_TOKEN_QUOTA_EXCEEDED`（既有），成本超限返回 429
   `ORG_COST_QUOTA_EXCEEDED`（detail 带 used/quota/reset_at）；无配额配置 =
   不限额，策略读取失败 fail-open + Prometheus 计数，超管旁路分口径审计。
-  默认阈值 80/100 可配置，同组织同月同阈值同类型只告警一次，通知组织管理员
-  （或组织内配置的接收人），告警派发/通知失败不阻断业务。组织设置新增成本
-  配额、阈值、告警开关、接收人与成本控制台（阈值状态 + 告警历史）；429 文案
-  四语（no-purple）。
+  默认阈值 80/100 可配置，同组织同月同阈值同类型只告警一次（先读后写的
+  幂等派发；同一管理员跨组织的同阈值告警标题含组织，不会被通知去重合并），
+  通知组织管理员（或组织内配置的接收人），告警派发/通知/持久化失败均计数
+  且不阻断业务。硬停同口径覆盖 RPC、ACP、队列 worker、headless、IM 自动回答
+  与 IM 审批续跑、会话 LLM 摘要、答案质量/rubric 评委入口；无组织上下文的
+  内部任务按显式策略放行并计数。组织设置新增成本配额、阈值、告警开关、
+  接收人与成本控制台（阈值状态 + 告警历史）；匿名公开知识库 429 只回重置
+  时间不回显组织用量，跨组织告警历史按 404 处理；429 文案四语（no-purple）。
 - **技能创作 / 个人草稿 / 导入导出 / 脚本沙箱（竞品批次六十）**：迁移 075
   （`user_skill_drafts` 作者私有草稿表；`org_skill_version` 可选脚本三列
   `script_entry` / `script_source` / `script_sha256`；组织设置

@@ -47,6 +47,7 @@ from app.rag import evaluator as rag_evaluator
 from app.schemas.answer_quality_eval import AnswerQualityRunRequest
 from app.services import answer_quality_eval_service as eval_service
 from app.services.audit_service import audit_service
+from app.services.organization_settings_service import organization_settings_service
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -110,6 +111,10 @@ async def create_answer_quality_run(
         evaluator = None
         judge_model = None
         if body.mode == eval_service.RUN_MODE_JUDGE:
+            # 批次六十一：judge 模式是真实 LLM 成本面——调用前检查组织预算。
+            await organization_settings_service.ensure_monthly_quota(
+                db, org_id, user=current_user, request=request
+            )
             evaluator, judge_model = await _judge_evaluator_and_model(db, current_user)
         run = await eval_service.execute_run(
             db,
@@ -121,6 +126,17 @@ async def create_answer_quality_run(
             evaluator=evaluator,
             judge_model=judge_model,
         )
+        if evaluator is not None:
+            # 批次六十一：评委 usage 入组织用量事实源（旁路失败不影响结果）。
+            from app.api.v1.endpoints.monitoring import _record_rag_eval_token_usage
+
+            await _record_rag_eval_token_usage(
+                evaluator,
+                db,
+                current_user,
+                source="answer_quality_eval",
+                feature="answer_quality_eval",
+            )
         await audit_service.log_activity(
             user_id=current_user.id,
             action="run_answer_quality_eval",

@@ -52,9 +52,11 @@ from app.core.database import AsyncSessionLocal
 from app.core.error_mapping import public_agent_event_data, public_exception_message
 from app.core.log_safety import log_safe
 from app.core.prometheus import AGENT_WORKER_INFLIGHT_RUNS
+from app.exceptions import QuotaExceededError
 from app.models.agent_task import TaskStatus
 from app.models.user import User
 from app.services.llm_settings_service import resolve_for_user
+from app.services.organization_settings_service import enforce_organization_quota
 
 logger = logging.getLogger(__name__)
 
@@ -641,6 +643,21 @@ async def execute_run(
                 state = await runtime_claim.read_task_state(task_id)
                 await _seal_if_terminal(task_id, state, token=token)
                 return ExecuteResult("failed", "failed")
+
+        # 3e) Organization budget gate (batch 61): before resolving/using any LLM.
+        #     The row is already claimed RUNNING, so a quota rejection must be
+        #     settled as an honest FAILED terminal (never leave a zombie RUNNING).
+        try:
+            await enforce_organization_quota(
+                AsyncSessionLocal,
+                int(cfg["organization_id"]),
+                user_id=int(cfg["user_id"]),
+            )
+        except QuotaExceededError as exc:
+            await _mark_failed(task_id, exc.message[:2000], "org_quota_exceeded")
+            state = await runtime_claim.read_task_state(task_id)
+            await _seal_if_terminal(task_id, state or "failed", token=token)
+            return ExecuteResult("failed", state or "failed")
 
         # 4) resolve the user's model and execute
         try:

@@ -1196,3 +1196,49 @@ async def test_run_worker_stop_after_grace_releases_lease(env, monkeypatch):
     assert await _status(factory, task_id) == TaskStatus.RUNNING, (
         "an interrupted run stays recoverable (reconciled by the next worker)"
     )
+
+
+# ── 批次六十一：worker 组织预算闸门 ────────────────────────────────────────
+
+
+async def test_org_quota_exceeded_marks_failed_without_agent(env):
+    """队列 worker：配额超限不得解析 LLM / 调用 run_agent，任务诚实 FAILED。"""
+    from datetime import UTC, datetime
+
+    from app.models.organization_settings import OrganizationSettings
+    from app.models.token_usage import TokenUsageRecord
+
+    fake, factory = env
+    task_id = await _prepare_owned(factory)
+    async with factory() as db:
+        db.add_all(
+            [
+                OrganizationSettings(organization_id=7, monthly_token_quota=1),
+                TokenUsageRecord(
+                    user_id=1,
+                    organization_id=7,
+                    model="m",
+                    source="rag_chat",
+                    input_tokens=5,
+                    output_tokens=0,
+                    created_at=datetime.now(UTC),
+                ),
+            ]
+        )
+        await db.commit()
+
+    calls: list = []
+    result = await agent_worker.execute_run(
+        task_id,
+        worker_id="w1",
+        run_agent=_success_agent(calls),
+        resolve_llm=_no_llm,
+        semaphore=asyncio.Semaphore(1),
+    )
+    assert result.outcome == "failed"
+    assert result.task_state == "failed"
+    assert calls == [], "配额拒绝必须先于 Agent/LLM 执行"
+    row = await _row(factory, task_id)
+    assert row.status == TaskStatus.FAILED
+    assert row.last_error_type == "org_quota_exceeded"
+    assert "配额" in (row.last_error or "")

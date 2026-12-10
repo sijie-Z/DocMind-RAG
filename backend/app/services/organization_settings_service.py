@@ -31,7 +31,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.prometheus import BUDGET_ALERT_DISPATCH_FAILURES, BUDGET_POLICY_READ_FAILURES
+from app.core.prometheus import (
+    BUDGET_ALERT_COMMIT_FAILURES,
+    BUDGET_ALERT_DISPATCH_FAILURES,
+    BUDGET_ALERT_NOTIFY_FAILURES,
+    BUDGET_NO_ORG_CONTEXT_TOTAL,
+    BUDGET_POLICY_READ_FAILURES,
+)
 from app.exceptions import OrgCostQuotaExceededError, QuotaExceededError
 from app.models.budget_alert import BudgetAlert
 from app.models.organization import user_organization
@@ -362,6 +368,9 @@ class OrganizationSettingsService:
         明确接受）。本方法必须在任何 LLM 调用 / SSE 首帧之前调用。
         """
         if organization_id is None:
+            # 显式策略：无组织上下文的内部任务（reconcile/内部维护）不归属任何
+            # 租户预算，按不限额放行；用独立计数留痕，绝不静默。
+            BUDGET_NO_ORG_CONTEXT_TOTAL.inc()
             return
         try:
             row = await self.get_row(db, organization_id)
@@ -542,46 +551,73 @@ class OrganizationSettingsService:
         ]
 
         created_count = 0
+        # 只对已跨过阈值的 (kind, threshold) 做「先读后写」：未跨阈值时零查询，
+        # 已存在时零写尝试；唯一约束仍是并发下的最终去重真源。
+        pending: list[tuple[str, Decimal, Decimal, int]] = []
         for kind, quota, used in checks:
             if quota is None:
                 continue
             percent = self._threshold_percent(used, quota)
             for threshold in thresholds:
-                if percent < Decimal(threshold):
-                    continue
-                created = await self._create_budget_alert(
-                    db,
-                    organization_id=organization_id,
-                    period=period,
-                    threshold=threshold,
-                    kind=kind,
-                    used=used,
-                    quota=quota,
-                )
-                if not created:
-                    continue
-                created_count += 1
-                await self._notify_budget_alert(
-                    db,
-                    organization_id=organization_id,
-                    period=period,
-                    threshold=threshold,
-                    kind=kind,
-                    used=used,
-                    quota=quota,
-                    percent=percent,
-                    recipients_config=recipients_config,
-                )
+                if percent >= Decimal(threshold):
+                    pending.append((kind, used, quota, threshold))
+        if not pending:
+            return 0
+
+        existing = await self._existing_budget_alert_keys(db, organization_id, period)
+        for kind, used, quota, threshold in pending:
+            if (kind, threshold) in existing:
+                continue
+            created = await self._create_budget_alert(
+                db,
+                organization_id=organization_id,
+                period=period,
+                threshold=threshold,
+                kind=kind,
+                used=used,
+                quota=quota,
+            )
+            if not created:
+                # 并发下另一个请求先落库：按已告警处理，不重复通知。
+                existing.add((kind, threshold))
+                continue
+            existing.add((kind, threshold))
+            created_count += 1
+            await self._notify_budget_alert(
+                db,
+                organization_id=organization_id,
+                period=period,
+                threshold=threshold,
+                kind=kind,
+                used=used,
+                quota=quota,
+                percent=self._threshold_percent(used, quota),
+                recipients_config=recipients_config,
+            )
 
         if created_count:
             # 告警行必须跨请求持久化（去重键下一次才能生效）。提交失败只
-            # warning：告警是旁路，不影响业务响应。
+            # warning + metric：告警是旁路，不影响业务响应。
             try:
                 await db.commit()
             except Exception:  # noqa: BLE001 — 告警旁路不得反噬业务
+                BUDGET_ALERT_COMMIT_FAILURES.inc()
                 # CodeQL：固定文案、无参数。
                 logger.warning("组织预算告警持久化失败（不影响业务）")
         return created_count
+
+    async def _existing_budget_alert_keys(
+        self,
+        db: AsyncSession,
+        organization_id: int,
+        period: str,
+    ) -> set[tuple[str, int]]:
+        """本组织本周期已存在的告警键（kind, threshold）——一次只读查询。"""
+        stmt = select(BudgetAlert.kind, BudgetAlert.threshold).where(
+            BudgetAlert.organization_id == int(organization_id),
+            BudgetAlert.period == period,
+        )
+        return {(str(kind), int(threshold)) for kind, threshold in (await db.execute(stmt)).all()}
 
     async def _create_budget_alert(
         self,
@@ -636,7 +672,7 @@ class OrganizationSettingsService:
         kind_label = "token" if kind == "token" else "成本（USD）"
         used_text = str(int(used)) if kind == "token" else f"${used:.4f}"
         quota_text = str(int(quota)) if kind == "token" else f"${quota:.4f}"
-        title = f"组织预算告警：{period} {kind_label} 用量达到 {threshold}%"
+        title = f"组织 {organization_id} 预算告警：{period} {kind_label} 用量达到 {threshold}%"
         content = (
             f"组织 {organization_id} 在 {period} 的{kind_label}用量为 {used_text}，"
             f"配额 {quota_text}，已用 {percent:.1f}%，达到告警阈值 {threshold}%。"
@@ -654,6 +690,7 @@ class OrganizationSettingsService:
                     target_id=str(organization_id),
                 )
             except Exception:  # noqa: BLE001 — 单收件人失败不阻断其余
+                BUDGET_ALERT_NOTIFY_FAILURES.inc()
                 # CodeQL：固定文案、无参数。
                 logger.warning("组织预算告警通知写入失败（不影响业务）")
 
@@ -822,3 +859,32 @@ class OrganizationSettingsService:
 
 
 organization_settings_service = OrganizationSettingsService()
+
+
+async def enforce_organization_quota(
+    session_factory: Callable[[], Any],
+    organization_id: int | None,
+    *,
+    user_id: int | None = None,
+) -> None:
+    """入口级预算检查的短会话封装（RPC / ACP / worker / headless / IM 复用）。
+
+    行为契约：
+    - 有组织上下文：打开短会话（读用户 → 单一评估器）；**只有**
+      ``QuotaExceededError`` 会向上抛出，其余异常按 fail-open 计数后放行；
+    - 无组织上下文：平台内部任务不归属租户预算，按不限额放行并计数
+      （``org_budget_no_org_context_total``），绝不静默打开无主会话。
+    """
+    if organization_id is None:
+        BUDGET_NO_ORG_CONTEXT_TOTAL.inc()
+        return
+    try:
+        async with session_factory() as db:
+            user = await db.get(User, int(user_id)) if user_id is not None else None
+            await organization_settings_service.ensure_monthly_quota(db, organization_id, user=user)
+    except QuotaExceededError:
+        raise
+    except Exception:  # noqa: BLE001 — 会话/策略不可用不得打死入口
+        BUDGET_POLICY_READ_FAILURES.inc()
+        # CodeQL：固定文案、无参数。
+        logger.warning("组织预算检查会话不可用（fail-open）")

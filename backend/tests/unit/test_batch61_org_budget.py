@@ -35,7 +35,7 @@ from app.core.database import Base
 from app.exceptions import OrgCostQuotaExceededError, QuotaExceededError
 from app.models.budget_alert import BudgetAlert
 from app.models.notification import Notification
-from app.models.organization import Organization
+from app.models.organization import Organization, user_organization
 from app.models.organization_settings import OrganizationSettings
 from app.models.rbac import Role, user_organization_role_association
 from app.models.token_usage import TokenUsageRecord
@@ -435,6 +435,74 @@ async def test_cross_org_cost_aggregation_isolation(db):
         await settings_service.ensure_monthly_quota(db, ORG, user=_user(1))
     # 若聚合漏 org 过滤，org 2 会看到 160 > 100 而被误拦。
     await settings_service.ensure_monthly_quota(db, OTHER_ORG, user=_user(2))
+
+
+async def test_multi_org_admin_gets_distinct_alerts_per_org(db, monkeypatch):
+    """同一管理员属于两个组织时，两组织的同阈值告警不得被通知去重吞掉。"""
+    await db.execute(
+        user_organization.insert(),
+        [{"user_id": 1, "organization_id": OTHER_ORG}],
+    )
+    await db.commit()
+    await _set_budget(db, organization_id=ORG, token_quota=100, thresholds=[80], recipients=[1])
+    await _set_budget(
+        db, organization_id=OTHER_ORG, token_quota=100, thresholds=[80], recipients=[1]
+    )
+    await _add_usage(db, organization_id=ORG, tokens=80, user_id=1)
+    await _add_usage(db, organization_id=OTHER_ORG, tokens=80, user_id=2)
+
+    await settings_service.ensure_monthly_quota(db, ORG, user=_user(1))
+    await settings_service.ensure_monthly_quota(db, OTHER_ORG, user=_user(1))
+
+    rows = (
+        (
+            await db.execute(
+                select(Notification).where(Notification.user_id == 1).order_by(Notification.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(rows) == 2, "两个组织各一条通知（标题含 org，通知层去重不得合并）"
+    titles = [row.title for row in rows]
+    assert any(str(ORG) in title for title in titles)
+    assert any(str(OTHER_ORG) in title for title in titles)
+
+
+async def test_existing_alert_skips_insert_attempts_on_later_requests(db, monkeypatch):
+    """已有告警后不得每个请求都尝试 INSERT（先读后写）。"""
+    await _set_budget(db, token_quota=100, thresholds=[80], recipients=[1])
+    await _add_usage(db, tokens=80)
+    await settings_service.ensure_monthly_quota(db, ORG, user=_user())
+    assert len(await _alerts(db)) == 1
+
+    calls: list[int] = []
+    original = settings_service._create_budget_alert
+
+    async def _spy(*args, **kwargs):
+        calls.append(1)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(settings_service, "_create_budget_alert", _spy)
+    for _ in range(3):
+        await settings_service.ensure_monthly_quota(db, ORG, user=_user())
+    assert calls == [], "同月已告警的阈值不得再触发写尝试"
+
+
+async def test_no_org_context_uses_explicit_policy_metric(monkeypatch):
+    import app.services.organization_settings_service as oss
+
+    class _Counter:
+        def __init__(self):
+            self.count = 0
+
+        def inc(self):
+            self.count += 1
+
+    counter = _Counter()
+    monkeypatch.setattr(oss, "BUDGET_NO_ORG_CONTEXT_TOTAL", counter)
+    await settings_service.ensure_monthly_quota(SimpleNamespace(), None, user=_user())
+    assert counter.count == 1
 
 
 async def test_alert_recipients_fallback_to_org_admin(db):

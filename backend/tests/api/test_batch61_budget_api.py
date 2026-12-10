@@ -385,7 +385,7 @@ async def test_budget_alert_history_admin_only(api):
     assert items[0]["used_value"] == pytest.approx(80.0)
     assert "prompt" not in json.dumps(items)
 
-    # 跨组织管理员不可读（成员校验 403）。
+    # 跨组织不可读：按「组织不存在」404（不做组织枚举 oracle）。
     api.state.user = _make_user(uid=2, org=2)
     r = await api.client.get(f"{SETTINGS}/1/settings/budget-alerts")
-    assert r.status_code == 403, r.text
+    assert r.status_code == 404, r.text

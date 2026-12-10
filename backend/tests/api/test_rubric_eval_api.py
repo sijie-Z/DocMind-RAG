@@ -610,3 +610,104 @@ async def test_audit_detail_contains_metadata_not_content(factory, monkeypatch):
         payload = json.loads(detail_text)
         assert payload["organization_id"] == ORG
         assert payload["user_id"] == USER_ID
+
+
+# ── 批次六十一：组织预算闸门 + 评委 usage 记账 ─────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_judge_blocked_by_org_quota_before_llm(factory, monkeypatch):
+    """judge 模式开跑前检查组织配额：超限 429，不解析评委客户端/不调用 LLM。"""
+    from datetime import UTC, datetime
+
+    from app.models.organization_settings import OrganizationSettings
+    from app.models.token_usage import TokenUsageRecord
+
+    monkeypatch.setattr(
+        "app.core.security.permission_service.get_user_permissions",
+        _grant(PermissionType.SEARCH_KNOWLEDGE_BASE),
+    )
+    resolver_calls: list[int] = []
+
+    async def _resolver(_db, _user):
+        resolver_calls.append(1)
+        return object(), "judge-m"
+
+    monkeypatch.setattr("app.api.v1.endpoints.eval_rubrics._judge_client_and_model", _resolver)
+    async with factory() as db:
+        db.add(OrganizationSettings(organization_id=ORG, monthly_token_quota=1))
+        db.add(
+            TokenUsageRecord(
+                user_id=USER_ID,
+                organization_id=ORG,
+                model="m",
+                source="rag_chat",
+                input_tokens=5,
+                output_tokens=0,
+                created_at=datetime.now(UTC),
+            )
+        )
+        await db.commit()
+
+    async with _Ctx(_user(superuser=False), factory) as ac:
+        created = await _create_rubric(ac, items=ITEMS)
+        run = await ac.post(
+            f"/api/v1/eval/rubrics/{created['id']}/runs",
+            json={"mode": "judge", "cases": [{"case_id": "q1", "answer": "答案"}]},
+        )
+    assert run.status_code == 429, run.text
+    assert run.json()["error_code"] == "ORG_TOKEN_QUOTA_EXCEEDED"
+    assert resolver_calls == [], "配额拒绝必须先于评委客户端解析/LLM 调用"
+
+
+@pytest.mark.asyncio
+async def test_judge_records_rubric_usage(factory, monkeypatch):
+    """rubric 评委真实 usage 写入组织 token 用量（source=rubric_eval）。"""
+    from app.services import llm_settings_service
+
+    monkeypatch.setattr(
+        "app.core.security.permission_service.get_user_permissions",
+        _grant(PermissionType.SEARCH_KNOWLEDGE_BASE),
+    )
+
+    class _Resolution:
+        client = object()
+        model = "judge-m"
+
+    async def _resolve(_db, _user, **_kwargs):
+        return _Resolution()
+
+    class _CompletionsResponse:
+        choices = [
+            SimpleNamespace(
+                message=SimpleNamespace(
+                    content=json.dumps({"verdicts": {"grounded": "yes", "cites": "yes"}})
+                )
+            )
+        ]
+        usage = SimpleNamespace(prompt_tokens=9, completion_tokens=4)
+
+    async def _fake_completion(*_args, **_kwargs):
+        return _CompletionsResponse()
+
+    captured: list[dict] = []
+
+    async def _record(**kwargs):
+        captured.append(kwargs)
+
+    from app.api.v1.endpoints import token_usage as token_usage_module
+
+    monkeypatch.setattr(llm_settings_service, "resolve_for_user", _resolve)
+    monkeypatch.setattr(rubric_service, "create_chat_completion", _fake_completion)
+    monkeypatch.setattr(token_usage_module, "record_token_usage", _record)
+
+    async with _Ctx(_user(), factory) as ac:
+        created = await _create_rubric(ac, items=ITEMS)
+        run = await ac.post(
+            f"/api/v1/eval/rubrics/{created['id']}/runs",
+            json={"mode": "judge", "cases": [{"case_id": "u1", "answer": "答案"}]},
+        )
+    assert run.status_code == 200, run.text
+    assert captured and captured[0]["source"] == "rubric_eval"
+    assert captured[0]["feature"] == "rubric_eval"
+    assert (captured[0]["input_tokens"], captured[0]["output_tokens"]) == (9, 4)

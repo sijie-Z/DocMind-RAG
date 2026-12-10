@@ -458,6 +458,40 @@ class AcpServer:
             ]
         }
 
+    async def _ensure_quota(self) -> None:
+        """批次六十一：ACP 调用 LLM 前的组织预算闸门。
+
+        预算拒绝映射为 JSON-RPC ``-32603``（不泄露组织用量/配额）；DB/策略
+        抖动由评估器 fail-open，绝不因管理面故障打死协议流。
+        """
+        from app.exceptions import QuotaExceededError
+        from app.services.organization_settings_service import enforce_organization_quota
+
+        try:
+            await enforce_organization_quota(
+                self._db_factory, self.organization_id, user_id=self.user_id
+            )
+        except QuotaExceededError as exc:
+            # CodeQL：固定文案（message 为领域固定文案，无参数）。
+            logger.warning("ACP 请求因组织配额已用尽被拒绝")
+            raise RPCError(JSONRPC_INTERNAL_ERROR, exc.message) from None
+
+    async def _fail_task_on_quota(self, task_id: str) -> None:
+        """配额拒绝后的续跑任务：诚实终态化，避免 RUNNING 僵尸。"""
+        try:
+            from app.agent import checkpoint
+            from app.models.agent_task import TaskStatus
+
+            await checkpoint.mark_terminal(
+                task_id,
+                TaskStatus.FAILED,
+                error="组织本月配额已用尽，续跑未执行",
+                error_type="org_quota_exceeded",
+            )
+        except Exception:  # noqa: BLE001 — 终态化失败只 warning
+            # CodeQL：固定文案、无参数。
+            logger.warning("ACP 配额拒绝后的任务终态化失败")
+
     async def session_resume(self, params: dict) -> dict:
         session_id = self._require_session_id(params)
         await self._require_chat_session(session_id)
@@ -467,6 +501,8 @@ class AcpServer:
         task_id = await self._latest_task_id(session_id)
         if task_id is None:
             raise RPCError(JSONRPC_NOT_FOUND, "会话没有可恢复的任务")
+        # 批次六十一：resume 也会调用 LLM，先过组织预算闸门。
+        await self._ensure_quota()
         # 预检 + 认领（409/404 语义由 AppError → JSON-RPC 映射）；不回放历史。
         await self.service.prepare_resume(
             task_id,
@@ -531,6 +567,8 @@ class AcpServer:
 
         async with state.lock:
             state.reset_for_prompt()
+            # 批次六十一：任何 LLM 调用前先过组织预算闸门（拒绝 → -32603）。
+            await self._ensure_quota()
             # 记录本轮开始前的最新任务（上一轮遗留）：取消在新任务行登记前到达时，
             # 只有**不是**这条的任务终态才算"本轮取消必输"（评审 B6）。查询失败时
             # 保留 None（未知）——此时不得用"最新任意任务"推断本轮终态（评审 nit）。
@@ -817,6 +855,11 @@ class AcpServer:
         if state.cancel_event.is_set():
             await self._mark_task_cancelled(task_id)
             return None
+        try:
+            await self._ensure_quota()
+        except RPCError:
+            await self._fail_task_on_quota(task_id)
+            raise
         return self.service.resume_chat(task_id, user_id=self.user_id, config=None, claim=False)
 
     async def _request_permission(self, state: AcpSessionState, params: dict) -> Any:
@@ -886,6 +929,11 @@ class AcpServer:
             if state.cancel_event.is_set():
                 await self._mark_task_cancelled(task_id)
                 return None
+            try:
+                await self._ensure_quota()
+            except RPCError:
+                await self._fail_task_on_quota(task_id)
+                raise
             return self.service.resume_chat(task_id, user_id=self.user_id, config=None, claim=False)
 
         # reject（默认）：ACP 模式不支持交互式计划审批——计划审批按拒绝收尾，
@@ -1290,6 +1338,20 @@ class AcpServer:
         """``session/resume`` 的后台续跑（不回放历史；更新仍走串行 sender）。"""
         async with state.lock:
             state.reset_for_prompt()
+            # 批次六十一：后台 resume 同样在开跑前检查预算；拒绝时以错误
+            # 文本 update 收尾（session/resume 已经返回 running，不能静默悬空）。
+            try:
+                await self._ensure_quota()
+            except RPCError as exc:
+                logger.warning("ACP background resume blocked by quota: %s", exc.message)
+                state.enqueue_update(
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": exc.message},
+                    }
+                )
+                await state.barrier()
+                return
             # resume 的本轮任务在开跑前已知：登记为 active，取消等待窗口据此
             # 区分「本轮任务已终态」与「上一轮遗留」（issue #494 评审 B6）。
             state.active_task_id = task_id

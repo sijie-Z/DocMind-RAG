@@ -34,6 +34,11 @@ ORG_SETTINGS_COLUMNS = {
     "tool_whitelist",
     # 批次六十 075：技能脚本开关。
     "skill_scripts_enabled",
+    # 批次六十一 076：成本配额 / 告警阈值 / 开关 / 接收人。
+    "monthly_cost_quota_usd",
+    "budget_warning_thresholds",
+    "budget_alert_enabled",
+    "budget_alert_recipients",
     "created_at",
     "updated_at",
 }

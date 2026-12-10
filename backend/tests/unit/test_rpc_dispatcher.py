@@ -553,3 +553,81 @@ async def test_cancel_task_and_wait_timeout_raises_after_flag_set(tmp_path, monk
         assert fake.kv.get("agent:task:cancel:t1") == "1", "超时前必须先置取消旗"
     finally:
         await engine.dispose()
+
+
+# ── 批次六十一：RPC 入口组织预算闸门 ───────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_prompt_blocked_by_org_quota_before_llm(tmp_path, monkeypatch):
+    """RPC session/prompt：配额超限不得发起 Agent/LLM，只发 session.status=error。"""
+    from datetime import UTC, datetime
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    import app.models  # noqa: F401 — create_all 需要全部表
+    from app.core.database import Base
+    from app.models.organization import Organization
+    from app.models.organization_settings import OrganizationSettings
+    from app.models.token_usage import TokenUsageRecord
+    from app.models.user import User
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'rpc_quota.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as db:
+        db.add_all(
+            [
+                Organization(id=1, name="org-q", owner_id=7),
+                User(
+                    id=7,
+                    username="rpc-quota",
+                    email="rpc-quota@example.com",
+                    hashed_password="x",
+                    organization_id=1,
+                    is_active=True,
+                ),
+                OrganizationSettings(organization_id=1, monthly_token_quota=1),
+                TokenUsageRecord(
+                    user_id=7,
+                    organization_id=1,
+                    model="m",
+                    source="rag_chat",
+                    input_tokens=5,
+                    output_tokens=0,
+                    created_at=datetime.now(UTC),
+                ),
+            ]
+        )
+        await db.commit()
+
+    fake = FakeRedis()
+    monkeypatch.setattr(dispatcher_module, "redis_client", fake)
+    calls: list[int] = []
+
+    async def fake_chat(**_kwargs):
+        calls.append(1)
+        yield AgentEvent(type="chunk", content="should-not-run", task_id="t-q")
+
+    monkeypatch.setattr(agent_service, "chat", fake_chat)
+
+    statuses: list[str] = []
+
+    service = RPCService(organization_id=1, user_id=7, db_factory=factory)
+    service._create_session = _async_return("sess-q")  # type: ignore[assignment]
+    service._save_interaction = _async_none()  # type: ignore[assignment]
+
+    async def _status(_session_id: str, status: str) -> None:
+        statuses.append(status)
+
+    service._notify_status = _status  # type: ignore[assignment]
+    try:
+        result = await service.session_prompt({"prompt": "hi", "clientMessageId": "q-1"})
+        assert result["sessionId"] == "sess-q"
+        await asyncio.gather(*service._prompt_tasks.values(), return_exceptions=True)
+        await asyncio.sleep(0.02)
+        assert calls == [], "配额拒绝必须先于 Agent/LLM 调用"
+        assert statuses == ["error"], "拒绝必须诚实落 session.status=error"
+    finally:
+        await engine.dispose()

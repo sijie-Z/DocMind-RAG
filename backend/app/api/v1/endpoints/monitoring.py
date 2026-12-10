@@ -1104,14 +1104,21 @@ class BatchEvalRequest(BaseModel):
 
 
 async def _record_rag_eval_token_usage(
-    evaluator: Any, db: AsyncSession, current_user: User
+    evaluator: Any,
+    db: AsyncSession,
+    current_user: User,
+    *,
+    source: str = "rag_eval",
+    feature: str = "rag_eval",
 ) -> None:
-    """把本次评委调用的真实 token 用量写 ``token_usage_records``（source=rag_eval）。
+    """把本次评委调用的真实 token 用量写 ``token_usage_records``。
 
     批次十四 B1：``RAGEvaluator._score`` 此前丢弃 ``response.usage``，配额对
     eval 入口空转。失败条目（契约违规/部分批量失败）已产生的 token 也由
     evaluator 累加器保留，因此这里在 finally 调用可覆盖失败路径。
     记账是旁路：任何异常只 warning，绝不覆盖评估结果/错误码。
+    批次六十一：同一 helper 复用给 answer-quality / rubric 评委（source/
+    feature 由调用方指定），所有 LLM 成本入口都进入同一用量事实源。
     """
     usage = getattr(evaluator, "usage_by_model", None)
     if not isinstance(usage, dict) or not usage:
@@ -1139,10 +1146,10 @@ async def _record_rag_eval_token_usage(
                 user_id=user_id,
                 organization_id=organization_id,
                 model=model,
-                source="rag_eval",
+                source=source,
                 input_tokens=tokens_in,
                 output_tokens=tokens_out,
-                feature="rag_eval",
+                feature=feature,
             )
     except Exception:  # noqa: BLE001 — 记账旁路
         # CodeQL：完全固定文案、无参数。

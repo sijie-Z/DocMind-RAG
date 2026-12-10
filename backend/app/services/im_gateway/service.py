@@ -445,6 +445,31 @@ class IMGatewayService:
             channel_created_by = channel.created_by
             provider = channel.provider
 
+        # 批次六十一：IM 自动回答也是真实 LLM 入口——预算拒绝在调用前收敛为
+        # 固定错误回复（不泄露组织用量/配额），不进入 Agent。
+        from app.exceptions import QuotaExceededError
+        from app.services.organization_settings_service import enforce_organization_quota
+
+        try:
+            await enforce_organization_quota(factory, organization_id, user_id=run_user_id)
+        except QuotaExceededError:
+            await self._enter_replying(
+                factory,
+                event_row_id,
+                processing_token,
+                reply_text="组织本月配额已用尽，暂时无法回答。",
+                reply_kind=IMReplyKind.ERROR,
+                binding_status=IMBindingStatus.MAPPED,
+                error_code="org_quota_exceeded",
+            )
+            await self._audit(
+                channel_created_by,
+                "im_inbound_failed",
+                event_row_id,
+                {"provider": provider, "error": "org_quota_exceeded"},
+            )
+            return
+
         # LLM 调用/网络 IO 绝不持有数据库事务/行锁。
         answers = FinalAnswerAccumulator()
         approval_event = None

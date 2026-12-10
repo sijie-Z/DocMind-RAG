@@ -40,7 +40,7 @@ from app.agent.runtime import queue_resume as runtime_queue_resume
 from app.agent.runtime import runtime_mode
 from app.agent.runtime import store as runtime_store
 from app.core.config import settings
-from app.core.database import get_db
+from app.core.database import AsyncSessionLocal, get_db
 from app.core.error_mapping import resolve_request_id
 from app.core.log_safety import log_safe
 from app.core.security import (
@@ -445,24 +445,50 @@ async def resume_after_im_approval(task_id: str, user_id: int, response_url: str
 
     这是“审批处理”而非“回答发送”的必要收尾：inline CAS 已把任务置为 RUNNING，
     没有调用方续跑会让任务悬空。queue 模式由既有队列 worker 续跑，不进入这里。
+
+    批次六十一：续跑前必须过组织预算闸门；拒绝时把任务诚实收敛为 FAILED
+    （不能留 RUNNING 僵尸），并回送固定文案（不回显组织用量/配额）。
     """
+    from app.agent import checkpoint
     from app.agent.service import AgentService
+    from app.exceptions import QuotaExceededError
+    from app.services.organization_settings_service import enforce_organization_quota
 
     answers = FinalAnswerAccumulator()
     approval_event = None
     try:
-        async for event in AgentService().resume_chat(task_id, user_id=user_id, claim=False):
-            answers.add(event)
-            if getattr(event, "type", "") in ("approval_required", "plan_approval_required"):
-                approval_event = event
+        org_id: int | None = None
+        try:
+            async with AsyncSessionLocal() as db:
+                task = await checkpoint._load_task_row(db, task_id)
+            if task is not None and task.organization_id is not None:
+                org_id = int(task.organization_id)
+        except Exception:  # noqa: BLE001 — 读不到归属时按无组织内部任务策略
+            org_id = None
+        try:
+            await enforce_organization_quota(AsyncSessionLocal, org_id, user_id=user_id)
+        except QuotaExceededError:
+            from app.models.agent_task import TaskStatus
+
+            await checkpoint.mark_terminal(
+                task_id,
+                TaskStatus.FAILED,
+                error="组织本月配额已用尽，审批续跑未执行",
+                error_type="org_quota_exceeded",
+            )
+            text = "组织本月配额已用尽，本次审批续跑未执行。"
+        else:
+            async for event in AgentService().resume_chat(task_id, user_id=user_id, claim=False):
+                answers.add(event)
+                if getattr(event, "type", "") in ("approval_required", "plan_approval_required"):
+                    approval_event = event
+            if approval_event is not None:
+                text = build_approval_message(approval_event, task_id)
+            else:
+                text = answers.answer or GENERIC_ERROR_TEXT
     except Exception as exc:  # noqa: BLE001 — 后台任务失败只记日志/尽力告知
         logger.error("IM 审批续跑失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
         text = GENERIC_ERROR_TEXT
-    else:
-        if approval_event is not None:
-            text = build_approval_message(approval_event, task_id)
-        else:
-            text = answers.answer or GENERIC_ERROR_TEXT
     if not response_url:
         return
     sender = IMReplySender()

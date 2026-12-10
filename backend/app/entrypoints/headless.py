@@ -53,6 +53,19 @@ def run(args: argparse.Namespace) -> int:
 async def _run_chat(query: str, user_id: int, org_id: int) -> int:
     from app.agent.events import FinalAnswerAccumulator
     from app.agent.service import agent_service
+    from app.exceptions import QuotaExceededError
+    from app.services.organization_settings_service import enforce_organization_quota
+
+    # 批次六十一：headless 也是真实 LLM 入口——预算拒绝必须在调用前收敛为
+    # exit 1（固定文案，不泄露组织用量/配额）。
+    try:
+        from app.core.database import AsyncSessionLocal
+
+        await enforce_organization_quota(AsyncSessionLocal, org_id, user_id=user_id)
+    except QuotaExceededError as exc:
+        # CodeQL：固定文案、无参数。
+        print(log_safe(exc.message), file=sys.stderr)
+        return 1
 
     task_id = ""
     answers = FinalAnswerAccumulator()
