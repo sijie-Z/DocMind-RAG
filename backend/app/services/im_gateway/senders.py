@@ -23,7 +23,7 @@ import logging
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -76,11 +76,44 @@ def _host_allowed(host: str, *, allowed: frozenset[str]) -> bool:
     return host in allowed
 
 
-def _path_safe(path: str) -> bool:
-    """路径卫生：拒绝反斜杠、控制字符与 ``..`` 段（主机已白名单，仍纵深防御）。"""
-    if "\\" in path or any(unicodedata.category(ch) == "Cc" for ch in path):
-        return False
-    return all(segment != ".." for segment in path.split("/"))
+_MAX_PATH_DECODE_ROUNDS = 5
+
+
+def _normalized_safe_path(path: str) -> str | None:
+    """迭代 percent-decode 至稳定，返回可安全重建的路径；非法返回 None。
+
+    防编码绕过：``%2e``/``%2f``/``%5c`` 及其双重编码（``%252e``）在解码时若
+    改变了点号或路径分隔符数量，直接拒绝；解码后仍含 ``%``（非法/未收敛编码）、
+    反斜杠、控制字符，或出现 ``.``/``..``/中间空段，也拒绝。返回的是**解码后**
+    的规范化路径，调用方据此重建 URL。
+    """
+    current = path
+    for _ in range(_MAX_PATH_DECODE_ROUNDS):
+        try:
+            decoded = unquote(current, errors="strict")
+        except UnicodeDecodeError:
+            return None
+        if decoded == current:
+            break
+        # 编码不得改变分隔符或引入点（覆盖 %2f/%5c/%2e 与 %252e 双层编码）。
+        if decoded.count("/") != current.count("/") or "\\" in decoded:
+            return None
+        if decoded.count(".") != current.count("."):
+            return None
+        current = decoded
+    else:
+        return None  # 超过迭代上限仍不稳定（恶意多层编码）
+
+    if "%" in current or "\\" in current:
+        return None
+    if any(unicodedata.category(ch) == "Cc" for ch in current):
+        return None
+    segments = current.split("/")
+    if any(segment in (".", "..") for segment in segments):
+        return None
+    if any(segment == "" for segment in segments[1:-1]):
+        return None  # 中间空段（//）可能来自编码分隔符，拒绝
+    return current
 
 
 def _path_allowed(path: str, *, kind: str) -> bool:
@@ -90,13 +123,13 @@ def _path_allowed(path: str, *, kind: str) -> bool:
     return any(path.startswith(prefix) for prefix in prefixes)
 
 
-def _rebuild_url(parsed: Any, raw: str) -> str:
-    """仅用已校验的 scheme/host/port/path + 原始 query 重建 URL（丢弃 fragment）。"""
+def _rebuild_url(parsed: Any, raw: str, path: str) -> str:
+    """仅用已校验的 scheme/host/port/normalized path + 原始 query 重建 URL。"""
     query = urlsplit(raw).query
     host = f"[{parsed.host}]" if ":" in parsed.host else parsed.host
     default_port = 443 if parsed.scheme == "https" else 80
     netloc = host if parsed.port == default_port else f"{host}:{parsed.port}"
-    return urlunsplit((parsed.scheme, netloc, parsed.path, query, ""))
+    return urlunsplit((parsed.scheme, netloc, path, query, ""))
 
 
 def _validate_provider_url(raw: str, *, kind: str) -> str | None:
@@ -125,17 +158,18 @@ def _validate_provider_url(raw: str, *, kind: str) -> str | None:
         )
     except OutboundUrlError:
         return None
-    if not _path_safe(parsed.path):
+    normalized_path = _normalized_safe_path(parsed.path)
+    if normalized_path is None:
         return None
     if allow_private and parsed.host in DEV_HOSTS:
-        return _rebuild_url(parsed, raw)
+        return _rebuild_url(parsed, raw, normalized_path)
     if parsed.scheme != "https" or parsed.port != 443:
         return None
     if not _host_allowed(parsed.host, allowed=allowed_hosts):
         return None
-    if not _path_allowed(parsed.path, kind=kind):
+    if not _path_allowed(normalized_path, kind=kind):
         return None
-    return _rebuild_url(parsed, raw)
+    return _rebuild_url(parsed, raw, normalized_path)
 
 
 async def _read_json(response: httpx.Response, *, max_bytes: int = MAX_RESPONSE_BYTES) -> Any:

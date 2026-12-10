@@ -91,8 +91,10 @@ received ──claim──▶ processing ──Agent 成功──▶ replying �
   机器人消息取 `sessionWebhook` 回复；发送前校验 URL 必须 https、默认端口
   443、无 userinfo/fragment，主机命中**精确** allowlist（`oapi.dingtalk.com` /
   `api.dingtalk.com` / `dingtalk.com`；不做后缀通配），路径落在官方路径树
-  （`/robot/`、`/v1.0/robot/`），拒绝反斜杠/`..`/控制字符，并用校验后的
-  scheme/host/port/path+query 重建 URL 后再外呼，不跟随重定向。同一渠道的 `signing_secret` 在“事件订阅 Token”与“机器人回调
+  （`/robot/`、`/v1.0/robot/`）。路径迭代 percent-decode 至稳定：拒绝编码引入的
+  点/斜杠/反斜杠（`%2e`、`%2f`、`%5c`、`%252e` 双层等）、`.`/`..`/中间空段、
+  反斜杠与控制字符；用校验后的 scheme/host/port/规范化 path+query 重建 URL 后
+  再外呼，不跟随重定向。同一渠道的 `signing_secret` 在“事件订阅 Token”与“机器人回调
   secret”间二选一（文档边界）。
 - **Slack**：`url_verification` 同步回 challenge（3s 内）；事件请求
   `X-Slack-Signature: v0=HMAC-SHA256(signing_secret, "v0:ts:"+body)`（±300s）。

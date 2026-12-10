@@ -543,10 +543,10 @@ const providerOptions = computed(() => [
   { label: t('imGateway.providers.dingtalk'), value: 'dingtalk' },
   { label: t('imGateway.providers.slack'), value: 'slack' },
 ])
-const sessionModeOptions = [
-  { label: 'per_user', value: 'per_user' },
-  { label: 'per_chat', value: 'per_chat' },
-]
+const sessionModeOptions = computed(() => [
+  { label: t('imGateway.sessionModes.per_user'), value: 'per_user' },
+  { label: t('imGateway.sessionModes.per_chat'), value: 'per_chat' },
+])
 const eventStatusOptions = [
   { label: 'received', value: 'received' },
   { label: 'processing', value: 'processing' },

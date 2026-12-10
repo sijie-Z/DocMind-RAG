@@ -3664,6 +3664,7 @@ export default {
     refresh: '刷新',
     keepSecretHint: '留空表示保持现有密钥不变',
     providers: { feishu: '飞书', dingtalk: '钉钉', slack: 'Slack' },
+    sessionModes: { per_user: '每用户会话', per_chat: '每会话共享' },
     columns: {
       provider: '平台',
       name: '名称',

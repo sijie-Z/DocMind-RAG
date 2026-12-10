@@ -99,6 +99,31 @@ def test_validate_provider_url_rejects_non_provider_paths():
     )
 
 
+ENCODED_TRAVERSAL_URLS = [
+    "https://oapi.dingtalk.com/robot/%2e%2e/admin",
+    "https://oapi.dingtalk.com/robot/%2E%2E/admin",
+    "https://oapi.dingtalk.com/robot/..%2fadmin",
+    "https://oapi.dingtalk.com/robot/..%2Fadmin",
+    "https://oapi.dingtalk.com/robot/%2e%2e%2fadmin",
+    "https://oapi.dingtalk.com/robot/%2e/admin",
+    "https://oapi.dingtalk.com/robot/%252e%252e/admin",
+    "https://oapi.dingtalk.com/robot/%252fadmin",
+    "https://oapi.dingtalk.com/robot/%5c..%5cadmin",
+    "https://oapi.dingtalk.com/robot/%255cadmin",
+    "https://hooks.slack.com/actions/%2e%2e/admin",
+    "https://hooks.slack.com/actions/%252e%252e/admin",
+]
+
+
+def test_validate_provider_url_rejects_encoded_path_traversal():
+    """单/双 URL 编码的 dot/slash/backslash 不得绕过路径 allowlist。"""
+    for url in ENCODED_TRAVERSAL_URLS:
+        kind = "slack" if "slack.com" in url else "dingtalk"
+        assert _validate_provider_url(url, kind=kind) is None, url
+    # 正常官方路径仍接受，证明拒绝来自编码规范化而非误杀整类路径。
+    assert _validate_provider_url(DINGTALK_OK, kind="dingtalk") == DINGTALK_OK
+
+
 def test_validate_provider_url_rejects_unknown_kind_and_subdomains():
     assert _validate_provider_url(DINGTALK_OK, kind="unknown") is None
     assert _validate_provider_url("https://evil.dingtalk.com/hook", kind="dingtalk") is None

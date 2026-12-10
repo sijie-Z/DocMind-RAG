@@ -3659,6 +3659,7 @@ export default {
     refresh: '更新',
     keepSecretHint: '空欄の場合は現在の秘密情報を維持します',
     providers: { feishu: 'Feishu', dingtalk: 'DingTalk', slack: 'Slack' },
+    sessionModes: { per_user: 'ユーザーごと', per_chat: 'チャットごと（共有）' },
     columns: {
       provider: 'プラットフォーム',
       name: '名前',

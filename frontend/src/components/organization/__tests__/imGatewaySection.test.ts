@@ -172,6 +172,18 @@ describe('ImGatewaySection', () => {
     expect(wrapper.text()).toContain('ou-1')
     expect(wrapper.find('[data-testid="im-binding-user"]').text()).toContain('42')
 
+    const sessionSelect = wrapper
+      .findAllComponents(NSelect)
+      .find((select) =>
+        (select.props('options') as { value: string }[] | undefined)?.some(
+          (option) => option.value === 'per_chat'
+        )
+      )
+    expect(sessionSelect).toBeTruthy()
+    expect(
+      (sessionSelect!.props('options') as { label: string }[]).map((option) => option.label)
+    ).toEqual(['每用户会话', '每会话共享'])
+
     await wrapper.find('[data-testid="im-binding-chat"] input').setValue('chat-2')
     await wrapper.find('[data-testid="im-binding-external-user"] input').setValue('ou-2')
     await wrapper.find('[data-testid="im-binding-create"]').trigger('click')

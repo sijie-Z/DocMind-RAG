@@ -3672,6 +3672,7 @@ export default {
     refresh: 'Refresh',
     keepSecretHint: 'Leave empty to keep the current secret',
     providers: { feishu: 'Feishu', dingtalk: 'DingTalk', slack: 'Slack' },
+    sessionModes: { per_user: 'Per user', per_chat: 'Per chat (shared)' },
     columns: {
       provider: 'Provider',
       name: 'Name',
