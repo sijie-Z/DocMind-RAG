@@ -93,8 +93,8 @@ def _dingtalk_event_encrypt(payload: dict, owner_key: str = "ding-app-key") -> s
 
 
 def _dingtalk_event_sig(token: str, ts: str, nonce: str, encrypted: str) -> str:
-    # codeql[py/weak-sensitive-data-hashing] 测试复刻钉钉官方 SHA-1 签名协议
-    return hashlib.sha1(
+    # 测试复刻钉钉官方 SHA-1 签名协议（协议固定、非密码学用途）。
+    return hashlib.sha1(  # lgtm[py/weak-sensitive-data-hashing]
         "".join(sorted([token, ts, nonce, encrypted])).encode(),
         usedforsecurity=False,
     ).hexdigest()

@@ -8,6 +8,8 @@ FakeSender）：元数据/环回/任意外域/后缀伪装/非 https/端口/user
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 import httpx
 import pytest
 
@@ -100,25 +102,24 @@ def test_validate_provider_url_rejects_non_provider_paths():
 
 
 ENCODED_TRAVERSAL_URLS = [
-    "https://oapi.dingtalk.com/robot/%2e%2e/admin",
-    "https://oapi.dingtalk.com/robot/%2E%2E/admin",
-    "https://oapi.dingtalk.com/robot/..%2fadmin",
-    "https://oapi.dingtalk.com/robot/..%2Fadmin",
-    "https://oapi.dingtalk.com/robot/%2e%2e%2fadmin",
-    "https://oapi.dingtalk.com/robot/%2e/admin",
-    "https://oapi.dingtalk.com/robot/%252e%252e/admin",
-    "https://oapi.dingtalk.com/robot/%252fadmin",
-    "https://oapi.dingtalk.com/robot/%5c..%5cadmin",
-    "https://oapi.dingtalk.com/robot/%255cadmin",
-    "https://hooks.slack.com/actions/%2e%2e/admin",
-    "https://hooks.slack.com/actions/%252e%252e/admin",
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%2e%2e/admin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%2E%2E/admin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/..%2fadmin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/..%2Fadmin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%2e%2e%2fadmin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%2e/admin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%252e%252e/admin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%252fadmin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%5c..%5cadmin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%255cadmin"),
+    ("slack", "https://hooks.slack.com/actions/%2e%2e/admin"),
+    ("slack", "https://hooks.slack.com/actions/%252e%252e/admin"),
 ]
 
 
 def test_validate_provider_url_rejects_encoded_path_traversal():
     """单/双 URL 编码的 dot/slash/backslash 不得绕过路径 allowlist。"""
-    for url in ENCODED_TRAVERSAL_URLS:
-        kind = "slack" if "slack.com" in url else "dingtalk"
+    for kind, url in ENCODED_TRAVERSAL_URLS:
         assert _validate_provider_url(url, kind=kind) is None, url
     # 正常官方路径仍接受，证明拒绝来自编码规范化而非误杀整类路径。
     assert _validate_provider_url(DINGTALK_OK, kind="dingtalk") == DINGTALK_OK
@@ -270,7 +271,7 @@ async def test_feishu_base_is_allowlisted():
         idempotency_key="k",
     )
     assert outcome.success is True
-    assert calls and all("open.feishu.cn" in url for url in calls)
+    assert calls and all(urlsplit(url).hostname == "open.feishu.cn" for url in calls)
 
     blocked_sender = IMReplySender(
         transport=httpx.MockTransport(handler), feishu_base="https://evil.example.com"
