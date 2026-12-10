@@ -50,6 +50,9 @@ _ALLOWED_FIELDS = (
     "prompt_version",
     "prompt_label",
     "experiment_id",
+    # 批次五十九：failover 归因（只在切换时写出）。
+    "llm_provider",
+    "llm_failover",
 )
 
 DEFAULT_MAX_LINES = 10_000

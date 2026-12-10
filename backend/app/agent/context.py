@@ -251,10 +251,17 @@ class ContextEngine:
         model_name: str | None = None
         try:
             from app.core.config import settings
+            from app.core.llm_failfast import create_chat_completion, get_last_llm_attribution
+            from app.core.llm_failures import is_user_llm_client
 
             call_attempted = True
             model_name = self._llm_model or settings.DEEPSEEK_MODEL
-            resp = await self._llm_client.chat.completions.create(
+            # 批次五十九：上下文摘要等 Agent 内 LLM 调用统一走可 failover 入口；
+            # 个人模型客户端禁用切换链（用户对话摘要不得落到服务端备用 provider）。
+            resp = await create_chat_completion(
+                self._llm_client,
+                read_timeout=float(getattr(settings, "AI_STREAM_TIMEOUT", 120)),
+                allow_failover=not is_user_llm_client(self._llm_client),
                 model=model_name,
                 messages=llm_messages,
                 temperature=0.0,
@@ -268,6 +275,7 @@ class ContextEngine:
                 ctx,
                 latency_ms=(time.perf_counter() - llm_started) * 1000,
                 messages=llm_messages,
+                attribution=get_last_llm_attribution(),
             )
             llm_recorded = True
             return resp.choices[0].message.content or ""

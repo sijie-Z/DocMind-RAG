@@ -344,6 +344,8 @@ def build_llm_call_record(
     prompt_version: str | int | None = None,
     prompt_label: str | None = None,
     experiment_id: str | None = None,
+    llm_provider: str | None = None,
+    llm_failover: bool | None = None,
 ) -> dict[str, Any]:
     """组装一行记录。默认键集固定为 10 个；可选字段只在传入时加入。"""
     if prompt_hash is None:
@@ -385,6 +387,13 @@ def build_llm_call_record(
             "experiment_id": experiment_id,
         },
     )
+    # 批次五十九：failover 归因只在**确实切换过 provider**时写出——普通主
+    # 调用保持旧 10 键集不变（旧解析方零回归）。provider 只存 name 标签，
+    # 绝不存 base_url/api_key；失败切换的告警日志同一口径。
+    if llm_provider is not None and llm_provider != "":
+        record["llm_provider"] = _text_or_none(llm_provider)
+    if llm_failover is not None:
+        record["llm_failover"] = bool(llm_failover)
     return record
 
 

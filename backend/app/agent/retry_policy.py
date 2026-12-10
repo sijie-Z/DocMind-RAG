@@ -203,6 +203,21 @@ RETRY_POLICIES: dict[str, RetryPolicy] = {
         action="repeat",
         max_retries=2,
     ),
+    # ── 批次五十九：LLM 端点错误码（classify_llm_exception）──────────────
+    # 400/422/404/409/401/403/其它 4xx 都是调用方错误：换 provider 或重试只会
+    # 重复同样的失败，保持 terminal 语义（与批次四十七 failover 矩阵一致）。
+    "conflict": RetryPolicy(retryable=False, action="fatal"),
+    "auth_error": RetryPolicy(retryable=False, action="fatal"),
+    "http_client_error": RetryPolicy(retryable=False, action="fatal"),
+    # 只读/幂等工具的**未知错误码**：按工具风险分类后进入此码，允许一次
+    # 模型恢复（换参数/换只读工具）。恢复预算由 executor 每步一次兜底；
+    # 单个未知码若是真实 terminal，最多也只多一次只读调用。
+    "tool_error_recoverable": RetryPolicy(
+        retryable=True,
+        action="repeat",
+        max_retries=1,
+        backoff=lambda n: 0.2 * (2**n),
+    ),
 }
 
 

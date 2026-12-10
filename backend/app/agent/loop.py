@@ -42,6 +42,7 @@ from app.agent.skill_prompt import build_skills_index
 from app.agent.usage import record_llm_call_error, record_llm_usage
 from app.core.config import ai as ai_config
 from app.core.database import AsyncSessionLocal
+from app.core.llm_failfast import create_chat_completion, get_last_llm_attribution
 from app.core.llm_failures import (
     USER_LLM_REQUEST_FAILED_CODE,
     USER_LLM_REQUEST_FAILED_MESSAGE,
@@ -278,7 +279,9 @@ class PERAgentLoop:
             tail_window=6,
         )
         if self.client:
-            self.context_engine.set_llm_client(self.client, self.config.get_quick_model())
+            self.context_engine.set_llm_client(
+                self.client, self.config.resolve_agent_model("quick")
+            )
 
         # Memory bridge
         self.memory = AgentMemoryBridge(
@@ -1080,12 +1083,16 @@ class PERAgentLoop:
                     try:
                         llm_client = self.client
                         call_attempted = True
-                        response = await llm_client.chat.completions.create(
-                            model=self.config.get_deep_model(),
+                        # 批次五十九：默认（非 unified）直答同样走 failover 入口；
+                        # 个人模型客户端禁用切换链。
+                        response = await create_chat_completion(
+                            llm_client,
+                            read_timeout=self.config.timeout,
+                            allow_failover=not is_user_llm_client(llm_client),
+                            model=self.config.resolve_agent_model("deep"),
                             messages=messages,
                             temperature=self.config.temperature,
                             max_tokens=self.config.max_tokens,
-                            timeout=self.config.timeout,
                         )
                         # issue #510 第一步：调用级 JSONL 与用量同入口（延迟/提示词摘要）
                         record_llm_usage(
@@ -1093,6 +1100,7 @@ class PERAgentLoop:
                             ctx,
                             latency_ms=(time.perf_counter() - llm_started) * 1000,
                             messages=messages,
+                            attribution=get_last_llm_attribution(),
                         )
                         llm_recorded = True
                         content = response.choices[0].message.content or ""
@@ -1108,7 +1116,7 @@ class PERAgentLoop:
                         if call_attempted and not llm_recorded:
                             record_llm_call_error(
                                 ctx,
-                                model=self.config.get_deep_model(),
+                                model=self.config.resolve_agent_model("deep"),
                                 error=e,
                                 latency_ms=(time.perf_counter() - llm_started) * 1000,
                                 messages=messages,

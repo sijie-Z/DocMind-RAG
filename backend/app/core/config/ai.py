@@ -163,6 +163,15 @@ class AISettings(BaseSettings):
     # 任一成功清除。0 = 关闭熔断（每次仍尝试）。
     LLM_FAILOVER_COOLDOWN_SECONDS: float = Field(default=60.0, ge=0.0)
 
+    # ── Agent 模型降级路由（批次五十九）──────────────────────────────────
+    # 默认关闭：关闭时 deep 角色模型 = AgentConfig.get_deep_model()，与修前
+    # 逐字节一致。开启后，planner/reflector/reviewer/final_synthesis 等
+    # "deep" 角色改走 AGENT_MODEL_DOWNGRADE_TARGET（未配置则回退 quick 模型）。
+    # 只影响**模型选择**，不改变调用链、failover 语义或任何提示词。
+    AGENT_MODEL_DOWNGRADE_ENABLED: bool = False
+    # 显式目标模型名；空串 = 使用 AgentConfig.get_quick_model()。
+    AGENT_MODEL_DOWNGRADE_TARGET: str = ""
+
     # 多模态输入（图片）：默认关闭 → 图片一律走 OCR 降级路径，行为与现状完全一致。
     # 只有 MULTIMODAL_ENABLED=true 且模型名命中 VISION_MODEL_ALLOWLIST 时，
     # 才把图片作为 image_url content part 直接交给视觉模型（见 core/multimodal.py）。
