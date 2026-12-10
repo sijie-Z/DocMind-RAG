@@ -36,9 +36,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.events import FinalAnswerAccumulator
+from app.agent.runtime import queue_resume as runtime_queue_resume
 from app.agent.runtime import runtime_mode
+from app.agent.runtime import store as runtime_store
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.error_mapping import resolve_request_id
 from app.core.log_safety import log_safe
 from app.core.security import (
     coerce_org_id,
@@ -53,6 +56,7 @@ from app.exceptions import (
     NotFoundError,
     RateLimitError,
     ServiceUnavailableError,
+    UnprocessableEntityError,
     ValidationError,
 )
 from app.models.im_gateway import (
@@ -79,6 +83,7 @@ from app.services.im_gateway.providers import (
     ChannelSecrets,
     ParsedEvent,
     ProviderChallenge,
+    stored_event_payload,
     verify_and_parse,
     verify_slack_interactivity,
 )
@@ -234,6 +239,15 @@ def _masked(token: str | None) -> bool:
     return bool((token or "").strip())
 
 
+def _validate_feishu_secrets(provider: str, signing_secret: str, verification_token: str) -> None:
+    """飞书渠道必须至少有一个共享密钥，否则任何入站都无法认证（fail-closed）。"""
+    if provider == IMProvider.FEISHU and not (signing_secret or verification_token):
+        raise ValidationError(
+            "飞书渠道必须配置签名密钥（Encrypt Key）或验证 Token",
+            field="signing_secret",
+        )
+
+
 def _channel_data(channel: IMChannelConfig) -> dict[str, Any]:
     base = (settings.PUBLIC_BASE_URL or "").strip().rstrip("/")
     events_path = f"/api/v1/im/{channel.provider}/{channel.id}/events"
@@ -360,10 +374,9 @@ async def _ingress(
         )
 
     await mark_idempotency_in_redis(channel.id, result.event_id)
-    try:
-        payload_text = raw_body.decode("utf-8")
-    except UnicodeDecodeError:  # pragma: no cover - json.loads 已接受，仅非 UTF-8 触发
-        payload_text = json.dumps(result.raw, ensure_ascii=False)
+    # 存储**归一化**解密后事件（由 IM 数据密钥加密落库）：加密 provider 的原始
+    # body 只是 {"encrypt":...} 信封，worker 无验签上下文时无法还原身份/正文。
+    payload_text = json.dumps(stored_event_payload(result), ensure_ascii=False)
 
     registration = await register_event(
         db,
@@ -550,7 +563,7 @@ async def slack_interactions(channel_id: str, request: Request, db: AsyncSession
     from app.agent import checkpoint
 
     try:
-        await checkpoint.apply_approval_decision(
+        task, payload_snapshot, _decision_record = await checkpoint.apply_approval_decision(
             task_id=task_id,
             user_id=int(binding.docmind_user_id),
             organization_id=channel.organization_id,
@@ -560,6 +573,7 @@ async def slack_interactions(channel_id: str, request: Request, db: AsyncSession
         )
     except Exception as exc:  # noqa: BLE001 — 映射为稳定的 403/409
         _approval_result_error(exc)
+        raise  # pragma: no cover - _approval_result_error 必然抛错
 
     await audit_service.log_activity(
         user_id=int(binding.docmind_user_id),
@@ -576,7 +590,27 @@ async def slack_interactions(channel_id: str, request: Request, db: AsyncSession
             ensure_ascii=False,
         ),
     )
-    if not queue_mode:
+    if queue_mode:
+        # 与 /agent/tasks/{id}/approval 的 queue 路径一致：CAS 已把任务置 RUNNING，
+        # 必须重建 owner/config 并入队 approval_resume，否则任务悬空不完成。
+        try:
+            await runtime_queue_resume.arm_continuation(
+                task,
+                payload_snapshot,
+                claim_kind="approval_resume",
+                request_id=resolve_request_id(request),
+            )
+        except runtime_store.RuntimeConfigError as exc:
+            logger.error("IM 审批续跑配置重建失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+            raise UnprocessableEntityError(
+                "审批已记录，但续跑配置重建失败；请改用恢复接口重试"
+            ) from None
+        except runtime_store.RuntimeUnavailable as exc:
+            logger.error("IM 审批续跑入队失败（task=%s）: %s", log_safe(task_id), log_safe(exc))
+            raise ServiceUnavailableError(
+                "审批已记录，但任务重新入队失败；协调存储恢复后可经对账继续，或稍后重试恢复"
+            ) from None
+    else:
         response_url = str(payload.get("response_url") or "")
         _schedule_background(
             resume_after_im_approval(task_id, int(binding.docmind_user_id), response_url)
@@ -640,6 +674,11 @@ async def create_channel(
     org_id = _resolve_org(current_user, payload.organization_id)
     await require_org_admin(db, current_user, org_id)
     _ensure_admin_runtime()
+    _validate_feishu_secrets(
+        payload.provider,
+        payload.signing_secret or "",
+        payload.verification_token or "",
+    )
     channel = IMChannelConfig(
         organization_id=org_id,
         provider=payload.provider,
@@ -687,6 +726,17 @@ async def update_channel(
     channel = await _load_channel_for_admin(db, current_user, channel_id)
     _ensure_admin_runtime()
     changes = payload.model_dump(exclude_unset=True)
+    effective_signing = (
+        changes["signing_secret"] or ""
+        if "signing_secret" in changes
+        else ("set" if channel.signing_secret_encrypted else "")
+    )
+    effective_verification = (
+        changes["verification_token"] or ""
+        if "verification_token" in changes
+        else ("set" if channel.verification_token_encrypted else "")
+    )
+    _validate_feishu_secrets(channel.provider, effective_signing, effective_verification)
     if "name" in changes and changes["name"] is not None:
         channel.name = changes["name"]
     if "app_id" in changes and changes["app_id"] is not None:
@@ -763,6 +813,17 @@ async def rotate_channel_secret(
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         raise ValidationError("至少提供一个要更新/轮换的密钥字段")
+    effective_signing = (
+        changes["signing_secret"] or ""
+        if "signing_secret" in changes
+        else ("set" if channel.signing_secret_encrypted else "")
+    )
+    effective_verification = (
+        changes["verification_token"] or ""
+        if "verification_token" in changes
+        else ("set" if channel.verification_token_encrypted else "")
+    )
+    _validate_feishu_secrets(channel.provider, effective_signing, effective_verification)
     if changes.get("app_secret"):
         channel.app_secret_encrypted = encrypt_text(changes["app_secret"])
     for field, value in (
