@@ -2763,6 +2763,7 @@ export default {
       rollbackSuccess: '已回滚',
       archiveSuccess: '已归档',
       hash: '内容哈希',
+      scriptTag: '脚本 {entry}',
       createdAt: '创建时间',
       reviewNote: '审核备注',
       comparePrevious: '与上一版对比',
@@ -2771,6 +2772,74 @@ export default {
       toolSequence: '工具序列',
       diffNone: '无变化',
       close: '收起'
+    },
+    compose: {
+      create: '新建技能',
+      createDraftTitle: '新建个人草稿',
+      editDraftTitle: '编辑个人草稿',
+      draftHint: '个人草稿只有你自己可见；提交后进入组织评审，未批准不会生效。',
+      newVersionTitle: '为「{name}」创建新版本',
+      newVersion: '编辑为新版本',
+      triggers: '触发短语（每行一条，1–8 条）',
+      triggersPlaceholder: '例如：总结季度财务报告',
+      tools: '工具序列（每行一个工具名，1–8 个）',
+      toolsPlaceholder: '例如：search_knowledge_base',
+      triggersInvalid: '触发短语必须为 1–8 条',
+      toolsInvalid: '工具步骤必须为 1–8 个',
+      scriptEnabled: '包含脚本（需组织开启技能脚本）',
+      scriptPlaceholder: 'Python 脚本内容（仅在 Docker 沙箱中执行）',
+      scriptHint: '脚本默认不会自动执行；需管理员在沙箱中显式试运行，失败即关闭。',
+      scriptInvalid: '脚本入口与内容不能为空',
+      saveDraft: '保存草稿',
+      submit: '提交待审'
+    },
+    drafts: {
+      title: '我的草稿',
+      subtitle: '作者私有；提交后进入组织评审，未批准不会生效。',
+      empty: '暂无个人草稿',
+      status: { draft: '草稿', submitted: '已提交' },
+      notEffective: '个人草稿不进入运行时；提交并通过审核后才会生效。',
+      edit: '编辑',
+      submit: '提交评审',
+      created: '草稿已保存',
+      updated: '草稿已更新',
+      submitted: '已提交组织评审',
+      saved: '草稿已保存'
+    },
+    clone: {
+      title: '克隆技能版本',
+      action: '克隆',
+      sameSkill: '追加到当前技能',
+      newName: '新技能名称',
+      hint: '克隆只复制结构化内容；新版本仍需他人审核，不会自动启用。',
+      success: '已创建待审版本'
+    },
+    import: {
+      title: '导入技能包',
+      hint: '支持 JSON 或 zip；导入只落待审版本，绝不自动启用；跨组织需显式目标组织与管理员权限。',
+      jsonPlaceholder: '粘贴技能包 JSON（或选择文件）',
+      targetOrg: '目标组织 ID（可选）',
+      targetOrgPlaceholder: '留空 = 当前组织',
+      submit: '导入',
+      success: '已导入（待审）：{name}',
+      failed: '导入失败',
+      needBundle: '请选择文件或粘贴 JSON 技能包',
+      invalidJson: '技能包不是合法 JSON',
+      readFailed: '读取文件失败'
+    },
+    export: {
+      json: '导出 JSON',
+      zip: '导出 ZIP',
+      success: '已导出',
+      failed: '导出失败'
+    },
+    script: {
+      run: '试运行',
+      title: '脚本试运行输出',
+      meta: '脚本 {entry} · {duration}ms · {truncated}',
+      truncated: '输出已截断',
+      complete: '输出完整',
+      failed: '脚本执行失败'
     },
     saveFromRun: '保存为技能',
     saveTitle: '保存为组织技能',
@@ -2795,12 +2864,14 @@ export default {
       retrievalTopK: '检索 top_k',
       allowPrivacyMode: '允许隐私模式',
       monthlyTokenQuota: '月度 Token 配额',
-      toolWhitelist: '工具白名单'
+      toolWhitelist: '工具白名单',
+      skillScriptsEnabled: '技能脚本'
     },
     providerPlaceholder: '留空 = 平台默认',
     modelPlaceholder: '留空 = 平台默认',
     allowPrivacyModeHint: '关闭后成员的隐私开关置灰（组织策略）',
     toolWhitelistHint: '留空 = 不限制；名单外工具不会注入也不会执行；请填规范工具名（如 search_knowledge_base）',
+    skillScriptsHint: '技能脚本默认关闭。开启后组织技能可携带脚本；脚本只在 Docker 沙箱执行（network=none、只读 rootfs、非 root、资源与输出上限），失败即关闭。',
     runtimeHint: '月度 Token 配额与工具白名单已在本服务强制执行；Provider 引用仍为存储值；默认模型作用于 RAG 问答生成。',
     quotaExceededHint: '本月用量已达配额，超限成员的聊天 / Agent / 工作流 / 评测请求会被拒绝；平台超管除外。',
     unlimited: '不限额',
@@ -2818,7 +2889,8 @@ export default {
       retrievalTopK: '检索 top_k',
       allowPrivacyMode: '隐私模式',
       monthlyTokenQuota: '月度 Token 配额',
-      toolWhitelist: '工具白名单'
+      toolWhitelist: '工具白名单',
+      skillScriptsEnabled: '技能脚本开关'
     },
     sourceOrganization: '组织设置',
     sourceDefault: '平台默认',

@@ -84,8 +84,12 @@
               <n-form-item :label="t('orgSettings.fields.toolWhitelist')">
                 <n-dynamic-tags v-model:value="form.toolWhitelist" />
               </n-form-item>
+              <n-form-item :label="t('orgSettings.fields.skillScriptsEnabled')">
+                <n-switch v-model:value="form.skillScriptsEnabled" />
+              </n-form-item>
             </n-form>
             <p class="text-xs text-gray-400 mt-2">{{ t('orgSettings.toolWhitelistHint') }}</p>
+            <p class="text-xs text-gray-400 mt-1">{{ t('orgSettings.skillScriptsHint') }}</p>
             <p class="text-xs text-amber-500 dark:text-amber-400 mt-1">{{ t('orgSettings.runtimeHint') }}</p>
             <template #action>
               <div class="flex gap-2 justify-end">
@@ -272,6 +276,7 @@ const form = reactive<{
   allowPrivacyMode: boolean
   monthlyTokenQuota: number | null
   toolWhitelist: string[]
+  skillScriptsEnabled: boolean
 }>({
   defaultProvider: null,
   defaultModel: null,
@@ -279,6 +284,7 @@ const form = reactive<{
   allowPrivacyMode: true,
   monthlyTokenQuota: null,
   toolWhitelist: [],
+  skillScriptsEnabled: false,
 })
 
 // 表单初值快照：保存时只发送真正变化的字段，避免「读一次默认值就写出一条
@@ -310,6 +316,7 @@ const settingRows = computed(() => [
   { key: 'allow_privacy_mode', label: t('orgSettings.settingNames.allowPrivacyMode'), entry: settings.value.allow_privacy_mode },
   { key: 'monthly_token_quota', label: t('orgSettings.settingNames.monthlyTokenQuota'), entry: settings.value.monthly_token_quota },
   { key: 'tool_whitelist', label: t('orgSettings.settingNames.toolWhitelist'), entry: settings.value.tool_whitelist },
+  { key: 'skill_scripts_enabled', label: t('orgSettings.settingNames.skillScriptsEnabled'), entry: settings.value.skill_scripts_enabled },
 ])
 
 const formatValue = (key: string, entry?: EffectiveOrganizationSetting): string => {
@@ -344,6 +351,7 @@ const applySettings = (data: {
   form.allowPrivacyMode = data.settings.allow_privacy_mode?.value !== false
   form.monthlyTokenQuota = (data.settings.monthly_token_quota?.value as number | null) ?? null
   form.toolWhitelist = (data.settings.tool_whitelist?.value as string[] | null) ?? []
+  form.skillScriptsEnabled = data.settings.skill_scripts_enabled?.value === true
   Object.assign(baseline, {
     defaultProvider: form.defaultProvider,
     defaultModel: form.defaultModel,
@@ -351,6 +359,7 @@ const applySettings = (data: {
     allowPrivacyMode: form.allowPrivacyMode,
     monthlyTokenQuota: form.monthlyTokenQuota,
     toolWhitelist: [...form.toolWhitelist],
+    skillScriptsEnabled: form.skillScriptsEnabled,
   })
 }
 
@@ -375,6 +384,9 @@ const buildPayload = (): OrganizationSettingsUpdatePayload => {
   const baselineWhitelist = baseline.toolWhitelist.length ? [...baseline.toolWhitelist] : null
   if (JSON.stringify(whitelist) !== JSON.stringify(baselineWhitelist)) {
     payload.tool_whitelist = whitelist
+  }
+  if (form.skillScriptsEnabled !== baseline.skillScriptsEnabled) {
+    payload.skill_scripts_enabled = form.skillScriptsEnabled
   }
   return payload
 }

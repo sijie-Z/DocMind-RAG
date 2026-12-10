@@ -138,6 +138,7 @@ export interface OrganizationSettingsUpdatePayload {
   allow_privacy_mode?: boolean | null
   monthly_token_quota?: number | null
   tool_whitelist?: string[] | null
+  skill_scripts_enabled?: boolean | null
 }
 
 export interface OrganizationSettingsAuditItem {

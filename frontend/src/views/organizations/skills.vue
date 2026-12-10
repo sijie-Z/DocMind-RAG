@@ -22,6 +22,12 @@
           <n-button secondary round :loading="loading" data-testid="org-skill-refresh" @click="load">
             {{ t('orgSkills.refresh') }}
           </n-button>
+          <n-button type="primary" round data-testid="org-skill-new" @click="openCompose()">
+            {{ t('orgSkills.compose.create') }}
+          </n-button>
+          <n-button secondary round data-testid="org-skill-import-open" @click="openImport">
+            {{ t('orgSkills.import.title') }}
+          </n-button>
         </div>
       </div>
 
@@ -115,6 +121,76 @@
             </div>
           </div>
         </n-spin>
+      </n-card>
+
+      <!-- 批次六十 B：我的个人草稿（仅本人可见；提交后进入组织评审，不自动生效） -->
+      <n-card
+        :title="t('orgSkills.drafts.title')"
+        class="mb-5"
+        :bordered="false"
+        data-testid="skill-drafts-card"
+      >
+        <template #header-extra>
+          <div class="flex items-center gap-2">
+            <n-button text type="primary" size="tiny" data-testid="skill-draft-new" @click="openCompose('draft')">
+              {{ t('orgSkills.compose.createDraftTitle') }}
+            </n-button>
+            <n-button text size="tiny" :loading="draftsLoading" data-testid="skill-drafts-refresh" @click="loadDrafts">
+              {{ t('orgSkills.refresh') }}
+            </n-button>
+          </div>
+        </template>
+        <p class="mb-3 text-xs text-slate-500 dark:text-slate-400">{{ t('orgSkills.drafts.subtitle') }}</p>
+        <div v-if="drafts.length === 0" class="text-xs text-slate-500 dark:text-slate-400" data-testid="skill-drafts-empty">
+          {{ t('orgSkills.drafts.empty') }}
+        </div>
+        <div v-else class="space-y-2">
+          <div
+            v-for="draft in drafts"
+            :key="draft.id"
+            class="flex flex-col gap-2 rounded-xl border border-slate-200 p-3 dark:border-slate-700 sm:flex-row sm:items-center sm:justify-between"
+            :data-testid="`skill-draft-row-${draft.id}`"
+          >
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-sm font-semibold text-slate-900 dark:text-slate-100">{{ draft.name }}</span>
+                <n-tag size="small" :type="draft.status === 'submitted' ? 'success' : 'warning'" :bordered="false">
+                  {{ t(`orgSkills.drafts.status.${draft.status}`) }}
+                </n-tag>
+                <n-tag v-if="draft.script_entry" size="small" :bordered="false">
+                  {{ t('orgSkills.detail.scriptTag', { entry: draft.script_entry }) }}
+                </n-tag>
+              </div>
+              <p v-if="draft.description" class="mt-1 line-clamp-2 text-xs text-slate-500 dark:text-slate-400">
+                {{ draft.description }}
+              </p>
+              <p class="mt-1 text-[11px] text-slate-400 dark:text-slate-500">
+                {{ t('orgSkills.drafts.notEffective') }}
+              </p>
+            </div>
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <n-button
+                size="tiny"
+                secondary
+                :disabled="draft.status !== 'draft'"
+                :data-testid="`skill-draft-edit-${draft.id}`"
+                @click="openComposeFromDraft(draft)"
+              >
+                {{ t('orgSkills.drafts.edit') }}
+              </n-button>
+              <n-button
+                size="tiny"
+                type="primary"
+                :disabled="draft.status !== 'draft'"
+                :loading="draftBusy === `submit-${draft.id}`"
+                :data-testid="`skill-draft-submit-${draft.id}`"
+                @click="submitDraft(draft)"
+              >
+                {{ t('orgSkills.drafts.submit') }}
+              </n-button>
+            </div>
+          </div>
+        </div>
       </n-card>
 
       <n-spin :show="loading">
@@ -253,6 +329,9 @@
                         {{ t(`orgSkills.reviewStatus.${version.review_status}`) }}
                       </n-tag>
                       <n-tag size="small" :bordered="false">{{ t(`orgSkills.source.${version.source}`) }}</n-tag>
+                      <n-tag v-if="version.script_entry" type="warning" size="small" :bordered="false">
+                        {{ t('orgSkills.detail.scriptTag', { entry: version.script_entry }) }}
+                      </n-tag>
                       <n-tag v-if="selected.enabled_version_no === version.version_no" type="success" size="small" :bordered="false">
                         {{ t('orgSkills.detail.enabled') }}
                       </n-tag>
@@ -342,6 +421,50 @@
                     >
                       {{ t('orgSkills.detail.comparePrevious') }}
                     </n-button>
+                    <n-button
+                      size="tiny"
+                      secondary
+                      :data-testid="`org-skill-edit-${version.version_no}`"
+                      @click="openComposeFromVersion(version)"
+                    >
+                      {{ t('orgSkills.compose.newVersion') }}
+                    </n-button>
+                    <n-button
+                      size="tiny"
+                      secondary
+                      :data-testid="`org-skill-clone-${version.version_no}`"
+                      @click="openClone(version)"
+                    >
+                      {{ t('orgSkills.clone.action') }}
+                    </n-button>
+                    <n-button
+                      v-if="isAdmin && version.script_entry && version.review_status === 'approved'"
+                      size="tiny"
+                      secondary
+                      :loading="scriptRunning"
+                      :data-testid="`org-skill-script-run-${version.version_no}`"
+                      @click="runScript(version)"
+                    >
+                      {{ t('orgSkills.script.run') }}
+                    </n-button>
+                    <n-button
+                      v-if="isAdmin"
+                      size="tiny"
+                      secondary
+                      :data-testid="`org-skill-export-json-${version.version_no}`"
+                      @click="exportBundle(version, 'json')"
+                    >
+                      {{ t('orgSkills.export.json') }}
+                    </n-button>
+                    <n-button
+                      v-if="isAdmin"
+                      size="tiny"
+                      secondary
+                      :data-testid="`org-skill-export-zip-${version.version_no}`"
+                      @click="exportBundle(version, 'zip')"
+                    >
+                      {{ t('orgSkills.export.zip') }}
+                    </n-button>
                   </div>
                 </div>
               </div>
@@ -393,12 +516,213 @@
           </template>
         </n-spin>
       </n-modal>
+
+      <!-- 批次六十 A/B：手工创作（组织 pending 或个人草稿） -->
+      <n-modal
+        v-model:show="composeVisible"
+        preset="card"
+        :title="composeTitle"
+        class="max-w-2xl"
+        :mask-closable="!composeBusy"
+        data-testid="org-skill-compose-modal"
+      >
+        <div class="flex flex-col gap-3">
+          <n-alert v-if="composeError" type="error" :bordered="false" data-testid="org-skill-compose-error">
+            {{ composeError }}
+          </n-alert>
+          <n-alert v-if="compose.mode === 'draft'" type="info" :bordered="false">
+            {{ t('orgSkills.compose.draftHint') }}
+          </n-alert>
+          <div v-if="!compose.skillId">
+            <div class="mb-1 text-xs font-medium text-slate-500 dark:text-slate-400">
+              {{ t('orgSkills.saveName') }}
+            </div>
+            <n-input v-model:value="compose.name" maxlength="100" data-testid="org-skill-compose-name" />
+          </div>
+          <div v-if="!compose.skillId">
+            <div class="mb-1 text-xs font-medium text-slate-500 dark:text-slate-400">
+              {{ t('orgSkills.saveDescription') }}
+            </div>
+            <n-input
+              v-model:value="compose.description"
+              type="textarea"
+              maxlength="300"
+              :autosize="{ minRows: 2, maxRows: 3 }"
+              data-testid="org-skill-compose-description"
+            />
+          </div>
+          <div>
+            <div class="mb-1 text-xs font-medium text-slate-500 dark:text-slate-400">
+              {{ t('orgSkills.compose.triggers') }}
+            </div>
+            <n-input
+              v-model:value="compose.triggersText"
+              type="textarea"
+              :autosize="{ minRows: 2, maxRows: 4 }"
+              :placeholder="t('orgSkills.compose.triggersPlaceholder')"
+              data-testid="org-skill-compose-triggers"
+            />
+          </div>
+          <div>
+            <div class="mb-1 text-xs font-medium text-slate-500 dark:text-slate-400">
+              {{ t('orgSkills.compose.tools') }}
+            </div>
+            <n-input
+              v-model:value="compose.toolsText"
+              type="textarea"
+              :autosize="{ minRows: 2, maxRows: 4 }"
+              :placeholder="t('orgSkills.compose.toolsPlaceholder')"
+              data-testid="org-skill-compose-tools"
+            />
+          </div>
+          <n-checkbox v-model:checked="compose.scriptEnabled" data-testid="org-skill-compose-script-enabled">
+            {{ t('orgSkills.compose.scriptEnabled') }}
+          </n-checkbox>
+          <template v-if="compose.scriptEnabled">
+            <n-input
+              v-model:value="compose.scriptEntry"
+              maxlength="64"
+              placeholder="main.py"
+              data-testid="org-skill-compose-script-entry"
+            />
+            <n-input
+              v-model:value="compose.scriptSource"
+              type="textarea"
+              :autosize="{ minRows: 4, maxRows: 10 }"
+              :placeholder="t('orgSkills.compose.scriptPlaceholder')"
+              data-testid="org-skill-compose-script-source"
+            />
+            <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('orgSkills.compose.scriptHint') }}</p>
+          </template>
+        </div>
+        <template #footer>
+          <div class="flex justify-end gap-2">
+            <n-button :disabled="composeBusy" @click="composeVisible = false">{{ t('orgSkills.cancel') }}</n-button>
+            <n-button type="primary" :loading="composeBusy" data-testid="org-skill-compose-submit" @click="submitCompose">
+              {{ compose.mode === 'draft' ? t('orgSkills.compose.saveDraft') : t('orgSkills.compose.submit') }}
+            </n-button>
+          </div>
+        </template>
+      </n-modal>
+
+      <!-- 批次六十 A：克隆版本 -->
+      <n-modal
+        v-model:show="cloneVisible"
+        preset="card"
+        :title="t('orgSkills.clone.title')"
+        class="max-w-lg"
+        data-testid="org-skill-clone-modal"
+      >
+        <div class="flex flex-col gap-3">
+          <n-alert v-if="cloneError" type="error" :bordered="false">{{ cloneError }}</n-alert>
+          <n-checkbox v-model:checked="cloneSameSkill" data-testid="org-skill-clone-same">
+            {{ t('orgSkills.clone.sameSkill') }}
+          </n-checkbox>
+          <template v-if="!cloneSameSkill">
+            <n-input
+              v-model:value="cloneName"
+              maxlength="100"
+              :placeholder="t('orgSkills.clone.newName')"
+              data-testid="org-skill-clone-name"
+            />
+            <n-input
+              v-model:value="cloneDescription"
+              type="textarea"
+              maxlength="300"
+              :autosize="{ minRows: 2, maxRows: 3 }"
+              :placeholder="t('orgSkills.saveDescriptionPlaceholder')"
+            />
+          </template>
+          <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('orgSkills.clone.hint') }}</p>
+        </div>
+        <template #footer>
+          <div class="flex justify-end gap-2">
+            <n-button @click="cloneVisible = false">{{ t('orgSkills.cancel') }}</n-button>
+            <n-button type="primary" :loading="cloneBusy" data-testid="org-skill-clone-submit" @click="submitClone">
+              {{ t('orgSkills.clone.action') }}
+            </n-button>
+          </div>
+        </template>
+      </n-modal>
+
+      <!-- 批次六十 C：导入技能包（默认落 pending；不会自动启用） -->
+      <n-modal
+        v-model:show="importVisible"
+        preset="card"
+        :title="t('orgSkills.import.title')"
+        class="max-w-2xl"
+        data-testid="org-skill-import-modal"
+      >
+        <div class="flex flex-col gap-3">
+          <n-alert v-if="importError" type="error" :bordered="false" data-testid="org-skill-import-error">
+            {{ importError }}
+          </n-alert>
+          <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('orgSkills.import.hint') }}</p>
+          <input
+            type="file"
+            accept=".json,.zip,application/json,application/zip"
+            class="text-xs"
+            data-testid="org-skill-import-file"
+            @change="onImportFile"
+          />
+          <n-input
+            v-model:value="importJson"
+            type="textarea"
+            :autosize="{ minRows: 4, maxRows: 10 }"
+            :placeholder="t('orgSkills.import.jsonPlaceholder')"
+            data-testid="org-skill-import-json"
+          />
+          <div>
+            <div class="mb-1 text-xs font-medium text-slate-500 dark:text-slate-400">
+              {{ t('orgSkills.import.targetOrg') }}
+            </div>
+            <n-input-number
+              v-model:value="importTargetOrg"
+              :min="1"
+              clearable
+              :placeholder="t('orgSkills.import.targetOrgPlaceholder')"
+              data-testid="org-skill-import-target-org"
+            />
+          </div>
+        </div>
+        <template #footer>
+          <div class="flex justify-end gap-2">
+            <n-button :disabled="importBusy" @click="importVisible = false">{{ t('orgSkills.cancel') }}</n-button>
+            <n-button type="primary" :loading="importBusy" data-testid="org-skill-import-submit" @click="submitImport">
+              {{ t('orgSkills.import.submit') }}
+            </n-button>
+          </div>
+        </template>
+      </n-modal>
+
+      <!-- 批次六十 D：脚本试运行输出 -->
+      <n-modal
+        v-model:show="scriptOutputVisible"
+        preset="card"
+        :title="t('orgSkills.script.title')"
+        class="max-w-2xl"
+        data-testid="org-skill-script-modal"
+      >
+        <div class="flex flex-col gap-2">
+          <div class="text-xs text-slate-500 dark:text-slate-400">
+            {{ t('orgSkills.script.meta', {
+              entry: scriptResult?.script_entry,
+              duration: scriptResult?.duration_ms,
+              truncated: scriptResult?.truncated ? t('orgSkills.script.truncated') : t('orgSkills.script.complete'),
+            }) }}
+          </div>
+          <pre
+            class="max-h-96 overflow-auto rounded-xl bg-slate-50 p-3 text-xs text-slate-800 dark:bg-slate-950 dark:text-slate-100"
+            data-testid="skill-script-output"
+          >{{ scriptResult?.output }}</pre>
+        </div>
+      </n-modal>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
 import { useDedupedMessage } from '@/utils/message'
@@ -407,16 +731,25 @@ import { apiUnwrap } from '@/utils/apiUnwrap'
 import { formatDateTime } from '@/utils/format'
 import {
   orgSkillsApi,
-  type OrgSkillDetail,
+  type OrgSkillBundle,
   type OrgSkillDiff,
+  type OrgSkillDetail,
+  type OrgSkillImportPayload,
+  type OrgSkillImportResult,
   type OrgSkillListData,
+  type OrgSkillPayload,
+  type OrgSkillScriptRunResult,
   type OrgSkillSummary,
   type OrgSkillVersion,
 } from '@/api/orgSkills'
+import { skillDraftsApi, type SkillDraft } from '@/api/skillDrafts'
 import {
   NAlert,
   NButton,
   NCard,
+  NCheckbox,
+  NInput,
+  NInputNumber,
   NModal,
   NPagination,
   NSelect,
@@ -447,6 +780,46 @@ const diffLoading = ref(false)
 
 const pendingRows = ref<Array<{ skill: OrgSkillSummary; version: OrgSkillVersion }>>([])
 const pendingLoading = ref(false)
+
+// ── 批次六十：个人草稿 / 手工创作 / 克隆 / 导入导出 / 脚本 ─────────────
+const drafts = ref<SkillDraft[]>([])
+const draftsLoading = ref(false)
+const draftBusy = ref('')
+
+const composeVisible = ref(false)
+const composeBusy = ref(false)
+const composeError = ref('')
+const compose = reactive({
+  mode: 'org' as 'org' | 'draft',
+  skillId: null as string | null,
+  draftId: null as string | null,
+  name: '',
+  description: '',
+  triggersText: '',
+  toolsText: '',
+  scriptEnabled: false,
+  scriptEntry: 'main.py',
+  scriptSource: '',
+})
+
+const cloneVisible = ref(false)
+const cloneBusy = ref(false)
+const cloneError = ref('')
+const cloneSameSkill = ref(false)
+const cloneName = ref('')
+const cloneDescription = ref('')
+const cloneVersion = ref<OrgSkillVersion | null>(null)
+
+const importVisible = ref(false)
+const importBusy = ref(false)
+const importError = ref('')
+const importJson = ref('')
+const importTargetOrg = ref<number | null>(null)
+const importArchiveBase64 = ref('')
+
+const scriptOutputVisible = ref(false)
+const scriptRunning = ref(false)
+const scriptResult = ref<OrgSkillScriptRunResult | null>(null)
 
 const currentUserId = computed(() => userStore.userInfo?.id ?? null)
 const isAdmin = computed(() => userStore.isAdmin)
@@ -643,7 +1016,346 @@ async function showDiff(version: OrgSkillVersion): Promise<void> {
   }
 }
 
+// ── 批次六十：个人草稿 / 手工创作 / 克隆 / 导入导出 / 脚本 ─────────────
+
+const composeTitle = computed(() => {
+  if (compose.mode === 'draft') {
+    return compose.draftId ? t('orgSkills.compose.editDraftTitle') : t('orgSkills.compose.createDraftTitle')
+  }
+  if (compose.skillId) {
+    return t('orgSkills.compose.newVersionTitle', { name: selected.value?.name ?? '' })
+  }
+  return t('orgSkills.compose.create')
+})
+
+async function loadDrafts(): Promise<void> {
+  draftsLoading.value = true
+  try {
+    const data = apiUnwrap<{ items: SkillDraft[] }>(await skillDraftsApi.list())
+    drafts.value = data?.items || []
+  } catch {
+    // 草稿区是辅助视图：失败不覆盖主列表错误态。
+    drafts.value = []
+  } finally {
+    draftsLoading.value = false
+  }
+}
+
+function resetCompose(): void {
+  compose.mode = 'org'
+  compose.skillId = null
+  compose.draftId = null
+  compose.name = ''
+  compose.description = ''
+  compose.triggersText = ''
+  compose.toolsText = ''
+  compose.scriptEnabled = false
+  compose.scriptEntry = 'main.py'
+  compose.scriptSource = ''
+  composeError.value = ''
+}
+
+function openCompose(mode: 'org' | 'draft' = 'org'): void {
+  resetCompose()
+  compose.mode = mode
+  composeVisible.value = true
+}
+
+function applyPayloadToCompose(payload?: OrgSkillPayload | null): void {
+  compose.triggersText = (payload?.trigger_phrases || []).join('\n')
+  compose.toolsText = (payload?.tool_sequence || []).map((step) => step.tool_name).join('\n')
+}
+
+async function openComposeFromVersion(version: OrgSkillVersion): Promise<void> {
+  if (!selected.value) return
+  resetCompose()
+  compose.mode = 'org'
+  compose.skillId = selected.value.id
+  applyPayloadToCompose(version.payload)
+  compose.scriptEnabled = Boolean(version.script_entry)
+  compose.scriptEntry = version.script_entry || 'main.py'
+  compose.scriptSource = version.script_source || ''
+  composeVisible.value = true
+  try {
+    const full = apiUnwrap<OrgSkillVersion>(
+      await orgSkillsApi.getVersion(selected.value.id, version.version_no),
+    )
+    applyPayloadToCompose(full?.payload)
+    compose.scriptEntry = full?.script_entry || compose.scriptEntry
+    compose.scriptSource = full?.script_source || ''
+  } catch {
+    // 详情拉取失败时保留列表内已有的 payload 预填。
+  }
+}
+
+async function openComposeFromDraft(draft: SkillDraft): Promise<void> {
+  resetCompose()
+  compose.mode = 'draft'
+  compose.draftId = draft.id
+  compose.name = draft.name
+  compose.description = draft.description || ''
+  applyPayloadToCompose(draft.payload)
+  compose.scriptEnabled = Boolean(draft.script_entry)
+  compose.scriptEntry = draft.script_entry || 'main.py'
+  composeVisible.value = true
+  try {
+    const full = apiUnwrap<SkillDraft>(await skillDraftsApi.get(draft.id))
+    compose.name = full?.name || compose.name
+    compose.description = full?.description || ''
+    applyPayloadToCompose(full?.payload)
+    compose.scriptEntry = full?.script_entry || compose.scriptEntry
+    compose.scriptSource = full?.script_source || ''
+  } catch {
+    // 同上：详情失败不阻断编辑。
+  }
+}
+
+function buildComposeContent(): { payload: OrgSkillPayload; script: { entry: string; source: string } | null } {
+  const triggers = compose.triggersText
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+  const tools = compose.toolsText
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+  if (triggers.length < 1 || triggers.length > 8) {
+    throw new Error(t('orgSkills.compose.triggersInvalid'))
+  }
+  if (tools.length < 1 || tools.length > 8) {
+    throw new Error(t('orgSkills.compose.toolsInvalid'))
+  }
+  const payload: OrgSkillPayload = {
+    schema_version: 1,
+    trigger_phrases: triggers,
+    tool_sequence: tools.map((tool_name) => ({ tool_name })),
+  }
+  let script: { entry: string; source: string } | null = null
+  if (compose.scriptEnabled) {
+    const entry = compose.scriptEntry.trim()
+    const source = compose.scriptSource
+    if (!entry || !source.trim()) {
+      throw new Error(t('orgSkills.compose.scriptInvalid'))
+    }
+    script = { entry, source }
+  }
+  return { payload, script }
+}
+
+async function submitCompose(): Promise<void> {
+  if (composeBusy.value) return
+  composeBusy.value = true
+  composeError.value = ''
+  try {
+    const { payload, script } = buildComposeContent()
+    if (compose.mode === 'draft') {
+      const name = compose.name.trim()
+      if (!name) throw new Error(t('orgSkills.saveNameRequired'))
+      const body = {
+        name,
+        description: compose.description.trim() || null,
+        payload,
+        script,
+      }
+      if (compose.draftId) {
+        await skillDraftsApi.update(compose.draftId, body)
+        message.success(t('orgSkills.drafts.updated'))
+      } else {
+        await skillDraftsApi.create(body)
+        message.success(t('orgSkills.drafts.created'))
+      }
+      composeVisible.value = false
+      await loadDrafts()
+      return
+    }
+    if (compose.skillId) {
+      await orgSkillsApi.propose({ skill_id: compose.skillId, payload, script })
+    } else {
+      const name = compose.name.trim()
+      if (!name) throw new Error(t('orgSkills.saveNameRequired'))
+      await orgSkillsApi.propose({
+        name,
+        description: compose.description.trim() || null,
+        payload,
+        script,
+      })
+    }
+    message.success(t('orgSkills.saveSuccess'))
+    composeVisible.value = false
+    await Promise.all([load(), refreshDetail()])
+  } catch (error) {
+    composeError.value = getErrorMessage(error) || t('orgSkills.saveFailed')
+  } finally {
+    composeBusy.value = false
+  }
+}
+
+async function submitDraft(draft: SkillDraft): Promise<void> {
+  if (draftBusy.value) return
+  draftBusy.value = `submit-${draft.id}`
+  try {
+    await skillDraftsApi.submit(draft.id)
+    message.success(t('orgSkills.drafts.submitted'))
+    await Promise.all([loadDrafts(), load()])
+  } catch (error) {
+    message.error(getErrorMessage(error) || t('orgSkills.actionFailed'))
+  } finally {
+    draftBusy.value = ''
+  }
+}
+
+function openClone(version: OrgSkillVersion): void {
+  cloneVersion.value = version
+  cloneSameSkill.value = true
+  cloneName.value = ''
+  cloneDescription.value = ''
+  cloneError.value = ''
+  cloneVisible.value = true
+}
+
+async function submitClone(): Promise<void> {
+  if (!selected.value || !cloneVersion.value || cloneBusy.value) return
+  if (!cloneSameSkill.value && !cloneName.value.trim()) {
+    cloneError.value = t('orgSkills.saveNameRequired')
+    return
+  }
+  cloneBusy.value = true
+  cloneError.value = ''
+  try {
+    const body = cloneSameSkill.value
+      ? { skill_id: selected.value.id }
+      : { name: cloneName.value.trim(), description: cloneDescription.value.trim() || null }
+    await orgSkillsApi.clone(selected.value.id, cloneVersion.value.version_no, body)
+    message.success(t('orgSkills.clone.success'))
+    cloneVisible.value = false
+    await Promise.all([load(), refreshDetail()])
+  } catch (error) {
+    cloneError.value = getErrorMessage(error) || t('orgSkills.actionFailed')
+  } finally {
+    cloneBusy.value = false
+  }
+}
+
+function openImport(): void {
+  importVisible.value = true
+  importError.value = ''
+  importJson.value = ''
+  importArchiveBase64.value = ''
+  importTargetOrg.value = null
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const chunk = 0x8000
+  for (let index = 0; index < bytes.length; index += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunk))
+  }
+  return btoa(binary)
+}
+
+async function onImportFile(event: Event): Promise<void> {
+  const file = (event.target as HTMLInputElement).files?.[0]
+  if (!file) return
+  importError.value = ''
+  try {
+    if (file.name.toLowerCase().endsWith('.zip')) {
+      const buffer = await file.arrayBuffer()
+      importArchiveBase64.value = bytesToBase64(new Uint8Array(buffer))
+      importJson.value = ''
+    } else {
+      importJson.value = await file.text()
+      importArchiveBase64.value = ''
+    }
+  } catch {
+    importError.value = t('orgSkills.import.readFailed')
+  }
+}
+
+async function submitImport(): Promise<void> {
+  if (importBusy.value) return
+  importBusy.value = true
+  importError.value = ''
+  try {
+    let body: OrgSkillImportPayload
+    if (importArchiveBase64.value) {
+      body = { archive_base64: importArchiveBase64.value }
+    } else {
+      if (!importJson.value.trim()) throw new Error(t('orgSkills.import.needBundle'))
+      let parsed: OrgSkillBundle
+      try {
+        parsed = JSON.parse(importJson.value) as OrgSkillBundle
+      } catch {
+        throw new Error(t('orgSkills.import.invalidJson'))
+      }
+      body = { bundle: parsed }
+    }
+    if (importTargetOrg.value) {
+      body.target_organization_id = importTargetOrg.value
+    }
+    const result = apiUnwrap<OrgSkillImportResult>(await orgSkillsApi.importBundle(body))
+    message.success(t('orgSkills.import.success', { name: result?.skill?.name ?? '' }))
+    importVisible.value = false
+    await Promise.all([load(), loadDrafts()])
+  } catch (error) {
+    importError.value = getErrorMessage(error) || t('orgSkills.import.failed')
+  } finally {
+    importBusy.value = false
+  }
+}
+
+function downloadBlob(blob: Blob, filename: string): void {
+  if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  anchor.click()
+  URL.revokeObjectURL(url)
+}
+
+async function exportBundle(version: OrgSkillVersion, format: 'json' | 'zip'): Promise<void> {
+  if (!selected.value) return
+  try {
+    if (format === 'zip') {
+      const response = (await orgSkillsApi.exportBundleZip(selected.value.id, version.version_no)) as {
+        data?: Blob
+      }
+      const payload = response?.data
+      if (!(payload instanceof Blob)) throw new Error(t('orgSkills.export.failed'))
+      downloadBlob(payload, 'skill-bundle.zip')
+    } else {
+      const bundle = apiUnwrap<OrgSkillBundle>(
+        await orgSkillsApi.exportBundle(selected.value.id, version.version_no),
+      )
+      downloadBlob(
+        new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' }),
+        'skill-bundle.json',
+      )
+    }
+    message.success(t('orgSkills.export.success'))
+  } catch (error) {
+    message.error(getErrorMessage(error) || t('orgSkills.export.failed'))
+  }
+}
+
+async function runScript(version: OrgSkillVersion): Promise<void> {
+  if (!selected.value || scriptRunning.value) return
+  scriptRunning.value = true
+  try {
+    const result = apiUnwrap<OrgSkillScriptRunResult>(
+      await orgSkillsApi.runScript(selected.value.id, version.version_no),
+    )
+    scriptResult.value = result ?? null
+    scriptOutputVisible.value = true
+  } catch (error) {
+    message.error(getErrorMessage(error) || t('orgSkills.script.failed'))
+  } finally {
+    scriptRunning.value = false
+  }
+}
+
 onMounted(() => {
   void load()
+  void loadDrafts()
 })
 </script>

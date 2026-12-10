@@ -13,10 +13,11 @@ import { resolve as resolvePath } from 'node:path'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
-import { NAlert, NButton, NCard, NModal, NPagination, NSelect, NSpin, NTag } from 'naive-ui'
+import { NAlert, NButton, NCard, NCheckbox, NInput, NInputNumber, NModal, NPagination, NSelect, NSpin, NTag } from 'naive-ui'
 
 import OrgSkillsView from '../skills.vue'
 import { orgSkillsApi } from '@/api/orgSkills'
+import { skillDraftsApi } from '@/api/skillDrafts'
 import zh from '@/locales/zh'
 
 const userState = vi.hoisted(() => ({ id: 2, admin: true }))
@@ -50,10 +51,25 @@ vi.mock('@/api/orgSkills', () => ({
     disable: vi.fn(),
     rollback: vi.fn(),
     archive: vi.fn(),
+    clone: vi.fn(),
+    exportBundle: vi.fn(),
+    exportBundleZip: vi.fn(),
+    importBundle: vi.fn(),
+    runScript: vi.fn(),
+  },
+}))
+vi.mock('@/api/skillDrafts', () => ({
+  skillDraftsApi: {
+    list: vi.fn(),
+    create: vi.fn(),
+    get: vi.fn(),
+    update: vi.fn(),
+    submit: vi.fn(),
   },
 }))
 
 const api = vi.mocked(orgSkillsApi, true)
+const draftsApi = vi.mocked(skillDraftsApi, true)
 const i18n = createI18n({ legacy: false, locale: 'zh', messages: { zh } })
 
 const SKILL = {
@@ -103,6 +119,8 @@ const V2 = {
   provenance: { source: 'manual' },
   review_note: '触发词收紧',
   created_at: '2026-11-21T00:00:00Z',
+  script_entry: 'main.py',
+  script_sha256: 'd'.repeat(64),
   payload: {
     schema_version: 1,
     trigger_phrases: ['季度财务总结', '分析现金流'],
@@ -136,7 +154,7 @@ function mountView() {
   return mount(OrgSkillsView, {
     global: {
       plugins: [i18n],
-      components: { NAlert, NButton, NCard, NModal, NPagination, NSelect, NSpin, NTag },
+      components: { NAlert, NButton, NCard, NCheckbox, NInput, NInputNumber, NModal, NPagination, NSelect, NSpin, NTag },
       stubs: { teleport: true },
     },
   })
@@ -170,6 +188,37 @@ beforeEach(() => {
   api.disable.mockResolvedValue({ data: { success: true, data: {} } } as never)
   api.rollback.mockResolvedValue({ data: { success: true, data: {} } } as never)
   api.archive.mockResolvedValue({ data: { success: true, data: {} } } as never)
+  api.getVersion.mockResolvedValue({ data: { success: true, data: V2 } } as never)
+  api.clone.mockResolvedValue({ data: { success: true, data: {} } } as never)
+  api.exportBundle.mockResolvedValue({ data: { success: true, data: {} } } as never)
+  api.importBundle.mockResolvedValue({
+    data: { success: true, data: { skill: SKILL, version: V3, created_new: true } },
+  } as never)
+  api.runScript.mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        skill_id: 'sk-1',
+        version_no: 2,
+        script_entry: 'main.py',
+        script_sha256: 'd'.repeat(64),
+        exit_code: 0,
+        output: 'sandbox output',
+        truncated: false,
+        duration_ms: 12,
+        network: 'none',
+        read_only_rootfs: true,
+        non_root: true,
+      },
+    },
+  } as never)
+  draftsApi.list.mockResolvedValue({
+    data: { success: true, data: { items: [], total: 0 } },
+  } as never)
+  draftsApi.create.mockResolvedValue({ data: { success: true, data: {} } } as never)
+  draftsApi.update.mockResolvedValue({ data: { success: true, data: {} } } as never)
+  draftsApi.get.mockResolvedValue({ data: { success: true, data: {} } } as never)
+  draftsApi.submit.mockResolvedValue({ data: { success: true, data: {} } } as never)
 })
 
 describe('OrgSkillsView', () => {
@@ -312,6 +361,92 @@ describe('OrgSkillsView', () => {
     const alert = wrapper.find('[data-testid="org-skill-load-error"]')
     expect(alert.exists()).toBe(true)
     expect(alert.text()).toContain('数据库暂时不可用')
+  })
+
+  it('批次六十：手工创作从空提交组织 pending（payload 结构化）', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.find('[data-testid="org-skill-new"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="org-skill-compose-name"] input').setValue('新技能')
+    await wrapper.find('[data-testid="org-skill-compose-triggers"] textarea').setValue('总结季度财务报告')
+    await wrapper.find('[data-testid="org-skill-compose-tools"] textarea').setValue('search_knowledge_base')
+    await wrapper.find('[data-testid="org-skill-compose-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(api.propose).toHaveBeenCalledWith({
+      name: '新技能',
+      description: null,
+      payload: {
+        schema_version: 1,
+        trigger_phrases: ['总结季度财务报告'],
+        tool_sequence: [{ tool_name: 'search_knowledge_base' }],
+      },
+      script: null,
+    })
+    expect(messageMocks.success).toHaveBeenCalled()
+  })
+
+  it('批次六十：个人草稿创建（作者私有，不调用组织 propose）', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.find('[data-testid="skill-draft-new"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="org-skill-compose-name"] input').setValue('我的草稿')
+    await wrapper.find('[data-testid="org-skill-compose-triggers"] textarea').setValue('整理会议纪要')
+    await wrapper.find('[data-testid="org-skill-compose-tools"] textarea').setValue('web_search')
+    await wrapper.find('[data-testid="org-skill-compose-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(draftsApi.create).toHaveBeenCalledWith({
+      name: '我的草稿',
+      description: null,
+      payload: {
+        schema_version: 1,
+        trigger_phrases: ['整理会议纪要'],
+        tool_sequence: [{ tool_name: 'web_search' }],
+      },
+      script: null,
+    })
+    expect(api.propose).not.toHaveBeenCalled()
+  })
+
+  it('批次六十：导入技能包只调用 importBundle（默认 pending）', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.find('[data-testid="org-skill-import-open"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="org-skill-import-json"] textarea').setValue('{"manifest":{}}')
+    await wrapper.find('[data-testid="org-skill-import-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(api.importBundle).toHaveBeenCalledWith({ bundle: { manifest: {} } })
+    expect(messageMocks.success).toHaveBeenCalled()
+  })
+
+  it('批次六十：克隆版本 / 导出 / 脚本试运行接线正确', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.find('[data-testid="org-skill-open-sk-1"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.find('[data-testid="org-skill-clone-1"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="org-skill-clone-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.clone).toHaveBeenCalledWith('sk-1', 1, { skill_id: 'sk-1' })
+
+    await wrapper.find('[data-testid="org-skill-export-json-2"]').trigger('click')
+    await flushPromises()
+    expect(api.exportBundle).toHaveBeenCalledWith('sk-1', 2)
+
+    await wrapper.find('[data-testid="org-skill-script-run-2"]').trigger('click')
+    await flushPromises()
+    expect(api.runScript).toHaveBeenCalledWith('sk-1', 2)
+    expect(wrapper.find('[data-testid="skill-script-output"]').text()).toContain('sandbox output')
   })
 
   it('页面不出现紫色系（check:no-purple 之外的本地兜底）', () => {

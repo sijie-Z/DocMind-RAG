@@ -2756,6 +2756,7 @@ export default {
       rollbackSuccess: 'Rolled back',
       archiveSuccess: 'Archived',
       hash: 'Content hash',
+      scriptTag: 'Script {entry}',
       createdAt: 'Created at',
       reviewNote: 'Review note',
       comparePrevious: 'Compare with previous',
@@ -2764,6 +2765,74 @@ export default {
       toolSequence: 'Tool sequence',
       diffNone: 'No changes',
       close: 'Close'
+    },
+    compose: {
+      create: 'New skill',
+      createDraftTitle: 'New personal draft',
+      editDraftTitle: 'Edit personal draft',
+      draftHint: 'Personal drafts are visible only to you; submitting sends them to organization review and they do not take effect until approved.',
+      newVersionTitle: 'Create a new version of “{name}”',
+      newVersion: 'Edit as new version',
+      triggers: 'Trigger phrases (one per line, 1–8)',
+      triggersPlaceholder: 'e.g. Summarize the quarterly financial report',
+      tools: 'Tool sequence (one tool name per line, 1–8)',
+      toolsPlaceholder: 'e.g. search_knowledge_base',
+      triggersInvalid: 'Trigger phrases must be 1–8',
+      toolsInvalid: 'Tool steps must be 1–8',
+      scriptEnabled: 'Include script (organization must enable skill scripts)',
+      scriptPlaceholder: 'Python script (executed only in the Docker sandbox)',
+      scriptHint: 'Scripts never run automatically; an admin must explicitly test-run them in the sandbox. Failures are closed.',
+      scriptInvalid: 'Script entry and source are required',
+      saveDraft: 'Save draft',
+      submit: 'Submit for review'
+    },
+    drafts: {
+      title: 'My drafts',
+      subtitle: 'Private to the author; submitted drafts enter organization review and do not take effect until approved.',
+      empty: 'No personal drafts',
+      status: { draft: 'Draft', submitted: 'Submitted' },
+      notEffective: 'Personal drafts are never used at runtime; they take effect only after review and enablement.',
+      edit: 'Edit',
+      submit: 'Submit for review',
+      created: 'Draft saved',
+      updated: 'Draft updated',
+      submitted: 'Submitted for organization review',
+      saved: 'Draft saved'
+    },
+    clone: {
+      title: 'Clone skill version',
+      action: 'Clone',
+      sameSkill: 'Append to the current skill',
+      newName: 'New skill name',
+      hint: 'Cloning copies structured content only; the new version still needs another reviewer and is never auto-enabled.',
+      success: 'Pending version created'
+    },
+    import: {
+      title: 'Import skill bundle',
+      hint: 'JSON or zip; imports only create pending versions and never auto-enable. Cross-organization imports require an explicit target organization and admin rights.',
+      jsonPlaceholder: 'Paste a bundle JSON (or choose a file)',
+      targetOrg: 'Target organization ID (optional)',
+      targetOrgPlaceholder: 'Empty = current organization',
+      submit: 'Import',
+      success: 'Imported (pending): {name}',
+      failed: 'Import failed',
+      needBundle: 'Choose a file or paste a bundle JSON',
+      invalidJson: 'Bundle is not valid JSON',
+      readFailed: 'Failed to read the file'
+    },
+    export: {
+      json: 'Export JSON',
+      zip: 'Export ZIP',
+      success: 'Exported',
+      failed: 'Export failed'
+    },
+    script: {
+      run: 'Test run',
+      title: 'Script test output',
+      meta: 'Script {entry} · {duration}ms · {truncated}',
+      truncated: 'output truncated',
+      complete: 'output complete',
+      failed: 'Script execution failed'
     },
     saveFromRun: 'Save as skill',
     saveTitle: 'Save as organization skill',
@@ -2788,12 +2857,14 @@ export default {
       retrievalTopK: 'Retrieval top_k',
       allowPrivacyMode: 'Allow privacy mode',
       monthlyTokenQuota: 'Monthly token quota',
-      toolWhitelist: 'Tool whitelist'
+      toolWhitelist: 'Tool whitelist',
+      skillScriptsEnabled: 'Skill scripts'
     },
     providerPlaceholder: 'Empty = platform default',
     modelPlaceholder: 'Empty = platform default',
     allowPrivacyModeHint: 'When off, members’ privacy switch is disabled (organization policy)',
     toolWhitelistHint: 'Empty = unrestricted; tools outside the list are neither injected nor executed; use canonical tool names (e.g. search_knowledge_base)',
+    skillScriptsHint: 'Skill scripts are off by default. When enabled, skills may carry scripts; scripts run only in the Docker sandbox (network=none, read-only rootfs, non-root, resource and output caps) and fail closed.',
     runtimeHint: 'Monthly token quota and tool whitelist are enforced by this service; the provider reference remains a stored value; the default model applies to RAG chat generation.',
     quotaExceededHint: 'Monthly usage has reached the quota. Chat, Agent, workflow and evaluation requests from members are rejected until reset (platform superusers are exempt).',
     unlimited: 'Unlimited',
@@ -2811,7 +2882,8 @@ export default {
       retrievalTopK: 'Retrieval top_k',
       allowPrivacyMode: 'Privacy mode',
       monthlyTokenQuota: 'Monthly token quota',
-      toolWhitelist: 'Tool whitelist'
+      toolWhitelist: 'Tool whitelist',
+      skillScriptsEnabled: 'Skill script switch'
     },
     sourceOrganization: 'Organization',
     sourceDefault: 'Platform default',
