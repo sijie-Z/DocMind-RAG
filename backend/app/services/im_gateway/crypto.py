@@ -286,10 +286,10 @@ def dingtalk_event_encrypt(encoding_aes_key: str, message: str, owner_key: str =
 
 def dingtalk_event_signature(token: str, timestamp: str, nonce: str, encrypted: str) -> str:
     """官方事件订阅签名：sha1(sorted([token,timestamp,nonce,encrypt]).join(''))。"""
-    # codeql[py/weak-sensitive-data-hashing] 钉钉官方事件订阅签名协议固定使用
-    # SHA-1（token/timestamp/nonce/encrypt 排序拼接），只做报文完整性校验，
-    # 不是密码学安全用途；usedforsecurity=False 同时满足 Bandit B324。
-    return hashlib.sha1(
+    # 钉钉官方事件订阅签名协议固定使用 SHA-1（token/timestamp/nonce/encrypt
+    # 排序拼接），只做报文完整性校验，不是密码学安全用途；usedforsecurity=False
+    # 同时满足 Bandit B324。
+    return hashlib.sha1(  # codeql[py/weak-sensitive-data-hashing] 协议固定 SHA-1，仅报文完整性
         "".join(sorted([token, timestamp, nonce, encrypted])).encode("utf-8"),
         usedforsecurity=False,
     ).hexdigest()

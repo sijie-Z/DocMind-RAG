@@ -82,11 +82,30 @@ def test_parsed_from_stored_event_rejects_unknown_shape():
         parsed_from_stored_event({"_im_event_version": 1})
 
 
-def test_slack_mention_stripping_is_linear_for_unclosed_prefixes():
+def _best_slack_text_seconds(text: str, *, repeats: int = 3) -> float:
+    best = float("inf")
+    for _ in range(repeats):
+        started = time.perf_counter()
+        _slack_text({"text": text})
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
+def test_slack_mention_stripping_is_linear_and_bounded():
+    """恢复旧正则 `<@[^>]+>`（二次复杂度）必须 RED。
+
+    小规模 N=25k 的绝对上限即足以杀死旧正则（实测 ~0.9s）；同时用 N vs 4N
+    的缩放（线性 ~4x，二次 ~16x）钉住线性行为，避免只靠宽松绝对阈值。
+    """
     assert _slack_text({"text": "<@U1> hello <@U2>"}) == "hello"
-    adversarial = "<@" * 20000 + "payload"
-    started = time.monotonic()
-    result = _slack_text({"text": adversarial})
-    elapsed = time.monotonic() - started
-    assert elapsed < 2.0, f"mention stripping not linear: {elapsed:.3f}s"
-    assert result
+    small = "<@" * 25_000 + "payload"
+    large = "<@" * 100_000 + "payload"
+    t_small = _best_slack_text_seconds(small)
+    t_large = _best_slack_text_seconds(large)
+    assert t_small < 0.25, f"25k unclosed mentions too slow: {t_small:.3f}s"
+    assert t_large < 1.0, f"100k unclosed mentions too slow: {t_large:.3f}s"
+    # 线性扫描的 4x 输入应远低于 10x；floor 吸收计时粒度噪声。
+    assert t_large <= max(t_small * 10, 0.02), (
+        f"mention stripping not linear: {t_small:.6f}s -> {t_large:.6f}s"
+    )
+    assert _slack_text({"text": large})
