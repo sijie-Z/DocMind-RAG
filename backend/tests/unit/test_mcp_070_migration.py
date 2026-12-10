@@ -22,6 +22,7 @@ NEW_REV = "070_mcp_lifecycle"
 CONFIGS = "mcp_server_configs"
 ENABLEMENTS = "mcp_org_enablements"
 AUDIT = "mcp_outbound_audit"
+META = "mcp_config_meta"
 
 CONFIG_COLUMNS = {
     "id",
@@ -65,6 +66,7 @@ AUDIT_COLUMNS = {
     "error_code",
     "created_at",
 }
+META_COLUMNS = {"key", "value", "updated_at"}
 
 
 def _cfg() -> Config:
@@ -190,6 +192,7 @@ def test_migration_070_single_head_and_round_trip(tmp_path, monkeypatch):
     assert CONFIGS not in _tables(db_path)
     assert ENABLEMENTS not in _tables(db_path)
     assert AUDIT not in _tables(db_path)
+    assert META not in _tables(db_path)
 
     _seed_org_user(db_path)
     command.upgrade(cfg, NEW_REV)
@@ -199,6 +202,8 @@ def test_migration_070_single_head_and_round_trip(tmp_path, monkeypatch):
     assert _column_names(db_path, CONFIGS) == CONFIG_COLUMNS
     assert _column_names(db_path, ENABLEMENTS) == ENABLEMENT_COLUMNS
     assert _column_names(db_path, AUDIT) == AUDIT_COLUMNS
+    assert META in tables and _column_names(db_path, META) == META_COLUMNS
+    assert _column_info(db_path, META, "key")[5] == 1
 
     # scope_key 是生成列（PRAGMA table_info 的 hidden 字段非 0）。
     assert _column_info(db_path, CONFIGS, "scope_key")[6] in (2, 3)
@@ -276,6 +281,7 @@ def test_migration_070_single_head_and_round_trip(tmp_path, monkeypatch):
     command.downgrade(cfg, PREV_REV)
     tables = _tables(db_path)
     assert CONFIGS not in tables and ENABLEMENTS not in tables and AUDIT not in tables
+    assert META not in tables
     # 其它表与存量数据原样保留。
     assert _scalar(db_path, "SELECT COUNT(*) FROM organizations") == 1
     assert _scalar(db_path, "SELECT COUNT(*) FROM users") == 2

@@ -124,3 +124,25 @@ class TestErrorToToolResult:
     def test_unknown_exception_not_faked(self):
         r = error_to_tool_result(RuntimeError("???"), "srv", "t")
         assert not r.success and r.error.code == "unknown"
+
+
+class TestStructuredBounds:
+    def test_large_structured_content_is_bounded(self, monkeypatch):
+        """N3：远端 structuredContent 超限时返回截断标记，不整块注入。"""
+        from app.core.config import settings
+
+        monkeypatch.setattr(settings, "MCP_MAX_RESULT_CHARS", 50)
+        data = content_to_data(
+            MCPCallResult(
+                is_error=False,
+                content=[],
+                structured={"big": "x" * 500},
+            )
+        )
+        assert isinstance(data, dict) and data.get("truncated") is True
+        assert len(data.get("preview", "")) <= 50
+        assert data.get("chars", 0) > 50
+
+    def test_small_structured_content_preserved(self):
+        value = {"ok": True, "n": 1}
+        assert content_to_data(MCPCallResult(is_error=False, content=[], structured=value)) == value

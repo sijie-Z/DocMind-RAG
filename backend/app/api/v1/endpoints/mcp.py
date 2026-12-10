@@ -47,6 +47,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import (
     coerce_org_id,
+    get_bound_api_key_org_id,
     get_current_user,
     get_user_org_id,
     is_org_admin,
@@ -122,6 +123,11 @@ class EnablementUpdate(BaseModel):
 
 
 async def _caller_org_ids(db: AsyncSession, user: User) -> set[int]:
+    # F3：组织绑定的 API Key 只允许其绑定组织（与 outbound_webhooks 同口径）；
+    # 即使账号本身是平台管理员/多组织管理员，也不能借绑定 key 越界。
+    bound = get_bound_api_key_org_id(user)
+    if bound is not None:
+        return {int(bound)}
     orgs: set[int] = set()
     primary = coerce_org_id(get_user_org_id(user))
     if primary:
@@ -133,10 +139,31 @@ async def _caller_org_ids(db: AsyncSession, user: User) -> set[int]:
     return orgs
 
 
+def _bound_org_id(user: User) -> int | None:
+    return get_bound_api_key_org_id(user)
+
+
+def _platform_scope(user: User) -> bool:
+    """平台全局视图：必须是平台管理员且未使用组织绑定 API Key。"""
+    return is_platform_admin(user) and _bound_org_id(user) is None
+
+
+def _effective_org_id(user: User) -> int | None:
+    return _bound_org_id(user) or coerce_org_id(get_user_org_id(user))
+
+
 async def _resolve_target_org(
     db: AsyncSession, current_user: User, requested: int | None
 ) -> int | None:
     """解析写入作用域：None = 平台全局；否则必须是有权限的组织。"""
+    bound = _bound_org_id(current_user)
+    if bound is not None:
+        target = coerce_org_id(requested) if requested is not None else bound
+        if target != bound:
+            raise NotFoundError("组织不存在")
+        await require_org_admin(db, current_user, bound)
+        return bound
+
     if is_platform_admin(current_user):
         if requested is None:
             return None
@@ -166,6 +193,12 @@ async def _load_row(db: AsyncSession, server_id: int) -> MCPServerRow:
 
 
 async def _manage_flag(db: AsyncSession, user: User, row: MCPServerRow) -> bool:
+    bound = _bound_org_id(user)
+    if bound is not None:
+        # 绑定 key：全局行与其它组织行一律不可管理（跨组织按不存在处理）。
+        if row.organization_id is None or int(row.organization_id) != bound:
+            return False
+        return await is_org_admin(db, user, bound)
     if is_platform_admin(user):
         return True
     if row.organization_id is None:
@@ -177,6 +210,12 @@ async def _manage_flag(db: AsyncSession, user: User, row: MCPServerRow) -> bool:
 
 
 async def _require_manage(db: AsyncSession, user: User, row: MCPServerRow) -> None:
+    bound = _bound_org_id(user)
+    if bound is not None:
+        if row.organization_id is None or int(row.organization_id) != bound:
+            raise NotFoundError("MCP server 不存在")
+        await require_org_admin(db, user, bound)
+        return
     if is_platform_admin(user):
         return
     if row.organization_id is None:
@@ -188,6 +227,11 @@ async def _require_manage(db: AsyncSession, user: User, row: MCPServerRow) -> No
 
 
 async def _require_visible(db: AsyncSession, user: User, row: MCPServerRow) -> None:
+    bound = _bound_org_id(user)
+    if bound is not None:
+        if row.organization_id is not None and int(row.organization_id) != bound:
+            raise NotFoundError("MCP server 不存在")
+        return
     if is_platform_admin(user):
         return
     if row.organization_id is None:
@@ -199,7 +243,8 @@ async def _require_visible(db: AsyncSession, user: User, row: MCPServerRow) -> N
 
 async def _enablement_for(db: AsyncSession, row: MCPServerRow, current_user: User) -> Any:
     """调用者组织对 row 的 enablement（全局 server）或组织自身策略（组织 server）。"""
-    if is_platform_admin(current_user):
+    bound = _bound_org_id(current_user)
+    if bound is None and is_platform_admin(current_user):
         return None
     if row.organization_id is not None:
         org_id = int(row.organization_id)
@@ -207,7 +252,7 @@ async def _enablement_for(db: AsyncSession, row: MCPServerRow, current_user: Use
         if org_id not in caller_orgs:
             return None
     else:
-        org_id = coerce_org_id(get_user_org_id(current_user))
+        org_id = bound or _effective_org_id(current_user)
         if org_id is None:
             return None
     return await mcp_store.get_enablement(db, org_id, int(row.id))
@@ -321,8 +366,8 @@ def _server_item(
             "cwd": row.cwd,
             "timeout": row.timeout,
             "rate_limit": row.rate_limit,
-            "verify_tls": bool(row.verify_tls),
-            "allow_private_network": bool(row.allow_private_network),
+            "verify_tls": bool(cfg.verify_tls),
+            "allow_private_network": bool(cfg.allow_private_network),
             "created_by": row.created_by,
             "created_at": row.created_at,
             "updated_at": row.updated_at,
@@ -347,10 +392,19 @@ async def list_mcp_servers(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """可见 server 列表：平台管理员全量；其余用户 = 全局 + 本组织。"""
-    platform = is_platform_admin(current_user)
+    """可见 server 列表：平台管理员全量；其余用户 = 全局 + 本组织。
+
+    F4：管理员（本组织/平台/组织策略持有者）也能看到 disabled 行，否则停用
+    后无法再启用/删除；普通成员仍只看有效启用的可用工具面。
+    """
+    platform = _platform_scope(current_user)
     caller_orgs = await _caller_org_ids(db, current_user)
-    primary_org = coerce_org_id(get_user_org_id(current_user))
+    primary_org = _effective_org_id(current_user)
+    caller_is_org_admin = False
+    for org_id in sorted(caller_orgs):
+        if await is_org_admin(db, current_user, org_id):
+            caller_is_org_admin = True
+            break
     rows = await mcp_store.list_rows(
         db,
         organization_ids=caller_orgs if not platform else None,
@@ -365,7 +419,8 @@ async def list_mcp_servers(
         enablement = await _enablement_for(db, row, current_user)
         manage = await _manage_flag(db, current_user, row)
         effective = _effective_enabled(row, enablement)
-        if not platform and not effective:
+        can_org_policy = not platform and row.organization_id is None and caller_is_org_admin
+        if not platform and not effective and not manage and not can_org_policy:
             continue
         items.append(
             _server_item(
@@ -377,30 +432,26 @@ async def list_mcp_servers(
             )
         )
         if not manage:
-            # 普通成员的“read-only 可用工具”面：不含管理/错误细节。
-            items[-1] = {
-                key: items[-1][key]
-                for key in (
-                    "id",
-                    "name",
-                    "organization_id",
-                    "scope",
-                    "transport",
-                    "description",
-                    "enabled",
-                    "state",
-                    "tools",
-                    "tool_names",
-                    "can_manage",
-                )
-            }
+            # 普通成员的“read-only 可用工具”面：不含管理/错误细节；
+            # 组织策略持有者仍需要 platform/org 策略字段来重新启用。
+            keys = [
+                "id",
+                "name",
+                "organization_id",
+                "scope",
+                "transport",
+                "description",
+                "enabled",
+                "state",
+                "tools",
+                "tool_names",
+                "can_manage",
+            ]
+            if can_org_policy:
+                keys.extend(["platform_enabled", "org_enabled", "org_tool_allowlist"])
+            items[-1] = {key: items[-1][key] for key in keys}
     status = mcp_manager.get_status()
-    can_create = platform
-    if not platform:
-        for org_id in sorted(caller_orgs):
-            if await is_org_admin(db, current_user, org_id):
-                can_create = True
-                break
+    can_create = platform or caller_is_org_admin
     return {
         "success": True,
         "data": {
@@ -446,11 +497,17 @@ async def _validate_payload(
     payload: MCPServerCreate | MCPServerUpdate,
     *,
     platform_admin: bool,
+    scope_is_global: bool,
     existing: MCPServerRow | None = None,
 ) -> dict[str, Any]:
     """字段级安全校验（不触网、不写库）；返回规范化 updates。"""
     try:
-        return _validate_payload_inner(payload, platform_admin=platform_admin, existing=existing)
+        return _validate_payload_inner(
+            payload,
+            platform_admin=platform_admin,
+            scope_is_global=scope_is_global,
+            existing=existing,
+        )
     except (MCPSecurityError, MCPStoreError) as exc:
         _raise_mapped(exc)
         raise
@@ -460,6 +517,7 @@ def _validate_payload_inner(
     payload: MCPServerCreate | MCPServerUpdate,
     *,
     platform_admin: bool,
+    scope_is_global: bool,
     existing: MCPServerRow | None = None,
 ) -> dict[str, Any]:
     if getattr(payload, "ca_cert", None):
@@ -502,21 +560,34 @@ def _validate_payload_inner(
         bool(getattr(existing, "allow_private_network", False)) if existing is not None else False
     )
     allow_private = updates.get("allow_private_network", existing_allow_private)
-    if "allow_private_network" in fields and payload.allow_private_network is not None:
-        allow_private = bool(payload.allow_private_network)
-        if allow_private and not platform_admin:
-            raise AuthorizationError("SSRF 私网豁免仅平台管理员可设置")
-        updates["allow_private_network"] = allow_private
-
-    if "verify_tls" in fields and payload.verify_tls is not None:
-        updates["verify_tls"] = bool(payload.verify_tls)
-        if not payload.verify_tls and (
-            not platform_admin or not bool(getattr(settings, "MCP_ALLOW_INSECURE_TLS", False))
-        ):
+    if not scope_is_global:
+        # F1：SSRF 私网豁免与关闭 TLS 校验只允许出现在平台全局 server 上。
+        # 组织私有行即使由平台管理员创建，也不得携带（组织管理员会继承该行）。
+        if "allow_private_network" in fields and payload.allow_private_network:
+            raise AuthorizationError("SSRF 私网豁免仅平台全局服务器可设置")
+        if "verify_tls" in fields and payload.verify_tls is False:
             raise UnprocessableEntityError(
-                "关闭 TLS 校验需要平台管理员且 MCP_ALLOW_INSECURE_TLS=true",
-                detail="insecure_tls",
+                "组织私有 server 必须校验 TLS", detail="org_insecure_tls"
             )
+        allow_private = False
+        updates["allow_private_network"] = False
+        updates["verify_tls"] = True
+    else:
+        if "allow_private_network" in fields and payload.allow_private_network is not None:
+            allow_private = bool(payload.allow_private_network)
+            if allow_private and not platform_admin:
+                raise AuthorizationError("SSRF 私网豁免仅平台管理员可设置")
+            updates["allow_private_network"] = allow_private
+
+        if "verify_tls" in fields and payload.verify_tls is not None:
+            updates["verify_tls"] = bool(payload.verify_tls)
+            if not payload.verify_tls and (
+                not platform_admin or not bool(getattr(settings, "MCP_ALLOW_INSECURE_TLS", False))
+            ):
+                raise UnprocessableEntityError(
+                    "关闭 TLS 校验需要平台管理员且 MCP_ALLOW_INSECURE_TLS=true",
+                    detail="insecure_tls",
+                )
 
     transport = updates.get("transport", getattr(existing, "transport", None) or "http")
     url = updates.get("url", getattr(existing, "url", None))
@@ -542,9 +613,11 @@ async def create_mcp_server(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    platform = is_platform_admin(current_user)
+    platform = _platform_scope(current_user)
     org_id = await _resolve_target_org(db, current_user, payload.organization_id)
-    updates = await _validate_payload(payload, platform_admin=platform)
+    updates = await _validate_payload(
+        payload, platform_admin=platform, scope_is_global=org_id is None
+    )
     allowlist = updates.get("tool_allowlist")
     if org_id is None and allowlist is not None:
         raise UnprocessableEntityError(
@@ -631,8 +704,13 @@ async def update_mcp_server(
 ):
     row = await _load_row(db, server_id)
     await _require_manage(db, current_user, row)
-    platform = is_platform_admin(current_user)
-    updates = await _validate_payload(payload, platform_admin=platform, existing=row)
+    platform = _platform_scope(current_user)
+    updates = await _validate_payload(
+        payload,
+        platform_admin=platform,
+        scope_is_global=row.organization_id is None,
+        existing=row,
+    )
     if row.organization_id is None and "tool_allowlist" in payload.model_fields_set:
         raise UnprocessableEntityError(
             "全局 server 的 allowlist 按组织设置，请使用 enablement 接口",
@@ -763,7 +841,7 @@ async def update_mcp_enablement(
     current_user: User = Depends(get_current_user),
 ):
     row = await _load_row(db, server_id)
-    platform = is_platform_admin(current_user)
+    platform = _platform_scope(current_user)
 
     if row.organization_id is not None:
         # 组织私有 server：只维护 allowlist；启停走 PATCH /servers/{id}。
@@ -811,7 +889,7 @@ async def update_mcp_enablement(
             raise NotFoundError("组织不存在")
     else:
         caller_orgs = await _caller_org_ids(db, current_user)
-        org_id = coerce_org_id(get_user_org_id(current_user))
+        org_id = _effective_org_id(current_user)
         if org_id is None or org_id not in caller_orgs:
             raise NotFoundError("组织不存在")
         if payload.organization_id is not None and coerce_org_id(payload.organization_id) != org_id:
@@ -865,12 +943,12 @@ async def list_mcp_audit(
 ):
     row = await _load_row(db, server_id)
     await _require_visible(db, current_user, row)
-    platform = is_platform_admin(current_user)
+    platform = _platform_scope(current_user)
     if platform:
         org_filter = coerce_org_id(organization_id) if organization_id is not None else None
     else:
         caller_orgs = await _caller_org_ids(db, current_user)
-        org_filter = coerce_org_id(get_user_org_id(current_user))
+        org_filter = _effective_org_id(current_user)
         if org_filter is None or org_filter not in caller_orgs:
             raise NotFoundError("组织不存在")
         if organization_id is not None and coerce_org_id(organization_id) != org_filter:

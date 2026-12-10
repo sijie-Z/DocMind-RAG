@@ -321,6 +321,23 @@ def test_stdio_shell_metacharacters_in_args_rejected(monkeypatch):
         assert excinfo.value.code == "invalid_args", bad
 
 
+def test_stdio_metachar_command_rejected_even_when_allowlisted(monkeypatch):
+    """命令级元字符检查必须独立于 allowlist：allowlist 含该命令也不能放行。
+
+    变异杀伤力：只删 ``_SHELL_META_RE.search(cmd)`` 时，命令会通过 allowlist
+    校验（测试把同一字符串登记进 allowlist），函数静默通过 → 本测试 RED。
+    """
+    from app.core.config import settings
+
+    for bad in ("npx;rm", "npx|cat", "npx`id`", "npx$(id)", "npx>out", "npx&&x"):
+        monkeypatch.setattr(settings, "MCP_STDIO_COMMAND_ALLOWLIST", [bad.lower()])
+        with pytest.raises(security.MCPValidationError) as excinfo:
+            security.validate_stdio_config(
+                command=bad, args=[], env={}, cwd=None, platform_admin=True
+            )
+        assert excinfo.value.code == "invalid_command", bad
+
+
 # ── 密钥 ─────────────────────────────────────────────────────────────
 
 
@@ -374,10 +391,18 @@ def test_sanitize_text_removes_secrets_and_urls(fernet_key):
     raw = (
         "connect https://user:pass@example.com/mcp?token=leaked failed; "
         "Authorization=Bearer abcdef123; api_key=xyz; "
+        "Proxy-Authorization: Basic dXNlcjpwYXNz; "
         "cipher gAAAAAabcdefghijklmnop"
     )
     clean = security.sanitize_text(raw)
-    for leaked in ("leaked", "abcdef123", "xyz", "gAAAAAabcdefghijklmnop", "user:pass"):
+    for leaked in (
+        "leaked",
+        "abcdef123",
+        "xyz",
+        "dXNlcjpwYXNz",
+        "gAAAAAabcdefghijklmnop",
+        "user:pass",
+    ):
         assert leaked not in clean
     assert "[url]" in clean
 

@@ -32,7 +32,7 @@ from app.agent.mcp.security import (
     validate_stdio_config,
 )
 from app.core.database import AsyncSessionLocal
-from app.models.mcp import MCPOrgEnablement, MCPOutboundAudit
+from app.models.mcp import MCPConfigMeta, MCPOrgEnablement, MCPOutboundAudit
 from app.models.mcp import MCPServerConfig as MCPServerRow
 
 logger = logging.getLogger(__name__)
@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 MAX_AUDIT_LIMIT = 100
 DEFAULT_AUDIT_LIMIT = 20
 MAX_TOOL_ALLOWLIST = 200
+LEGACY_IMPORT_MARKER = "legacy_json_import_v1"
 
 AuditSessionFactory = Callable[[], AsyncSession]
 
@@ -244,8 +245,9 @@ async def create_server(
         env_encrypted=encrypt_env(env),
         description=description or "",
         enabled=bool(enabled),
-        allow_private_network=bool(allow_private_network),
-        verify_tls=bool(verify_tls),
+        # F1：组织私有行强制关闭私网豁免与关闭 TLS（不信任调用方字段）。
+        allow_private_network=bool(allow_private_network) and organization_id is None,
+        verify_tls=True if organization_id is not None else bool(verify_tls),
         timeout=int(timeout),
         rate_limit=int(rate_limit),
         created_by=created_by,
@@ -290,6 +292,10 @@ async def update_server(
     ):
         if field in updates and updates[field] is not None:
             setattr(row, field, updates[field])
+    if row.organization_id is not None:
+        # F1：组织私有行在任何写入路径上都不允许携带平台级豁免。
+        row.allow_private_network = False
+        row.verify_tls = True
     _validate_transport_fields(
         transport=row.transport,
         url=row.url,
@@ -455,14 +461,34 @@ async def list_audit(
 # ── 旧 JSON 一次性导入 ───────────────────────────────────────────────
 
 
+async def _legacy_import_done(db: AsyncSession) -> bool:
+    return await db.get(MCPConfigMeta, LEGACY_IMPORT_MARKER) is not None
+
+
+async def _mark_legacy_import_done(db: AsyncSession, value: str) -> None:
+    row = await db.get(MCPConfigMeta, LEGACY_IMPORT_MARKER)
+    if row is None:
+        db.add(MCPConfigMeta(key=LEGACY_IMPORT_MARKER, value=value[:500]))
+    else:
+        row.value = value[:500]
+    await db.commit()
+
+
 async def import_legacy_json(db: AsyncSession, *, path: str | None = None) -> int:
     """仅当 DB 没有任何 server 行时，把 ``mcp_servers.json`` 导入为全局配置。
+
+    一次性标记（``mcp_config_meta.legacy_json_import_v1``）：尝试过一次后，
+    即使管理员后来删光所有 server 行，也不会在下次启动重新导入旧 JSON。
 
     旧文件不删除；DB 一旦有记录，它就不是真源（双读优先级 = DB 唯一）。
     缺少加密密钥时，带 headers/env 的条目跳过密钥字段并 warning（绝不落明文）。
     """
+    if await _legacy_import_done(db):
+        return 0
+
     existing = (await db.execute(select(func.count()).select_from(MCPServerRow))).scalar_one()
     if int(existing or 0) > 0:
+        await _mark_legacy_import_done(db, f"skipped-existing={int(existing)}")
         return 0
 
     configs = load_servers_config(path)
@@ -497,11 +523,14 @@ async def import_legacy_json(db: AsyncSession, *, path: str | None = None) -> in
         )
         db.add(row)
         imported += 1
+    db.add(MCPConfigMeta(key=LEGACY_IMPORT_MARKER, value=f"imported={imported}"[:500]))
     try:
         await db.commit()
     except IntegrityError:
         await db.rollback()
         logger.warning("MCP 旧 JSON 导入发生唯一冲突，已整体回滚（DB 真源不变）")
+        # 仍写入一次性标记，避免每次启动重复尝试同一份历史文件。
+        await _mark_legacy_import_done(db, "conflict")
         return 0
     if imported:
         logger.info("MCP 旧 mcp_servers.json 已一次性导入 %d 条平台全局配置", imported)

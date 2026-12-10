@@ -30,6 +30,7 @@ from app.core.database import Base, get_db
 from app.core.security import get_current_user
 from app.main import app
 from app.models.mcp import MCPOutboundAudit
+from app.models.mcp import MCPServerConfig as MCPServerRow
 from app.models.organization import Organization
 from app.models.rbac import ORG_ADMIN_ROLE_NAME, Role, user_organization_role_association
 from app.models.user import User
@@ -411,3 +412,120 @@ async def test_stdio_platform_admin_and_allowlist(mcp_api):
     res = await _create(mcp_api, **stdio_body)
     assert res.status_code == 201, res.text
     assert res.json()["data"]["transport"] == "stdio"
+
+
+def _bound_user(user: SimpleNamespace, org_id: int) -> SimpleNamespace:
+    clone = SimpleNamespace(**user.__dict__)
+    clone.api_key_id = "key-probe"
+    clone.token_organization_id = org_id
+    return clone
+
+
+@pytest.mark.asyncio
+async def test_org_rows_reject_platform_exemptions(mcp_api):
+    """F1：私网豁免/关闭 TLS 只能出现在平台全局行，组织行强制收敛。"""
+    mcp_api.state.user = mcp_api.users[1]
+    res = await _create(mcp_api, name="bad-exempt", organization_id=1, allow_private_network=True)
+    assert res.status_code == 403
+
+    mcp_api.monkeypatch.setattr(settings, "MCP_ALLOW_INSECURE_TLS", True)
+    res = await _create(mcp_api, name="bad-tls", organization_id=1, verify_tls=False)
+    assert res.status_code == 422
+    assert res.json()["detail"] == "org_insecure_tls"
+
+    # 历史脏数据（直接写 DB）在读取/运行时也必须被收敛。
+    created = await _create(mcp_api, name="org-clean", organization_id=1)
+    server_id = created.json()["data"]["id"]
+    async with mcp_api.factory() as session:
+        row = await session.get(MCPServerRow, server_id)
+        row.allow_private_network = True
+        row.verify_tls = False
+        await session.commit()
+    got = await mcp_api.client.get(f"{BASE}/{server_id}")
+    data = got.json()["data"]
+    assert data["allow_private_network"] is False
+    assert data["verify_tls"] is True
+
+    # 平台全局行仍允许显式豁免（仅限平台管理员）。
+    global_ok = await _create(mcp_api, name="global-exempt", allow_private_network=True)
+    assert global_ok.status_code == 201, global_ok.text
+    assert global_ok.json()["data"]["allow_private_network"] is True
+
+
+@pytest.mark.asyncio
+async def test_bound_api_key_org_scope(mcp_api):
+    """F3：组织绑定 API Key 在 MCP 端点不得跨组织（含平台管理员账号）。"""
+    org1_admin = mcp_api.users[2]
+    org2_admin = mcp_api.users[4]
+    server1 = (await _create(mcp_api, user=org1_admin, name="bound-a", organization_id=1)).json()[
+        "data"
+    ]["id"]
+    server2 = (await _create(mcp_api, user=org2_admin, name="bound-b", organization_id=2)).json()[
+        "data"
+    ]["id"]
+
+    mcp_api.state.user = _bound_user(org1_admin, 1)
+    listed = await mcp_api.client.get(BASE)
+    body = listed.json()["data"]
+    ids = {item["id"] for item in body["servers"]}
+    assert body["scope"] == "org" and body["organization_id"] == 1
+    assert server1 in ids and server2 not in ids
+    assert (await mcp_api.client.get(f"{BASE}/{server2}")).status_code == 404
+    cross = await _create(mcp_api, name="cross", organization_id=2)
+    assert cross.status_code == 404
+    own = await _create(mcp_api, name="own", organization_id=1)
+    assert own.status_code == 201, own.text
+
+    # 平台管理员账号 + 绑定 key 同样只得到绑定组织视图。
+    mcp_api.state.user = _bound_user(mcp_api.users[1], 1)
+    assert (await mcp_api.client.get(f"{BASE}/{server2}")).status_code == 404
+    platform_bound = await mcp_api.client.get(BASE)
+    assert platform_bound.json()["data"]["scope"] == "org"
+    assert server2 not in {item["id"] for item in platform_bound.json()["data"]["servers"]}
+
+
+@pytest.mark.asyncio
+async def test_disabled_rows_visible_to_admins_for_reenable(mcp_api):
+    """F4：停用后的行对管理员仍可见，可重新启用/删除；普通成员不可见。"""
+    org1_admin = mcp_api.users[2]
+    disabled = await _create(
+        mcp_api, user=org1_admin, name="disabled-org", organization_id=1, enabled=False
+    )
+    assert disabled.status_code == 201
+    disabled_id = disabled.json()["data"]["id"]
+
+    listed = await mcp_api.client.get(BASE)
+    item = next(row for row in listed.json()["data"]["servers"] if row["id"] == disabled_id)
+    assert item["enabled"] is False and item["can_manage"] is True
+
+    mcp_api.state.user = mcp_api.users[3]  # member
+    member = await mcp_api.client.get(BASE)
+    assert disabled_id not in {row["id"] for row in member.json()["data"]["servers"]}
+
+    mcp_api.state.user = org1_admin
+    reenabled = await mcp_api.client.patch(f"{BASE}/{disabled_id}", json={"enabled": True})
+    assert reenabled.status_code == 200
+    assert reenabled.json()["data"]["enabled"] is True
+
+    # 全局 server 被本组织策略禁用：组织管理员仍看到该行并可恢复策略。
+    global_created = await _create(
+        mcp_api, user=mcp_api.users[1], name="global-org-off", organization_id=None
+    )
+    global_id = global_created.json()["data"]["id"]
+    mcp_api.state.user = org1_admin
+    off = await mcp_api.client.put(
+        f"{BASE}/{global_id}/enablement",
+        json={"enabled": False, "tool_allowlist": None},
+    )
+    assert off.status_code == 200
+    admin_list = await mcp_api.client.get(BASE)
+    row = next(r for r in admin_list.json()["data"]["servers"] if r["id"] == global_id)
+    assert row["enabled"] is False
+    assert row["can_manage"] is False
+    assert row["platform_enabled"] is True
+    assert row["org_enabled"] is False
+    on = await mcp_api.client.put(
+        f"{BASE}/{global_id}/enablement",
+        json={"enabled": True, "tool_allowlist": None},
+    )
+    assert on.status_code == 200

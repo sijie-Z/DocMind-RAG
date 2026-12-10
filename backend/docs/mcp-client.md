@@ -36,8 +36,10 @@ POST /api/v1/mcp/servers
 `POST /mcp/servers/{id}/reload` 重建单个连接，冲突 409、失败保留旧注册。
 
 **旧 JSON 兼容：** `backend/mcp_servers.json` 不再删除；启动时仅当
-`mcp_server_configs` 一条记录都没有才一次性导入为平台全局配置
-（`MCP_LEGACY_JSON_IMPORT=true`，默认开）。DB 一旦有记录即为唯一真源。
+`mcp_server_configs` 一条记录都没有、且一次性标记
+（`mcp_config_meta.legacy_json_import_v1`）不存在时导入为平台全局配置
+（`MCP_LEGACY_JSON_IMPORT=true`，默认开）。导入尝试过一次后即使管理员删光
+所有 server 行也不会重复导入。DB 一旦有记录即为唯一真源。
 `${VAR}` 只解析 `MCP_ENV_EXPANSION_ALLOWLIST` 内的非敏感部署变量；敏感值必须
 写入加密 headers/env。
 
@@ -94,6 +96,15 @@ POST /api/v1/mcp/servers
   TLS 默认 verify；http 仅 `MCP_ALLOW_HTTP` 开发开关；stdio 仅平台管理员 +
   `MCP_STDIO_COMMAND_ALLOWLIST`（默认空 = 全拒），命令与参数均拒绝 shell
   元字符（`; | & \` $ < >` 等），且命令不走 shell。
+- **平台级豁免只属于平台全局行**：`allow_private_network` / `verify_tls=false`
+  只能存在于 `organization_id IS NULL` 的 server；组织私有行在 API、store、
+  运行时映射与迁移中都被强制收敛为 `false/true`，避免组织管理员继承豁免。
+- **API Key 组织绑定**：组织绑定的 API Key 在所有 MCP 端点只得到绑定组织
+  作用域（跨组织按 404；平台管理员账号使用绑定 key 时同样不获得全局视图），
+  与 outbound webhooks 同口径。
+- **停用行可见性**：管理员（平台/组织管理员/全局 server 的组织策略持有者）
+  在列表中仍能看到 disabled 行，用于重新启用/删除；普通成员只看有效启用的
+  可用工具面。
 - **老 `mcp_call` 工具**（tools/mcp_bridge.py）保持原样（默认禁用、硬编码 2 server），
   属历史通道；新接入一律走本模块。
 

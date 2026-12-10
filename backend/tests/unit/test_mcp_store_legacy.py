@@ -83,21 +83,15 @@ async def test_legacy_json_import_once_and_encrypted(tmp_path, monkeypatch):
                 "GITHUB_TOKEN": "ghp_plaintext"
             }
 
-            # DB 已有记录 → 不再导入（即使 JSON 新增条目）。
-            _write_legacy(
-                path,
-                {
-                    "another": {
-                        "transport": "http",
-                        "url": "https://example.org/mcp",
-                        "enabled": True,
-                    }
-                },
-            )
+            # 一次性标记：即使管理员删光所有 server 行，也不会重新导入旧 JSON。
+            from sqlalchemy import delete
+
+            await session.execute(delete(Row))
+            await session.commit()
             again = await mcp_store.import_legacy_json(session, path=str(path))
             assert again == 0
             count = (await session.execute(select(func.count()).select_from(Row))).scalar_one()
-            assert count == 2
+            assert count == 0
     finally:
         await engine.dispose()
 
@@ -173,5 +167,62 @@ async def test_legacy_import_without_key_never_stores_plaintext(tmp_path, monkey
             row = (await session.execute(select(Row))).scalars().one()
             assert row.headers_encrypted is None
             assert "super-secret-token" not in (row.headers_encrypted or "")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_org_row_exemptions_sanitized_in_runtime():
+    """F1：即使 DB 历史脏行带平台豁免，运行时映射也必须收敛。"""
+    engine, factory = await _make_session()
+    try:
+        async with factory() as session:
+            row = Row(
+                organization_id=1,
+                name="dirty-org-row",
+                transport="http",
+                url="https://example.com/mcp",
+                enabled=True,
+                allow_private_network=True,
+                verify_tls=False,
+            )
+            session.add(row)
+            await session.commit()
+            cfg = mcp_store.row_to_runtime_config(row)
+            assert cfg.allow_private_network is False
+            assert cfg.verify_tls is True
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_existing_rows_block_import_and_set_marker(tmp_path):
+    """DB 已有记录时导入 0 且写一次性标记（删光记录后也不再导入）。"""
+    from sqlalchemy import delete
+
+    path = tmp_path / "mcp_servers.json"
+    _write_legacy(
+        path,
+        {"legacy": {"transport": "http", "url": "https://example.com/mcp", "enabled": True}},
+    )
+    engine, factory = await _make_session()
+    try:
+        async with factory() as session:
+            session.add(
+                Row(
+                    organization_id=None,
+                    name="manual",
+                    transport="http",
+                    url="https://example.com/mcp",
+                    enabled=True,
+                )
+            )
+            await session.commit()
+            assert await mcp_store.import_legacy_json(session, path=str(path)) == 0
+            await session.execute(delete(Row))
+            await session.commit()
+            assert await mcp_store.import_legacy_json(session, path=str(path)) == 0
+            count = (await session.execute(select(func.count()).select_from(Row))).scalar_one()
+            assert count == 0
     finally:
         await engine.dispose()

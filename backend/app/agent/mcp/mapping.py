@@ -72,19 +72,41 @@ def render_content_blocks(blocks: list[dict[str, Any]]) -> list[str]:
     return parts
 
 
+def _result_limit() -> int:
+    try:
+        from app.core.config import settings
+
+        return max(1, int(getattr(settings, "MCP_MAX_RESULT_CHARS", _MAX_TEXT_CHARS)))
+    except Exception:  # pragma: no cover - 配置不可用时保持常量兜底
+        return _MAX_TEXT_CHARS
+
+
+def _bounded_structured(value: Any) -> Any:
+    """远端 structuredContent 有界化：超限时返回截断标记而不是整块注入上下文。"""
+    try:
+        serialized = json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return {"truncated": True, "reason": "unserializable"}
+    limit = _result_limit()
+    if len(serialized) <= limit:
+        return value
+    return {"truncated": True, "chars": len(serialized), "preview": serialized[:limit]}
+
+
 def content_to_data(result: MCPCallResult) -> Any:
     """成功结果 → registry data。
 
-    - 有 structured_content 且无文本 → 直接给结构化对象；
+    - 有 structured_content 且无文本 → 直接给结构化对象（有界）；
     - 两者都有 → ``{"text": …, "structured_content": …}``；
     - 只有文本 → 拼接字符串；空 → "(empty result)"。
     """
     parts = [p for p in render_content_blocks(result.content) if p != ""]
     text = _clip("\n".join(parts)) if parts else ""
     if result.structured is not None:
+        structured = _bounded_structured(result.structured)
         if text:
-            return {"text": text, "structured_content": result.structured}
-        return result.structured
+            return {"text": text, "structured_content": structured}
+        return structured
     return text if text else "(empty result)"
 
 

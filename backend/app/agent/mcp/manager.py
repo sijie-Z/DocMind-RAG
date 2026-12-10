@@ -445,6 +445,7 @@ class MCPManager:
         old_registry = dict(self._registered.get(key, {}))
         old_tools = list(self._server_tools.get(key, []))
         old_cfg = self._active_cfgs.get(key)
+        old_conn = self._connections.get(key)
         new_finals = {final for final, _ in desired}
 
         try:
@@ -456,13 +457,18 @@ class MCPManager:
             self._register_tools_locked(key, conn, cfg, desired)
         except BaseException:
             # 回滚：摘掉本次可能新注册的名字，按旧 cfg/旧描述恢复旧注册。
+            # 旧工具必须重新绑定到**旧连接**（新连接随后会被关闭；复用它会让
+            # 已归还的旧工具指向 closed 连接/新配置）。
             for final in list(self._registered.get(key, {})):
                 tool_registry.unregister(final)
             self._registered[key] = {}
-            if old_cfg is not None and old_tools:
+            if old_cfg is not None and old_tools and old_conn is not None:
                 try:
                     self._register_tools_locked(
-                        key, conn, old_cfg, self._desired_tools(key, old_cfg, old_tools)
+                        key,
+                        old_conn,
+                        old_cfg,
+                        self._desired_tools(key, old_cfg, old_tools),
                     )
                 except Exception:  # noqa: BLE001 —— 回滚尽力而为，不掩盖原异常
                     logger.warning("MCP server '%s' 旧注册回滚失败", cfg.name)

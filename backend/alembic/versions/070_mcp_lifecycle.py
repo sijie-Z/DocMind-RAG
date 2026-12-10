@@ -1,6 +1,6 @@
 """出站 MCP 生命周期与审计（批次五十五）：迁移 070。
 
-本迁移只创建三张表，幂等、单 head、MySQL 安全 downgrade：
+本迁移创建四张表（三张业务表 + 一次性导入标记表），幂等、单 head、MySQL 安全 downgrade：
 
 - ``mcp_server_configs``：平台全局（organization_id NULL）/组织私有 server。
   ``scope_key`` 是 ``COALESCE(organization_id, 0)`` 的 STORED 生成列，
@@ -9,12 +9,13 @@
   ``env_encrypted`` 只存 Fernet 密文。
 - ``mcp_org_enablements``：组织收窄策略（enabled / tool_allowlist），
   ``(organization_id, server_id)`` 唯一，组织/ server 删除级联。
+- ``mcp_config_meta``：生命周期元数据（旧 JSON 一次性导入标记）。
 - ``mcp_outbound_audit``：出站调用有界审计（server/tool/status/latency/
   error_code），``server_id`` SET NULL 保留历史；索引
   ``(organization_id, created_at)`` / ``(server_id, created_at)`` / ``created_at``。
 
 MySQL DDL 非事务：upgrade 逐表判断存在性，索引缺失单独补建；downgrade 只删
-本迁移创建的三张表（先审计、再 enablement、最后 config），绝不触碰其它表。
+本迁移创建的四张表（先审计、再 enablement、最后 config），绝不触碰其它表。
 旧 ``backend/mcp_servers.json`` 不在此迁移中删除——一次性导入由应用层完成。
 """
 
@@ -32,6 +33,7 @@ depends_on = None
 CONFIGS = "mcp_server_configs"
 ENABLEMENTS = "mcp_org_enablements"
 AUDIT = "mcp_outbound_audit"
+META = "mcp_config_meta"
 
 CONFIG_INDEXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("ix_mcp_server_configs_org_enabled", ("organization_id", "enabled")),
@@ -277,9 +279,28 @@ def upgrade() -> None:
         )
     _ensure_indexes(AUDIT, AUDIT_INDEXES)
 
+    if META not in existing_tables:
+        op.create_table(
+            META,
+            sa.Column("key", sa.String(length=100), primary_key=True),
+            sa.Column("value", sa.Text(), nullable=True, comment="元数据值"),
+            sa.Column("updated_at", sa.DateTime(), nullable=True, comment="最后更新时间（UTC）"),
+        )
+
+    # F1 防御：组织私有行不得携带平台级私网豁免/关闭 TLS（半应用/重复执行安全）。
+    if CONFIGS in _tables():
+        op.execute(
+            sa.text(
+                f"UPDATE {CONFIGS} SET allow_private_network = 0, verify_tls = 1 "
+                "WHERE organization_id IS NOT NULL"
+            )
+        )
+
 
 def downgrade() -> None:
     tables = _tables()
+    if META in tables:
+        op.drop_table(META)
     if AUDIT in tables:
         op.drop_table(AUDIT)
     if ENABLEMENTS in tables:

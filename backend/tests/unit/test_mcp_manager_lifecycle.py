@@ -42,6 +42,7 @@ class FakeConn:
         self.config = config
         self.state = "init"
         self.attempts = 0
+        self.call_count = 0
         self.on_tools_changed = None
         FakeConn.instances.append(self)
 
@@ -61,6 +62,7 @@ class FakeConn:
         return list(FakeConn.tools)
 
     async def call_tool(self, name, arguments=None, timeout=None):
+        self.call_count += 1
         if FakeConn.call_error is not None:
             raise FakeConn.call_error
         if FakeConn.call_result is not None:
@@ -169,9 +171,16 @@ async def test_registration_failure_rolls_back_old_tools(fake_mcp, monkeypatch):
     with pytest.raises(RuntimeError):
         await fake_mcp.sync_server(_global_cfg("rollback"))
     monkeypatch.setattr(tool_registry, "register", real_register)
-    # 回滚后旧工具仍在，新工具未残留。
-    assert tool_registry.get("mcp__rollback__echo") is not None
-    assert tool_registry.get("mcp__rollback__new_tool") is None
+    # 回滚后旧工具仍在，新工具未残留；且旧工具应绑定回旧连接（不是被关闭的新连接）。
+    entry = tool_registry.get("mcp__rollback__echo")
+    assert entry is not None
+    old_conn = fake_mcp._connections["rollback"]
+    failed_new_conn = FakeConn.instances[-1]
+    assert old_conn is not failed_new_conn
+    result = await entry.handler()
+    assert result.success
+    assert old_conn.call_count == 1
+    assert failed_new_conn.call_count == 0
 
 
 @pytest.mark.asyncio
@@ -341,12 +350,21 @@ def test_tool_descriptor_annotation_parsing():
     class Annotations:
         read_only_hint = True
 
+    huge_schema = {
+        "type": "object",
+        "properties": {f"p{i}": {"type": "string"} for i in range(2000)},
+    }
+
     class Tool:
         name = "read"
         description = "desc"
-        input_schema = {"type": "object", "properties": {}}
-        output_schema = None
+        input_schema = huge_schema
+        output_schema = huge_schema
         annotations = Annotations()
 
     desc = manager_mod.MCPServerConnection._to_descriptor(Tool())
     assert desc.read_only is True
+    # N3：远端 schema 必须有界，不能原样进入注册表/模型上下文。
+    assert desc.input_schema.get("x-truncated") is True
+    assert desc.output_schema is not None
+    assert desc.output_schema.get("x-truncated") is True

@@ -219,6 +219,31 @@ describe('MCP 服务器管理页', () => {
     expect(text).toContain('测试连接')
   })
 
+  it('停用的管理员行仍渲染，并保留重新启用/删除入口', async () => {
+    apiMocks.getMcpServers.mockResolvedValue({
+      data: {
+        success: true,
+        data: makeData({
+          servers: [
+            makeServer({
+              enabled: false,
+              platform_enabled: false,
+              state: 'disabled',
+              can_manage: true,
+            }),
+          ],
+        }),
+      },
+    })
+    const wrapper = await mountView()
+    await until(() => wrapper.text().includes('filesystem'))
+    const text = wrapper.text()
+    expect(text).toContain('未启用')
+    expect(text).toContain('编辑')
+    expect(text).toContain('删除')
+    expect(wrapper.findComponent(NSwitch).exists()).toBe(true)
+  })
+
   it('普通成员只读：无创建与行内管理按钮', async () => {
     apiMocks.getMcpServers.mockResolvedValue({
       data: { success: true, data: makeData({ can_create: false, servers: [makeServer({ can_manage: false })] }) },

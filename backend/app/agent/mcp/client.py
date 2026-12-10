@@ -47,6 +47,7 @@ else:
     raise ImportError("mcp SDK 缺少 MCPError/McpError")
 
 from app.agent.mcp.config import MCPServerConfig
+from app.agent.mcp.security import bound_tool_schema, sanitize_text
 
 logger = logging.getLogger(__name__)
 
@@ -222,7 +223,9 @@ class MCPServerConnection:
             self._startup_error = e
             self._state = "dead"
             logger.warning(
-                "MCP server '%s' 连接异常退出: %s: %s", self.config.name, type(e).__name__, e
+                "MCP server '%s' 连接异常退出: %s",
+                self.config.name,
+                sanitize_text(f"{type(e).__name__}: {e}"),
             )
         finally:
             self._session = None
@@ -416,8 +419,8 @@ class MCPServerConnection:
             description=str(
                 getattr(tool, "description", None) or getattr(tool, "title", None) or ""
             ),
-            input_schema=dict(schema) if isinstance(schema, dict) else {},
-            output_schema=dict(output_schema) if isinstance(output_schema, dict) else None,
+            input_schema=bound_tool_schema(schema),
+            output_schema=bound_tool_schema(output_schema) if output_schema else None,
             read_only=bool(read_only),
         )
 
@@ -501,7 +504,11 @@ class MCPServerConnection:
         重活（重新 list_tools / 重注册）由 manager 调度到独立 task。
         """
         if isinstance(message, Exception):
-            logger.debug("MCP server '%s' 传输层异常通知: %s", self.config.name, message)
+            logger.debug(
+                "MCP server '%s' 传输层异常通知: %s",
+                self.config.name,
+                sanitize_text(message),
+            )
             return
         if isinstance(message, mcp_types.ToolListChangedNotification):
             cb = self.on_tools_changed
@@ -511,7 +518,9 @@ class MCPServerConnection:
                 cb()
             except Exception as e:  # noqa: BLE001 —— 回调异常绝不能打进 dispatcher
                 logger.warning(
-                    "MCP server '%s' tools/list_changed 回调失败: %s", self.config.name, e
+                    "MCP server '%s' tools/list_changed 回调失败: %s",
+                    self.config.name,
+                    sanitize_text(e),
                 )
 
 

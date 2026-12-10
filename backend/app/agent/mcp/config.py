@@ -113,6 +113,7 @@ def config_from_row(row: Any) -> MCPServerConfig:
         args = []
     if not isinstance(args, list):
         args = []
+    is_org_scoped = bool(row.organization_id)
     return MCPServerConfig(
         name=str(row.name),
         transport=str(row.transport),
@@ -127,8 +128,9 @@ def config_from_row(row: Any) -> MCPServerConfig:
         headers={},
         server_id=int(row.id) if row.id is not None else None,
         organization_id=int(row.organization_id) if row.organization_id else None,
-        allow_private_network=bool(row.allow_private_network),
-        verify_tls=bool(row.verify_tls),
+        # F1：组织私有行永远不允许继承私网豁免/关闭 TLS（历史脏数据在此收敛）。
+        allow_private_network=bool(row.allow_private_network) and not is_org_scoped,
+        verify_tls=bool(row.verify_tls) or is_org_scoped,
         rate_limit=int(row.rate_limit or 10),
     )
 

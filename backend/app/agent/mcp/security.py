@@ -74,7 +74,7 @@ _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SHELL_META_RE = re.compile(r"[;&|`$<>\n\r\x00]")
 _URL_RE = re.compile(r"\b(?:https?|ftp)://[^\s\"'<>]+", re.I)
-_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]+", re.I)
+_AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]+", re.I)
 _KV_SECRET_RE = re.compile(
     r"(?i)\b(token|secret|api[_-]?key|password|authorization)\b(\s*[=:]\s*)[^\s,;\"']+"
 )
@@ -578,7 +578,7 @@ def sanitize_text(value: Any, *, limit: int = MAX_ERROR_LENGTH) -> str:
     text = str(value if value is not None else "")
     text = _CONTROL_RE.sub(" ", text)
     text = _URL_RE.sub("[url]", text)
-    text = _BEARER_RE.sub("Bearer [redacted]", text)
+    text = _AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} [redacted]", text)
     text = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
     text = _FERNET_RE.sub("[encrypted]", text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -590,20 +590,30 @@ def sanitize_tool_name(name: Any) -> str:
     return text[:200]
 
 
+def bound_tool_schema(schema: Any) -> dict[str, Any]:
+    """远端 inputSchema/outputSchema 有界化：超限返回空 schema + 截断标记。
+
+    远端 server 是外部输入，不得把任意大的 schema 注入模型上下文/注册表。
+    """
+    if not isinstance(schema, dict):
+        return {}
+    try:
+        size = len(json.dumps(schema, ensure_ascii=False, default=str).encode("utf-8"))
+    except (TypeError, ValueError):
+        return {}
+    if size > MAX_TOOL_SCHEMA_BYTES:
+        return {"type": "object", "properties": {}, "x-truncated": True}
+    return schema
+
+
 def sanitize_tool_descriptor(descriptor: Any) -> dict[str, Any]:
     """工具发现结果的脱敏有界视图（测试连接响应）。"""
-    schema = getattr(descriptor, "input_schema", None) or {}
-    try:
-        schema_text = json.dumps(schema, ensure_ascii=False, default=str)
-    except Exception:
-        schema_text = "{}"
-    if len(schema_text.encode("utf-8")) > MAX_TOOL_SCHEMA_BYTES:
-        schema = {"type": "object", "properties": {}, "x-truncated": True}
+    schema = bound_tool_schema(getattr(descriptor, "input_schema", None))
     return {
         "name": sanitize_tool_name(getattr(descriptor, "name", "")),
         "description": sanitize_text(
             getattr(descriptor, "description", ""), limit=MAX_TOOL_DESCRIPTION_LENGTH
         ),
-        "input_schema": schema if isinstance(schema, dict) else {},
+        "input_schema": schema,
         "read_only": bool(getattr(descriptor, "read_only", False)),
     }

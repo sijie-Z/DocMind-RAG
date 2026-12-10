@@ -174,6 +174,18 @@ class MCPOrgEnablement(Base):
     )
 
 
+class MCPConfigMeta(Base):
+    """MCP 配置生命周期元数据（如旧 JSON 一次性导入标记）。"""
+
+    __tablename__ = "mcp_config_meta"
+
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[str | None] = mapped_column(Text, nullable=True, comment="元数据值")
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, onupdate=func.now(), comment="最后更新时间（UTC）"
+    )
+
+
 class MCPOutboundAudit(Base):
     """出站 MCP 调用审计（有界保留；绝不含参数/结果/密钥/错误正文）。"""
 
