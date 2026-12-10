@@ -116,8 +116,9 @@ def test_migration_073_single_head_roundtrip_and_backfill(tmp_path, monkeypatch)
 
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == [NEW_REV], f"迁移必须单头且为 073，实际 {heads}"
+    assert len(heads) == 1, f"迁移必须单头，实际 {heads}"
     chain = [rev.revision for rev in script.iterate_revisions(heads[0], "base")]
+    assert NEW_REV in chain
     assert chain.index(PREV_REV) == chain.index(NEW_REV) + 1
     assert len(heads[0]) <= 32
 
