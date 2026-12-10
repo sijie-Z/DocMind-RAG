@@ -217,6 +217,50 @@ async def test_zip_path_traversal_and_unknown_entries_rejected(factory):
         bundle_svc.parse_bundle_archive(_zip({"manifest.json": b"{}"}))
 
 
+def _zip_entries(entries: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def test_zip_bomb_entry_count_guard_rejects_more_than_ten():
+    """zip 条目数守卫：11 个合法条目必须被拒（去掉守卫则解析成功 → 用例红）。"""
+    entries: dict[str, bytes] = {"manifest.json": b'{"x": 1}', "SKILL.md": b"guide"}
+    for index in range(bundle_svc.MAX_ZIP_ENTRIES - 1):
+        entries[f"scripts/s{index}.py"] = b"print(1)\n"
+    assert len(entries) == bundle_svc.MAX_ZIP_ENTRIES + 1
+    data = _zip_entries(entries)
+    with pytest.raises(bundle_svc.SkillBundleError) as excinfo:
+        bundle_svc.parse_bundle_archive(data)
+    assert "条目数" in excinfo.value.message
+
+
+def test_zip_bomb_total_uncompressed_guard_rejects_over_one_mib():
+    """解压总量守卫：10 个逐项合法条目合计 >1MiB 必须被拒。
+
+    组合：manifest 恰好 256KB（JSON + 尾随空白）+ SKILL.md 恰好 512KB +
+    8 个脚本各恰好 60KB = 1,277,952 bytes > 1MiB；压缩后远小于 5MB。
+    去掉总量守卫后解析会成功返回 bundle，因此该用例变红。
+    """
+    raw_manifest = json.dumps({"ok": True}).encode("utf-8")
+    manifest = raw_manifest + b" " * (bundle_svc.MAX_MANIFEST_BYTES - len(raw_manifest))
+    guide = b"y" * bundle_svc.MAX_GUIDE_BYTES
+    script = b"#" * (svc.MAX_SCRIPT_BYTES - 1) + b"\n"
+    entries: dict[str, bytes] = {"manifest.json": manifest, "SKILL.md": guide}
+    for index in range(8):
+        entries[f"scripts/s{index}.py"] = script
+    assert len(entries) == bundle_svc.MAX_ZIP_ENTRIES
+    total = sum(len(content) for content in entries.values())
+    assert total > bundle_svc.MAX_ZIP_UNCOMPRESSED
+    data = _zip_entries(entries)
+    assert len(data) <= bundle_svc.MAX_BUNDLE_BYTES
+    with pytest.raises(bundle_svc.SkillBundleError) as excinfo:
+        bundle_svc.parse_bundle_archive(data)
+    assert "解压总量" in excinfo.value.message
+
+
 async def test_script_import_requires_org_switch_and_hash(factory):
     async with factory() as db:
         await organization_settings_service.update_settings(

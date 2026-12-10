@@ -47,7 +47,11 @@ from app.services.organization_settings_service import organization_settings_ser
 BUNDLE_FORMAT = "docmind.skill.bundle"
 BUNDLE_SCHEMA_VERSION = 1
 MAX_BUNDLE_BYTES = 5 * 1024 * 1024
-MAX_GUIDE_BYTES = 256 * 1024
+# SKILL.md 在 zip 内允许到 512KB；导入仍会与结构化 payload 的确定性投影
+# 逐字节比对，超出实际生成大小的指南必然被拒绝。上限留足余量是为了让
+# 「解压总量 ≤1MB」的 zip-bomb 守卫对 8 个合法脚本 + 1 份较大指南的组合
+# 可达、可测（见 test_zip_bomb_total_uncompressed_guard）。
+MAX_GUIDE_BYTES = 512 * 1024
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_ZIP_ENTRIES = 10
 MAX_ZIP_UNCOMPRESSED = 1024 * 1024
