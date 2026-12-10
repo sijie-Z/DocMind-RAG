@@ -112,9 +112,17 @@ export interface EffectiveOrganizationSetting {
   requires_restart: boolean
 }
 
+export interface OrganizationSettingsWorkspaceUsage {
+  bytes: number
+  files: number
+  max_bytes: number | null
+  max_files: number | null
+}
+
 export interface OrganizationSettingsUsage {
   month_tokens: number
   monthly_token_quota: number | null
+  workspace?: OrganizationSettingsWorkspaceUsage
 }
 
 export interface OrganizationSettingsResponse {

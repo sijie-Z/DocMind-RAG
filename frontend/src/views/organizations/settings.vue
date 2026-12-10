@@ -95,6 +95,19 @@
             </template>
           </n-card>
 
+          <!-- 批次五十八：会话工作区组织级用量（只读；配额由平台配置）。 -->
+          <n-card
+            v-if="usage.workspace"
+            :title="t('orgSettings.workspaceUsageTitle')"
+            class="mb-6"
+            :bordered="false"
+          >
+            <div class="text-sm text-gray-600 dark:text-gray-300" data-testid="workspace-usage">
+              {{ workspaceUsageLabel }}
+            </div>
+            <p class="text-xs text-gray-400 mt-1">{{ t('orgSettings.workspaceUsageHint') }}</p>
+          </n-card>
+
           <!-- 批次十三：公开知识库只读检索（显式白名单 + token 发布）。 -->
           <PublicKbPanel />
 
@@ -231,6 +244,24 @@ const usage = ref<OrganizationSettingsUsage>({ month_tokens: 0, monthly_token_qu
 const quotaExceeded = computed(() => {
   const quota = usage.value.monthly_token_quota
   return typeof quota === 'number' && usage.value.month_tokens >= quota
+})
+
+function formatStorage(bytes: number): string {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+const workspaceUsageLabel = computed(() => {
+  const ws = usage.value.workspace
+  if (!ws) return ''
+  return t('orgSettings.workspaceUsage', {
+    used: formatStorage(ws.bytes),
+    max: ws.max_bytes === null ? t('orgSettings.workspaceUnlimited') : formatStorage(ws.max_bytes),
+    files: ws.files,
+    maxFiles: ws.max_files ?? '∞',
+  })
 })
 const auditItems = ref<OrganizationSettingsAuditItem[]>([])
 
