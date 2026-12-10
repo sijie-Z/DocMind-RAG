@@ -116,7 +116,7 @@ class _FakeWorkflowEngine:
     last_config = None
     instances: list[_FakeWorkflowEngine] = []
 
-    def __init__(self, config, organization_id=None, user_id=None):
+    def __init__(self, config, organization_id=None, user_id=None, session_id=None):
         type(self).last_config = config
         type(self).instances.append(self)
         self._results: list = []
