@@ -458,11 +458,10 @@ def test_readme_module_counts_match_code():
             "38 个端点模块",
             "注册 38 个模块",
             "38 个文件",
-        "services": 65,
-        "models": 35,
-        "views": 28,
-        "route_records": 53,
-        "route_names": 48,
+            "65 个服务",
+            "35 个模型文件",
+            "28 个页面模块，53 条路由记录 / 48 条具名路由",
+            "53 条路由记录（48 条具名路由",
         ],
     )
     _assert_absent(
@@ -569,11 +568,10 @@ def test_readme_module_counts_match_code():
             "38 endpoint modules",
             "38 modules registered",
             "38 files",
-        "services": 65,
-        "models": 35,
-        "views": 28,
-        "route_records": 53,
-        "route_names": 48,
+            "65 services",
+            "35 model files",
+            "28 page modules, 53 route records / 48 named routes",
+            "53 route records (48 named routes",
         ],
     )
 
