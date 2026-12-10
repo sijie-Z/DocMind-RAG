@@ -508,9 +508,20 @@ async def test_rollback_never_deletes_shared_content_addressed_object(factory, f
     """F1：回滚不得删除最终对象——并发同内容写者可能已提交引用它。"""
     # 写者 A：模拟「已复制最终对象、manifest flush 失败」；不碰真实 DB 事务。
     fake_db = MagicMock()
-    fake_db.flush = AsyncMock(side_effect=RuntimeError("manifest failure"))
     fake_db.add = MagicMock()
     fake_db.rollback = AsyncMock()
+    winner_key: dict[str, str] = {}
+
+    async def _interleaved_flush():
+        # 写者 A 已复制最终对象；在它 flush 失败/回滚之前，写者 B 用真实 DB
+        # 写入同路径同内容并提交（这正是内容寻址共享窗口）。
+        async with factory() as db_b:
+            row_b = await _write(db_b, "shared.txt", b"same")
+            await db_b.commit()
+            winner_key["key"] = row_b.storage_object_name
+        raise RuntimeError("manifest failure")
+
+    fake_db.flush = _interleaved_flush
 
     async def _no_usage(*args, **kwargs):
         return {}
@@ -537,18 +548,13 @@ async def test_rollback_never_deletes_shared_content_addressed_object(factory, f
         ws.apply_usage_delta = original_usage
         ws._find_row = original_find
 
-    # 写者 B（真实 DB）写入同路径同内容并提交。
+    key = winner_key["key"]
+    assert key in fake_storage.objects, "A 的回滚不得删除 B 已提交引用的最终对象"
     async with factory() as db:
-        row = await _write(db, "shared.txt", b"same")
-        await db.commit()
-        key = row.storage_object_name
-        assert key in fake_storage.objects
         _, payload = await ws.read_file(
             db, organization_id=ORG, user_id=USER, session_id=SESSION, path="shared.txt"
         )
         assert payload == b"same"
-    # A 的回滚没有删除 B 的对象。
-    assert key in fake_storage.objects
 
 
 async def test_overwrite_cleans_old_object_after_commit_and_zero_refs(factory, fake_storage):
