@@ -57,6 +57,16 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
+def _workspace_session_from_input(input_data: Any) -> str | None:
+    """代码节点工作区会话 id：只接受原始 id；归属由引擎挂载前校验。"""
+    if not isinstance(input_data, dict):
+        return None
+    raw = input_data.get("session_id") or input_data.get("conversation_id")
+    if isinstance(raw, str) and raw and len(raw) <= 36 and not raw.startswith("session:"):
+        return raw
+    return None
+
+
 async def _apply_workflow_scope(db: AsyncSession, stmt, current_user: User, org_id: int):
     """租户边界（A2 P0）+ 组织内可见性（W0-1 per-org 管理员）。
 
@@ -857,7 +867,10 @@ async def execute_workflow(
                 config = WConfig(**execution_flow_data)
 
                 engine = WorkflowEngine(
-                    config, organization_id=effective_org_id, user_id=current_user.id
+                    config,
+                    organization_id=effective_org_id,
+                    user_id=current_user.id,
+                    session_id=_workspace_session_from_input(input_data),
                 )
 
                 # 收集所有事件
@@ -994,7 +1007,12 @@ async def execute_workflow(
 
         config = WConfig(**execution_flow_data)
 
-        engine = WorkflowEngine(config, organization_id=effective_org_id, user_id=current_user.id)
+        engine = WorkflowEngine(
+            config,
+            organization_id=effective_org_id,
+            user_id=current_user.id,
+            session_id=_workspace_session_from_input(input_data),
+        )
 
         execution.status = "running"
         execution.started_at = utcnow()

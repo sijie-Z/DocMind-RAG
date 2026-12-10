@@ -156,8 +156,15 @@ async def _execute_in_docker(
     network: str = "none",
     timeout: int = 30,
     read_only: bool = True,
+    workspace_dir: str | None = None,
+    workspace_writable: bool = True,
 ) -> str:
-    """Run code in a container; raise DockerSandboxError on any failure."""
+    """Run code in a container; raise DockerSandboxError on any failure.
+
+    ``workspace_dir`` 是服务层物化好的会话工作区宿主目录（仅该目录被挂载到
+    ``/workspace``）；``workspace_writable=False`` 时按只读挂载（AST/只读策略
+    的容器路径同样不开放写）。所有权/路径 confine 由调用方在物化前完成。
+    """
     with tempfile.NamedTemporaryFile(
         mode="w",
         suffix=".py",
@@ -168,6 +175,13 @@ async def _execute_in_docker(
         script_path = f.name
 
     try:
+        # 容器以非 root（65534）运行：脚本文件必须可被该 uid 读取。
+        try:
+            import os
+
+            os.chmod(script_path, 0o644)
+        except OSError:  # pragma: no cover — Windows ACL 差异
+            pass
         cmd = [
             "docker",
             "run",
@@ -176,7 +190,26 @@ async def _execute_in_docker(
             network,
             f"--memory={memory_mb}m",
             "--cpus=1",
+            # 批次五十八安全基线：非 root、降权、进程数上限、无新特权。
+            "--user",
+            "65534:65534",
+            "--cap-drop=ALL",
+            "--pids-limit=128",
             "--security-opt=no-new-privileges",
+        ]
+        if read_only:
+            cmd += ["--read-only", "--tmpfs=/tmp:exec,mode=1777"]
+        if workspace_dir:
+            mode = "rw" if workspace_writable else "ro"
+            cmd += [
+                "-v",
+                f"{workspace_dir}:/workspace:{mode}",
+                "--env",
+                "DOCMIND_WORKSPACE=/workspace",
+                "--workdir",
+                "/workspace",
+            ]
+        cmd += [
             "-v",
             f"{script_path}:/code/user_script.py:ro",
             image,
@@ -184,9 +217,6 @@ async def _execute_in_docker(
             "-u",
             "/code/user_script.py",
         ]
-        if read_only:
-            cmd.insert(5, "--read-only")
-            cmd.insert(6, "--tmpfs=/tmp:exec")
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -268,6 +298,8 @@ async def run_in_docker(
     timeout: int = 30,
     read_only: bool = True,
     raise_on_error: bool = False,
+    workspace_dir: str | None = None,
+    workspace_writable: bool = True,
 ) -> str:
     """Execute Python code in an isolated Docker container.
 
@@ -293,6 +325,8 @@ async def run_in_docker(
             network=network,
             timeout=timeout,
             read_only=read_only,
+            workspace_dir=workspace_dir,
+            workspace_writable=workspace_writable,
         )
     except DockerSandboxError as e:
         if raise_on_error:
