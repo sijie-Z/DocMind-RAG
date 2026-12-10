@@ -38,6 +38,8 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
+import itertools
 import json
 import re
 import time
@@ -261,7 +263,7 @@ _SENSITIVE_KEY_RE = re.compile(
     r"(?:^|[_-])auth(?:$|[_-]))"
 )
 
-# 顺序有语义：先处理 key=value / user:pass@ 形态，再处理独立 token 形态。
+# 顺序有语义：先处理 key=value / URL userinfo / JWT，再处理独立 token 形态。
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
     re.compile(
@@ -270,8 +272,13 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\s*[=:]\s*[^\s,;]+"
     ),
     re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    # Stripe live key（sk_live_ 不是 sk- 前缀的变体，必须单独匹配）。
+    re.compile(r"(?i)\bsk_live_[A-Za-z0-9]{8,}"),
     re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{6,}"),
-    re.compile(r"(?i)(://[^/\s:@]+:)[^@\s/]+@"),
+    # 裸 JWT（三段 base64url）；放在通用 base64 之前，避免只脱敏其中一段。
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    # URL userinfo：用户名可以为空（redis://:password@... / mongodb://:pw@...）。
+    re.compile(r"(?i)(://[^/\s:@]*:)[^@\s/]+@"),
     re.compile(r"\b[0-9a-fA-F]{32,}\b"),
     re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}\b"),
 )
@@ -282,12 +289,23 @@ _MAX_SUMMARY_CHARS = 600
 _MAX_VALUE_CHARS = 80
 _MAX_NESTED_ITEMS = 3
 _MAX_DEPTH = 2
+# 防御性上限：超大字符串/超大 dict 绝不整段跑正则或全量排序（50MB 参数会在
+# 秒级 CPU 上烧掉请求）；只扫描前 64KB / 前 64 个键，其余如实标记截断。
+_MAX_SCAN_CHARS = 64 * 1024
+_MAX_SCAN_ITEMS = 64
+# 键名超过该长度时不再跑正则：直接按敏感处理（不展示其值），既防超长键
+# 扫描 DoS，也避免敏感词藏在任意深处时被截断匹配漏过。
+_MAX_KEY_SCAN_CHARS = 512
 
 
 def _redact_text(value: str) -> tuple[str, bool]:
     """字符串脱敏 + 截断；返回 (预览, 是否发生脱敏/截断)。"""
     redacted = False
-    text = value.replace("\r", " ").replace("\n", " ").strip()
+    text = value
+    if len(text) > _MAX_SCAN_CHARS:
+        text = text[:_MAX_SCAN_CHARS]
+        redacted = True
+    text = text.replace("\r", " ").replace("\n", " ").strip()
     for pattern in _SECRET_PATTERNS:
         replaced = pattern.sub("[REDACTED]", text)
         if replaced != text:
@@ -314,9 +332,16 @@ def _preview_value(value: Any, depth: int = 0) -> tuple[str, bool]:
             return f"{{…{len(value)} keys}}", bool(value)
         parts: list[str] = []
         redacted = len(value) > _MAX_NESTED_ITEMS
-        for key, item in sorted(value.items(), key=lambda kv: str(kv[0]))[:_MAX_NESTED_ITEMS]:
-            key_text = str(key)[:40]
-            if _SENSITIVE_KEY_RE.search(key_text):
+        for key, item in heapq.nsmallest(
+            _MAX_NESTED_ITEMS,
+            itertools.islice(value.items(), _MAX_SCAN_ITEMS),
+            key=lambda kv: str(kv[0])[:_MAX_KEY_SCAN_CHARS],
+        ):
+            raw_key = str(key)
+            key_text = raw_key[:40]
+            # 敏感键判定必须用**完整键名**：截断后匹配会让超长键（敏感词落在
+            # 第 40 字符之后）漏过，值原样进入摘要；超长键直接按敏感处理。
+            if len(raw_key) > _MAX_KEY_SCAN_CHARS or _SENSITIVE_KEY_RE.search(raw_key):
                 parts.append(f"{key_text}=[REDACTED]")
                 redacted = True
                 continue
@@ -355,10 +380,16 @@ def summarize_tool_args(args: Any) -> dict[str, Any]:
         return {"args_summary": [], "args_redacted": bool(args)}
     entries: list[str] = []
     redacted = False
-    items = sorted(args.items(), key=lambda kv: str(kv[0]))
-    for key, value in items[:_MAX_ARGS_ENTRIES]:
-        key_text = str(key)[:40]
-        if _SENSITIVE_KEY_RE.search(key_text):
+    items = heapq.nsmallest(
+        _MAX_ARGS_ENTRIES,
+        itertools.islice(args.items(), _MAX_SCAN_ITEMS),
+        key=lambda kv: str(kv[0])[:_MAX_KEY_SCAN_CHARS],
+    )
+    for key, value in items:
+        raw_key = str(key)
+        key_text = raw_key[:40]
+        # 同嵌套分支：用完整键名判定敏感键，再截断显示；超长键按敏感处理。
+        if len(raw_key) > _MAX_KEY_SCAN_CHARS or _SENSITIVE_KEY_RE.search(raw_key):
             entries.append(f"{key_text}=[REDACTED]")
             redacted = True
             continue
@@ -369,8 +400,8 @@ def summarize_tool_args(args: Any) -> dict[str, Any]:
             entry = entry[:_MAX_ENTRY_CHARS] + "…"
             redacted = True
         entries.append(entry)
-    if len(items) > _MAX_ARGS_ENTRIES:
-        entries.append(f"+{len(items) - _MAX_ARGS_ENTRIES} more")
+    if len(args) > len(items):
+        entries.append(f"+{len(args) - len(items)} more")
         redacted = True
     bounded: list[str] = []
     used = 0

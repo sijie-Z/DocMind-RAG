@@ -21,11 +21,14 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401 — 注册全部表
 from app.agent import checkpoint
+from app.agent.events import AgentEvent
+from app.agent.service import agent_service
 from app.core import database as db_module
 from app.core.database import Base, get_db
 from app.core.security import get_current_user
@@ -46,6 +49,46 @@ pytestmark = pytest.mark.asyncio
 BASE_URL = "/api/v1/organizations"
 SECRET = "sk-live-supersecret-9f8e7d"
 PASSWORD = "hunter2-must-not-leak"
+REDIS_PW = "s3cr3tpw-redis"
+MONGO_PW = "hunter2-mongo"
+STRIPE_LIVE = "sk_live_51Habcdefghijklmnop"
+JWT_VALUE = (
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+)
+LONG_KEY_VALUE = "long-key-plaintext-value"
+LONG_SENSITIVE_KEY = "prefix_" + "a" * 50 + "_password"
+
+
+class _FakeRedis:
+    def __bool__(self):
+        return True
+
+    def __init__(self):
+        self.store: dict[str, str] = {}
+
+    async def set(self, key, value, nx=False, ex=None):
+        if nx and key in self.store:
+            return None
+        self.store[key] = value
+        return True
+
+    async def setex(self, key, ttl, value):
+        self.store[key] = value
+        return True
+
+    async def get(self, key):
+        return self.store.get(key)
+
+    async def delete(self, *keys):
+        for key in keys:
+            self.store.pop(key, None)
+        return 1
+
+    async def exists(self, key):
+        return 1 if key in self.store else 0
+
+    async def expire(self, key, ttl):
+        return key in self.store
 
 
 def _user(
@@ -95,7 +138,16 @@ def _pending(
         "tool_name": tool,
         "tool_args": args
         if args is not None
-        else {"code": "print(1)", "api_key": SECRET, "password": PASSWORD},
+        else {
+            "code": "print(1)",
+            "api_key": SECRET,
+            "password": PASSWORD,
+            "cache_url": f"redis://:{REDIS_PW}@cache:6379/0",
+            "mongo_url": f"mongodb://:{MONGO_PW}@db:27017/app",
+            "stripe_key": STRIPE_LIVE,
+            "jwt": JWT_VALUE,
+            LONG_SENSITIVE_KEY: LONG_KEY_VALUE,
+        },
         "tool_call_id": f"tc-{args_hash}",
         "args_hash": args_hash,
         "risk_level": "high",
@@ -371,13 +423,24 @@ async def test_member_scope_redaction_and_no_query_leak(api):
     assert created == sorted(created, reverse=True)
 
     raw = resp.text
-    assert SECRET not in raw and PASSWORD not in raw
+    for leaked in (
+        SECRET,
+        PASSWORD,
+        REDIS_PW,
+        MONGO_PW,
+        STRIPE_LIVE,
+        JWT_VALUE,
+        LONG_KEY_VALUE,
+    ):
+        assert leaked not in raw, leaked
     assert "SECRET_QUERY_TEXT" not in raw
     assert '"tool_args"' not in raw
     # pending 摘要已脱敏，但保留非敏感键
     pending_row = next(item for item in data["approvals"] if item["status"] == "pending")
     summary = " ".join(pending_row["args_summary"])
     assert "api_key=[REDACTED]" in summary and "password=[REDACTED]" in summary
+    for leaked in (REDIS_PW, MONGO_PW, STRIPE_LIVE, JWT_VALUE, LONG_KEY_VALUE):
+        assert leaked not in summary, leaked
     assert pending_row["args_redacted"] is True
     assert pending_row["can_decide"] is True
 
@@ -467,6 +530,11 @@ async def test_cross_org_bound_key_and_superuser(api):
     api.state.user = _user(10, 1, api_key_id="key-bound-1", token_org=1)
     assert (await _get(api, f"{BASE_URL}/2/approvals")).status_code == 404
     assert (await _get(api, f"{BASE_URL}/1/approvals")).status_code == 200
+    # API Key 还必须具备 chat:read scope（收件箱读面）
+    restricted = _user(10, 1, api_key_id="key-no-read", token_org=1)
+    restricted.api_key_scopes = ["chat:write"]
+    api.state.user = restricted
+    assert (await _get(api, f"{BASE_URL}/1/approvals")).status_code == 403
     # 平台管理员可看任意现有组织
     api.state.user = _user(99, None, superuser=True)
     assert (await _get(api, f"{BASE_URL}/2/approvals", status="all")).status_code == 200
@@ -526,6 +594,67 @@ async def test_counts_endpoint_is_scoped_and_pagination_count_bounded(api):
     assert {item["requester"]["user_id"] for item in peek["approvals"]} == {11}
 
 
+async def test_pending_created_before_uses_requested_at(api):
+    """created_before 必须过滤审批请求时间，而不是任务创建时间。"""
+    now = time.time()
+    old_task_created = datetime(2026, 1, 1)
+    await _add_task(
+        api.factory,
+        "taskOld",
+        user_id=11,
+        run_state={
+            "pending_approval": _pending(args_hash="4444444444444444", requested_at=now - 10)
+        },
+        created_at=old_task_created,
+    )
+    api.state.user = _user(11, 1)
+    cutoff = datetime.now(UTC) - timedelta(hours=1)
+    filtered = await _get(
+        api,
+        f"{BASE_URL}/1/approvals",
+        status="pending",
+        created_before=cutoff.isoformat(),
+    )
+    assert filtered.status_code == 200
+    data = filtered.json()["data"]
+    assert data["total"] == 0, "requested_at 晚于 cutoff，但任务创建时间早——不应出现"
+    assert data["approvals"] == []
+    unfiltered = await _get(api, f"{BASE_URL}/1/approvals", status="pending")
+    assert unfiltered.json()["data"]["total"] == 1
+
+
+async def test_malformed_snapshot_rows_do_not_break_inbox(api):
+    """SQLite 毒丸快照（非法 JSON）不得让 JSON 谓词炸成 500。"""
+    await _seed_matrix(api.factory)
+    async with api.factory() as db:
+        db.add(
+            AgentTask(
+                id="poison",
+                user_id=11,
+                organization_id=1,
+                status=TaskStatus.WAITING_APPROVAL,
+                query="q",
+                created_at=datetime.now(UTC).replace(tzinfo=None),
+                context_snapshot={"v": 1, "ctx": {"task_id": "poison", "query": "q"}, "run": {}},
+            )
+        )
+        await db.commit()
+        await db.execute(
+            text("UPDATE agent_tasks SET context_snapshot = '{not-json' WHERE id = 'poison'")
+        )
+        await db.commit()
+
+    api.state.user = _user(11, 1)
+    for status in ("pending", "all", "decided", "expired", "cancelled"):
+        resp = await _get(api, f"{BASE_URL}/1/approvals", status=status, page_size=50)
+        assert resp.status_code == 200, (status, resp.text)
+        assert "poison" not in resp.text
+    counts = await api.client.get(f"{BASE_URL}/1/approvals/counts")
+    assert counts.status_code == 200
+    detail = await api.client.get(f"{BASE_URL}/1/approvals/poison:deadbeefdeadbeef")
+    assert detail.status_code == 404
+
+
 async def test_decision_endpoint_passes_org_admin_flag(api):
     await _seed_matrix(api.factory)
     captured: dict = {}
@@ -557,3 +686,68 @@ async def test_decision_endpoint_passes_org_admin_flag(api):
     assert resp.status_code == 409
     assert captured["user_id"] == 11
     assert captured["allow_org_admin"] is False
+
+
+async def test_inline_admin_decision_resumes_as_owner_and_completes(api, monkeypatch):
+    """F1：组织管理员代答后，inline 续跑必须以任务所有者身份执行并完成。"""
+    fake = _FakeRedis()
+    monkeypatch.setattr(checkpoint, "redis_client", fake)
+    await _add_task(
+        api.factory,
+        "taskOwner",
+        user_id=11,
+        run_state={"pending_approval": _pending(args_hash="7777777777777777")},
+        session_id="",
+    )
+    captured: dict = {}
+
+    async def _fake_resume(task_id, user_id, **kwargs):
+        captured["user_id"] = user_id
+        captured["claim"] = kwargs.get("claim")
+        await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+        yield AgentEvent(type="done", content="", task_id=task_id)
+
+    monkeypatch.setattr(agent_service, "resume_chat", _fake_resume)
+    api.state.user = _user(10, 1)  # 组织管理员，非任务所有者
+    resp = await api.client.post(
+        "/api/v1/agent/tasks/taskOwner/approval",
+        json={"decision": "approve", "approval_id": "7777777777777777"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert captured["user_id"] == 11, "续跑必须使用 task.user_id，而不是管理员身份"
+    assert captured["claim"] is False
+    async with api.factory() as db:
+        task = await db.get(AgentTask, "taskOwner")
+    assert task.status == TaskStatus.COMPLETED
+    assert "agent:task:lock:taskOwner" not in fake.store
+
+
+async def test_inline_resume_failure_releases_lease(api, monkeypatch):
+    """F1：续跑在接管前失败时，本次 decision 持有的 900s 租约必须归还。"""
+    fake = _FakeRedis()
+    monkeypatch.setattr(checkpoint, "redis_client", fake)
+    await _add_task(
+        api.factory,
+        "taskFail",
+        user_id=11,
+        run_state={"pending_approval": _pending(args_hash="8888888888888888")},
+        session_id="",
+    )
+
+    async def _boom(task_id, user_id, **kwargs):
+        if False:  # pragma: no cover — 保持 async generator 形状
+            yield AgentEvent(type="done", content="")
+        raise RuntimeError("resume boom before ownership")
+
+    monkeypatch.setattr(agent_service, "resume_chat", _boom)
+    api.state.user = _user(10, 1)
+    resp = await api.client.post(
+        "/api/v1/agent/tasks/taskFail/approval",
+        json={"decision": "approve", "approval_id": "8888888888888888"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert '"type": "error"' in resp.text or '"type":"error"' in resp.text
+    assert "agent:task:lock:taskFail" not in fake.store, "失败路径不得把租约悬置 900s"
+    async with api.factory() as db:
+        task = await db.get(AgentTask, "taskFail")
+    assert task.status == TaskStatus.RUNNING  # 诚实：决策已记账，续跑失败未伪造终态

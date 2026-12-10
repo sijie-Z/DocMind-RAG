@@ -376,7 +376,7 @@ def _scope_conditions(scope: ApprovalScope) -> list[Any]:
 
 
 def _pending_expiry_condition(now_epoch: float) -> Any:
-    expires = func.json_extract(AgentTask.context_snapshot, "$.run.pending_approval.expires_at")
+    expires = _json_fragment(AgentTask.context_snapshot, "$.run.pending_approval.expires_at")
     # NULL / JSON null = 无限等待；其余按数值比较。lower 兼容 MySQL 大写类型名。
     return or_(
         expires.is_(None),
@@ -396,11 +396,12 @@ def _pending_not_already_decided(db: AsyncSession) -> Any:
     - MySQL 8：``NOT JSON_CONTAINS(COALESCE(decisions, JSON_ARRAY()), JSON_OBJECT('args_hash', pending_hash))``。
     """
     ctx = AgentTask.context_snapshot
-    pending_hash = func.json_extract(ctx, "$.run.pending_approval.args_hash")
-    decisions = func.json_extract(ctx, "$.run.approval_decisions")
+    pending_hash = _json_fragment(ctx, "$.run.pending_approval.args_hash")
+    decisions = _json_fragment(ctx, "$.run.approval_decisions")
     dialect = db.get_bind().dialect.name
     if dialect == "sqlite":
-        each = func.json_each(ctx, "$.run.approval_decisions").table_valued("value").alias("dec")
+        # CASE 已对非法 JSON 返回 NULL；json_each(NULL) 无行（毒丸快照不炸）。
+        each = func.json_each(decisions).table_valued("value").alias("dec")
         already = (
             select(1)
             .select_from(each)
@@ -526,21 +527,25 @@ async def _query_pending_page(
         requester_id=requester_id,
         created_before=created_before,
     )
+    pending_requested_at = _json_fragment(
+        AgentTask.context_snapshot, "$.run.pending_approval.requested_at"
+    )
     if tool_name:
         conditions.append(
-            func.json_extract(AgentTask.context_snapshot, "$.run.pending_approval.tool_name")
+            _json_fragment(AgentTask.context_snapshot, "$.run.pending_approval.tool_name")
             == tool_name
         )
     after = _to_naive_utc(created_after)
     if after is not None:
         conditions.append(
-            cast(
-                func.json_extract(
-                    AgentTask.context_snapshot, "$.run.pending_approval.requested_at"
-                ),
-                Float,
-            )
-            >= after.replace(tzinfo=UTC).timestamp()
+            cast(pending_requested_at, Float) >= after.replace(tzinfo=UTC).timestamp()
+        )
+    before = _to_naive_utc(created_before)
+    if before is not None:
+        # created_before 过滤的是**审批请求时间**（requested_at），不是任务创建
+        # 时间；后者只是任务级粗上界，不能替代审批时间语义。
+        conditions.append(
+            cast(pending_requested_at, Float) <= before.replace(tzinfo=UTC).timestamp()
         )
 
     total = int(
@@ -559,12 +564,7 @@ async def _query_pending_page(
         )
         .where(*conditions)
         .order_by(
-            cast(
-                func.json_extract(
-                    AgentTask.context_snapshot, "$.run.pending_approval.requested_at"
-                ),
-                Float,
-            ).desc(),
+            cast(pending_requested_at, Float).desc(),
             AgentTask.id.desc(),
         )
         .offset((page - 1) * page_size)
@@ -700,14 +700,11 @@ async def _scan_non_pending(
         where.append("created_at <= :before")
         params["before"] = before
     if status_filter in ("approved", "rejected", "decided"):
-        where.append(f"json_extract({ctx}, '$.run.approval_decisions') IS NOT NULL")
+        where.append(f"{decisions_frag} IS NOT NULL")
     elif status_filter in ("expired", "cancelled"):
-        where.append(f"json_extract({ctx}, '$.run.pending_approval') IS NOT NULL")
+        where.append(f"{pending_frag} IS NOT NULL")
     else:
-        where.append(
-            f"(json_extract({ctx}, '$.run.approval_decisions') IS NOT NULL "
-            f"OR json_extract({ctx}, '$.run.pending_approval') IS NOT NULL)"
-        )
+        where.append(f"({decisions_frag} IS NOT NULL OR {pending_frag} IS NOT NULL)")
     select_pending = pending_frag if need_pending else "NULL"
     raw_sql = (
         "SELECT id, user_id, session_id, status, created_at, last_error_type, "
@@ -1145,7 +1142,7 @@ async def _scan_pending_rows(
     decisions_frag = f"CASE WHEN {valid} THEN json_extract({ctx}, '$.run.approval_decisions') END"
     where = [
         "organization_id = :org_id",
-        f"json_extract({ctx}, '$.run.pending_approval') IS NOT NULL",
+        f"{pending_frag} IS NOT NULL",
         # 完成的 run 不可能仍有待审批（决策会 pop pending）；排除 COMPLETED
         # 让 MySQL 能先按 status 索引收敛，避免为 20k 完成行做 JSON 全扫。
         "status IN ('WAITING_APPROVAL', 'CANCELLED', 'FAILED', 'REJECTED', 'ABANDONED')",

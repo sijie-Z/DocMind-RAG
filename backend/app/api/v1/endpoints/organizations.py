@@ -1485,7 +1485,10 @@ ApprovalStatusQuery = Literal[
         "回答/prompt）。组织管理员 + VIEW_ORGANIZATION 可见全组织；普通成员"
         "只看自己的审批；跨组织/不存在统一 404。"
     ),
-    dependencies=[Depends(_ensure_org_visible_or_404)],
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(require_scope("chat:read")),
+    ],
 )
 async def list_organization_approvals(
     org_id: int,
@@ -1537,7 +1540,10 @@ async def list_organization_approvals(
         "pending_total（含过期残留）与 expired_count。供前端菜单角标有界频率"
         "轮询；普通成员只统计自己的审批，组织管理员统计全组织。跨组织 404。"
     ),
-    dependencies=[Depends(_ensure_org_visible_or_404)],
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(require_scope("chat:read")),
+    ],
 )
 async def get_organization_approval_counts(
     org_id: int,
@@ -1567,7 +1573,10 @@ async def get_organization_approval_counts(
         "脱敏摘要与关联 run 元数据；跨组织/不存在/无权查看统一 404（不泄露"
         "归属）。不返回 query/回答/prompt/完整参数。"
     ),
-    dependencies=[Depends(_ensure_org_visible_or_404)],
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(require_scope("chat:read")),
+    ],
 )
 async def get_organization_approval_detail(
     org_id: int,

@@ -217,6 +217,56 @@ def test_summarize_redacts_nested_sensitive_keys():
     assert "trace-1" in text
 
 
+def test_summarize_caps_huge_input_scan():
+    """超大参数不得整段跑正则：只扫描前 64KB，且很快返回。"""
+    huge = "password=hunter2-big " + ("A" * 50_000_000)
+    started = time.perf_counter()
+    summary = approval.summarize_tool_args({"blob": huge})
+    elapsed = time.perf_counter() - started
+    text = " ".join(summary["args_summary"])
+    assert "hunter2-big" not in text
+    assert summary["args_redacted"] is True
+    assert len(text) < 200
+    assert elapsed < 1.0, f"50MB 参数扫描耗时 {elapsed:.2f}s，超过上限"
+    assert approval._MAX_SCAN_CHARS <= 64 * 1024
+
+
+def test_summarize_redacts_empty_username_urls_live_keys_and_long_keys():
+    """空用户名连接串、sk_live_、裸 JWT、超长敏感键都必须被脱敏。"""
+    long_key = "prefix_" + "b" * 60 + "_password"
+    summary = approval.summarize_tool_args(
+        {
+            "redis": "redis://:s3cr3tpw@cache:6379/0",
+            "mongo": "mongodb://:hunter2@db:27017/app",
+            "stripe": "sk_live_51Habcdefghijklmnop",
+            "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            long_key: "long-key-plaintext-value",
+        }
+    )
+    text = " ".join(summary["args_summary"])
+    assert summary["args_redacted"] is True
+    for leaked in (
+        "s3cr3tpw",
+        "hunter2",
+        "sk_live_51H",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "long-key-plaintext-value",
+    ):
+        assert leaked not in text, (leaked, text)
+    # 连接串保留主机信息（便于定位），只吞掉 userinfo
+    assert "cache:6379" in text
+
+
+def test_summarize_redacts_oversized_keys_conservatively():
+    """超长键不跑正则（防 DoS），按敏感处理，值不进入摘要。"""
+    oversized = "safe-" + "z" * 2000
+    summary = approval.summarize_tool_args({oversized: "plain-oversized-value"})
+    text = " ".join(summary["args_summary"])
+    assert summary["args_redacted"] is True
+    assert "plain-oversized-value" not in text
+    assert "[REDACTED]" in text
+
+
 def test_rows_map_pending_expired_and_cancelled():
     now = time.time()
     pending = _pending(requested_at=now - 5)
