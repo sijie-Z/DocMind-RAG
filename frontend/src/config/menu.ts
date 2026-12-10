@@ -95,7 +95,8 @@ export const SIDEBAR_MENU_GROUPS: MenuGroupDef[] = [
       { routeName: 'AgentRuns', i18nKey: 'menu.agentRuns', icon: 'pulse' },
       { routeName: 'AuditLogs', i18nKey: 'menu.auditLogs', icon: 'document-text', platformOnly: true },
       { routeName: 'Monitoring', i18nKey: 'menu.monitoring', icon: 'pulse', platformOnly: true },
-      { routeName: 'McpServers', i18nKey: 'menu.mcpServers', icon: 'server', platformOnly: true },
+      // F2：组织管理员也可管理本组织 server / 全局 server 的本组织策略。
+      { routeName: 'McpServers', i18nKey: 'menu.mcpServers', icon: 'server' },
     ],
   },
 ]

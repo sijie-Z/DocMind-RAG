@@ -8,7 +8,7 @@
     "frontend_routes": 53,
     "registered_tools": 32,
     "default_tools": 10,
-    "http_route_decorators": 363,
+    "http_route_decorators": 371,
     "websocket_route_decorators": 3
   },
   "sources": {

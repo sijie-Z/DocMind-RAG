@@ -60,7 +60,13 @@ _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 @dataclass
 class MCPServerConfig:
-    """一个 MCP server 的完整定义（已校验、已展开环境变量）。"""
+    """一个 MCP server 的完整定义（已校验、已展开环境变量）。
+
+    批次五十五后本 dataclass 也承载 DB（迁移 070）配置的运行时视图：
+    ``server_id`` / ``organization_id`` 标识真源行与租户归属；``tool_allowlist``
+    是组织收窄后的工具名单（None = 不限制）；``allow_private_network`` /
+    ``verify_tls`` 是安全开关（仅在平台管理员路径可开）。
+    """
 
     name: str
     transport: str = "stdio"
@@ -77,6 +83,60 @@ class MCPServerConfig:
     # transport in ("http", "sse")
     url: str = ""
     headers: dict[str, str] = field(default_factory=dict)
+
+    # ── DB 配置视图 / 安全（批次五十五）────────────────────────────────
+    server_id: int | None = None
+    organization_id: int | None = None
+    allow_private_network: bool = False
+    verify_tls: bool = True
+    rate_limit: int = 10
+    # None = 不限制；[] = 明确无工具；非空 = 名单内工具才注册/可见。
+    tool_allowlist: list[str] | None = None
+
+    @property
+    def scope_key(self) -> str:
+        """进程内稳定身份（与 manager.key_for 同口径）。"""
+        return f"o{int(self.organization_id)}:{self.name}" if self.organization_id else self.name
+
+
+def config_from_row(row: Any) -> MCPServerConfig:
+    """DB 行 → ``MCPServerConfig``（纯映射，不发起连接、不解密）。
+
+    headers/env 由调用方（store 层）解密后传入，避免把密钥读取散到多处。
+    """
+    import json
+
+    args_raw = row.args
+    try:
+        args = json.loads(args_raw) if args_raw else []
+    except (TypeError, ValueError):
+        args = []
+    if not isinstance(args, list):
+        args = []
+    is_org_scoped = bool(row.organization_id)
+    return MCPServerConfig(
+        name=str(row.name),
+        transport=str(row.transport),
+        enabled=bool(row.enabled),
+        description=str(row.description or ""),
+        timeout=float(row.timeout or DEFAULT_TIMEOUT),
+        command=str(row.command or ""),
+        args=[str(a) for a in args],
+        env={},
+        cwd=str(row.cwd) if row.cwd else None,
+        url=str(row.url or ""),
+        headers={},
+        server_id=int(row.id) if row.id is not None else None,
+        organization_id=int(row.organization_id) if row.organization_id else None,
+        # F1：组织私有行永远不允许继承私网豁免/关闭 TLS（历史脏数据在此收敛）。
+        allow_private_network=bool(row.allow_private_network) and not is_org_scoped,
+        verify_tls=bool(row.verify_tls) or is_org_scoped,
+        rate_limit=int(row.rate_limit or 10),
+    )
+
+
+def validate_transport(transport: str) -> str | None:
+    return _TRANSPORT_ALIASES.get(str(transport or "").strip().lower())
 
 
 def default_config_path() -> Path:

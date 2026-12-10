@@ -78,6 +78,14 @@ const expectedDomains = [
 ]
 
 describe('sidebar menu domains', () => {
+  it('MCP 管理项对组织管理员可见（不再 platformOnly）', () => {
+    const item = SIDEBAR_MENU_GROUPS.flatMap((g) => g.items).find(
+      (i) => i.routeName === 'McpServers',
+    )
+    expect(item).toBeTruthy()
+    expect(item?.platformOnly).not.toBe(true)
+  })
+
   it('has exactly six scenario domains in the agreed order', () => {
     expect(SIDEBAR_MENU_GROUPS.map((g) => g.groupI18nKey)).toEqual(
       expectedDomains.map((d) => d.key),
