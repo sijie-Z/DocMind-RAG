@@ -224,9 +224,15 @@ def test_agent_llm_call_sites_use_failover_entry():
     assert offenders == [], f"Agent 主链路不得直接调用 client.chat.completions.create: {offenders}"
 
     # 每个模块必须真实引用统一入口（防止"删掉直接调用但也没接 failover"）。
+    # allow_failover 是个人模型隔离的必需参数：缺任一模块即视为绕过契约，
+    # 且不得被硬编码为 True（个人客户端必须显式禁用切换链）。
     for rel in _AGENT_MODULES:
         text = (_BACKEND / rel).read_text(encoding="utf-8")
         assert "create_chat_completion" in text, f"{rel} 未接入统一 LLM 入口"
+        allow_lines = [line for line in text.splitlines() if "allow_failover" in line]
+        assert allow_lines, f"{rel} 未显式声明 allow_failover"
+        for line in allow_lines:
+            assert "not " in line, f"{rel} 的 allow_failover 必须由个人模型判定，禁止硬编码: {line}"
 
 
 # ── A2：StepRunner 错误分类矩阵 ──────────────────────────────────────────
@@ -373,12 +379,29 @@ def test_primary_call_keeps_legacy_jsonl_key_set(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_executor_step_attribution_crosses_wait_for_task_boundary(local_registry):
-    """StepRunner(asyncio.wait_for) 的 Task 边界不得吞掉归因（sink 契约）。"""
+async def test_executor_step_attribution_comes_from_explicit_sink(local_registry, monkeypatch):
+    """归因必须经显式 attribution_sink 承接，不能依赖 Task 内 contextvar 传播。
+
+    替身入口只写 sink、**不碰 contextvar**：若执行器不再传递或不再读取 sink，
+    本用例在任何 Python 版本都 RED（3.12 的 wait_for 上下文传播不能兜底）。
+    """
     _register_probe(local_registry, "unused_probe")
-    llm = RecordingLLM(["direct answer"])
-    executor = Executor(llm, _config(), UnusedMemory())
-    ctx = ExecutionContext(query="q", task_id="b59-attribution")
+    seen: dict = {}
+
+    async def fake_create(
+        client, *, read_timeout, allow_failover=True, attribution_sink=None, **kwargs
+    ):
+        seen["sink"] = attribution_sink
+        seen["allow_failover"] = allow_failover
+        if isinstance(attribution_sink, dict):
+            attribution_sink["attribution"] = LLMAttribution(
+                provider="sink-provider", model="sink-model", failover=True
+            )
+        return _response(content="sink answer")
+
+    monkeypatch.setattr(executor_module, "create_chat_completion", fake_create)
+    executor = Executor(RecordingLLM([]), _config(), UnusedMemory())
+    ctx = ExecutionContext(query="q", task_id="b59-sink")
     step, plan = _step_and_plan("unused_probe")
 
     events = [
@@ -394,9 +417,53 @@ async def test_executor_step_attribution_crosses_wait_for_task_boundary(local_re
         )
     ]
 
-    assert any(event.type == "chunk" and event.content == "direct answer" for event in events)
-    assert ctx.llm_attribution["calls"] == 1
-    assert ctx.llm_attribution["providers"] == {"primary": 1}
+    assert isinstance(seen.get("sink"), dict), "统一入口必须收到显式 attribution_sink"
+    assert seen.get("allow_failover") is True, "服务端客户端允许 failover"
+    assert any(event.type == "chunk" and event.content == "sink answer" for event in events)
+    assert ctx.llm_attribution["providers"] == {"sink-provider": 1}
+    assert ctx.llm_attribution["models"] == {"sink-model": 1}
+    assert ctx.llm_attribution["failover_calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_user_key_client_disables_failover(local_registry, monkeypatch):
+    """个人模型客户端必须显式 allow_failover=False（提示词不得跨租户外泄）。"""
+    from app.core.llm_failures import mark_user_llm_client
+
+    _register_probe(local_registry, "unused_probe")
+    client = RecordingLLM(["user answer"])
+    mark_user_llm_client(client)
+    seen: dict = {}
+
+    async def fake_create(
+        client, *, read_timeout, allow_failover=True, attribution_sink=None, **kwargs
+    ):
+        seen["allow_failover"] = allow_failover
+        if isinstance(attribution_sink, dict):
+            attribution_sink["attribution"] = LLMAttribution(
+                provider="primary", model="user-model", failover=False
+            )
+        return _response(content="user answer")
+
+    monkeypatch.setattr(executor_module, "create_chat_completion", fake_create)
+    executor = Executor(client, _config(), UnusedMemory())
+    step, plan = _step_and_plan("unused_probe")
+
+    events = [
+        event
+        async for event in executor._execute_step_once(
+            step=step,
+            plan=plan,
+            history=None,
+            organization_id=1,
+            user_id=7,
+            enable_thinking=False,
+            ctx=None,
+        )
+    ]
+
+    assert seen.get("allow_failover") is False, "个人模型客户端必须禁用 failover 链"
+    assert any(event.type == "chunk" and event.content == "user answer" for event in events)
 
 
 @pytest.mark.asyncio
@@ -514,7 +581,8 @@ async def test_safe_tool_failure_injects_tool_role_observation(local_registry):
 
 @pytest.mark.asyncio
 async def test_duplicate_tool_failures_are_deduped_in_recovery_context(local_registry):
-    _register_probe(local_registry, "safe_dup", outcomes=("timeout", "ok"))
+    """同一 attempt 内两个相同 (tool,args,error) 失败 → 只注入一条观察。"""
+    _register_probe(local_registry, "safe_dup", outcomes=("timeout", "timeout", "ok"))
     llm = RecordingLLM(
         [
             [("safe_dup", {"q": "x"}, "call-a"), ("safe_dup", {"q": "x"}, "call-b")],
@@ -527,6 +595,11 @@ async def test_duplicate_tool_failures_are_deduped_in_recovery_context(local_reg
 
     tool_messages = _tool_role_messages(_main_llm_calls(llm)[1])
     assert len(tool_messages) == 1, "相同 (tool,args,error) 只注入一次观察"
+    # 去重键相同但调用 id 不同：注入的 tool 消息必须回应其中一个真实 call id。
+    recovery_call = _main_llm_calls(llm)[1]
+    assistant_calls = [msg for msg in recovery_call["messages"] if msg.get("role") == "assistant"]
+    assert len(assistant_calls) == 1
+    assert assistant_calls[0]["tool_calls"][0]["id"] in {"call-a", "call-b"}
 
 
 @pytest.mark.asyncio

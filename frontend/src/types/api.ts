@@ -191,11 +191,17 @@ export interface RateLimitInfo {
 /** 批次五十九：检索/重排部分降级的结构化机器码（后端 degradation_sink）。 */
 export interface RetrievalDegradation {
   rerank?: {
+    /** 降级阶段标识（rerank）/机器码（rerank_degraded），批次五十九。 */
+    phase?: string
+    code?: string
     status?: string
     path?: string
     reason?: string
   }
   retrieval?: {
+    /** 降级阶段标识（retrieval）/机器码（retrieval_degraded），批次五十九。 */
+    phase?: string
+    code?: string
     status?: string
     degraded_arms?: string[]
     failed_sub_queries?: string[]

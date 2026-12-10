@@ -701,6 +701,8 @@ class RAGPipeline:
                     # 批次五十九：非 debug 调用方也可通过 sink 得知降级（只写机器码）。
                     if degradation_sink is not None:
                         degradation_sink["rerank"] = {
+                            "phase": "rerank",
+                            "code": "rerank_degraded",
                             "status": "degraded",
                             "path": str(rerank_info.get("path") or "unknown")[:64],
                             "reason": str(rerank_info.get("reason") or "unknown")[:64],
@@ -828,6 +830,8 @@ class RAGPipeline:
                 # 不含查询原文或异常正文）。
                 if degradation_sink is not None:
                     degradation_sink["retrieval"] = {
+                        "phase": "retrieval",
+                        "code": "retrieval_degraded",
                         "status": "degraded",
                         "degraded_arms": sorted({r.split(":", 1)[0] for r in degraded_reasons})[:5],
                         "failed_sub_queries": [

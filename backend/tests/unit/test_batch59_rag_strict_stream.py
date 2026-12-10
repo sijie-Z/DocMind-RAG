@@ -26,7 +26,7 @@ import pytest
 
 from app.models.chat import MessageType
 from app.rag.errors import LLMStreamInterruptedError
-from app.services.chat_service import run_rag_pipeline
+from app.services.chat_service import RAGEvent, run_rag_pipeline
 
 
 def _hit(chunk_id: str = "d1_c1") -> dict:
@@ -339,3 +339,89 @@ def test_strict_no_evidence_message_passes_public_whitelist():
 
     interrupted = "回答生成中断，已生成的部分内容未保存；请重试"
     assert public_rag_error_content(interrupted) == interrupted
+
+
+# ── 6. chat SSE/WS 投影：结构化字段真的下发（不是只停在 RAGEvent.debug_data）──
+
+
+def test_chat_sse_warning_projection_carries_typed_degradation():
+    from app.api.v1.endpoints.chat import rag_warning_sse_payload
+
+    degradation = {
+        "rerank": {
+            "phase": "rerank",
+            "code": "rerank_degraded",
+            "status": "degraded",
+            "path": "noop",
+            "reason": "all_rerank_paths_failed",
+        },
+        "retrieval": {
+            "phase": "retrieval",
+            "code": "retrieval_degraded",
+            "status": "degraded",
+            "degraded_arms": ["vector_arm_error"],
+            "failed_sub_queries": ["#0:RuntimeError"],
+        },
+    }
+    event = RAGEvent(
+        type="warning",
+        content="检索能力部分降级（重排或部分召回路径未生效），回答可能不完整",
+        conversation_id="c1",
+        debug_data={
+            "degradation": degradation,
+            "citation_validation": "missing",
+            "best_effort": True,
+        },
+    )
+
+    payload = rag_warning_sse_payload(event)
+
+    assert payload["conversationId"] == "c1"
+    assert payload["degradation"]["rerank"]["code"] == "rerank_degraded"
+    assert payload["degradation"]["rerank"]["phase"] == "rerank"
+    assert payload["degradation"]["rerank"]["reason"] == "all_rerank_paths_failed"
+    assert payload["degradation"]["retrieval"]["code"] == "retrieval_degraded"
+    assert payload["citationValidation"] == "missing"
+    assert payload["bestEffort"] is True
+    serialized = json.dumps(payload, ensure_ascii=False)
+    assert "Traceback" not in serialized
+    assert "secret-upstream-body" not in serialized
+
+
+def test_chat_sse_error_projection_carries_interrupted_code_without_raw_text():
+    from app.api.v1.endpoints.chat import rag_error_sse_payload
+
+    event = RAGEvent(
+        type="error",
+        content="回答生成中断，已生成的部分内容未保存；请重试",
+        conversation_id="c1",
+        debug_data={"error_code": "LLM_STREAM_INTERRUPTED", "partial_chars": 12},
+    )
+    payload = rag_error_sse_payload(event)
+
+    assert payload["code"] == "LLM_STREAM_INTERRUPTED"
+    assert payload["partial_chars"] == 12
+    assert payload["content"] == "回答生成中断，已生成的部分内容未保存；请重试"
+
+    # 白名单外的原始异常文本不得进入错误帧（统一投影仍过 public 白名单）。
+    raw = RAGEvent(
+        type="error",
+        content="RuntimeError: upstream boom secret-upstream-body",
+        debug_data={"error_code": "LLM_STREAM_INTERRUPTED", "partial_chars": 3},
+    )
+    raw_payload = rag_error_sse_payload(raw)
+    assert "secret-upstream-body" not in raw_payload["content"]
+    assert raw_payload["code"] == "LLM_STREAM_INTERRUPTED"
+
+
+def test_chat_sse_projection_omits_absent_optional_fields():
+    """旧帧键集不涨：无降级/无 code 时不写可选键。"""
+    from app.api.v1.endpoints.chat import rag_error_sse_payload, rag_warning_sse_payload
+
+    warning = rag_warning_sse_payload(
+        RAGEvent(type="warning", content="落库失败", conversation_id="c2")
+    )
+    assert set(warning) == {"content", "conversationId"}
+
+    error = rag_error_sse_payload(RAGEvent(type="error", content="无权访问该会话"))
+    assert set(error) == {"content"}
