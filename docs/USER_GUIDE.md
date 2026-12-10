@@ -4,7 +4,7 @@
 >
 > 本文只做**引述**，不做第二套真源：
 > - 端口、凭据、服务编排以 `backend/docker-compose.yml` 与 `backend/.env.docker.example` 为准；
-> - 关键数字（32 个内置工具 / 默认注入 10 个工具 / 39 个端点模块 / 52 条前端路由 / 25 种 SSE 事件）以 `docs/facts.json` 为单一事实源；README、架构页等既有锚点由 `backend/scripts/check_doc_facts.py` 在 CI 逐 PR 校验，本文数字与之一致（工具/端点/路由/SSE 锚点已纳入 CI 校验）；
+> - 关键数字（32 个内置工具 / 默认注入 10 个工具 / 39 个端点模块 / 53 条前端路由 / 25 种 SSE 事件）以 `docs/facts.json` 为单一事实源；README、架构页等既有锚点由 `backend/scripts/check_doc_facts.py` 在 CI 逐 PR 校验，本文数字与之一致（工具/端点/路由/SSE 锚点已纳入 CI 校验）；
 > - 架构与设计动机见 `README.md`、`AGENT_ARCHITECTURE.md`、`docs/decisions/`。
 >
 > 英文版：[USER_GUIDE_EN.md](USER_GUIDE_EN.md)
@@ -594,6 +594,8 @@ Agent 工作台（`/agent`）是「可干预 Agent」的主界面：左侧计划
 **回放**：`GET /api/v1/agent/tasks/{task_id}/replay?format=json|text` 返回该次运行的执行快照（步骤、工具调用、结果、决策、失败、token 与耗时时间线）；`format=text` 为 CLI 风格文本。快照正常写入 Redis（7 天 TTL）；本地 `benchmark/replay/{task_id}.json` **只在 Redis 写入失败时**作为兜底落盘，读取时先 Redis 后本地——Redis 正常时 TTL 过期后本地通常没有副本。`GET /agent/tasks/{id}` 与任务列表里的 `has_replay` 表示是否可回放。离线命令需在 `backend/` 目录执行：`python -m benchmark.replay <task_id>`、`python -m benchmark.replay --diff <a> <b>`、`--list`。前端入口是运行记录里的回放按钮与 `ReplayTimeline.vue`，支持 `?id=<task_id>` 深链。
 
 **组织级运行与成本控制台（批次五十）**：路由 `/agent/runs`（管理菜单，组织管理员可见）。`GET /api/v1/organizations/{org_id}/agent-runs` 分页查询本组织 run（默认 20、上限 50；可按创建时间范围、状态、主模型、`error_type`、`task_id`、会话过滤），返回 run 状态、tokens、成本、主模型、步骤/耗时；`GET .../{task_id}/trace` 返回 run 元数据、脱敏步骤时间线（复用回放）、按模型 token/成本分解、LLM 调用级元数据（`LLM_CALL_LOG_ENABLED` 开启且日志仍在时含延迟/请求 id/span 层级，否则优雅降级为空）与错误摘要；`GET .../export`、`GET .../{task_id}/trace/export` 导出 CSV（≤10,000 行，表头固定，导出写审计 `agent_trace_export`）。权限为组织管理员 + `VIEW_ORGANIZATION`，跨组织统一 404；响应不包含 query、回答正文、prompt 或密钥。
+
+**统一审批收件箱（批次五十六）**：路由 `/approvals`（工作台菜单，所有登录成员可见；普通成员只看本人审批，组织管理员 + `VIEW_ORGANIZATION` 看全组织）。`GET /api/v1/organizations/{org_id}/approvals` 按 `pending/approved/rejected/decided/expired/cancelled/all` 分页（默认 20、上限 50）并按审批创建时间倒序，支持 `task_id/session_id/tool_name/requester_id/created_after/created_before` 过滤；返回工具名、**脱敏/截断后的参数摘要**、请求人、时间、状态、决定人与关联 run 状态，不返回完整参数/密钥/query/回答/prompt。`GET .../approvals/counts` 返回同一可见范围的 `pending_count` 供菜单角标有界轮询；`GET .../approvals/{approval_id}`（`<task_id>:<args_hash>`）返回详情。决策复用既有 `POST /agent/tasks/{task_id}/approval`：请求人本人或本组织审批管理员可决定，重复/过期决策按 409 明确提示；审批超时如实映射 `expired`，取消任务残留审批映射 `cancelled`，已决记录不会重复列 pending。跨组织/无权访问统一 404。API Key 读取收件箱需 `chat:read` scope；管理员代答后的续跑始终以任务所有者身份执行，失败路径会归还 inline 租约。
 
 **边界**：
 

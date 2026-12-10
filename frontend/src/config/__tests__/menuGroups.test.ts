@@ -37,7 +37,7 @@ const getByPath = (obj: Locale, path: string): unknown =>
 const expectedDomains = [
   {
     key: 'menu.groupWorkspace',
-    routes: ['Dashboard'],
+    routes: ['Dashboard', 'Approvals'],
     adminOnly: false,
   },
   {

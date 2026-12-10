@@ -332,11 +332,11 @@ def test_readme_module_counts_match_code():
     assert counts == {
         "endpoints": 39,
         "routers": 39,
-        "services": 64,
+        "services": 65,
         "models": 36,
-        "views": 27,
-        "route_records": 52,
-        "route_names": 47,
+        "views": 28,
+        "route_records": 53,
+        "route_names": 48,
     }, f"代码侧计数已漂移: {counts}；请同步 README 与本测试"
 
     def _api_table_data_rows(rel: str, start: str) -> int:
@@ -465,10 +465,10 @@ def test_readme_module_counts_match_code():
             "39 个端点模块",
             "注册 39 个模块",
             "39 个文件",
-            "64 个服务",
+            "65 个服务",
             "36 个模型文件",
-            "27 个页面模块，52 条路由记录 / 47 条具名路由",
-            "52 条路由记录（47 条具名路由",
+            "28 个页面模块，53 条路由记录 / 48 条具名路由",
+            "53 条路由记录（48 条具名路由",
         ],
     )
     _assert_absent(
@@ -579,10 +579,10 @@ def test_readme_module_counts_match_code():
             "39 endpoint modules",
             "39 modules registered",
             "39 files",
-            "64 services",
+            "65 services",
             "36 model files",
-            "27 page modules, 52 route records / 47 named routes",
-            "52 route records (47 named routes",
+            "28 page modules, 53 route records / 48 named routes",
+            "53 route records (48 named routes",
         ],
     )
 
