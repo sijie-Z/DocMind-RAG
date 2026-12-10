@@ -63,7 +63,9 @@ class MCPServerConfig(Base):
     )
     scope_key: Mapped[int] = mapped_column(
         Integer,
-        Computed(SCOPE_KEY_EXPRESSION, persisted=True),
+        # VIRTUAL 而非 STORED：MySQL 禁止“作为 STORED 生成列基列的外键”使用
+        # ON DELETE CASCADE（错误 1215）；VIRTUAL 列可建唯一索引且允许级联。
+        Computed(SCOPE_KEY_EXPRESSION, persisted=False),
         nullable=False,
         comment="生成列：COALESCE(organization_id, 0)，用于 NULL 安全的唯一约束",
     )

@@ -205,8 +205,14 @@ def test_migration_070_single_head_and_round_trip(tmp_path, monkeypatch):
     assert META in tables and _column_names(db_path, META) == META_COLUMNS
     assert _column_info(db_path, META, "key")[5] == 1
 
-    # scope_key 是生成列（PRAGMA table_info 的 hidden 字段非 0）。
+    # scope_key 是 VIRTUAL 生成列（MySQL 下 STORED 会让 organization_id 的
+    # ON DELETE CASCADE 外键创建失败，错误 1215）。
     assert _column_info(db_path, CONFIGS, "scope_key")[6] in (2, 3)
+    with sqlite3.connect(str(db_path)) as conn:
+        ddl = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (CONFIGS,)
+        ).fetchone()[0]
+    assert "VIRTUAL" in ddl.upper(), "scope_key 必须是 VIRTUAL 生成列（MySQL FK CASCADE）"
     assert _column_info(db_path, CONFIGS, "organization_id")[3] == 0
     assert _column_info(db_path, CONFIGS, "enabled")[4] == "0"
     assert _column_info(db_path, CONFIGS, "verify_tls")[4] in ("1", "'1'")

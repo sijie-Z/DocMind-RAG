@@ -2350,6 +2350,7 @@ export default {
     command: 'コマンド',
     args: '引数（1 行に 1 つ）',
     cwd: '作業ディレクトリ',
+    optional: '任意',
     headers: 'Headers（1 行に KEY=VALUE、保存後はマスク表示）',
     env: '環境変数（1 行に KEY=VALUE、保存後はマスク表示）',
     keepSecretHint: '空欄の場合は保存済みの値を維持します',

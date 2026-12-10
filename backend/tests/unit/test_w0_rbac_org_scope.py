@@ -15,7 +15,8 @@
 - L  仅 users.role='admin'（无 is_superuser、无 OrgAdmin 关联）—— 回归靶心
 
 真 SQLite（``Base.metadata.create_all``）+ ``httpx.ASGITransport``，不连
-MySQL/Redis/ES；manuals/MCP/llm-config 属平台级，组织管理员一律 403。
+MySQL/Redis/ES；manuals/llm-config 属平台级，组织管理员一律 403；MCP 管理面
+按组织作用域开放（见单独的 org-scoped 契约用例）。
 """
 
 from types import SimpleNamespace
@@ -318,7 +319,6 @@ async def test_legacy_role_admin_cannot_reach_platform_endpoints(api, monkeypatc
     monkeypatch.setattr("app.agent.mcp.manager.mcp_manager", MCPManager(configs=[]))
 
     cases = [
-        ("GET", "/api/v1/mcp/servers", None),
         ("POST", "/api/v1/prompts/seed", None),
         ("POST", "/api/v1/manuals/", {"title": "x", "content": "y"}),
         ("POST", "/api/v1/organizations/", {"name": "evil-org"}),
@@ -339,12 +339,15 @@ async def test_legacy_role_admin_cannot_reach_platform_endpoints(api, monkeypatc
 
 @pytest.mark.asyncio
 async def test_org_admin_cannot_reach_platform_endpoints(api, monkeypatch):
-    """组织管理员同样不是平台管理员：MCP / 手册写 / llm-config 写 / 建组织 403。"""
+    """组织管理员同样不是平台管理员：手册写 / llm-config 写 / 建组织 403。
+
+    MCP 管理面已改为组织作用域（读 200），单独由
+    ``test_mcp_list_is_org_scoped_not_platform_capability`` 断言契约。
+    """
     from app.agent.mcp.manager import MCPManager
 
     monkeypatch.setattr("app.agent.mcp.manager.mcp_manager", MCPManager(configs=[]))
     cases = [
-        ("GET", "/api/v1/mcp/servers", None),
         ("POST", "/api/v1/manuals/", {"title": "x", "content": "y"}),
         ("POST", "/api/v1/organizations/", {"name": "evil-org"}),
         (
@@ -363,8 +366,89 @@ async def test_org_admin_cannot_reach_platform_endpoints(api, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_mcp_list_is_org_scoped_not_platform_capability(api):
+    """MCP 管理面：组织管理员 200 且仅本组织作用域；legacy role 不获平台能力。"""
+    from app.models.mcp import MCPServerConfig as MCPRow
+
+    async with api.factory() as s:
+        s.add_all(
+            [
+                MCPRow(
+                    id=901,
+                    organization_id=1,
+                    name="org-a-mcp",
+                    transport="http",
+                    url="https://example.com/a",
+                    enabled=True,
+                    headers_encrypted="gAAAAA-super-secret-ciphertext",
+                ),
+                MCPRow(
+                    id=902,
+                    organization_id=2,
+                    name="org-b-mcp",
+                    transport="http",
+                    url="https://example.com/b",
+                    enabled=True,
+                ),
+            ]
+        )
+        await s.commit()
+
+    r = await _call(api, ORG_A_ADMIN, "GET", "/api/v1/mcp/servers")
+    assert r.status_code == 200, r.text
+    data = r.json()["data"]
+    assert data["scope"] == "org"
+    assert data["organization_id"] == 1
+    assert data["can_create"] is True
+    rows = data["servers"]
+    assert [row["id"] for row in rows] == [901], "不得返回其它组织/平台行"
+    assert rows[0]["scope"] == "org" and rows[0]["organization_id"] == 1
+    assert rows[0]["can_manage"] is True
+    assert "ciphertext" not in r.text and "super-secret" not in r.text
+    assert "headers_encrypted" not in r.text
+
+    # 组织管理员不能管理其它组织（404，而非平台能力）。
+    r = await _call(
+        api,
+        ORG_A_ADMIN,
+        "POST",
+        "/api/v1/mcp/servers",
+        json={
+            "name": "cross",
+            "transport": "http",
+            "url": "https://example.com/c",
+            "organization_id": 2,
+            "enabled": False,
+        },
+    )
+    assert r.status_code == 404, r.text
+
+    # users.role='admin' 但无 OrgAdmin 关联：只读本组织作用域，无创建/管理能力。
+    r = await _call(api, LEGACY_ROLE_ADMIN, "GET", "/api/v1/mcp/servers")
+    assert r.status_code == 200, r.text
+    data = r.json()["data"]
+    assert data["scope"] == "org"
+    assert data["can_create"] is False
+    assert all(row["can_manage"] is False for row in data["servers"])
+    assert "ciphertext" not in r.text and "headers_encrypted" not in r.text
+    r = await _call(
+        api,
+        LEGACY_ROLE_ADMIN,
+        "POST",
+        "/api/v1/mcp/servers",
+        json={
+            "name": "legacy",
+            "transport": "http",
+            "url": "https://example.com/d",
+            "enabled": False,
+        },
+    )
+    assert r.status_code == 403, r.text
+
+
+@pytest.mark.asyncio
 async def test_platform_superuser_keeps_platform_access(api, monkeypatch):
-    """超管旁路保留：MCP / 手册写 / 建组织 / seed 正常。"""
+    """超管旁路保留：手册写 / 建组织 / seed 正常；MCP 全局视图 200。"""
     from app.agent.mcp.manager import MCPManager
 
     monkeypatch.setattr("app.agent.mcp.manager.mcp_manager", MCPManager(configs=[]))
@@ -499,7 +583,7 @@ async def test_organization_settings_scope_matrix(api):
     assert r.status_code == 200, r.text
 
 
-# ── 5. 手册 / MCP：平台级，组织管理员只按普通用户口径读取 ─────────────
+# ── 5. 手册：平台级；MCP 管理面按组织作用域（见上方独立用例）─────────
 
 
 @pytest.mark.asyncio

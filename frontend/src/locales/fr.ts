@@ -2358,6 +2358,7 @@ export default {
     command: 'Commande',
     args: 'Arguments (un par ligne)',
     cwd: 'Répertoire de travail',
+    optional: 'Facultatif',
     headers: 'Headers (KEY=VALUE par ligne ; masqués après sauvegarde)',
     env: 'Variables (KEY=VALUE par ligne ; masquées après sauvegarde)',
     keepSecretHint: 'Laisser vide pour conserver les valeurs enregistrées',

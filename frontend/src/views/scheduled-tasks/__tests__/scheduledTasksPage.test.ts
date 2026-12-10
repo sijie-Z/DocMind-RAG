@@ -630,7 +630,6 @@ describe('本地化键完整性（本特性新增键）', () => {
     'scheduler.result.unavailable',
     'scheduler.result.refresh',
     'scheduler.result.refreshed',
-    'mcp.readOnlyNotice',
     'mcp.noServers',
     'mcp.toolCount',
     'mcp.lastError',

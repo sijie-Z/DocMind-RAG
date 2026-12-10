@@ -2369,6 +2369,7 @@ export default {
     command: '命令',
     args: '参数（每行一个）',
     cwd: '工作目录',
+    optional: '可选',
     headers: 'Headers（每行 KEY=VALUE，写入后只显示掩码）',
     env: '环境变量（每行 KEY=VALUE，写入后只显示掩码）',
     keepSecretHint: '留空表示保持已保存值',

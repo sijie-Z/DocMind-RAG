@@ -2362,6 +2362,7 @@ export default {
     command: 'Command',
     args: 'Arguments (one per line)',
     cwd: 'Working directory',
+    optional: 'Optional',
     headers: 'Headers (KEY=VALUE per line; masked after save)',
     env: 'Environment (KEY=VALUE per line; masked after save)',
     keepSecretHint: 'Leave blank to keep saved values',

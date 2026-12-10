@@ -3,8 +3,10 @@
 本迁移创建四张表（三张业务表 + 一次性导入标记表），幂等、单 head、MySQL 安全 downgrade：
 
 - ``mcp_server_configs``：平台全局（organization_id NULL）/组织私有 server。
-  ``scope_key`` 是 ``COALESCE(organization_id, 0)`` 的 STORED 生成列，
-  ``(scope_key, name)`` 唯一——直接对可空 organization_id 建 UNIQUE 在 MySQL
+  ``scope_key`` 是 ``COALESCE(organization_id, 0)`` 的 VIRTUAL 生成列
+  （MySQL 不允许 STORED 生成列基列的外键带 ON DELETE CASCADE；VIRTUAL 可建
+  唯一索引且保留级联），``(scope_key, name)`` 唯一——直接对可空 organization_id
+  建 UNIQUE 在 MySQL
   下允许多个 NULL，全局同名 server 会重复。``headers_encrypted`` /
   ``env_encrypted`` 只存 Fernet 密文。
 - ``mcp_org_enablements``：组织收窄策略（enabled / tool_allowlist），
@@ -88,7 +90,9 @@ def upgrade() -> None:
             sa.Column(
                 "scope_key",
                 sa.Integer(),
-                sa.Computed("COALESCE(organization_id, 0)", persisted=True),
+                # VIRTUAL：MySQL 不允许“STORED 生成列基列”的外键带 CASCADE；
+                # VIRTUAL 可建唯一索引并保留 organization_id 的级联语义。
+                sa.Computed("COALESCE(organization_id, 0)", persisted=False),
                 nullable=False,
                 comment="生成列：COALESCE(organization_id, 0)，NULL 安全唯一约束",
             ),
