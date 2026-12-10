@@ -301,6 +301,47 @@ def validate_outbound_webhook_runtime(settings_obj: Settings) -> None:
         ) from exc
 
 
+def validate_im_runtime(settings_obj: Settings) -> None:
+    """IM 网关 fail-closed 启动校验（批次五十七）。
+
+    ``IM_GATEWAY_ENABLED=true`` 时必须配置合法且**独立**的 Fernet key
+    （``IM_ENCRYPTION_KEY``）：渠道密钥与事件正文加密都依赖它，缺失/非法时
+    宁可启动失败，也不带着“启用了但无法加解密”的状态运行。
+
+    关闭时（默认）不消费该字段，不给既有部署增加必填项。
+    """
+    if not getattr(settings_obj, "IM_GATEWAY_ENABLED", False):
+        return
+    key = (getattr(settings_obj, "IM_ENCRYPTION_KEY", "") or "").strip()
+    if not key:
+        raise ConfigError(
+            "settings.IM_ENCRYPTION_KEY",
+            "IM_GATEWAY_ENABLED=true 时必须配置 IM_ENCRYPTION_KEY（独立 Fernet key，fail-closed）",
+        )
+    try:
+        from cryptography.fernet import Fernet
+
+        Fernet(key.encode("utf-8"))
+    except Exception as exc:
+        raise ConfigError(
+            "settings.IM_ENCRYPTION_KEY",
+            f"不是合法的 Fernet key: {exc}",
+        ) from exc
+    # 独立密钥纪律：IM key 不得与 JWT/webhook/SSO key 复用。
+    for other_field in (
+        "JWT_SECRET_KEY",
+        "SECRET_KEY",
+        "WEBHOOK_ENCRYPTION_KEY",
+        "SSO_ENCRYPTION_KEY",
+    ):
+        other = (getattr(settings_obj, other_field, "") or "").strip()
+        if other and key == other:
+            raise ConfigError(
+                "settings.IM_ENCRYPTION_KEY",
+                f"IM_ENCRYPTION_KEY 不得与 {other_field} 复用（独立数据密钥纪律）",
+            )
+
+
 def validate_sso_runtime(settings_obj: Settings) -> None:
     """企业 SSO fail-closed 启动校验（批次十九）。
 
@@ -451,6 +492,7 @@ def load_settings(profile: str | None = None, patches: list[str] | None = None) 
     _apply_es_index_name(settings_obj)
     validate_webhook_runtime(settings_obj)
     validate_outbound_webhook_runtime(settings_obj)
+    validate_im_runtime(settings_obj)
     validate_sso_runtime(settings_obj)
 
     _settings = settings_obj
@@ -521,6 +563,7 @@ __all__ = [
     "load_settings",
     "mask_secrets",
     "reset_settings",
+    "validate_im_runtime",
     "validate_outbound_webhook_runtime",
     "validate_webhook_runtime",
 ]

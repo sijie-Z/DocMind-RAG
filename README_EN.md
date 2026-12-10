@@ -223,10 +223,10 @@ DocMind/
 │   │   │   └── tools/               #   extended tools (21; 32 built-in tools total)
 │   │   ├── rag/                     # retriever / reranker / pipeline / cache
 │   │   ├── api/v1/
-│   │   │   ├── router.py            # main router (38 modules registered)
-│   │   │   └── endpoints/           # Endpoint implementations (38 files)
+│   │   │   ├── router.py            # main router (39 modules registered)
+│   │   │   └── endpoints/           # Endpoint implementations (39 files)
 │   │   ├── services/                # business services (65 services)
-│   │   ├── models/                  # ORM models (35 model files)
+│   │   ├── models/                  # ORM models (36 model files)
 │   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
 │   ├── tests/                       # backend tests (unit + API + integration)
@@ -242,7 +242,7 @@ DocMind/
 
 ### 🌐 API Layer (`backend/app/api/v1/`)
 
-38 endpoint modules under `/api/v1`:
+39 endpoint modules under `/api/v1`:
 
 | Module | Prefix | Description |
 |--------|--------|-------------|
@@ -282,6 +282,7 @@ DocMind/
 | MCP | `/mcp` | Outbound MCP server status (admin, read-only) and inbound read-only server `/mcp/server` |
 | JSON-RPC | `/rpc` | HTTP JSON-RPC 2.0 (API key + `rpc` scope; gated by `RPC_HTTP_ENABLED`) |
 | User Settings | `/user` | Personal UI preferences |
+| IM Gateway | `/im` | Feishu/DingTalk/Slack inbound verification/decryption, org-scoped channels and binding maps, final-reply outbox, Slack approval interactivity callback (batch 57; gated by `IM_GATEWAY_ENABLED`) |
 | Webhooks | `/webhooks` | Inbound webhook rule management, HMAC-verified delivery, outbox processing (issue #478) |
 | Demo Data | `/demo` | Seed demo documents & data |
 

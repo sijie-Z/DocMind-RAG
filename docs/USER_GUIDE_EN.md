@@ -4,7 +4,7 @@
 >
 > This guide only *references* the sources of truth:
 > - ports, credentials, and service orchestration: `backend/docker-compose.yml` and `backend/.env.docker.example`;
-> - headline numbers (32 built-in tools / 10 tools injected by default / 38 endpoint modules / 53 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
+> - headline numbers (32 built-in tools / 10 tools injected by default / 39 endpoint modules / 53 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
 > - architecture and design rationale: `README.md`, `AGENT_ARCHITECTURE.md`, `docs/decisions/`.
 >
 > 中文版：[USER_GUIDE.md](USER_GUIDE.md)
@@ -695,7 +695,7 @@ Successful login returns an envelope:
 
 ### 5.2 Endpoint modules
 
-There are **38 endpoint modules** (`docs/facts.json` → `endpoint_modules`, derived from the `ROUTER_SPECS` table in `backend/app/api/v1/router.py`):
+There are **39 endpoint modules** (`docs/facts.json` → `endpoint_modules`, derived from the `ROUTER_SPECS` table in `backend/app/api/v1/router.py`):
 
 | Module | Prefix | Purpose |
 |--------|--------|---------|
@@ -733,6 +733,7 @@ There are **38 endpoint modules** (`docs/facts.json` → `endpoint_modules`, der
 | scheduled_tasks | `/api/v1/scheduled-tasks` | scheduled task CRUD / pause / manual run |
 | sessions | `/api/v1/sessions` | session fork / seed / lineage (issue #476) |
 | terminal | `/api/v1/terminal` | container-backed persistent PTY, one-time WS tickets (issue #477) |
+| im_gateway | `/api/v1/im` | IM gateway: Feishu/DingTalk/Slack inbound verification/decryption, channel and binding maps, reply outbox, Slack approval interactivity callback (batch 57) |
 | webhooks | `/api/v1/webhooks` | inbound webhook rules, HMAC-verified delivery, outbox processing (issue #478) |
 | demo | `/api/v1/demo` | demo data |
 | user_settings | `/api/v1/user` | UI preferences |

@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **IM 网关（竞品批次五十七）**：新增迁移 071 三表
+  `im_channel_configs` / `im_channel_bindings` / `im_inbound_events`
+  （组织隔离；渠道 app/signing/verification 密钥与事件/回复正文只存独立
+  `IM_ENCRYPTION_KEY` 的 Fernet 密文，终态清空；`(channel_id,event_id)` 幂等；
+  处理/发送租约 fencing）。入站端点只认证 provider 签名 + channel 绑定：
+  飞书 URL challenge / Encrypt Key AES / `X-Lark-Signature`；钉钉
+  `check_url`（EncodingAESKey AES + Token SHA-1 签名）与机器人
+  `timestamp+sign` 回调；Slack `url_verification` 3s ack / `v0` HMAC /
+  `event_id` 去重。±300s、常量时间比较、body 上限、channel+IP 限流、202 异步、
+  坏签名/重放 401 不落业务。外部身份绑定到 DocMind 用户/会话策略，复用现有
+  `AgentService.chat`/`save_session_interaction`；未映射用户只回绑定引导，
+  不跑 Agent 且绝不跨组织。最终回答经 DB outbox 发送（飞书
+  `im/v1/messages`+`uuid`、钉钉 `sessionWebhook`（域名白名单防 SSRF）、Slack
+  `chat.postMessage`/`response_url`），有界指数退避、不重复回复、发送状态审计。
+  HITL `waiting_approval` 发送脱敏审批通知 + `/agent?id=` 深链；Slack 交互回调
+  验签 + 用户绑定 + 现有 `apply_approval_decision` CAS（越权 403/重复 409），
+  飞书交互卡片未实现（明确边界）。组织设置新增 IM 渠道页（CRUD/密钥写-only
+  轮换/测试发送/绑定映射/入站失败查看，四语、no-purple）；`IM_GATEWAY_ENABLED`
+  默认关闭，无新 Kafka topic。评审修复：加密 provider 事件验签/解密后存归一化
+  事件（worker 正确还原身份/文本）；飞书渠道创建/更新/轮换必须保留签名密钥或
+  验证 Token，无凭据入站一律 401；Slack queue 审批 CAS 后重建 owner/config 并
+  入队 `approval_resume`；回复发送上限在领取前判定（崩溃重领不超发）；确定性
+  会话复用校验组织/所有者/墓碑，停用或移出组织的映射用户只回绑定引导。
 - **公开知识库访问/聊天分析（竞品批次四十六）**：新增迁移 065
   `kb_publication_daily_stats`（`(publication_id, day)` 复合主键、`day` 索引、
   发布删除级联），按 UTC 自然日聚合 views / chat_requests / chat_messages /

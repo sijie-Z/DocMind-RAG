@@ -338,6 +338,19 @@ def _build_metrics() -> dict[str, Any]:
     m["WEBHOOK_RATE_LIMITED_TOTAL"] = Counter(
         "webhook_rate_limited_total", "Webhook deliveries rejected by rate limit"
     )
+    # IM 网关（批次五十七）：入站事件、回复投递、限流、poll 异常。
+    m["IM_INBOUND_EVENTS_TOTAL"] = Counter(
+        "im_inbound_events_total",
+        "IM inbound events by provider and outcome",
+        ["provider", "status"],
+    )
+    m["IM_REPLY_TOTAL"] = Counter(
+        "im_reply_total", "IM reply deliveries by provider and outcome", ["provider", "status"]
+    )
+    m["IM_RATE_LIMITED_TOTAL"] = Counter(
+        "im_rate_limited_total", "IM inbound requests rejected by rate limit"
+    )
+    m["IM_POLL_ERRORS_TOTAL"] = Counter("im_poll_errors_total", "IM outbox poll loop errors")
     # Agent Runtime（批次五十三）：Run 状态计数、审批等待时长、审批恢复次数、
     # 租约过期/对账动作、worker 在飞任务数。worker 侧指标为进程内计数（worker
     # 通过心跳文件暴露存活；/metrics 由 API 进程导出）。
@@ -423,6 +436,10 @@ WEBHOOK_DELIVERY_TOTAL = _LazyMetric("WEBHOOK_DELIVERY_TOTAL")
 WEBHOOK_POLL_ERRORS_TOTAL = _LazyMetric("WEBHOOK_POLL_ERRORS_TOTAL")
 WEBHOOK_IDEMPOTENCY_REDIS_FALLBACK_TOTAL = _LazyMetric("WEBHOOK_IDEMPOTENCY_REDIS_FALLBACK_TOTAL")
 WEBHOOK_RATE_LIMITED_TOTAL = _LazyMetric("WEBHOOK_RATE_LIMITED_TOTAL")
+IM_INBOUND_EVENTS_TOTAL = _LazyMetric("IM_INBOUND_EVENTS_TOTAL")
+IM_REPLY_TOTAL = _LazyMetric("IM_REPLY_TOTAL")
+IM_RATE_LIMITED_TOTAL = _LazyMetric("IM_RATE_LIMITED_TOTAL")
+IM_POLL_ERRORS_TOTAL = _LazyMetric("IM_POLL_ERRORS_TOTAL")
 AGENT_RUN_STATE_TOTAL = _LazyMetric("AGENT_RUN_STATE_TOTAL")
 AGENT_APPROVAL_WAIT_SECONDS = _LazyMetric("AGENT_APPROVAL_WAIT_SECONDS")
 AGENT_APPROVAL_RESUME_TOTAL = _LazyMetric("AGENT_APPROVAL_RESUME_TOTAL")

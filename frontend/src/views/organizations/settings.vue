@@ -104,6 +104,9 @@
           <!-- 批次四十：出站 Webhook（连接器同步失败通知）；secret 只显示一次。 -->
           <OutboundWebhookSection />
 
+          <!-- 批次五十七：IM 网关（飞书/钉钉/Slack）；渠道密钥写-only。 -->
+          <ImGatewaySection />
+
           <n-card :title="t('orgSettings.effectiveTitle')" class="mb-6" :bordered="false">
             <n-table :bordered="false" :single-line="false">
               <thead>
@@ -192,6 +195,7 @@ import { providerLabelKey } from '@/utils/providerLabels'
 import { formatDateTime } from '@/utils/format'
 import PublicKbPanel from '@/components/knowledge/PublicKbPanel.vue'
 import OutboundWebhookSection from '@/components/organization/OutboundWebhookSection.vue'
+import ImGatewaySection from '@/components/organization/ImGatewaySection.vue'
 import SsoSettingsPanel from '@/components/organization/SsoSettingsPanel.vue'
 import {
   NAlert,
