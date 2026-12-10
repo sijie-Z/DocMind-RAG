@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **技能创作 / 个人草稿 / 导入导出 / 脚本沙箱（竞品批次六十）**：迁移 075
+  （`user_skill_drafts` 作者私有草稿表；`org_skill_version` 可选脚本三列
+  `script_entry` / `script_source` / `script_sha256`；组织设置
+  `skill_scripts_enabled` 默认关闭）。组织技能库新增手工创作（空草稿 1–8
+  触发短语 + 1–8 工具）、不可变版本克隆、结构化 diff/回滚（复用既有
+  pending→approved 状态机与作者不可自审）；个人草稿仅本人可读写（跨用户/
+  跨组织 404、API Key 403），提交只落组织 pending 版本。技能包导出
+  JSON/zip（manifest + 确定性 SKILL.md + 可选脚本，≤5MB、zip 路径白名单/
+  总量上限），导入复验 schema/payload 与脚本哈希、组织工具白名单，只落
+  pending、绝不自动启用；跨组织导入必须显式目标组织 + 管理员。脚本仅在
+  组织开关开启且版本已批准时可提交/执行，执行固定走 Docker 沙箱
+  （network=none、只读 rootfs、非 root、128MB/1CPU/128 pids/10s、32KB
+  输出截断），AST/不可用一律拒绝且无宿主回退；审计 `script_execute` 只记
+  技能/版本/入口/哈希/耗时/退出码。有效目录优先级固定为个人草稿（不生效）
+  < curated 全局 < 组织已批准（同名冲突组织胜出）。前端技能页新增
+  新建/编辑草稿/克隆/导入导出/脚本试运行与个人草稿区（四语、no-purple）。
 - **IM 网关（竞品批次五十七）**：新增迁移 071 三表
   `im_channel_configs` / `im_channel_bindings` / `im_inbound_events`
   （组织隔离；渠道 app/signing/verification 密钥与事件/回复正文只存独立

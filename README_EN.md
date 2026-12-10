@@ -223,8 +223,8 @@ DocMind/
 │   │   │   └── tools/               #   extended tools (22; 33 built-in tools total)
 │   │   ├── rag/                     # retriever / reranker / pipeline / cache
 │   │   ├── api/v1/
-│   │   │   ├── router.py            # main router (40 modules registered)
-│   │   │   └── endpoints/           # Endpoint implementations (40 files)
+│   │   │   ├── router.py            # main router (41 modules registered)
+│   │   │   └── endpoints/           # Endpoint implementations (41 files)
 │   │   ├── services/                # business services (66 services)
 │   │   ├── models/                  # ORM models (37 model files)│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
@@ -241,7 +241,7 @@ DocMind/
 
 ### 🌐 API Layer (`backend/app/api/v1/`)
 
-40 endpoint modules under `/api/v1`:
+41 endpoint modules under `/api/v1`:
 | Module | Prefix | Description |
 |--------|--------|-------------|
 | Auth | `/auth` | Register, login, refresh token, password reset, logout |
@@ -262,7 +262,8 @@ DocMind/
 | Public KB (admin) | `/kb-publications` | Org admins publish/rotate/revoke read-only knowledge-base links with an explicit document allow-list (token stored as digest, shown once; org-deletion protection); usage aggregated by UTC day, 90-day retention, no personal data (batch 46) |
 | Public KB (anonymous read) | `/public` | Knowledge-base public face at `/kb/{token}` (shares the `/public` prefix with artifacts): token-only read-only search over the explicit allow-list only, returning title/snippet/score with no internal identifiers; revoked/expired/disabled all 404, rate-limited; each successful metadata read counts one view (iframe/embed shares the same rule) |
 | Organizations | `/organizations` | Org CRUD, member management, role assignment; public knowledge-base access/chat analytics at `GET /{org_id}/publications/{publication_id}/analytics` (org admin + `VIEW_ORGANIZATION`, cross-org 404, days clamped to 1–90); organization-level agent run traces/costs at `GET /{org_id}/agent-runs[/{task_id}/trace][/export]` (page ≤50, CSV ≤10k rows, cross-org 404, no query/answer/prompt)  ; organization approval inbox (list/counts/detail/decisions, approval supervisors/admins, cross-org 404, batch 56) |
-| Organization skills | `/org-skills` | Reviewed org skill library: proposals, review, enable, rollback, archive |
+| Organization skills | `/org-skills` | Reviewed org skill library: manual authoring/version cloning, proposals, review, enable, rollback, archive; bundle import/export (pending only), effective-catalog precedence, sandboxed script test-run (Docker, off by default) |
+| Personal skill drafts | `/skill-drafts` | Author-private drafts: create/edit/submit to organization review; cross-user/org 404; API keys 403 (batch 60) |
 | Organization Settings | `/organizations` | Org-level settings and audit (shared prefix with Organizations) |
 | Monitoring | `/monitoring` | Performance metrics, health checks, alerts, RAG quality scoring |
 | Notifications | `/notifications` | Notification CRUD, read marking, WebSocket push |
