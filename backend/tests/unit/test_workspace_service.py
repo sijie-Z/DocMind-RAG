@@ -1,0 +1,474 @@
+"""会话工作区服务（批次五十八）：路径/隔离/配额/原子性/TTL/会话删除。
+
+判别点（每个用例标题写出变异点）：
+- 去掉路径 canonicalize 的前缀/`..`/编码检查 → 穿越用例红；
+- 去掉 organization/user/session 任一作用域条件 → 跨租户用例红；
+- 去掉配额检查 → 配额用例红；
+- 写入失败不清理对象 → 原子失败用例红；
+- reaper 删除仍被引用的对象 → 引用保护用例红；
+- 会话删除不释放用量 → 会话钩子用例红。
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+import app.models  # noqa: F401
+from app.core.database import Base
+from app.exceptions import ConflictError, NotFoundError, PayloadTooLargeError
+from app.models.chat import ChatSession
+from app.models.organization import Organization
+from app.models.user import User
+from app.models.workspace import WorkspaceFile
+from app.services import workspace_service as ws
+
+ORG = 1
+OTHER_ORG = 2
+USER = 11
+OTHER_USER = 12
+OTHER_ORG_USER = 21
+SESSION = "sess-1"
+SESSION_SAME_ORG_OTHER_USER = "sess-2"
+SESSION_OTHER_ORG = "sess-3"
+
+
+class FakeStorage:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def put_object(
+        self, object_name, data, length, content_type="application/octet-stream", **kwargs
+    ):
+        self.objects[object_name] = data.read()
+        return object_name
+
+    def get_object(self, object_name):
+        if object_name not in self.objects:
+            raise KeyError(object_name)
+        storage = self.objects
+
+        class _Response:
+            def read(self):
+                return storage[object_name]
+
+            def close(self):
+                return None
+
+            def release_conn(self):
+                return None
+
+        return _Response()
+
+    def copy_object(self, source_object_name=None, target_object_name=None, **kwargs):
+        source = source_object_name or kwargs.get("source_object_name")
+        target = target_object_name or kwargs.get("target_object_name")
+        self.objects[target] = self.objects[source]
+        return target
+
+    def remove_object(self, object_name, bucket_name=None):
+        self.objects.pop(object_name, None)
+
+
+@pytest.fixture
+async def factory(tmp_path, monkeypatch):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'workspace.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    async with maker() as db:
+        db.add(Organization(id=ORG, name="Org", owner_id=USER))
+        db.add(Organization(id=OTHER_ORG, name="Other", owner_id=OTHER_ORG_USER))
+        for uid, org, name in (
+            (USER, ORG, "u1"),
+            (OTHER_USER, ORG, "u2"),
+            (OTHER_ORG_USER, OTHER_ORG, "u3"),
+        ):
+            db.add(
+                User(
+                    id=uid,
+                    username=name,
+                    email=f"{name}@example.com",
+                    hashed_password="h",
+                    organization_id=org,
+                )
+            )
+        db.add(ChatSession(id=SESSION, user_id=USER, organization_id=ORG, title="s1"))
+        db.add(
+            ChatSession(
+                id=SESSION_SAME_ORG_OTHER_USER,
+                user_id=OTHER_USER,
+                organization_id=ORG,
+                title="s2",
+            )
+        )
+        db.add(
+            ChatSession(
+                id=SESSION_OTHER_ORG,
+                user_id=OTHER_ORG_USER,
+                organization_id=OTHER_ORG,
+                title="s3",
+            )
+        )
+        await db.commit()
+    yield maker
+    await engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def fake_storage(monkeypatch):
+    storage = FakeStorage()
+    monkeypatch.setattr(ws.minio_client, "put_object", storage.put_object)
+    monkeypatch.setattr(ws.minio_client, "get_object", storage.get_object)
+    monkeypatch.setattr(ws.minio_client, "copy_object", storage.copy_object)
+    monkeypatch.setattr(ws.minio_client, "remove_object", storage.remove_object)
+    return storage
+
+
+@pytest.fixture(autouse=True)
+def reset_limits(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "WORKSPACE_ENABLED", True)
+    monkeypatch.setattr(settings, "WORKSPACE_MAX_FILE_BYTES", 10 * 1024 * 1024)
+    monkeypatch.setattr(settings, "WORKSPACE_MAX_FILES_PER_SESSION", 500)
+    monkeypatch.setattr(settings, "WORKSPACE_MAX_BYTES_PER_SESSION", 100 * 1024 * 1024)
+    monkeypatch.setattr(settings, "WORKSPACE_MAX_FILES_PER_ORG", 20000)
+    monkeypatch.setattr(settings, "WORKSPACE_MAX_BYTES_PER_ORG", 2 * 1024 * 1024 * 1024)
+    monkeypatch.setattr(settings, "WORKSPACE_TTL_DAYS", 30)
+    monkeypatch.setattr(settings, "WORKSPACE_REAPER_BATCH_SIZE", 100)
+
+
+async def _write(db, path, content=b"hello", **kwargs):
+    return await ws.write_file(
+        db,
+        organization_id=kwargs.pop("organization_id", ORG),
+        user_id=kwargs.pop("user_id", USER),
+        session_id=kwargs.pop("session_id", SESSION),
+        path=path,
+        content=content,
+        **kwargs,
+    )
+
+
+async def test_write_list_read_roundtrip_and_usage(factory, fake_storage):
+    async with factory() as db:
+        row = await _write(db, "reports/q3.md", b"# Q3")
+        await db.commit()
+        assert row.path == "reports/q3.md"
+        assert row.storage_object_name.startswith(f"workspaces/{ORG}/{SESSION}/reports/q3.md/")
+        assert fake_storage.objects
+
+        rows, usage = await ws.list_files(db, organization_id=ORG, user_id=USER, session_id=SESSION)
+        assert [item.path for item in rows] == ["reports/q3.md"]
+        assert usage["session"]["bytes"] == 4
+        assert usage["session"]["files"] == 1
+        assert usage["organization"]["bytes"] == 4
+
+        _, payload = await ws.read_file(
+            db, organization_id=ORG, user_id=USER, session_id=SESSION, path="reports/q3.md"
+        )
+        assert payload == b"# Q3"
+
+        # 覆盖写：计数按增量更新（不是叠加），对象 key 随内容变化。
+        old_key = row.storage_object_name
+        row2 = await _write(db, "reports/q3.md", b"# Q3 v2 longer")
+        await db.commit()
+        assert row2.id == row.id
+        assert row2.storage_object_name != old_key
+        usage = await ws.get_usage(db, organization_id=ORG, session_id=SESSION)
+        assert usage["session"]["bytes"] == len(b"# Q3 v2 longer")
+        assert usage["session"]["files"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "../escape.txt",
+        "a/../../escape.txt",
+        "/etc/passwd",
+        "C:/Windows/system32",
+        "a\\b.txt",
+        "a//b.txt",
+        "a/./b.txt",
+        "a/../b.txt",
+        "%2e%2e/escape.txt",
+        "a%2fb",  # 单次解码成 a/b 是合法规范化；见下方专门断言
+        "a%252fb",  # 二次编码 → 拒绝
+        "nul\x00byte",
+        "trailing ",
+        "a/",
+    ],
+)
+async def test_path_traversal_absolute_and_encoded_rejected(factory, bad):
+    if bad == "a%2fb":
+        # 单次编码解码为 a/b：规范化接受，但拼接后仍不得逃出会话前缀。
+        assert ws.canonicalize_path(bad) == "a/b"
+        return
+    with pytest.raises(ws.WorkspacePathError):
+        ws.canonicalize_path(bad)
+
+
+async def test_invalid_path_on_write_creates_no_row(factory, fake_storage):
+    async with factory() as db:
+        with pytest.raises(ws.WorkspacePathError):
+            await _write(db, "../../etc/passwd", b"x")
+        await db.rollback()
+        assert fake_storage.objects == {}
+        count = (
+            (await db.execute(select(WorkspaceFile).where(WorkspaceFile.session_id == SESSION)))
+            .scalars()
+            .all()
+        )
+        assert count == []
+        usage = await ws.get_usage(db, organization_id=ORG, session_id=SESSION)
+        assert usage["session"]["files"] == 0
+
+
+async def test_cross_org_user_session_is_404_shape(factory):
+    async with factory() as db:
+        await _write(db, "secret.txt", b"top")
+        await db.commit()
+
+        # 同组织其它用户（会话归属校验）
+        with pytest.raises(NotFoundError):
+            await ws.read_file(
+                db,
+                organization_id=ORG,
+                user_id=OTHER_USER,
+                session_id=SESSION,
+                path="secret.txt",
+            )
+        # 跨组织（会话 id 存在但组织不符）
+        with pytest.raises(NotFoundError):
+            await ws.read_file(
+                db,
+                organization_id=OTHER_ORG,
+                user_id=OTHER_ORG_USER,
+                session_id=SESSION,
+                path="secret.txt",
+            )
+        # 同组织同用户但别人的会话
+        with pytest.raises(NotFoundError):
+            await ws.read_file(
+                db,
+                organization_id=ORG,
+                user_id=USER,
+                session_id=SESSION_SAME_ORG_OTHER_USER,
+                path="secret.txt",
+            )
+        # 写入同样校验归属（verify_session=True 默认）
+        with pytest.raises(NotFoundError):
+            await _write(db, "x.txt", b"x", user_id=OTHER_USER)
+        await db.rollback()
+
+
+async def test_quotas_bytes_files_and_single_file(factory, fake_storage):
+    from app.core.config import settings
+
+    settings.WORKSPACE_MAX_FILE_BYTES = 4
+    async with factory() as db:
+        with pytest.raises(PayloadTooLargeError):
+            await _write(db, "big.txt", b"12345")
+        await db.rollback()
+        assert fake_storage.objects == {}
+
+    settings.WORKSPACE_MAX_FILE_BYTES = 1024
+    settings.WORKSPACE_MAX_FILES_PER_SESSION = 2
+    async with factory() as db:
+        await _write(db, "a.txt", b"1")
+        await _write(db, "b.txt", b"2")
+        await db.commit()
+        with pytest.raises(ws.WorkspaceQuotaExceeded) as exc:
+            await _write(db, "c.txt", b"3")
+        await db.rollback()
+        assert exc.value.detail["scope"] == "session_files"
+        usage = await ws.get_usage(db, organization_id=ORG, session_id=SESSION)
+        assert usage["session"]["files"] == 2
+
+    settings.WORKSPACE_MAX_FILES_PER_SESSION = 500
+    settings.WORKSPACE_MAX_BYTES_PER_SESSION = 3
+    async with factory() as db:
+        await _write(db, "a.txt", b"12")
+        await db.commit()
+        with pytest.raises(ws.WorkspaceQuotaExceeded) as exc:
+            await _write(db, "b.txt", b"34")
+        await db.rollback()
+        assert exc.value.detail["scope"] == "session_bytes"
+
+
+async def test_atomic_write_cleanup_when_manifest_flush_fails(factory, fake_storage):
+    async with factory() as db:
+        original_flush = db.flush
+        calls = {"n": 0}
+
+        async def flaky_flush():
+            calls["n"] += 1
+            # 第 1 次 = 用量计数落库；第 2 次 = manifest 行落库；让它失败。
+            if calls["n"] >= 2:
+                raise RuntimeError("simulated manifest failure")
+            await original_flush()
+
+        db.flush = flaky_flush  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError):
+            await _write(db, "lost.txt", b"data")
+        await db.rollback()
+        db.flush = original_flush  # type: ignore[method-assign]
+
+        # 临时对象与最终对象都不得残留；用量计数回滚为 0。
+        assert fake_storage.objects == {}
+        usage = await ws.get_usage(db, organization_id=ORG, session_id=SESSION)
+        assert usage["session"] == {
+            "bytes": 0,
+            "files": 0,
+            "max_bytes": 100 * 1024 * 1024,
+            "max_files": 500,
+        }
+        rows = (
+            (await db.execute(select(WorkspaceFile).where(WorkspaceFile.path == "lost.txt")))
+            .scalars()
+            .all()
+        )
+        assert rows == []
+
+
+async def test_rename_delete_releases_and_cleans_objects(factory, fake_storage):
+    async with factory() as db:
+        row = await _write(db, "a.txt", b"alpha")
+        await db.commit()
+        old_key = row.storage_object_name
+
+        renamed, old_object = await ws.rename_file(
+            db,
+            organization_id=ORG,
+            user_id=USER,
+            session_id=SESSION,
+            path="a.txt",
+            new_path="dir/b.txt",
+        )
+        await db.commit()
+        assert renamed.path == "dir/b.txt"
+        assert old_object == old_key
+        assert await ws.purge_object_if_unreferenced(db, old_object) is True
+        await db.commit()
+        assert old_key not in fake_storage.objects
+        usage = await ws.get_usage(db, organization_id=ORG, session_id=SESSION)
+        assert usage["session"]["files"] == 1
+        assert usage["session"]["bytes"] == 5
+
+        # 目标已存在 → 409 语义（ConflictError），不覆盖。
+        await _write(db, "dir/c.txt", b"c")
+        await db.commit()
+        with pytest.raises(ConflictError):
+            await ws.rename_file(
+                db,
+                organization_id=ORG,
+                user_id=USER,
+                session_id=SESSION,
+                path="dir/b.txt",
+                new_path="dir/c.txt",
+            )
+        await db.rollback()
+
+        # 删除：先释放配额；purge 后对象与行都消失。
+        deleted = await ws.delete_file(
+            db,
+            organization_id=ORG,
+            user_id=USER,
+            session_id=SESSION,
+            path="dir/b.txt",
+        )
+        await db.commit()
+        usage = await ws.get_usage(db, organization_id=ORG, session_id=SESSION)
+        assert usage["session"]["files"] == 1
+        assert usage["session"]["bytes"] == 1
+        assert await ws.purge_tombstone(db, file_id=deleted.id) is True
+        await db.commit()
+        assert renamed.storage_object_name not in fake_storage.objects
+        remaining = (await db.execute(select(WorkspaceFile.path))).scalars().all()
+        assert "dir/b.txt" not in remaining
+
+
+async def test_ttl_reaper_expires_and_purges(factory, fake_storage, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "WORKSPACE_TTL_DAYS", 1)
+    async with factory() as db:
+        row = await _write(db, "old.txt", b"old")
+        await db.commit()
+        key = row.storage_object_name
+        # 直接把到期时间拨到过去（TTL 判定不依赖 wall clock 等待）。
+        row.expires_at = datetime.now(UTC) - timedelta(minutes=1)
+        await db.commit()
+
+        result = await ws.run_reaper_once(db)
+        await db.commit()
+        assert result["expired"] == 1
+        assert result["purged"] == 1
+        assert key not in fake_storage.objects
+        usage = await ws.get_usage(db, organization_id=ORG, session_id=SESSION)
+        assert usage["session"]["files"] == 0
+        assert usage["session"]["bytes"] == 0
+        remaining = (await db.execute(select(WorkspaceFile))).scalars().all()
+        assert remaining == []
+
+
+async def test_reaper_never_deletes_referenced_object(factory, fake_storage):
+    async with factory() as db:
+        row_a = await _write(db, "a.txt", b"same")
+        row_b = await _write(db, "b.txt", b"other")
+        await db.commit()
+        # 人为制造「同一对象被两行引用」（内容去重/未来迁移场景）。
+        row_b.storage_object_name = row_a.storage_object_name
+        await db.commit()
+        shared_key = row_a.storage_object_name
+
+        await ws.delete_file(
+            db, organization_id=ORG, user_id=USER, session_id=SESSION, path="a.txt"
+        )
+        await db.commit()
+        assert await ws.purge_tombstone(db, file_id=row_a.id) is True
+        await db.commit()
+        # 对象仍被 row_b 引用：绝不能删除。
+        assert shared_key in fake_storage.objects
+        assert (
+            await db.execute(select(WorkspaceFile).where(WorkspaceFile.id == row_b.id))
+        ).scalars().first() is not None
+
+        await ws.delete_file(
+            db, organization_id=ORG, user_id=USER, session_id=SESSION, path="b.txt"
+        )
+        await db.commit()
+        assert await ws.purge_tombstone(db, file_id=row_b.id) is True
+        await db.commit()
+        assert shared_key not in fake_storage.objects
+
+
+async def test_session_delete_hook_releases_usage_and_purges(factory, fake_storage):
+    async with factory() as db:
+        await _write(db, "one.txt", b"1")
+        await _write(db, "two/three.txt", b"333")
+        await db.commit()
+        keys_before = set(fake_storage.objects)
+        assert len(keys_before) == 2
+
+        cleanup = await ws.delete_session_workspace(db, organization_id=ORG, session_id=SESSION)
+        await db.commit()
+        assert cleanup["files"] == 2
+        assert cleanup["bytes"] == 4
+        usage = await ws.get_usage(db, organization_id=ORG, session_id=SESSION)
+        assert usage["session"]["files"] == 0
+        assert usage["session"]["bytes"] == 0
+
+        purged = await ws.purge_tombstones(db, file_ids=cleanup["file_ids"])
+        await db.commit()
+        assert purged == 2
+        assert fake_storage.objects == {}
+        assert (await db.execute(select(WorkspaceFile))).scalars().all() == []
+
+        # 幂等：再次调用不产生副作用。
+        again = await ws.delete_session_workspace(db, organization_id=ORG, session_id=SESSION)
+        assert again["files"] == 0
