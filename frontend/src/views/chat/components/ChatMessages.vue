@@ -138,6 +138,21 @@
                     </span>
                     <span class="text-gray-400 dark:text-gray-500">{{ t('chat.stoppedHint') }}</span>
                   </div>
+                  <!-- 批次五十九：上游流中断态 —— 保留已到达的部分正文，明确标记「回答中断」 -->
+                  <div v-if="message.interrupted" data-testid="interrupted-notice" class="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                    <span class="inline-flex items-center gap-1 rounded-full border border-red-200 dark:border-red-800/50 bg-red-50 dark:bg-red-900/20 px-2 py-0.5 font-medium text-red-700 dark:text-red-400">
+                      <n-icon size="12"><AlertCircleOutline /></n-icon>
+                      {{ t('chat.generationInterrupted') }}
+                    </span>
+                    <span class="text-gray-400 dark:text-gray-500">{{ t('chat.interruptedHint') }}</span>
+                  </div>
+                  <!-- 批次五十九：检索/重排部分降级 —— 回答可能不完整，明确标注 -->
+                  <div v-if="message.degraded" data-testid="degraded-notice" class="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                    <span class="inline-flex items-center gap-1 rounded-full border border-sky-200 dark:border-sky-800/50 bg-sky-50 dark:bg-sky-900/20 px-2 py-0.5 font-medium text-sky-700 dark:text-sky-400">
+                      <n-icon size="12"><WarningOutline /></n-icon>
+                      {{ t('chat.degradedNotice') }}
+                    </span>
+                  </div>
                 </template>
                 <div v-else class="whitespace-pre-wrap">{{ message.content }}</div>
 
@@ -317,7 +332,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { SparklesOutline, ArrowForwardOutline, ArrowDownOutline, ThumbsUpOutline, ThumbsDownOutline, CopyOutline, DocumentTextOutline, RefreshOutline, ChevronDownOutline, ChevronForwardOutline, StopCircleOutline } from '@vicons/ionicons5'
+import { SparklesOutline, ArrowForwardOutline, ArrowDownOutline, ThumbsUpOutline, ThumbsDownOutline, CopyOutline, DocumentTextOutline, RefreshOutline, ChevronDownOutline, ChevronForwardOutline, StopCircleOutline, AlertCircleOutline, WarningOutline } from '@vicons/ionicons5'
 import DocMindMark from '@/components/brand/DocMindMark.vue'
 import { NPopover, NAvatar, NButton, NIcon, NTag, NTooltip } from 'naive-ui'
 // 首屏瘦身（E5）：虚拟滚动只在聊天页使用——从全局注册（main.ts）改为本组件局部引入，

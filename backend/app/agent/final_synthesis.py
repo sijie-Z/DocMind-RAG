@@ -29,6 +29,8 @@ from app.agent.config import AgentConfig
 from app.agent.context import estimate_messages_tokens, estimate_tokens
 from app.agent.planner import Plan
 from app.agent.usage import record_llm_call_error, record_llm_usage
+from app.core.llm_failfast import create_chat_completion, get_last_llm_attribution
+from app.core.llm_failures import is_user_llm_client
 from app.core.log_safety import log_safe
 
 logger = logging.getLogger(__name__)
@@ -302,14 +304,16 @@ class FinalSynthesizer:
             degraded = empty_degraded
             messages = empty_messages
 
-        model = self.config.get_deep_model()
+        model = self.config.resolve_agent_model("deep")
         try:
-            response = await self.client.chat.completions.create(
+            response = await create_chat_completion(
+                self.client,
+                read_timeout=self.config.timeout,
+                allow_failover=not is_user_llm_client(self.client),
                 model=model,
                 messages=messages,
                 temperature=self.config.temperature,
                 max_tokens=self.config.max_tokens,
-                timeout=self.config.timeout,
             )
             latency_ms = (time.perf_counter() - started) * 1000
             tokens = record_llm_usage(
@@ -317,6 +321,7 @@ class FinalSynthesizer:
                 ctx,
                 latency_ms=latency_ms,
                 messages=messages,
+                attribution=get_last_llm_attribution(),
             )
         except asyncio.CancelledError:
             raise

@@ -43,6 +43,7 @@ class _ScriptedExecutor(Executor):
         enable_thinking,
         error_context="",
         ctx=None,
+        **kwargs,
     ):
         self.executed.append(step.id)
         if self.outcome == "fail":

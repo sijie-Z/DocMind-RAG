@@ -81,6 +81,9 @@ def _artifact_payload(
         "required": ["title", "content"],
     },
     tags=["artifact", "report"],
+    # 批次五十九：写工件是持久化副作用（同 title 再写会生成新版本），绝不
+    # 允许失败后自动重试/模型恢复重放。
+    semantic={"type": "mutating", "idempotent": False, "retry_safe": False},
     # 默认常驻面之外的扩展工具：工具面预算（issue #509）由显式 tool_tags 解锁，
     # 不挤占默认 10–12 个常驻槽位。
     enabled_predicate=extended_surface_enabled,

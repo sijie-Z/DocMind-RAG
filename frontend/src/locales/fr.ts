@@ -511,6 +511,10 @@ export default {
     thinkingLabel: 'Raisonnement',
     generationStopped: 'Arrêté',
     stoppedHint: 'Vous pouvez continuer à poser des questions ou régénérer la réponse',
+    // Lot 59 : interruption du flux / dégradation partielle de la recherche
+    generationInterrupted: 'Réponse interrompue',
+    interruptedHint: "La partie générée n'a pas été enregistrée ; vous pouvez régénérer la réponse",
+    degradedNotice: 'Certaines fonctions de recherche sont dégradées ; la réponse peut être incomplète',
     suggestions: {
       summarize: 'Résumer des documents',
       summarizeDesc: 'Dégager les conclusions clés et leurs sources dans la base documentaire',

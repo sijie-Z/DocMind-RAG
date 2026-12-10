@@ -143,6 +143,7 @@ async def test_budget_blocks_fallback_tool_calls():
         enable_thinking,
         error_context="",
         ctx=None,
+        **kwargs,
     ):
         calls.append(error_context or "main")
         ctx.total_tokens = 100  # 主调用期间耗尽预算

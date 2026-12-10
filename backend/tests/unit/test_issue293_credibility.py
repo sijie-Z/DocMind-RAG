@@ -229,6 +229,7 @@ class _ScriptedExecutor(Executor):
         enable_thinking,
         error_context="",
         ctx=None,
+        **kwargs,
     ):
         if step.id == "s1":
             if ctx is not None:
@@ -305,6 +306,7 @@ async def test_clean_run_stays_all_green():
             enable_thinking,
             error_context="",
             ctx=None,
+            **kwargs,
         ):
             if ctx is not None:
                 ctx.complete_step(
