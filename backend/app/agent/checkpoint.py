@@ -1294,6 +1294,7 @@ async def apply_approval_decision(
     note: str | None = None,
     approval_id: str | None = None,
     queue_resume: bool = False,
+    allow_org_admin: bool = False,
 ) -> tuple[AgentTask, dict[str, Any] | None, dict[str, Any]]:
     """审批应答的同步预检 + 记账 + 单次 CAS（端点在开流之前调用）。
 
@@ -1303,6 +1304,10 @@ async def apply_approval_decision(
     ``WHERE id AND status=WAITING_APPROVAL AND user_id=… [AND org=…]``。
     与取消/并发应答竞争时只有一个事务能命中 rowcount=1，另一个收到 409。
 
+    - ``allow_org_admin``（批次五十六）：调用方已用 ``is_org_admin`` 验证过
+      当前用户是**目标组织**管理员；CAS 的成员条件由 ``user_id=…`` 换成
+      ``organization_id=…``（组织必须非空），从而管理员可应答本组织他人的
+      审批。单赢家语义不变——status + org 条件仍是最后一道 CAS。
     - ``queue_resume=False``（inline 既有语义）：retry_count += 1，撤销队列所有权，
       恢复锁由后续 inline resume 持有。
     - ``queue_resume=True``（批次五十三 queue 模式）：retry_count 不变（审批不是
@@ -1327,7 +1332,12 @@ async def apply_approval_decision(
         expired_pending: dict[str, Any] | None = None
         async with AsyncSessionLocal() as db:
             task = await _load_task_row(db, task_id)
-            _check_task_access(task, user_id=user_id, organization_id=organization_id)
+            _check_task_access(
+                task,
+                user_id=user_id,
+                organization_id=organization_id,
+                allow_org_admin=allow_org_admin,
+            )
             if task.is_terminal:
                 raise TaskNotResumableError(
                     f"任务已处于终态 {task.status.value}，无待审批请求可应答",
@@ -1381,6 +1391,7 @@ async def apply_approval_decision(
                 # 超时：不写任何决定，退出会话后如实置 FAILED(approval_timeout)。
                 expired_pending = pending
             else:
+                args_summary = _approval.summarize_tool_args(pending.get("tool_args"))
                 record: dict[str, Any] = {
                     "tool_name": pending.get("tool_name"),
                     "args_hash": pending.get("args_hash"),
@@ -1394,6 +1405,14 @@ async def apply_approval_decision(
                     "note": (str(note).strip()[:500] or None) if note else None,
                     "decided_by": user_id,
                     "decided_at": datetime.utcnow().isoformat() + "Z",
+                    # 批次五十六：收件箱需要的只读元数据。摘要已脱敏/截断
+                    # （approval.summarize_tool_args），绝不落完整参数。
+                    "requested_at": pending.get("requested_at"),
+                    "expires_at": pending.get("expires_at"),
+                    "risk_level": pending.get("risk_level"),
+                    "reason_code": pending.get("reason_code"),
+                    "args_summary": args_summary["args_summary"],
+                    "args_redacted": args_summary["args_redacted"],
                 }
                 decisions = run_state.get("approval_decisions")
                 if not isinstance(decisions, list):
@@ -1422,10 +1441,15 @@ async def apply_approval_decision(
                 conditions = [
                     AgentTask.id == task_id,
                     AgentTask.status == TaskStatus.WAITING_APPROVAL,
-                    AgentTask.user_id == user_id,
                 ]
-                if organization_id is not None:
+                if allow_org_admin:
+                    # 组织管理员路径：调用方已用 is_org_admin 验证；成员条件
+                    # 换成组织（organization_id 由 _check_task_access 保证非空）。
                     conditions.append(AgentTask.organization_id == organization_id)
+                else:
+                    conditions.append(AgentTask.user_id == user_id)
+                    if organization_id is not None:
+                        conditions.append(AgentTask.organization_id == organization_id)
                 result = await db.execute(
                     update(AgentTask)
                     .where(*conditions)
@@ -2062,7 +2086,13 @@ async def prepare_queue_resume(
 # ── 读路径 / resume 认领 ─────────────────────────────────────────────────────
 
 
-async def load_task(*, task_id: str, user_id: int, organization_id: int | None = None) -> AgentTask:
+async def load_task(
+    *,
+    task_id: str,
+    user_id: int,
+    organization_id: int | None = None,
+    allow_org_admin: bool = False,
+) -> AgentTask:
     """取任务行（状态视图与 resume 共用的归属校验）。
 
     - 行不存在 / 不属于 user_id → TaskNotFoundError（对外 404，不区分二者以免泄露归属）；
@@ -2070,6 +2100,8 @@ async def load_task(*, task_id: str, user_id: int, organization_id: int | None =
       上下文却拿不到同组织任务，一律 404）。HTTP 端点必须先经 `require_organization`
       解析出非空组织上下文再传进来：无组织用户由端点层 fail-closed（403，与 /chat
       同纪律），不允许把 None 传到这里"跳过检查"（评审 B1）。
+    - allow_org_admin（批次五十六）：组织管理员应答本组织他人审批的读路径；
+      仅由已用 ``is_org_admin`` 验证过的审批端点传入，默认 owner-only。
     - 读行经 `_load_task_row`（defer 快照列，issue #278/R1 毒丸防线）：快照列若是
       截断/半写 JSON，"读任务行"不得被它整个炸掉。
     返回 detached 实例：只读其列属性（**不含** context_snapshot——需要它的调用方
@@ -2077,22 +2109,38 @@ async def load_task(*, task_id: str, user_id: int, organization_id: int | None =
     """
     async with AsyncSessionLocal() as db:
         task = await _load_task_row(db, task_id)
-    _check_task_access(task, user_id=user_id, organization_id=organization_id)
+    _check_task_access(
+        task,
+        user_id=user_id,
+        organization_id=organization_id,
+        allow_org_admin=allow_org_admin,
+    )
     return task
 
 
 def _check_task_access(
-    task: AgentTask | None, *, user_id: int, organization_id: int | None
+    task: AgentTask | None,
+    *,
+    user_id: int,
+    organization_id: int | None,
+    allow_org_admin: bool = False,
 ) -> None:
     """归属 / 组织校验（load_task 与 load_for_resume 共用，避免两处守卫漂移）。
 
     - 行缺失或非本人 → TaskNotFoundError（对外 404，不区分二者以免泄露归属）；
-    - organization_id 给定 ⇒ 严格相等（含任务 org=None → 404；评审 B1）。
+    - organization_id 给定 ⇒ 严格相等（含任务 org=None → 404；评审 B1）；
+    - allow_org_admin=True（批次五十六统一审批收件箱）：组织管理员可应答本组织
+      内他人的审批。该断言**不是**权限判定本身——调用方必须已用
+      ``is_org_admin`` 验证；这里只负责把"同组织"钉死（organization_id 必须
+      非空，否则 fail closed 为 404）。默认 False 保持既有 owner-only 语义。
     """
-    if task is None or task.user_id != user_id:
+    if task is None:
         raise TaskNotFoundError("任务不存在或无权访问")
     if organization_id is not None and task.organization_id != organization_id:
         raise TaskNotFoundError("任务不存在或无权访问")
+    if task.user_id != user_id:
+        if not allow_org_admin or organization_id is None:
+            raise TaskNotFoundError("任务不存在或无权访问")
 
 
 async def load_task_row(task_id: str) -> AgentTask | None:

@@ -81,6 +81,7 @@ from app.models.chat import (
     MessageType,
 )
 from app.models.user import User
+from app.services.approval_inbox_service import is_org_approval_supervisor
 from app.services.llm_settings_service import resolve_for_user
 from app.services.organization_settings_service import organization_settings_service
 from app.services.session_service import (
@@ -1384,6 +1385,19 @@ async def decide_agent_task_approval(
     await organization_settings_service.ensure_monthly_quota(
         db, effective_org_id, user=current_user, request=request
     )
+    # 批次五十六：统一审批收件箱允许组织管理员（+VIEW_ORGANIZATION）应答本组织
+    # 他人的审批。判定先于读行：非管理员只会看到 owner-only 的 404 语义。
+    # 判定失败按 fail-closed 处理（保留 owner-only），不因权限查询故障放宽授权。
+    try:
+        allow_org_admin = await is_org_approval_supervisor(db, current_user, effective_org_id)
+    except Exception as exc:  # noqa: BLE001 — 授权查询故障绝不放大权限
+        logger.warning(
+            "组织管理员审批判定失败，按 owner-only 处理 (user=%s org=%s): %s",
+            log_safe(str(current_user.id)),
+            log_safe(str(effective_org_id)),
+            log_safe(exc),
+        )
+        allow_org_admin = False
     queue_mode = runtime_mode() == "queue"
     if queue_mode:
         # Ownership/org check BEFORE the lease probe: a non-owner must get 404
@@ -1392,6 +1406,7 @@ async def decide_agent_task_approval(
             task_id=task_id,
             user_id=current_user.id,
             organization_id=effective_org_id,
+            allow_org_admin=allow_org_admin,
         )
         if await runtime_store.lease_exists(task_id):
             # The pause path releases the worker lease before the decision is
@@ -1411,6 +1426,7 @@ async def decide_agent_task_approval(
         note=body.note,
         approval_id=body.approval_id,
         queue_resume=queue_mode,
+        allow_org_admin=allow_org_admin,
     )
     session_id = (payload or {}).get("session_id") or getattr(task, "session_id", None)
     logger.info(
@@ -1451,21 +1467,51 @@ async def decide_agent_task_approval(
             last_event_id=cursor,
             lead_message="审批已受理，任务已重新入队…",
         )
+    # F1（批次五十六评审）：审批可能由组织管理员代答，但续跑必须使用
+    # **任务所有者**身份——checkpoint 的 load_for_resume 是 owner-only；若沿用
+    # 管理员身份会在记账/CAS 已提交后失败，把任务留在 RUNNING 且租约悬置。
+    resume_user_id = int(task.user_id)
+    resume_user = (
+        current_user
+        if getattr(current_user, "id", None) == resume_user_id
+        else await db.get(User, resume_user_id)
+    )
+
+    async def _release_lease_after_failed_resume() -> None:
+        """续跑未接管时归还本请求持有的 inline 租约（避免 900s TaskBusy）。
+
+        只在本任务仍 RUNNING（没有走到终态/暂停）时释放：终态/暂停路径已由
+        resume_chat 的收尾释放，重复删除可能误删后续 resume 的新租约。
+        """
+        try:
+            row = await checkpoint.load_task_row(task_id)
+        except Exception:  # noqa: BLE001 — 状态不可读时按最坏情形归还
+            row = None
+        if row is None or row.status == TaskStatus.RUNNING:
+            await checkpoint.release_task(task_id)
+
     # final_answer 优先级由统一累加器处理；legacy partial 仅用于旧 v1。
     answers = FinalAnswerAccumulator(payload)
-    fallback_config = await _fallback_resume_config(current_user.id)
-    # 个人 AI 模型设置（与 /agent/chat 同源）：续跑/审批续跑同样使用用户模型。
-    llm_resolution = await resolve_for_user(db, current_user)
+    try:
+        fallback_config = await _fallback_resume_config(resume_user_id)
+        # 个人 AI 模型设置（与 /agent/chat 同源）：使用任务所有者的模型。
+        if resume_user is not None:
+            llm_resolution = await resolve_for_user(db, resume_user)
+        else:
+            llm_resolution = await resolve_for_user(db, user_id=resume_user_id)
+    except Exception:
+        await _release_lease_after_failed_resume()
+        raise
 
     async def event_stream():
         assistant_message_id = None
         save_error: str | None = None
         last_event_type = ""
-        emitter = SSEStream(session_id or task_id, scope=f"u{current_user.id}")
+        emitter = SSEStream(session_id or task_id, scope=f"u{resume_user_id}")
         try:
             async for event in agent_service.resume_chat(
                 task_id,
-                user_id=current_user.id,
+                user_id=resume_user_id,
                 config=fallback_config,
                 claim=False,  # 已在上方 apply_approval_decision 认领（HTTP 409 在开流前）
                 request_id=resolve_request_id(request),  # issue #510：审批续跑请求编号
@@ -1483,11 +1529,13 @@ async def decide_agent_task_approval(
                 try:
                     assistant_message_id = await _save_session_interaction(
                         session_id,
-                        current_user.id,
+                        resume_user_id,
                         task.query,
                         effective_org_id,
                         answers.answer,
-                        bypass_org=bool(getattr(current_user, "is_superuser", False)),
+                        bypass_org=bool(
+                            getattr(resume_user or current_user, "is_superuser", False)
+                        ),
                         agent_task_id=task_id,
                         # Resume/approval completion is the authoritative answer
                         # for this task: correct a stale failure-derived assistant
@@ -1502,7 +1550,7 @@ async def decide_agent_task_approval(
                     logger.error(
                         "Failed to persist approved interaction (session=%s user=%s): %s",
                         session_id,
-                        current_user.id,
+                        resume_user_id,
                         save_error,
                         exc_info=True,
                     )
@@ -1510,13 +1558,15 @@ async def decide_agent_task_approval(
             # W0-5：完整异常/堆栈只进服务端日志；客户端收映射后通用文案。
             request_id = resolve_request_id(request)
             logger.error(
-                "Agent approval resume error (request_id=%s org=%s user=%s): %s",
+                "Agent approval resume error (request_id=%s org=%s actor=%s owner=%s): %s",
                 log_safe(request_id),
                 effective_org_id,
                 current_user.id,
+                resume_user_id,
                 log_safe(e),
                 exc_info=True,
             )
+            await _release_lease_after_failed_resume()
             error_data = {
                 "type": "error",
                 "content": public_exception_message(
@@ -1524,6 +1574,11 @@ async def decide_agent_task_approval(
                 ),
             }
             yield await emitter.emit("error", error_data)
+        except BaseException:
+            # 客户端断流（GeneratorExit）/取消：resume_chat 可能尚未进入自己的
+            # try/finally，租约仍在本次请求名下——归还后原样抛出。
+            await _release_lease_after_failed_resume()
+            raise
 
         if save_error is not None:
             warning_data = {

@@ -88,6 +88,8 @@ const NORMALIZED_PAGES: Record<string, string> = {
   OrganizationSettings: '../../views/organizations/settings.vue',
   // 批次五十：组织级 Agent Run Trace 与成本控制台（菜单项，页头与菜单同键）。
   AgentRuns: '../../views/agent/runs/index.vue',
+  // 批次五十六：统一审批收件箱（菜单项，页头与菜单同键）。
+  Approvals: '../../views/approvals/index.vue',
   Monitoring: '../../views/monitoring/index.vue',
   McpServers: '../../views/mcp-servers/index.vue',
   ScheduledTasks: '../../views/scheduled-tasks/index.vue',
