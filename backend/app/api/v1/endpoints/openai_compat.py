@@ -59,7 +59,11 @@ def _error_type(status_code: int, code: str) -> str:
     if status_code == 403:
         return "permission_error"
     if status_code == 429:
-        return "insufficient_quota" if code == "ORG_TOKEN_QUOTA_EXCEEDED" else "rate_limit_error"
+        # 批次六十一：token / 成本两种组织硬停都映射为 insufficient_quota；
+        # 普通限流才是 rate_limit_error（客户端不得退避重试配额 429）。
+        if code in ("ORG_TOKEN_QUOTA_EXCEEDED", "ORG_COST_QUOTA_EXCEEDED"):
+            return "insufficient_quota"
+        return "rate_limit_error"
     if status_code >= 500:
         return "server_error"
     return "invalid_request_error"

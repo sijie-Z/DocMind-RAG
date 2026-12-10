@@ -42,7 +42,13 @@ from pydantic import Field
 from app.core.config import settings
 from app.core.request_id import get_request_id
 from app.core.security import get_document_for_user
-from app.exceptions import AuthorizationError, NotFoundError, QuotaExceededError, ValidationError
+from app.exceptions import (
+    AuthorizationError,
+    NotFoundError,
+    OrgCostQuotaExceededError,
+    QuotaExceededError,
+    ValidationError,
+)
 from app.mcp_server.auth import MCPIdentity, get_mcp_identity
 from app.models.document import DocumentStatus
 from app.rag.errors import LLMNotConfiguredError, RetrievalUnavailableError
@@ -825,6 +831,9 @@ def register_readonly_tools(server: MCPServer) -> None:
                 org_policy = await organization_settings_service.get_runtime_policy(
                     db, identity.organization_id
                 )
+        except OrgCostQuotaExceededError:
+            await _audit_ask_call(identity, started_at=started_at, outcome="quota")
+            raise ToolError("Organization monthly cost quota exceeded") from None
         except QuotaExceededError:
             await _audit_ask_call(identity, started_at=started_at, outcome="quota")
             raise ToolError("Organization monthly token quota exceeded") from None
