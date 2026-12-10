@@ -222,8 +222,8 @@ DocMind/
 │   │   │   └── tools/               #   扩展工具（21 个；合计 32 个内置工具）
 │   │   ├── rag/                     # 检索管线：retriever / reranker / pipeline / cache
 │   │   ├── api/v1/
-│   │   │   ├── router.py            # 主路由（注册 38 个模块）
-│   │   │   └── endpoints/           # 端点实现（38 个文件）
+│   │   │   ├── router.py            # 主路由（注册 39 个模块）
+│   │   │   └── endpoints/           # 端点实现（39 个文件）
 │   │   ├── services/                # 业务服务层（64 个服务）
 │   │   ├── models/                  # ORM 模型（35 个模型文件）
 │   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
@@ -241,7 +241,7 @@ DocMind/
 
 ### 🌐 API 层 (`backend/app/api/v1/`)
 
-38 个端点模块，统一 `/api/v1` 前缀：
+39 个端点模块，统一 `/api/v1` 前缀：
 
 | 模块 | 路由前缀 | 说明 |
 |------|----------|------|
@@ -281,6 +281,7 @@ DocMind/
 | MCP 工具 | `/mcp` | 出站 MCP 服务器状态（管理员只读）与入站只读 Server `/mcp/server` |
 | JSON-RPC | `/rpc` | HTTP JSON-RPC 2.0（API Key + `rpc` scope；`RPC_HTTP_ENABLED` 门控） |
 | 用户设置 | `/user` | 个人 UI 偏好 |
+| IM 网关 | `/im` | 飞书/钉钉/Slack 入站验签/解密、组织级渠道与绑定映射、最终回复 outbox、Slack 审批交互回调（批次五十七；`IM_GATEWAY_ENABLED` 门控） |
 | Webhook 规则 | `/webhooks` | 入站 Webhook 规则管理、HMAC 验签投递与 outbox 处理（issue #478） |
 | 示例数据 | `/demo` | 演示文档与数据填充 |
 
