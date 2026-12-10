@@ -8,6 +8,8 @@ FakeSender）：元数据/环回/任意外域/后缀伪装/非 https/端口/user
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 import httpx
 import pytest
 
@@ -31,17 +33,17 @@ def _clean_sender_state(monkeypatch):
 UNTRUSTED_DINGTALK_URLS = [
     "https://169.254.169.254/latest/meta-data",  # 云元数据
     "https://127.0.0.1/hook",  # 环回
-    "https://evil.example.com/hook",  # 任意外域
-    "https://oapi.dingtalk.com.evil.example.com/hook",  # 后缀伪装
-    "https://evil.dingtalk.com/hook",  # 子域不在精确 allowlist
+    "https://evil.example.com/robot/sendBySession",  # 任意外域 + 合法路径
+    "https://oapi.dingtalk.com.evil.example.com/robot/sendBySession",  # 后缀伪装
+    "https://evil.dingtalk.com/robot/sendBySession",  # 子域不在精确 allowlist
     "https://oapi.dingtalk.com\\@evil.example.com/hook",  # userinfo/反斜杠技巧
-    "https://oapi.dingtalk.com:444/hook",  # 非默认端口
-    "https://user:pass@oapi.dingtalk.com/hook",  # userinfo
-    "https://oapi.dingtalk.com/hook#@evil.example.com",  # fragment 技巧
-    "http://oapi.dingtalk.com/hook",  # 非 https
-    "ftp://oapi.dingtalk.com/hook",  # 非 http(s) scheme
-    "//oapi.dingtalk.com/hook",  # scheme-relative
-    "https:///oapi.dingtalk.com/hook",  # 空 host
+    "https://oapi.dingtalk.com:444/robot/sendBySession",  # 非默认端口
+    "https://user:pass@oapi.dingtalk.com/robot/sendBySession",  # userinfo
+    "https://oapi.dingtalk.com/robot/sendBySession#@evil.example.com",  # fragment
+    "http://oapi.dingtalk.com/robot/sendBySession",  # 非 https
+    "ftp://oapi.dingtalk.com/robot/sendBySession",  # 非 http(s) scheme
+    "//oapi.dingtalk.com/robot/sendBySession",  # scheme-relative
+    "https:///oapi.dingtalk.com/robot/sendBySession",  # 空 host
     "javascript:alert(1)",
     "",
 ]
@@ -54,13 +56,13 @@ def test_validate_provider_url_rejects_untrusted_hosts():
 
 def test_validate_provider_url_rejects_non_https_schemes():
     for url in (
-        "http://oapi.dingtalk.com/hook",
+        "http://oapi.dingtalk.com/robot/sendBySession",
         "http://open.feishu.cn/open-apis/im/v1/messages",
         "http://hooks.slack.com/actions/x",
-        "ftp://oapi.dingtalk.com/hook",
-        "ws://oapi.dingtalk.com/hook",
-        "//oapi.dingtalk.com/hook",
-        "oapi.dingtalk.com/hook",
+        "ftp://oapi.dingtalk.com/robot/sendBySession",
+        "ws://oapi.dingtalk.com/robot/sendBySession",
+        "//oapi.dingtalk.com/robot/sendBySession",
+        "oapi.dingtalk.com/robot/sendBySession",
     ):
         assert _validate_provider_url(url, kind="dingtalk") is None, url
 
@@ -74,7 +76,7 @@ def test_validate_provider_url_accepts_exact_provider_hosts():
         "dingtalk": [
             "https://oapi.dingtalk.com/robot/sendBySession?session=x",
             "https://api.dingtalk.com/v1.0/robot/groupMessages/send",
-            "https://dingtalk.com/hook",
+            "https://dingtalk.com/robot/send",
         ],
         "slack": [
             "https://hooks.slack.com/actions/x",
@@ -84,6 +86,69 @@ def test_validate_provider_url_accepts_exact_provider_hosts():
     for kind, urls in accepted.items():
         for url in urls:
             assert _validate_provider_url(url, kind=kind) == url
+
+
+def test_validate_provider_url_rejects_non_provider_paths():
+    assert _validate_provider_url("https://oapi.dingtalk.com/admin", kind="dingtalk") is None
+    assert (
+        _validate_provider_url("https://oapi.dingtalk.com/robot/../admin", kind="dingtalk") is None
+    )
+    assert _validate_provider_url("https://hooks.slack.com/services/x", kind="slack") is None
+    assert _validate_provider_url("https://open.feishu.cn/admin", kind="feishu") is None
+    assert (
+        _validate_provider_url("https://slack.com/api/chat.postMessage", kind="slack")
+        == "https://slack.com/api/chat.postMessage"
+    )
+
+
+ENCODED_TRAVERSAL_URLS = [
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%2e%2e/admin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%2E%2E/admin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/..%2fadmin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/..%2Fadmin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%2e%2e%2fadmin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%2e/admin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%252e%252e/admin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%252fadmin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%5c..%5cadmin"),
+    ("dingtalk", "https://oapi.dingtalk.com/robot/%255cadmin"),
+    ("slack", "https://hooks.slack.com/actions/%2e%2e/admin"),
+    ("slack", "https://hooks.slack.com/actions/%252e%252e/admin"),
+]
+
+
+def test_validate_provider_url_rejects_encoded_path_traversal():
+    """单/双 URL 编码的 dot/slash/backslash 不得绕过路径 allowlist。"""
+    for kind, url in ENCODED_TRAVERSAL_URLS:
+        assert _validate_provider_url(url, kind=kind) is None, url
+    # 正常官方路径仍接受，证明拒绝来自编码规范化而非误杀整类路径。
+    assert _validate_provider_url(DINGTALK_OK, kind="dingtalk") == DINGTALK_OK
+
+
+PARAM_UNICODE_TRAVERSAL_URLS = [
+    "https://oapi.dingtalk.com/robot/..;/admin",  # path param 伪装的 ..
+    "https://oapi.dingtalk.com/robot/..%20/admin",  # 尾随空白的 dot 段
+    "https://oapi.dingtalk.com/robot/%2e%2e%20/admin",
+    "https://oapi.dingtalk.com/robot/ .. /admin",  # 字面空白包围的 dot 段
+    "https://oapi.dingtalk.com/robot/．．/admin",  # 全角点
+    "https://oapi.dingtalk.com/robot／..／admin",  # 全角斜杠
+    "https://oapi.dingtalk.com/robot＼..＼admin",  # 全角反斜杠
+    "https://oapi.dingtalk.com/robot/⁄⁄admin",  # fraction slash
+    "https://oapi.dingtalk.com/robot/∕∕admin",  # division slash
+    "https://oapi.dingtalk.com/robot/..；/admin",  # 全角分号 -> NFKC ;
+    "https://oapi.dingtalk.com/robot/%ef%bc%8e%ef%bc%8e/admin",  # 编码全角点
+    "https://oapi.dingtalk.com/robot/%e2%88%95%e2%88%95admin",  # 编码 division slash
+]
+
+
+def test_validate_provider_url_rejects_unicode_and_param_traversal():
+    """semicolon path params、空白包围 dot 段与 Unicode 点/斜杠 lookalike 不得绕过。"""
+    for url in PARAM_UNICODE_TRAVERSAL_URLS:
+        assert _validate_provider_url(url, kind="dingtalk") is None, url
+    assert (
+        _validate_provider_url("https://hooks.slack.com/actions/．．/admin", kind="slack") is None
+    )
+    assert _validate_provider_url(DINGTALK_OK, kind="dingtalk") == DINGTALK_OK
 
 
 def test_validate_provider_url_rejects_unknown_kind_and_subdomains():
@@ -206,7 +271,7 @@ async def test_feishu_base_is_allowlisted():
         idempotency_key="k",
     )
     assert outcome.success is True
-    assert calls and all("open.feishu.cn" in url for url in calls)
+    assert calls and all(urlsplit(url).hostname == "open.feishu.cn" for url in calls)
 
     blocked_sender = IMReplySender(
         transport=httpx.MockTransport(handler), feishu_base="https://evil.example.com"

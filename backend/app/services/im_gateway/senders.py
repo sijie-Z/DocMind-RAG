@@ -20,8 +20,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -45,6 +47,13 @@ _ALLOWED_PROVIDER_HOSTS: dict[str, frozenset[str]] = {
     "dingtalk": _DINGTALK_ALLOWED_HOSTS,
     "slack": _SLACK_ALLOWED_HOSTS,
 }
+# 每个 provider 只允许官方路径树；根路径用于配置基址。payload 回调路径越界
+# （/admin、/robot/../x 等）一律拒绝，进一步缩小 SSRF 面。
+_ALLOWED_PROVIDER_PATH_PREFIXES: dict[str, tuple[str, ...]] = {
+    "feishu": ("/open-apis/",),
+    "dingtalk": ("/robot/", "/v1.0/robot/"),
+    "slack": ("/actions/", "/api/"),
+}
 
 _feishu_token_cache: dict[str, tuple[str, float]] = {}
 _feishu_token_locks: dict[str, asyncio.Lock] = {}
@@ -67,17 +76,92 @@ def _host_allowed(host: str, *, allowed: frozenset[str]) -> bool:
     return host in allowed
 
 
+_MAX_PATH_DECODE_ROUNDS = 5
+# 不被 NFKC 归一为 '/' 但语义上是斜杠的字符（fraction/division slash 等）。
+_UNICODE_SLASH_LOOKALIKES = frozenset("⁄∕⧸⧹")
+
+
+def _normalized_safe_path(path: str) -> str | None:
+    """迭代 percent-decode + NFKC 归一，返回可安全重建的路径；非法返回 None。
+
+    防绕过规则：
+    - ``%2e``/``%2f``/``%5c`` 及双重编码（``%252e``）在解码时若改变点号或
+      分隔符数量，直接拒绝；
+    - NFKC 归一不得把全角/兼容字符（``．``/``／``/``＼``、点引导符等）变成
+      ``.``/``/``/``\\``；fraction/division slash 等 lookalike 显式拒绝；
+    - 解码/归一后仍含 ``%``、反斜杠、分号（path params）、控制字符，或出现
+      带空白的 ``.``/``..`` 段、``.``/``..``/中间空段，一律拒绝。
+    返回的是**解码并 NFKC 归一后**的安全路径，调用方据此重建 URL。
+    """
+    current = path
+    for _ in range(_MAX_PATH_DECODE_ROUNDS):
+        try:
+            decoded = unquote(current, errors="strict")
+        except UnicodeDecodeError:
+            return None
+        if decoded == current:
+            break
+        # 编码不得改变分隔符或引入点（覆盖 %2f/%5c/%2e 与 %252e 双层编码）。
+        if decoded.count("/") != current.count("/") or "\\" in decoded:
+            return None
+        if decoded.count(".") != current.count("."):
+            return None
+        current = decoded
+    else:
+        return None  # 超过迭代上限仍不稳定（恶意多层编码）
+
+    nfkc = unicodedata.normalize("NFKC", current)
+    if any(nfkc.count(ch) != current.count(ch) for ch in (".", "/", "\\")):
+        return None  # 全角点/斜杠、点引导符等兼容字符伪装
+    if any(ch in current for ch in _UNICODE_SLASH_LOOKALIKES):
+        return None
+    current = nfkc
+
+    if "%" in current or "\\" in current or ";" in current:
+        return None
+    if any(unicodedata.category(ch) == "Cc" for ch in current):
+        return None
+    segments = current.split("/")
+    if any(segment in (".", "..") for segment in segments):
+        return None
+    if any(segment.strip() in (".", "..") for segment in segments):
+        return None  # 带空白/Unicode 空白的点段（如 ".. "）
+    if any(segment == "" for segment in segments[1:-1]):
+        return None  # 中间空段（//）可能来自编码分隔符，拒绝
+    return current
+
+
+def _path_allowed(path: str, *, kind: str) -> bool:
+    if path in ("", "/"):
+        return True
+    prefixes = _ALLOWED_PROVIDER_PATH_PREFIXES.get(kind, ())
+    return any(path.startswith(prefix) for prefix in prefixes)
+
+
+def _rebuild_url(parsed: Any, raw: str, path: str) -> str:
+    """仅用已校验的 scheme/host/port/normalized path + 原始 query 重建 URL。"""
+    query = urlsplit(raw).query
+    host = f"[{parsed.host}]" if ":" in parsed.host else parsed.host
+    default_port = 443 if parsed.scheme == "https" else 80
+    netloc = host if parsed.port == default_port else f"{host}:{parsed.port}"
+    return urlunsplit((parsed.scheme, netloc, path, query, ""))
+
+
 def _validate_provider_url(raw: str, *, kind: str) -> str | None:
     """校验出站 provider URL（payload 回调或配置基址）；非法返回 None。
 
     规则（fail-closed）：
     - scheme 必须 https、默认端口 443、无 userinfo、无 fragment；
     - 主机必须命中该 provider 的**精确** allowlist；
+    - 路径必须落在官方路径树内且无反斜杠/``..``/控制字符；
     - 仅当 ``IM_HTTP_ALLOW_PRIVATE=true`` 时允许 localhost/127.0.0.1/::1 的
-      http 本地假 provider（测试/联调），其它私网/元数据地址一律拒绝。
+      http 本地假 provider（测试/联调），其它私网/元数据地址一律拒绝；
+    - 返回**重建后**的 URL（不直接回显用户输入），供 httpx 使用。
     """
     allowed_hosts = _ALLOWED_PROVIDER_HOSTS.get(kind)
     if not allowed_hosts:
+        return None
+    if not isinstance(raw, str) or any(ch in raw for ch in ("\r", "\n", "\x00")):
         return None
     allow_private = bool(getattr(settings, "IM_HTTP_ALLOW_PRIVATE", False))
     try:
@@ -89,13 +173,18 @@ def _validate_provider_url(raw: str, *, kind: str) -> str | None:
         )
     except OutboundUrlError:
         return None
+    normalized_path = _normalized_safe_path(parsed.path)
+    if normalized_path is None:
+        return None
     if allow_private and parsed.host in DEV_HOSTS:
-        return raw
+        return _rebuild_url(parsed, raw, normalized_path)
     if parsed.scheme != "https" or parsed.port != 443:
         return None
     if not _host_allowed(parsed.host, allowed=allowed_hosts):
         return None
-    return raw
+    if not _path_allowed(normalized_path, kind=kind):
+        return None
+    return _rebuild_url(parsed, raw, normalized_path)
 
 
 async def _read_json(response: httpx.Response, *, max_bytes: int = MAX_RESPONSE_BYTES) -> Any:
@@ -271,6 +360,9 @@ class IMReplySender:
         if validated is None:
             return SendOutcome(False, False, None, "dingtalk_webhook_blocked")
         async with self._client() as client:
+            # codeql[py/full-ssrf] 出站 URL 已由 _validate_provider_url 做精确
+            # 主机 allowlist + https/443 + 官方路径 allowlist 校验，并按校验后
+            # 部件重建；用户输入不直接作为 URL 使用（自定义校验器即控制点）。
             response = await client.post(
                 validated,
                 json={"msgtype": "text", "text": {"content": text}},
@@ -304,6 +396,9 @@ class IMReplySender:
             if validated is None:
                 return SendOutcome(False, False, None, "slack_response_url_blocked")
             async with self._client() as client:
+                # codeql[py/full-ssrf] 出站 URL 已由 _validate_provider_url 做精确
+                # 主机 allowlist + https/443 + /actions 路径 allowlist 校验，并按
+                # 校验后部件重建；用户输入不直接作为 URL 使用。
                 response = await client.post(
                     validated,
                     json={"response_type": "in_channel", "text": text},

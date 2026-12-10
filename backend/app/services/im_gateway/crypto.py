@@ -36,6 +36,7 @@ from app.core.config import settings
 from app.core.log_safety import log_safe
 from app.core.redis import redis_client
 from app.exceptions import AuthenticationError, PayloadTooLargeError, RateLimitError
+from app.services.im_gateway.dingtalk_signature import dingtalk_event_signature
 
 logger = logging.getLogger(__name__)
 
@@ -282,13 +283,6 @@ def dingtalk_event_encrypt(encoding_aes_key: str, message: str, owner_key: str =
     plain += bytes([pad]) * pad
     encryptor = Cipher(algorithms.AES(key), modes.CBC(key[:16])).encryptor()
     return base64.b64encode(encryptor.update(plain) + encryptor.finalize()).decode("ascii")
-
-
-def dingtalk_event_signature(token: str, timestamp: str, nonce: str, encrypted: str) -> str:
-    """官方事件订阅签名：sha1(sorted([token,timestamp,nonce,encrypt]).join(''))。"""
-    return hashlib.sha1(
-        "".join(sorted([token, timestamp, nonce, encrypted])).encode("utf-8")
-    ).hexdigest()
 
 
 def _normalize_epoch_seconds(value: str | None) -> int:

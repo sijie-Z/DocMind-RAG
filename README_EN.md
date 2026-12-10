@@ -116,7 +116,7 @@ register document identity → readiness gate → create case (blocked/ready + r
 1. **Evaluation gate in CI** — retrieval quality is guarded per PR with zero tolerance: Eval v1.5 ships **80 golden cases (60 positive + 20 negative)**; ClauseHit@1/@3/@5, MRR, EmptyAcc, NearMiss@5 and errors are all zero-tolerance, fail-closed. `make eval-ci` (`mode=fake`, 2026-10-24, corpus commit `d867a2b3`) measured ClauseHit@1 **70.0%** / @3 **76.7%** / @5 **80.0%**, NearMiss@5 **25.0%**, MRR **0.74**, EmptyAcc **100%**, errors **0** (PR #525, squash 552efaad; not comparable with the 28-case v1 baseline). Baseline updates are explicit PRs (`backend/docs/eval-gate-phase1.md`; method in `docs/METRICS.md`).
 2. **Silent false-success cleanup (#301)** — ~551 exception handlers audited, 32 silent false-success paths closed (logout fail-closed, three-state retrieval, honest document state machine, degraded stats identity…), each with a regression test.
 3. **Red first, then green + mutation checks** — every fix starts with a failing test; after the fix, injecting the defect back must fail *that* test — proof the test has discriminating power.
-4. **Documented-number invariants** — SSE event count, endpoint-module count, frontend-route count and tool count are derived from source; expected values live in `docs/facts.json`, the public method for every metric (value / method / command / date / note) lives in `docs/METRICS.md`, and `backend/scripts/check_doc_facts.py` verifies code ↔ facts JSON ↔ METRICS.md ↔ docs on every PR. Frontend routes are recorded in two ways: 52 route records (47 named routes, including top-level and redirect records).
+4. **Documented-number invariants** — SSE event count, endpoint-module count, frontend-route count and tool count are derived from source; expected values live in `docs/facts.json`, the public method for every metric (value / method / command / date / note) lives in `docs/METRICS.md`, and `backend/scripts/check_doc_facts.py` verifies code ↔ facts JSON ↔ METRICS.md ↔ docs on every PR. Frontend routes are recorded in two ways: 53 route records (48 named routes, including top-level and redirect records).
 5. **Ratchet only tightens** — backend coverage floor `--cov-fail-under=42` plus four frontend baseline ratchets (hardcoded Chinese / i18n completeness / naming consistency / key usage): they block drops, never chase scores.
 
 Hardening closed (completed): user-scoped agent memory, `/files` proxy authorization (auth + org ownership for non-public objects), pure-ASGI metrics and rate-limit middleware, legacy `ci.yml` removed; plus workflow ownership isolation, API-key masking, SSRF protection for web fetch, upload path traversal and MinIO delete fixes, agent sandbox escape closure, `execute_sql` tenant filtering, MCP subprocess env allow-list, login-failure lockout + enumeration timing defense, and end-to-end PII masking.
@@ -225,9 +225,8 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # main router (40 modules registered)
 │   │   │   └── endpoints/           # Endpoint implementations (40 files)
-│   │   ├── services/                # business services (64 services)
-│   │   ├── models/                  # ORM models (35 model files)
-│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   ├── services/                # business services (66 services)
+│   │   ├── models/                  # ORM models (37 model files)│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
 │   ├── tests/                       # backend tests (unit + API + integration)
 │   ├── alembic/                     # migrations
@@ -235,7 +234,7 @@ DocMind/
 │   └── docker-compose.yml
 ├── frontend/
 │   └── src/
-│       ├── views/                   # pages (27 page modules, 52 route records / 47 named routes)
+│       ├── views/                   # pages (28 page modules, 53 route records / 48 named routes)
 │       ├── components/ · api/ · stores/ · router/ · composables/ · locales/
 └── docs/                            # architecture page / user guide / ADRs / metrics
 ```
@@ -243,7 +242,6 @@ DocMind/
 ### 🌐 API Layer (`backend/app/api/v1/`)
 
 40 endpoint modules under `/api/v1`:
-
 | Module | Prefix | Description |
 |--------|--------|-------------|
 | Auth | `/auth` | Register, login, refresh token, password reset, logout |
@@ -258,11 +256,12 @@ DocMind/
 | Rubric Eval | `/eval` | Answer-level rubric specs (weighted yes/no with NEUTRAL/STRICT/LENIENT remapping), immutable versions and read-only diff, judge/fake runs with judge-vs-human-gold calibration (agreement + confusion matrix); scores **answers**, distinct from retrieval recall@k under `/knowledge/eval` |
 | Answer Quality Eval | `/eval/answer-quality` | Immutable run snapshots and trends from fixed-dimension judge scoring; distinct from rubric (user specs) and retrieval recall@k |
 | Contract Review | `/reviews` | Review cases / items / evidence snapshots + deterministic extraction and V1/V2 alignment + per-item decisions and report export (parser-original quotes + version hashes); org template library (immutable versions + read-only diff); inbound counterparty redline fact ledger (DOCX revisions/comments parsed, explicit unparsed rows, append-only, optimistic-locking disposition) |
+| Session Workspace | `/workspaces` | Virtual-relative-path file list/write/upload/authenticated download/rename/delete plus session/org usage; path confinement, quotas and TTL; cross-tenant/user/session 404 (batch 58) |
 | Agent Artifacts | `/artifacts` | Artifact list / detail / content (content-addressed sha256, version chain, org+user isolation); create/read/revoke read-only share links bound to a specific version (owner-only, token stored as digest); HTML/SVG responses carry a CSP sandbox |
 | Public Artifacts | `/public` | Public face of artifact share links (token-only, no sign-in): metadata and content; field allowlist with no internal identifiers; revoked/expired/disabled all 404, with rate limiting and security headers |
 | Public KB (admin) | `/kb-publications` | Org admins publish/rotate/revoke read-only knowledge-base links with an explicit document allow-list (token stored as digest, shown once; org-deletion protection); usage aggregated by UTC day, 90-day retention, no personal data (batch 46) |
 | Public KB (anonymous read) | `/public` | Knowledge-base public face at `/kb/{token}` (shares the `/public` prefix with artifacts): token-only read-only search over the explicit allow-list only, returning title/snippet/score with no internal identifiers; revoked/expired/disabled all 404, rate-limited; each successful metadata read counts one view (iframe/embed shares the same rule) |
-| Organizations | `/organizations` | Org CRUD, member management, role assignment; public knowledge-base access/chat analytics at `GET /{org_id}/publications/{publication_id}/analytics` (org admin + `VIEW_ORGANIZATION`, cross-org 404, days clamped to 1–90); organization-level agent run traces/costs at `GET /{org_id}/agent-runs[/{task_id}/trace][/export]` (page ≤50, CSV ≤10k rows, cross-org 404, no query/answer/prompt) |
+| Organizations | `/organizations` | Org CRUD, member management, role assignment; public knowledge-base access/chat analytics at `GET /{org_id}/publications/{publication_id}/analytics` (org admin + `VIEW_ORGANIZATION`, cross-org 404, days clamped to 1–90); organization-level agent run traces/costs at `GET /{org_id}/agent-runs[/{task_id}/trace][/export]` (page ≤50, CSV ≤10k rows, cross-org 404, no query/answer/prompt)  ; organization approval inbox (list/counts/detail/decisions, approval supervisors/admins, cross-org 404, batch 56) |
 | Organization skills | `/org-skills` | Reviewed org skill library: proposals, review, enable, rollback, archive |
 | Organization Settings | `/organizations` | Org-level settings and audit (shared prefix with Organizations) |
 | Monitoring | `/monitoring` | Performance metrics, health checks, alerts, RAG quality scoring |

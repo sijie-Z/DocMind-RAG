@@ -25,13 +25,41 @@ from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401 — 注册全部表
 from app.agent.checkpoint import TaskBusyError
+from app.agent.events import AgentEvent
 from app.core.config import settings
 from app.core.database import Base
 from app.models.im_gateway import IMChannelConfig, IMInboundEvent
 from app.services.im_gateway import crypto
+from app.services.im_gateway.dingtalk_signature import (
+    dingtalk_event_signature as _dingtalk_event_sig,
+)
+from app.services.im_gateway.senders import SendOutcome
 
 BASE = "/api/v1/im"
 FERNET_KEY = Fernet.generate_key().decode()
+DONE_EVENT = AgentEvent(
+    type="done", final_answer="这是最终回答", task_state="completed", task_id="task-e2e"
+)
+
+
+class ApiFakeAgent:
+    def __init__(self, events: list[AgentEvent] | None = None):
+        self.events = events if events is not None else [DONE_EVENT]
+        self.calls: list[dict] = []
+
+    async def chat(self, **kwargs):
+        self.calls.append(kwargs)
+        for event in self.events:
+            yield event
+
+
+class ApiFakeSender:
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    async def send(self, **kwargs):
+        self.calls.append(kwargs)
+        return SendOutcome(True, False, 200, None)
 
 
 def _make_user(uid=1, org=1, superuser=True):
@@ -65,10 +93,6 @@ def _dingtalk_event_encrypt(payload: dict, owner_key: str = "ding-app-key") -> s
     plain += bytes([pad]) * pad
     encryptor = Cipher(algorithms.AES(key), modes.CBC(key[:16])).encryptor()
     return base64.b64encode(encryptor.update(plain) + encryptor.finalize()).decode()
-
-
-def _dingtalk_event_sig(token: str, ts: str, nonce: str, encrypted: str) -> str:
-    return hashlib.sha1("".join(sorted([token, ts, nonce, encrypted])).encode()).hexdigest()
 
 
 def _dingtalk_event_decrypt(encrypted: str) -> str:
@@ -667,14 +691,30 @@ async def _slack_interaction_fixture(api):
 async def test_slack_interaction_valid_signed_decision_uses_cas(api, monkeypatch):
     channel = await _slack_interaction_fixture(api)
     calls: list[dict] = []
+    enqueued: list[dict] = []
+    task = SimpleNamespace(id="task-1", status="running")
+    snapshot = {"session_id": "session-1"}
 
     async def fake_apply(**kwargs):
         calls.append(kwargs)
-        return (SimpleNamespace(), {}, {"decision": kwargs["decision"]})
+        return (task, snapshot, {"decision": kwargs["decision"]})
+
+    async def fake_arm(task_obj, payload, *, claim_kind, request_id=None):
+        enqueued.append(
+            {
+                "task": task_obj,
+                "payload": payload,
+                "claim_kind": claim_kind,
+                "request_id": request_id,
+            }
+        )
+        return "entry-1"
 
     import app.agent.checkpoint as checkpoint_mod
+    import app.agent.runtime.queue_resume as queue_resume_mod
 
     monkeypatch.setattr(checkpoint_mod, "apply_approval_decision", fake_apply)
+    monkeypatch.setattr(queue_resume_mod, "arm_continuation", fake_arm)
     import app.api.v1.endpoints.im_gateway as endpoint_mod
 
     monkeypatch.setattr(endpoint_mod, "runtime_mode", lambda: "queue")
@@ -690,6 +730,37 @@ async def test_slack_interaction_valid_signed_decision_uses_cas(api, monkeypatch
     assert calls[0]["decision"] == "approve"
     assert calls[0]["approval_id"] == "fp-1"
     assert calls[0]["queue_resume"] is True
+    # queue 模式必须真正入队 approval_resume，否则任务 CAS 到 RUNNING 后悬空。
+    assert len(enqueued) == 1
+    assert enqueued[0]["task"] is task
+    assert enqueued[0]["payload"] == snapshot
+    assert enqueued[0]["claim_kind"] == "approval_resume"
+
+
+@pytest.mark.asyncio
+async def test_slack_interaction_queue_enqueue_failure_is_503(api, monkeypatch):
+    channel = await _slack_interaction_fixture(api)
+    import app.agent.checkpoint as checkpoint_mod
+    import app.agent.runtime.queue_resume as queue_resume_mod
+    import app.agent.runtime.store as runtime_store
+    import app.api.v1.endpoints.im_gateway as endpoint_mod
+
+    async def fake_apply(**kwargs):
+        return (SimpleNamespace(id="task-1"), {}, {"decision": "approve"})
+
+    async def fake_arm(*args, **kwargs):
+        raise runtime_store.RuntimeUnavailable("redis down")
+
+    monkeypatch.setattr(checkpoint_mod, "apply_approval_decision", fake_apply)
+    monkeypatch.setattr(queue_resume_mod, "arm_continuation", fake_arm)
+    monkeypatch.setattr(endpoint_mod, "runtime_mode", lambda: "queue")
+    raw = _interactivity_body()
+    response = await api.client.post(
+        f"{BASE}/slack/{channel['id']}/interactions",
+        content=raw,
+        headers=_slack_headers("slack-signing", raw),
+    )
+    assert response.status_code == 503, response.text
 
 
 @pytest.mark.asyncio
@@ -701,8 +772,16 @@ async def test_slack_interaction_bad_signature_never_touches_cas(api, monkeypatc
         calls.append(kwargs)
 
     import app.agent.checkpoint as checkpoint_mod
+    import app.agent.runtime.queue_resume as queue_resume_mod
+    import app.api.v1.endpoints.im_gateway as endpoint_mod
 
     monkeypatch.setattr(checkpoint_mod, "apply_approval_decision", fake_apply)
+
+    async def fake_arm(*args, **kwargs):  # pragma: no cover - 正常验签失败不会走到
+        return "entry"
+
+    monkeypatch.setattr(queue_resume_mod, "arm_continuation", fake_arm)
+    monkeypatch.setattr(endpoint_mod, "runtime_mode", lambda: "queue")
     raw = _interactivity_body()
     response = await api.client.post(
         f"{BASE}/slack/{channel['id']}/interactions",
@@ -754,3 +833,156 @@ async def test_slack_interaction_duplicate_decision_409(api, monkeypatch):
         headers=_slack_headers("slack-signing", raw),
     )
     assert response.status_code == 409
+
+
+# ── 加密 provider 端到端（归一化落库 → worker 解密 → 绑定 → 回复）────────
+
+
+@pytest.mark.asyncio
+async def test_feishu_encrypted_event_end_to_end_mapped(api):
+    channel = await _create_channel(api)
+    binding = await _seed_binding(api, channel["id"])
+    assert binding.status_code == 200, binding.text
+    payload = _feishu_event_payload(event_id="evt-e2e", text="加密端到端问题")
+    raw = json.dumps({"encrypt": _feishu_encrypt("encrypt-key", payload)}).encode()
+    response = await api.client.post(
+        f"{BASE}/feishu/{channel['id']}/events",
+        content=raw,
+        headers=_feishu_headers("encrypt-key", raw, nonce="n-e2e"),
+    )
+    assert response.status_code == 202, response.text
+
+    from app.services.im_gateway.service import im_gateway_service
+
+    agent = ApiFakeAgent()
+    sender = ApiFakeSender()
+    assert (
+        await im_gateway_service.poll_once(
+            session_factory=api.factory, agent_service=agent, sender=sender
+        )
+        == 1
+    )
+    assert len(agent.calls) == 1
+    assert agent.calls[0]["user_id"] == 42
+    assert agent.calls[0]["organization_id"] == 1
+    assert agent.calls[0]["query"] == "加密端到端问题"
+    assert agent.calls[0]["session_id"]
+    assert (
+        await im_gateway_service.poll_once(
+            session_factory=api.factory, agent_service=agent, sender=sender
+        )
+        == 1
+    )
+    assert len(sender.calls) == 1
+    assert sender.calls[0]["text"] == "这是最终回答"
+    async with api.factory() as db:
+        event = (
+            (await db.execute(select(IMInboundEvent).where(IMInboundEvent.event_id == "evt-e2e")))
+            .scalars()
+            .one()
+        )
+    assert event.status == "succeeded"
+    assert event.binding_status == "mapped"
+    assert event.payload_encrypted is None
+
+
+@pytest.mark.asyncio
+async def test_dingtalk_encrypted_event_end_to_end_mapped(api):
+    channel = await _create_channel(
+        api,
+        provider="dingtalk",
+        name="ding-e2e",
+        app_id="ding-app-key",
+        app_secret="ding-app-secret",
+        signing_secret="ding-callback-token",
+        verification_token=DING_ENCODING_AES_KEY,
+    )
+    binding = await _seed_binding(
+        api,
+        channel["id"],
+        external_tenant_id="corp-1",
+        external_chat_id="cid-1",
+        external_user_id="staff-1",
+    )
+    assert binding.status_code == 200, binding.text
+    message = {
+        "msgtype": "text",
+        "text": {"content": "钉钉加密问题"},
+        "msgId": "msg-e2e",
+        "conversationId": "cid-1",
+        "senderStaffId": "staff-1",
+        "conversationCorpId": "corp-1",
+        "sessionWebhook": "https://oapi.dingtalk.com/robot/sendBySession?session=x",
+    }
+    encrypted = _dingtalk_event_encrypt(message)
+    ts = str(int(time.time()))
+    nonce = "n" * 16
+    signature = _dingtalk_event_sig("ding-callback-token", ts, nonce, encrypted)
+    response = await api.client.post(
+        f"{BASE}/dingtalk/{channel['id']}/events",
+        params={"signature": signature, "timestamp": ts, "nonce": nonce},
+        content=json.dumps({"encrypt": encrypted}).encode(),
+    )
+    assert response.status_code == 202, response.text
+
+    from app.services.im_gateway.service import im_gateway_service
+
+    agent = ApiFakeAgent()
+    sender = ApiFakeSender()
+    await im_gateway_service.poll_once(
+        session_factory=api.factory, agent_service=agent, sender=sender
+    )
+    assert agent.calls and agent.calls[0]["user_id"] == 42
+    assert agent.calls[0]["query"] == "钉钉加密问题"
+    await im_gateway_service.poll_once(
+        session_factory=api.factory, agent_service=agent, sender=sender
+    )
+    assert sender.calls and sender.calls[0]["text"] == "这是最终回答"
+    assert (
+        sender.calls[0]["context"]["session_webhook"]
+        == "https://oapi.dingtalk.com/robot/sendBySession?session=x"
+    )
+
+
+# ── 飞书认证密钥强制 ───────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_feishu_channel_requires_shared_secret_and_rejects_unsigned(api):
+    response = await api.client.post(
+        f"{BASE}/channels",
+        json={
+            "provider": "feishu",
+            "name": "no-secrets",
+            "app_id": "cli_x",
+            "app_secret": "app-secret",
+            "enabled": True,
+        },
+    )
+    assert response.status_code == 400, response.text
+
+    channel = await _create_channel(api)
+    cleared = await api.client.patch(
+        f"{BASE}/channels/{channel['id']}",
+        json={"signing_secret": "", "verification_token": ""},
+    )
+    assert cleared.status_code == 400, cleared.text
+    rotated = await api.client.post(
+        f"{BASE}/channels/{channel['id']}/rotate-secret",
+        json={"signing_secret": "", "verification_token": ""},
+    )
+    assert rotated.status_code == 400, rotated.text
+
+    signing_only = await _create_channel(api, name="feishu-signing-only", verification_token=None)
+    raw = json.dumps(_feishu_event_payload(event_id="evt-unsigned")).encode()
+    unsigned = await api.client.post(f"{BASE}/feishu/{signing_only['id']}/events", content=raw)
+    assert unsigned.status_code == 401, unsigned.text
+
+    token_only = await _create_channel(
+        api, name="feishu-token-only", signing_secret=None, verification_token="verify-token"
+    )
+    token_auth = await api.client.post(
+        f"{BASE}/feishu/{token_only['id']}/events",
+        content=raw,
+    )
+    assert token_auth.status_code == 202, token_auth.text

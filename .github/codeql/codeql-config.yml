@@ -1,0 +1,12 @@
+# CodeQL scoped configuration（批次五十七）。
+#
+# 唯一例外：`backend/app/services/im_gateway/dingtalk_signature.py` 实现钉钉
+# 官方事件订阅的 `msg_signature`。该算法由钉钉协议**固定为 SHA-1**
+# （`sha1(sorted([token,timestamp,nonce,encrypt]).join(''))`），只用于回调报文
+# 完整性/来源校验，不用于密码存储、口令派生或任何需要抗碰撞性的安全用途；
+# 代码已显式 `usedforsecurity=False` 并有单元测试向量。
+#
+# 这里只忽略这一个文件（scoped paths-ignore），不全局关闭
+# `py/weak-sensitive-data-hashing` 查询；其它任何 SHA-1/MD5 仍会被扫描。
+paths-ignore:
+  - backend/app/services/im_gateway/dingtalk_signature.py

@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from app.exceptions import AuthenticationError, PayloadTooLargeError
 from app.services.im_gateway import crypto
+from app.services.im_gateway.dingtalk_signature import dingtalk_event_signature
 
 
 @pytest.fixture(autouse=True)
@@ -120,7 +121,7 @@ def test_dingtalk_event_crypto_roundtrip_and_signature():
     token = "callback-token"
     ts = str(int(time.time()))
     nonce = "n" * 16
-    signature = crypto.dingtalk_event_signature(token, ts, nonce, encrypted)
+    signature = dingtalk_event_signature(token, ts, nonce, encrypted)
     crypto.verify_dingtalk_event_signature(
         token=token, timestamp=ts, nonce=nonce, signature=signature, encrypted=encrypted
     )
@@ -129,7 +130,7 @@ def test_dingtalk_event_crypto_roundtrip_and_signature():
             token=token, timestamp=ts, nonce=nonce, signature="bad", encrypted=encrypted
         )
     old = str(int(time.time()) - 301)
-    old_signature = crypto.dingtalk_event_signature(token, old, nonce, encrypted)
+    old_signature = dingtalk_event_signature(token, old, nonce, encrypted)
     with pytest.raises(AuthenticationError):
         crypto.verify_dingtalk_event_signature(
             token=token, timestamp=old, nonce=nonce, signature=old_signature, encrypted=encrypted

@@ -428,7 +428,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   NAlert,
@@ -538,15 +538,15 @@ const eventsLoading = ref(false)
 const eventsError = ref('')
 const eventStatus = ref<string | null>(null)
 
-const providerOptions = [
-  { label: '飞书 Feishu', value: 'feishu' },
-  { label: '钉钉 DingTalk', value: 'dingtalk' },
-  { label: 'Slack', value: 'slack' },
-]
-const sessionModeOptions = [
-  { label: 'per_user', value: 'per_user' },
-  { label: 'per_chat', value: 'per_chat' },
-]
+const providerOptions = computed(() => [
+  { label: t('imGateway.providers.feishu'), value: 'feishu' },
+  { label: t('imGateway.providers.dingtalk'), value: 'dingtalk' },
+  { label: t('imGateway.providers.slack'), value: 'slack' },
+])
+const sessionModeOptions = computed(() => [
+  { label: t('imGateway.sessionModes.per_user'), value: 'per_user' },
+  { label: t('imGateway.sessionModes.per_chat'), value: 'per_chat' },
+])
 const eventStatusOptions = [
   { label: 'received', value: 'received' },
   { label: 'processing', value: 'processing' },

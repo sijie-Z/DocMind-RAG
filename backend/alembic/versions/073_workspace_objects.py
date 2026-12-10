@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 
 import sqlalchemy as sa
+from sqlalchemy.dialects import mysql
 
 from alembic import op
 
@@ -23,6 +24,12 @@ depends_on = None
 
 OBJECTS = "workspace_objects"
 
+
+def _dt_type() -> sa.DateTime:
+    """与模型一致的 MySQL 微秒精度时间类型（schema 校验同源）。"""
+    return sa.DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql")
+
+
 OBJECT_COLUMNS: dict[str, sa.Column] = {
     "object_key_hash": sa.Column(
         "object_key_hash", sa.String(length=64), nullable=False, comment="对象 key 的 SHA-256"
@@ -30,11 +37,9 @@ OBJECT_COLUMNS: dict[str, sa.Column] = {
     "object_name": sa.Column(
         "object_name", sa.String(length=1024), nullable=False, comment="MinIO 对象 key"
     ),
-    "created_at": sa.Column(
-        "created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()
-    ),
-    "last_touched_at": sa.Column("last_touched_at", sa.DateTime(), nullable=True),
-    "updated_at": sa.Column("updated_at", sa.DateTime(), nullable=True),
+    "created_at": sa.Column("created_at", _dt_type(), nullable=False, server_default=sa.func.now()),
+    "last_touched_at": sa.Column("last_touched_at", _dt_type(), nullable=True),
+    "updated_at": sa.Column("updated_at", _dt_type(), nullable=True),
 }
 
 

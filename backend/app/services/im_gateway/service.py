@@ -48,7 +48,13 @@ from app.core.prometheus import (
     IM_POLL_ERRORS_TOTAL,
     IM_REPLY_TOTAL,
 )
-from app.models.chat import ChatMessage, ChatSession, ChatSessionStatus, MessageType
+from app.models.chat import (
+    ChatMessage,
+    ChatSession,
+    ChatSessionStatus,
+    DeletedChatSession,
+    MessageType,
+)
 from app.models.im_gateway import (
     IMBindingStatus,
     IMChannelBinding,
@@ -58,6 +64,8 @@ from app.models.im_gateway import (
     IMReplyKind,
     IMSessionMode,
 )
+from app.models.organization import user_organization
+from app.models.user import User
 from app.services.audit_service import audit_service
 from app.services.im_gateway.crypto import (
     bounded_reply_text,
@@ -68,9 +76,11 @@ from app.services.im_gateway.crypto import (
     sanitize_error_text,
 )
 from app.services.im_gateway.providers import (
+    STORED_EVENT_KEY,
     ChannelSecrets,
     ParsedEvent,
     parse_unverified,
+    parsed_from_stored_event,
 )
 from app.services.im_gateway.senders import IMReplySender, SendOutcome
 from app.services.session_service import save_session_interaction
@@ -107,6 +117,24 @@ class RegistrationResult:
         if self.duplicate:
             data["duplicate"] = True
         return data
+
+
+class IMSessionOwnershipError(RuntimeError):
+    """确定性会话 id 已存在但归属其他组织/用户（拒绝复用，防跨租户串话）。"""
+
+
+def parse_stored_event(provider: str, payload: Any) -> ParsedEvent:
+    """解析入库 payload：优先归一化格式；兼容历史明文 provider 原始事件。"""
+    if not isinstance(payload, dict):
+        raise ValueError("payload 不是 JSON 对象")
+    if payload.get(STORED_EVENT_KEY) is not None:
+        return parsed_from_stored_event(payload)
+    return parse_unverified(provider, payload)
+
+
+def _clean_session_title(name: str) -> str:
+    """会话标题只含渠道名（管理员输入）；压缩空白并限长，绝不拼外部身份/正文。"""
+    return " ".join(str(name or "").split())[:80] or "IM"
 
 
 def _utcnow():
@@ -318,9 +346,7 @@ class IMGatewayService:
                 return
             try:
                 payload = decrypt_json(event.payload_encrypted) if event.payload_encrypted else {}
-                if not isinstance(payload, dict):
-                    raise ValueError("payload 不是 JSON 对象")
-                parsed = parse_unverified(channel.provider, payload)
+                parsed = parse_stored_event(channel.provider, payload)
             except Exception as exc:  # noqa: BLE001 — 损坏事件按 payload_invalid 终态
                 logger.warning(
                     "IM 事件 payload 解析失败（event=%s）: %s",
@@ -353,10 +379,20 @@ class IMGatewayService:
             if binding is not None and binding.organization_id != channel.organization_id:
                 binding = None
 
-            if binding is None or binding.docmind_user_id is None:
-                binding_status = (
-                    IMBindingStatus.NO_BINDING if binding is None else IMBindingStatus.UNMAPPED
-                )
+            binding_status = IMBindingStatus.MAPPED
+            reject_reason = ""
+            if binding is None:
+                binding_status = IMBindingStatus.NO_BINDING
+            elif binding.docmind_user_id is None:
+                binding_status = IMBindingStatus.UNMAPPED
+            else:
+                user_ok, reject_reason = await self._validate_mapped_user(factory, channel, binding)
+                if not user_ok:
+                    # 映射用户被停用/移出组织：按未映射处理（只回引导，不跑 Agent，
+                    # 绝不以其他用户/组织身份代答）。
+                    binding_status = IMBindingStatus.UNMAPPED
+
+            if binding_status != IMBindingStatus.MAPPED:
                 await self._enter_replying(
                     factory,
                     event_row_id,
@@ -364,6 +400,7 @@ class IMGatewayService:
                     reply_text=GUIDANCE_TEXT,
                     reply_kind=IMReplyKind.GUIDANCE,
                     binding_status=binding_status,
+                    error_code=reject_reason or None,
                 )
                 await self._audit(
                     channel.created_by,
@@ -372,14 +409,35 @@ class IMGatewayService:
                     {
                         "provider": channel.provider,
                         "binding_status": binding_status,
+                        "reason": reject_reason,
                         "event_type": parsed.event_type,
                     },
                 )
                 return
 
-            session_id, owner_user_id, session_mode = await self._ensure_session(
-                factory, channel, binding, parsed
-            )
+            try:
+                session_id, owner_user_id, session_mode = await self._ensure_session(
+                    factory, channel, binding, parsed
+                )
+            except IMSessionOwnershipError:
+                logger.error(
+                    "IM 确定性会话归属校验失败（event=%s channel=%s）",
+                    log_safe(event_row_id),
+                    log_safe(channel.id),
+                )
+                await self._mark_failed(
+                    factory,
+                    event_row_id,
+                    processing_token,
+                    error_code="session_owner_mismatch",
+                )
+                await self._audit(
+                    channel.created_by,
+                    "im_inbound_rejected",
+                    event_row_id,
+                    {"provider": channel.provider, "reason": "session_owner_mismatch"},
+                )
+                return
             history = await self._load_history(factory, session_id)
             run_user_id = int(binding.docmind_user_id)
             organization_id = channel.organization_id
@@ -563,6 +621,29 @@ class IMGatewayService:
 
     # ── 绑定 / 会话 ─────────────────────────────────────────────────
 
+    async def _validate_mapped_user(
+        self,
+        factory: Any,
+        channel: IMChannelConfig,
+        binding: IMChannelBinding,
+    ) -> tuple[bool, str]:
+        """映射用户必须仍存在、启用且属于渠道组织（防停用/跨组织代答）。"""
+        async with factory() as db:
+            user = await db.get(User, int(binding.docmind_user_id or 0))
+            if user is None or not bool(getattr(user, "is_active", False)):
+                return False, "user_inactive"
+            if user.organization_id == channel.organization_id:
+                return True, ""
+            membership = await db.execute(
+                select(user_organization.c.user_id).where(
+                    user_organization.c.user_id == user.id,
+                    user_organization.c.organization_id == channel.organization_id,
+                )
+            )
+            if membership.scalar_one_or_none() is None:
+                return False, "user_org_mismatch"
+        return True, ""
+
     async def _ensure_session(
         self,
         factory: Any,
@@ -589,14 +670,23 @@ class IMGatewayService:
             channel.id, parsed.tenant_id, parsed.chat_id, mode, run_user_id
         )
         async with factory() as db:
+            # 墓碑优先：已删除会话即使残留行存在也不得复活/复用。
+            if await db.get(DeletedChatSession, session_id) is not None:
+                raise IMSessionOwnershipError("session tombstoned")
             existing = await db.get(ChatSession, session_id)
             if existing is not None:
+                # 确定性 id 可能被并发/历史行碰撞：必须校验组织与所有者，
+                # 绝不把消息写进其他组织/用户的会话。
+                if existing.organization_id != channel.organization_id:
+                    raise IMSessionOwnershipError("session organization mismatch")
+                if int(existing.user_id) != owner_user_id:
+                    raise IMSessionOwnershipError("session owner mismatch")
                 return session_id, owner_user_id, mode
             session = ChatSession(
                 id=session_id,
                 user_id=owner_user_id,
                 organization_id=channel.organization_id,
-                title=f"[IM] {channel.name}"[:80],
+                title=f"[IM] {_clean_session_title(channel.name)}",
                 status=ChatSessionStatus.ACTIVE,
                 root_session_id=session_id,
                 source="im",
@@ -667,12 +757,21 @@ class IMGatewayService:
                 return
             claim_attempt = int(event.reply_attempts or 0)
             max_attempts = int(settings.IM_REPLY_MAX_ATTEMPTS)
+            if claim_attempt > max_attempts:
+                # 防御：已超过发送上限的旧行绝不再次外呼。
+                await self._finish_reply(
+                    factory,
+                    event_row_id,
+                    processing_token,
+                    SendOutcome(False, False, None, "reply_attempts_exhausted"),
+                    claim_attempt=claim_attempt,
+                    max_attempts=max_attempts,
+                )
+                return
             try:
                 text = decrypt_text(event.reply_text_encrypted or "")
                 payload = decrypt_json(event.payload_encrypted) if event.payload_encrypted else {}
-                parsed = parse_unverified(
-                    channel.provider, payload if isinstance(payload, dict) else {}
-                )
+                parsed = parse_stored_event(channel.provider, payload)
                 secrets = channel_secrets(channel)
             except Exception as exc:  # noqa: BLE001 — 损坏回复按终态失败处理
                 logger.warning(
@@ -787,6 +886,7 @@ class IMGatewayService:
         now = _utcnow()
         claimed: list[tuple[str, str, str]] = []
         max_processing = max(1, int(settings.IM_MAX_PROCESSING_ATTEMPTS))
+        max_reply = max(1, int(settings.IM_REPLY_MAX_ATTEMPTS))
         async with factory() as db:
             rows = (await db.execute(build_claim_stmt(now))).scalars().all()
             for row in rows:
@@ -801,6 +901,16 @@ class IMGatewayService:
                         row.reply_next_attempt_at = None
                         row.processing_started_at = None
                         continue
+                elif int(row.reply_attempts or 0) >= max_reply:
+                    # 发送上限在**领取前**判定：即使上次已 2xx 但写回前崩溃，
+                    # 也不会因租约重领而发出第 max+1 条回复。
+                    row.status = IMInboundStatus.FAILED
+                    row.last_error_code = "reply_attempts_exhausted"
+                    row.reply_next_attempt_at = None
+                    row.processing_started_at = None
+                    row.payload_encrypted = None
+                    row.reply_text_encrypted = None
+                    continue
                 phase = (
                     IMInboundStatus.REPLYING
                     if row.status == IMInboundStatus.REPLYING

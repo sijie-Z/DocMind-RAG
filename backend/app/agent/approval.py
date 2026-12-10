@@ -38,7 +38,10 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
+import itertools
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -240,6 +243,177 @@ def approval_expired(pending: dict[str, Any] | None, *, now: float | None = None
     if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):
         return False
     return (now or time.time()) > float(expires_at)
+
+
+# ── 审批参数摘要（组织级收件箱批次五十六）──────────────────────────────────
+#
+# 收件箱是**跨会话的只读投影**：列表/详情绝不能把 pending_approval.tool_args
+# 原样带出（参数里可能有 API key、DB 密码、Bearer token、连接串）。这里提供
+# 唯一的脱敏/截断实现：
+#   - 敏感键（password/secret/token/api_key/authorization/...）值一律 [REDACTED]；
+#   - 字符串里内嵌的密钥形态（Bearer、sk-、长 hex/base64、user:pass@）再脱敏；
+#   - 每个值截断、条目数/总长有界——摘要永远不是完整参数。
+# 决策写路径把摘要冻结进 approval_decisions（历史决定可回看），列表读路径对
+# 当前 pending 现算摘要。两侧共用本函数，避免两套脱敏逻辑漂移。
+
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|"
+    r"private[_-]?key|authorization|cookie|credential|client[_-]?secret|"
+    r"refresh[_-]?token|bearer|signature|connection[_-]?string|"
+    r"(?:^|[_-])auth(?:$|[_-]))"
+)
+
+# 顺序有语义：先处理 key=value / URL userinfo / JWT，再处理独立 token 形态。
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+    re.compile(
+        r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|"
+        r"private[_-]?key|client[_-]?secret|authorization|cookie|signature)"
+        r"\s*[=:]\s*[^\s,;]+"
+    ),
+    re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    # Stripe live key（sk_live_ 不是 sk- 前缀的变体，必须单独匹配）。
+    re.compile(r"(?i)\bsk_live_[A-Za-z0-9]{8,}"),
+    re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{6,}"),
+    # 裸 JWT（三段 base64url）；放在通用 base64 之前，避免只脱敏其中一段。
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    # URL userinfo：用户名可以为空（redis://:password@... / mongodb://:pw@...）。
+    re.compile(r"(?i)(://[^/\s:@]*:)[^@\s/]+@"),
+    re.compile(r"\b[0-9a-fA-F]{32,}\b"),
+    re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}\b"),
+)
+
+_MAX_ARGS_ENTRIES = 8
+_MAX_ENTRY_CHARS = 120
+_MAX_SUMMARY_CHARS = 600
+_MAX_VALUE_CHARS = 80
+_MAX_NESTED_ITEMS = 3
+_MAX_DEPTH = 2
+# 防御性上限：超大字符串/超大 dict 绝不整段跑正则或全量排序（50MB 参数会在
+# 秒级 CPU 上烧掉请求）；只扫描前 64KB / 前 64 个键，其余如实标记截断。
+_MAX_SCAN_CHARS = 64 * 1024
+_MAX_SCAN_ITEMS = 64
+# 键名超过该长度时不再跑正则：直接按敏感处理（不展示其值），既防超长键
+# 扫描 DoS，也避免敏感词藏在任意深处时被截断匹配漏过。
+_MAX_KEY_SCAN_CHARS = 512
+
+
+def _redact_text(value: str) -> tuple[str, bool]:
+    """字符串脱敏 + 截断；返回 (预览, 是否发生脱敏/截断)。"""
+    redacted = False
+    text = value
+    if len(text) > _MAX_SCAN_CHARS:
+        text = text[:_MAX_SCAN_CHARS]
+        redacted = True
+    text = text.replace("\r", " ").replace("\n", " ").strip()
+    for pattern in _SECRET_PATTERNS:
+        replaced = pattern.sub("[REDACTED]", text)
+        if replaced != text:
+            redacted = True
+            text = replaced
+    if len(text) > _MAX_VALUE_CHARS:
+        text = text[:_MAX_VALUE_CHARS] + "…"
+        redacted = True
+    return text, redacted
+
+
+def _preview_value(value: Any, depth: int = 0) -> tuple[str, bool]:
+    """单值预览：标量脱敏；容器有界递归（深度/条目上限）。"""
+    if value is None:
+        return "null", False
+    if isinstance(value, bool):
+        return ("true" if value else "false"), False
+    if isinstance(value, (int, float)):
+        return str(value), False
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, dict):
+        if depth >= _MAX_DEPTH:
+            return f"{{…{len(value)} keys}}", bool(value)
+        parts: list[str] = []
+        redacted = len(value) > _MAX_NESTED_ITEMS
+        for key, item in heapq.nsmallest(
+            _MAX_NESTED_ITEMS,
+            itertools.islice(value.items(), _MAX_SCAN_ITEMS),
+            key=lambda kv: str(kv[0])[:_MAX_KEY_SCAN_CHARS],
+        ):
+            raw_key = str(key)
+            key_text = raw_key[:40]
+            # 敏感键判定必须用**完整键名**：截断后匹配会让超长键（敏感词落在
+            # 第 40 字符之后）漏过，值原样进入摘要；超长键直接按敏感处理。
+            if len(raw_key) > _MAX_KEY_SCAN_CHARS or _SENSITIVE_KEY_RE.search(raw_key):
+                parts.append(f"{key_text}=[REDACTED]")
+                redacted = True
+                continue
+            preview, item_redacted = _preview_value(item, depth + 1)
+            redacted = redacted or item_redacted
+            parts.append(f"{key_text}: {preview}")
+        text = "{" + ", ".join(parts)
+        if len(value) > _MAX_NESTED_ITEMS:
+            text += f", +{len(value) - _MAX_NESTED_ITEMS} more"
+        return text + "}", redacted
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+        if depth >= _MAX_DEPTH:
+            return f"[…{len(items)} items]", bool(items)
+        parts = []
+        redacted = len(items) > _MAX_NESTED_ITEMS
+        for item in items[:_MAX_NESTED_ITEMS]:
+            preview, item_redacted = _preview_value(item, depth + 1)
+            redacted = redacted or item_redacted
+            parts.append(preview)
+        text = "[" + ", ".join(parts)
+        if len(items) > _MAX_NESTED_ITEMS:
+            text += f", +{len(items) - _MAX_NESTED_ITEMS} more"
+        return text + "]", redacted
+    return _redact_text(str(value))
+
+
+def summarize_tool_args(args: Any) -> dict[str, Any]:
+    """工具参数 → 有界、脱敏的摘要（收件箱列表/详情与决策账本共用）。
+
+    返回 ``{"args_summary": [str, ...], "args_redacted": bool}``。摘要只含
+    ``key=preview`` 条目，不是可还原参数的 JSON；任何敏感键/密钥形态都会被
+    替换为 ``[REDACTED]``，发生脱敏或截断时 ``args_redacted=True``。
+    """
+    if not isinstance(args, dict) or not args:
+        return {"args_summary": [], "args_redacted": bool(args)}
+    entries: list[str] = []
+    redacted = False
+    items = heapq.nsmallest(
+        _MAX_ARGS_ENTRIES,
+        itertools.islice(args.items(), _MAX_SCAN_ITEMS),
+        key=lambda kv: str(kv[0])[:_MAX_KEY_SCAN_CHARS],
+    )
+    for key, value in items:
+        raw_key = str(key)
+        key_text = raw_key[:40]
+        # 同嵌套分支：用完整键名判定敏感键，再截断显示；超长键按敏感处理。
+        if len(raw_key) > _MAX_KEY_SCAN_CHARS or _SENSITIVE_KEY_RE.search(raw_key):
+            entries.append(f"{key_text}=[REDACTED]")
+            redacted = True
+            continue
+        preview, preview_redacted = _preview_value(value)
+        redacted = redacted or preview_redacted
+        entry = f"{key_text}={preview}"
+        if len(entry) > _MAX_ENTRY_CHARS:
+            entry = entry[:_MAX_ENTRY_CHARS] + "…"
+            redacted = True
+        entries.append(entry)
+    if len(args) > len(items):
+        entries.append(f"+{len(args) - len(items)} more")
+        redacted = True
+    bounded: list[str] = []
+    used = 0
+    for entry in entries:
+        if used + len(entry) > _MAX_SUMMARY_CHARS:
+            redacted = True
+            break
+        bounded.append(entry)
+        used += len(entry) + 2
+    if len(bounded) < len(entries):
+        redacted = True
+    return {"args_summary": bounded, "args_redacted": redacted}
 
 
 # ── 控制流异常（executor → loop）────────────────────────────────────────────

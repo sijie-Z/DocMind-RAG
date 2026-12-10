@@ -16,6 +16,7 @@ downgrade 只删本迁移创建的两张表（先用量、再文件），绝不�
 from __future__ import annotations
 
 import sqlalchemy as sa
+from sqlalchemy.dialects import mysql
 
 from alembic import op
 
@@ -32,6 +33,12 @@ FILE_INDEXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("ix_workspace_files_session_status", ("session_id", "status")),
     ("ix_workspace_files_status_expires", ("status", "expires_at")),
 )
+
+
+def _dt_type() -> sa.DateTime:
+    """与模型一致的 MySQL 微秒精度时间类型（schema 校验同源）。"""
+    return sa.DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql")
+
 
 FILE_COLUMNS: dict[str, sa.Column] = {
     "organization_id": sa.Column(
@@ -60,9 +67,7 @@ FILE_COLUMNS: dict[str, sa.Column] = {
         nullable=False,
         comment="会话内规范化相对路径（/ 分隔）",
     ),
-    "size": sa.Column(
-        "size", sa.BigInteger(), nullable=False, server_default="0", comment="内容字节数"
-    ),
+    "size": sa.Column("size", sa.BigInteger(), nullable=False, comment="内容字节数"),
     "sha256": sa.Column("sha256", sa.String(length=64), nullable=False, comment="内容 SHA-256"),
     "mime_type": sa.Column(
         "mime_type", sa.String(length=128), nullable=False, comment="MIME（白名单校验）"
@@ -89,19 +94,19 @@ FILE_COLUMNS: dict[str, sa.Column] = {
     ),
     "created_at": sa.Column(
         "created_at",
-        sa.DateTime(),
+        _dt_type(),
         nullable=False,
         server_default=sa.func.now(),
         comment="创建时间（UTC）",
     ),
-    "updated_at": sa.Column("updated_at", sa.DateTime(), nullable=True, comment="更新时间（UTC）"),
+    "updated_at": sa.Column("updated_at", _dt_type(), nullable=True, comment="更新时间（UTC）"),
     "expires_at": sa.Column(
         "expires_at",
-        sa.DateTime(),
+        _dt_type(),
         nullable=True,
         comment="TTL 到期时间；NULL = 不自动过期",
     ),
-    "deleted_at": sa.Column("deleted_at", sa.DateTime(), nullable=True, comment="删除时间（UTC）"),
+    "deleted_at": sa.Column("deleted_at", _dt_type(), nullable=True, comment="删除时间（UTC）"),
 }
 
 USAGE_INDEXES: tuple[tuple[str, tuple[str, ...]], ...] = ()
@@ -135,7 +140,7 @@ USAGE_COLUMNS: dict[str, sa.Column] = {
         server_default="0",
         comment="文件数",
     ),
-    "updated_at": sa.Column("updated_at", sa.DateTime(), nullable=True, comment="更新时间（UTC）"),
+    "updated_at": sa.Column("updated_at", _dt_type(), nullable=True, comment="更新时间（UTC）"),
 }
 
 

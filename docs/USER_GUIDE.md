@@ -4,7 +4,7 @@
 >
 > 本文只做**引述**，不做第二套真源：
 > - 端口、凭据、服务编排以 `backend/docker-compose.yml` 与 `backend/.env.docker.example` 为准；
-> - 关键数字（33 个内置工具 / 默认注入 10 个工具 / 40 个端点模块 / 52 条前端路由 / 25 种 SSE 事件）以 `docs/facts.json` 为单一事实源；README、架构页等既有锚点由 `backend/scripts/check_doc_facts.py` 在 CI 逐 PR 校验，本文数字与之一致（工具/端点/路由/SSE 锚点已纳入 CI 校验）；
+> - 关键数字（33 个内置工具 / 默认注入 10 个工具 / 40 个端点模块 / 53 条前端路由 / 25 种 SSE 事件）以 `docs/facts.json` 为单一事实源；README、架构页等既有锚点由 `backend/scripts/check_doc_facts.py` 在 CI 逐 PR 校验，本文数字与之一致（工具/端点/路由/SSE 锚点已纳入 CI 校验）；
 > - 架构与设计动机见 `README.md`、`AGENT_ARCHITECTURE.md`、`docs/decisions/`。
 >
 > 英文版：[USER_GUIDE_EN.md](USER_GUIDE_EN.md)
@@ -595,6 +595,8 @@ Agent 工作台（`/agent`）是「可干预 Agent」的主界面：左侧计划
 
 **组织级运行与成本控制台（批次五十）**：路由 `/agent/runs`（管理菜单，组织管理员可见）。`GET /api/v1/organizations/{org_id}/agent-runs` 分页查询本组织 run（默认 20、上限 50；可按创建时间范围、状态、主模型、`error_type`、`task_id`、会话过滤），返回 run 状态、tokens、成本、主模型、步骤/耗时；`GET .../{task_id}/trace` 返回 run 元数据、脱敏步骤时间线（复用回放）、按模型 token/成本分解、LLM 调用级元数据（`LLM_CALL_LOG_ENABLED` 开启且日志仍在时含延迟/请求 id/span 层级，否则优雅降级为空）与错误摘要；`GET .../export`、`GET .../{task_id}/trace/export` 导出 CSV（≤10,000 行，表头固定，导出写审计 `agent_trace_export`）。权限为组织管理员 + `VIEW_ORGANIZATION`，跨组织统一 404；响应不包含 query、回答正文、prompt 或密钥。
 
+**统一审批收件箱（批次五十六）**：路由 `/approvals`（工作台菜单，所有登录成员可见；普通成员只看本人审批，组织管理员 + `VIEW_ORGANIZATION` 看全组织）。`GET /api/v1/organizations/{org_id}/approvals` 按 `pending/approved/rejected/decided/expired/cancelled/all` 分页（默认 20、上限 50）并按审批创建时间倒序，支持 `task_id/session_id/tool_name/requester_id/created_after/created_before` 过滤；返回工具名、**脱敏/截断后的参数摘要**、请求人、时间、状态、决定人与关联 run 状态，不返回完整参数/密钥/query/回答/prompt。`GET .../approvals/counts` 返回同一可见范围的 `pending_count` 供菜单角标有界轮询；`GET .../approvals/{approval_id}`（`<task_id>:<args_hash>`）返回详情。决策复用既有 `POST /agent/tasks/{task_id}/approval`：请求人本人或本组织审批管理员可决定，重复/过期决策按 409 明确提示；审批超时如实映射 `expired`，取消任务残留审批映射 `cancelled`，已决记录不会重复列 pending。跨组织/无权访问统一 404。API Key 读取收件箱需 `chat:read` scope；管理员代答后的续跑始终以任务所有者身份执行，失败路径会归还 inline 租约。
+
 **边界**：
 
 - 暂停/取消不是「完成」——不会落库半成品回答；只有真正完成的 run 才补写会话消息。
@@ -716,11 +718,12 @@ API 前缀 `/api/v1/workflows`：工作流 CRUD、执行、调试、节点定义
 | answer_quality_eval | `/api/v1/eval/answer-quality` | 答案质量评测历史：固定维度连续分评委运行的不可变快照与趋势（与 rubric/检索评测是不同判定对象） |
 | reviews | `/api/v1/reviews` | 合同核验：案件/核验项/证据快照（parser 原文 + 版本哈希）；组织级模板库 `/reviews/templates`（不可变版本 + 只读 diff）；对方红线台账 `/reviews/{id}/redlines`（上传/列表/明细/乐观锁 disposition） |
 | artifacts | `/api/v1/artifacts` | Agent 工件：列表/详情/正文（内容寻址、版本链、组织+用户隔离）；创建/查询/撤销只读分享链接（绑定具体版本、owner-only） |
+| workspaces | `/api/v1/workspaces` | 会话工作区：虚拟相对路径文件列表/写入/上传/认证下载/重命名/删除 + 会话/组织用量；路径 confine、配额、TTL；跨租户/用户/会话 404（批次五十八） |
 | workspaces | `/api/v1/workspaces` | 会话工作区：虚拟相对路径文件列表/写入/上传/认证下载/重命名/删除 + 会话/组织用量；路径 confine、配额、TTL；跨租户/用户/会话 404 |
 | public_artifacts | `/api/v1/public` | 工件只读分享公开面（凭 token 免登录）：元数据与正文；字段白名单、撤销/过期/开关关闭一律 404、限流与安全响应头 |
 | public_kb | `/api/v1/kb-publications` | 公开知识库管理面（登录 + 组织管理员）：发布/轮换/撤销/白名单；token 只存摘要、只展示一次 |
 | public_kb_public | `/api/v1/public` | 公开知识库检索面 `/kb/{token}`（匿名）：只查显式白名单文档，返回 title/snippet/score；撤销/过期/开关关闭一律 404 |
-| organizations | `/api/v1/organizations` | 组织 CRUD、成员与角色 |
+| organizations | `/api/v1/organizations` | 组织 CRUD、成员与角色；组织级审批收件箱（列表/计数/详情/决定，审批监督者/管理员，跨组织 404，批次五十六） |
 | organization_settings | `/api/v1/organizations` | 组织级设置（与组织管理共用前缀） |
 | org_skills | `/api/v1/org-skills` | 评审门控的组织技能库：提议 / 审核 / 启用 / 回滚 / 归档 |
 | monitoring | `/api/v1/monitoring` | 性能指标、健康、告警、RAG 质量 |

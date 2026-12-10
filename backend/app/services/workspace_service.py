@@ -50,6 +50,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import sandbox_identity as sandbox_identity_module
 from app.core.config import settings
 from app.core.minio_client import minio_client
 from app.exceptions import (
@@ -1559,6 +1560,49 @@ class ExecutionWorkspace:
         shutil.rmtree(self.host_dir, ignore_errors=True)
 
 
+def _set_sandbox_permissions(path: Path, mode: int) -> None:
+    """把物化路径交给 sandbox 身份并设置 owner-only 权限；失败 fail-closed。"""
+    identity = sandbox_identity_module.sandbox_identity()
+    if identity is not None:
+        target_uid, target_gid = identity
+        current_uid = int(os.getuid())
+        # 非 root 部署：当前进程已拥有文件，无需 chown；root 才降权到 65534。
+        if current_uid != target_uid:
+            try:
+                os.chown(path, target_uid, target_gid)
+            except OSError as exc:
+                raise WorkspaceStorageError("工作区沙箱权限设置失败，已拒绝挂载") from exc
+    try:
+        os.chmod(path, mode)
+    except OSError as exc:
+        raise WorkspaceStorageError("工作区沙箱权限设置失败，已拒绝挂载") from exc
+
+
+def _apply_sandbox_permissions(root: Path, *, writable: bool) -> None:
+    """递归设置沙箱目录/文件权限（owner-only；身份见 sandbox_identity）。"""
+    dir_mode = 0o700 if writable else 0o500
+    file_mode = 0o600 if writable else 0o400
+    _set_sandbox_permissions(root, dir_mode)
+    for current_root, dirnames, filenames in os.walk(root):
+        base = Path(current_root)
+        for name in dirnames:
+            _set_sandbox_permissions(base / name, dir_mode)
+        for name in filenames:
+            _set_sandbox_permissions(base / name, file_mode)
+
+
+def _verify_materialized_readback(root: Path, rows: list[WorkspaceFile]) -> None:
+    """同一后端进程按当前 uid 重新读取并校验 sha256（sync-back 前置条件）。"""
+    for row in rows:
+        destination = _safe_host_path(root, row.path)
+        try:
+            payload = destination.read_bytes()
+        except OSError as exc:
+            raise WorkspaceStorageError("工作区沙箱文件不可读，已拒绝挂载") from exc
+        if content_sha256(payload) != row.sha256:
+            raise WorkspaceStorageError("工作区沙箱文件校验失败，已拒绝挂载")
+
+
 async def materialize_execution_workspace(
     db: AsyncSession,
     *,
@@ -1604,7 +1648,6 @@ async def materialize_execution_workspace(
     root = Path(tempfile.mkdtemp(prefix="docmind-workspace-"))
     snapshot: dict[str, str] = {}
     try:
-        os.chmod(root, 0o777)
         for row in rows:
             destination = _safe_host_path(root, row.path)
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1613,19 +1656,10 @@ async def materialize_execution_workspace(
             except Exception as exc:  # noqa: BLE001
                 raise WorkspaceStorageError("工作区文件读取失败，无法挂载沙箱") from exc
             await asyncio.to_thread(destination.write_bytes, payload)
-            try:
-                os.chmod(destination, 0o666 if policy == "rw" else 0o444)
-            except OSError:  # pragma: no cover — Windows 权限模型差异
-                pass
             snapshot[row.path] = row.sha256
-        # 目录权限：非 root 容器用户（65534）需要可写/可遍历。
-        for current_root, dirnames, _ in os.walk(root):
-            for name in dirnames:
-                with_path = Path(current_root) / name
-                try:
-                    os.chmod(with_path, 0o777 if policy == "rw" else 0o555)
-                except OSError:  # pragma: no cover
-                    pass
+        # 最小权限：只有 sandbox 身份可读写/遍历；chown/chmod 失败即拒绝挂载。
+        _apply_sandbox_permissions(root, writable=policy == "rw")
+        _verify_materialized_readback(root, rows)
     except Exception:
         shutil.rmtree(root, ignore_errors=True)
         raise

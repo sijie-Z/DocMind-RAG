@@ -4,7 +4,7 @@
 >
 > This guide only *references* the sources of truth:
 > - ports, credentials, and service orchestration: `backend/docker-compose.yml` and `backend/.env.docker.example`;
-> - headline numbers (33 built-in tools / 10 tools injected by default / 40 endpoint modules / 52 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
+> - headline numbers (33 built-in tools / 10 tools injected by default / 40 endpoint modules / 53 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
 > - architecture and design rationale: `README.md`, `AGENT_ARCHITECTURE.md`, `docs/decisions/`.
 >
 > 中文版：[USER_GUIDE.md](USER_GUIDE.md)
@@ -588,6 +588,8 @@ The Agent workbench (`/agent`) is the "intervenable agent" UI: plan tree/session
 
 **Organization run and cost console (batch 50)**: route `/agent/runs` (management menu, organization admins). `GET /api/v1/organizations/{org_id}/agent-runs` paginates organization runs (default 20, max 50; filters: creation range, status, primary model, `error_type`, `task_id`, conversation) and returns status, tokens, cost, primary model, steps and duration; `GET .../{task_id}/trace` returns run metadata, a sanitized step timeline (reusing replay), per-model token/cost, LLM call-level metadata (latency/request id/span hierarchy when `LLM_CALL_LOG_ENABLED` is on and logs remain; otherwise an honest empty list) and an error summary; `GET .../export` and `GET .../{task_id}/trace/export` stream CSV (≤10,000 rows, fixed headers, audited as `agent_trace_export`). Authorization is organization admin + `VIEW_ORGANIZATION`; cross-organization access is 404; responses never include query text, answers, prompts or secrets.
 
+**Unified approvals inbox (batch 56)**: route `/approvals` (workspace menu, every signed-in member; normal members see only their own approvals, organization admins with `VIEW_ORGANIZATION` see the whole organization). `GET /api/v1/organizations/{org_id}/approvals` paginates by `pending/approved/rejected/decided/expired/cancelled/all` (default 20, max 50, newest approval request first) with `task_id/session_id/tool_name/requester_id/created_after/created_before` filters; it returns the tool name, a **redacted/truncated argument summary**, requester, timestamps, status, decider and related run status — never full arguments, secrets, query text, answers or prompts. `GET .../approvals/counts` returns the scoped `pending_count` for bounded menu-badge polling; `GET .../approvals/{approval_id}` (`<task_id>:<args_hash>`) returns the detail. Decisions reuse `POST /agent/tasks/{task_id}/approval`: the requester or an organization approver may decide; duplicate or expired decisions surface an explicit 409. Approval timeouts map to `expired`, leftovers on cancelled runs map to `cancelled`, and decided records are never listed again as pending. Cross-organization or unauthorized access is a uniform 404. API keys need the `chat:read` scope to read the inbox; after an administrator decides on someone else's behalf, the continuation always runs as the task owner and failed resumes release the inline lease.
+
 **Boundaries**:
 
 - Pause/cancel is not "completion" — no partial answer is persisted; only truly finished runs write conversation messages.
@@ -709,11 +711,12 @@ There are **40 endpoint modules** (`docs/facts.json` → `endpoint_modules`, der
 | answer_quality_eval | `/api/v1/eval/answer-quality` | answer-quality eval history: immutable snapshots and trends from fixed-dimension judge runs (distinct from rubric and retrieval evals) |
 | reviews | `/api/v1/reviews` | contract review: cases, items, evidence snapshots (parser original + version hashes); org template library at `/reviews/templates` (immutable versions + read-only diff); inbound redline ledger at `/reviews/{id}/redlines` (upload/list/ledger/optimistic-locking disposition) |
 | artifacts | `/api/v1/artifacts` | agent artifacts: list/detail/content (content-addressed, version chain, org+user isolation); create/read/revoke read-only share links bound to a specific version (owner-only) |
+| workspaces | `/api/v1/workspaces` | session workspace: virtual-relative-path file list/write/upload/authenticated download/rename/delete plus session/org usage; path confinement, quotas and TTL; cross-tenant/user/session 404 (batch 58) |
 | workspaces | `/api/v1/workspaces` | session workspace: virtual-relative-path file list/write/upload/authenticated download/rename/delete plus session/org usage; path confinement, quotas and TTL; cross-tenant/user/session 404 |
 | public_artifacts | `/api/v1/public` | public face of artifact share links (token-only, no sign-in): metadata and content; field allowlist, revoked/expired/disabled all 404, rate limiting and security headers |
 | public_kb | `/api/v1/kb-publications` | public knowledge-base admin surface (signed-in org admins): publish/rotate/revoke/allow-list; token stored as digest and shown once |
 | public_kb_public | `/api/v1/public` | public knowledge-base search face `/kb/{token}` (anonymous): explicit allow-list only, returning title/snippet/score; revoked/expired/disabled all 404 |
-| organizations | `/api/v1/organizations` | org CRUD, members, roles |
+| organizations | `/api/v1/organizations` | org CRUD, members, roles; organization approval inbox (list/counts/detail/decisions, approval supervisors/admins, cross-org 404, batch 56) |
 | organization_settings | `/api/v1/organizations` | org-level settings (shared prefix) |
 | org_skills | `/api/v1/org-skills` | Reviewed org skill library: proposals, review, enable, rollback, archive |
 | monitoring | `/api/v1/monitoring` | metrics, health, alerts, RAG quality |

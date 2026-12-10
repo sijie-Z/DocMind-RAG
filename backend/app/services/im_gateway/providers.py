@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -35,15 +34,16 @@ from app.services.im_gateway.crypto import (
     dingtalk_decrypt,
     dingtalk_event_decrypt,
     dingtalk_event_encrypt,
-    dingtalk_event_signature,
     feishu_decrypt,
     verify_dingtalk_event_signature,
     verify_dingtalk_signature,
     verify_feishu_signature,
     verify_slack_signature,
 )
+from app.services.im_gateway.dingtalk_signature import dingtalk_event_signature
 
-_SLACK_MENTION_RE = re.compile(r"<@[^>]+>")
+STORED_EVENT_VERSION = 1
+STORED_EVENT_KEY = "_im_event_version"
 
 
 @dataclass(frozen=True)
@@ -135,6 +135,9 @@ def parse_feishu(
 ) -> ProviderChallenge | ParsedEvent:
     normalized = _headers(headers)
     body = _json_body(raw_body)
+    if not secrets.signing_secret and not secrets.verification_token:
+        # 没有任何共享密钥时不存在可验证的认证凭据：拒绝所有未认证入站。
+        raise AuthenticationError("飞书渠道未配置签名密钥/验证 Token，拒绝未认证事件")
 
     if "encrypt" in body:
         if not secrets.signing_secret:
@@ -157,11 +160,12 @@ def parse_feishu(
             raise AuthenticationError("飞书加密事件解密后不是 JSON 对象")
     else:
         payload = body
-        # 未加密时若配置了 Encrypt Key，签名头仍可用则强制验签（纵深防御）；
-        # 官方未加密 URL challenge 不带签名头，因此只在事件请求上要求。
-        if secrets.signing_secret and payload.get("type") != "url_verification":
-            # 配置了 Encrypt Key 后，明文事件也必须带合法签名头（fail-closed；
-            # 绝不因为攻击者省略头就跳过校验）。
+        # 未加密请求：配置了 Encrypt Key 时必须带合法签名头（fail-closed）。
+        # URL challenge 若只配置了 Encrypt Key（无 verification token），同样
+        # 要求签名；配置了 verification token 时由下方 token 常量时间比较认证。
+        if secrets.signing_secret and (
+            payload.get("type") != "url_verification" or not secrets.verification_token
+        ):
             verify_feishu_signature(
                 timestamp=normalized.get("x-lark-request-timestamp"),
                 nonce=normalized.get("x-lark-request-nonce"),
@@ -376,10 +380,33 @@ def _extract_dingtalk(payload: dict[str, Any], raw_body: bytes) -> ParsedEvent:
 # ── Slack ──────────────────────────────────────────────────────────────
 
 
+def _strip_slack_mentions(text: str) -> str:
+    """去掉 Slack `<@U123>` mention，单次线性扫描（无正则回溯 / ReDoS）。
+
+    每个 ``<@`` 的结束位置只向后查找一次；未闭合的 ``<@`` 直接追加剩余文本
+    并结束，避免 ``<@[^>]+>`` 在多段 ``<@`` 无 ``>`` 时的二次复杂度。
+    """
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if text.startswith("<@", index):
+            end = text.find(">", index + 2)
+            if end == -1:
+                out.append(text[index:])
+                break
+            out.append(" ")
+            index = end + 1
+        else:
+            out.append(text[index])
+            index += 1
+    return "".join(out)
+
+
 def _slack_text(event: dict[str, Any]) -> str:
     text = _clean_text(event.get("text"))
     # app_mention 的文本包含 <@U123>；去掉后再交给 Agent。
-    text = _SLACK_MENTION_RE.sub(" ", text)
+    text = _strip_slack_mentions(text)
     return " ".join(text.split())
 
 
@@ -485,6 +512,47 @@ def parse_unverified(provider: str, payload: dict[str, Any], raw_body: bytes = b
     raise ValidationError("未知 IM provider")
 
 
+def stored_event_payload(parsed: ParsedEvent) -> dict[str, Any]:
+    """入库用的**归一化**事件（只含处理所需字段，不存 provider 原始信封）。
+
+    加密 provider（飞书 Encrypt Key / 钉钉 EncodingAESKey）的原始 body 是
+    ``{"encrypt": ...}``；若直接落库，worker 在没有密钥/验签上下文时无法还原
+    身份与文本。这里在验签/解密成功后固化归一化字段，再由 IM 数据密钥加密落库
+    （正文不落明文）。
+    """
+    return {
+        STORED_EVENT_KEY: STORED_EVENT_VERSION,
+        "event_id": parsed.event_id,
+        "event_type": parsed.event_type,
+        "tenant_id": parsed.tenant_id,
+        "chat_id": parsed.chat_id,
+        "user_id": parsed.user_id,
+        "text": parsed.text,
+        "supported": parsed.supported,
+        "reply_context": dict(parsed.reply_context),
+    }
+
+
+def parsed_from_stored_event(payload: dict[str, Any]) -> ParsedEvent:
+    """从归一化入库 payload 还原 ``ParsedEvent``（严格校验形状）。"""
+    if not isinstance(payload, dict) or payload.get(STORED_EVENT_KEY) != STORED_EVENT_VERSION:
+        raise ValidationError("未知 IM 事件存储格式")
+    reply_context = payload.get("reply_context")
+    if not isinstance(reply_context, dict):
+        raise ValidationError("IM 事件存储格式缺少 reply_context")
+    return ParsedEvent(
+        event_id=str(payload.get("event_id") or ""),
+        event_type=str(payload.get("event_type") or ""),
+        tenant_id=str(payload.get("tenant_id") or ""),
+        chat_id=str(payload.get("chat_id") or ""),
+        user_id=str(payload.get("user_id") or ""),
+        text=str(payload.get("text") or ""),
+        supported=bool(payload.get("supported")),
+        raw={},
+        reply_context=dict(reply_context),
+    )
+
+
 def verify_and_parse(
     provider: str,
     secrets: ChannelSecrets,
@@ -542,6 +610,8 @@ __all__ = [
     "parse_feishu",
     "parse_slack",
     "parse_unverified",
+    "parsed_from_stored_event",
+    "stored_event_payload",
     "verify_and_parse",
     "verify_slack_interactivity",
 ]

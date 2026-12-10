@@ -147,9 +147,9 @@ def test_migration_072_single_head_and_round_trip(tmp_path, monkeypatch):
     assert _column_names(db_path, FILES) == FILE_COLUMNS
     assert _column_names(db_path, USAGE) == USAGE_COLUMNS
 
-    # 可空性/默认值：status/size/usage 计数有服务端默认；TTL/删除时间可空。
+    # 可空性/默认值：status/usage 计数有服务端默认；size 由模型写侧默认（无 server default）；TTL/删除时间可空。
     assert _column_info(db_path, FILES, "status")[4] in ("active", "'active'")
-    assert _column_info(db_path, FILES, "size")[4] in ("0", "'0'")
+    assert _column_info(db_path, FILES, "size")[4] is None
     assert _column_info(db_path, FILES, "expires_at")[3] == 0
     assert _column_info(db_path, FILES, "deleted_at")[3] == 0
     assert _column_info(db_path, USAGE, "session_id")[4] in ("", "''")

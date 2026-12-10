@@ -1,0 +1,1496 @@
+"""统一审批收件箱（批次五十六）——跨会话/跨 Run 的 **只读投影**。
+
+数据真源仍是批次五十三的 durable HITL 状态机，本模块**不新建审批状态表**、
+**不复制决策逻辑**：
+
+- 待审批：``agent_tasks.status == waiting_approval`` 且快照
+  ``run.pending_approval`` 为 dict；``expires_at`` 已过 → ``expired``；
+- 已决策：批次五十三写入的 append-only 账本 ``run.approval_decisions``
+  （approve → ``approved`` / deny → ``rejected``）。批次五十六起账本额外冻结
+  ``requested_at/expires_at/risk_level/reason_code/args_summary/args_redacted``，
+  历史记录缺失这些字段时如实降级（摘要不可用、按 decided_at 排序）；
+- 取消/超时：取消只在任务行落终态、**不清快照**，因此终态任务上残留的
+  pending 映射为 ``cancelled``（审批等待超时 ``approval_timeout`` → ``expired``）。
+
+隔离与脱敏：
+- 所有查询强制 ``organization_id``；组织级可见性由调用方（端点）用
+  ``is_org_approval_supervisor`` 判定，普通用户只查 ``user_id = self``；
+- 返回体只含工具名、**脱敏/截断后的参数摘要**（``approval.summarize_tool_args``）、
+  请求人/决定人、状态与时间；**绝不返回 query/回答/prompt/完整参数**。
+
+性能（20k 行口径见批次报告）：
+- pending 列表按 ``(organization_id, status, created_at)`` 复合索引收敛，
+  ``requested_at``/expiry 走 JSON 表达式（SQLite JSON1 / MySQL JSON）；
+- decided/all 需要展开快照账本，按 ``(organization_id, created_at)`` 索引顺序
+  扫描候选行，仅取 JSON 片段（不取整份快照），在 Python 侧过滤/排序/分页。
+"""
+
+from __future__ import annotations
+
+import heapq
+import json
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from sqlalchemy import Float, case, cast, func, or_, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agent.approval import approval_expired, summarize_tool_args
+from app.core.security import is_org_admin, is_platform_admin
+from app.models.agent_task import AgentTask, TaskStatus
+from app.models.rbac import PermissionType
+from app.models.user import User
+from app.services.permission_service import permission_service
+
+APPROVAL_STATUS_PENDING = "pending"
+APPROVAL_STATUS_APPROVED = "approved"
+APPROVAL_STATUS_REJECTED = "rejected"
+APPROVAL_STATUS_EXPIRED = "expired"
+APPROVAL_STATUS_CANCELLED = "cancelled"
+
+ApprovalStatusFilter = Literal[
+    "pending", "approved", "rejected", "decided", "expired", "cancelled", "all"
+]
+
+STATUS_FILTERS: frozenset[str] = frozenset(
+    {"pending", "approved", "rejected", "decided", "expired", "cancelled", "all"}
+)
+
+DEFAULT_PAGE_SIZE = 20
+MAX_PAGE_SIZE = 50
+MAX_PAGE = 10_000
+
+# 终态任务上残留的 pending：审批已不可能再被应答。
+_TERMINAL_STATUSES = (
+    TaskStatus.COMPLETED,
+    TaskStatus.FAILED,
+    TaskStatus.CANCELLED,
+    TaskStatus.REJECTED,
+    TaskStatus.ABANDONED,
+)
+
+
+@dataclass(frozen=True)
+class ApprovalScope:
+    """可见范围：``user_id=None`` = 组织级（supervisor）；否则只看本人请求。"""
+
+    organization_id: int
+    user_id: int | None
+
+    @property
+    def org_wide(self) -> bool:
+        return self.user_id is None
+
+
+async def is_org_approval_supervisor(db: AsyncSession, user: User, organization_id: int) -> bool:
+    """组织级审批可见性：平台管理员，或「组织管理员 + VIEW_ORGANIZATION」。
+
+    与既有组织控制台双门口径一致（只读权限与管理员身份缺一不可）；普通成员
+    即使被授予 organization:read 也只看自己的审批。
+    """
+    if is_platform_admin(user):
+        return True
+    if not await is_org_admin(db, user, organization_id):
+        return False
+    permissions = await permission_service.get_user_permissions(db, user, organization_id)
+    return PermissionType.VIEW_ORGANIZATION.value in permissions
+
+
+def resolve_scope(user: User, organization_id: int, *, org_wide: bool) -> ApprovalScope:
+    return ApprovalScope(
+        organization_id=organization_id,
+        user_id=None if org_wide else getattr(user, "id", None),
+    )
+
+
+# ── 时间/JSON 归一 ──────────────────────────────────────────────────────────
+
+
+def _parse_fragment(raw: Any) -> Any:
+    """JSON 片段归一：SQLite 返回文本、MySQL 可能返回 dict/str；损坏 → None。"""
+    if raw is None:
+        return None
+    if isinstance(raw, (dict, list)):
+        return raw
+    if isinstance(raw, (str, bytes, bytearray)):
+        try:
+            return json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _to_naive_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(UTC).replace(tzinfo=None)
+
+
+def _coerce_datetime(value: Any) -> datetime | None:
+    """原生 SQL 的 DATETIME 在不同驱动下可能是 datetime 或 ISO 字符串。"""
+    if isinstance(value, datetime):
+        return _to_naive_utc(value)
+    if isinstance(value, str):
+        return _iso_to_naive_utc(value)
+    return None
+
+
+def _epoch_to_naive_utc(value: Any) -> datetime | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return datetime.fromtimestamp(float(value), UTC).replace(tzinfo=None)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _iso_to_naive_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return _to_naive_utc(parsed)
+
+
+def _iso_out(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=UTC).isoformat().replace("+00:00", "Z")
+
+
+def _approval_created_at(
+    requested_at: Any, decided_at: Any, fallback: datetime | None
+) -> datetime | None:
+    """审批行时间：请求时间优先，历史账本缺 requested_at 时退 decided_at。"""
+    return (
+        _epoch_to_naive_utc(requested_at)
+        or _iso_to_naive_utc(decided_at)
+        or _coerce_datetime(fallback)
+    )
+
+
+def _approval_id(task_id: str, args_hash: str) -> str:
+    return f"{task_id}:{args_hash}"
+
+
+def split_approval_id(approval_id: str) -> tuple[str, str] | None:
+    """解析 ``<task_id>:<args_hash>``；形状非法 → None（端点 404，不扫全表）。"""
+    if not isinstance(approval_id, str) or ":" not in approval_id:
+        return None
+    task_id, args_hash = approval_id.split(":", 1)
+    if not task_id or not args_hash or len(task_id) > 64 or len(args_hash) > 64:
+        return None
+    if any(
+        ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+        for ch in task_id
+    ):
+        return None
+    if any(
+        ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+        for ch in args_hash
+    ):
+        return None
+    return task_id, args_hash
+
+
+# ── 纯行提取（可单测，不依赖 DB）────────────────────────────────────────────
+
+
+def _pending_status(
+    run_status: str,
+    last_error_type: str | None,
+    pending: dict[str, Any],
+    now: float,
+) -> str | None:
+    """pending 行的收件箱状态；非等待且非终态的残留快照 → None（不展示）。"""
+    if run_status == TaskStatus.WAITING_APPROVAL.value:
+        return (
+            APPROVAL_STATUS_EXPIRED
+            if approval_expired(pending, now=now)
+            else APPROVAL_STATUS_PENDING
+        )
+    if run_status == TaskStatus.CANCELLED.value:
+        return APPROVAL_STATUS_CANCELLED
+    if run_status in {item.value for item in _TERMINAL_STATUSES}:
+        expired = last_error_type == "approval_timeout" or approval_expired(pending, now=now)
+        return APPROVAL_STATUS_EXPIRED if expired else APPROVAL_STATUS_CANCELLED
+    return None
+
+
+def approval_rows_for_task(
+    *,
+    task_id: str,
+    requester_id: int,
+    session_id: str | None,
+    run_status: str,
+    task_created_at: datetime | None,
+    last_error_type: str | None,
+    pending_raw: Any,
+    decisions_raw: Any,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """从一个任务的快照片段提取审批行（排序：created_at desc, approval_id desc）。
+
+    纯函数：不查库、不脱敏以外的 IO。规则：
+    - 每个 decision 一条 approve/reject 行；同一 approval_id 重复只留最新；
+    - 待审批只在 ``run_status == waiting_approval`` 时是 ``pending``；
+      expires_at 已过 → ``expired``；
+    - 已决且同 args_hash 的 pending 不再重复列 pending（防重复）；
+    - 终态残留 pending：approval_timeout/已过期 → ``expired``，其余 → ``cancelled``。
+    """
+    now = time.time() if now is None else now
+    now_dt = _epoch_to_naive_utc(now)
+    pending = _parse_fragment(pending_raw)
+    decisions = _parse_fragment(decisions_raw)
+    rows: list[dict[str, Any]] = []
+    seen: dict[str, dict[str, Any]] = {}
+    decided_hashes: set[str] = set()
+
+    if isinstance(decisions, list):
+        for record in decisions:
+            if not isinstance(record, dict):
+                continue
+            tool_name = record.get("tool_name")
+            args_hash = record.get("args_hash")
+            decision = record.get("decision")
+            if not tool_name or not args_hash or decision not in ("approve", "deny"):
+                continue
+            args_hash = str(args_hash)
+            decided_hashes.add(args_hash)
+            approval_id = _approval_id(task_id, args_hash)
+            created_at = _approval_created_at(
+                record.get("requested_at"), record.get("decided_at"), task_created_at
+            )
+            summary = record.get("args_summary")
+            if not isinstance(summary, list):
+                summary = []
+            summary = [str(item)[:200] for item in summary[:12]]
+            row = {
+                "approval_id": approval_id,
+                "args_hash": args_hash,
+                "task_id": task_id,
+                "session_id": session_id,
+                "tool_name": str(tool_name),
+                "risk_level": record.get("risk_level"),
+                "reason_code": record.get("reason_code"),
+                "args_summary": summary,
+                "args_summary_available": bool(summary),
+                "args_redacted": bool(record.get("args_redacted", True)),
+                "requester_id": requester_id,
+                "status": (
+                    APPROVAL_STATUS_APPROVED if decision == "approve" else APPROVAL_STATUS_REJECTED
+                ),
+                "decision": decision,
+                "decision_by_id": record.get("decided_by"),
+                "decided_at": _iso_to_naive_utc(record.get("decided_at")),
+                "expires_at": _epoch_to_naive_utc(record.get("expires_at")),
+                "run_status": run_status,
+                "more_pending": 0,
+                "_sort_dt": created_at or task_created_at,
+            }
+            existing = seen.get(approval_id)
+            if existing is None or (row["decided_at"] or now_dt) >= (
+                existing["decided_at"] or now_dt
+            ):
+                seen[approval_id] = row
+            continue
+
+    rows.extend(seen.values())
+
+    if isinstance(pending, dict) and pending.get("args_hash"):
+        args_hash = str(pending["args_hash"])
+        if args_hash not in decided_hashes:
+            created_at = _approval_created_at(pending.get("requested_at"), None, task_created_at)
+            status = _pending_status(run_status, last_error_type, pending, now)
+            if status is not None:
+                summary = summarize_tool_args(pending.get("tool_args"))
+                rows.append(
+                    {
+                        "approval_id": _approval_id(task_id, args_hash),
+                        "args_hash": args_hash,
+                        "task_id": task_id,
+                        "session_id": session_id,
+                        "tool_name": str(pending.get("tool_name") or ""),
+                        "risk_level": pending.get("risk_level"),
+                        "reason_code": pending.get("reason_code"),
+                        "args_summary": summary["args_summary"],
+                        "args_summary_available": True,
+                        "args_redacted": summary["args_redacted"],
+                        "requester_id": requester_id,
+                        "status": status,
+                        "decision": None,
+                        "decision_by_id": None,
+                        "decided_at": None,
+                        "expires_at": _epoch_to_naive_utc(pending.get("expires_at")),
+                        "run_status": run_status,
+                        "more_pending": int(pending.get("more_pending") or 0),
+                        "_sort_dt": created_at or task_created_at,
+                    }
+                )
+
+    rows.sort(
+        key=lambda row: (
+            row.get("_sort_dt") or datetime.min,
+            row.get("approval_id") or "",
+        ),
+        reverse=True,
+    )
+    return rows
+
+
+# ── 查询条件 ────────────────────────────────────────────────────────────────
+
+
+def _json_valid(column: Any) -> Any:
+    return func.json_valid(column) == 1
+
+
+def _json_fragment(column: Any, path: str) -> Any:
+    """JSON 片段：对非法 JSON 行返回 NULL（SQLite 毒丸快照不得炸列表）。"""
+    valid = _json_valid(column)
+    return case((valid, func.json_extract(column, path)), else_=None)
+
+
+def _pending_expr() -> Any:
+    return _json_fragment(AgentTask.context_snapshot, "$.run.pending_approval")
+
+
+def _decisions_expr() -> Any:
+    return _json_fragment(AgentTask.context_snapshot, "$.run.approval_decisions")
+
+
+def _scope_conditions(scope: ApprovalScope) -> list[Any]:
+    conditions: list[Any] = [AgentTask.organization_id == scope.organization_id]
+    if scope.user_id is not None:
+        conditions.append(AgentTask.user_id == scope.user_id)
+    return conditions
+
+
+def _pending_expiry_condition(now_epoch: float) -> Any:
+    expires = _json_fragment(AgentTask.context_snapshot, "$.run.pending_approval.expires_at")
+    # NULL / JSON null = 无限等待；其余按数值比较。lower 兼容 MySQL 大写类型名。
+    return or_(
+        expires.is_(None),
+        func.lower(func.json_type(expires)) == "null",
+        cast(expires, Float) > now_epoch,
+    )
+
+
+def _pending_not_already_decided(db: AsyncSession) -> Any:
+    """pending 的 (task, args_hash) 尚未出现在 approval_decisions 中。
+
+    批次五十三的粘滞决定保证正常流不会重复请求同一动作；这里是防御性去重：
+    历史/带外写入若留下"已决 + pending 同指纹"，收件箱不得把它再列成 pending
+    （任务本就不该再被应答）。用方言原生 JSON 谓词，避免把 20k 行拉回 Python：
+
+    - SQLite：``NOT EXISTS (SELECT 1 FROM json_each(decisions) WHERE value.args_hash = pending.args_hash)``；
+    - MySQL 8：``NOT JSON_CONTAINS(COALESCE(decisions, JSON_ARRAY()), JSON_OBJECT('args_hash', pending_hash))``。
+    """
+    ctx = AgentTask.context_snapshot
+    pending_hash = _json_fragment(ctx, "$.run.pending_approval.args_hash")
+    decisions = _json_fragment(ctx, "$.run.approval_decisions")
+    dialect = db.get_bind().dialect.name
+    if dialect == "sqlite":
+        # CASE 已对非法 JSON 返回 NULL；json_each(NULL) 无行（毒丸快照不炸）。
+        each = func.json_each(decisions).table_valued("value").alias("dec")
+        already = (
+            select(1)
+            .select_from(each)
+            .where(func.json_extract(each.c.value, "$.args_hash") == pending_hash)
+            .exists()
+        )
+        # 无 decisions 的绝大多数 pending 行走 NULL 短路，不执行 json_each。
+        return or_(decisions.is_(None), ~already)
+    return or_(
+        decisions.is_(None),
+        func.lower(func.json_type(decisions)) == "null",
+        ~func.json_contains(decisions, func.json_object("args_hash", pending_hash)),
+    )
+
+
+def _pending_base_conditions(db: AsyncSession, scope: ApprovalScope, now_epoch: float) -> list[Any]:
+    return [
+        *_scope_conditions(scope),
+        AgentTask.status == TaskStatus.WAITING_APPROVAL,
+        _pending_expr().isnot(None),
+        _pending_expiry_condition(now_epoch),
+        _pending_not_already_decided(db),
+    ]
+
+
+def _apply_common_filters(
+    conditions: list[Any],
+    *,
+    task_id: str | None,
+    session_id: str | None,
+    requester_id: int | None,
+    created_before: datetime | None,
+) -> list[Any]:
+    if task_id:
+        conditions.append(AgentTask.id == task_id)
+    if session_id:
+        conditions.append(AgentTask.session_id == session_id)
+    if requester_id is not None:
+        conditions.append(AgentTask.user_id == int(requester_id))
+    created_before = _to_naive_utc(created_before)
+    if created_before is not None:
+        # 审批请求时间 >= 任务创建时间，因此该上界对审批行同样成立。
+        conditions.append(AgentTask.created_at <= created_before)
+    return conditions
+
+
+# ── 列表 / 计数 / 详情 ──────────────────────────────────────────────────────
+
+
+def _status_allowed(status_filter: str) -> set[str] | None:
+    if status_filter == "all":
+        return None
+    if status_filter == "decided":
+        return {APPROVAL_STATUS_APPROVED, APPROVAL_STATUS_REJECTED}
+    return {status_filter}
+
+
+async def _username_map(db: AsyncSession, user_ids: set[int]) -> dict[int, str]:
+    ids = {uid for uid in user_ids if isinstance(uid, int) and not isinstance(uid, bool)}
+    if not ids:
+        return {}
+    rows = (await db.execute(select(User.id, User.username).where(User.id.in_(sorted(ids))))).all()
+    return {
+        int(uid): str(username)
+        for uid, username in rows
+        if uid is not None and username is not None
+    }
+
+
+def _decorate_row(
+    row: dict[str, Any],
+    names: dict[int, str],
+    *,
+    actor_id: int | None,
+    scope: ApprovalScope,
+) -> dict[str, Any]:
+    requester_id = row.pop("requester_id", None)
+    decision_by_id = row.pop("decision_by_id", None)
+    sort_dt = row.pop("_sort_dt", None)
+    row["created_at"] = _iso_out(sort_dt)
+    row["expires_at"] = _iso_out(row.get("expires_at"))
+    row["decided_at"] = _iso_out(row.get("decided_at"))
+    row["requester"] = {
+        "user_id": requester_id,
+        "username": names.get(requester_id) if requester_id is not None else None,
+    }
+    row["decision_by"] = (
+        {
+            "user_id": decision_by_id,
+            "username": (names.get(decision_by_id) if isinstance(decision_by_id, int) else None),
+        }
+        if decision_by_id is not None
+        else None
+    )
+    row["can_decide"] = bool(
+        row["status"] == APPROVAL_STATUS_PENDING
+        and actor_id is not None
+        and (scope.org_wide or requester_id == actor_id)
+    )
+    return row
+
+
+async def _query_pending_page(
+    db: AsyncSession,
+    scope: ApprovalScope,
+    *,
+    page: int,
+    page_size: int,
+    tool_name: str | None,
+    task_id: str | None,
+    session_id: str | None,
+    requester_id: int | None,
+    created_after: datetime | None,
+    created_before: datetime | None,
+    now_epoch: float,
+) -> tuple[int, list[dict[str, Any]]]:
+    """pending 原始页（未装饰用户名）；``total`` 为同过滤条件下的精确计数。"""
+    conditions = _pending_base_conditions(db, scope, now_epoch)
+    conditions = _apply_common_filters(
+        conditions,
+        task_id=task_id,
+        session_id=session_id,
+        requester_id=requester_id,
+        created_before=created_before,
+    )
+    pending_requested_at = _json_fragment(
+        AgentTask.context_snapshot, "$.run.pending_approval.requested_at"
+    )
+    if tool_name:
+        conditions.append(
+            _json_fragment(AgentTask.context_snapshot, "$.run.pending_approval.tool_name")
+            == tool_name
+        )
+    after = _to_naive_utc(created_after)
+    if after is not None:
+        conditions.append(
+            cast(pending_requested_at, Float) >= after.replace(tzinfo=UTC).timestamp()
+        )
+    before = _to_naive_utc(created_before)
+    if before is not None:
+        # created_before 过滤的是**审批请求时间**（requested_at），不是任务创建
+        # 时间；后者只是任务级粗上界，不能替代审批时间语义。
+        conditions.append(
+            cast(pending_requested_at, Float) <= before.replace(tzinfo=UTC).timestamp()
+        )
+
+    total = int(
+        (await db.execute(select(func.count(AgentTask.id)).where(*conditions))).scalar_one() or 0
+    )
+    rows_query = (
+        select(
+            AgentTask.id,
+            AgentTask.user_id,
+            AgentTask.session_id,
+            AgentTask.status,
+            AgentTask.created_at,
+            AgentTask.last_error_type,
+            _pending_expr().label("pending_fragment"),
+            _decisions_expr().label("decisions_fragment"),
+        )
+        .where(*conditions)
+        .order_by(
+            cast(pending_requested_at, Float).desc(),
+            AgentTask.id.desc(),
+        )
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    raw_rows = (await db.execute(rows_query)).all()
+    items: list[dict[str, Any]] = []
+    for row in raw_rows:
+        extracted = approval_rows_for_task(
+            task_id=row.id,
+            requester_id=row.user_id,
+            session_id=row.session_id,
+            run_status=row.status.value,
+            task_created_at=row.created_at,
+            last_error_type=row.last_error_type,
+            pending_raw=row.pending_fragment,
+            decisions_raw=row.decisions_fragment,
+            now=now_epoch,
+        )
+        pending_rows = [item for item in extracted if item["status"] == APPROVAL_STATUS_PENDING]
+        if pending_rows:
+            items.append(pending_rows[0])
+    return total, items
+
+
+async def _fetch_pending_page(
+    db: AsyncSession,
+    scope: ApprovalScope,
+    *,
+    actor_id: int | None,
+    page: int,
+    page_size: int,
+    tool_name: str | None,
+    task_id: str | None,
+    session_id: str | None,
+    requester_id: int | None,
+    created_after: datetime | None,
+    created_before: datetime | None,
+    now_epoch: float,
+) -> tuple[int, list[dict[str, Any]]]:
+    total, items = await _query_pending_page(
+        db,
+        scope,
+        page=page,
+        page_size=page_size,
+        tool_name=tool_name,
+        task_id=task_id,
+        session_id=session_id,
+        requester_id=requester_id,
+        created_after=created_after,
+        created_before=created_before,
+        now_epoch=now_epoch,
+    )
+    names = await _username_map(
+        db,
+        {
+            uid
+            for item in items
+            for uid in (item.get("requester_id"), item.get("decision_by_id"))
+            if isinstance(uid, int)
+        },
+    )
+    return total, [_decorate_row(item, names, actor_id=actor_id, scope=scope) for item in items]
+
+
+def _epoch_value(value: Any) -> float | None:
+    """排序用的 epoch 秒：只接受真实数字（bool 不算）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _sort_epoch(requested_at: Any, decided_at: Any, task_created_at: datetime | None) -> float:
+    """审批行排序键（epoch 秒）：请求时间 > 决定时间 > 任务创建时间。
+
+    与 ``_approval_created_at`` 同优先级，但快路径不做 datetime 构造——20k 行
+    扫描时逐行 fromtimestamp 是主要开销之一；只有入选页的任务才规范化时间。
+    """
+    value = _epoch_value(requested_at)
+    if value is not None:
+        return value
+    decided = _iso_to_naive_utc(decided_at)
+    if decided is not None:
+        return decided.replace(tzinfo=UTC).timestamp()
+    task_created = _coerce_datetime(task_created_at)
+    if task_created is not None:
+        return task_created.replace(tzinfo=UTC).timestamp()
+    return 0.0
+
+
+async def _scan_non_pending(
+    db: AsyncSession,
+    scope: ApprovalScope,
+    *,
+    status_filter: str,
+    tool_name: str | None,
+    requester_id: int | None,
+    task_id: str | None,
+    session_id: str | None,
+    created_after: datetime | None,
+    created_before: datetime | None,
+    now_epoch: float,
+    offset: int,
+    page_size: int,
+) -> tuple[int, list[dict[str, Any]]]:
+    """扫描决定账本/残留 pending，返回 (total, 当前页行)。
+
+    20k 行口径的优化：原生 SQL 只取 JSON 片段（绕过 ORM 实例化），用
+    ``heapq.nlargest`` 维护全局 Top-K；只有入选页的任务才走
+    ``approval_rows_for_task`` 规范化。total 仍精确覆盖全部匹配行。
+    """
+    need_pending = status_filter in ("expired", "cancelled", "all")
+    ctx = "context_snapshot"
+    valid = f"json_valid({ctx}) = 1"
+    pending_frag = f"CASE WHEN {valid} THEN json_extract({ctx}, '$.run.pending_approval') END"
+    decisions_frag = f"CASE WHEN {valid} THEN json_extract({ctx}, '$.run.approval_decisions') END"
+    where = ["organization_id = :org_id"]
+    params: dict[str, Any] = {"org_id": scope.organization_id}
+    if scope.user_id is not None:
+        where.append("user_id = :user_id")
+        params["user_id"] = scope.user_id
+    if task_id:
+        where.append("id = :task_id")
+        params["task_id"] = task_id
+    if session_id:
+        where.append("session_id = :session_id")
+        params["session_id"] = session_id
+    if requester_id is not None:
+        where.append("user_id = :requester_id")
+        params["requester_id"] = int(requester_id)
+    before = _to_naive_utc(created_before)
+    if before is not None:
+        where.append("created_at <= :before")
+        params["before"] = before
+    if status_filter in ("approved", "rejected", "decided"):
+        where.append(f"{decisions_frag} IS NOT NULL")
+    elif status_filter in ("expired", "cancelled"):
+        where.append(f"{pending_frag} IS NOT NULL")
+    else:
+        where.append(f"({decisions_frag} IS NOT NULL OR {pending_frag} IS NOT NULL)")
+    select_pending = pending_frag if need_pending else "NULL"
+    raw_sql = (
+        "SELECT id, user_id, session_id, status, created_at, last_error_type, "  # nosec B608 - static SQL fragments; all user values bound via params
+        f"{select_pending} AS pending_fragment, "
+        f"{decisions_frag} AS decisions_fragment "
+        "FROM agent_tasks WHERE " + " AND ".join(where) + " "
+        "ORDER BY created_at DESC, id DESC"
+    )
+    raw_rows = (await db.execute(text(raw_sql), params)).all()
+    after = _to_naive_utc(created_after)
+    before = _to_naive_utc(created_before)
+    after_epoch = after.replace(tzinfo=UTC).timestamp() if after is not None else None
+    before_epoch = before.replace(tzinfo=UTC).timestamp() if before is not None else None
+    allowed = _status_allowed(status_filter)
+    keep = max(0, offset) + page_size
+    matches: list[tuple[float, str, int]] = []
+    want_tool = tool_name is not None
+    want_requester = requester_id is not None
+    has_after = after_epoch is not None
+    has_before = before_epoch is not None
+
+    for row_index, (
+        task_id_value,
+        user_id_value,
+        _session_id_value,
+        status_value,
+        created_at_value,
+        last_error_type_value,
+        pending_fragment,
+        decisions_fragment,
+    ) in enumerate(raw_rows):
+        run_status = (
+            status_value.value
+            if isinstance(status_value, TaskStatus)
+            else str(status_value).lower()
+        )
+        decisions = _parse_fragment(decisions_fragment)
+        pending = _parse_fragment(pending_fragment) if need_pending else None
+        decided_hashes: set[str] = set()
+        seen_ids: set[str] = set()
+        if isinstance(decisions, list):
+            for record in decisions:
+                if not isinstance(record, dict):
+                    continue
+                tool = record.get("tool_name")
+                args_hash = record.get("args_hash")
+                decision = record.get("decision")
+                if not tool or not args_hash or decision not in ("approve", "deny"):
+                    continue
+                args_hash = str(args_hash)
+                decided_hashes.add(args_hash)
+                approval_id = f"{task_id_value}:{args_hash}"
+                if approval_id in seen_ids:
+                    continue
+                seen_ids.add(approval_id)
+                status = (
+                    APPROVAL_STATUS_APPROVED if decision == "approve" else APPROVAL_STATUS_REJECTED
+                )
+                if allowed is not None and status not in allowed:
+                    continue
+                if want_tool and str(tool) != tool_name:
+                    continue
+                if want_requester and user_id_value != requester_id:
+                    continue
+                created_epoch = _sort_epoch(
+                    record.get("requested_at"), record.get("decided_at"), created_at_value
+                )
+                if has_after and created_epoch < after_epoch:
+                    continue
+                if has_before and created_epoch > before_epoch:
+                    continue
+                matches.append((created_epoch, approval_id, row_index))
+        if isinstance(pending, dict) and pending.get("args_hash"):
+            args_hash = str(pending["args_hash"])
+            if args_hash not in decided_hashes:
+                status = _pending_status(run_status, last_error_type_value, pending, now_epoch)
+                if status is not None:
+                    if allowed is not None and status not in allowed:
+                        continue
+                    pending_tool = str(pending.get("tool_name") or "")
+                    if want_tool and pending_tool != tool_name:
+                        continue
+                    if want_requester and user_id_value != requester_id:
+                        continue
+                    created_epoch = _sort_epoch(pending.get("requested_at"), None, created_at_value)
+                    if has_after and created_epoch < after_epoch:
+                        continue
+                    if has_before and created_epoch > before_epoch:
+                        continue
+                    matches.append((created_epoch, f"{task_id_value}:{args_hash}", row_index))
+
+    total = len(matches)
+    top = heapq.nlargest(keep, matches) if keep > 0 else []
+    selected = sorted(top, reverse=True)[offset : offset + page_size]
+    cache: dict[int, dict[str, dict[str, Any]]] = {}
+    page_items: list[dict[str, Any]] = []
+    for _created_epoch, approval_id, row_index in selected:
+        if row_index not in cache:
+            (
+                task_id_value,
+                user_id_value,
+                session_id_value,
+                status_value,
+                created_at_value,
+                last_error_type_value,
+                pending_fragment,
+                decisions_fragment,
+            ) = raw_rows[row_index]
+            cache[row_index] = {
+                item["approval_id"]: item
+                for item in approval_rows_for_task(
+                    task_id=task_id_value,
+                    requester_id=user_id_value,
+                    session_id=session_id_value,
+                    run_status=(
+                        status_value.value
+                        if isinstance(status_value, TaskStatus)
+                        else str(status_value).lower()
+                    ),
+                    task_created_at=_coerce_datetime(created_at_value),
+                    last_error_type=last_error_type_value,
+                    pending_raw=pending_fragment,
+                    decisions_raw=decisions_fragment,
+                    now=now_epoch,
+                )
+            }
+        item = cache[row_index].get(approval_id)
+        if item is not None:
+            page_items.append(item)
+    return total, page_items
+
+
+_MYSQL_DECISION_COLUMNS = """tool_name VARCHAR(128) PATH '$.tool_name',
+        args_hash VARCHAR(64) PATH '$.args_hash',
+        decision VARCHAR(16) PATH '$.decision',
+        requested_at DOUBLE PATH '$.requested_at',
+        decided_at VARCHAR(64) PATH '$.decided_at',
+        decided_by INT PATH '$.decided_by',
+        risk_level VARCHAR(16) PATH '$.risk_level',
+        reason_code VARCHAR(64) PATH '$.reason_code',
+        args_summary JSON PATH '$.args_summary',
+        args_redacted TINYINT PATH '$.args_redacted',
+        expires_at DOUBLE PATH '$.expires_at'"""
+
+
+def _decision_source(db: AsyncSession) -> tuple[str, dict[str, str], str] | None:
+    """决定账本的 SQL 展开源（SQLite JSON1 / MySQL 8 JSON_TABLE）。
+
+    20k 行时把 JSON 解析/排序交给数据库（C 实现），避免 Python 逐行构造
+    20k 投影。其它方言返回 None，调用方回落到 ``_scan_non_pending``。
+    """
+    dialect = db.get_bind().dialect.name
+    if dialect in ("mysql", "mariadb"):
+        from_clause = (
+            "agent_tasks t JOIN JSON_TABLE(t.context_snapshot, "
+            "'$.run.approval_decisions[*]' COLUMNS (" + _MYSQL_DECISION_COLUMNS + ")) jt"
+        )
+        exprs = {
+            "tool_name": "jt.tool_name",
+            "args_hash": "jt.args_hash",
+            "decision": "jt.decision",
+            "requested_at": "jt.requested_at",
+            "decided_at": "jt.decided_at",
+            "decided_by": "jt.decided_by",
+            "risk_level": "jt.risk_level",
+            "reason_code": "jt.reason_code",
+            "args_summary": "jt.args_summary",
+            "args_redacted": "jt.args_redacted",
+            "expires_at": "jt.expires_at",
+        }
+        sort_epoch = (
+            "COALESCE(jt.requested_at, "
+            "UNIX_TIMESTAMP(STR_TO_DATE(SUBSTRING_INDEX(REPLACE(jt.decided_at,'Z',''),'.',1), "
+            "'%Y-%m-%dT%H:%i:%s')), UNIX_TIMESTAMP(t.created_at))"
+        )
+        return from_clause, exprs, sort_epoch
+    if dialect == "sqlite":
+        from_clause = (
+            "agent_tasks t, json_each(CASE WHEN json_valid(t.context_snapshot) "
+            "THEN t.context_snapshot END, '$.run.approval_decisions') j"
+        )
+        exprs = {
+            "tool_name": "json_extract(j.value, '$.tool_name')",
+            "args_hash": "json_extract(j.value, '$.args_hash')",
+            "decision": "json_extract(j.value, '$.decision')",
+            "requested_at": "json_extract(j.value, '$.requested_at')",
+            "decided_at": "json_extract(j.value, '$.decided_at')",
+            "decided_by": "json_extract(j.value, '$.decided_by')",
+            "risk_level": "json_extract(j.value, '$.risk_level')",
+            "reason_code": "json_extract(j.value, '$.reason_code')",
+            "args_summary": "json_extract(j.value, '$.args_summary')",
+            "args_redacted": "json_extract(j.value, '$.args_redacted')",
+            "expires_at": "json_extract(j.value, '$.expires_at')",
+        }
+        sort_epoch = (
+            "COALESCE(CAST(json_extract(j.value, '$.requested_at') AS REAL), "
+            "CAST(strftime('%s', replace(json_extract(j.value, '$.decided_at'), 'Z', '')) AS REAL), "
+            "CAST(strftime('%s', t.created_at) AS REAL))"
+        )
+        return from_clause, exprs, sort_epoch
+    return None
+
+
+def _decision_where(
+    scope: ApprovalScope,
+    *,
+    status_filter: str,
+    tool_name: str | None,
+    requester_id: int | None,
+    task_id: str | None,
+    session_id: str | None,
+    created_after: datetime | None,
+    created_before: datetime | None,
+    exprs: dict[str, str],
+    sort_epoch: str,
+) -> tuple[list[str], dict[str, Any]]:
+    where = ["t.organization_id = :org_id"]
+    params: dict[str, Any] = {"org_id": scope.organization_id}
+    if scope.user_id is not None:
+        where.append("t.user_id = :scope_user_id")
+        params["scope_user_id"] = scope.user_id
+    if task_id:
+        where.append("t.id = :task_id")
+        params["task_id"] = task_id
+    if session_id:
+        where.append("t.session_id = :session_id")
+        params["session_id"] = session_id
+    if requester_id is not None:
+        where.append("t.user_id = :requester_id")
+        params["requester_id"] = int(requester_id)
+    before = _to_naive_utc(created_before)
+    if before is not None:
+        where.append("t.created_at <= :before")
+        params["before"] = before
+    decision_expr = f"({exprs['decision']})"
+    if status_filter == "approved":
+        where.append(f"{decision_expr} = 'approve'")
+    elif status_filter == "rejected":
+        where.append(f"{decision_expr} = 'deny'")
+    else:
+        where.append(f"{decision_expr} IN ('approve', 'deny')")
+    if tool_name:
+        where.append(f"({exprs['tool_name']}) = :tool_name")
+        params["tool_name"] = tool_name
+    after = _to_naive_utc(created_after)
+    if after is not None:
+        where.append(f"({sort_epoch}) >= :after_epoch")
+        params["after_epoch"] = after.replace(tzinfo=UTC).timestamp()
+    if before is not None:
+        where.append(f"({sort_epoch}) <= :before_epoch")
+        params["before_epoch"] = before.replace(tzinfo=UTC).timestamp()
+    return where, params
+
+
+def _decision_row_from_raw(row: Any) -> dict[str, Any]:
+    m = row._mapping
+    args_hash = str(m["args_hash"])
+    task_id = str(m["task_id"])
+    decision = str(m["decision"])
+    summary_raw = _parse_fragment(m["args_summary"])
+    summary = (
+        [str(item)[:200] for item in summary_raw[:12]] if isinstance(summary_raw, list) else []
+    )
+    sort_epoch = m["sort_epoch"]
+    sort_dt = _epoch_to_naive_utc(sort_epoch) if sort_epoch is not None else None
+    return {
+        "approval_id": _approval_id(task_id, args_hash),
+        "args_hash": args_hash,
+        "task_id": task_id,
+        "session_id": m["session_id"],
+        "tool_name": str(m["tool_name"] or ""),
+        "risk_level": m["risk_level"],
+        "reason_code": m["reason_code"],
+        "args_summary": summary,
+        "args_summary_available": bool(summary),
+        "args_redacted": bool(int(m["args_redacted"] or 0)),
+        "requester_id": int(m["user_id"]),
+        "status": (APPROVAL_STATUS_APPROVED if decision == "approve" else APPROVAL_STATUS_REJECTED),
+        "decision": decision,
+        "decision_by_id": (int(m["decided_by"]) if m["decided_by"] is not None else None),
+        "decided_at": _iso_to_naive_utc(m["decided_at"]),
+        "expires_at": _epoch_to_naive_utc(m["expires_at"]),
+        "run_status": str(m["run_status"]).lower(),
+        "more_pending": 0,
+        "_sort_dt": sort_dt,
+    }
+
+
+async def _fast_decision_total(
+    db: AsyncSession,
+    scope: ApprovalScope,
+    *,
+    status_filter: str,
+    tool_name: str | None,
+    requester_id: int | None,
+    task_id: str | None,
+    session_id: str | None,
+    created_after: datetime | None,
+    created_before: datetime | None,
+) -> int | None:
+    """decided/all 且无决定级过滤时的 O(1) 计数：SUM(JSON_ARRAY_LENGTH)。
+
+    只按任务级条件收敛（org/user/task/session/requester）；tool/时间过滤作用在
+    每条决定上，必须走展开计数，返回 None 让调用方回退。
+    """
+    if status_filter not in ("decided", "all"):
+        return None
+    if tool_name or created_after is not None or created_before is not None:
+        return None
+    dialect = db.get_bind().dialect.name
+    if dialect not in ("sqlite", "mysql", "mariadb"):
+        return None
+    where = ["organization_id = :org_id"]
+    params: dict[str, Any] = {"org_id": scope.organization_id}
+    if scope.user_id is not None:
+        where.append("user_id = :scope_user_id")
+        params["scope_user_id"] = scope.user_id
+    if task_id:
+        where.append("id = :task_id")
+        params["task_id"] = task_id
+    if session_id:
+        where.append("session_id = :session_id")
+        params["session_id"] = session_id
+    if requester_id is not None:
+        where.append("user_id = :requester_id")
+        params["requester_id"] = int(requester_id)
+    if dialect == "sqlite":
+        where.append("json_valid(context_snapshot) = 1")
+        length_expr = "json_array_length(context_snapshot, '$.run.approval_decisions')"
+    else:
+        length_expr = "JSON_LENGTH(context_snapshot, '$.run.approval_decisions')"
+    sql = f"SELECT COALESCE(SUM({length_expr}), 0) FROM agent_tasks WHERE " + " AND ".join(where)  # nosec B608 - static SQL fragments; all user values bound via params
+    return int((await db.execute(text(sql), params)).scalar_one() or 0)
+
+
+async def _scan_decisions(
+    db: AsyncSession,
+    scope: ApprovalScope,
+    *,
+    status_filter: str,
+    tool_name: str | None,
+    requester_id: int | None,
+    task_id: str | None,
+    session_id: str | None,
+    created_after: datetime | None,
+    created_before: datetime | None,
+    offset: int,
+    page_size: int,
+) -> tuple[int, list[dict[str, Any]]] | None:
+    """SQL 展开决定账本；不支持的方言返回 None（调用方回落）。"""
+    source = _decision_source(db)
+    if source is None:
+        return None
+    from_clause, exprs, sort_epoch = source
+    where, params = _decision_where(
+        scope,
+        status_filter=status_filter,
+        tool_name=tool_name,
+        requester_id=requester_id,
+        task_id=task_id,
+        session_id=session_id,
+        created_after=created_after,
+        created_before=created_before,
+        exprs=exprs,
+        sort_epoch=sort_epoch,
+    )
+    where_sql = " AND ".join(where)
+    total = await _fast_decision_total(
+        db,
+        scope,
+        status_filter=status_filter,
+        tool_name=tool_name,
+        requester_id=requester_id,
+        task_id=task_id,
+        session_id=session_id,
+        created_after=created_after,
+        created_before=created_before,
+    )
+    if total is None:
+        count_sql = f"SELECT COUNT(*) AS total FROM {from_clause} WHERE {where_sql}"  # nosec B608 - static SQL fragments; all user values bound via params
+        total = int((await db.execute(text(count_sql), params)).scalar_one() or 0)
+
+    select_params = dict(params)
+    select_params["limit"] = int(page_size)
+    select_params["offset"] = int(offset)
+    page_sql = (
+        "SELECT t.id AS task_id, t.user_id AS user_id, t.session_id AS session_id, "  # nosec B608 - static SQL fragments; all user values bound via params
+        "t.status AS run_status, t.created_at AS task_created_at, "
+        "t.last_error_type AS last_error_type, "
+        f"{exprs['tool_name']} AS tool_name, {exprs['args_hash']} AS args_hash, "
+        f"{exprs['decision']} AS decision, {exprs['requested_at']} AS requested_at, "
+        f"{exprs['decided_at']} AS decided_at, {exprs['decided_by']} AS decided_by, "
+        f"{exprs['risk_level']} AS risk_level, {exprs['reason_code']} AS reason_code, "
+        f"{exprs['args_summary']} AS args_summary, "
+        f"{exprs['args_redacted']} AS args_redacted, "
+        f"{exprs['expires_at']} AS expires_at, {sort_epoch} AS sort_epoch "
+        f"FROM {from_clause} WHERE {where_sql} "
+        f"ORDER BY sort_epoch DESC, t.id DESC, {exprs['args_hash']} DESC "
+        "LIMIT :limit OFFSET :offset"
+    )
+    rows = (await db.execute(text(page_sql), select_params)).all()
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        item = _decision_row_from_raw(row)
+        if item["approval_id"] in seen:
+            continue
+        seen.add(item["approval_id"])
+        items.append(item)
+    return total, items
+
+
+async def _scan_pending_rows(
+    db: AsyncSession,
+    scope: ApprovalScope,
+    *,
+    tool_name: str | None,
+    requester_id: int | None,
+    task_id: str | None,
+    session_id: str | None,
+    created_after: datetime | None,
+    created_before: datetime | None,
+    now_epoch: float,
+    offset: int,
+    page_size: int,
+) -> tuple[int, list[dict[str, Any]]]:
+    """``all`` 视图的 pending 侧：包含 pending/expired/cancelled 全部残留行。
+
+    候选集只含快照里真有 pending_approval 的任务（远小于全部 run）；用规范
+    ``approval_rows_for_task`` 构建，已决同指纹的 pending 在函数内被抑制。
+    """
+    ctx = "context_snapshot"
+    valid = f"json_valid({ctx}) = 1"
+    pending_frag = f"CASE WHEN {valid} THEN json_extract({ctx}, '$.run.pending_approval') END"
+    decisions_frag = f"CASE WHEN {valid} THEN json_extract({ctx}, '$.run.approval_decisions') END"
+    where = [
+        "organization_id = :org_id",
+        f"{pending_frag} IS NOT NULL",
+        # 完成的 run 不可能仍有待审批（决策会 pop pending）；排除 COMPLETED
+        # 让 MySQL 能先按 status 索引收敛，避免为 20k 完成行做 JSON 全扫。
+        "status IN ('WAITING_APPROVAL', 'CANCELLED', 'FAILED', 'REJECTED', 'ABANDONED')",
+    ]
+    params: dict[str, Any] = {"org_id": scope.organization_id}
+    if scope.user_id is not None:
+        where.append("user_id = :scope_user_id")
+        params["scope_user_id"] = scope.user_id
+    if task_id:
+        where.append("id = :task_id")
+        params["task_id"] = task_id
+    if session_id:
+        where.append("session_id = :session_id")
+        params["session_id"] = session_id
+    if requester_id is not None:
+        where.append("user_id = :requester_id")
+        params["requester_id"] = int(requester_id)
+    before = _to_naive_utc(created_before)
+    if before is not None:
+        where.append("created_at <= :before")
+        params["before"] = before
+    raw_sql = (
+        "SELECT id, user_id, session_id, status, created_at, last_error_type, "  # nosec B608 - static SQL fragments; all user values bound via params
+        f"{pending_frag} AS pending_fragment, "
+        f"{decisions_frag} AS decisions_fragment "
+        "FROM agent_tasks WHERE " + " AND ".join(where) + " "
+        "ORDER BY created_at DESC, id DESC"
+    )
+    rows = (await db.execute(text(raw_sql), params)).all()
+    after = _to_naive_utc(created_after)
+    before_dt = _to_naive_utc(created_before)
+    keep = max(0, offset) + page_size
+    pending_items: list[dict[str, Any]] = []
+    matches: list[tuple[datetime, str, int]] = []
+    for (
+        task_id_value,
+        user_id_value,
+        session_id_value,
+        status_value,
+        created_at_value,
+        last_error_type_value,
+        pending_fragment,
+        decisions_fragment,
+    ) in rows:
+        run_status = (
+            status_value.value
+            if isinstance(status_value, TaskStatus)
+            else str(status_value).lower()
+        )
+        extracted = approval_rows_for_task(
+            task_id=task_id_value,
+            requester_id=user_id_value,
+            session_id=session_id_value,
+            run_status=run_status,
+            task_created_at=_coerce_datetime(created_at_value),
+            last_error_type=last_error_type_value,
+            pending_raw=pending_fragment,
+            decisions_raw=decisions_fragment,
+            now=now_epoch,
+        )
+        for item in extracted:
+            if item.get("decision") is not None:
+                continue
+            if tool_name and item.get("tool_name") != tool_name:
+                continue
+            if requester_id is not None and item.get("requester_id") != int(requester_id):
+                continue
+            sort_dt = item.get("_sort_dt")
+            if after is not None and (sort_dt is None or sort_dt < after):
+                continue
+            if before_dt is not None and (sort_dt is None or sort_dt > before_dt):
+                continue
+            index = len(pending_items)
+            pending_items.append(item)
+            matches.append((sort_dt or datetime.min, item["approval_id"], index))
+    total = len(matches)
+    top = heapq.nlargest(keep, matches) if keep > 0 else []
+    selected = sorted(top, reverse=True)[offset : offset + page_size]
+    return total, [pending_items[index] for _dt, _aid, index in selected]
+
+
+async def _decorate_items(
+    db: AsyncSession,
+    items: list[dict[str, Any]],
+    *,
+    actor_id: int | None,
+    scope: ApprovalScope,
+) -> list[dict[str, Any]]:
+    names = await _username_map(
+        db,
+        {
+            uid
+            for item in items
+            for uid in (item.get("requester_id"), item.get("decision_by_id"))
+            if isinstance(uid, int)
+        },
+    )
+    return [_decorate_row(item, names, actor_id=actor_id, scope=scope) for item in items]
+
+
+async def list_approvals(
+    db: AsyncSession,
+    scope: ApprovalScope,
+    *,
+    actor_id: int | None,
+    status_filter: str = "pending",
+    page: int = 1,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    tool_name: str | None = None,
+    requester_id: int | None = None,
+    task_id: str | None = None,
+    session_id: str | None = None,
+    created_after: datetime | None = None,
+    created_before: datetime | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """列表 + 分页 + ``pending_count``（同一可见范围内的待处理总数）。"""
+    if status_filter not in STATUS_FILTERS:
+        raise ValueError(f"非法审批状态过滤: {status_filter!r}")
+    page = max(1, min(int(page), MAX_PAGE))
+    page_size = max(1, min(int(page_size), MAX_PAGE_SIZE))
+    now_epoch = time.time() if now is None else now
+    if created_after is not None and created_before is not None:
+        after_naive = _to_naive_utc(created_after)
+        before_naive = _to_naive_utc(created_before)
+        if after_naive and before_naive and after_naive > before_naive:
+            raise ValueError("时间范围无效：created_after 不能晚于 created_before")
+
+    if requester_id is not None and not scope.org_wide:
+        # 普通用户不能借 requester 过滤查看他人审批：仍以本人为准。
+        requester_id = scope.user_id
+
+    offset = (page - 1) * page_size
+    if status_filter == "pending":
+        total, items = await _fetch_pending_page(
+            db,
+            scope,
+            actor_id=actor_id,
+            page=page,
+            page_size=page_size,
+            tool_name=tool_name,
+            task_id=task_id,
+            session_id=session_id,
+            requester_id=requester_id,
+            created_after=created_after,
+            created_before=created_before,
+            now_epoch=now_epoch,
+        )
+    elif status_filter in ("approved", "rejected", "decided"):
+        scanned = await _scan_decisions(
+            db,
+            scope,
+            status_filter=status_filter,
+            tool_name=tool_name,
+            requester_id=requester_id,
+            task_id=task_id,
+            session_id=session_id,
+            created_after=created_after,
+            created_before=created_before,
+            offset=offset,
+            page_size=page_size,
+        )
+        if scanned is not None:
+            total, page_rows = scanned
+        else:
+            total, page_rows = await _scan_non_pending(
+                db,
+                scope,
+                status_filter=status_filter,
+                tool_name=tool_name,
+                requester_id=requester_id,
+                task_id=task_id,
+                session_id=session_id,
+                created_after=created_after,
+                created_before=created_before,
+                now_epoch=now_epoch,
+                offset=offset,
+                page_size=page_size,
+            )
+        items = await _decorate_items(db, page_rows, actor_id=actor_id, scope=scope)
+    elif status_filter == "all":
+        keep = offset + page_size
+        scanned = await _scan_decisions(
+            db,
+            scope,
+            status_filter="all",
+            tool_name=tool_name,
+            requester_id=requester_id,
+            task_id=task_id,
+            session_id=session_id,
+            created_after=created_after,
+            created_before=created_before,
+            offset=0,
+            page_size=keep,
+        )
+        if scanned is None:
+            total, page_rows = await _scan_non_pending(
+                db,
+                scope,
+                status_filter="all",
+                tool_name=tool_name,
+                requester_id=requester_id,
+                task_id=task_id,
+                session_id=session_id,
+                created_after=created_after,
+                created_before=created_before,
+                now_epoch=now_epoch,
+                offset=offset,
+                page_size=page_size,
+            )
+            items = await _decorate_items(db, page_rows, actor_id=actor_id, scope=scope)
+        else:
+            decisions_total, decision_rows = scanned
+            pending_filtered_total, pending_rows = await _scan_pending_rows(
+                db,
+                scope,
+                tool_name=tool_name,
+                requester_id=requester_id,
+                task_id=task_id,
+                session_id=session_id,
+                created_after=created_after,
+                created_before=created_before,
+                now_epoch=now_epoch,
+                offset=0,
+                page_size=keep,
+            )
+            merged = decision_rows + pending_rows
+            merged.sort(
+                key=lambda item: (
+                    item.get("_sort_dt") or datetime.min,
+                    item["approval_id"],
+                ),
+                reverse=True,
+            )
+            total = decisions_total + pending_filtered_total
+            page_rows = merged[offset : offset + page_size]
+            items = await _decorate_items(db, page_rows, actor_id=actor_id, scope=scope)
+    else:
+        total, page_rows = await _scan_non_pending(
+            db,
+            scope,
+            status_filter=status_filter,
+            tool_name=tool_name,
+            requester_id=requester_id,
+            task_id=task_id,
+            session_id=session_id,
+            created_after=created_after,
+            created_before=created_before,
+            now_epoch=now_epoch,
+            offset=offset,
+            page_size=page_size,
+        )
+        items = await _decorate_items(db, page_rows, actor_id=actor_id, scope=scope)
+
+    pending_total, pending_count = await pending_counts(db, scope, now=now_epoch)
+    return {
+        "approvals": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "has_more": page * page_size < total,
+        "pending_count": pending_count,
+        "pending_total": pending_total,
+        "scope": "organization" if scope.org_wide else "self",
+    }
+
+
+async def pending_counts(
+    db: AsyncSession, scope: ApprovalScope, *, now: float | None = None
+) -> tuple[int, int]:
+    """(pending_total, pending_count)：总 pending 行 vs 未过期的可操作行。"""
+    now_epoch = time.time() if now is None else now
+    base = [
+        *_scope_conditions(scope),
+        AgentTask.status == TaskStatus.WAITING_APPROVAL,
+        _pending_expr().isnot(None),
+        _pending_not_already_decided(db),
+    ]
+    pending_total = int(
+        (await db.execute(select(func.count(AgentTask.id)).where(*base))).scalar_one() or 0
+    )
+    pending_count = int(
+        (
+            await db.execute(
+                select(func.count(AgentTask.id)).where(*base, _pending_expiry_condition(now_epoch))
+            )
+        ).scalar_one()
+        or 0
+    )
+    return pending_total, max(0, min(pending_count, pending_total))
+
+
+async def get_approval(
+    db: AsyncSession,
+    scope: ApprovalScope,
+    approval_id: str,
+    *,
+    actor_id: int | None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """按 ``<task_id>:<args_hash>`` 取一行；不可见/不存在统一 None（端点 404）。"""
+    parsed = split_approval_id(approval_id)
+    if parsed is None:
+        return None
+    task_id, _args_hash = parsed
+    conditions = [
+        AgentTask.id == task_id,
+        AgentTask.organization_id == scope.organization_id,
+    ]
+    if scope.user_id is not None:
+        conditions.append(AgentTask.user_id == scope.user_id)
+    row = (
+        await db.execute(
+            select(
+                AgentTask.id,
+                AgentTask.user_id,
+                AgentTask.session_id,
+                AgentTask.status,
+                AgentTask.created_at,
+                AgentTask.last_error_type,
+                _pending_expr().label("pending_fragment"),
+                _decisions_expr().label("decisions_fragment"),
+            ).where(*conditions)
+        )
+    ).first()
+    if row is None:
+        return None
+    now_epoch = time.time() if now is None else now
+    extracted = approval_rows_for_task(
+        task_id=row.id,
+        requester_id=row.user_id,
+        session_id=row.session_id,
+        run_status=row.status.value,
+        task_created_at=row.created_at,
+        last_error_type=row.last_error_type,
+        pending_raw=row.pending_fragment,
+        decisions_raw=row.decisions_fragment,
+        now=now_epoch,
+    )
+    for item in extracted:
+        if item["approval_id"] == approval_id:
+            names = await _username_map(
+                db,
+                {
+                    uid
+                    for uid in (item.get("requester_id"), item.get("decision_by_id"))
+                    if isinstance(uid, int)
+                },
+            )
+            return _decorate_row(item, names, actor_id=actor_id, scope=scope)
+    return None

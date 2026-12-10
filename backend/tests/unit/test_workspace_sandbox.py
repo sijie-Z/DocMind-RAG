@@ -18,9 +18,12 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import app.models  # noqa: F401
 from app.agent.tools.docker_sandbox import (
     DockerSandboxTimeout,
+    DockerSandboxUnavailable,
     _docker_available,
     _execute_in_docker,
+    _prepare_script_permissions,
     run_in_docker,
+    sandbox_user_spec,
 )
 from app.core.database import Base
 from app.exceptions import NotFoundError
@@ -149,7 +152,11 @@ async def test_docker_command_keeps_isolation_and_mounts_workspace(monkeypatch):
     assert "--rm" in cmd
     assert "--network" in cmd and "none" in cmd
     assert "--read-only" in cmd
-    assert "--user" in cmd and "65534:65534" in cmd
+    from app.core.sandbox_identity import sandbox_identity
+
+    identity = sandbox_identity()
+    expected_user = "65534:65534" if identity is None else f"{identity[0]}:{identity[1]}"
+    assert "--user" in cmd and expected_user in cmd
     assert "--cap-drop=ALL" in cmd
     assert "--pids-limit=128" in cmd
     assert "--memory=256m" in cmd
@@ -301,3 +308,132 @@ async def test_materialized_symlink_is_ignored_on_sync_back(factory, tmp_path):
     async with factory() as db:
         rows, _ = await ws.list_files(db, organization_id=ORG, user_id=USER, session_id=SESSION)
         assert rows == []
+
+
+async def test_materialize_permission_failure_fails_closed(factory, monkeypatch):
+    """CodeQL/Bandit 修复：宿主权限设置失败必须拒绝挂载，绝不回退宽权限。"""
+    async with factory() as db:
+        await ws.write_file(
+            db,
+            organization_id=ORG,
+            user_id=USER,
+            session_id=SESSION,
+            path="perm.txt",
+            content=b"x",
+        )
+        await db.commit()
+        import os as os_module
+
+        def _deny(_path, _mode):
+            raise OSError("permission denied")
+
+        monkeypatch.setattr(os_module, "chmod", _deny)
+        with pytest.raises(ws.WorkspaceStorageError):
+            await ws.materialize_execution_workspace(
+                db, organization_id=ORG, user_id=USER, session_id=SESSION
+            )
+
+
+async def test_docker_script_permission_failure_fails_closed(monkeypatch):
+    """脚本无法 chown/chmod 时 fail-closed，绝不以 0644 继续执行。"""
+    import os as os_module
+
+    def _deny(_path, _mode):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(os_module, "chmod", _deny)
+    with pytest.raises(DockerSandboxUnavailable):
+        await _execute_in_docker("print(1)")
+
+
+def test_sandbox_identity_non_root_uses_current_identity(monkeypatch):
+    from app.core import sandbox_identity as identity_module
+
+    monkeypatch.setattr(identity_module.os, "name", "posix")
+    monkeypatch.setattr(identity_module.os, "getuid", lambda: 1234, raising=False)
+    monkeypatch.setattr(identity_module.os, "getgid", lambda: 5678, raising=False)
+    assert identity_module.sandbox_identity() == (1234, 5678)
+
+
+def test_sandbox_identity_root_maps_to_unprivileged(monkeypatch):
+    from app.core import sandbox_identity as identity_module
+
+    monkeypatch.setattr(identity_module.os, "name", "posix")
+    monkeypatch.setattr(identity_module.os, "getuid", lambda: 0, raising=False)
+    monkeypatch.setattr(identity_module.os, "getgid", lambda: 0, raising=False)
+    assert identity_module.sandbox_identity() == (65534, 65534)
+
+
+def test_workspace_permissions_non_root_do_not_chown(tmp_path, monkeypatch):
+    from app.core import sandbox_identity as identity_module
+    from app.services import workspace_service as service
+
+    monkeypatch.setattr(identity_module, "sandbox_identity", lambda: (1234, 5678))
+    monkeypatch.setattr(service.os, "getuid", lambda: 1234, raising=False)
+
+    def _unexpected_chown(*_args):
+        raise AssertionError("non-root owner must not chown")
+
+    monkeypatch.setattr(service.os, "chown", _unexpected_chown, raising=False)
+    target = tmp_path / "f.txt"
+    target.write_text("x")
+    service._set_sandbox_permissions(target, 0o600)
+    assert target.read_text() == "x"
+
+
+def test_workspace_permissions_root_chowns_to_unprivileged(tmp_path, monkeypatch):
+    from app.core import sandbox_identity as identity_module
+    from app.services import workspace_service as service
+
+    monkeypatch.setattr(identity_module, "sandbox_identity", lambda: (65534, 65534))
+    monkeypatch.setattr(service.os, "getuid", lambda: 0, raising=False)
+    calls = []
+    monkeypatch.setattr(
+        service.os, "chown", lambda path, uid, gid: calls.append((uid, gid)), raising=False
+    )
+    target = tmp_path / "f.txt"
+    target.write_text("x")
+    service._set_sandbox_permissions(target, 0o600)
+    assert calls == [(65534, 65534)]
+
+
+def test_workspace_chown_failure_fails_closed(tmp_path, monkeypatch):
+    from app.core import sandbox_identity as identity_module
+    from app.services import workspace_service as service
+
+    monkeypatch.setattr(identity_module, "sandbox_identity", lambda: (65534, 65534))
+    monkeypatch.setattr(service.os, "getuid", lambda: 0, raising=False)
+
+    def _deny(*_args):
+        raise OSError("chown denied")
+
+    monkeypatch.setattr(service.os, "chown", _deny, raising=False)
+    with pytest.raises(service.WorkspaceStorageError):
+        service._set_sandbox_permissions(tmp_path / "f.txt", 0o600)
+
+
+def test_docker_script_chown_failure_fails_closed(monkeypatch, tmp_path):
+    import os as os_module
+
+    from app.core import sandbox_identity as identity_module
+
+    monkeypatch.setattr(identity_module, "sandbox_identity", lambda: (65534, 65534))
+    monkeypatch.setattr(os_module, "getuid", lambda: 0, raising=False)
+
+    def _deny(*_args):
+        raise OSError("chown denied")
+
+    monkeypatch.setattr(os_module, "chown", _deny, raising=False)
+    script = tmp_path / "b58-script.py"
+    script.write_text("print(1)")
+    with pytest.raises(DockerSandboxUnavailable):
+        _prepare_script_permissions(str(script))
+
+
+def test_sandbox_user_spec_tracks_identity(monkeypatch):
+    from app.core import sandbox_identity as identity_module
+
+    monkeypatch.setattr(identity_module, "sandbox_identity", lambda: (1234, 5678))
+    assert sandbox_user_spec() == "1234:5678"
+    monkeypatch.setattr(identity_module, "sandbox_identity", lambda: None)
+    assert sandbox_user_spec() == "65534:65534"
