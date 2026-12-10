@@ -3078,6 +3078,7 @@ export default {
       chatNoAnswer: 'No relevant information was found in the documents.',
       chatBudgetExceeded: "Today's chat budget is used up ({used}/{budget} tokens); resets at {resetAt}",
       chatOrgQuota: "The organization's monthly token quota is used up ({used}/{quota}); resets at {resetAt}",
+      chatOrgQuotaExhausted: 'This knowledge base has used up its chat quota. Please try again after {resetAt}.',
       chatRateLimited: 'Too many questions; please retry later',
       chatUnavailable: 'Chat is not available for this link',
       chatFailed: 'Failed to generate an answer; please retry later',

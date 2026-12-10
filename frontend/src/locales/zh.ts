@@ -3084,6 +3084,7 @@ export default {
       chatNoAnswer: '资料中没有找到相关内容。',
       chatBudgetExceeded: '今日聊天额度已用完（{used}/{budget} tokens），{resetAt} 重置',
       chatOrgQuota: '组织本月 token 配额已用尽（{used}/{quota}），{resetAt} 重置',
+      chatOrgQuotaExhausted: '该知识库聊天额度已用尽，请于 {resetAt} 后重试',
       chatRateLimited: '提问过于频繁，请稍后再试',
       chatUnavailable: '该链接当前不可聊天',
       chatFailed: '生成回答失败，请稍后重试',

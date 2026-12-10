@@ -3066,6 +3066,7 @@ export default {
       chatNoAnswer: 'ドキュメントに関連する情報が見つかりませんでした。',
       chatBudgetExceeded: '本日のチャット予算を使い切りました（{used}/{budget} tokens）。{resetAt} にリセットされます',
       chatOrgQuota: '組織の今月の token クォータを使い切りました（{used}/{quota}）。{resetAt} にリセットされます',
+      chatOrgQuotaExhausted: 'このナレッジベースのチャット枠を使い切りました。{resetAt} 以降に再試行してください',
       chatRateLimited: '質問が多すぎます。しばらくしてから再試行してください',
       chatUnavailable: 'このリンクでは現在チャットできません',
       chatFailed: '回答の生成に失敗しました。しばらくしてから再試行してください',

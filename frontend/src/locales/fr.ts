@@ -3074,6 +3074,7 @@ export default {
       chatNoAnswer: 'Aucune information pertinente trouvée dans les documents.',
       chatBudgetExceeded: 'Le budget de chat du jour est épuisé ({used}/{budget} tokens) ; réinitialisation à {resetAt}',
       chatOrgQuota: 'Le quota mensuel de tokens de l’organisation est épuisé ({used}/{quota}) ; réinitialisation à {resetAt}',
+      chatOrgQuotaExhausted: 'Le quota de chat de cette base de connaissances est épuisé. Réessayez après {resetAt}.',
       chatRateLimited: 'Trop de questions ; réessayez plus tard',
       chatUnavailable: 'Le chat n’est pas disponible pour ce lien',
       chatFailed: 'Échec de la génération de la réponse ; réessayez plus tard',

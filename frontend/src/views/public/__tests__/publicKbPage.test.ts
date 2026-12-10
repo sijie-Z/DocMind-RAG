@@ -291,6 +291,28 @@ describe('public KB anonymous chat (batch 17)', () => {
     expect(wrapper.find('[data-testid="public-kb-chat-input"]').exists()).toBe(true)
   })
 
+  it('组织成本配额 429 → 通用额度文案（匿名不回显 used/quota）', async () => {
+    mocks.chat.mockRejectedValue(
+      new mocks.PublicKbChatError('ORG_COST_QUOTA_EXCEEDED', 'quota', {
+        status: 429,
+        detail: { reset_at: '2026-11-29T00:00:00Z' },
+      }),
+    )
+    enableChat()
+    const { wrapper } = await mountPage()
+    await flushPromises()
+    await wrapper.find('[data-testid="public-kb-chat-input"]').setValue('policy?')
+    await wrapper.find('form.public-kb-chat-form').trigger('submit')
+    await flushPromises()
+
+    const error = wrapper.find('[data-testid="public-kb-chat-error"]')
+    expect(error.exists()).toBe(true)
+    expect(error.text().toLowerCase()).toContain('chat quota')
+    expect(error.text()).not.toContain('150')
+    expect(error.text()).not.toContain('100')
+    expect(wrapper.find('[data-testid="public-kb-chat-input"]').exists()).toBe(true)
+  })
+
   it('聊天端点 404 → 聊天不可用提示，但保留检索区（不误判整页失效）', async () => {
     mocks.chat.mockRejectedValue(
       new mocks.PublicKbChatError('NOT_FOUND', 'missing', { status: 404, detail: null }),
