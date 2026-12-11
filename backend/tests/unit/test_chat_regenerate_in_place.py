@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm.exc import StaleDataError
 
 import app.models  # noqa: F401
+from app.core.config import settings
 from app.core.database import Base
 from app.models.chat import ChatMessage, ChatSession, ChatSessionStatus, MessageType
 from app.models.organization import Organization
@@ -290,6 +291,9 @@ async def test_regenerate_foreign_session_is_rejected(factory, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_regenerate_cached_answer_still_updates_in_place(factory, monkeypatch):
+    # 语义缓存命中路径在 strict 下被禁用（无法证明整篇答案只用原文）；
+    # 本用例验证缓存命中后的原地更新，需显式 compat。
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
     await _seed(factory)
     fake_rag = FakeRag()
     monkeypatch.setattr(chat_service, "rag_service", fake_rag)

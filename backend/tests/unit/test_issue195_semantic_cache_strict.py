@@ -76,6 +76,16 @@ from app.rag.cache import (
 )
 from app.rag.source_provenance import SourceProvenanceUnavailableError
 
+
+@pytest.fixture(autouse=True)
+def _compat_provenance(monkeypatch):
+    """本文件验证缓存契约；批次 66 起默认 strict 会禁用答案/语义缓存。
+
+    缓存行为用显式 compat 语境构造；strict 语义由文件内专门用例覆盖。
+    """
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
+
+
 # ── 测试替身 ─────────────────────────────────────────────────────────
 
 

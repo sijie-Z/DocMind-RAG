@@ -20,6 +20,8 @@ HITS = [
     {
         "document_id": "doc-1",
         "text": "第七条 消费者在购买、使用商品时，其合法权益受到损害的……",
+        "original_text": "第七条 消费者在购买、使用商品时，其合法权益受到损害的……",
+        "text_provenance": "parser_original",
         "score": 0.87,
         "filename": "消费者权益保护法.pdf",
         "snippet": "第七条 消费者在购买……",

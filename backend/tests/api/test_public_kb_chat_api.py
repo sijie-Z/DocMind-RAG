@@ -552,7 +552,25 @@ async def test_whitelist_second_filter_and_read_time_document_status(
         assert resp.status_code == 200, resp.text
         sources = resp.json()["data"]["sources"]
         assert [row["title"] for row in sources] == ["制度 A"]
-        assert set(sources[0]) == {"rank", "title", "snippet", "score"}
+        assert set(sources[0]) == {
+            "rank",
+            "title",
+            "snippet",
+            "score",
+            "document_id",
+            "document_version",
+            "chunk_id",
+            "page",
+            "clause_no",
+            "start_pos",
+            "end_pos",
+            "quote",
+            "quote_sha256",
+            "chunk_sha256",
+            "stale",
+            "verified",
+            "text_provenance",
+        }
         assert "<" not in sources[0]["snippet"] and "alert" not in sources[0]["snippet"]
         assert pipeline.calls[0]["document_ids"] == ["doc-a"]
         # 非白名单/脏行命中绝不能进入 LLM 上下文。
@@ -576,7 +594,10 @@ async def test_whitelist_second_filter_and_read_time_document_status(
         ):
             assert forbidden not in rendered
         body = resp.text
-        for forbidden in ("doc-a", "secret/", "organization_id", "uploaded_by", "chunk-"):
+        # 批次 66：公开引用 DTO 含 document_id/chunk_id 定位字段；
+        # 路径/组织/上传者等内部元数据仍不得出现在响应正文。
+        assert "doc-a" in body and "chunk-doc-a" in body
+        for forbidden in ("secret/", "organization_id", "uploaded_by", "file_path"):
             assert forbidden not in body
 
 

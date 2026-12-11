@@ -360,6 +360,8 @@ async def test_public_search_filters_whitelist_and_hides_internal_fields(db_fact
                         "document_id": "doc-a",
                         "chunk_id": "chunk-a-1",
                         "snippet": "<p>制度 <b>A</b> 的第 1 条</p>",
+                        "original_text": "制度 A 的第 1 条",
+                        "text_provenance": "parser_original",
                         "score": 0.91,
                         "file_path": "1/secret.txt",
                         "organization_id": ORG,
@@ -377,6 +379,10 @@ async def test_public_search_filters_whitelist_and_hides_internal_fields(db_fact
                     },
                     {
                         "_source": {"doc_id": "doc-a", "content": "x" * 500},
+                        "document_id": "doc-a",
+                        "chunk_id": "chunk-a-2",
+                        "original_text": "x" * 500,
+                        "text_provenance": "parser_original",
                         "score": 0.5,
                     },
                 ],
@@ -403,9 +409,30 @@ async def test_public_search_filters_whitelist_and_hides_internal_fields(db_fact
         assert [row["title"] for row in results] == ["制度 A", "制度 A"]
         assert results[0]["snippet"] == "制度 A 的第 1 条"
         assert len(results[1]["snippet"]) == service.SNIPPET_MAX_CHARS
-        assert set(results[0]) == {"rank", "title", "snippet", "score"}
+        assert set(results[0]) == {
+            "rank",
+            "title",
+            "snippet",
+            "score",
+            "document_id",
+            "document_version",
+            "chunk_id",
+            "page",
+            "clause_no",
+            "start_pos",
+            "end_pos",
+            "quote",
+            "quote_sha256",
+            "chunk_sha256",
+            "stale",
+            "verified",
+            "text_provenance",
+        }
         body = str(results)
-        for forbidden in ("doc-a", "chunk-a-1", "secret.txt", "uploaded_by"):
+        # 批次 66：document_id/chunk_id 是引用定位字段（任务书 DTO 要求）；
+        # 文件路径/上传者/组织等内部字段仍不得泄露。
+        assert "doc-a" in body and "chunk-a-1" in body
+        for forbidden in ("secret.txt", "uploaded_by", "organization_id"):
             assert forbidden not in body, f"公开响应泄露内部字段: {forbidden}"
 
 

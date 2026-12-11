@@ -38,6 +38,8 @@ def _hit(chunk_id: str = "d1_c1") -> dict:
         "filename": "handbook.md",
         "snippet": "报销制度正文",
         "text": "报销制度正文",
+        "original_text": "报销制度正文",
+        "text_provenance": "parser_original",
         "prompt_text": "报销制度正文",
         "score": 1.0,
         "rank_score": 1.0,
@@ -193,6 +195,30 @@ async def test_strict_no_document_scope_refuses_without_search():
     assert len(errors) == 1
     assert errors[0].debug_data == {"error_code": "STRICT_NO_EVIDENCE"}
     assert _assistant_messages(added) == []
+
+
+@pytest.mark.asyncio
+async def test_strict_unverifiable_citation_refuses_before_llm():
+    """批次 66：有命中但没有可核验引用（legacy/quote 不可定位）→ 显式拒答。"""
+    legacy_hit = {
+        "chunk_id": "d1_c1",
+        "document_id": "d1",
+        "filename": "legacy.md",
+        "snippet": "检索增强文本",
+        "text": "检索增强文本",
+        "score": 1.0,
+        "rank_score": 1.0,
+        "relevance_score": 0.9,
+    }
+    fake_rag = _FakeRag(hits=[legacy_hit])
+    events, added, memory = await _run(fake_rag, strict_mode=True, file_ids=["doc-1"])
+
+    assert fake_rag.chat_stream_calls == 0, "无可核验引用必须在 LLM 调用前拒答"
+    errors = [e for e in events if e.type == "error"]
+    assert len(errors) == 1
+    assert errors[0].debug_data == {"error_code": "STRICT_NO_VERIFIED_CITATION"}
+    assert _assistant_messages(added) == []
+    assert memory.store_calls == []
 
 
 # ── 2. strict 引用校验 / best-effort ───────────────────────────────────
