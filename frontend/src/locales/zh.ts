@@ -122,8 +122,11 @@ export default {
     forbidden: '无权限访问',
     insufficientPermission: '权限不足，请联系管理员',
     rateLimited: '请求过于频繁，请稍后再试',
-    orgTokenQuotaExceeded: '组织本月 token 配额已用尽（已用 {used} / 配额 {quota}），将于 {resetAt} 重置。',
-    orgCostQuotaExceeded:
+    orgTokenQuotaExceeded: '组织本月 token 配额已用尽，请联系管理员或稍后重试。',
+    orgTokenQuotaExceededDetailed:
+      '组织本月 token 配额已用尽（已用 {used} / 配额 {quota}），将于 {resetAt} 重置。',
+    orgCostQuotaExceeded: '组织本月成本配额已用尽，请联系管理员或稍后重试。',
+    orgCostQuotaExceededDetailed:
       '组织本月成本配额已用尽（已用 {used} USD / 配额 {quota} USD），将于 {resetAt} 重置。',
     serverError: '服务器内部错误，请稍后重试',
     networkFailed: '网络连接失败，请检查后端服务',

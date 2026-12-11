@@ -1,5 +1,5 @@
 <template>
-  <div class="user-dashboard p-4 md:p-6 space-y-5">
+  <div class="user-dashboard p-4 md:p-6 space-y-5" data-testid="dashboard-page">
     <!-- 分块加载：KPI 卡 / RAG / 最近会话 / 趋势图各自骨架，哪块数据先到就先替换哪块 -->
     <!-- 欢迎区域：纸面卡 + 单一品牌色，不使用页面级渐变/彩色阴影 -->
     <div class="rounded-2xl border border-slate-200 bg-white p-6 dark:border-slate-700 dark:bg-slate-900">

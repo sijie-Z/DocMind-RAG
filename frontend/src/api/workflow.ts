@@ -1,5 +1,6 @@
 import request from '@/utils/request'
 import { getToken } from '@/utils/auth'
+import { quotaMessageKey } from '@/utils/quotaI18n'
 import i18n from '@/locales'
 
 const t = (key: string, params: Record<string, string | number> = {}): string =>
@@ -315,16 +316,11 @@ export const executeWorkflowStream = (
                 ? (rawDetail as Record<string, unknown>)
                 : {}
             onEvent('error', {
-              error: t(
-                body.error_code === 'ORG_COST_QUOTA_EXCEEDED'
-                  ? 'errors.orgCostQuotaExceeded'
-                  : 'errors.orgTokenQuotaExceeded',
-                {
-                  used: Number(detail.used ?? 0),
-                  quota: Number(detail.quota ?? 0),
-                  resetAt: formatQuotaResetAt(detail.reset_at),
-                },
-              ),
+              error: t(quotaMessageKey(body.error_code, rawDetail), {
+                used: Number(detail.used ?? 0),
+                quota: Number(detail.quota ?? 0),
+                resetAt: formatQuotaResetAt(detail.reset_at),
+              }),
               error_code: body.error_code,
               detail,
             })

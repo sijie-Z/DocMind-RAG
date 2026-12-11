@@ -1,5 +1,5 @@
 <template>
-  <div class="agent-runs-page">
+  <div class="agent-runs-page" data-testid="agent-runs-page">
     <header class="page-head">
       <div class="page-head-text">
         <h1>{{ t('menu.agentRuns') }}</h1>
@@ -8,6 +8,7 @@
       <button
         type="button"
         class="btn btn-primary"
+        data-testid="agent-runs-export"
         :disabled="loading || exporting"
         @click="exportRuns"
       >
@@ -85,15 +86,15 @@
       <p class="state-title">{{ t('agentRuns.error.noOrgTitle') }}</p>
       <p class="state-hint">{{ t('agentRuns.error.noOrgHint') }}</p>
     </div>
-    <div v-else-if="error" class="state state-error" role="alert">
+    <div v-else-if="error" class="state state-error" role="alert" data-testid="agent-runs-error">
       <p class="state-title">{{ t(errorTitleKey) }}</p>
       <p class="state-hint">{{ t(errorHintKey) }}</p>
       <button type="button" class="btn" @click="loadRuns">{{ t('agentRuns.error.retry') }}</button>
     </div>
-    <div v-else-if="loading" class="state state-loading" aria-live="polite">
+    <div v-else-if="loading" class="state state-loading" aria-live="polite" data-testid="agent-runs-loading">
       {{ t('agentRuns.loading') }}
     </div>
-    <div v-else-if="runs.length === 0" class="state state-empty">
+    <div v-else-if="runs.length === 0" class="state state-empty" data-testid="agent-runs-empty">
       <p class="state-title">{{ t('agentRuns.empty.title') }}</p>
       <p class="state-hint">{{ t('agentRuns.empty.hint') }}</p>
     </div>
@@ -118,6 +119,9 @@
             :key="run.id"
             tabindex="0"
             class="run-row"
+            data-testid="agent-run-row"
+            :data-run-id="run.id"
+            :data-run-status="run.status"
             :aria-label="`${t('agentRuns.table.open')} ${run.id}`"
             @click="openRun(run)"
             @keydown="onRowKeydown($event, run)"
@@ -133,7 +137,7 @@
             <td class="num">{{ formatRunDuration(run.duration_ms) }}</td>
             <td><code class="task-id">{{ run.id }}</code></td>
             <td class="action-cell">
-              <button type="button" class="btn btn-small" @click.stop="openRun(run)">
+              <button type="button" class="btn btn-small" data-testid="agent-run-open" @click.stop="openRun(run)">
                 {{ t('agentRuns.table.open') }}
               </button>
             </td>
@@ -166,6 +170,7 @@
         role="dialog"
         aria-modal="true"
         tabindex="-1"
+        data-testid="agent-run-drawer"
         :aria-label="t('agentRuns.drawer.title')"
         @keydown="onDrawerKeydown"
       >
@@ -183,16 +188,16 @@
             >
               {{ exporting ? t('agentRuns.export.exporting') : t('agentRuns.export.trace') }}
             </button>
-            <button type="button" class="btn btn-small" @click="closeDrawer">
+            <button type="button" class="btn btn-small" data-testid="agent-run-close" @click="closeDrawer">
               {{ t('agentRuns.drawer.close') }}
             </button>
           </div>
         </header>
 
-        <div v-if="traceLoading" class="state state-loading" aria-live="polite">
+        <div v-if="traceLoading" class="state state-loading" aria-live="polite" data-testid="agent-run-trace-loading">
           {{ t('agentRuns.drawer.loading') }}
         </div>
-        <div v-else-if="traceError" class="state state-error" role="alert">
+        <div v-else-if="traceError" class="state state-error" role="alert" data-testid="agent-run-trace-error">
           <p class="state-title">
             {{ traceError === 'not_found' ? t('agentRuns.drawer.traceNotFound') : t('agentRuns.drawer.traceFailed') }}
           </p>
@@ -204,7 +209,7 @@
           <p v-if="traceExportError" class="inline-error" role="alert">
             {{ t('agentRuns.export.exportFailed') }}
           </p>
-          <section class="summary-grid">
+          <section class="summary-grid" data-testid="agent-run-summary">
             <div class="summary-item">
               <span class="summary-label">{{ t('agentRuns.detail.status') }}</span>
               <span class="status-badge" :class="`status-${trace.run.status}`">{{ statusLabel(trace.run.status) }}</span>
@@ -227,7 +232,7 @@
             </div>
             <div class="summary-item">
               <span class="summary-label">{{ t('agentRuns.detail.cost') }}</span>
-              <span>{{ formatCost(trace.usage.cost_usd) }}</span>
+              <span data-testid="agent-run-cost" :data-cost="String(trace.usage.cost_usd ?? '')">{{ formatCost(trace.usage.cost_usd) }}</span>
             </div>
             <div class="summary-item">
               <span class="summary-label">{{ t('agentRuns.detail.model') }}</span>
@@ -276,7 +281,7 @@
             </div>
           </section>
 
-          <section class="detail-section">
+          <section class="detail-section" data-testid="agent-run-timeline-section">
             <h3>{{ t('agentRuns.drawer.timelineTitle') }}</h3>
             <ReplayTimeline
               v-if="replayTimeline"

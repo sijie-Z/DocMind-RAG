@@ -19,6 +19,10 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "test:e2e": "playwright test",
+    "e2e": "playwright test -c playwright.real.config.ts",
+    "e2e:smoke": "playwright test",
+    "e2e:real": "playwright test -c playwright.real.config.ts",
+    "e2e:real:headed": "playwright test -c playwright.real.config.ts --headed",
     "api:generate": "openapi --input http://localhost:8000/api/v1/openapi.json --output src/api/generated --client axios"
   },
   "dependencies": {

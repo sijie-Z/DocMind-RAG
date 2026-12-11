@@ -6,6 +6,7 @@
         <n-button
           round
           size="small"
+          data-testid="chat-stop"
           class="shadow-lg border-red-200 dark:border-red-900/30 text-red-500 bg-white/90 dark:bg-gray-800/90 backdrop-blur-sm"
           @click="$emit('stopGeneration')"
         >
@@ -81,6 +82,7 @@
           :placeholder="t('chat.inputPlaceholder')"
           :autosize="{ minRows: 1, maxRows: 6 }"
           :bordered="false"
+          data-testid="chat-input"
           class="text-base px-2 py-1 !bg-transparent text-gray-900 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500"
           @keydown.enter.prevent="onKeydown"
           :disabled="isLoading"
@@ -230,6 +232,7 @@
               type="primary"
               round
               size="small"
+              data-testid="chat-send"
               class="chat-send !px-4"
               :loading="isLoading"
               :disabled="!inputMessage.trim() || isLoading"

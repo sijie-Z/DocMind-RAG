@@ -1,5 +1,5 @@
 <template>
-  <div class="agent-page">
+  <div class="agent-page" data-testid="agent-page">
     <!-- Header -->
     <div class="agent-header">
       <div class="header-left">

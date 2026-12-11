@@ -1,5 +1,5 @@
 <template>
-  <div class="mcp-servers-container h-full p-4 lg:p-6 overflow-y-auto">
+  <div class="mcp-servers-container h-full p-4 lg:p-6 overflow-y-auto" data-testid="mcp-page">
     <div class="bg-white/70 dark:bg-gray-900/70 backdrop-blur-xl rounded-3xl border border-white/20 dark:border-gray-800/30 shadow-2xl shadow-blue-500/10 h-full flex flex-col overflow-hidden">
       <div class="p-6 border-b border-gray-200/50 dark:border-gray-800/50 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-gradient-to-r from-slate-50/30 to-slate-50/30 dark:from-slate-950/10 dark:to-slate-950/10">
         <div>
@@ -16,6 +16,7 @@
             v-if="canCreate"
             type="primary"
             round
+            data-testid="mcp-create"
             class="shadow-lg shadow-blue-500/30 hover:shadow-blue-500/50 transition-all duration-300"
             @click="openCreate"
           >
@@ -32,7 +33,7 @@
         <n-spin :show="loading" class="h-full">
           <template #description><span>{{ t('common.loading') }}</span></template>
 
-          <div v-if="loadError" class="flex items-center justify-center h-64">
+          <div v-if="loadError" class="flex items-center justify-center h-64" data-testid="mcp-load-error">
             <n-result status="error" :title="t('mcp.loadFailed')" :description="loadErrorMsg">
               <template #footer>
                 <n-button type="primary" round @click="loadServers">{{ t('common.refresh') }}</n-button>
@@ -48,17 +49,19 @@
               {{ t('mcp.notStarted') }}
             </n-alert>
 
-            <n-empty v-if="data.servers.length === 0" class="py-12" :description="t('mcp.noServers')">
+            <n-empty v-if="data.servers.length === 0" class="py-12" :description="t('mcp.noServers')" data-testid="mcp-empty">
               <template #extra>
                 <span class="text-xs text-gray-400">{{ t('mcp.noServersHint') }}</span>
               </template>
             </n-empty>
 
-            <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4" data-testid="mcp-list">
               <div
                 v-for="srv in data.servers"
                 :key="srv.id"
                 class="rounded-2xl border border-gray-200/60 dark:border-gray-800/60 bg-white/60 dark:bg-gray-900/40 p-4 flex flex-col gap-3 shadow-sm"
+                data-testid="mcp-card"
+                :data-server-id="srv.id"
               >
                 <div class="flex items-start justify-between gap-2">
                   <div class="min-w-0">
