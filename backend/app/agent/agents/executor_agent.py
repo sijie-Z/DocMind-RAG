@@ -448,9 +448,13 @@ class ExecutorAgent:
                 error_message=tr.error.message,
             )
 
+        from app.agent.registry import canonicalize_tool_call
         from app.agent.registry import tool_registry as registry
 
-        entry = registry.get(step.tool_hint)
+        # 评审 F6：旧名（如 fetch_webpage）先规范化，保证风险/来源/执行与主
+        # Executor 同源；别名默认参数（action=fetch 等）一并合并。
+        canonical_name, _alias_defaults = canonicalize_tool_call(step.tool_hint, {})
+        entry = registry.get(canonical_name)
         if not entry:
             tr = ToolResult.fail(code="not_found", message=f"未知工具 '{step.tool_hint}'")
             return tr, ToolCallRecord(
@@ -465,31 +469,40 @@ class ExecutorAgent:
         if arg_error:
             tr = ToolResult.fail(code="validation_error", message=arg_error)
             return tr, ToolCallRecord(
-                tool_name=step.tool_hint,
+                tool_name=canonical_name,
                 args_summary="",
                 success=False,
                 error_code="validation_error",
                 error_message=arg_error,
             )
+        canonical_name, arguments = canonicalize_tool_call(step.tool_hint, arguments)
+        # 旧 fetch_webpage 的语义是“步骤描述即 URL”；规范化到 web_search 后
+        # 保持该语义，避免别名调用退化成缺 url 的 fetch。
+        if (
+            canonical_name == "web_search"
+            and str(arguments.get("action") or "").lower() == "fetch"
+            and not arguments.get("url")
+        ):
+            arguments["url"] = step.description
 
         # 批次七十（A17 残留旁路）：与主 Executor 同源的不可信影响护栏。
         # 本路径没有审批通道，受影响的 execute_python/execute_sql/MCP 写/
         # workspace 写删改/web fetch/send/webhook 直接结构化拒绝，绝不派发。
-        influence = untrusted.evaluate_influence(self.untrusted_tracker, step.tool_hint, arguments)
+        influence = untrusted.evaluate_influence(self.untrusted_tracker, canonical_name, arguments)
         if influence.required:
             message = (
-                f"工具 {step.tool_hint} 的调用受不可信内容影响"
+                f"工具 {canonical_name} 的调用受不可信内容影响"
                 f"（signal={influence.signal or 'unknown'}）；"
                 "该执行路径没有审批通道，已拒绝执行（approval_denied）"
             )
             untrusted.record_untrusted_influence(
-                tool_name=step.tool_hint,
+                tool_name=canonical_name,
                 decision="deny",
                 decision_info=influence,
             )
             tr = ToolResult.fail(code="approval_denied", message=message)
             return tr, ToolCallRecord(
-                tool_name=step.tool_hint,
+                tool_name=canonical_name,
                 args_summary=str({k: str(v)[:50] for k, v in arguments.items()})[:200],
                 success=False,
                 error_code="approval_denied",
@@ -498,7 +511,7 @@ class ExecutorAgent:
 
         start = time.perf_counter()
         result = await registry.execute_detailed(
-            step.tool_hint,
+            canonical_name,
             arguments,
             organization_id=self._organization_id,
             user_id=self._user_id,
@@ -506,7 +519,7 @@ class ExecutorAgent:
         elapsed = (time.perf_counter() - start) * 1000
         # 外部工具输出登记为不可信来源：后续高风险调用可做参数溯源。
         if result.success:
-            source = untrusted.source_for_tool(step.tool_hint)
+            source = untrusted.source_for_tool(canonical_name)
             if source:
                 try:
                     self.untrusted_tracker.register_untrusted(source, str(result))
@@ -516,7 +529,7 @@ class ExecutorAgent:
                     )
 
         record = ToolCallRecord(
-            tool_name=step.tool_hint,
+            tool_name=canonical_name,
             args_summary=str({k: str(v)[:50] for k, v in arguments.items()})[:200],
             success=result.success,
             error_code=result.error.code if result.error else None,

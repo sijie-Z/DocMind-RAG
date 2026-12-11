@@ -21,7 +21,7 @@ from app.agent.registry import (
     register_tool,
 )
 from app.agent.run_context import RunContext
-from app.agent.untrusted_content import UNTRUSTED_POLICY, wrap_untrusted
+from app.agent.untrusted_content import UNTRUSTED_POLICY, sanitize_label, wrap_untrusted
 from app.agent.usage import ctx_from_run_context, record_llm_call_error, record_llm_usage
 from app.core.config import ai as ai_config
 from app.core.config import settings
@@ -876,7 +876,7 @@ async def extract_insights(
             "role": "user",
             "content": (
                 f"分析以下文档，{instructions}\n\n"
-                f"文档：{filename}\n\n"
+                f"文档：{sanitize_label(filename, limit=120)}\n\n"
                 f"内容：{wrap_untrusted(text_sample, 'document', title=filename)}\n\n"
                 "返回 JSON 格式：\n"
                 '{"entities": {"people": [], "organizations": [], "locations": [], "dates": []}, '

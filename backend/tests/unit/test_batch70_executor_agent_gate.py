@@ -30,10 +30,11 @@ def local_registry(monkeypatch):
 
 
 def _register(registry, name, *, risk_level="", semantic=None, data="ok"):
-    state = {"handler_calls": 0}
+    state = {"handler_calls": 0, "args": None}
 
-    async def handler(**_kwargs):
+    async def handler(**kwargs):
         state["handler_calls"] += 1
+        state["args"] = kwargs
         return ToolResult.ok(data=data)
 
     registry.register(
@@ -148,6 +149,26 @@ async def test_orchestrator_supplied_context_docs_gate_risky_tool(local_registry
     assert result.error is not None and result.error.code == "approval_denied"
     assert record.error_code == "approval_denied"
     assert state["handler_calls"] == 0
+
+
+@pytest.mark.asyncio
+async def test_fetch_webpage_alias_is_canonicalized(local_registry):
+    """评审 F6：旧 fetch_webpage 必须按 web_search 规范名判定/执行。"""
+    state = _register(local_registry, "web_search", data="ok")
+    agent = _agent()
+    step = PlanStep(
+        id="s1",
+        description="https://example.com/article",
+        tool_hint="fetch_webpage",
+    )
+
+    result, record = await agent._call_tool(step)
+
+    assert result.success is True
+    assert record.tool_name == "web_search"
+    assert state["handler_calls"] == 1
+    assert state["args"]["action"] == "fetch"
+    assert state["args"]["url"] == "https://example.com/article"
 
 
 @pytest.mark.asyncio

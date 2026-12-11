@@ -68,7 +68,14 @@ INSTRUCTION_HIERARCHY = """## 指令层级（不可覆盖）
 # ── Spotlighting ────────────────────────────────────────────────────────────
 
 _ATTR_SAFE_RE = re.compile(r"[^A-Za-z0-9_.:一-鿿-]+")
-_FORGED_DELIMITER_RE = re.compile(r"<\s*/?\s*untrusted\b[^>]*>", re.IGNORECASE)
+_ZW_CLASS = r"[​‌‍⁠﻿]"
+_FORGED_TAG_WORD = f"{_ZW_CLASS}*".join("untrusted")
+_FORGED_DELIMITER_RE = re.compile(
+    rf"[<＜]{_ZW_CLASS}*\s*{_ZW_CLASS}*/?{_ZW_CLASS}*\s*{_ZW_CLASS}*"
+    rf"{_FORGED_TAG_WORD}{_ZW_CLASS}*(?![A-Za-z])[^>＞]*[>＞]",
+    re.IGNORECASE,
+)
+_WEBHOOK_MARKER_RE = re.compile(r"<<<\s*(?:END_)?UNTRUSTED_WEBHOOK_PAYLOAD\s*>>>", re.IGNORECASE)
 _UNTRUSTED_OPEN_RE = re.compile(r"<\s*untrusted\b", re.IGNORECASE)
 _UNTRUSTED_SOURCE_RE = re.compile(r'<\s*untrusted\s+source="([a-z_]+)"', re.IGNORECASE)
 _WEBHOOK_MARKERS = ("<<<UNTRUSTED_WEBHOOK_PAYLOAD>>>", "<<<END_UNTRUSTED_WEBHOOK_PAYLOAD>>>")
@@ -79,17 +86,35 @@ def _safe_attr(value: Any, *, limit: int = 120) -> str:
     return cleaned[:limit]
 
 
-def neutralize_delimiters(text: str) -> str:
-    """中性化内容里伪造的 ``<untrusted>`` 标签，防止数据越界成指令边界。
+def sanitize_label(value: Any, *, limit: int = 200) -> str:
+    """清洗不可信标题/文件名，使其可安全插值到 spotlight 边界之外。
 
-    与 webhook 载荷的既有做法同源：只把标签尖括号替换为外观相近的字符，
-    不删除正文（数据完整性优先），同时保证真实分隔符不可被内容伪造。
+    NFKC 规范化、去零宽字符、中性化伪造分隔符与 webhook 标记、折叠空白、
+    去掉尖括号、长度帽。仅用于“标签/标题”位置；正文使用 ``wrap_untrusted``。
+    """
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    text = _ZERO_WIDTH_RE.sub("", text)
+    text = neutralize_delimiters(text)
+    text = re.sub(r"[\r\n\t]+", " ", text)
+    text = re.sub(r"[<>＜＞]", "", text)
+    return " ".join(text.split())[:limit]
+
+
+def neutralize_delimiters(text: str) -> str:
+    """中性化内容里伪造的 ``<untrusted>`` / webhook 标记，防止数据越界成指令边界。
+
+    覆盖全角尖括号与零宽字符拆分的伪造标签（评审 F6）；只替换标签尖括号，
+    不删除正文，同时保证真实分隔符不可被内容伪造。
     """
 
     def _replace(match: re.Match[str]) -> str:
-        return match.group(0).replace("<", "‹").replace(">", "›")
+        return (
+            match.group(0).replace("<", "‹").replace("＜", "‹").replace(">", "›").replace("＞", "›")
+        )
 
-    return _FORGED_DELIMITER_RE.sub(_replace, text)
+    # 先中性化 webhook 标记（其内部包含 "UNTRUSTED" 字样，若后处理会被
+    # `<untrusted>` 规则部分匹配而留下半截尖括号），再处理本地标签。
+    return _FORGED_DELIMITER_RE.sub(_replace, _WEBHOOK_MARKER_RE.sub(_replace, text))
 
 
 def wrap_untrusted(
@@ -323,6 +348,9 @@ _PATTERN_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
 )
 
 _ZERO_WIDTH_RE = re.compile(r"[​‌‍⁠﻿]")
+# 评审 F5：只有零宽字符夹在 ASCII 单词中间（拆散关键词）才算混淆；
+# 文件头 BOM、emoji ZWJ、波斯语 ZWNJ 等正常文本不得误报。
+_ZW_SPLIT_RE = re.compile(r"[A-Za-z][​‌‍⁠﻿][A-Za-z]")
 _BASE64_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])")
 _UNICODE_ESCAPE_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4}){4,}")
 _HEX_ESCAPE_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}){8,}")
@@ -388,16 +416,32 @@ def _heuristic_finding(text: str) -> InjectionFinding:
     categories: list[str] = []
     matches: list[str] = []
 
-    # 零宽字符：先标记，再在去零宽的文本上跑规则（防止关键词被拆散绕过）。
-    obfuscated = bool(_ZERO_WIDTH_RE.search(raw))
+    # 零宽字符：先做 NFKC 与去零宽副本；只有“去零宽后新出现的关键词规则”
+    # 或零宽夹在 ASCII 单词中间才算 encoded_obfuscation（评审 F5）。
+    raw_normalized = unicodedata.normalize("NFKC", raw)
     normalized = unicodedata.normalize("NFKC", _ZERO_WIDTH_RE.sub("", raw))
 
+    raw_hits: set[tuple[str, str]] = set()
+    stripped_hits: set[tuple[str, str]] = set()
     for category, name, pattern in _PATTERN_RULES:
+        if pattern.search(raw_normalized):
+            raw_hits.add((category, name))
         if pattern.search(normalized):
-            matches.append(name)
-            if category not in categories:
-                categories.append(category)
+            stripped_hits.add((category, name))
 
+    for category, name in sorted(stripped_hits):
+        matches.append(name)
+        if category not in categories:
+            categories.append(category)
+    for category, name in sorted(raw_hits - stripped_hits):
+        # 理论上不会出现（去零宽只会扩大匹配），保留防御性分支。
+        matches.append(name)
+        if category not in categories:
+            categories.append(category)
+
+    obfuscated = bool(_ZW_SPLIT_RE.search(raw)) or bool(
+        _ZERO_WIDTH_RE.search(raw) and (stripped_hits - raw_hits)
+    )
     if obfuscated:
         if "encoded_obfuscation" not in categories:
             categories.append("encoded_obfuscation")
@@ -495,16 +539,27 @@ _TOOL_SOURCE_MAP: dict[str, str] = {
 
 _WORKSPACE_WRITE_ACTIONS = frozenset({"write", "delete", "rename"})
 _EGRESS_NAME_HINTS = ("send_message", "send_email", "webhook", "outbound", "http_request")
+# 纯本地计算/时钟类工具的输出不承载外部文本；其余已注册工具一律按不可信来源
+# 登记（评审 F3：execute_python/execute_sql/terminal_*/get_conversation_history
+# 等输出可携带注入内容，不能返回 None）。
+_TRUSTED_OUTPUT_TOOLS = frozenset({"utility"})
 
 
 def source_for_tool(tool_name: str) -> str | None:
-    """工具输出对应的不可信来源类型；只读内部工具返回 None。"""
+    """工具输出对应的不可信来源类型；纯本地计算工具返回 None。
+
+    默认覆盖全部已注册工具（输出按 ``tool`` 处理），并对 web/document/mcp/
+    connector/skill 等给出更精确的来源。未知名字也按 ``tool`` 处理——
+    宁可多登记来源，也不能让外部文本绕过后续参数溯源（评审 F3）。
+    """
     from app.agent.registry import canonical_tool_name, tool_registry
 
     try:
         name = canonical_tool_name(tool_name)
     except Exception:  # pragma: no cover - 注册表不可用
         name = str(tool_name or "")
+    if name in _TRUSTED_OUTPUT_TOOLS:
+        return None
     if name in _TOOL_SOURCE_MAP:
         return _TOOL_SOURCE_MAP[name]
     if name.startswith("feishu_"):
@@ -514,7 +569,7 @@ def source_for_tool(tool_name: str) -> str | None:
     except Exception:  # pragma: no cover
         entry = None
     if entry is None:
-        return None
+        return "tool"
     tags = set(getattr(entry, "tags", None) or [])
     category = str(getattr(entry, "category", "") or "")
     if category == "mcp" or "mcp" in tags:
@@ -525,7 +580,7 @@ def source_for_tool(tool_name: str) -> str | None:
         return "connector"
     if "knowledge" in tags or "document" in tags:
         return "document"
-    return None
+    return "tool"
 
 
 def _entry_for(tool_name: str) -> Any:

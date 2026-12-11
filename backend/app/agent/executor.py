@@ -393,6 +393,9 @@ class Executor:
         # 由 loop 在 run 起点注入用户请求与检索上下文；裸执行器自带空跟踪器，
         # 工具输出会自行登记——高风险工具的参数溯源因此始终有判定依据。
         self.untrusted_tracker = untrusted.UntrustedInfluenceTracker()
+        # 评审 F4：本回合已由预检看过的不可信影响调用指纹。dispatch 前若发现
+        # 新的影响（同回合较早工具输出登记晚于预检），必须补一次审批预检。
+        self._prechecked_influence_hashes: set[str] = set()
         # 审批附加指令（"改指令续跑"）：注入后续步骤提示词（人工指导段）。
         self.human_guidance: str = ""
         # @引用文档段（体验第四波）：由 execute() 每 run 写入（loop 透传 run
@@ -428,6 +431,7 @@ class Executor:
         self.approval_degraded = False
         # 每个请求一份新的不可信来源跟踪器（跨请求绝不泄漏“上轮读过恶意文档”）。
         self.untrusted_tracker = untrusted.UntrustedInfluenceTracker()
+        self._prechecked_influence_hashes = set()
         self.human_guidance = ""
         self.document_context = ""
         self.pending_control = ""
@@ -701,6 +705,8 @@ class Executor:
             influence_decision = self._influence_decision(tc.function.name, args)
             if influence_decision.required:
                 influence_by_id[id(tc)] = influence_decision
+                # 预检已看到的影响：dispatch 时不必重复弹窗（决定账本仍优先）。
+                self._prechecked_influence_hashes.add(approval.args_fingerprint(args))
         if self.approval_check is None:
             # 普通 always/risky 调用由 _gate_materialization 统一物化为
             # approval_unavailable；这里只保留 terminal 与不可信影响的 deny 特例。
@@ -2125,6 +2131,13 @@ class Executor:
                 previous_results=previous_results or "(无前置结果)",
             )
 
+        # 批次七十评审 F1：自定义系统提示（子代理等）同样不得移除指令层级与
+        # 不可信数据策略；默认模板已包含，避免重复追加。
+        if "不可信数据策略" not in system_prompt:
+            system_prompt += (
+                f"\n\n{untrusted.INSTRUCTION_HIERARCHY}\n\n{untrusted.UNTRUSTED_POLICY}"
+            )
+
         # 技能索引进执行器提示词（issue #200）：SKILL.md 此前从不进任何提示词，
         # 执行器里承诺的 load_skill_reference 工具也不存在——模型无从知道技能存在。
         # 受限工具上下文（tool_tags 非空，如子代理）不得注入：技能工具在其白名单外，
@@ -2792,6 +2805,18 @@ class Executor:
                 continue
 
             # ── HITL：审批决定物化（预检已保证没有未决调用能走到这里）──────
+            # 评审 F4（TOCTOU）：同回合较早的工具输出可能在本调用预检之后才登记
+            # 为不可信来源。若现在才判定受影响且预检从未见过该指纹，立即补一次
+            # 审批预检——有通道则暂停，无通道则物化 deny；绝不带着“已检查”的
+            # 假设直接派发。
+            late_influence = self._influence_decision(func.name, args)
+            if (
+                late_influence.required
+                and approval.args_fingerprint(args) not in self._prechecked_influence_hashes
+                and approval.find_decision(self.approval_decisions, func.name, args) is None
+            ):
+                async for late_gate_event in self._approval_precheck([(tc, args)], plan, step):
+                    yield late_gate_event
             # deny：人工拒绝 → 该调用以结构化失败 approval_denied 喂给反思链路
             # （粘滞：同 (tool, args) 在本 run 内不再执行、也不再打扰人类）；
             # unavailable：暂停无法持久化 → 需审批调用一律不执行（绝不静默放行）。
