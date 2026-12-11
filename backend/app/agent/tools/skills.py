@@ -21,6 +21,7 @@ from app.agent.registry import (
     register_tool,
     tool_registry,
 )
+from app.agent.untrusted_content import wrap_untrusted
 
 logger = logging.getLogger(__name__)
 
@@ -213,7 +214,7 @@ async def deep_research(
         # "No relevant ..." 是 search_knowledge_base 成功态的固有空结果哨兵
         # （非失败信号），空结果不设"知识库结果"节。
         if ok and "No relevant" not in kb_result:
-            parts.append("## 知识库结果\n" + kb_result[:1500])
+            parts.append("## 知识库结果\n" + wrap_untrusted(kb_result[:1500], "document"))
         elif not ok:
             logger.warning(
                 "deep_research: search_knowledge_base returned no usable output: %s",
@@ -447,7 +448,7 @@ async def knowledge_analysis(
         # "No relevant ..." 是 search_knowledge_base 成功态的固有空结果哨兵
         # （非失败信号），空结果不设"检索到的文档"节。
         if ok and "No relevant" not in docs_result:
-            parts.append("## 检索到的文档\n" + docs_result[:1000])
+            parts.append("## 检索到的文档\n" + wrap_untrusted(docs_result[:1000], "document"))
             # 从结果中尝试提取文档ID
             for line in docs_result.split("\n"):
                 if "ID:" in line:

@@ -7,6 +7,13 @@ compressed or dropped to make room for new interactions.
 
 import logging
 
+from app.agent.untrusted_content import (
+    INSTRUCTION_HIERARCHY,
+    UNTRUSTED_POLICY,
+    is_wrapped,
+    wrap_untrusted,
+)
+
 logger = logging.getLogger(__name__)
 
 # tiktoken-based token counting (cl100k_base is a good approximation for most LLMs)
@@ -194,6 +201,12 @@ def build_rag_messages(
     max_tokens: int = 8000,
 ) -> list[dict[str, str]]:
     """Convenience function: build a token-budget-aware message list for RAG chat."""
+    # 批次七十：检索上下文一律进入 spotlight 边界；调用方未包裹时在此兜底。
+    if context_docs and not is_wrapped(context_docs):
+        context_docs = wrap_untrusted(context_docs, "document")
+    # 自定义系统提示词也不得移除指令层级/数据策略（防注入的分层不是可选文案）。
+    if "不可信数据策略" not in system_prompt:
+        system_prompt += f"\n\n{INSTRUCTION_HIERARCHY}\n\n{UNTRUSTED_POLICY}"
     # 修复：context_docs 纳入 token 预算，超限时按比例截断（保留开头），
     # 防止关闭压缩或检索结果过大时输入超过模型上下文窗口。
     budget_for_context = max(

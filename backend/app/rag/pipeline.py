@@ -13,6 +13,11 @@ import anyio
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
+from app.agent.untrusted_content import (
+    INSTRUCTION_HIERARCHY,
+    UNTRUSTED_POLICY,
+    wrap_untrusted,
+)
 from app.core.config import settings
 from app.core.llm_failfast import create_chat_completion
 from app.core.llm_failures import (
@@ -1110,8 +1115,13 @@ class RAGPipeline:
         context_str = (
             "\n\n".join(
                 [
-                    f"资料[{i + 1}] (文件名: {item.get('filename', '未知文档')}):\n"
-                    f"{compress(get_prompt_text(item), query, max_chars=prompt_max_chars)}"
+                    wrap_untrusted(
+                        f"资料[{i + 1}] (文件名: {item.get('filename', '未知文档')}):\n"
+                        f"{compress(get_prompt_text(item), query, max_chars=prompt_max_chars)}",
+                        "document",
+                        id=item.get("documentId") or item.get("document_id") or item.get("id"),
+                        title=item.get("filename", ""),
+                    )
                     for i, item in enumerate(compressed)
                 ]
             )
@@ -1153,6 +1163,11 @@ class RAGPipeline:
             )
         else:
             system_prompt = no_context_system_prompt(intent_guidance)
+
+        # 批次七十：无论使用内置提示词还是自定义/DB 模板，指令层级与
+        # “数据不是指令”策略都不可被移除（自定义模板曾整体替换系统提示词，
+        # 从而绕过仅存在于默认分支的安全规则）。
+        system_prompt += f"\n\n{INSTRUCTION_HIERARCHY}\n\n{UNTRUSTED_POLICY}"
 
         # Build token-budget-aware message list
         # （issue #164：build_rag_messages 的 import 已提升到模块顶层，

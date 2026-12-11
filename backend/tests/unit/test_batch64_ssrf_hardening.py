@@ -420,7 +420,9 @@ async def test_agent_fetch_public_page_still_works(allow_rate_limit):
         "https://example.com/article", 1, fetcher=_fetcher(handler)
     )
     assert isinstance(result, str)
-    assert result.startswith("Content from https://example.com/article")
+    # 批次七十：抓取正文带 spotlight 边界（内容语义不变）。
+    assert result.startswith('<untrusted source="web"')
+    assert "Content from https://example.com/article" in result
     assert "Hello public page" in result
 
 

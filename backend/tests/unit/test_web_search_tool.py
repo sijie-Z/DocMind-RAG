@@ -127,7 +127,9 @@ async def test_web_search_success_maps_fields_and_clamps_max_results(monkeypatch
     )
 
     data = result.data
-    assert data.startswith("Web search results for: Python 3.12 release")
+    # 批次七十：网页结果是不可信数据，输出带 spotlight 边界；内容语义不变。
+    assert data.startswith('<untrusted source="web"')
+    assert "Web search results for: Python 3.12 release" in data
     # 每条结果 = [i] 标题行 + snippet 行 + url 行；逐条对位，不造假字段
     for i, r in enumerate(_SAMPLE[:2], 1):
         assert f"[{i}] {r['title']}" in data, f"第 {i} 条标题未对位"

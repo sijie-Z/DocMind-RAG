@@ -33,6 +33,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
+from app.agent import untrusted_content as untrusted
 from app.agent.config import AgentConfig
 from app.agent.events import AgentEvent
 from app.agent.registry import canonical_tool_name, tool_registry
@@ -48,7 +49,8 @@ from app.core.prometheus import AGENT_PLANNING_LATENCY, AGENT_PLANNING_TOTAL
 
 logger = logging.getLogger(__name__)
 
-PLANNING_SYSTEM_PROMPT = """你是一个任务规划专家。你的职责是将用户的复杂请求拆解为可执行的步骤。
+PLANNING_SYSTEM_PROMPT = (
+    """你是一个任务规划专家。你的职责是将用户的复杂请求拆解为可执行的步骤。
 
 ## 可用工具
 {tools_description}
@@ -97,6 +99,10 @@ PLANNING_SYSTEM_PROMPT = """你是一个任务规划专家。你的职责是将�
 }}
 ```
 """
+    + untrusted.INSTRUCTION_HIERARCHY
+    + "\n\n"
+    + untrusted.UNTRUSTED_POLICY
+)
 
 
 @dataclass

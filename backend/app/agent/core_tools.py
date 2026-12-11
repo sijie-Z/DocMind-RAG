@@ -21,6 +21,7 @@ from app.agent.registry import (
     register_tool,
 )
 from app.agent.run_context import RunContext
+from app.agent.untrusted_content import UNTRUSTED_POLICY, wrap_untrusted
 from app.agent.usage import ctx_from_run_context, record_llm_call_error, record_llm_usage
 from app.core.config import ai as ai_config
 from app.core.config import settings
@@ -569,10 +570,14 @@ async def _summarize_document_impl(
         return f"Document: {filename}\nContent preview: {full_text[:1000]}..."
 
     llm_messages = [
-        {"role": "system", "content": "你是文档摘要专家。请用中文生成结构化摘要。"},
+        {
+            "role": "system",
+            "content": "你是文档摘要专家。请用中文生成结构化摘要。\n\n" + UNTRUSTED_POLICY,
+        },
         {
             "role": "user",
-            "content": f"请为以下文档生成摘要，包含：1)主题 2)关键要点(3-5条) 3)结论\n\n文档：{full_text[:6000]}",
+            "content": "请为以下文档生成摘要，包含：1)主题 2)关键要点(3-5条) 3)结论\n\n文档："
+            + wrap_untrusted(full_text[:6000], "document", title=filename),
         },
     ]
     llm_started = time.perf_counter()
@@ -863,6 +868,7 @@ async def extract_insights(
         system_prompt = (
             "你是文档分析专家。分析文档内容，提取结构化信息。只返回 JSON，不要包含任何解释。"
         )
+    system_prompt += "\n\n" + UNTRUSTED_POLICY
 
     llm_messages = [
         {"role": "system", "content": system_prompt},
@@ -871,7 +877,7 @@ async def extract_insights(
             "content": (
                 f"分析以下文档，{instructions}\n\n"
                 f"文档：{filename}\n\n"
-                f"内容：{text_sample}\n\n"
+                f"内容：{wrap_untrusted(text_sample, 'document', title=filename)}\n\n"
                 "返回 JSON 格式：\n"
                 '{"entities": {"people": [], "organizations": [], "locations": [], "dates": []}, '
                 '"metrics": [{"name": "...", "value": "..."}], '
@@ -1134,13 +1140,16 @@ async def cross_document_analysis(
     llm_messages = [
         {
             "role": "system",
-            "content": "你是跨文档分析专家。分析多个文档之间的关系和模式。只返回 JSON。",
+            "content": (
+                "你是跨文档分析专家。分析多个文档之间的关系和模式。只返回 JSON。\n\n"
+                + UNTRUSTED_POLICY
+            ),
         },
         {
             "role": "user",
             "content": (
                 f"{analysis_prompts.get(analysis_type, analysis_prompts['comprehensive'])}\n\n"
-                f"文档列表：\n{doc_list_text[:10000]}\n\n"
+                f"文档列表：\n{wrap_untrusted(doc_list_text[:10000], 'document')}\n\n"
                 "返回 JSON 格式：\n"
                 '{"summary": "整体分析总结", '
                 '"common_themes": [{"theme": "...", "evidence": ["...", "..."], "documents": [0, 1]}], '
