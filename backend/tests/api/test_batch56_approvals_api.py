@@ -507,9 +507,9 @@ async def test_admin_scope_filters_and_pagination(api):
     ).json()["data"]
     assert [i["approval_id"] for i in recent["approvals"]] == ["taskB:cccccccccccccccc"]
 
-    # 分页上限收敛到 50，非法状态 422，倒置时间 400
+    # 分页上限收敛到 200（批次六十七：默认 50 / 上限 200），非法状态 422，倒置时间 400
     huge = await _get(api, f"{BASE_URL}/1/approvals", status="all", page_size=999)
-    assert huge.status_code == 200 and huge.json()["data"]["page_size"] == 50
+    assert huge.status_code == 200 and huge.json()["data"]["page_size"] == 200
     bad = await _get(api, f"{BASE_URL}/1/approvals", status="nope")
     assert bad.status_code == 422
     inverted = await _get(
