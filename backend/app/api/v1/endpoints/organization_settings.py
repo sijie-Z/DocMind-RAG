@@ -28,6 +28,7 @@ from app.core.security import (
     is_org_admin,
     is_platform_admin,
     require_org_admin,
+    require_scope,
 )
 from app.exceptions import (
     AuthorizationError,
@@ -418,6 +419,7 @@ async def get_organization_sso(
     "/{organization_id}/sso",
     response_model=SsoConfigResponse,
     summary="创建/更新组织 SSO 配置（管理员，审计）",
+    dependencies=[Depends(require_scope("credentials:manage"))],
 )
 async def update_organization_sso(
     organization_id: int,
@@ -478,6 +480,7 @@ async def update_organization_sso(
     "/{organization_id}/sso",
     response_model=dict,
     summary="删除组织 SSO 配置（管理员，审计）",
+    dependencies=[Depends(require_scope("credentials:manage"))],
 )
 async def delete_organization_sso(
     organization_id: int,
@@ -511,6 +514,7 @@ async def delete_organization_sso(
     "/{organization_id}/sso/domains",
     response_model=SsoConfigResponse,
     summary="新增 JIT 允许域名（管理员，审计）",
+    dependencies=[Depends(require_scope("credentials:manage"))],
 )
 async def add_organization_sso_domain(
     organization_id: int,
@@ -549,6 +553,7 @@ async def add_organization_sso_domain(
     "/{organization_id}/sso/domains/{domain}",
     response_model=SsoConfigResponse,
     summary="删除 JIT 允许域名（管理员，审计）",
+    dependencies=[Depends(require_scope("credentials:manage"))],
 )
 async def remove_organization_sso_domain(
     organization_id: int,
@@ -651,7 +656,12 @@ def _scim_token_item(token) -> ScimTokenItem:
     )
 
 
-scim_tokens_router = APIRouter(dependencies=[Depends(_require_scim_enabled_dep)])
+scim_tokens_router = APIRouter(
+    dependencies=[
+        Depends(_require_scim_enabled_dep),
+        Depends(require_scope("credentials:manage")),
+    ]
+)
 
 
 @scim_tokens_router.get(
@@ -787,6 +797,7 @@ async def get_scim_settings(
     "/settings",
     response_model=ScimSettingsResponse,
     summary="更新组织 SCIM 组→角色映射（管理员，审计）",
+    dependencies=[Depends(require_scope("credentials:manage"))],
 )
 async def update_scim_settings(
     organization_id: int,

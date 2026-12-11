@@ -29,14 +29,15 @@ PREFIX_LENGTH = 8  # 前 8 位明文（"dm_" + 5 位随机），用于按前缀�
 # 默认 scope 集合（issue §5.1）：聊天读写、知识检索、JSON-RPC。
 # 具体默认值可由 ``API_KEY_DEFAULT_SCOPES`` 配置覆盖（见 base.py）。
 DEFAULT_SCOPES: tuple[str, ...] = ("chat:read", "chat:write", "knowledge:read", "rpc")
-VALID_SCOPES: frozenset[str] = frozenset(DEFAULT_SCOPES)
+# 批次六十四 / H-01：凭证铸造与认证配置管理端点的专用 scope。刻意**不在**
+# 默认签发集合里；只有显式请求（JWT 会话创建 key）才可签发。
+CREDENTIALS_MANAGE_SCOPE = "credentials:manage"
+VALID_SCOPES: frozenset[str] = frozenset(DEFAULT_SCOPES) | {CREDENTIALS_MANAGE_SCOPE}
 
 
 def valid_scopes() -> frozenset[str]:
     """当前允许的 scope：常量 ∪ 配置的默认 scope（配置可扩展）。"""
-    return frozenset(DEFAULT_SCOPES) | frozenset(
-        getattr(settings, "API_KEY_DEFAULT_SCOPES", None) or ()
-    )
+    return VALID_SCOPES | frozenset(getattr(settings, "API_KEY_DEFAULT_SCOPES", None) or ())
 
 
 # 固定 dummy 哈希：前缀不存在时也执行一次 bcrypt，消除时序侧信道。

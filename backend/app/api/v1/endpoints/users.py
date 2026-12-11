@@ -27,6 +27,7 @@ from app.core.security import (
     is_org_admin,
     permission_required,
     require_organization,
+    require_scope,
 )
 from app.core.time_utils import utcnow
 from app.exceptions import (
@@ -146,7 +147,12 @@ async def _log_user_activity(
     "/",
     response_model=dict,
     summary="创建用户",
-    dependencies=[Depends(permission_required([PermissionType.MANAGE_USER_ROLES]))],
+    # 批次六十四 / H-01：凭证铸造端点。JWT 或 credentials:manage key 方可调用；
+    # 默认签发集合不含该 scope，泄露的 chat/knowledge key 无法借此铸造管理员。
+    dependencies=[
+        Depends(permission_required([PermissionType.MANAGE_USER_ROLES])),
+        Depends(require_scope("credentials:manage")),
+    ],
 )
 async def create_user_admin(
     body: UserCreateAdmin,
@@ -209,7 +215,10 @@ async def create_user_admin(
     "/{user_id:int}",
     response_model=dict,
     summary="更新用户",
-    dependencies=[Depends(permission_required([PermissionType.MANAGE_USER_ROLES]))],
+    dependencies=[
+        Depends(permission_required([PermissionType.MANAGE_USER_ROLES])),
+        Depends(require_scope("credentials:manage")),
+    ],
 )
 async def update_user_admin(
     user_id: int,
@@ -318,7 +327,10 @@ async def update_user_admin(
     "/{user_id:int}/password",
     response_model=dict,
     summary="重置用户密码",
-    dependencies=[Depends(permission_required([PermissionType.MANAGE_USER_ROLES]))],
+    dependencies=[
+        Depends(permission_required([PermissionType.MANAGE_USER_ROLES])),
+        Depends(require_scope("credentials:manage")),
+    ],
 )
 async def reset_user_password_admin(
     user_id: int,
@@ -1218,7 +1230,12 @@ async def get_user(
     }
 
 
-@router.put("/{user_id}/role", response_model=dict, summary="修改用户角色")
+@router.put(
+    "/{user_id}/role",
+    response_model=dict,
+    summary="修改用户角色",
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
 async def update_user_role(
     user_id: int,
     role: str,
@@ -1278,7 +1295,12 @@ async def update_user_role(
         raise AppError(f"修改用户角色失败: {str(e)}")
 
 
-@router.delete("/{user_id}", response_model=dict, summary="删除用户")
+@router.delete(
+    "/{user_id}",
+    response_model=dict,
+    summary="删除用户",
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
 async def delete_user(
     user_id: int,
     current_user: User = Depends(get_current_user),
@@ -1487,6 +1509,7 @@ async def update_password(
     response_model=dict,
     summary="生成新的 API Key（已弃用）",
     deprecated=True,
+    dependencies=[Depends(require_scope("credentials:manage"))],
 )
 async def generate_api_key(
     request: Request,
@@ -1534,6 +1557,7 @@ async def generate_api_key(
     response_model=dict,
     summary="撤销 API Key（已弃用）",
     deprecated=True,
+    dependencies=[Depends(require_scope("credentials:manage"))],
 )
 async def revoke_api_key(
     request: Request,
