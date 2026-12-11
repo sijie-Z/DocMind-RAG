@@ -32,6 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from minio.error import S3Error
 
 from app.api.v1.router import build_router
+from app.core.api_key_policy import enforce_api_key_route_scope
 from app.core.config import settings
 from app.core.config.loader import (
     get_active_bundles,
@@ -1615,6 +1616,9 @@ def build_app(
         contact={"name": "DocMind Team", "url": "https://github.com/docmind"},
         license_info={"name": "MIT"},
         openapi_url="/api/v1/openapi.json",
+        # 批次六十四 / H-01：API Key 路由级默认拒绝。dm_ key 只能进入显式
+        # 声明了 require_scope / require_jwt_user 的端点；JWT 与匿名请求不变。
+        dependencies=[Depends(enforce_api_key_route_scope)],
     )
 
     # ---------------------------------------------------------------------------

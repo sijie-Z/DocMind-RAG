@@ -61,6 +61,15 @@ class WorkspaceFile(Base):
         Index("ix_workspace_files_org_session", "organization_id", "session_id"),
         Index("ix_workspace_files_session_status", "session_id", "status"),
         Index("ix_workspace_files_status_expires", "status", "expires_at"),
+        # 批次六十七：列表按 (org, session, status) 过滤并按 path 排序；
+        # 该复合索引让过滤 + ORDER BY path 都走索引序，避免 filesort。
+        Index(
+            "ix_workspace_files_org_session_status_path",
+            "organization_id",
+            "session_id",
+            "status",
+            "path",
+        ),
         # GC 锁行重数按对象 key 等值查询；MySQL 前缀索引（1024*4 超限）。
         Index(
             "ix_workspace_files_object_name",

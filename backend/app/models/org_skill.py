@@ -52,7 +52,13 @@ class OrgSkill(Base):
     """组织级技能头（只归档，不物理删除）。"""
 
     __tablename__ = "org_skill"
-    __table_args__ = (UniqueConstraint("organization_id", "name", name="uq_org_skill_org_name"),)
+    __table_args__ = (
+        UniqueConstraint("organization_id", "name", name="uq_org_skill_org_name"),
+        # 批次六十七：组织技能列表按 (org, status) 过滤、按
+        # COALESCE(updated_at, created_at) 排序；该索引收敛 org+status 并让
+        # updated_at 排序走索引序（无更新时间的行由 SQL 排序兜底）。
+        Index("ix_org_skill_org_status_updated", "organization_id", "status", "updated_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     organization_id: Mapped[int] = mapped_column(

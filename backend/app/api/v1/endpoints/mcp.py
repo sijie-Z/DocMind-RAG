@@ -53,6 +53,7 @@ from app.core.security import (
     is_org_admin,
     is_platform_admin,
     require_org_admin,
+    require_scope,
 )
 from app.exceptions import (
     AuthorizationError,
@@ -387,7 +388,7 @@ def _server_item(
 # ── 读：列表 / 详情 ──────────────────────────────────────────────────
 
 
-@router.get("/servers")
+@router.get("/servers", dependencies=[Depends(require_scope("chat:read"))])
 async def list_mcp_servers(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -466,7 +467,7 @@ async def list_mcp_servers(
     }
 
 
-@router.get("/servers/{server_id}")
+@router.get("/servers/{server_id}", dependencies=[Depends(require_scope("chat:read"))])
 async def get_mcp_server(
     server_id: int,
     db: AsyncSession = Depends(get_db),
@@ -607,7 +608,11 @@ def _validate_payload_inner(
     return updates
 
 
-@router.post("/servers", status_code=201)
+@router.post(
+    "/servers",
+    status_code=201,
+    dependencies=[Depends(require_scope("chat:write"))],
+)
 async def create_mcp_server(
     payload: MCPServerCreate,
     db: AsyncSession = Depends(get_db),
@@ -695,7 +700,7 @@ async def create_mcp_server(
     }
 
 
-@router.patch("/servers/{server_id}")
+@router.patch("/servers/{server_id}", dependencies=[Depends(require_scope("chat:write"))])
 async def update_mcp_server(
     server_id: int,
     payload: MCPServerUpdate,
@@ -769,7 +774,7 @@ async def update_mcp_server(
     }
 
 
-@router.delete("/servers/{server_id}")
+@router.delete("/servers/{server_id}", dependencies=[Depends(require_scope("chat:write"))])
 async def delete_mcp_server(
     server_id: int,
     db: AsyncSession = Depends(get_db),
@@ -787,7 +792,10 @@ async def delete_mcp_server(
 # ── 生命周期：test / reload ──────────────────────────────────────────
 
 
-@router.post("/servers/{server_id}/test")
+@router.post(
+    "/servers/{server_id}/test",
+    dependencies=[Depends(require_scope("chat:write"))],
+)
 async def test_mcp_server(
     server_id: int,
     db: AsyncSession = Depends(get_db),
@@ -807,7 +815,10 @@ async def test_mcp_server(
     return {"success": True, "data": result}
 
 
-@router.post("/servers/{server_id}/reload")
+@router.post(
+    "/servers/{server_id}/reload",
+    dependencies=[Depends(require_scope("chat:write"))],
+)
 async def reload_mcp_server(
     server_id: int,
     db: AsyncSession = Depends(get_db),
@@ -833,7 +844,10 @@ async def reload_mcp_server(
 # ── 组织收窄：enablement ─────────────────────────────────────────────
 
 
-@router.put("/servers/{server_id}/enablement")
+@router.put(
+    "/servers/{server_id}/enablement",
+    dependencies=[Depends(require_scope("chat:write"))],
+)
 async def update_mcp_enablement(
     server_id: int,
     payload: EnablementUpdate,
@@ -932,7 +946,10 @@ async def update_mcp_enablement(
 # ── 审计查询 ─────────────────────────────────────────────────────────
 
 
-@router.get("/servers/{server_id}/audit")
+@router.get(
+    "/servers/{server_id}/audit",
+    dependencies=[Depends(require_scope("chat:read"))],
+)
 async def list_mcp_audit(
     server_id: int,
     limit: int = Query(default=mcp_store.DEFAULT_AUDIT_LIMIT, ge=1, le=mcp_store.MAX_AUDIT_LIMIT),

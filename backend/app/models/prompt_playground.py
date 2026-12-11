@@ -73,6 +73,28 @@ class PromptExperiment(Base):
     __table_args__ = (
         Index("ix_prompt_experiments_org_created", "organization_id", "created_at"),
         Index("ix_prompt_experiments_org_status", "organization_id", "status"),
+        # 批次六十七：列表/计数按 (org, created_at DESC, id DESC) 稳定分页，
+        # 状态过滤按 (org, status, created_at, id)，创建人过滤按
+        # (org, created_by, created_at)。尾列 id 是分页 tiebreak。
+        Index(
+            "ix_prompt_experiments_org_created_id",
+            "organization_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_prompt_experiments_org_status_created_id",
+            "organization_id",
+            "status",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_prompt_experiments_org_creator_created",
+            "organization_id",
+            "created_by",
+            "created_at",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -202,6 +224,14 @@ class PromptVariantRun(Base):
         UniqueConstraint("variant_id", "case_id", name="uq_prompt_variant_runs_variant_case"),
         Index("ix_prompt_variant_runs_variant_status", "variant_id", "status"),
         Index("ix_prompt_variant_runs_org_created", "organization_id", "created_at"),
+        # 批次六十七：详情/对比按变体取全部用例结果并按快照内顺序展示；
+        # (variant_id, case_index, case_id) 让该查询走覆盖顺序而非 org 索引。
+        Index(
+            "ix_prompt_variant_runs_variant_case_order",
+            "variant_id",
+            "case_index",
+            "case_id",
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)

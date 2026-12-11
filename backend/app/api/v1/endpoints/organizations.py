@@ -1480,10 +1480,11 @@ ApprovalStatusQuery = Literal[
     description=(
         "批次五十六：跨会话/跨 Run 的 HITL 审批列表。默认 pending；支持 "
         "pending/approved/rejected/decided/expired/cancelled/all 过滤、分页"
-        "（默认 20、上限 50）、task/session/tool/requester/时间过滤，按审批"
-        "创建时间倒序。返回脱敏/截断的参数摘要（绝不含完整参数/密钥/query/"
-        "回答/prompt）。组织管理员 + VIEW_ORGANIZATION 可见全组织；普通成员"
-        "只看自己的审批；跨组织/不存在统一 404。"
+        "（默认 50、上限 200；页码 offset 有界，深层翻页用 next_cursor）、"
+        "task/session/tool/requester/时间过滤，按审批创建时间倒序。返回脱敏/"
+        "截断的参数摘要（绝不含完整参数/密钥/query/回答/prompt）。组织管理员 "
+        "+ VIEW_ORGANIZATION 可见全组织；普通成员只看自己的审批；跨组织/不存在"
+        "统一 404。"
     ),
     dependencies=[
         Depends(_ensure_org_visible_or_404),
@@ -1497,7 +1498,12 @@ async def list_organization_approvals(
     page_size: int = Query(
         APPROVAL_DEFAULT_PAGE_SIZE,
         ge=1,
-        description="每页条数（默认 20，上限 50，超出收敛）",
+        description="每页条数（默认 50，上限 200，超出收敛）",
+    ),
+    cursor: str | None = Query(
+        None,
+        max_length=512,
+        description="键集游标（上一页 next_cursor）；提供后忽略 page 偏移",
     ),
     task_id: str | None = Query(None, max_length=64, description="task_id 精确过滤"),
     session_id: str | None = Query(None, max_length=36, description="会话 ID 精确过滤"),
@@ -1514,20 +1520,24 @@ async def list_organization_approvals(
         raise ValidationError("时间范围无效：created_after 不能晚于 created_before")
     org_wide = await is_org_approval_supervisor(db, current_user, org_id)
     scope = resolve_scope(current_user, org_id, org_wide=org_wide)
-    data = await list_approvals(
-        db,
-        scope,
-        actor_id=current_user.id,
-        status_filter=status,
-        page=page,
-        page_size=min(page_size, APPROVAL_MAX_PAGE_SIZE),
-        tool_name=tool_name,
-        requester_id=requester_id,
-        task_id=task_id,
-        session_id=session_id,
-        created_after=after,
-        created_before=before,
-    )
+    try:
+        data = await list_approvals(
+            db,
+            scope,
+            actor_id=current_user.id,
+            status_filter=status,
+            page=page,
+            page_size=min(page_size, APPROVAL_MAX_PAGE_SIZE),
+            tool_name=tool_name,
+            requester_id=requester_id,
+            task_id=task_id,
+            session_id=session_id,
+            created_after=after,
+            created_before=before,
+            cursor=cursor,
+        )
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
     return {"success": True, "data": data}
 
 

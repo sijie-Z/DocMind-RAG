@@ -4,7 +4,6 @@ Rate limited to 10 requests/minute per user via Redis counter.
 """
 
 import asyncio
-import ipaddress
 import logging
 from typing import Any
 
@@ -13,46 +12,23 @@ from app.agent.registry import ToolResult, register_tool
 logger = logging.getLogger(__name__)
 
 RATE_LIMIT_RPM = 10  # max web requests per minute per user
-
-_PRIVATE_NETWORKS = (
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("169.254.0.0/16"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
+#: 网页抓取响应硬上限（流式读取，超限立即中止）。
+WEB_FETCH_MAX_BYTES = 2 * 1024 * 1024
+WEB_FETCH_TIMEOUT_SECONDS = 10.0
+WEB_FETCH_TOTAL_TIMEOUT_SECONDS = 15.0
+_USER_AGENT = "Mozilla/5.0 (compatible; DocMind/1.0; +https://docmind.ai)"
+#: 这些抓取错误的输入/策略问题重试也不会变，归类为调用方可见的校验失败。
+_DETERMINISTIC_FETCH_CODES = frozenset(
+    {
+        "invalid_url",
+        "invalid_scheme",
+        "invalid_port",
+        "invalid_method",
+        "blocked_host",
+        "redirect_blocked",
+        "content_type",
+    }
 )
-
-
-def _validate_public_url(url: str) -> str:
-    """Block SSRF targets: private, loopback, link-local, and cloud metadata ranges."""
-    import socket
-    from urllib.parse import urlparse
-
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise ValueError("URL 必须使用 http:// 或 https://")
-    if not parsed.hostname:
-        raise ValueError("URL 缺少主机名")
-
-    try:
-        infos = socket.getaddrinfo(parsed.hostname, None)
-    except socket.gaierror as e:
-        raise ValueError(f"无法解析主机名: {parsed.hostname}") from e
-
-    for _, _, _, _, sockaddr in infos:
-        ip = ipaddress.ip_address(sockaddr[0])
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or any(ip in net for net in _PRIVATE_NETWORKS)
-        ):
-            raise ValueError(f"不允许访问内网地址: {ip}")
-    return url
 
 
 async def _check_rate_limit(user_id: int, limit: int = RATE_LIMIT_RPM) -> bool:
@@ -186,64 +162,70 @@ async def web_search(
         )
 
 
-async def _fetch_webpage_impl(url: str, user_id: int = 0) -> str | ToolResult:
-    """网页正文抓取（原 fetch_webpage 实现，issue #509 原样迁入）。"""
+async def _fetch_webpage_impl(
+    url: str, user_id: int = 0, *, fetcher: Any | None = None
+) -> str | ToolResult:
+    """网页正文抓取（原 fetch_webpage 实现，issue #509 原样迁入）。
+
+    批次六十四 / H-03：换成 ``ConnectorFetcher.fetch_bytes`` 的同一条加固链路——
+    仅 HTTPS、DNS 一次解析 + 连接固定到已校验 IP、拒绝重定向、流式 2 MB 上限
+    （超限立即中止，不在检查前整包入内存）、``trust_env=False``。
+    """
     if not await _check_rate_limit(user_id):
         return ToolResult.fail(code="rate_limited", message="Rate limit exceeded.")
 
     try:
-        from urllib.parse import urljoin
+        from app.services.connector_fetch import (
+            ALLOWED_CONTENT_TYPES,
+            ConnectorFetcher,
+            ConnectorFetchError,
+        )
 
-        import httpx
-
-        current_url = _validate_public_url(url)
-
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
-            response = None
-            for _ in range(5):
-                current_url = _validate_public_url(current_url)
-                response = await client.get(
-                    current_url,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (compatible; DocMind/1.0; +https://docmind.ai)",
-                    },
-                )
-                if response.status_code in (301, 302, 303, 307, 308):
-                    location = response.headers.get("location", "")
-                    if not location:
-                        break
-                    current_url = urljoin(str(response.url), location)
-                    continue
-                break
-
-            if response is None:
+        fetcher = fetcher or ConnectorFetcher(
+            timeout_seconds=WEB_FETCH_TIMEOUT_SECONDS,
+            total_timeout_seconds=WEB_FETCH_TOTAL_TIMEOUT_SECONDS,
+            max_bytes=WEB_FETCH_MAX_BYTES,
+            max_redirects=0,
+            require_https=True,
+            user_agent=_USER_AGENT,
+        )
+        try:
+            result = await fetcher.fetch_bytes(
+                url,
+                method="GET",
+                headers={"Accept": "text/html,application/xhtml+xml,text/plain;q=0.9"},
+                max_bytes=WEB_FETCH_MAX_BYTES,
+                allowed_content_types=ALLOWED_CONTENT_TYPES,
+                require_https=True,
+            )
+        except ConnectorFetchError as exc:
+            if exc.code in _DETERMINISTIC_FETCH_CODES:
                 return ToolResult.fail(
-                    code="unknown", message=f"Failed to fetch {url}: no response"
+                    code="validation_error",
+                    message=f"Failed to fetch {url}: {exc.message}",
                 )
-            if response.status_code != 200:
-                return ToolResult.fail(
-                    code="api_error", message=f"Failed to fetch {url}: HTTP {response.status_code}"
-                )
+            return ToolResult.fail(code="unknown", message=f"Failed to fetch {url}: {exc.message}")
 
-            # 安全加固：限制响应体大小（2MB），防止恶意服务器返回超大响应拖垮内存
-            raw = response.content
-            if len(raw) > 2 * 1024 * 1024:
-                return ToolResult.fail(
-                    code="unknown", message=f"Failed to fetch {url}: response too large (>2MB)"
-                )
-            html = raw.decode("utf-8", errors="replace")
+        if result.status_code != 200:
+            return ToolResult.fail(
+                code="api_error",
+                message=f"Failed to fetch {url}: HTTP {result.status_code}",
+            )
 
-            # Try readability extraction (CPU-bound parsing — keep it off the loop)
-            text = await asyncio.to_thread(_extract_text, html)
-            if not text:
-                return ToolResult.fail(
-                    code="empty_response", message=f"Could not extract text content from {url}"
-                )
+        html = result.body.decode("utf-8", errors="replace")
 
-            if len(text) > 5000:
-                text = text[:5000] + "\n...[truncated]"
+        # Try readability extraction (CPU-bound parsing — keep it off the loop)
+        text = await asyncio.to_thread(_extract_text, html)
+        if not text:
+            return ToolResult.fail(
+                code="empty_response",
+                message=f"Could not extract text content from {url}",
+            )
 
-            return f"Content from {current_url}:\n\n{text}"
+        if len(text) > 5000:
+            text = text[:5000] + "\n...[truncated]"
+
+        return f"Content from {result.final_url}:\n\n{text}"
     except ImportError:
         return ToolResult.fail(
             code="invalid_configuration",

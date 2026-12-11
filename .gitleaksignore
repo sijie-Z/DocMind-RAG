@@ -69,7 +69,8 @@ f61e164beb114705ae2aeb96726c83fc6bac5980:backend/tests/unit/test_user_llm_settin
 # 批次六十二·CI-only fake IM_ENCRYPTION_KEY before it was replaced with a
 # deterministic 32-zero-byte Fernet test key (not a credential; see ci-fast.yml)
 e7e4e3bb5259431c0f4c9675059305ec07d0d310:.github/workflows/ci-fast.yml:generic-api-key:699
-
 # 批次六十五·提示词审计测试哨兵 SECRET-PROMPT-BODY-65（非真实凭据；
-# 该提交之后的版本已改为低熵 test-secret-not-real，仅历史指纹留存）
+# batch65 后续提交已改为低熵 test-secret-not-real，仅历史提交指纹留存）。
+# CI checkout 会抓取全部远端分支，全历史扫描因此在 batch64a/batch67 PR 中也会命中
+# 该历史提交；登记精确 commit:path:rule:line 指纹，不重写历史。
 2de08ec0a9c9e3eb6d14d4f09433a9bd97ec7fc7:backend/tests/api/test_prompt_versioning.py:generic-api-key:251

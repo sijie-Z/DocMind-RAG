@@ -54,6 +54,15 @@ def _key_auth(raw_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {raw_key}"}
 
 
+def _assert_api_key_denied(response: httpx.Response, *, scope_hint: str | None = None) -> None:
+    """批次六十四：API key 默认拒绝 / 凭证 scope 门禁的统一断言。"""
+    assert response.status_code == 403, response.text
+    body = response.json()
+    assert body["error_code"] == "AUTHORIZATION_ERROR", response.text
+    if scope_hint is not None:
+        assert scope_hint in (body.get("message") or ""), response.text
+
+
 def _knowledge_ids(response: httpx.Response) -> set[str]:
     assert response.status_code == 200, response.text
     payload = response.json()["data"]
@@ -388,7 +397,12 @@ async def test_orgadmin_positive_controls_and_superuser_reset_are_preserved(monk
 
 
 @pytest.mark.asyncio
-async def test_orgadmin_key_password_reset_uses_key_org_not_raw_primary(monkeypatch):
+async def test_orgadmin_password_reset_rejects_key_and_jwt_preserves_org_boundary(monkeypatch):
+    """批次六十四新语义：密码重置是凭证铸造端点。
+
+    - 默认 ``knowledge:*`` API key（无 ``credentials:manage``）一律 403；
+    - JWT 仍可执行，且沿用 primary-org 边界（不能跨组织重置密码）。
+    """
     async with _asgi_context(monkeypatch) as env:
         raw_key = await _create_key(env)
         response = await env.client.post(
@@ -408,15 +422,35 @@ async def test_orgadmin_key_password_reset_uses_key_org_not_raw_primary(monkeypa
             json={"new_password": "KeyOrg123!"},
             headers=key_headers,
         )
-        assert (cross_org_response.status_code, key_org_response.status_code) == (403, 200), (
-            f"cross-org={cross_org_response.text}; key-org={key_org_response.text}"
-        )
+        _assert_api_key_denied(cross_org_response, scope_hint="credentials:manage")
+        _assert_api_key_denied(key_org_response, scope_hint="credentials:manage")
 
         async with env.factory() as db:
             cross_org_target = await db.get(User, PURE_B_USER_ID)
             key_org_target = await db.get(User, PURE_A_USER_ID)
             assert cross_org_target.hashed_password == "pure-b-hash"
-            assert auth_service.verify_password("KeyOrg123!", key_org_target.hashed_password)
+            assert key_org_target.hashed_password == "pure-a-hash"
+
+        # JWT 对照：primary 已切到 B，只能重置 B 用户；跨组织 A 仍 403。
+        jwt_headers = _jwt(KEY_USER_ID, ORG_B)
+        jwt_cross = await env.client.put(
+            f"/api/v1/users/{PURE_A_USER_ID}/password",
+            json={"new_password": "JwtCross123!"},
+            headers=jwt_headers,
+        )
+        jwt_same_org = await env.client.put(
+            f"/api/v1/users/{PURE_B_USER_ID}/password",
+            json={"new_password": "JwtSameOrg123!"},
+            headers=jwt_headers,
+        )
+        assert jwt_cross.status_code == 403, jwt_cross.text
+        assert jwt_same_org.status_code == 200, jwt_same_org.text
+
+        async with env.factory() as db:
+            assert (await db.get(User, PURE_A_USER_ID)).hashed_password == "pure-a-hash"
+            assert auth_service.verify_password(
+                "JwtSameOrg123!", (await db.get(User, PURE_B_USER_ID)).hashed_password
+            )
 
 
 @pytest.mark.asyncio
@@ -471,12 +505,10 @@ async def test_org_bound_key_is_stable_across_primary_org_changes(monkeypatch):
         assert response.json()["data"]["total"] == 1
         assert {item["id"] for item in response.json()["data"]["data"]} == {101}
         assert "999" not in response.text
+        # 批次六十四：monitoring/storage-analysis 未声明 API-key scope → 默认拒绝。
+        # 该端点的 JWT 组织视图仍由上方的 old_jwt_headers 断言（200 + 999）。
         response = await env.client.get("/api/v1/monitoring/storage-analysis", headers=key_headers)
-        assert response.status_code == 200, response.text
-        storage = response.json()["data"]
-        assert storage["total_used_size"] == 111
-        assert storage["total_count"] == 1
-        assert storage["type_stats"] == [{"type": "txt", "size": 111}]
+        _assert_api_key_denied(response, scope_hint="未声明 scope")
         assert "999" not in response.text
 
         response = await env.client.get("/api/v1/documents/doc-b", headers=key_headers)
@@ -553,11 +585,17 @@ async def test_platform_superuser_key_preserves_bypass_but_uses_key_org(monkeypa
         response = await env.client.get("/api/v1/knowledge/jobs", headers=_key_auth(raw_key))
         assert response.status_code == 200, response.text
         assert {item["id"] for item in response.json()["data"]["data"]} == {101, 999}
+        # 批次六十四：未声明 scope 的监控端点对 API key 默认拒绝；
+        # 平台超管的全局旁路改由 JWT 对照断言（行为不变）。
         response = await env.client.get(
             "/api/v1/monitoring/storage-analysis", headers=_key_auth(raw_key)
         )
-        assert response.status_code == 200, response.text
-        storage = response.json()["data"]
+        _assert_api_key_denied(response, scope_hint="未声明 scope")
+        jwt_storage = await env.client.get(
+            "/api/v1/monitoring/storage-analysis", headers=_jwt(KEY_SUPERUSER_ID, ORG_A)
+        )
+        assert jwt_storage.status_code == 200, jwt_storage.text
+        storage = jwt_storage.json()["data"]
         assert storage["total_used_size"] == 1110
         assert storage["total_count"] == 2
         assert storage["type_stats"] == [{"type": "txt", "size": 1110}]
@@ -584,7 +622,13 @@ async def test_platform_superuser_key_preserves_bypass_but_uses_key_org(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_org_bound_key_settings_cannot_escape_key_org(monkeypatch):
+async def test_settings_reject_api_keys_and_jwt_admin_access_is_preserved(monkeypatch):
+    """批次六十四新语义：组织设置端点未声明 API-key scope → 默认拒绝。
+
+    - JWT（OrgAdmin A + B）仍可读写设置（200）；
+    - 组织绑定 API key 无论目标组织是 key org 还是其它组织都 403；
+    - 被拒绝的请求不得调用 update_settings/审计。
+    """
     from app.services.audit_service import audit_service
     from app.services.organization_settings_service import organization_settings_service
 
@@ -595,9 +639,10 @@ async def test_org_bound_key_settings_cannot_escape_key_org(monkeypatch):
 
     async with _asgi_context(monkeypatch) as env:
         jwt_headers = _jwt(KEY_USER_ID, ORG_A)
-        # JWT remains multi-org: primary A plus B membership and B OrgAdmin is enough.
-        jwt_b_responses = await _settings_operations(env, ORG_B, jwt_headers)
-        assert [response.status_code for response in jwt_b_responses] == [200, 200, 200]
+        # JWT remains multi-org: primary A plus B membership and OrgAdmin on both.
+        for org_id in (ORG_A, ORG_B):
+            jwt_responses = await _settings_operations(env, org_id, jwt_headers)
+            assert [response.status_code for response in jwt_responses] == [200, 200, 200]
         update_settings.reset_mock()
         audit_log.reset_mock()
 
@@ -613,15 +658,21 @@ async def test_org_bound_key_settings_cannot_escape_key_org(monkeypatch):
         b_audit_calls = audit_log.await_count
         bound_a_responses = await _settings_operations(env, ORG_A, key_headers)
 
-        assert [response.status_code for response in bound_b_responses] == [403, 403, 403]
-        assert [response.status_code for response in bound_a_responses] == [200, 200, 200]
+        for response in (*bound_b_responses, *bound_a_responses):
+            _assert_api_key_denied(response, scope_hint="未声明 scope")
         assert (b_update_calls, b_audit_calls) == (0, 0)
-        assert update_settings.await_count == 1
-        assert audit_log.await_count == 1
+        assert update_settings.await_count == 0
+        assert audit_log.await_count == 0
 
 
 @pytest.mark.asyncio
-async def test_unbound_key_and_superuser_settings_access_is_preserved(monkeypatch):
+async def test_settings_reject_unbound_and_superuser_keys_while_jwt_access_preserved(
+    monkeypatch,
+):
+    """批次六十四新语义：设置端点对任何 API key（含 unbound/superuser key）403。
+
+    组织设置面改由 JWT 承担（OrgAdmin JWT 与平台超管 JWT 仍 200）。
+    """
     from app.services.audit_service import audit_service
     from app.services.organization_settings_service import organization_settings_service
 
@@ -642,12 +693,24 @@ async def test_unbound_key_and_superuser_settings_access_is_preserved(monkeypatc
             await db.commit()
 
         unbound_responses = await _settings_operations(env, ORG_B, _key_auth(raw_unbound_key))
-        assert [response.status_code for response in unbound_responses] == [200, 200, 200]
-        assert update_settings.await_count == 1
-        assert audit_log.await_count == 1
+        for response in unbound_responses:
+            _assert_api_key_denied(response, scope_hint="未声明 scope")
+        assert update_settings.await_count == 0
+        assert audit_log.await_count == 0
 
         raw_superuser_key = await _create_key(env, user_id=KEY_SUPERUSER_ID)
         superuser_responses = await _settings_operations(env, ORG_B, _key_auth(raw_superuser_key))
-        assert [response.status_code for response in superuser_responses] == [200, 200, 200]
+        for response in superuser_responses:
+            _assert_api_key_denied(response, scope_hint="未声明 scope")
+        assert update_settings.await_count == 0
+        assert audit_log.await_count == 0
+
+        # JWT 对照：KEY_USER（primary B / OrgAdmin B）与平台超管仍可访问设置。
+        jwt_responses = await _settings_operations(env, ORG_B, _jwt(KEY_USER_ID, ORG_B))
+        assert [response.status_code for response in jwt_responses] == [200, 200, 200]
+        superuser_jwt_responses = await _settings_operations(
+            env, ORG_B, _jwt(KEY_SUPERUSER_ID, ORG_B)
+        )
+        assert [response.status_code for response in superuser_jwt_responses] == [200, 200, 200]
         assert update_settings.await_count == 2
         assert audit_log.await_count == 2

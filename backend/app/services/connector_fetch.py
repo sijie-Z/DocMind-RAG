@@ -146,6 +146,21 @@ class RawFetchResult:
     not_modified: bool = False
 
 
+@dataclass(frozen=True)
+class GuardedHttpResult:
+    """通用加固出站请求的结果（批次六十四 / H-02、H-03）。
+
+    与 ``RawFetchResult`` 的区别：不跟随重定向、不强制 2xx、允许任意方法，
+    供工作流 ``api_call`` 与 Agent 网页抓取复用同一条 pinned/streaming 链路。
+    ``body`` 已在读取过程中受 ``max_bytes`` 约束（超限即中止）。
+    """
+
+    final_url: str
+    status_code: int
+    content_type: str | None
+    body: bytes
+
+
 class RawFetcher(Protocol):
     """只依赖原始字节抓取的最小协议（测试可注入任意实现）。"""
 
@@ -175,9 +190,11 @@ def _is_blocked_ip(address: str, *, allow_loopback: bool = False) -> bool:
     except ValueError:
         return True
     if ip.version == 6:
-        mapped = ip.ipv4_mapped
-        if mapped is not None:
-            return _is_blocked_ip(str(mapped), allow_loopback=allow_loopback)
+        # 批次六十四 / H-02：IPv4-mapped IPv6 一律拒绝（即使内嵌 IPv4 是公网
+        # 地址）——部分网络栈会把它等价成 IPv4 再连接，语义不透明且可被用于
+        # 绕过基于 IPv6 网段的判断；正常 DNS 解析不会返回 mapped 形式。
+        if ip.ipv4_mapped is not None:
+            return True
         if any(ip in network for network in NAT64_NETWORKS):
             return True
         if ip in IPV4_COMPATIBLE_NETWORK or ip in IPV4_TRANSLATED_NETWORK:
@@ -257,11 +274,15 @@ class _PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
         )
 
 
-def parse_connector_url(raw: str, *, allow_localhost: bool = False) -> ParsedConnectorUrl:
+def parse_connector_url(
+    raw: str, *, allow_localhost: bool = False, require_https: bool = False
+) -> ParsedConnectorUrl:
     """解析并做纯语法/字面量校验；不解析 DNS。
 
     返回的 ``normalized`` 用于去重与落库：scheme/host 小写、去默认端口、
     去 fragment、空路径归一为 ``/``（query 保留）。
+
+    ``require_https=True``：批次六十四 / H-03，Agent 网页抓取默认只允许 HTTPS。
     """
     value = (raw or "").strip()
     if not value:
@@ -276,6 +297,8 @@ def parse_connector_url(raw: str, *, allow_localhost: bool = False) -> ParsedCon
     scheme = (parts.scheme or "").lower()
     if scheme not in {"http", "https"}:
         raise ConnectorFetchError("invalid_scheme", "仅支持 http/https")
+    if require_https and scheme != "https":
+        raise ConnectorFetchError("invalid_scheme", "仅支持 https")
     if parts.username or parts.password:
         raise ConnectorFetchError("invalid_url", "URL 不得包含 userinfo")
 
@@ -456,6 +479,7 @@ class ConnectorFetcher:
         max_bytes: int = 2_000_000,
         allow_localhost: bool = False,
         max_redirects: int = 5,
+        require_https: bool = False,
         user_agent: str = "DocMind-Connector/1.0",
     ) -> None:
         self._resolver = resolver or self._default_resolver
@@ -465,6 +489,7 @@ class ConnectorFetcher:
         self._max_bytes = max(1, int(max_bytes))
         self._allow_localhost = allow_localhost
         self._max_redirects = max(0, int(max_redirects))
+        self._require_https = bool(require_https)
         self._user_agent = user_agent
 
     @staticmethod
@@ -480,8 +505,12 @@ class ConnectorFetcher:
                 addresses.append(address)
         return addresses
 
-    def parse(self, raw: str) -> ParsedConnectorUrl:
-        return parse_connector_url(raw, allow_localhost=self._allow_localhost)
+    def parse(self, raw: str, *, require_https: bool | None = None) -> ParsedConnectorUrl:
+        return parse_connector_url(
+            raw,
+            allow_localhost=self._allow_localhost,
+            require_https=self._require_https if require_https is None else require_https,
+        )
 
     async def validate_target(self, target: ParsedConnectorUrl) -> str:
         """DNS 全解析 + 逐地址校验；返回用于连接固定的已校验 IP。"""
@@ -594,6 +623,123 @@ class ConnectorFetcher:
             )
             return replace(result, body=decompressed)
         return result
+
+    async def fetch_bytes(
+        self,
+        raw_url: str,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        content: bytes | None = None,
+        max_bytes: int | None = None,
+        allowed_content_types: frozenset[str] | None = None,
+        require_https: bool | None = None,
+    ) -> GuardedHttpResult:
+        """通用加固请求（批次六十四 / H-02、H-03）：工作流 ``api_call`` 与
+        Agent 网页抓取共用同一条安全链路。
+
+        安全口径与 ``fetch``/``fetch_raw`` 完全一致：
+
+        - scheme/端口白名单、userinfo 拒绝、localhost/元数据/私网字面量拒绝
+          （``require_https`` 可按调用方收紧为仅 HTTPS）；
+        - DNS 一次全量解析 + 逐地址校验 + 连接固定到已校验 IP（防 rebinding）；
+        - **不跟随任何重定向**：3xx 直接 ``redirect_blocked``；
+        - ``trust_env=False``（忽略 HTTP_PROXY 等环境）、TLS 校验开启；
+        - 流式读取，超过 ``max_bytes`` 立即中止（不把整包读进内存）。
+
+        与 ``fetch`` 不同：不强制 2xx（返回状态码给调用方），可选 Content-Type
+        白名单；版本仅允许幂等/常规方法，绝不外发 CONNECT/TRACE。
+        """
+        normalized_method = (method or "GET").strip().upper()
+        if normalized_method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"}:
+            raise ConnectorFetchError("invalid_method", f"不允许的请求方法: {normalized_method}")
+        limit = self._max_bytes if max_bytes is None else max(1, int(max_bytes))
+        return await self._guarded(
+            lambda: self._fetch_bytes_impl(
+                raw_url,
+                method=normalized_method,
+                headers=headers,
+                content=content,
+                max_bytes=limit,
+                allowed_content_types=allowed_content_types,
+                require_https=require_https,
+            )
+        )
+
+    async def _fetch_bytes_impl(
+        self,
+        raw_url: str,
+        *,
+        method: str,
+        headers: dict[str, str] | None,
+        content: bytes | None,
+        max_bytes: int,
+        allowed_content_types: frozenset[str] | None,
+        require_https: bool | None,
+    ) -> GuardedHttpResult:
+        """``fetch_bytes`` 的实现：单次解析 + 单次连接 + 流式上限，无重定向。"""
+        target = self.parse(raw_url, require_https=require_https)
+
+        timeout = httpx.Timeout(self._timeout)
+        backend: _PinnedNetworkBackend | None = None
+        if self._transport is None:
+            backend = _PinnedNetworkBackend()
+            transport: httpx.AsyncBaseTransport = _PinnedAsyncHTTPTransport(backend)
+        else:
+            transport = self._transport
+
+        merged_headers = {"User-Agent": self._user_agent}
+        if headers:
+            merged_headers.update({str(k): str(v) for k, v in headers.items()})
+
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            transport=transport,
+            verify=True,
+            trust_env=False,
+        ) as client:
+            pinned_ip = await self.validate_target(target)
+            if backend is not None:
+                backend.pin(target.host, target.port, pinned_ip)
+            async with client.stream(
+                method,
+                target.normalized,
+                headers=merged_headers,
+                content=content,
+            ) as response:
+                if response.status_code in REDIRECT_STATUSES:
+                    raise ConnectorFetchError(
+                        "redirect_blocked",
+                        "目标返回重定向，拒绝跟随",
+                        status_code=response.status_code,
+                    )
+
+                content_type_header = response.headers.get("content-type")
+                media_type = (content_type_header or "").split(";")[0].strip().lower()
+                if allowed_content_types is not None and media_type not in allowed_content_types:
+                    raise ConnectorFetchError(
+                        "content_type",
+                        "响应 Content-Type 不在白名单",
+                        status_code=response.status_code,
+                    )
+
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > max_bytes:
+                        raise ConnectorFetchError(
+                            "too_large",
+                            f"响应超过大小上限 {max_bytes} 字节",
+                            status_code=response.status_code,
+                        )
+
+                return GuardedHttpResult(
+                    final_url=target.normalized,
+                    status_code=response.status_code,
+                    content_type=content_type_header,
+                    body=bytes(body),
+                )
 
     async def _fetch_page_impl(
         self,
@@ -789,6 +935,7 @@ __all__ = [
     "ConnectorFetchError",
     "FetchResult",
     "GZIP_MAGIC",
+    "GuardedHttpResult",
     "ParsedConnectorUrl",
     "RawFetchResult",
     "RawFetcher",
