@@ -34,7 +34,12 @@ from app.models.outbound_webhook import (
     OutboundWebhookEndpoint,
 )
 from app.models.prompt import PromptTemplate
-from app.models.prompt_playground import PromptExperiment, PromptVariant, PromptVariantRun
+from app.models.prompt_playground import (
+    PromptExperiment,
+    PromptExperimentPromotion,
+    PromptVariant,
+    PromptVariantRun,
+)
 from app.models.prompt_version import PromptTemplateVersion
 from app.models.public_kb import DocumentPublication, KbPublication, KbPublicationDailyStats
 from app.models.rbac import (
@@ -134,6 +139,7 @@ __all__ = [
     "PromptTemplate",
     "PromptTemplateVersion",
     "PromptExperiment",
+    "PromptExperimentPromotion",
     "PromptVariant",
     "PromptVariantRun",
     "KbPublication",

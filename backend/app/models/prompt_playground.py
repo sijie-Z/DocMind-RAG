@@ -33,6 +33,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -242,4 +243,58 @@ class PromptVariantRun(Base):
     )
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), comment="完成时间（成功与失败都记录）"
+    )
+
+
+class PromptExperimentPromotion(Base):
+    """变体提升幂等台账（每个 experiment+variant 至多一次）。
+
+    并发提升的最终去重真源：唯一 ``(experiment_id, variant_id)`` 让第二个
+    事务在 INSERT 时失败并回读已提交的台账，而不是再追加一个同 marker 的
+    版本行（旧实现会在重试时 ``MultipleResultsFound`` 500）。
+    """
+
+    __tablename__ = "prompt_experiment_promotions"
+    __table_args__ = (
+        UniqueConstraint(
+            "experiment_id",
+            "variant_id",
+            name="uq_prompt_experiment_promotions_exp_variant",
+        ),
+        Index("ix_prompt_experiment_promotions_org", "organization_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    organization_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+        comment="所属组织（租户隔离键）",
+    )
+    experiment_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("prompt_experiments.id", ondelete="CASCADE"),
+        nullable=False,
+        comment="实验 id",
+    )
+    variant_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("prompt_variants.id", ondelete="CASCADE"),
+        nullable=False,
+        comment="变体 id",
+    )
+    template_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("prompt_templates.id", ondelete="SET NULL"),
+        comment="提升后的模板 id（模板删除后置空，台账保留）",
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, comment="提升后的模板版本号")
+    created_new_template: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, comment="是否新建了组织模板"
+    )
+    created_by: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=False, comment="提升人"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, comment="创建时间"
     )

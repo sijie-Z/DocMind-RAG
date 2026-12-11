@@ -58,6 +58,7 @@ from app.models.prompt import PromptTemplate
 from app.models.prompt_playground import (
     EXPERIMENT_STATUSES,
     PromptExperiment,
+    PromptExperimentPromotion,
     PromptVariant,
     PromptVariantRun,
 )
@@ -1309,30 +1310,59 @@ async def _mark_running_rows_failed(
     return int(result.rowcount or 0)
 
 
+async def _reset_lease_if_token(
+    session: AsyncSession,
+    *,
+    organization_id: int,
+    experiment_id: str,
+    expected_run_token: str,
+) -> bool:
+    """条件复位：只清掉**观察到的那个**租约，避免误杀更新的租约。
+
+    场景：reset 读出 token A；执行者完成（status=completed/token NULL）后
+    管理员又启动了一次（status=running/token B）。不带 token 的 UPDATE 会把
+    B 也复位成 draft。这里把 A 固定进 WHERE，行数不符即视为并发冲突。
+    """
+    result = await session.execute(
+        update(PromptExperiment)
+        .where(
+            PromptExperiment.id == experiment_id,
+            PromptExperiment.organization_id == organization_id,
+            PromptExperiment.status == "running",
+            PromptExperiment.run_token == expected_run_token,
+        )
+        .values(
+            status="draft",
+            run_token=None,
+            heartbeat_at=None,
+            updated_at=_now(),
+        )
+    )
+    return int(result.rowcount or 0) == 1
+
+
 async def reset_experiment(
     session: AsyncSession, *, organization_id: int, experiment_id: str
 ) -> PromptExperiment:
     """对账复位：running → draft，遗留 running 行如实标 failed(INTERRUPTED)。
 
-    先条件 UPDATE 把 ``run_token`` 置空（旧执行者立即失去写权），再标记遗留
-    running 行；行数不符视为并发状态冲突（409）。
+    先按**观察到的 run_token** 条件 UPDATE 把租约置空（旧执行者立即失去写权；
+    更新的租约不会被误杀），再标记遗留 running 行；行数不符视为并发冲突。
     """
     experiment = await get_experiment_for_admin(
         session, organization_id=organization_id, experiment_id=experiment_id
     )
-    now = _now()
-    result = await session.execute(
-        update(PromptExperiment)
-        .where(
-            PromptExperiment.id == experiment.id,
-            PromptExperiment.organization_id == organization_id,
-            PromptExperiment.status == "running",
-        )
-        .values(status="draft", run_token=None, heartbeat_at=None, updated_at=now)
-    )
-    if result.rowcount != 1:
-        await session.rollback()
+    observed_token = experiment.run_token
+    if experiment.status != "running" or not observed_token:
         raise ConflictError("只有运行中的实验可以复位", error_code="EXPERIMENT_NOT_RUNNING")
+    if not await _reset_lease_if_token(
+        session,
+        organization_id=organization_id,
+        experiment_id=experiment.id,
+        expected_run_token=observed_token,
+    ):
+        await session.rollback()
+        raise ConflictError("实验租约已变化，请刷新后重试", error_code="EXPERIMENT_LEASE_CHANGED")
     await _mark_running_rows_failed(
         session,
         organization_id=organization_id,
@@ -1384,6 +1414,45 @@ async def reconcile_interrupted_experiments(
                 await session.rollback()
                 logger.warning("Prompt Playground 实验对账失败（单条跳过）")
     return recovered
+
+
+async def _fail_owned_run(
+    session: AsyncSession,
+    *,
+    organization_id: int,
+    experiment_id: str,
+    run_token: str,
+) -> None:
+    """持有租约时把本次执行的 running 行如实标失败并复位为 draft。
+
+    先条件 UPDATE 实验行拿到 E 锁（与 reset 相同的 E→R 锁序），再标记行。
+    旧 token 不匹配时整段回滚，绝不覆盖 reset/新租约。
+    """
+    fence = await session.execute(
+        update(PromptExperiment)
+        .where(
+            PromptExperiment.id == experiment_id,
+            PromptExperiment.organization_id == organization_id,
+            PromptExperiment.status == "running",
+            PromptExperiment.run_token == run_token,
+        )
+        .values(
+            status="draft",
+            run_token=None,
+            heartbeat_at=None,
+            updated_at=_now(),
+        )
+    )
+    if int(fence.rowcount or 0) == 1:
+        await _mark_running_rows_failed(
+            session,
+            organization_id=organization_id,
+            experiment_id=experiment_id,
+            error_code=ERROR_INTERRUPTED,
+        )
+        await session.commit()
+    else:
+        await session.rollback()
 
 
 async def execute_experiment(
@@ -1748,42 +1817,46 @@ async def execute_experiment(
             experiment_id=experiment_id,
             run_token=token,
         )
+    except asyncio.CancelledError:
+        # 进程关停/任务取消：先取消未完成的子调用，再尽力按租约对账，
+        # 避免遗留永久 running 行或孤儿模型调用。
+        logger.warning("Prompt Playground 运行被取消，尝试按租约对账")
+        try:
+            pending_tasks = list(locals().get("tasks") or [])
+            for pending in pending_tasks:
+                pending.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            await session.rollback()
+            cancel_token = run_token or (
+                experiment.run_token if "experiment" in locals() and experiment else None
+            )
+            if cancel_token:
+                await _fail_owned_run(
+                    session,
+                    organization_id=organization_id,
+                    experiment_id=experiment_id,
+                    run_token=cancel_token,
+                )
+        except BaseException:  # noqa: BLE001 - 取消清理不得吞掉 CancelledError
+            logger.warning("Prompt Playground 取消后的租约对账失败")
+        raise
     except Exception as exc:  # noqa: BLE001 - 后台任务不得抛出进程外
         logger.error("Prompt Playground 运行异常: %s", type(exc).__name__)
         try:
             await session.rollback()
             # 只在仍持有租约时把本次运行的 running 行如实标失败（旧 token
-            # 写不得覆盖 reset/新租约的状态）。先条件 UPDATE 实验行拿到 E
-            # 锁（与 reset 相同的 E→R 锁序），再标记行，避免反向锁序死锁。
+            # 写不得覆盖 reset/新租约的状态）。_fail_owned_run 使用 E→R 锁序。
             reset_token = run_token or (
                 experiment.run_token if "experiment" in locals() and experiment else None
             )
             if reset_token:
-                fence = await session.execute(
-                    update(PromptExperiment)
-                    .where(
-                        PromptExperiment.id == experiment_id,
-                        PromptExperiment.organization_id == organization_id,
-                        PromptExperiment.status == "running",
-                        PromptExperiment.run_token == reset_token,
-                    )
-                    .values(
-                        status="draft",
-                        run_token=None,
-                        heartbeat_at=None,
-                        updated_at=_now(),
-                    )
+                await _fail_owned_run(
+                    session,
+                    organization_id=organization_id,
+                    experiment_id=experiment_id,
+                    run_token=reset_token,
                 )
-                if int(fence.rowcount or 0) == 1:
-                    await _mark_running_rows_failed(
-                        session,
-                        organization_id=organization_id,
-                        experiment_id=experiment_id,
-                        error_code=ERROR_INTERRUPTED,
-                    )
-                    await session.commit()
-                else:
-                    await session.rollback()
         except Exception:  # noqa: BLE001 - 对账失败只保留日志
             logger.error("Prompt Playground 运行异常后的对账失败")
     finally:
@@ -2108,6 +2181,43 @@ async def _unique_template_name(session: AsyncSession, *, organization_id: int, 
     return candidate
 
 
+async def _promotion_result(
+    session: AsyncSession, promotion: PromptExperimentPromotion
+) -> dict[str, Any]:
+    template = (
+        await session.get(PromptTemplate, promotion.template_id)
+        if promotion.template_id is not None
+        else None
+    )
+    return {
+        "template_id": promotion.template_id,
+        "template_name": template.name if template else None,
+        "version": promotion.version,
+        "created_new_template": bool(promotion.created_new_template),
+        "idempotent": True,
+    }
+
+
+async def _resolve_promotion_conflict(
+    session: AsyncSession, *, experiment_id: str, variant_id: str
+) -> dict[str, Any] | None:
+    """唯一台账冲突后回读已提交的提升记录（并发第二请求按幂等成功返回）。"""
+    await session.rollback()
+    promotion = (
+        await session.execute(
+            select(PromptExperimentPromotion)
+            .where(
+                PromptExperimentPromotion.experiment_id == experiment_id,
+                PromptExperimentPromotion.variant_id == variant_id,
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if promotion is None:
+        return None
+    return await _promotion_result(session, promotion)
+
+
 async def promote_variant(
     session: AsyncSession,
     *,
@@ -2117,9 +2227,20 @@ async def promote_variant(
     user_id: int,
 ) -> dict[str, Any]:
     """把选中变体提升为组织 PromptTemplate 的新版本（幂等、不覆盖历史）。"""
-    experiment = await get_experiment_for_admin(
-        session, organization_id=organization_id, experiment_id=experiment_id
-    )
+    # 先锁实验行：同一实验的并发提升串行化（MySQL）；SQLite 无行锁，
+    # 由下方 (experiment_id, variant_id) 唯一提升台账兜底。
+    experiment = (
+        await session.execute(
+            select(PromptExperiment)
+            .where(
+                PromptExperiment.id == experiment_id,
+                PromptExperiment.organization_id == organization_id,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if experiment is None:
+        raise NotFoundError("实验不存在", resource="prompt_experiment", resource_id=experiment_id)
     if experiment.status != "completed":
         raise ConflictError("只有已完成的实验可以提升", error_code="EXPERIMENT_NOT_COMPLETED")
     variant = (
@@ -2133,6 +2254,9 @@ async def promote_variant(
     ).scalar_one_or_none()
     if variant is None:
         raise NotFoundError("变体不存在", resource="prompt_variant", resource_id=variant_id)
+    # 提交失败会 rollback 并过期所有 ORM 属性；except 里只能用普通字符串。
+    experiment_pk = experiment.id
+    variant_pk = variant.id
     if (
         variant.prompt_template_scope == "personal"
         and int(variant.created_by) != int(user_id)
@@ -2141,17 +2265,38 @@ async def promote_variant(
         # 个人模板正文只属于创建者：其它组织管理员即使能读实验，也不得借
         # 「提升」把正文复制到组织模板后读取。
         raise AuthorizationError("个人模板变体仅创建者可提升")
-    marker = f"{PROMOTE_NOTE_PREFIX}:{experiment.id}:{variant.id}"
-    existing_version = (
+    # 锁内再查幂等台账：并发第二请求在实验行锁释放后就能看到已提交的台账。
+    promotion = (
         await session.execute(
-            select(PromptTemplateVersion)
-            .join(PromptTemplate, PromptTemplate.id == PromptTemplateVersion.prompt_id)
+            select(PromptExperimentPromotion)
             .where(
-                PromptTemplate.organization_id == organization_id,
-                PromptTemplateVersion.change_note == marker,
+                PromptExperimentPromotion.experiment_id == experiment.id,
+                PromptExperimentPromotion.variant_id == variant.id,
             )
+            .limit(1)
         )
     ).scalar_one_or_none()
+    if promotion is not None:
+        return await _promotion_result(session, promotion)
+    marker = f"{PROMOTE_NOTE_PREFIX}:{experiment.id}:{variant.id}"
+    # 兼容本迁移前的历史提升行：limit(1) 防止历史重复 marker 触发
+    # MultipleResultsFound 500（台账是此后的唯一真源）。
+    existing_version = (
+        (
+            await session.execute(
+                select(PromptTemplateVersion)
+                .join(PromptTemplate, PromptTemplate.id == PromptTemplateVersion.prompt_id)
+                .where(
+                    PromptTemplate.organization_id == organization_id,
+                    PromptTemplateVersion.change_note == marker,
+                )
+                .order_by(PromptTemplateVersion.created_at, PromptTemplateVersion.id)
+                .limit(1)
+            )
+        )
+        .scalars()
+        .first()
+    )
     if existing_version is not None:
         template = await session.get(PromptTemplate, existing_version.prompt_id)
         return {
@@ -2225,10 +2370,27 @@ async def promote_variant(
                 creator_id=user_id,
             )
         )
+        session.add(
+            PromptExperimentPromotion(
+                id=str(uuid.uuid4()),
+                organization_id=organization_id,
+                experiment_id=experiment.id,
+                variant_id=variant.id,
+                template_id=template.id,
+                version=new_version,
+                created_new_template=False,
+                created_by=user_id,
+            )
+        )
         try:
             await session.commit()
         except IntegrityError as exc:
             await session.rollback()
+            resolved = await _resolve_promotion_conflict(
+                session, experiment_id=experiment_pk, variant_id=variant_pk
+            )
+            if resolved is not None:
+                return resolved
             raise ConflictError(
                 "提升发生并发冲突，请刷新后重试", error_code="PROMOTE_CONFLICT"
             ) from exc
@@ -2270,10 +2432,27 @@ async def promote_variant(
             creator_id=user_id,
         )
     )
+    session.add(
+        PromptExperimentPromotion(
+            id=str(uuid.uuid4()),
+            organization_id=organization_id,
+            experiment_id=experiment.id,
+            variant_id=variant.id,
+            template_id=template.id,
+            version=1,
+            created_new_template=True,
+            created_by=user_id,
+        )
+    )
     try:
         await session.commit()
     except IntegrityError as exc:
         await session.rollback()
+        resolved = await _resolve_promotion_conflict(
+            session, experiment_id=experiment_pk, variant_id=variant_pk
+        )
+        if resolved is not None:
+            return resolved
         raise ConflictError(
             "提升发生并发冲突，请刷新后重试", error_code="PROMOTE_CONFLICT"
         ) from exc

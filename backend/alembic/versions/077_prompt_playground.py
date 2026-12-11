@@ -29,12 +29,14 @@ depends_on = None
 EXPERIMENTS = "prompt_experiments"
 VARIANTS = "prompt_variants"
 RUNS = "prompt_variant_runs"
+PROMOTIONS = "prompt_experiment_promotions"
 
 EXP_ORG_CREATED_INDEX = "ix_prompt_experiments_org_created"
 EXP_ORG_STATUS_INDEX = "ix_prompt_experiments_org_status"
 VARIANTS_EXPERIMENT_INDEX = "ix_prompt_variants_experiment"
 RUNS_VARIANT_STATUS_INDEX = "ix_prompt_variant_runs_variant_status"
 RUNS_ORG_CREATED_INDEX = "ix_prompt_variant_runs_org_created"
+PROMOTIONS_ORG_INDEX = "ix_prompt_experiment_promotions_org"
 
 
 def _tables() -> set[str]:
@@ -264,10 +266,73 @@ def upgrade() -> None:
     _ensure_index(RUNS, RUNS_VARIANT_STATUS_INDEX, ["variant_id", "status"])
     _ensure_index(RUNS, RUNS_ORG_CREATED_INDEX, ["organization_id", "created_at"])
 
+    if PROMOTIONS not in _tables():
+        op.create_table(
+            PROMOTIONS,
+            sa.Column("id", sa.String(length=36), primary_key=True, nullable=False),
+            sa.Column(
+                "organization_id",
+                sa.Integer(),
+                sa.ForeignKey("organizations.id", ondelete="CASCADE"),
+                nullable=False,
+                comment="所属组织（租户隔离键）",
+            ),
+            sa.Column(
+                "experiment_id",
+                sa.String(length=36),
+                sa.ForeignKey("prompt_experiments.id", ondelete="CASCADE"),
+                nullable=False,
+                comment="实验 id",
+            ),
+            sa.Column(
+                "variant_id",
+                sa.String(length=36),
+                sa.ForeignKey("prompt_variants.id", ondelete="CASCADE"),
+                nullable=False,
+                comment="变体 id",
+            ),
+            sa.Column(
+                "template_id",
+                sa.Integer(),
+                sa.ForeignKey("prompt_templates.id", ondelete="SET NULL"),
+                nullable=True,
+                comment="提升后的模板 id",
+            ),
+            sa.Column("version", sa.Integer(), nullable=False, comment="提升后的模板版本号"),
+            sa.Column(
+                "created_new_template",
+                sa.Boolean(),
+                nullable=False,
+                comment="是否新建了组织模板",
+            ),
+            sa.Column(
+                "created_by",
+                sa.Integer(),
+                sa.ForeignKey("users.id"),
+                nullable=False,
+                comment="提升人",
+            ),
+            sa.Column(
+                "created_at",
+                sa.DateTime(timezone=True),
+                server_default=sa.func.now(),
+                nullable=False,
+                comment="创建时间",
+            ),
+            sa.UniqueConstraint(
+                "experiment_id",
+                "variant_id",
+                name="uq_prompt_experiment_promotions_exp_variant",
+            ),
+        )
+    _ensure_index(PROMOTIONS, PROMOTIONS_ORG_INDEX, ["organization_id"])
+
 
 def downgrade() -> None:
     tables = _tables()
     # 先删子表再删父表；SQLite 的 FK 开关与 MySQL 的约束顺序都满足。
+    if PROMOTIONS in tables:
+        op.drop_table(PROMOTIONS)
     if RUNS in tables:
         op.drop_table(RUNS)
     if VARIANTS in _tables():
