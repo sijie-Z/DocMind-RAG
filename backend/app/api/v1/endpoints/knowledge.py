@@ -322,6 +322,8 @@ async def search_knowledge(
             effective_top_k = await organization_settings_service.resolve_retrieval_top_k(
                 db, effective_org_id, fallback=settings.TOP_K_RESULTS
             )
+        # 批次六十九：每次检索都承接真实 rerank provider/降级状态（不依赖 debug）。
+        rerank_status: dict[str, Any] = {}
         results, debug_info = await knowledge_service.search_knowledge_with_meta(
             query=request.query,
             organization_id=effective_org_id,
@@ -332,6 +334,7 @@ async def search_knowledge(
             knowledge_base_id=request.knowledge_base_id,
             debug=request.debug,
             viewer_user_id=current_user.id,
+            rerank_status_sink=rerank_status,
         )
         elapsed = time.perf_counter() - _t0
 
@@ -405,6 +408,11 @@ async def search_knowledge(
             "document_ids": request.document_ids or None,
             "document_scope": document_scope,
             "debug": debug_info,
+            # 批次六十九：实际重排路径与降级状态（不让「默认 local」冒充真实部署）。
+            "rerank_provider": rerank_status.get("rerank_provider", "none"),
+            "rerank_degraded": bool(rerank_status.get("rerank_degraded", False)),
+            "rerank_status": rerank_status.get("rerank_status"),
+            "rerank_model": rerank_status.get("rerank_model"),
         }
 
     except RetrievalUnavailableError as e:

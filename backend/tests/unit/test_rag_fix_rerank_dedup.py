@@ -34,6 +34,11 @@ def _post_processed_hit(chunk_id: str, text: str, filename: str, score: float) -
     }
 
 
+def _force_local_deps(monkeypatch) -> None:
+    """批次六十九：fake 交叉编码器注入时视为本地依赖可用（CI 无 torch）。"""
+    monkeypatch.setattr(reranker_module, "local_rerank_missing_deps", lambda: [])
+
+
 class _FakeCrossEncoder:
     """按候选文本中是否含关键词打分，验证重排序确实使用了真实文本。"""
 
@@ -57,6 +62,7 @@ class TestRerankerReceivesDocumentText:
     async def test_local_reranker_gets_non_empty_passages(self, monkeypatch):
         fake = _FakeCrossEncoder()
         monkeypatch.setattr(reranker_module, "_get_cross_encoder", lambda *a, **k: fake)
+        _force_local_deps(monkeypatch)
 
         hits = [
             _post_processed_hit("doc1_c1", "香蕉的种植方法说明", "banana.md", 0.9),
@@ -77,6 +83,7 @@ class TestRerankerReceivesDocumentText:
     async def test_public_rerank_api_uses_content_from_post_processed_hits(self, monkeypatch):
         fake = _FakeCrossEncoder()
         monkeypatch.setattr(reranker_module, "_get_cross_encoder", lambda *a, **k: fake)
+        _force_local_deps(monkeypatch)
         monkeypatch.setattr(settings, "RAG_ENABLE_RERANKER", True)
         monkeypatch.setattr(settings, "RERANK_USE_LOCAL", True)
 
@@ -95,6 +102,7 @@ class TestRerankerReceivesDocumentText:
         """MMR/原始命中路径（_source 形态）必须保持可用。"""
         fake = _FakeCrossEncoder()
         monkeypatch.setattr(reranker_module, "_get_cross_encoder", lambda *a, **k: fake)
+        _force_local_deps(monkeypatch)
 
         raw_hits = [
             {"_id": "1", "_source": {"content": "苹果全文"}},

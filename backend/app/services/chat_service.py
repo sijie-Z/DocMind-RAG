@@ -782,7 +782,15 @@ async def run_rag_pipeline(
                     conversation_id=conversation_id,
                     message_id=ai_msg_id,
                     content=full_response,
-                    meta_data={"sources": sources_list, "is_cached": True},
+                    meta_data={
+                        "sources": sources_list,
+                        "is_cached": True,
+                        # 批次六十九：缓存命中未运行重排器——显式 none，不冒充 local。
+                        "rerank_provider": "none",
+                        "rerank_degraded": False,
+                        "rerank_status": "cache_hit",
+                        "rerank_model": None,
+                    },
                     replace_existing=regenerate_target is not None,
                 )
                 if not saved:
@@ -801,6 +809,8 @@ async def run_rag_pipeline(
     # 批次五十九：部分降级（重排回退原序 / 部分召回臂失败但有结果）经 sink
     # 结构化收集——不依赖 debug=True，生成前以 warning 事件暴露给前端。
     degradation: dict = {}
+    # 批次六十九：真实 rerank provider/降级状态（缓存命中也会显式记为 none/cache_hit）。
+    rerank_status: dict = {}
     # issue #292：检索后端故障（服务异常/超时）不得伪装成「知识库无相关内容」。
     # 三态语义在 pipeline 层区分（正常空 / 服务故障 / 超时），这里接住故障态做
     # 诚实降级：严格模式如实拒答；非严格模式直答但明确告知检索服务不可用。
@@ -816,6 +826,7 @@ async def run_rag_pipeline(
                 document_ids=active_doc_ids,
                 debug=debug,
                 degradation_sink=degradation,
+                rerank_status_sink=rerank_status,
                 **({"viewer_user_id": user_id} if user_id else {}),
             )
             if file_ids:
@@ -832,6 +843,7 @@ async def run_rag_pipeline(
                 org_policy.retrieval_top_k if org_policy.retrieval_top_k is not None else 5,
                 debug=debug,
                 degradation_sink=degradation,
+                rerank_status_sink=rerank_status,
                 **({"viewer_user_id": user_id} if user_id else {}),
             )
         except SourceProvenanceUnavailableError as e:
@@ -1163,6 +1175,11 @@ async def run_rag_pipeline(
     meta_data: dict = {
         "sources": cited_sources,
         "citations_used": sorted(valid_cited_indices if strict_mode else cited_indices),
+        # 批次六十九：回答与会话记录携带本次真实重排路径/降级（不依赖 debug）。
+        "rerank_provider": rerank_status.get("rerank_provider", "none"),
+        "rerank_degraded": bool(rerank_status.get("rerank_degraded", False)),
+        "rerank_status": rerank_status.get("rerank_status"),
+        "rerank_model": rerank_status.get("rerank_model"),
     }
     if strict_mode:
         meta_data["citation_validation"] = citation_validation

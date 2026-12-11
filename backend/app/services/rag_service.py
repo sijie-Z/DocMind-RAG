@@ -39,10 +39,12 @@ class RagServiceFacade:
         debug: bool = False,
         viewer_user_id: int | None = None,
         degradation_sink: dict | None = None,
+        rerank_status_sink: dict | None = None,
     ) -> tuple[list[dict[str, Any]], dict | None]:
         # issue #225 决策 7A：search_mode 此前收下即丢弃（门面静默吞参）——
         # 现在如实透传给 pipeline；None = 自动路由（行为不变）。
         # 批次五十九：degradation_sink 可选承接部分降级机器码（重排/检索臂）。
+        # 批次六十九：rerank_status_sink 承接每次检索的真实 rerank provider/状态。
         return await self._pipeline.search_knowledge_base(
             query,
             organization_id,
@@ -54,6 +56,7 @@ class RagServiceFacade:
             search_mode=search_mode,
             viewer_user_id=viewer_user_id,
             degradation_sink=degradation_sink,
+            rerank_status_sink=rerank_status_sink,
         )
 
     def report_grounded(self, has_sources: bool) -> None:
