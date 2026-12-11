@@ -95,6 +95,8 @@ const NORMALIZED_PAGES: Record<string, string> = {
   ScheduledTasks: '../../views/scheduled-tasks/index.vue',
   Notifications: '../../views/notifications/index.vue',
   Workflow: '../../views/workflow/index.vue',
+  // 批次六十三：Prompt Playground（菜单项，页头与菜单同键）。
+  PromptPlayground: '../../views/promptPlayground/index.vue',
 }
 
 /**
