@@ -11,6 +11,7 @@ Backward-compatible: PERAgentLoop.run() yields the same AgentEvent types as
 the old AgentLoop plus new event types (thinking, plan_*, reflection).
 """
 
+import asyncio
 import json
 import logging
 import time
@@ -2113,6 +2114,14 @@ class PERAgentLoop:
             run_state.pop("pending_approval", None)
             await self._save_checkpoint("approval_rollback")
             return "unavailable"
+        # 批次六十八：审批等待邮件通知（fire-and-forget；失败绝不影响暂停语义，
+        # 也不让 SMTP 延迟阻塞暂停路径）。
+        try:
+            from app.services.email_service import notify_approval_waiting
+
+            asyncio.create_task(notify_approval_waiting(self._checkpoint_task_id))
+        except Exception:  # noqa: BLE001 — 邮件是旁路
+            pass
         return "paused"
 
     async def _pause_for_plan_approval(

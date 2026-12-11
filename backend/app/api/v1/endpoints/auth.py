@@ -6,15 +6,16 @@ import hashlib
 import json
 import logging
 import secrets
+from datetime import UTC
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -25,17 +26,22 @@ from app.exceptions import (
     AppError,
     AuthenticationError,
     ConflictError,
+    MFARequiredError,
     NotFoundError,
     RateLimitError,
     ServiceUnavailableError,
     ValidationError,
 )
+from app.models.organization import Organization
 from app.models.user import User
 from app.models.user_audit import UserLoginSession
 from app.schemas.auth import ChangePasswordRequest, UpdateProfileRequest
-from app.services import sso_service
+from app.services import email_service, identity_rate_limit, sso_service
 from app.services.audit_service import audit_service
 from app.services.auth_service import _auth_failed, auth_service
+from app.services.invitation_service import invitation_service
+from app.services.mfa_service import mfa_service
+from app.services.password_reset_service import password_reset_service
 from app.services.permission_service import permission_service
 
 logger = logging.getLogger(__name__)
@@ -50,6 +56,10 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 class LoginRequest(BaseModel):
     username: str
     password: str
+    # 批次六十八：启用 MFA 的账号需要第二步验证码（TOTP 或一次性恢复码）。
+    # 二者都缺省 → 返回 ``MFA_REQUIRED`` 挑战，客户端展示输入框后重试。
+    totp_code: str | None = Field(default=None, max_length=32)
+    recovery_code: str | None = Field(default=None, max_length=64)
 
 
 class RegisterRequest(BaseModel):
@@ -195,10 +205,79 @@ async def _issue_login_tokens(db: AsyncSession, user: User, request: Request) ->
     }
 
 
+async def _enforce_mfa_challenge(
+    request: Request,
+    db: AsyncSession,
+    user: User,
+    *,
+    totp_code: str | None,
+    recovery_code: str | None,
+) -> None:
+    """密码正确后的第二步验证（批次六十八）。
+
+    - 未启用 MFA（或全局功能关闭）→ 直接放行；
+    - 已启用但未提供任何验证码 → ``MFA_REQUIRED`` 挑战（401，客户端据此
+      展示输入框；不签发任何 token）；
+    - 验证码错误 → 记一次登录失败（沿用账号锁定）+ 统一认证失败；
+    - TOTP 重放（步进 <= last_used_step）→ 拒绝；
+    - 恢复码一次性消费。
+
+    任何分支都**不**记录 secret/恢复码原文。
+    """
+    if not mfa_service.feature_enabled():
+        return
+    row = await mfa_service.get_enabled_row(db, user.id)
+    if row is None:
+        return
+    if not totp_code and not recovery_code:
+        raise MFARequiredError(detail={"mfa_required": True})
+
+    await identity_rate_limit.enforce(
+        "mfa_login",
+        str(user.id),
+        limit=int(getattr(settings, "MFA_VERIFY_MAX_PER_MINUTE", 10)),
+        window_seconds=60,
+    )
+    verified = False
+    used_recovery = False
+    if recovery_code:
+        verified = await mfa_service.consume_recovery_code(db, user.id, recovery_code)
+        used_recovery = verified
+    if not verified and totp_code:
+        verified = await mfa_service.verify_login_code(db, user.id, totp_code)
+
+    if not verified:
+        await auth_service.record_login_failure(user.username)
+        await audit_service.log_activity(
+            user_id=user.id,
+            action="mfa_login_failed",
+            target_type="auth",
+            target_id=str(user.id),
+            detail="两步验证失败",
+            request=request,
+        )
+        logger.warning("mfa_login_failed user_id=%s", user.id)
+        raise AuthenticationError("两步验证码无效")
+
+    await audit_service.log_activity(
+        user_id=user.id,
+        action="mfa_login",
+        target_type="auth",
+        target_id=str(user.id),
+        detail='{"recovery_code": true}' if used_recovery else '{"recovery_code": false}',
+        request=request,
+    )
+    # 密码步已清过一次；MFA 步也成功才算完整登录，再清一次防止上一步的
+    # 失败计数残留（例如先输错一次 TOTP 再输对）。
+    await auth_service.clear_login_failures(user.username)
+
+
 @router.post("/login", response_model=TokenResponse)
 async def login(
     request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
+    totp_code: str | None = Form(default=None),
+    recovery_code: str | None = Form(default=None),
     db: AsyncSession = Depends(get_db),
 ):
     """用户登录 (form-data)"""
@@ -210,6 +289,14 @@ async def login(
 
         if not user:
             raise AuthenticationError("用户名或密码错误")
+
+        await _enforce_mfa_challenge(
+            request,
+            db,
+            user,
+            totp_code=totp_code,
+            recovery_code=recovery_code,
+        )
 
         logger.info("Authentication successful. Proceeding to token generation.")
         data = await _issue_login_tokens(db, user, request)
@@ -256,6 +343,13 @@ async def login_json(
         user = await auth_service.authenticate_user(db, body.username, body.password)
         if not user:
             raise AuthenticationError("用户名或密码错误")
+        await _enforce_mfa_challenge(
+            request,
+            db,
+            user,
+            totp_code=body.totp_code,
+            recovery_code=body.recovery_code,
+        )
         data = await _issue_login_tokens(db, user, request)
         # 提交登录会话：refresh token 绑定了 session_id，会话行必须在返回前落库——
         # 否则 get_db 关闭时未提交事务被回滚，/auth/refresh 会对刚签发的 token 恒定 401。
@@ -424,6 +518,22 @@ async def refresh_token(body: RefreshRequest, db: AsyncSession = Depends(get_db)
             logger.warning(f"user_inactive: 用户 {user_id} 已被禁用，拒绝刷新")
             raise _auth_failed()
 
+        # 批次六十八：密码变更后，签发时间早于变更时刻的 refresh token 一律拒绝。
+        # 覆盖没有 session_id 的 refresh token（注册/历史签发），与密码重置的
+        # 「撤销全部登录会话」共同构成完整吊销面。
+        changed_at = getattr(user, "password_changed_at", None)
+        issued_at = payload.get("iat")
+        if changed_at is not None and issued_at is not None:
+            try:
+                changed_ts = changed_at.replace(tzinfo=UTC).timestamp()
+                if float(issued_at) < changed_ts - 1:
+                    logger.warning("refresh_rejected_after_password_change user_id=%s", user_id)
+                    raise AuthenticationError("密码已变更，请重新登录")
+            except AuthenticationError:
+                raise
+            except (TypeError, ValueError, OverflowError):
+                pass
+
         # 生成新的访问令牌（与登录 token 的 claims 保持一致）
         new_access_token = auth_service.create_access_token(
             data={
@@ -578,6 +688,340 @@ async def change_password(
     except Exception as e:
         logger.error(f"修改密码失败: {e}", exc_info=True)
         raise AppError("修改密码失败", detail=str(e) if settings.EXPOSE_EXCEPTION_DETAIL else None)
+
+
+# ── 批次六十八：两步验证（TOTP）──────────────────────────────────────────
+
+
+def _ensure_mfa_feature() -> None:
+    if not mfa_service.feature_enabled():
+        raise NotFoundError("两步验证未启用")
+
+
+class MfaCodeRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=32)
+
+
+class MfaPasswordCodeRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=128)
+    code: str = Field(min_length=1, max_length=32)
+
+
+@router.get("/mfa/status", response_model=dict, summary="两步验证状态")
+async def get_mfa_status(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _ensure_mfa_feature()
+    status = await mfa_service.status(db, current_user.id)
+    return {
+        "success": True,
+        "data": {
+            "enabled": status.enabled,
+            "enrolled": status.enrolled,
+            "recovery_codes_remaining": status.recovery_codes_remaining,
+            "enabled_at": status.enabled_at.isoformat() if status.enabled_at else None,
+        },
+    }
+
+
+@router.post("/mfa/enroll", response_model=dict, summary="开始绑定 TOTP（返回一次性 secret/URI）")
+async def mfa_enroll(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """生成 TOTP secret 并返回 otpauth URI；secret 仅此一次返回，不写日志。"""
+    _ensure_mfa_feature()
+    await identity_rate_limit.enforce(
+        "mfa_enroll", str(current_user.id), limit=5, window_seconds=60
+    )
+    secret, otpauth_uri = await mfa_service.enroll(db, current_user)
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="mfa_enroll_started",
+        target_type="auth",
+        target_id=str(current_user.id),
+        detail="已生成 TOTP secret，等待验证启用",
+        request=request,
+    )
+    return {
+        "success": True,
+        "message": "请使用身份验证器扫码并输入验证码完成绑定",
+        "data": {"secret": secret, "otpauth_uri": otpauth_uri},
+    }
+
+
+@router.post("/mfa/verify", response_model=dict, summary="验证 6 位码并启用 TOTP")
+async def mfa_verify(
+    body: MfaCodeRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _ensure_mfa_feature()
+    await identity_rate_limit.enforce(
+        "mfa_verify", str(current_user.id), limit=5, window_seconds=60
+    )
+    recovery_codes = await mfa_service.activate(db, current_user, body.code)
+    await db.commit()
+    await auth_service.clear_login_failures(current_user.username)
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="mfa_enabled",
+        target_type="auth",
+        target_id=str(current_user.id),
+        detail=f"两步验证已启用，生成 {len(recovery_codes)} 个恢复码",
+        request=request,
+    )
+    return {
+        "success": True,
+        "message": "两步验证已启用，请妥善保存恢复码（仅显示一次）",
+        "data": {"recovery_codes": recovery_codes},
+    }
+
+
+@router.post("/mfa/disable", response_model=dict, summary="关闭 TOTP（需密码 + 验证码）")
+async def mfa_disable(
+    body: MfaPasswordCodeRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _ensure_mfa_feature()
+    await identity_rate_limit.enforce(
+        "mfa_manage", str(current_user.id), limit=5, window_seconds=60
+    )
+    db_user = await db.get(User, current_user.id)
+    if db_user is None:
+        raise ValidationError("用户不存在")
+    if not auth_service.verify_password(body.password, db_user.hashed_password):
+        await auth_service.record_login_failure(db_user.username)
+        raise ValidationError("密码错误")
+    if not await mfa_service.verify_login_code(db, db_user.id, body.code):
+        raise ValidationError("验证码无效或已被使用")
+    await mfa_service.disable(db, db_user.id)
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=db_user.id,
+        action="mfa_disabled",
+        target_type="auth",
+        target_id=str(db_user.id),
+        detail="两步验证已关闭",
+        request=request,
+    )
+    return {"success": True, "message": "两步验证已关闭"}
+
+
+@router.post(
+    "/mfa/recovery-codes/regenerate",
+    response_model=dict,
+    summary="重新生成恢复码（需密码 + 验证码；旧码立即失效）",
+)
+async def mfa_regenerate_recovery_codes(
+    body: MfaPasswordCodeRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    _ensure_mfa_feature()
+    await identity_rate_limit.enforce(
+        "mfa_manage", str(current_user.id), limit=5, window_seconds=60
+    )
+    db_user = await db.get(User, current_user.id)
+    if db_user is None:
+        raise ValidationError("用户不存在")
+    if not auth_service.verify_password(body.password, db_user.hashed_password):
+        await auth_service.record_login_failure(db_user.username)
+        raise ValidationError("密码错误")
+    if not await mfa_service.verify_login_code(db, db_user.id, body.code):
+        raise ValidationError("验证码无效或已被使用")
+    codes = await mfa_service.regenerate_recovery_codes(db, db_user.id)
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=db_user.id,
+        action="mfa_recovery_codes_regenerated",
+        target_type="auth",
+        target_id=str(db_user.id),
+        detail=f"重新生成 {len(codes)} 个恢复码",
+        request=request,
+    )
+    return {
+        "success": True,
+        "message": "恢复码已重新生成，旧恢复码已全部失效（仅显示一次）",
+        "data": {"recovery_codes": codes},
+    }
+
+
+# ── 批次六十八：自助密码重置 ─────────────────────────────────────────────
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+    @field_validator("email")
+    @classmethod
+    def validate_email_length(cls, v: EmailStr) -> EmailStr:
+        if len(str(v)) > 100:
+            raise ValueError("邮箱长度不能超过100位")
+        return v
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_password(cls, v: str) -> str:
+        if len(v) < 8:
+            raise ValueError("密码长度不能少于8位")
+        if len(v) > 128:
+            raise ValueError("密码长度不能超过128位")
+        return v
+
+
+_GENERIC_FORGOT_RESPONSE = {
+    "success": True,
+    "message": "如果该邮箱已注册，我们已发送密码重置链接",
+}
+
+
+@router.post("/forgot-password", response_model=dict, summary="申请密码重置邮件")
+async def forgot_password(
+    body: ForgotPasswordRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """恒定响应防枚举；SMTP 全局未配置时明确 503（绝不假装发送成功）。"""
+    client_ip = _sso_client_ip(request)
+    normalized_email = str(body.email).strip().lower()
+    await identity_rate_limit.enforce(
+        "forgot_email",
+        normalized_email,
+        limit=int(getattr(settings, "PASSWORD_RESET_EMAIL_PER_HOUR", 3)),
+        window_seconds=3600,
+    )
+    await identity_rate_limit.enforce(
+        "forgot_ip",
+        client_ip,
+        limit=int(getattr(settings, "PASSWORD_RESET_IP_PER_HOUR", 10)),
+        window_seconds=3600,
+    )
+    if not await email_service.any_smtp_configured(db):
+        raise ServiceUnavailableError(
+            "邮件服务未配置，无法发送密码重置邮件",
+            error_code="SMTP_NOT_CONFIGURED",
+            detail={"smtp_configured": False},
+        )
+
+    user = (
+        await db.execute(select(User).where(func.lower(User.email) == normalized_email))
+    ).scalar_one_or_none()
+    if user is None or not user.is_active:
+        # 与命中分支完全相同的响应（含状态码/文案/结构）。
+        return _GENERIC_FORGOT_RESPONSE
+
+    raw_token = await password_reset_service.create_token(db, user)
+    await db.commit()
+    locale = await email_service.user_locale(db, user.id)
+    action_url = (
+        f"{email_service.frontend_base_url()}/reset-password?token={quote(raw_token, safe='')}"
+    )
+    await email_service.send_email(
+        db,
+        organization_id=user.organization_id,
+        recipient=user.email,
+        template="password_reset",
+        locale=locale,
+        context={
+            "user_name": user.full_name or user.username,
+            "action_url": action_url,
+            "expires_minutes": password_reset_service.ttl_minutes(),
+        },
+    )
+    await audit_service.log_activity(
+        user_id=user.id,
+        action="password_reset_requested",
+        target_type="auth",
+        target_id=str(user.id),
+        detail="已受理密码重置申请（未记录令牌）",
+        request=request,
+    )
+    return _GENERIC_FORGOT_RESPONSE
+
+
+@router.post("/reset-password", response_model=dict, summary="使用令牌重置密码")
+async def reset_password(
+    body: ResetPasswordRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    client_ip = _sso_client_ip(request)
+    await identity_rate_limit.enforce(
+        "password_reset_submit",
+        client_ip,
+        limit=int(getattr(settings, "PASSWORD_RESET_SUBMIT_PER_HOUR", 10)),
+        window_seconds=3600,
+    )
+    user = await password_reset_service.consume_token(db, body.token)
+    if user is None:
+        raise ValidationError("重置链接无效或已过期")
+    await auth_service.update_user_password(db, user.id, body.new_password)
+    revoked = await password_reset_service.revoke_sessions(db, user.id)
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=user.id,
+        action="password_reset_completed",
+        target_type="auth",
+        target_id=str(user.id),
+        detail=f"密码已通过邮件令牌重置，撤销 {revoked} 个登录会话",
+        request=request,
+    )
+    return {
+        "success": True,
+        "message": "密码重置成功，请使用新密码登录",
+        "data": {"revoked_sessions": revoked},
+    }
+
+
+# ── 批次六十八：接受组织邀请 ─────────────────────────────────────────────
+
+
+class InvitationAcceptRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+
+
+@router.post("/invitations/accept", response_model=dict, summary="接受组织邀请")
+async def accept_organization_invitation(
+    body: InvitationAcceptRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    invitation = await invitation_service.accept(db, body.token, current_user)
+    organization = (
+        await db.execute(select(Organization).where(Organization.id == invitation.organization_id))
+    ).scalar_one_or_none()
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="org_invitation_accepted",
+        target_type="organization",
+        target_id=str(invitation.organization_id),
+        detail=f"接受组织邀请（invitation_id={invitation.id}，role={invitation.role}）",
+        request=request,
+    )
+    return {
+        "success": True,
+        "message": "已加入组织",
+        "data": {
+            "organization_id": invitation.organization_id,
+            "organization_name": organization.name if organization is not None else None,
+            "role": invitation.role,
+        },
+    }
 
 
 # ── 企业 SSO（OIDC BFF MVP，批次十九 / 二十一）公开端点 ─────────────────

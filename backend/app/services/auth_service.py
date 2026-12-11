@@ -271,6 +271,14 @@ class AuthService:
         except Exception as e:
             logger.warning(f"Clear login failures failed (skip): {e}")
 
+    async def record_login_failure(self, username: str) -> None:
+        """公开入口（批次六十八）：MFA 第二步失败也计入登录失败锁定。"""
+        await self._record_login_failure(username)
+
+    async def clear_login_failures(self, username: str) -> None:
+        """公开入口：清除登录失败计数（MFA 成功后调用）。"""
+        await self._clear_login_failures(username)
+
     async def authenticate_user(
         self, db: AsyncSession, username: str, password: str
     ) -> User | None:
@@ -545,6 +553,7 @@ class AuthService:
         # bcrypt 在线程池执行，避免改密路径阻塞事件循环（issue #500）
         hashed_password = await asyncio.to_thread(self.hash_password, new_password)
         user.hashed_password = hashed_password
+        user.password_changed_at = utcnow()
         user.updated_at = datetime.now(UTC)
 
         await db.flush()

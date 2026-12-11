@@ -361,13 +361,31 @@ async def reset_user_password_admin(
                 raise AuthorizationError("无权重置该用户密码")
 
         user.hashed_password = auth_service.hash_password(body.new_password)
+        user.password_changed_at = utcnow()
+        # 批次六十八：管理员重置后撤销该用户全部登录会话（refresh token
+        # 绑定的 session 立即失效），避免旧会话继续续期。
+        revoked_sessions = 0
+        for session_row in (
+            (
+                await db.execute(
+                    select(UserLoginSession).where(
+                        UserLoginSession.user_id == user_id,
+                        UserLoginSession.is_active.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        ):
+            session_row.is_active = False
+            revoked_sessions += 1
         await _log_user_activity(
             db,
             current_user.id,
             action="reset_password",
             target_type="user",
             target_id=str(user_id),
-            detail=f"重置用户 {user.username} 的密码",
+            detail=f"重置用户 {user.username} 的密码（撤销 {revoked_sessions} 个登录会话）",
         )
         await db.commit()
         return {"message": "密码重置成功", "user_id": user_id}

@@ -15,6 +15,7 @@
 import json
 
 from fastapi import APIRouter, Depends, Query, Request
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import desc, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,6 +31,7 @@ from app.core.security import (
     require_org_admin,
     require_scope,
 )
+from app.core.time_utils import utcnow
 from app.exceptions import (
     AuthorizationError,
     NotFoundError,
@@ -38,6 +40,7 @@ from app.exceptions import (
     ValidationError,
 )
 from app.models.budget_alert import BudgetAlert
+from app.models.notification_outbox import NotificationOutbox
 from app.models.organization import Organization, user_organization
 from app.models.rbac import PermissionType
 from app.models.sso import OrganizationSsoDomain
@@ -61,7 +64,13 @@ from app.schemas.scim import (
     ScimTokenRevoked,
 )
 from app.schemas.sso import SsoConfigResponse, SsoConfigUpdate, SsoDomainRequest
-from app.services import scim_service, scim_settings_service, sso_service, workspace_service
+from app.services import (
+    email_service,
+    scim_service,
+    scim_settings_service,
+    sso_service,
+    workspace_service,
+)
 from app.services.audit_service import audit_service
 from app.services.organization_settings_service import (
     organization_settings_service,
@@ -845,3 +854,249 @@ organization_settings_router.include_router(scim_settings_router, prefix="/{orga
 
 
 organization_settings_router.include_router(outbound_webhooks_router, prefix="/{organization_id}")
+
+
+# ── 批次六十八：组织 SMTP / 邮件 outbox（管理员）────────────────────────
+
+
+SMTP_AUDIT_ACTION = "update_smtp_settings"
+SMTP_AUDIT_TARGET = "organization_smtp"
+
+
+class SmtpSettingsUpdate(BaseModel):
+    host: str = Field(min_length=1, max_length=255)
+    port: int = Field(default=587, ge=1, le=65535)
+    username: str | None = Field(default=None, max_length=255)
+    # None = 保留既有密码；空字符串 = 清除密码（无认证中继）。
+    password: str | None = Field(default=None, max_length=512)
+    from_email: EmailStr
+    from_name: str | None = Field(default=None, max_length=100)
+    use_tls: bool = True
+
+    @field_validator("from_email")
+    @classmethod
+    def validate_from_email_length(cls, v: EmailStr) -> EmailStr:
+        if len(str(v)) > 255:
+            raise ValueError("发件邮箱长度不能超过255位")
+        return v
+
+    @field_validator("host")
+    @classmethod
+    def validate_host(cls, v: str) -> str:
+        value = v.strip()
+        if any(ch in value for ch in "\r\n\t ") or not value:
+            raise ValueError("SMTP 主机格式不正确")
+        return value
+
+
+class SmtpTestRequest(BaseModel):
+    recipient: EmailStr | None = None
+
+    @field_validator("recipient")
+    @classmethod
+    def validate_recipient_length(cls, v: EmailStr | None) -> EmailStr | None:
+        if v is not None and len(str(v)) > 320:
+            raise ValueError("收件邮箱长度不能超过320位")
+        return v
+
+
+def _smtp_view(org_id: int, config) -> dict:
+    if config is None:
+        return {
+            "organization_id": org_id,
+            "configured": False,
+            "source": None,
+            "host": "",
+            "port": 587,
+            "username": "",
+            "from_email": "",
+            "from_name": "",
+            "use_tls": True,
+            "password": "",
+        }
+    view = config.masked()
+    view["organization_id"] = org_id
+    return view
+
+
+@router.get(
+    "/{organization_id}/smtp",
+    response_model=dict,
+    summary="获取组织 SMTP 配置（管理员；密码仅掩码）",
+)
+async def get_organization_smtp(
+    organization_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+    config = await email_service.resolve_smtp_config(db, organization_id)
+    return {"success": True, "data": _smtp_view(organization_id, config)}
+
+
+@router.put(
+    "/{organization_id}/smtp",
+    response_model=dict,
+    summary="保存组织 SMTP 配置（管理员，密码加密存储、审计不含密钥）",
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
+async def update_organization_smtp(
+    organization_id: int,
+    payload: SmtpSettingsUpdate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+    await email_service.save_smtp_config(
+        db,
+        organization_id,
+        host=payload.host,
+        port=payload.port,
+        username=payload.username,
+        password=payload.password,
+        from_email=str(payload.from_email),
+        from_name=payload.from_name,
+        use_tls=payload.use_tls,
+    )
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=SMTP_AUDIT_ACTION,
+        target_type=SMTP_AUDIT_TARGET,
+        target_id=str(organization_id),
+        detail=json.dumps(
+            {
+                "host": payload.host,
+                "port": payload.port,
+                "from_email": str(payload.from_email),
+                "use_tls": payload.use_tls,
+                "password_changed": payload.password is not None,
+            },
+            ensure_ascii=False,
+        ),
+        request=request,
+        db=db,
+    )
+    config = await email_service.resolve_smtp_config(db, organization_id)
+    return {
+        "success": True,
+        "message": "SMTP 配置已保存",
+        "data": _smtp_view(organization_id, config),
+    }
+
+
+@router.post(
+    "/{organization_id}/smtp/test",
+    response_model=dict,
+    summary="发送 SMTP 测试邮件（管理员；失败如实返回）",
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
+async def test_organization_smtp(
+    organization_id: int,
+    request: Request,
+    payload: SmtpTestRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+    recipient = (
+        str(payload.recipient) if payload is not None and payload.recipient else current_user.email
+    )
+    if not recipient:
+        raise ValidationError("缺少测试收件邮箱")
+    await email_service.send_test_email(db, organization_id, recipient)
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="smtp_test_sent",
+        target_type=SMTP_AUDIT_TARGET,
+        target_id=str(organization_id),
+        detail="SMTP 测试邮件发送成功（不记录收件人正文）",
+        request=request,
+        db=db,
+    )
+    return {"success": True, "message": "测试邮件已发送"}
+
+
+def _outbox_item(row) -> dict:
+    payload = row.payload if isinstance(row.payload, dict) else {}
+    return {
+        "id": row.id,
+        "recipient": row.recipient,
+        "template": payload.get("template"),
+        "locale": payload.get("locale"),
+        "status": row.status,
+        "attempts": row.attempts,
+        "next_retry_at": row.next_retry_at.isoformat() if row.next_retry_at else None,
+        "last_error": row.last_error,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "sent_at": row.sent_at.isoformat() if row.sent_at else None,
+    }
+
+
+@router.get(
+    "/{organization_id}/notification-outbox",
+    response_model=dict,
+    summary="邮件 outbox 列表（管理员；仅状态元数据）",
+)
+async def list_notification_outbox(
+    organization_id: int,
+    status: str | None = Query(default=None, max_length=20),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+    stmt = select(NotificationOutbox).where(NotificationOutbox.organization_id == organization_id)
+    if status:
+        stmt = stmt.where(NotificationOutbox.status == status)
+    rows = (
+        (
+            await db.execute(
+                stmt.order_by(desc(NotificationOutbox.id)).limit(max(1, min(int(limit), 200)))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {"success": True, "data": {"items": [_outbox_item(row) for row in rows]}}
+
+
+@router.post(
+    "/{organization_id}/notification-outbox/retry",
+    response_model=dict,
+    summary="重试组织邮件 outbox（管理员；failed 行重置后立即重试）",
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
+async def retry_notification_outbox(
+    organization_id: int,
+    limit: int = Query(default=20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _ensure_membership(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+    from sqlalchemy import update as sa_update
+
+    await db.execute(
+        sa_update(NotificationOutbox)
+        .where(
+            NotificationOutbox.organization_id == organization_id,
+            NotificationOutbox.status == "failed",
+        )
+        .values(status="pending", attempts=0, next_retry_at=utcnow())
+    )
+    await db.commit()
+    attempted = await email_service.process_due_outbox(
+        db, limit=limit, organization_id=organization_id
+    )
+    return {"success": True, "message": "已触发重试", "data": {"attempted": attempted}}
