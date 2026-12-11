@@ -592,6 +592,8 @@ async def _run_ast_subprocess(
         "required": ["code"],
     },
     tags=["code", "compute"],
+    # 批次五十九：执行任意代码不是幂等只读操作；失败不得自动重试/模型恢复重放。
+    semantic={"type": "mutating", "idempotent": False, "retry_safe": False},
     requires_auth=True,
     # HITL：宿主进程内执行任意代码 —— 声明高危，审批门（approval.py）据此判定。
     risk_level="high",
@@ -851,6 +853,9 @@ def _inject_org_filter(query: str, org_id: int) -> str:
         "required": ["query"],
     },
     tags=["code", "data"],
+    # 批次五十九：SQL 虽为 SELECT-only，但重复执行并非无成本/无竞争（锁、超时、
+    # 大结果集），失败后不得自动重试或进入模型恢复轮。
+    semantic={"type": "read_only", "idempotent": False, "retry_safe": False},
     requires_auth=True,
     # HITL：对组织库执行任意（只读）SQL —— 数据面高危，审批门据此判定。
     risk_level="high",

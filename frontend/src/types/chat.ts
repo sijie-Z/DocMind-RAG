@@ -14,6 +14,12 @@ export interface ChatMessage {
   thinking?: string
   /** E7：用户在生成中途点了「停止生成」——渲染「已停止」标记与继续提示（瞬态，不落库） */
   stopped?: boolean
+  /** 批次五十九：上游流中断（LLM_STREAM_INTERRUPTED）——保留已到达的部分正文并渲染「回答中断」标记 */
+  interrupted?: boolean
+  /** 中断时已收到的正文字符数（服务端诊断口径，来自 error 帧 partial_chars） */
+  interruptedChars?: number
+  /** 批次五十九：检索/重排部分降级（warning 事件 degradation）——渲染「部分能力降级」标记 */
+  degraded?: boolean
   // ── Agent 模式（useAgent=true）PER 事件落账（issue #289）───────────────
   // 聊天页此前对这 7 型事件（run_report/execution_context/retry_hint/
   // plan_start/plan_step/plan_complete/reflection）传输放行但零消费者，

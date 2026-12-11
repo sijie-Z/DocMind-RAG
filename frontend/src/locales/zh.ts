@@ -426,6 +426,10 @@ export default {
     thinkingLabel: '思考过程',
     generationStopped: '已停止',
     stoppedHint: '可继续提问或重新生成',
+    // 批次五十九：流式中断 / 检索部分降级
+    generationInterrupted: '回答中断',
+    interruptedHint: '已生成的部分未保存，可重新生成回答',
+    degradedNotice: '检索能力部分降级，回答可能不完整',
     suggestions: {
       summarize: '总结文档要点',
       summarizeDesc: '从知识库文档中提炼关键结论与出处',
@@ -2806,7 +2810,7 @@ export default {
       title: '我的草稿',
       subtitle: '作者私有；提交后进入组织评审，未批准不会生效。',
       empty: '暂无个人草稿',
-      status: { draft: '草稿', submitted: '已提交' },
+      status: { draft: '草稿', submitted: '已提交', discarded: '已丢弃' },
       notEffective: '个人草稿不进入运行时；提交并通过审核后才会生效。',
       edit: '编辑',
       submit: '提交评审',

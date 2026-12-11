@@ -440,3 +440,24 @@ async def test_org_skill_shadows_same_name_curated_in_planner_prompt(factory, mo
     system_prompt = messages[0]["content"]
     assert "- ai-podcast:" not in system_prompt
     assert "global-only" in system_prompt
+
+
+def test_executor_prompt_applies_curated_exclusions(monkeypatch):
+    """执行器路径同样应用组织>curated 遮蔽（不能只修规划器）。"""
+    from app.agent.curated_skills import curated_skill_registry
+    from app.agent.executor import Executor
+
+    monkeypatch.setattr(curated_skill_registry, "load_all", lambda: 0)
+    monkeypatch.setattr(
+        curated_skill_registry,
+        "list_summaries",
+        lambda: [
+            {"name": "ai-podcast", "description": "curated", "reference_count": 2},
+            {"name": "global-only", "description": "global", "reference_count": 1},
+        ],
+    )
+    executor = Executor(MagicMock(), AgentConfig(), MagicMock())
+    executor.curated_skill_exclusions = {"ai-podcast"}
+    text = executor._skills_index_text()
+    assert "- ai-podcast:" not in text
+    assert "global-only" in text

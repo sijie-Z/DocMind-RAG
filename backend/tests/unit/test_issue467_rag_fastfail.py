@@ -326,21 +326,25 @@ async def test_detected_unreachable_short_circuits_later_call_sites(monkeypatch)
 @pytest.mark.asyncio
 async def test_chat_stream_connection_error_fails_fast(monkeypatch):
     """生成链路同样快速失败：零 SDK 重试、不伪造回答（issue #467 修复前为
-    SDK 默认重试 + 长读超时）。"""
+    SDK 默认重试 + 长读超时）。批次五十九：系统模型失败抛结构化异常，
+    不再 yield「系统处理异常」文案（旧行为会被上层当正文落库）。"""
+    from app.rag.errors import LLMStreamInterruptedError
+
     monkeypatch.setattr(settings, "LLM_UNREACHABLE_COOLDOWN_SECONDS", 5.0)
     client = _FakeSDKClient([_connection_error()], max_retries=2, attempt_delay=0.2)
     pipeline = RAGPipeline(openai_client=client)
 
     started = time.perf_counter()
-    chunks = [
-        chunk
+    chunks: list[str] = []
+    with pytest.raises(LLMStreamInterruptedError) as exc_info:
         async for chunk in pipeline.chat_stream(
             "问题", [], enable_compression=False, enable_masking=False
-        )
-    ]
+        ):
+            chunks.append(chunk)
     elapsed = time.perf_counter() - started
 
-    assert chunks == ["系统处理异常，请重试"], "失败必须如实暴露，不得伪造答案"
+    assert chunks == [], "失败不得把错误文案当正文下发"
+    assert exc_info.value.partial_chars == 0, "建流前失败：未产出任何正文"
     assert client.attempts == 1, "连接类错误零 SDK 重试"
     # 主判据是 attempts（确定性，修前为 3 次）；墙钟仅作粗略上界——阈值放宽
     # 到 1s 以避免 CI 调度抖动 flake，时序判别由 attempts 承担。

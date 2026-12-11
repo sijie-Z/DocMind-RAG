@@ -157,14 +157,29 @@ class StepRunner:
                 continue
 
             except Exception as e:
-                last_error = StepError(str(e)[:200], error_type="unexpected", recoverable=True)
+                # 批次五十九：LLM 端点异常不再一律压成 "unexpected"（那会经
+                # retry_policy 的默认 fatal 策略把 5xx/429/不可达误判为 terminal）。
+                # 5xx/429/连接不可达/传输中断/超时 → 可重试的稳定错误码；
+                # 400/422/404/409/其它 4xx → terminal。非 LLM 异常保持 "unexpected"
+                # （可恢复性保守取 False：未知异常不自动重放副作用）。
+                from app.core.llm_failures import classify_llm_exception
+
+                classified = classify_llm_exception(e)
+                if classified is not None:
+                    error_type, recoverable = classified
+                else:
+                    error_type, recoverable = "unexpected", False
+                last_error = StepError(str(e)[:200], error_type=error_type, recoverable=recoverable)
                 logger.warning(
-                    "[%s] unexpected error: %s (attempt %d/%d)",
+                    "[%s] %s error: %s (attempt %d/%d)",
                     self.step_id,
+                    error_type,
                     str(e)[:80],
                     attempt + 1,
                     self.max_retries + 1,
                 )
+                if not recoverable:
+                    break  # terminal（调用方错误）→ 不再重试
                 continue
 
         # ── Retries exhausted — try fallback ──

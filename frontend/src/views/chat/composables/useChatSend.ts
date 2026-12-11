@@ -297,6 +297,16 @@ export function useChatSend(
         const placeholderIdx = messages.value.findIndex(m => m.id === aiMsgId)
         if (placeholderIdx >= 0) messages.value.splice(placeholderIdx, 1)
       }
+      // 批次五十九：上游流中断但已收到部分正文——保留气泡并打 interrupted 标记，
+      // 与「完成」明确区分（服务端不落库这段半截回答）。
+      if (!wasRegenerate && fullContent) {
+        const lastMsg = messages.value[messages.value.length - 1]
+        if (lastMsg && lastMsg.messageType === 'assistant' && lastMsg.id === aiMsgId) {
+          lastMsg.interrupted = true
+          lastMsg.interruptedChars =
+            typeof data.partial_chars === 'number' ? data.partial_chars : fullContent.length
+        }
+      }
       // 批次十四/六十一：组织配额用尽（WS 错误帧）按四语文案呈现，不当网络错误。
       if (data.code === 'ORG_TOKEN_QUOTA_EXCEEDED' || data.code === 'ORG_COST_QUOTA_EXCEEDED') {
         const detail = data.detail || {}
@@ -317,7 +327,9 @@ export function useChatSend(
       message.error(
         data.code === 'USER_LLM_REQUEST_FAILED'
           ? t('chat.userLlmRequestFailed')
-          : data.content || t('chat.sseError')
+          : data.code === 'LLM_STREAM_INTERRUPTED'
+            ? t('chat.interruptedHint')
+            : data.content || t('chat.sseError')
       )
     }
 
@@ -325,6 +337,14 @@ export function useChatSend(
     // 白名单静默丢弃，聊天页无任何提示；补订阅，content 原样提示并带 i18n 兜底。
     const onWarning = (data: SSEMessage) => {
       if (!ownsGeneration()) return
+      // 批次五十九：检索/重排部分降级——结构化字段标记到当前助手消息，
+      // 前端展示「部分能力降级」角标（content 仍按既有 warning 提示）。
+      if (data.degradation) {
+        const lastMsg = messages.value[messages.value.length - 1]
+        if (lastMsg && lastMsg.messageType === 'assistant') {
+          lastMsg.degraded = true
+        }
+      }
       message.warning(data.content || t('chat.sseWarning'))
     }
 

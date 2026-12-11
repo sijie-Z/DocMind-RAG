@@ -37,6 +37,7 @@ from app.agent.config import AgentConfig
 from app.agent.events import AgentEvent
 from app.agent.registry import canonical_tool_name, tool_registry
 from app.agent.usage import record_llm_call_error, record_llm_usage
+from app.core.llm_failfast import create_chat_completion, get_last_llm_attribution
 from app.core.llm_failures import (
     USER_LLM_REQUEST_FAILED_MESSAGE,
     UserLLMRequestError,
@@ -438,12 +439,17 @@ class Planner:
             # issue #510：墙钟从发起请求计到流读完（第一次 token 前的等待也计入）。
             llm_started = time.perf_counter()
             llm_recorded = False
-            stream = await self.client.chat.completions.create(
-                model=self.config.get_deep_model(),
+            stream = await create_chat_completion(
+                self.client,
+                # 批次五十九：planner 与其他 Agent LLM 调用统一走可 failover
+                # 入口（批次四十七链）；单次读预算 30s。个人模型客户端显式
+                # 禁用切换链（用户提示词不得落到服务端备用 provider）。
+                read_timeout=30.0,
+                allow_failover=not is_user_llm_client(self.client),
+                model=self.config.resolve_agent_model("deep"),
                 messages=messages,
                 temperature=0.1,
                 max_tokens=self.config.plan_max_tokens,
-                timeout=30.0,
                 stream=True,
                 # 流式调用默认不带 usage，显式索取（issue #202；DeepSeek 支持）。
                 # 可移植性注（#239 minor-4）：仅 DeepSeek / OpenAI 兼容端点实测；
@@ -496,6 +502,8 @@ class Planner:
                 ctx,
                 latency_ms=(time.perf_counter() - llm_started) * 1000,
                 messages=messages,
+                # 批次五十九：provider/model/failover 归因随成功调用落账。
+                attribution=get_last_llm_attribution(),
             )
             llm_recorded = True
 
@@ -573,7 +581,7 @@ class Planner:
             if not llm_recorded:
                 record_llm_call_error(
                     ctx,
-                    model=self.config.get_deep_model(),
+                    model=self.config.resolve_agent_model("deep"),
                     error=e,
                     latency_ms=(time.perf_counter() - llm_started) * 1000,
                     messages=messages,

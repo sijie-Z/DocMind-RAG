@@ -381,7 +381,7 @@ async def test_judge_failure_is_502_and_run_is_persisted(factory, monkeypatch):
     async def _resolve(_db, _user, **_kwargs):
         return _Resolution()
 
-    def _boom(_client, _model):
+    def _boom(_client, _model, **_kwargs):
         async def _fn(_case, _items):
             raise rubric_service.RubricJudgeUnavailableError("judge down")
 
@@ -431,7 +431,7 @@ async def test_judge_success_uses_injected_verdicts(factory, monkeypatch):
 
     captured = {}
 
-    def _fake_make(client, model):
+    def _fake_make(client, model, **_kwargs):
         captured["model"] = model
 
         async def _fn(case, items):

@@ -18,6 +18,7 @@ from app.core.llm_failures import (
     USER_LLM_REQUEST_FAILED_CODE,  # noqa: F401 — 兼容既有导入路径
     USER_LLM_REQUEST_FAILED_MESSAGE,  # noqa: F401 — 兼容既有导入路径
     UserLLMRequestError,  # noqa: F401 — 兼容既有导入路径
+    is_user_llm_client,
 )
 from app.core.prometheus import (
     LLM_LATENCY,
@@ -39,7 +40,12 @@ from app.core.prometheus import (
 from app.rag.cache import RetrievalCache, SemanticCache
 from app.rag.context_compressor import compress, compress_context_list, get_prompt_text
 from app.rag.context_window import build_rag_messages
-from app.rag.errors import LLMNotConfiguredError, RetrievalUnavailableError, is_timeout_error
+from app.rag.errors import (
+    LLMNotConfiguredError,
+    LLMStreamInterruptedError,
+    RetrievalUnavailableError,
+    is_timeout_error,
+)
 from app.rag.metrics import RAGMetrics
 from app.rag.query_processor import (
     QueryComplexityClassifier,
@@ -163,11 +169,17 @@ class RAGPipeline:
         debug: bool = False,
         search_mode: str | None = None,
         viewer_user_id: int | None = None,
+        degradation_sink: dict | None = None,
     ) -> tuple[list[dict[str, Any]], dict | None]:
         """检索入口：统一记录「每次检索返回条数」指标（含失败=0 次）。
 
         viewer_user_id：面向用户的检索必须传；用于从 DB 解析私有文档的
         ACL 可见集。不传则保持组织级行为（内部任务/对账脚本）。
+
+        degradation_sink（批次五十九）：可选可变字典；本次检索发生**部分降级**
+        （重排全链失败回退原序 / 部分子查询或检索臂失败但仍有结果）时，写入
+        只含机器码的结构化降级信息。正常路径与故障上抛路径不写，调用方可据
+        此在 SSE/debug 中如实展示「部分能力降级」，不依赖 debug=True。
 
         记录放在 pipeline 最低层而不是 facade：Agent 工作流等路径直接调用本方法，
         若只在 facade 记录，avg_docs_per_query 的人群会小于 retrieval_total。
@@ -183,6 +195,7 @@ class RAGPipeline:
                 debug=debug,
                 search_mode=search_mode,
                 viewer_user_id=viewer_user_id,
+                degradation_sink=degradation_sink,
             )
         except Exception:
             # 失败检索同样计入分母（0 条）：与 retrieval_total 的入口计数同人群。
@@ -225,6 +238,7 @@ class RAGPipeline:
         debug: bool = False,
         search_mode: str | None = None,
         viewer_user_id: int | None = None,
+        degradation_sink: dict | None = None,
     ) -> tuple[list[dict[str, Any]], dict | None]:
         """Retrieve relevant documents with caching and retry.
 
@@ -685,6 +699,15 @@ class RAGPipeline:
                         rerank_info.get("reason"),
                         rerank_info.get("attempts"),
                     )
+                    # 批次五十九：非 debug 调用方也可通过 sink 得知降级（只写机器码）。
+                    if degradation_sink is not None:
+                        degradation_sink["rerank"] = {
+                            "phase": "rerank",
+                            "code": "rerank_degraded",
+                            "status": "degraded",
+                            "path": str(rerank_info.get("path") or "unknown")[:64],
+                            "reason": str(rerank_info.get("reason") or "unknown")[:64],
+                        }
                 # #187：文档级多样性截断放在 rerank **之后**——先让 rerank 看到全部
                 # 候选（含同文档第 3+ 块）按相关度重排，再按文档计数截断。预算按查询
                 # 类型分档：条号直查 4/文档，普通语义查询 2/文档。
@@ -804,6 +827,18 @@ class RAGPipeline:
                     debug_info["retrieval_degraded"] = [
                         f"#{index}:{type(e).__name__}" for index, e in failures[:3]
                     ] + [r.split(":", 1)[0] for r in degraded_reasons[:3]]
+                # 批次五十九：非 debug 调用方经 sink 得到结构化降级（只含索引/机器码，
+                # 不含查询原文或异常正文）。
+                if degradation_sink is not None:
+                    degradation_sink["retrieval"] = {
+                        "phase": "retrieval",
+                        "code": "retrieval_degraded",
+                        "status": "degraded",
+                        "degraded_arms": sorted({r.split(":", 1)[0] for r in degraded_reasons})[:5],
+                        "failed_sub_queries": [
+                            f"#{index}:{type(e).__name__}" for index, e in failures[:3]
+                        ],
+                    }
 
             # 评分、重排、doc-cap/top-k 均已按 E 完成；strict 只在证据出口
             # 过滤 legacy，绝不把「未迁移」伪装成正常空结果或写入 cache。
@@ -968,6 +1003,10 @@ class RAGPipeline:
             raise LLMNotConfiguredError(
                 "LLM 服务未配置（未设置 DEEPSEEK_API_KEY 或启用本地模型），无法生成回答"
             )
+        # 批次五十九：只有**个人模型客户端**（创建时打 USER_LLM_CLIENT_ATTR）
+        # 禁用 failover 链——用户提示词不得被切到服务端备用 provider。服务端
+        # 默认客户端（含 openai-compat 显式传入的全局 client_override）仍可切换。
+        user_provider = is_user_llm_client(llm_client)
 
         # 防御性兜底：直接调用 chat_stream 时也不能绕开 strict provenance gate。
         context = _gate_source_provenance(context, query=query)
@@ -1099,6 +1138,9 @@ class RAGPipeline:
                 # LLM 端点不可达时不再等满 AI_STREAM_TIMEOUT（120s）或 SDK 重试。
                 # 读阶段仍沿用 AI_STREAM_TIMEOUT；流内容迭代不在本函数内重试。
                 read_timeout=float(settings.AI_STREAM_TIMEOUT),
+                # 批次五十九：个人模型客户端禁用 failover（跨租户提示词外泄）；
+                # 服务端客户端保持批次四十七的切换链。
+                allow_failover=not user_provider,
                 model=model,
                 messages=messages,
                 stream=True,
@@ -1152,7 +1194,7 @@ class RAGPipeline:
 
         except Exception as e:
             LLM_REQUEST_ERRORS.inc()
-            if client_override is not None:
+            if user_provider:
                 # 个人设置密钥不得写日志：异常文本可能回显 key 片段，只记录异常类型。
                 logger.error("LLM streaming failed (user provider): %s", type(e).__name__)
                 if raise_user_errors:
@@ -1160,8 +1202,13 @@ class RAGPipeline:
                 # 直接调用方（非聊天链路）保留可操作文案，不泄露上游文本。
                 yield USER_LLM_REQUEST_FAILED_MESSAGE
             else:
+                # 批次五十九：系统模型流失败不得把「系统处理异常」当正文 yield——
+                # 上层会逐字累加并作为助手回答落库。改为抛结构化异常：调用方
+                # 发 error 帧（固定文案 + 错误码）且不持久化错误文案。
+                # 服务端 client_override（如 OpenAI 兼容入口）同样走此分支，
+                # 保证 COMPLETION_INTERRUPTED 错误码可达。
                 logger.error(f"LLM streaming failed: {e}", exc_info=True)
-                yield "系统处理异常，请重试"
+                raise LLMStreamInterruptedError(partial_chars=len(full_response)) from e
             return
 
         # 流完成后的掩码回传不属于「上游调用失败」：这里即使出错，也不能

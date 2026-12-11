@@ -433,8 +433,10 @@ async def test_import_body_bytes_bound_without_content_length(factory):
     class _FakeRequest:
         headers: dict[str, str] = {}
 
-        async def body(self) -> bytes:
-            return b"x" * (skill_bundle_service.MAX_IMPORT_REQUEST_BYTES + 1)
+        async def stream(self):
+            # 无 Content-Length 的 chunked 体：分块累计越界即拒绝。
+            yield b"x" * (skill_bundle_service.MAX_IMPORT_REQUEST_BYTES)
+            yield b"overflow"
 
     async with factory() as db:
         with pytest.raises(PayloadTooLargeError) as excinfo:

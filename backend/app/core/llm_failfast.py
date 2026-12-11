@@ -450,12 +450,36 @@ def _safe_model_name(kwargs: dict[str, Any]) -> str:
     return model if isinstance(model, str) else ""
 
 
-async def _create_with_failover(client, *, read_timeout: float, chain, **kwargs: Any):
+def _record_attribution(attribution: LLMAttribution, sink: dict[str, Any] | None) -> None:
+    """写 contextvar +（可选）跨任务 sink。
+
+    ``StepRunner`` 用 ``asyncio.wait_for`` 把调用包进独立 Task，Task 内对
+    contextvar 的写入不会回传到调用方上下文——executor 主调用点因此还必须
+    用可变 dict 承接归因（批次五十九评审发现，不能只在 contextvar）。
+    """
+    _llm_attribution.set(attribution)
+    if sink is not None:
+        try:
+            sink["attribution"] = attribution
+        except Exception:  # noqa: BLE001 — 归因 sink 不得打断主调用
+            pass
+
+
+async def _create_with_failover(
+    client,
+    *,
+    read_timeout: float,
+    chain,
+    attribution_sink: dict[str, Any] | None = None,
+    **kwargs: Any,
+):
     """主调用 + 备用链执行器（仅在 failover 开启时进入）。语义见模块 docstring。"""
     started = time.monotonic()
     primary_model = _safe_model_name(kwargs)
     attempts: list[tuple[str, str]] = []
     _llm_attribution.set(None)
+    if attribution_sink is not None:
+        attribution_sink.pop("attribution", None)
 
     try:
         result = await _create_single(client, read_timeout=read_timeout, **kwargs)
@@ -472,8 +496,9 @@ async def _create_with_failover(client, *, read_timeout: float, chain, **kwargs:
             (time.monotonic() - started) * 1000.0,
         )
     else:
-        _llm_attribution.set(
-            LLMAttribution(provider="primary", model=primary_model, failover=False)
+        _record_attribution(
+            LLMAttribution(provider="primary", model=primary_model, failover=False),
+            attribution_sink,
         )
         return result
 
@@ -522,8 +547,9 @@ async def _create_with_failover(client, *, read_timeout: float, chain, **kwargs:
             )
             continue
         _clear_provider_failure(key)
-        _llm_attribution.set(
-            LLMAttribution(provider=provider.name, model=provider.model, failover=True)
+        _record_attribution(
+            LLMAttribution(provider=provider.name, model=provider.model, failover=True),
+            attribution_sink,
         )
         logger.info(
             "llm_failover event=switched from=primary to=%s reason=%s from_model=%s "
@@ -566,7 +592,15 @@ async def _create_single(client, *, read_timeout: float, **kwargs: Any):
     timeout = _build_timeout(read_timeout)
     # SDK 级重试关闭：连接类错误必须零重试；瞬时故障由下方循环控制——
     # 两套重试叠加会让退避时间成倍放大（issue #467 的 11s 路径之一）。
-    fast_client = client.with_options(max_retries=0, timeout=timeout)
+    # 鸭子类型客户端（单测替身 / 非 SDK 适配器）没有 with_options 时保持原对象：
+    # 语义不变（调用方本就依赖其自身超时/重试），不能因此把测试或适配器打死。
+    # 用**类**上的 with_options 判定，而不是实例属性：MagicMock 对任意属性都
+    # 返回可调用替身，会把真实配置的 create 替身挡在 with_options 副本后面。
+    with_options = getattr(type(client), "with_options", None)
+    if callable(with_options):
+        fast_client = client.with_options(max_retries=0, timeout=timeout)
+    else:
+        fast_client = client
     max_retries = max(0, int(settings.LLM_TRANSIENT_MAX_RETRIES))
     retries_taken = 0
     while True:
@@ -601,7 +635,14 @@ async def _create_single(client, *, read_timeout: float, **kwargs: Any):
             raise
 
 
-async def create_chat_completion(client, *, read_timeout: float, **kwargs: Any):
+async def create_chat_completion(
+    client,
+    *,
+    read_timeout: float,
+    allow_failover: bool = True,
+    attribution_sink: dict[str, Any] | None = None,
+    **kwargs: Any,
+):
     """调用 ``client.chat.completions.create``，带连接级 fast-fail 与可选故障切换。
 
     failover 关闭（默认）时，本函数与修前完全同路径：直接执行
@@ -611,12 +652,27 @@ async def create_chat_completion(client, *, read_timeout: float, **kwargs: Any):
     建流前超时）下按链顺序切换，备用 provider 使用自己的 ``model`` 与
     ``timeout_seconds``（缺省沿用 ``read_timeout``）。流式调用同样适用——
     只要 ``await`` 尚在建立流对象，失败即可切换；返回流之后的中断不切换。
+
+    ``allow_failover=False``（批次五十九）：调用方显式禁用切换链。用于**个人
+    模型客户端**（用户自带 key/base URL）——把用户提示词切到服务端备用
+    provider 属于跨租户数据外泄，必须只保留连接级 fast-fail / 有限重试。
+    ``attribution_sink``（批次五十九）：可选可变 dict；成功时写入
+    ``sink["attribution"] = LLMAttribution``。用于 ``asyncio.wait_for`` 等
+    跨 Task 边界（Task 内 contextvar 写入不会回传到调用方）。两个参数都不会
+    透传给 SDK。
     """
-    chain = _failover_chain()
+    chain = _failover_chain() if allow_failover else None
     if chain is None:
         result = await _create_single(client, read_timeout=read_timeout, **kwargs)
-        _llm_attribution.set(
-            LLMAttribution(provider="primary", model=_safe_model_name(kwargs), failover=False)
+        _record_attribution(
+            LLMAttribution(provider="primary", model=_safe_model_name(kwargs), failover=False),
+            attribution_sink,
         )
         return result
-    return await _create_with_failover(client, read_timeout=read_timeout, chain=chain, **kwargs)
+    return await _create_with_failover(
+        client,
+        read_timeout=read_timeout,
+        chain=chain,
+        attribution_sink=attribution_sink,
+        **kwargs,
+    )

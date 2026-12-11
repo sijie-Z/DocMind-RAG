@@ -613,6 +613,36 @@ async def export_org_skill_bundle(
     return {"success": True, "data": bundle}
 
 
+async def _read_body_with_limit(request: Request, max_bytes: int) -> bytes:
+    """按上限流式读取请求体：分块累计，超限立即 413，绝不先全量缓冲。
+
+    ``Content-Length`` 只作快速失败（可被伪造/缺失）；权威判定是**实际读取
+    字节数**。chunked / 无 Content-Length 的请求同样在跨越上限时立即拒绝。
+    """
+    declared = request.headers.get("content-length")
+    if declared:
+        try:
+            if int(declared) > max_bytes:
+                raise PayloadTooLargeError(
+                    "技能包请求体超过 8MB 上限", detail={"max_body_bytes": max_bytes}
+                )
+        except ValueError:
+            # 非法 Content-Length 不信任；继续按实际读取字节判长。
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            raise PayloadTooLargeError(
+                "技能包请求体超过 8MB 上限", detail={"max_body_bytes": max_bytes}
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _resolve_import_target_org(
     db: AsyncSession, current_user: User, target_organization_id: int | None
 ) -> int:
@@ -640,21 +670,7 @@ async def import_org_skill_bundle(
     Pydantic 解析阶段吃满内存；损坏 zip 由 ``parse_bundle_archive`` 收敛为 400。
     """
     max_bytes = skill_bundle_service.MAX_IMPORT_REQUEST_BYTES
-    declared = request.headers.get("content-length")
-    if declared:
-        try:
-            if int(declared) > max_bytes:
-                raise PayloadTooLargeError(
-                    "技能包请求体超过 8MB 上限", detail={"max_body_bytes": max_bytes}
-                )
-        except ValueError:
-            # 非法 Content-Length 不信任；继续按实际读取字节判长。
-            pass
-    raw = await request.body()
-    if len(raw) > max_bytes:
-        raise PayloadTooLargeError(
-            "技能包请求体超过 8MB 上限", detail={"max_body_bytes": max_bytes}
-        )
+    raw = await _read_body_with_limit(request, max_bytes)
     try:
         body = SkillBundleImportRequest.model_validate_json(raw)
     except PydanticValidationError as exc:

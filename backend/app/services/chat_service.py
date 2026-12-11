@@ -26,7 +26,11 @@ from app.models.chat import (
 )
 from app.models.prompt import PromptTemplate
 from app.rag.cache import SemanticCache, acl_generation
-from app.rag.errors import LLMNotConfiguredError, RetrievalUnavailableError
+from app.rag.errors import (
+    LLMNotConfiguredError,
+    LLMStreamInterruptedError,
+    RetrievalUnavailableError,
+)
 from app.rag.pipeline import (
     USER_LLM_REQUEST_FAILED_MESSAGE,
     UserLLMRequestError,
@@ -794,6 +798,9 @@ async def run_rag_pipeline(
     context_results: list[dict] = []
     active_doc_ids = [str(fid) for fid in file_ids if fid] if file_ids else bound_doc_ids
     debug_info: dict | None = None
+    # 批次五十九：部分降级（重排回退原序 / 部分召回臂失败但有结果）经 sink
+    # 结构化收集——不依赖 debug=True，生成前以 warning 事件暴露给前端。
+    degradation: dict = {}
     # issue #292：检索后端故障（服务异常/超时）不得伪装成「知识库无相关内容」。
     # 三态语义在 pipeline 层区分（正常空 / 服务故障 / 超时），这里接住故障态做
     # 诚实降级：严格模式如实拒答；非严格模式直答但明确告知检索服务不可用。
@@ -808,6 +815,7 @@ async def run_rag_pipeline(
                 org_policy.retrieval_top_k if org_policy.retrieval_top_k is not None else 8,
                 document_ids=active_doc_ids,
                 debug=debug,
+                degradation_sink=degradation,
                 **({"viewer_user_id": user_id} if user_id else {}),
             )
             if file_ids:
@@ -823,6 +831,7 @@ async def run_rag_pipeline(
                 search_org_id,
                 org_policy.retrieval_top_k if org_policy.retrieval_top_k is not None else 5,
                 debug=debug,
+                degradation_sink=degradation,
                 **({"viewer_user_id": user_id} if user_id else {}),
             )
         except SourceProvenanceUnavailableError as e:
@@ -934,6 +943,35 @@ async def run_rag_pipeline(
             )
         )
 
+    # 批次五十九：部分降级可见（不依赖 debug 开关）。固定文案 + 结构化机器码；
+    # 前端据 degradation 字段展示「部分能力降级」，不臆造原因、不泄露异常正文。
+    if degradation:
+        _emit(
+            RAGEvent(
+                type="warning",
+                content="检索能力部分降级（重排或部分召回路径未生效），回答可能不完整",
+                debug_data={"degradation": degradation},
+                conversation_id=conversation_id or "",
+            )
+        )
+
+    # 批次五十九：strict 模式「检索成功但无证据」确定性拒答——不依赖提示词，
+    # 也不发起任何 LLM 调用。覆盖两种形态：① strict 未绑定文档（当前不执行
+    # 组织级检索）→ 无证据；② 绑定/检索后确实零命中。故障态已在上方单独拒答。
+    if strict_mode and retrieval_unavailable is None and not context_results:
+        _emit(
+            RAGEvent(
+                type="error",
+                content=(
+                    "严格模式下未检索到可用于作答的文档证据，已拒绝作答；"
+                    "请先选择相关文档或补充知识库内容后重试"
+                ),
+                debug_data={"error_code": "STRICT_NO_EVIDENCE"},
+                conversation_id=conversation_id or "",
+            )
+        )
+        return
+
     sources_list = build_sources_list(context_results, query=user_content)
     if retrieval_unavailable is None:
         # 故障态不是「回答未命中来源」：不污染 groundedness 质量口径（issue #292），
@@ -1036,6 +1074,21 @@ async def run_rag_pipeline(
             )
         )
         return
+    except LLMStreamInterruptedError as e:
+        # 批次五十九：系统模型流中断（建流前或中途）——只发结构化 error 帧，
+        # 绝不把「系统处理异常」或未标记的半截回答当作助手回答落库/写记忆。
+        _emit(
+            RAGEvent(
+                type="error",
+                content="回答生成中断，已生成的部分内容未保存；请重试",
+                conversation_id=conversation_id,
+                debug_data={
+                    "error_code": "LLM_STREAM_INTERRUPTED",
+                    "partial_chars": e.partial_chars,
+                },
+            )
+        )
+        return
 
     # 还原引用型占位符（LLM 引用的 [PHONE_3] 等来自检索上下文/用户提问的真实信息）；
     # 模型自行新生成的 PII 占位符不在映射内，保持掩码状态。
@@ -1048,11 +1101,30 @@ async def run_rag_pipeline(
             logger.warning(f"PII unmask failed (non-fatal): {e}")
 
     cited_indices = set(int(m) for m in re.findall(r"\[(\d+)\]", full_response))
-    cited_sources = (
-        [{**src, "cited": True} for i, src in enumerate(sources_list, 1) if i in cited_indices]
-        if cited_indices
-        else sources_list[:3]
-    )
+    # 批次五十九：引用校验。strict 模式禁止「无引用静默回退前 3 个来源」：
+    # 只保留真实存在的 1-based 引用；没有任何有效引用时明确标记 best_effort，
+    # 由 warning 事件 + 落库 meta 对外可见。非 strict 保持既有回退语义。
+    valid_cited_indices = {i for i in cited_indices if 1 <= i <= len(sources_list)}
+    citation_validation = ""
+    best_effort = False
+    if strict_mode:
+        if valid_cited_indices:
+            citation_validation = "ok"
+            cited_sources = [
+                {**src, "cited": True}
+                for i, src in enumerate(sources_list, 1)
+                if i in valid_cited_indices
+            ]
+        else:
+            citation_validation = "missing" if not cited_indices else "invalid"
+            best_effort = True
+            cited_sources = []
+    else:
+        cited_sources = (
+            [{**src, "cited": True} for i, src in enumerate(sources_list, 1) if i in cited_indices]
+            if cited_indices
+            else sources_list[:3]
+        )
 
     if await _session_cleared_since(session, conversation_id, run_started_at):
         _emit(
@@ -1063,6 +1135,20 @@ async def run_rag_pipeline(
             )
         )
         return
+
+    if best_effort:
+        _emit(
+            RAGEvent(
+                type="warning",
+                content="严格模式下回答未包含有效引用，已标记为尽力回答；请核对来源或补充文档后重试",
+                debug_data={
+                    "citation_validation": citation_validation,
+                    "best_effort": True,
+                },
+                conversation_id=conversation_id or "",
+            )
+        )
+
     _emit(
         RAGEvent(
             type="message",
@@ -1074,12 +1160,20 @@ async def run_rag_pipeline(
         )
     )
 
+    meta_data: dict = {
+        "sources": cited_sources,
+        "citations_used": sorted(valid_cited_indices if strict_mode else cited_indices),
+    }
+    if strict_mode:
+        meta_data["citation_validation"] = citation_validation
+        if best_effort:
+            meta_data["best_effort"] = True
     saved = await _persist_assistant_message(
         session,
         conversation_id=conversation_id,
         message_id=ai_msg_id,
         content=full_response,
-        meta_data={"sources": cited_sources, "citations_used": sorted(cited_indices)},
+        meta_data=meta_data,
         replace_existing=regenerate_target is not None,
     )
     if not saved:

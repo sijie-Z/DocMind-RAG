@@ -144,6 +144,16 @@ def build_run_report(ctx: ExecutionContext, final_output: str = "") -> dict[str,
         value = getattr(ctx, key, None)
         if value is not None and value != "":
             report[key] = str(value)
+    # 批次五十九：provider/model/failover 归因（只在有成功调用时出现）。
+    # 只投影固定标识计数；不含密钥、base_url 或提示词/响应正文。
+    attribution = getattr(ctx, "llm_attribution", None)
+    if isinstance(attribution, dict) and attribution.get("calls"):
+        report["llm_attribution"] = {
+            "providers": dict(attribution.get("providers") or {}),
+            "models": dict(attribution.get("models") or {}),
+            "calls": int(attribution.get("calls") or 0),
+            "failover_calls": int(attribution.get("failover_calls") or 0),
+        }
     final_artifact = ctx.artifacts.get("final_synthesis")
     if isinstance(final_artifact, dict):
         # Final tokens are already included in total_tokens by record_llm_usage.
@@ -186,6 +196,21 @@ def render_run_report_text(report: dict[str, Any]) -> str:
     lines.append(f"Goal:  {report['goal'] or '(unset)'}")
     lines.append(f"Duration: {report['duration_ms']} ms")
     lines.append(f"Tokens:   {report.get('total_tokens', 0)}")
+    # 批次五十九：provider/model/failover 归因（只在有成功调用时渲染）。
+    # 只输出固定标识计数；不含密钥、base_url 或提示词/响应正文。
+    attribution = report.get("llm_attribution")
+    if attribution:
+        providers = ", ".join(
+            f"{name}={count}" for name, count in sorted(attribution.get("providers", {}).items())
+        )
+        models = ", ".join(
+            f"{name}={count}" for name, count in sorted(attribution.get("models", {}).items())
+        )
+        lines.append(
+            f"LLM:      calls={attribution.get('calls', 0)} "
+            f"failover={attribution.get('failover_calls', 0)} "
+            f"providers=[{providers}] models=[{models}]"
+        )
     # 版本/实验标签只在存在时渲染；不输出提示词正文。
     labels = [(key, report[key]) for key in PROMPT_METADATA_FIELDS if report.get(key)]
     if labels:

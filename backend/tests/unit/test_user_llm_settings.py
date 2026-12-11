@@ -502,6 +502,7 @@ class _FakeStream:
 
 class TestPipelineOverride:
     async def test_chat_stream_uses_client_override_and_model(self, monkeypatch):
+        from app.core.llm_failures import mark_user_llm_client
         from app.rag.pipeline import RAGPipeline
 
         captured: dict = {}
@@ -509,10 +510,12 @@ class TestPipelineOverride:
         async def fake_create(client, **kwargs):
             captured["client"] = client
             captured["model"] = kwargs.get("model")
+            captured["allow_failover"] = kwargs.get("allow_failover")
             return _FakeStream()
 
         monkeypatch.setattr("app.rag.pipeline.create_chat_completion", fake_create)
-        override = object()
+        override = SimpleNamespace()
+        mark_user_llm_client(override)
         pipeline = RAGPipeline(openai_client=object())
         chunks = [
             c
@@ -529,6 +532,7 @@ class TestPipelineOverride:
         assert chunks == []
         assert captured["client"] is override
         assert captured["model"] == "user-model"
+        assert captured["allow_failover"] is False, "个人客户端必须禁用 failover"
 
     async def test_chat_stream_without_override_uses_pipeline_client(self, monkeypatch):
         from app.rag.pipeline import RAGPipeline
@@ -562,6 +566,10 @@ class TestPipelineOverride:
 
         monkeypatch.setattr("app.rag.pipeline.create_chat_completion", fake_create)
         pipeline = RAGPipeline(openai_client=object())
+        failing = _FailingClient()
+        from app.core.llm_failures import mark_user_llm_client
+
+        mark_user_llm_client(failing)
         with caplog.at_level(logging.ERROR, logger="app.rag.pipeline"):
             chunks = [
                 c
@@ -571,7 +579,7 @@ class TestPipelineOverride:
                     [],
                     system_prompt_override="sys",
                     enable_masking=False,
-                    client_override=_FailingClient(),
+                    client_override=failing,
                 )
             ]
         assert chunks == [
@@ -592,6 +600,10 @@ class TestPipelineOverride:
 
         monkeypatch.setattr("app.rag.pipeline.create_chat_completion", fake_create)
         pipeline = RAGPipeline(openai_client=object())
+        failing = _FailingClient()
+        from app.core.llm_failures import mark_user_llm_client
+
+        mark_user_llm_client(failing)
         with pytest.raises(UserLLMRequestError):
             async for _ in pipeline.chat_stream(
                 "q",
@@ -599,7 +611,7 @@ class TestPipelineOverride:
                 [],
                 system_prompt_override="sys",
                 enable_masking=False,
-                client_override=_FailingClient(),
+                client_override=failing,
                 raise_user_errors=True,
             ):
                 pass
@@ -622,6 +634,7 @@ class _FakeRag:
         search_mode=None,
         debug=False,
         viewer_user_id=None,
+        **kwargs,
     ):
         return [], None
 

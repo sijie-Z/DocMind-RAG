@@ -69,6 +69,27 @@ class LLMNotConfiguredError(RuntimeError):
     """
 
 
+class LLMStreamInterruptedError(RuntimeError):
+    """RAG 答案生成流被上游中断 —— 绝不把错误文案当回答正文。
+
+    批次五十九：此前 ``RAGPipeline.chat_stream`` 在系统模型流失败时
+    ``yield "系统处理异常，请重试"``，上层聊天链把它当正文逐字累加、落库
+    并写记忆——用户会话里沉淀下一条假答案。现在改为抛出本异常：
+
+    - ``partial_chars``：已经 yield 给调用方的正文字符数（0 = 建流前失败，
+      >0 = 流中途中断）。**不携带任何正文**（正文可能含 PII/密钥，且调用方
+      自己已经收到已生成的 chunk）；
+    - 调用方契约：emit 结构化 error 帧（固定文案 + ``error_code``），
+      不持久化错误文案，也不把未标记的部分回答当完整答案落库。
+    """
+
+    error_type = "llm_stream_interrupted"
+
+    def __init__(self, *, partial_chars: int = 0) -> None:
+        self.partial_chars = max(0, int(partial_chars))
+        super().__init__(f"LLM stream interrupted (partial_chars={self.partial_chars})")
+
+
 class EvalJudgeUnavailableError(RuntimeError):
     """RAG 评估评委（LLM-as-judge）不可用 —— 分数不可知，绝不等于「0 分」（issue #301）。
 
