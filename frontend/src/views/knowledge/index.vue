@@ -1,5 +1,7 @@
 <template>
-  <div class="knowledge-page h-full min-h-0 flex flex-col bg-gradient-to-b from-slate-50/80 to-slate-100/60 dark:from-gray-950 dark:to-gray-900/80 transition-colors duration-300">
+  <div class="knowledge-page h-full min-h-0 flex flex-col bg-gradient-to-b from-slate-50/80 to-slate-100/60 dark:from-gray-950 dark:to-gray-900/80 transition-colors duration-300" data-testid="knowledge-page">
+    <div v-if="loading" data-testid="knowledge-loading" class="sr-only">loading</div>
+    <div v-if="loadError" data-testid="knowledge-load-error" class="sr-only">error</div>
     <div class="min-w-0 flex-1 overflow-y-auto p-5 lg:p-8">
       <div class="mx-auto min-w-0 max-w-7xl space-y-6">
 
@@ -33,6 +35,7 @@
                 round
                 class="w-full"
                 size="medium"
+                data-testid="knowledge-search"
               >
                 <template #prefix>
                   <n-icon class="text-slate-400"><SearchOutline /></n-icon>
@@ -44,12 +47,13 @@
               round
               size="medium"
               class="shadow-lg shadow-blue-500/25"
+              data-testid="knowledge-upload-open"
               @click="showUploadModal = true"
             >
               <template #icon><n-icon><CloudUploadOutline /></n-icon></template>
               {{ t('knowledge.upload') }}
             </n-button>
-            <n-button secondary circle size="medium" :aria-label="t('knowledge.actionRefresh')" @click="loadKnowledgeBases">
+            <n-button secondary circle size="medium" :aria-label="t('knowledge.actionRefresh')" data-testid="knowledge-refresh" @click="loadKnowledgeBases">
               <template #icon><n-icon><RefreshOutline /></n-icon></template>
             </n-button>
             <n-button secondary size="medium" @click="$router.push('/knowledge/graph')">
@@ -165,7 +169,7 @@
               :description="loadErrorMsg || t('knowledge.loadFailedDesc')"
             >
               <template #footer>
-                <n-button type="primary" round @click="loadKnowledgeBases">
+                <n-button type="primary" round data-testid="knowledge-retry" @click="loadKnowledgeBases">
                   {{ t('common.retry') }}
                 </n-button>
               </template>
@@ -184,7 +188,7 @@
             <div v-if="viewMode === 'grid'">
               <n-grid :x-gap="16" :y-gap="16" cols="1 s:2 m:3 l:4 xl:5" responsive="screen">
                 <n-gi v-for="item in filteredKnowledgeBases" :key="item.id">
-                  <div class="group relative bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 hover:border-blue-400 dark:hover:border-blue-500 transition-all duration-300 hover:shadow-lg overflow-hidden flex flex-col h-[228px]">
+                  <div class="group relative bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 hover:border-blue-400 dark:hover:border-blue-500 transition-all duration-300 hover:shadow-lg overflow-hidden flex flex-col h-[228px]" data-testid="knowledge-doc-row" :data-doc-id="item.id">
                     
                     <!-- 顶部状态条 -->
                     <div class="absolute top-0 left-0 right-0 h-1 bg-gray-100 dark:bg-gray-700 group-hover:bg-blue-500 transition-colors"></div>
@@ -209,7 +213,7 @@
                         </div>
                         <div class="flex-1 min-w-0">
                           <h3 class="font-medium text-gray-900 dark:text-gray-100 truncate text-sm leading-tight mb-1" :title="item.title">
-                            <router-link :to="documentRoute(item)" class="text-gray-900 no-underline hover:text-blue-700 hover:underline focus-visible:underline dark:text-gray-100 dark:hover:text-blue-400">
+                            <router-link :to="documentRoute(item)" class="text-gray-900 no-underline hover:text-blue-700 hover:underline focus-visible:underline dark:text-gray-100 dark:hover:text-blue-400" data-testid="knowledge-doc-title" :data-doc-id="item.id">
                               {{ item.title }}
                             </router-link>
                           </h3>
@@ -285,7 +289,7 @@
                         <div class="flex gap-1 kb-card-actions">
                            <n-tooltip trigger="hover">
                              <template #trigger>
-                               <n-button size="tiny" quaternary circle :aria-label="t('knowledge.actionView')" @click.stop="viewKnowledge(item)">
+                               <n-button size="tiny" quaternary circle :aria-label="t('knowledge.actionView')" data-testid="knowledge-doc-view" :data-doc-id="item.id" @click.stop="viewKnowledge(item)">
                                  <template #icon><n-icon><EyeOutline /></n-icon></template>
                                </n-button>
                              </template>
@@ -361,7 +365,7 @@
                     </tr>
                   </thead>
                   <tbody class="divide-y divide-gray-100 dark:divide-gray-700/50">
-                    <tr v-for="item in filteredKnowledgeBases" :key="item.id" class="hover:bg-blue-50/50 dark:hover:bg-blue-900/10 transition-colors group">
+                    <tr v-for="item in filteredKnowledgeBases" :key="item.id" data-testid="knowledge-doc-row" :data-doc-id="item.id" class="hover:bg-blue-50/50 dark:hover:bg-blue-900/10 transition-colors group">
                        <td class="p-4"><n-checkbox :checked="selectedIds.includes(item.id)" @update:checked="(val: boolean) => toggleSelect(item.id, val)" /></td>
                        <td class="p-4">
                          <div class="flex items-center gap-3">
@@ -371,7 +375,7 @@
                               <DocumentAttachOutline v-else />
                             </n-icon>
                             <div>
-                              <router-link :to="documentRoute(item)" class="font-medium text-gray-900 no-underline hover:text-blue-700 hover:underline focus-visible:underline dark:text-gray-100 dark:hover:text-blue-400">
+                              <router-link :to="documentRoute(item)" class="font-medium text-gray-900 no-underline hover:text-blue-700 hover:underline focus-visible:underline dark:text-gray-100 dark:hover:text-blue-400" data-testid="knowledge-doc-title" :data-doc-id="item.id">
                                 {{ item.title }}
                               </router-link>
                               <div class="flex items-center gap-1.5">
@@ -428,7 +432,7 @@
                        </td>
                        <td class="p-4 text-right">
                           <div class="flex justify-end gap-2 kb-row-actions">
-                             <n-button size="tiny" secondary circle :aria-label="t('knowledge.actionView')" @click="viewKnowledge(item)"><template #icon><n-icon><EyeOutline /></n-icon></template></n-button>
+                             <n-button size="tiny" secondary circle :aria-label="t('knowledge.actionView')" data-testid="knowledge-doc-view" :data-doc-id="item.id" @click="viewKnowledge(item)"><template #icon><n-icon><EyeOutline /></n-icon></template></n-button>
                              <n-button v-if="showRebuild && item.status === 'failed'" size="tiny" secondary circle type="primary" :aria-label="t('knowledge.actionRebuild')" @click="handleRebuild(item)"><template #icon><n-icon><RefreshOutline /></n-icon></template></n-button>
                              <n-button v-if="showToggleEnabled" size="tiny" secondary circle :type="item.is_enabled === false ? 'warning' : 'default'" :aria-label="item.is_enabled === false ? t('knowledge.actionEnable') : t('knowledge.actionDisable')" @click="handleToggleEnabled(item)"><template #icon><n-icon><component :is="item.is_enabled === false ? PlayOutline : PauseOutline" /></n-icon></template></n-button>
                              <n-button
@@ -465,7 +469,7 @@
             </div>
           </div>
 
-          <div v-else-if="!loading && isSearchEmpty" class="flex flex-col items-center justify-center py-24 px-6 bg-white/80 dark:bg-gray-800/50 backdrop-blur-md rounded-3xl border border-dashed border-slate-200 dark:border-gray-600/50 shadow-inner">
+          <div v-else-if="!loading && isSearchEmpty" class="flex flex-col items-center justify-center py-24 px-6 bg-white/80 dark:bg-gray-800/50 backdrop-blur-md rounded-3xl border border-dashed border-slate-200 dark:border-gray-600/50 shadow-inner" data-testid="knowledge-search-empty">
             <div class="w-24 h-24 rounded-2xl bg-gradient-to-br from-slate-100 to-slate-200 dark:from-gray-800 dark:to-gray-900 flex items-center justify-center mb-6 ring-4 ring-slate-100/50 dark:ring-gray-800/30">
               <n-icon size="48" class="text-slate-400 dark:text-slate-500"><SearchOutline /></n-icon>
             </div>
@@ -476,7 +480,7 @@
             </n-button>
           </div>
 
-          <div v-else-if="!loading" class="flex flex-col items-center justify-center py-24 px-6 bg-white/80 dark:bg-gray-800/50 backdrop-blur-md rounded-3xl border border-dashed border-slate-200 dark:border-gray-600/50 shadow-inner">
+          <div v-else-if="!loading" class="flex flex-col items-center justify-center py-24 px-6 bg-white/80 dark:bg-gray-800/50 backdrop-blur-md rounded-3xl border border-dashed border-blue-100 dark:border-gray-600/50 shadow-inner" data-testid="knowledge-empty">
             <div class="w-24 h-24 rounded-2xl bg-gradient-to-br from-blue-100 to-slate-100 dark:from-blue-900/30 dark:to-slate-900/30 flex items-center justify-center mb-6 ring-4 ring-blue-100/50 dark:ring-blue-900/30">
               <n-icon size="48" class="text-blue-500 dark:text-blue-400"><CloudUploadOutline /></n-icon>
             </div>

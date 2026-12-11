@@ -38,6 +38,17 @@ export function useChatSend(
   const inputMessage = ref('')
   const strictMode = ref(false)
   const privacyMode = ref(true)
+  // Persistent inline error surface (E2E stable hook; toasts are transient).
+  const chatError = ref('')
+  const chatErrorCode = ref('')
+  const clearChatError = () => {
+    chatError.value = ''
+    chatErrorCode.value = ''
+  }
+  const setChatError = (text: string, code = '') => {
+    chatError.value = text
+    chatErrorCode.value = code
+  }
 
   // E3：当前活动流的落屏节流器（同一时刻至多一个流）。stopGeneration 时冲刷
   // 挂起的一帧，组件卸载时取消，避免尾部内容丢失或在卸载后写入状态。
@@ -91,6 +102,7 @@ export function useChatSend(
     preprocessedMessage?: string,
     options?: { regenerateTarget?: ChatMessage }
   ) => {
+    clearChatError()
     const regenerateTarget = options?.regenerateTarget
     const isRegenerate = !!regenerateTarget
     const generation = getGeneration()
@@ -310,22 +322,23 @@ export function useChatSend(
       // 批次十四：组织配额用尽（WS 错误帧）按四语文案呈现，不当网络错误。
       if (data.code === 'ORG_TOKEN_QUOTA_EXCEEDED') {
         const detail = data.detail || {}
-        message.error(
-          t('errors.orgTokenQuotaExceeded', {
-            used: Number(detail.used ?? 0),
-            quota: Number(detail.quota ?? 0),
-            resetAt: formatQuotaResetAt(detail.reset_at),
-          })
-        )
+        const quotaText = t('errors.orgTokenQuotaExceeded', {
+          used: Number(detail.used ?? 0),
+          quota: Number(detail.quota ?? 0),
+          resetAt: formatQuotaResetAt(detail.reset_at),
+        })
+        setChatError(quotaText, 'ORG_TOKEN_QUOTA_EXCEEDED')
+        message.error(quotaText)
         return
       }
-      message.error(
+      const errorText =
         data.code === 'USER_LLM_REQUEST_FAILED'
           ? t('chat.userLlmRequestFailed')
           : data.code === 'LLM_STREAM_INTERRUPTED'
             ? t('chat.interruptedHint')
             : data.content || t('chat.sseError')
-      )
+      setChatError(errorText, data.code || 'SSE_ERROR')
+      message.error(errorText)
     }
 
     // ISS-3：后端 warning 事件（落库失败可见 / Agent 侧降级提示）此前被传输层
@@ -395,6 +408,9 @@ export function useChatSend(
       if (!ownsGeneration()) return
       if (!ownsActiveStream()) return
       if (!sent) {
+        // Keep a more specific terminal error (e.g. ORG_TOKEN_QUOTA_EXCEEDED)
+        // emitted by sseService; `post` returns false for those as well.
+        if (!chatError.value) setChatError(t('chat.sendFailed'), 'SEND_FAILED')
         message.error(t('chat.sendFailed'))
         isLoading.value = false
         sseStatus.value = 'error'
@@ -411,6 +427,7 @@ export function useChatSend(
     } catch {
       if (!ownsGeneration()) return
       if (!ownsActiveStream()) return
+      if (!chatError.value) setChatError(t('chat.networkError'), 'NETWORK_ERROR')
       message.error(t('chat.networkError'))
       isLoading.value = false
       sseStatus.value = 'error'
@@ -420,6 +437,7 @@ export function useChatSend(
   }
 
   const handleSend = async () => {
+    clearChatError()
     if (attachedFiles.value.some(f => f.status === 'uploading')) {
       message.warning(t('chat.waitForUpload'))
       return
@@ -492,11 +510,15 @@ export function useChatSend(
         privacyMode.value
       )
       if (!sent) {
+        // Keep a more specific terminal error (e.g. ORG_TOKEN_QUOTA_EXCEEDED)
+        // emitted by sseService; `post` returns false for those as well.
+        if (!chatError.value) setChatError(t('chat.sendFailed'), 'SEND_FAILED')
         message.error(t('chat.sendFailed'))
         isLoading.value = false
         attachedFiles.value = currentFiles
       }
     } catch {
+      setChatError(t('chat.networkError'), 'NETWORK_ERROR')
       message.error(t('chat.networkError'))
       isLoading.value = false
       attachedFiles.value = currentFiles
@@ -581,6 +603,9 @@ export function useChatSend(
     inputMessage,
     strictMode,
     privacyMode,
+    chatError,
+    chatErrorCode,
+    clearChatError,
     handleSend,
     handleSSESend,
     handleKeydown,

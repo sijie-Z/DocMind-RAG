@@ -232,6 +232,13 @@ const engineTypeOptions = [
 // ── 自动保存定时器 ──
 let autoSaveTimer: ReturnType<typeof setTimeout> | null = null
 
+// 保存互斥：手动保存与 500ms 自动保存并发会触发后端
+// (workflow_id, version_number) 唯一键 409（真实浏览器 E2E 复现）。
+// 两个入口串行化；加载/回滚后的程序化画布更新由 loadingWorkflow 抑制
+// 自动保存，避免回滚完成后立刻又生成一个用户未编辑的新版本。
+let saveInFlight = false
+let loadingWorkflow = false
+
 // ── 保存反馈（B8）──
 // 自动保存失败提示节流：同一故障在窗口内只弹一次，避免每次防抖都打扰用户
 const AUTO_SAVE_ERROR_TOAST_THROTTLE_MS = 10_000
@@ -782,6 +789,15 @@ const saveWorkflow = async () => {
     return
   }
 
+  // 取消已排队的自动保存，并等待在途自动保存结束（防并发版本号 409）。
+  if (autoSaveTimer) {
+    clearTimeout(autoSaveTimer)
+    autoSaveTimer = null
+  }
+  while (saveInFlight) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  saveInFlight = true
   saving.value = true
   saveStatus.value = 'saving'
   const versionAtRequest = canvasEditVersion
@@ -835,6 +851,7 @@ const saveWorkflow = async () => {
     message.error(err.response?.data?.detail || t('workflow.editor.saveFailed'))
     return false
   } finally {
+    saveInFlight = false
     saving.value = false
   }
 }
@@ -843,6 +860,7 @@ const saveWorkflow = async () => {
 const autoSave = () => {
   if (autoSaveTimer) clearTimeout(autoSaveTimer)
   autoSaveTimer = setTimeout(async () => {
+    if (loadingWorkflow) return
     if (!workflowStore.currentWorkflowId || !workflowStore.workflowName.trim()) return
     // 空画布保护：节点=0 且已保存版本非空（source 非空）时不得静默写回——
     // 误删最后一个节点 / 确认清空画布后，防抖到点会把服务端版本覆盖成空。
@@ -851,6 +869,12 @@ const autoSave = () => {
       message.warning(t('workflow.editor.emptyCanvasAutoSaveBlocked'))
       return
     }
+    if (saveInFlight) {
+      // 手动保存在途：本轮自动保存让路，保存结束后如仍有未落库改动再排一轮。
+      autoSave()
+      return
+    }
+    saveInFlight = true
     const versionAtRequest = canvasEditVersion
     saveStatus.value = 'saving'
     try {
@@ -890,6 +914,8 @@ const autoSave = () => {
             : t('workflow.editor.autoSaveFailed'),
         )
       }
+    } finally {
+      saveInFlight = false
     }
   }, AUTO_SAVE_DELAY_MS)
 }
@@ -991,6 +1017,7 @@ function confirmPublish(versionNumber: number) {
     content: t('workflow.versions.publishConfirmContent', { version: versionNumber }),
     positiveText: t('workflow.versions.publish'),
     negativeText: t('common.cancel'),
+    positiveButtonProps: { 'data-testid': 'workflow-confirm-positive' } as any,
     onPositiveClick: () => publishVersion(versionNumber),
   })
 }
@@ -1037,6 +1064,7 @@ function confirmRollback(versionNumber: number) {
     content: t('workflow.versions.rollbackConfirmContent', { version: versionNumber }),
     positiveText: t('workflow.versions.rollback'),
     negativeText: t('common.cancel'),
+    positiveButtonProps: { 'data-testid': 'workflow-confirm-positive' } as any,
     onPositiveClick: () => performRollback(versionNumber),
   })
 }
@@ -1215,6 +1243,7 @@ async function openLoadModal() {
 
 async function loadWorkflowById(id: number, silent = false) {
   showLoadModal.value = false
+  loadingWorkflow = true
   try {
     const res = await getWorkflow(id)
     const workflow = apiUnwrap<Workflow>(res)
@@ -1238,6 +1267,15 @@ async function loadWorkflowById(id: number, silent = false) {
     }
   } catch {
     if (!silent) message.error('加载工作流失败')
+  } finally {
+    // 程序化加载（含回滚后的静默刷新）不允许触发自动保存：否则回滚刚完成
+    // 就会被 500ms 防抖再写一个新版本。等 watcher 本轮 flush 完再解除。
+    await nextTick()
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer)
+      autoSaveTimer = null
+    }
+    loadingWorkflow = false
   }
 }
 
@@ -1291,6 +1329,8 @@ export function useWorkflowEditor() {
   saveStatus.value = 'unsaved'
   canvasEditVersion = 0
   lastAutoSaveErrorToastAt = 0
+  saveInFlight = false
+  loadingWorkflow = false
 
   // E12 离开保护：进入编辑器时的画布内容即 dirty 基线（未改动 → 静默放行）
   persistedBaseline.value = persistedSnapshot()
@@ -1308,7 +1348,7 @@ export function useWorkflowEditor() {
     () => {
       // B8：本地改动发生 → 状态点如实回退为「未保存」
       markCanvasDirty()
-      if (workflowStore.currentWorkflowId) {
+      if (!loadingWorkflow && workflowStore.currentWorkflowId) {
         autoSave()
       }
     },
@@ -1332,7 +1372,7 @@ export function useWorkflowEditor() {
         }
         markCanvasDirty()
         // 同时触发自动保存到后端
-        if (workflowStore.currentWorkflowId) {
+        if (!loadingWorkflow && workflowStore.currentWorkflowId) {
           autoSave()
         }
       }

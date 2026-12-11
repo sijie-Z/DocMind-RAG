@@ -141,7 +141,7 @@ export default {
     insufficientPermission: 'Permissions insuffisantes. Contactez votre administrateur.',
     rateLimited: 'Trop de requêtes. Veuillez réessayer plus tard.',
     orgTokenQuotaExceeded:
-      'Le quota mensuel de jetons de votre organisation est épuisé ({used} utilisés / {quota}). Réinitialisation le {resetAt}.',
+      "Le quota mensuel de jetons de votre organisation est épuisé. Contactez votre administrateur ou réessayez plus tard.",
     serverError: 'Erreur interne du serveur. Veuillez réessayer plus tard.',
     networkFailed: 'Échec de la connexion réseau. Vérifiez que le service backend est démarré.',
     withRequestId: '{message} (ID de requête : {requestId})',

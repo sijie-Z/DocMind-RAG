@@ -184,6 +184,21 @@ request.interceptors.request.use(
     }
     const requestId = readHeaderValue(headers, REQUEST_ID_HEADER) || generateRequestId()
     setHeaderValue(headers, REQUEST_ID_HEADER, requestId)
+    // The instance default is application/json. For FormData the browser must
+    // own the Content-Type so it can append the multipart boundary; forcing
+    // JSON here made workspace/document multipart uploads arrive without a
+    // `file` part (backend -> 422 "Field required").
+    if (typeof FormData !== 'undefined' && config.data instanceof FormData) {
+      const headersWithDelete = headers as AxiosRequestHeaders & {
+        delete?: (name: string) => void
+      }
+      if (typeof headersWithDelete.delete === 'function') {
+        headersWithDelete.delete('Content-Type')
+      } else {
+        delete (headers as Record<string, unknown>)['Content-Type']
+        delete (headers as Record<string, unknown>)['content-type']
+      }
+    }
     return config
   },
   (error) => {

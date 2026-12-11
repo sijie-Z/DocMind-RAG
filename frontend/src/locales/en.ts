@@ -121,7 +121,7 @@ export default {
     insufficientPermission: 'Insufficient permissions. Contact your administrator.',
     rateLimited: 'Too many requests. Please try again later.',
     orgTokenQuotaExceeded:
-      "Your organization has used up this month's token quota ({used} used / {quota} quota). It resets at {resetAt}.",
+      "Your organization's monthly token quota is exhausted. Contact your administrator or try again later.",
     serverError: 'Internal server error. Please try again later.',
     networkFailed: 'Network connection failed. Check that the backend service is running.',
     withRequestId: '{message} (Request ID: {requestId})',

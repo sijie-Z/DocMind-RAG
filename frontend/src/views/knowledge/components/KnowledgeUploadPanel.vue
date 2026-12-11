@@ -6,6 +6,7 @@
       :title="t('knowledge.uploadTitle')"
       preset="card"
       class="max-w-xl rounded-3xl shadow-2xl border-none"
+      data-testid="knowledge-upload-modal"
     >
       <n-spin :show="uploading">
         <div class="space-y-6 mt-4">
@@ -18,6 +19,7 @@
               :max="1"
               accept=".pdf,.docx,.xlsx,.pptx,.txt,.md,.csv,.png,.jpg,.jpeg,.gif,.webp,.bmp"
               class="w-full"
+              data-testid="knowledge-upload-input"
             >
               <n-upload-dragger class="!bg-transparent !border-none">
                 <div class="flex flex-col items-center gap-3 py-6">
@@ -40,6 +42,7 @@
                 :value="uploadForm.title"
                 :placeholder="t('knowledge.fileTitle')"
                 round
+                data-testid="knowledge-upload-title"
                 @update:value="(v: string) => updateForm({ title: v })"
               />
             </div>
@@ -92,6 +95,7 @@
             :disabled="!canUpload"
             :loading="uploading"
             class="px-8 shadow-lg shadow-blue-500/20"
+            data-testid="knowledge-upload-confirm"
             @click="emit('upload')"
           >
             {{ t('knowledge.confirmUpload') }}
@@ -106,6 +110,7 @@
       :width="400"
       placement="right"
       class="rounded-l-3xl"
+      data-testid="knowledge-upload-task-drawer"
     >
       <n-drawer-content closable>
         <template #header>
@@ -121,7 +126,7 @@
             <p>{{ t('knowledge.noActiveTasks') || '暂无上传任务' }}</p>
           </div>
 
-          <div v-for="task in activeTasks" :key="task.id" class="p-4 rounded-2xl bg-gray-50 dark:bg-gray-800/50 border border-gray-100 dark:border-gray-700/50 transition-all">
+          <div v-for="task in activeTasks" :key="task.id" class="p-4 rounded-2xl bg-gray-50 dark:bg-gray-800/50 border border-gray-100 dark:border-gray-700/50 transition-all" data-testid="knowledge-upload-task" :data-status="task.status">
             <div class="flex items-center justify-between mb-2">
               <div class="flex items-center gap-2 overflow-hidden">
                 <n-icon :class="task.status === 'error' ? 'text-red-500' : 'text-blue-500'">
@@ -167,7 +172,7 @@
               />
             </div>
 
-            <div v-if="task.error" class="mt-2 text-xs text-red-500 bg-red-50 dark:bg-red-900/20 p-2 rounded-lg">
+            <div v-if="task.error" class="mt-2 text-xs text-red-500 bg-red-50 dark:bg-red-900/20 p-2 rounded-lg" data-testid="knowledge-upload-task-error">
               {{ task.error }}
             </div>
           </div>

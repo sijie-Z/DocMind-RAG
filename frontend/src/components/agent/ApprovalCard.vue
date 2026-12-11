@@ -1,5 +1,5 @@
 <template>
-  <div class="approval-card" :class="{ expired }">
+  <div class="approval-card" :class="{ expired }" data-testid="agent-approval-card">
     <div class="approval-header">
       <span class="approval-title">{{ t('agent.approval.title') }}</span>
       <span class="risk-badge" :class="`risk-${riskLevel}`">{{ riskLabel }}</span>
@@ -26,6 +26,7 @@
     <div class="approval-actions">
       <button
         class="approve-btn"
+        data-testid="agent-approval-approve"
         :disabled="busy || expired"
         @click="emitDecision('approve')"
       >
@@ -33,6 +34,7 @@
       </button>
       <button
         class="deny-btn"
+        data-testid="agent-approval-reject"
         :disabled="busy || expired"
         @click="emitDecision('deny')"
       >

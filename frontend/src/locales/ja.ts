@@ -141,7 +141,7 @@ export default {
     insufficientPermission: '権限が不足しています。管理者に連絡してください',
     rateLimited: 'リクエストが多すぎます。しばらくしてから再試行してください',
     orgTokenQuotaExceeded:
-      '組織の今月のトークンクォータを使い切りました（使用 {used} / クォータ {quota}）。{resetAt} にリセットされます。',
+      '組織の今月のトークンクォータを使い切りました。管理者に問い合わせるか、後で再試行してください。',
     serverError: 'サーバー内部エラーです。しばらくしてから再試行してください',
     networkFailed: 'ネットワーク接続に失敗しました。バックエンドサービスの稼働を確認してください',
     withRequestId: '{message}（リクエストID: {requestId}）',

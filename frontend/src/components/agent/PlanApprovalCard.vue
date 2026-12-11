@@ -1,5 +1,5 @@
 <template>
-  <div class="plan-approval-card">
+  <div class="plan-approval-card" data-testid="agent-plan-approval-card">
     <!-- B：计划审批卡（plan_approval_mode=always 的暂停现场）。
          与 ApprovalCard 同风格（dock 在输入区上方），青紫色系与工具审批
          （橙）区分：这一张管"整版计划"，那一张管"单次工具行动"。 -->
@@ -72,10 +72,10 @@
         <button class="edit-btn" :disabled="busy" @click="startEdit">
           {{ t('hitl.planEditSteps') }}
         </button>
-        <button class="reject-btn" :disabled="busy" @click="emitReject">
+        <button class="reject-btn" data-testid="agent-plan-reject" :disabled="busy" @click="emitReject">
           {{ t('hitl.planReject') }}
         </button>
-        <button class="approve-btn" :disabled="busy" @click="emitApprove">
+        <button class="approve-btn" data-testid="agent-plan-approve" :disabled="busy" @click="emitApprove">
           {{ busy ? t('hitl.planSubmitting') : t('hitl.planApprove') }}
         </button>
       </div>

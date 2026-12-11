@@ -68,6 +68,9 @@
           <div
             class="flex gap-4 animate-slide-in-bottom group mb-4"
             :class="{ 'flex-row-reverse': message.messageType === 'user' }"
+            data-testid="chat-message"
+            :data-message-role="message.messageType"
+            :data-message-id="String(message.id)"
           >
             <div
               class="flex-shrink-0 w-10 h-10 rounded-2xl flex items-center justify-center overflow-hidden shadow-lg mt-1 transform transition-all duration-300 group-hover:scale-110 group-hover:shadow-blue-500/20"
@@ -205,6 +208,9 @@
                           size="tiny"
                           round
                           :bordered="false"
+                          data-testid="chat-citation"
+                          :data-document-id="source.documentId || ''"
+                          :data-citation-rank="citationRank(source, Number(idx))"
                           class="bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 transition-colors"
                           :class="source.documentId ? 'cursor-pointer hover:bg-blue-100 dark:hover:bg-blue-900/50' : 'cursor-default opacity-70'"
                           :role="source.documentId ? 'button' : undefined"

@@ -1,6 +1,7 @@
 <template>
   <div
     class="vue-flow__node-transform bg-white dark:bg-gray-800 rounded-lg border-2 border-teal-400 dark:border-teal-500 p-3 min-w-[150px] transition-all"
+    data-testid="workflow-node"
     :class="{ 'ring-2 ring-teal-400 ring-opacity-50 animate-pulse': executing, 'ring-2 ring-teal-300': selected }"
   >
     <div class="flex items-center gap-2 mb-2">
