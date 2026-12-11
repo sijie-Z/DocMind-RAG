@@ -611,6 +611,89 @@ async def test_promote_appends_new_version_and_keeps_history(factory):
     assert new_template.content == "内联新提示词"
 
 
+@pytest.mark.asyncio
+async def test_promote_after_restore_does_not_reuse_existing_version(factory):
+    """回滚只移动当前指针（指针可小于历史最大版本），提升必须追加 v3。"""
+    template_id = await _seed_template(factory, content="C1")
+    async with factory() as db:
+        template = await db.get(PromptTemplate, template_id)
+        # 模拟 v1 -> v2（v2 行与内容对齐）后回滚到 v1：指针=1，历史最大=2。
+        db.add(
+            PromptTemplateVersion(
+                prompt_id=template_id,
+                version=2,
+                name=template.name,
+                content="C2",
+                creator_id=USER,
+            )
+        )
+        template.content = "C1"
+        template.version = 1
+        await db.commit()
+
+    async with factory() as db:
+        experiment = await service.create_experiment(
+            db,
+            organization_id=ORG,
+            user_id=USER,
+            payload=_payload(
+                variants=[
+                    {
+                        "name": "模板变体",
+                        "prompt_template_id": template_id,
+                        "model": "deepseek-chat",
+                    },
+                    {"name": "内联变体", "prompt": "内联新提示词", "model": "deepseek-chat"},
+                ]
+            ),
+        )
+        experiment.status = "completed"
+        experiment.completed_at = service._now()
+        await db.commit()
+        variant = (
+            await db.execute(
+                select(PromptVariant).where(
+                    PromptVariant.experiment_id == experiment.id,
+                    PromptVariant.prompt_template_id == template_id,
+                )
+            )
+        ).scalar_one()
+        variant.prompt_text = "提升新提示词-V3"
+        await db.commit()
+        experiment_id = experiment.id
+        variant_id = variant.id
+
+    async with factory() as db:
+        result = await service.promote_variant(
+            db,
+            organization_id=ORG,
+            experiment_id=experiment_id,
+            variant_id=variant_id,
+            user_id=USER,
+        )
+    assert result["created_new_template"] is False
+    assert result["version"] == 3, "不得按回滚指针 +1 复用已存在的 v2"
+
+    async with factory() as db:
+        template = await db.get(PromptTemplate, template_id)
+        versions = (
+            (
+                await db.execute(
+                    select(PromptTemplateVersion)
+                    .where(PromptTemplateVersion.prompt_id == template_id)
+                    .order_by(PromptTemplateVersion.version)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert template.version == 3
+    assert template.content == "提升新提示词-V3"
+    assert [row.version for row in versions] == [1, 2, 3]
+    assert versions[1].content == "C2", "既有历史版本不得被覆盖"
+    assert versions[2].content == "提升新提示词-V3"
+
+
 # ── 6. reset 对账：遗留 running → failed(INTERRUPTED)，可续跑 ───────────────
 
 
