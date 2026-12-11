@@ -42,6 +42,8 @@ def _raw_hit(chunk_id: str, text: str, score: float = 0.9) -> dict:
         "_score": score,
         "_source": {
             "content": text,
+            "original_text": text,
+            "text_provenance": "parser_original",
             "filename": "x.md",
             "document_id": chunk_id.split("_")[0],
         },
@@ -55,6 +57,8 @@ def _post_processed_hit(chunk_id: str, document_id: str, text: str = "正文") -
         "document_id": document_id,
         "content": text,
         "prompt_text": text,
+        "original_text": text,
+        "text_provenance": "parser_original",
         "filename": "x.md",
         "score": 0.5,
     }

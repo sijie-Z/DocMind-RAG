@@ -391,7 +391,20 @@ async def test_composite_skill_inner_calls_counted_into_ctx():
         )
 
     pipeline = SimpleNamespace(openai_client=llm_client, search_knowledge_base=_search_kb)
-    es_hits = {"hits": {"hits": [{"_source": {"content": "全文内容", "filename": "f.md"}}]}}
+    es_hits = {
+        "hits": {
+            "hits": [
+                {
+                    "_source": {
+                        "content": "全文内容",
+                        "original_text": "全文内容",
+                        "text_provenance": "parser_original",
+                        "filename": "f.md",
+                    }
+                }
+            ]
+        }
+    }
 
     ctx = ExecutionContext(query="t")
     run_context = RunContext(

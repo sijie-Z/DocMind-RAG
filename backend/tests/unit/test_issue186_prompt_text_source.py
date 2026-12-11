@@ -131,6 +131,8 @@ def _hit(chunk_id: str, text: str, score: float = 1.0) -> dict:
         "has_vector": True,
         "_source": {
             "content": text,
+            "original_text": text,
+            "text_provenance": "parser_original",
             "filename": f"{chunk_id}.pdf",
             "document_id": chunk_id,
         },
@@ -184,6 +186,8 @@ def test_chat_stream_prompt_uses_prompt_text_not_snippet(monkeypatch):
             "filename": "f.pdf",
             "text": text,
             "prompt_text": text,
+            "original_text": text,
+            "text_provenance": "parser_original",
             "snippet": "SNIPPET-ONLY-MARKER",
             "score": 0.9,
         }
@@ -214,6 +218,8 @@ def test_prompt_cap_is_configurable_and_sentence_aware(monkeypatch):
             "filename": "f.pdf",
             "text": text,
             "prompt_text": text,
+            "original_text": text,
+            "text_provenance": "parser_original",
             "snippet": "HEAD-ONLY-MARKER",
             "score": 0.9,
         }
@@ -274,6 +280,8 @@ def test_chat_stream_masks_prompt_text(monkeypatch, enable_compression):
             "filename": "f.pdf",
             "text": text,
             "prompt_text": text,
+            "original_text": text,
+            "text_provenance": "parser_original",
             "snippet": text,
             "score": 0.9,
         }
@@ -463,6 +471,8 @@ async def test_agent_tool_bounds_top_k_20_evidence_budget(monkeypatch):
                 "score": 0.9,
                 "filename": f"doc-{index}.pdf",
                 "prompt_text": text,
+                "original_text": text,
+                "text_provenance": "parser_original",
                 "document_id": f"doc-{index}",
             }
         )
