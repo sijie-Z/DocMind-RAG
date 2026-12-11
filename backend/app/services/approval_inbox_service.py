@@ -1178,7 +1178,7 @@ async def _scan_decisions(
     # total 与游标无关，且按 approval_id=(task_id, args_hash) 去重——页面同样按
     # approval_id 去重；同一行动被重复记账不得把 total 撑大（审查 REVIEW-4）。
     count_sql = (
-        "SELECT COUNT(*) AS total FROM ("
+        "SELECT COUNT(*) AS total FROM ("  # nosec B608 - static SQL fragments; all user values bound via params
         "SELECT DISTINCT t.id AS task_id, "
         f"COALESCE(CAST({exprs['args_hash']} AS CHAR), '') AS args_hash "
         f"FROM {from_clause} WHERE {where_sql}"
