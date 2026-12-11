@@ -20,6 +20,7 @@ from sqlalchemy import (
     Enum,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -139,6 +140,38 @@ class AgentTask(Base):
     """
 
     __tablename__ = "agent_tasks"
+    # 批次六十七：把迁移 066/067 建出的复合索引声明回 ORM 模型。此前它们只
+    # 存在于迁移里，``Base.metadata.create_all`` 的测试库从未得到生产索引
+    # 布局（审批收件箱的 org+status+created_at 分页依赖该布局）。索引名/列序
+    # 必须与迁移 066/067 完全一致，迁移 078 会幂等确保它们存在。
+    __table_args__ = (
+        Index(
+            "ix_agent_tasks_user_org_created",
+            "user_id",
+            "organization_id",
+            "created_at",
+        ),
+        Index(
+            "ix_agent_tasks_org_created",
+            "organization_id",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_agent_tasks_org_status_created",
+            "organization_id",
+            "status",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "ix_agent_tasks_org_model_created",
+            "organization_id",
+            "primary_model",
+            "created_at",
+            "id",
+        ),
+    )
 
     # ── Identity ──
     id: Mapped[str] = mapped_column(

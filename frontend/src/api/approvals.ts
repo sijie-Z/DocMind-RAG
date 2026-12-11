@@ -55,6 +55,8 @@ export interface ApprovalListData {
   page: number
   page_size: number
   has_more: boolean
+  /** 键集游标：取下一页时原样回传；超过页码 offset 上限后只能靠它继续。 */
+  next_cursor: string | null
   pending_count: number
   pending_total: number
   scope: 'organization' | 'self'
@@ -71,6 +73,8 @@ export interface ApprovalListQuery {
   status?: ApprovalStatusFilter
   page?: number
   page_size?: number
+  /** keyset 游标（上一页 next_cursor）；提供后忽略 page 偏移。 */
+  cursor?: string
   task_id?: string
   session_id?: string
   tool_name?: string

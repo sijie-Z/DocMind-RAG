@@ -128,6 +128,8 @@ async def _set_budget(
     )
     db.add(row)
     await db.commit()
+    # 批次六十七：模拟生产 settings 写路径的缓存失效。
+    settings_service.invalidate_quota_cache(organization_id)
     return row
 
 
@@ -153,6 +155,8 @@ async def _add_usage(
         )
     )
     await db.commit()
+    # 批次六十七：模拟生产 usage 写路径的快照失效。
+    settings_service.invalidate_quota_snapshot(organization_id)
 
 
 async def _alerts(db) -> list[BudgetAlert]:

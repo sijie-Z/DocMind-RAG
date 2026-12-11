@@ -66,6 +66,8 @@ def _user(uid: int = 1, *, superuser: bool = False):
 async def _set_quota(db, organization_id: int, quota: int | None) -> None:
     db.add(OrganizationSettings(organization_id=organization_id, monthly_token_quota=quota))
     await db.commit()
+    # 批次六十七：模拟生产 settings 写路径的缓存失效。
+    SERVICE.invalidate_quota_cache(organization_id)
 
 
 async def _add_usage(db, organization_id: int, tokens: int, *, user_id: int = 1) -> None:
@@ -81,6 +83,10 @@ async def _add_usage(db, organization_id: int, tokens: int, *, user_id: int = 1)
         )
     )
     await db.commit()
+    # 批次六十七：模拟生产 usage 写路径的快照失效。
+    from app.services.organization_settings_service import invalidate_quota_snapshot
+
+    invalidate_quota_snapshot(organization_id)
 
 
 # ── 配额判定边界 ────────────────────────────────────────────────────────

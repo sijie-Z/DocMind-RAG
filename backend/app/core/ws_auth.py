@@ -103,10 +103,11 @@ def extract_ws_subprotocol(websocket: WebSocket) -> str | None:
 async def _load_user_state(db: AsyncSession, user_id: int) -> WsUserState | None:
     """按 id 读用户状态；不存在返回 ``None``。
 
-    刻意用列级查询而不是 ``auth_service.get_user_by_id()`` 的实体加载：``User`` 的
-    关联关系是 ``lazy="selectin"``，取一个实体要多打好几条查询（documents /
-    chat_sessions / organizations …），而握手与每条消息都要查，认证只需要
-    id / is_active / organization_id 三个字段。
+    刻意用列级查询而不是 ``auth_service.get_user_by_id()`` 的实体加载：认证只需要
+    id / is_active / organization_id / is_superuser 四个字段，列级查询避免实体
+    水合本身的开销（批次六十七起 ``User`` 关联关系已改为 ``lazy="raise"``，不再
+    隐式 JOIN/SELECT documents / chat_sessions / organizations，但列级查询仍是
+    握手与每条消息热路径上最便宜的选择）。
     """
     row = (
         await db.execute(

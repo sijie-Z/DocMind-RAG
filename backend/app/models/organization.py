@@ -59,15 +59,19 @@ class Organization(Base):
         "User", back_populates="organization", foreign_keys="User.organization_id"
     )
 
+    # 批次六十七 P0：禁止隐式加载（见 models/user.py 同一说明）。此前
+    # ``lazy="selectin"`` 会在每次加载 Organization（及级联加载）时执行全量
+    # 成员/文档/会话 SELECT，20k 文档组织每个鉴权请求多付数秒。所有调用方都
+    # 使用显式 COUNT/查询（组织统计、成员列表均走独立 SQL），不需要这些集合。
     members: Mapped[list["User"]] = relationship(
-        "User", secondary=user_organization, back_populates="organizations", lazy="selectin"
+        "User", secondary=user_organization, back_populates="organizations", lazy="raise"
     )
 
     documents: Mapped[list["Document"]] = relationship(
-        "Document", back_populates="organization", lazy="selectin"
+        "Document", back_populates="organization", lazy="raise"
     )
     chat_sessions: Mapped[list["ChatSession"]] = relationship(
-        "ChatSession", back_populates="organization", lazy="selectin"
+        "ChatSession", back_populates="organization", lazy="raise"
     )
 
     user_organization_roles: Mapped[list["Role"]] = relationship(
@@ -75,7 +79,7 @@ class Organization(Base):
         secondary="user_organization_role_association",
         overlaps="roles_in_organizations",
         viewonly=True,
-        lazy="selectin",
+        lazy="raise",
     )
 
     def __repr__(self):

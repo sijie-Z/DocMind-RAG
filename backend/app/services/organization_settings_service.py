@@ -22,6 +22,7 @@ import asyncio
 import json
 import logging
 import math
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -63,6 +64,139 @@ QUOTA_CHECK_TIMEOUT_SECONDS = 3.0
 # 显式 [] = 不产生阈值告警（告警开关另有一层）。
 DEFAULT_BUDGET_WARNING_THRESHOLDS: tuple[int, ...] = (80, 100)
 
+# 批次六十七 P1：入口预算检查快照缓存。
+# 审计实测：每次 LLM/变体调用都做 settings SELECT + 月度 SUM + 告警键查询，
+# 20k 行时 200 次 playground 调用至少 4.4s 串行闸门时间。快照把「配额值 +
+# 本月用量 + 告警策略」缓存 QUOTA_SNAPSHOT_TTL_SECONDS，写路径（settings 更新、
+# token usage 落库）显式失效；告警键另以 60s TTL 缓存。TTL 是跨进程/带外写入
+# 的上界（v1 本就不预扣，并发允许短暂超限）；单进程内写后立即失效。
+QUOTA_SNAPSHOT_TTL_SECONDS = 2.0
+QUOTA_ALERT_KEYS_TTL_SECONDS = 60.0
+
+
+@dataclass(frozen=True)
+class MonthlyUsage:
+    """组织本月聚合用量（token 数 / 成本 USD）——配额判定与展示共用。"""
+
+    tokens: int
+    cost_usd: Decimal
+
+
+@dataclass(frozen=True)
+class BudgetAlertPolicy:
+    """快照中的告警策略字段（属性名与 OrganizationSettings 列一致）。"""
+
+    budget_alert_enabled: Any = None
+    budget_warning_thresholds: Any = None
+    budget_alert_recipients: Any = None
+
+
+@dataclass(frozen=True)
+class QuotaSnapshot:
+    """一次预算检查所需的全部只读数据（settings + 本月聚合 + 告警策略）。"""
+
+    expires_at: float
+    token_quota: int | None
+    cost_quota: Decimal | None
+    usage: MonthlyUsage
+    policy: BudgetAlertPolicy | None
+
+
+# 进程内缓存（服务是模块级单例；测试通过 reset_quota_caches 隔离）。
+_QUOTA_SNAPSHOTS: dict[int, QuotaSnapshot] = {}
+_QUOTA_LOCKS: dict[int, asyncio.Lock] = {}
+_ALERT_KEYS_CACHE: dict[tuple[int, str], tuple[float, frozenset[tuple[str, int]]]] = {}
+# 失效代次：刷新在途期间发生的失效必须让本次刷新作废（不能把旧用量写回缓存）。
+_QUOTA_GENERATIONS: dict[int, int] = {}
+_QUOTA_REFRESH_ATTEMPTS = 3
+
+
+def _bump_quota_generation(organization_id: int) -> None:
+    _QUOTA_GENERATIONS[organization_id] = _QUOTA_GENERATIONS.get(organization_id, 0) + 1
+
+
+def invalidate_quota_snapshot(organization_id: int | None) -> None:
+    """用量写入后失效快照（settings/告警策略不变）。"""
+    if organization_id is None:
+        return
+    org_id = int(organization_id)
+    _QUOTA_SNAPSHOTS.pop(org_id, None)
+    _bump_quota_generation(org_id)
+
+
+def invalidate_quota_cache(organization_id: int | None = None) -> None:
+    """settings 写入后失效快照 + 该组织的告警键缓存。"""
+    if organization_id is None:
+        _QUOTA_SNAPSHOTS.clear()
+        _ALERT_KEYS_CACHE.clear()
+        for org_id in list(_QUOTA_GENERATIONS):
+            _bump_quota_generation(org_id)
+        return
+    org_id = int(organization_id)
+    _QUOTA_SNAPSHOTS.pop(org_id, None)
+    _bump_quota_generation(org_id)
+    for key in [k for k in _ALERT_KEYS_CACHE if k[0] == org_id]:
+        _ALERT_KEYS_CACHE.pop(key, None)
+
+
+def apply_usage_delta(
+    organization_id: int | None, *, tokens: int, cost_usd: Decimal | float | int
+) -> None:
+    """把一次已提交的用量写入并入缓存快照（替代每次写都整体失效）。
+
+    游乐园 200 次调用 = 200 次闸门 + 200 次记账。若每次记账都失效快照，
+    下一次闸门又做 settings SELECT + 月度 SUM（400 次 SELECT）。这里原地累加
+    token/成本，保持硬停基于最新用量；没有可复用快照时只推进代次（让在途
+    刷新作废），下一次检查从 DB 读全量。
+
+    幂等边界（P3）：调用方必须保证**每条已提交记录只调用一次**；重复调用会
+    重复累加内存快照。`record_token_usage` 每次成功 commit 后调用一次且不重试；
+    数据库 SUM 始终是权威值，TTL 到期后的刷新会覆盖任何内存偏差。
+    """
+    if organization_id is None:
+        return
+    org_id = int(organization_id)
+    snapshot = _QUOTA_SNAPSHOTS.get(org_id)
+    now = time.monotonic()
+    if snapshot is None or snapshot.expires_at <= now:
+        # 没有可增量更新的快照：只保证在途刷新不能把旧值写回。
+        _bump_quota_generation(org_id)
+        return
+    cost = _as_decimal_scalar(cost_usd) or Decimal("0")
+    updated_usage = MonthlyUsage(
+        tokens=max(0, snapshot.usage.tokens + max(0, int(tokens))),
+        cost_usd=max(Decimal("0"), snapshot.usage.cost_usd + max(Decimal("0"), cost)),
+    )
+    _QUOTA_SNAPSHOTS[org_id] = QuotaSnapshot(
+        expires_at=snapshot.expires_at,
+        token_quota=snapshot.token_quota,
+        cost_quota=snapshot.cost_quota,
+        usage=updated_usage,
+        policy=snapshot.policy,
+    )
+
+
+def reset_quota_caches() -> None:
+    """测试隔离：清空所有进程内预算缓存与锁。"""
+    _QUOTA_SNAPSHOTS.clear()
+    _QUOTA_LOCKS.clear()
+    _ALERT_KEYS_CACHE.clear()
+    _QUOTA_GENERATIONS.clear()
+
+
+def _remember_budget_alert_key(
+    organization_id: int, period: str, kind: str, threshold: int
+) -> None:
+    """把刚写入/确认存在的告警键并入 TTL 缓存（唯一约束仍是最终真源）。"""
+    cache_key = (int(organization_id), str(period))
+    cached = _ALERT_KEYS_CACHE.get(cache_key)
+    now = time.monotonic()
+    if cached is not None and cached[0] > now:
+        _ALERT_KEYS_CACHE[cache_key] = (
+            cached[0],
+            frozenset(set(cached[1]) | {(str(kind), int(threshold))}),
+        )
+
 
 def _as_integer_scalar(value: Any) -> int | None:
     """DB 标量 → int；只接受真实 int 或**整数值 Decimal**。
@@ -102,14 +236,6 @@ def _as_decimal_scalar(value: Any) -> Decimal | None:
             return None
         return Decimal(str(value))
     return None
-
-
-@dataclass(frozen=True)
-class MonthlyUsage:
-    """组织本月聚合用量（token 数 / 成本 USD）——配额判定与展示共用。"""
-
-    tokens: int
-    cost_usd: Decimal
 
 
 @dataclass(frozen=True)
@@ -158,6 +284,24 @@ class RuntimePolicy:
 
 class OrganizationSettingsService:
     # ── 读取 ──────────────────────────────────────────────────────────
+
+    def invalidate_quota_cache(self, organization_id: int | None = None) -> None:
+        """settings 写入后的缓存失效（实例方法便于测试/调用方使用）。"""
+        invalidate_quota_cache(organization_id)
+
+    def invalidate_quota_snapshot(self, organization_id: int | None = None) -> None:
+        """用量写入后的快照失效。"""
+        invalidate_quota_snapshot(organization_id)
+
+    def reset_quota_cache(self) -> None:
+        """清空全部进程内预算缓存（测试隔离）。"""
+        reset_quota_caches()
+
+    def apply_usage_delta(
+        self, organization_id: int | None, *, tokens: int, cost_usd: Decimal | float | int
+    ) -> None:
+        """已提交用量写入 → 增量更新缓存快照（不整体失效）。"""
+        apply_usage_delta(organization_id, tokens=tokens, cost_usd=cost_usd)
 
     async def get_row(
         self, db: AsyncSession, organization_id: int | None
@@ -378,72 +522,184 @@ class OrganizationSettingsService:
             BUDGET_NO_ORG_CONTEXT_TOTAL.inc()
             return
         try:
-            row = await self.get_row(db, organization_id)
-            raw_token_quota = getattr(row, "monthly_token_quota", None) if row is not None else None
-            raw_cost_quota = (
-                getattr(row, "monthly_cost_quota_usd", None) if row is not None else None
-            )
-            # 值级闸门：接受真实 int 与整数值 Decimal（MySQL 驱动口径）；
-            # bool / float / 非整数 Decimal 等一律按未设置 fail-open，绝不
-            # int() 静默转换成 1 而误判「已超限」。
-            token_quota = _as_integer_scalar(raw_token_quota)
-            if raw_token_quota is not None and token_quota is None:
-                # CodeQL：固定文案、无参数。
-                logger.warning("组织月度配额值类型漂移，按未设置处理")
-            cost_quota = _as_decimal_scalar(raw_cost_quota)
-            if raw_cost_quota is not None and cost_quota is None:
-                # CodeQL：固定文案、无参数。
-                logger.warning("组织成本配额值类型漂移，按未设置处理")
-            if token_quota is None and cost_quota is None:
-                return
-            summary = await self.get_monthly_usage_summary(db, organization_id)
+            snapshot = await self._get_quota_snapshot(db, organization_id)
         except Exception:  # noqa: BLE001 — fail-open 是显式策略
             # CodeQL：异常消息可能含查询值/凭据——完全固定文案、无参数。
             BUDGET_POLICY_READ_FAILURES.inc()
             logger.warning("组织月度预算读取失败（fail-open，按不限额处理）")
             return
 
+        if snapshot.token_quota is None and snapshot.cost_quota is None:
+            return
+
         # 阈值告警是旁路观测：先尽力派发，再执行硬停；任何失败只计数不抛出，
-        # 保证告警系统故障绝不阻断业务请求。
-        if row is not None:
+        # 保证告警系统故障绝不阻断业务请求。告警键查询有 60s 进程内缓存，
+        # 超限稳态下每次调用零 DB 查询（批次六十七）。
+        if snapshot.policy is not None:
             try:
                 await self.dispatch_budget_alerts(
                     db,
                     organization_id,
-                    row=row,
-                    usage=summary,
-                    token_quota=token_quota,
-                    cost_quota=cost_quota,
+                    row=snapshot.policy,
+                    usage=snapshot.usage,
+                    token_quota=snapshot.token_quota,
+                    cost_quota=snapshot.cost_quota,
                 )
             except Exception:  # noqa: BLE001 — 告警失败不得反噬业务
                 BUDGET_ALERT_DISPATCH_FAILURES.inc()
                 # CodeQL：固定文案、无参数。
                 logger.warning("组织预算告警派发失败（不影响业务）")
 
-        if token_quota is not None and summary.tokens >= token_quota:
+        await self._evaluate_quota(
+            snapshot,
+            organization_id=organization_id,
+            user=user,
+            request=request,
+        )
+
+    async def _load_quota_snapshot(self, db: AsyncSession, organization_id: int) -> QuotaSnapshot:
+        """读取一次 settings + 本月聚合，构造带 TTL 的快照。"""
+        row = await self.get_row(db, organization_id)
+        raw_token_quota = getattr(row, "monthly_token_quota", None) if row is not None else None
+        raw_cost_quota = getattr(row, "monthly_cost_quota_usd", None) if row is not None else None
+        # 值级闸门：接受真实 int 与整数值 Decimal（MySQL 驱动口径）；
+        # bool / float / 非整数 Decimal 等一律按未设置 fail-open，绝不
+        # int() 静默转换成 1 而误判「已超限」。
+        token_quota = _as_integer_scalar(raw_token_quota)
+        if raw_token_quota is not None and token_quota is None:
+            # CodeQL：固定文案、无参数。
+            logger.warning("组织月度配额值类型漂移，按未设置处理")
+        cost_quota = _as_decimal_scalar(raw_cost_quota)
+        if raw_cost_quota is not None and cost_quota is None:
+            # CodeQL：固定文案、无参数。
+            logger.warning("组织成本配额值类型漂移，按未设置处理")
+        expires_at = time.monotonic() + QUOTA_SNAPSHOT_TTL_SECONDS
+        if token_quota is None and cost_quota is None:
+            # 不限额：不查用量、不派发告警（与旧行为一致）。
+            return QuotaSnapshot(
+                expires_at=expires_at,
+                token_quota=None,
+                cost_quota=None,
+                usage=MonthlyUsage(tokens=0, cost_usd=Decimal("0")),
+                policy=None,
+            )
+        usage = await self.get_monthly_usage_summary(db, organization_id)
+        policy = (
+            BudgetAlertPolicy(
+                budget_alert_enabled=getattr(row, "budget_alert_enabled", None),
+                budget_warning_thresholds=getattr(row, "budget_warning_thresholds", None),
+                budget_alert_recipients=getattr(row, "budget_alert_recipients", None),
+            )
+            if row is not None
+            else None
+        )
+        return QuotaSnapshot(
+            expires_at=expires_at,
+            token_quota=token_quota,
+            cost_quota=cost_quota,
+            usage=usage,
+            policy=policy,
+        )
+
+    async def _get_quota_snapshot(self, db: AsyncSession, organization_id: int) -> QuotaSnapshot:
+        """命中缓存直接返回；未命中时按组织加锁，避免并发刷新风暴。
+
+        刷新在途期间若发生失效（settings/用量写入），代次会变化；此时本次
+        刷新读到的可能是旧数据，绝不能写回缓存。重试到代次稳定为止；持续
+        竞争则返回但不缓存（下一次检查重新读库）。
+        """
+        org_id = int(organization_id)
+        snapshot = _QUOTA_SNAPSHOTS.get(org_id)
+        if snapshot is not None and snapshot.expires_at > time.monotonic():
+            return snapshot
+        lock = _QUOTA_LOCKS.setdefault(org_id, asyncio.Lock())
+        async with lock:
+            snapshot = _QUOTA_SNAPSHOTS.get(org_id)
+            if snapshot is not None and snapshot.expires_at > time.monotonic():
+                return snapshot
+            for _attempt in range(_QUOTA_REFRESH_ATTEMPTS):
+                generation = _QUOTA_GENERATIONS.get(org_id, 0)
+                snapshot = await self._load_quota_snapshot(db, org_id)
+                if _QUOTA_GENERATIONS.get(org_id, 0) == generation:
+                    _QUOTA_SNAPSHOTS[org_id] = snapshot
+                    return snapshot
+            # 持续被并发写入打断：不写回旧快照，交给下一次检查重读。
+            return snapshot
+
+    def cached_quota_snapshot(self, organization_id: int | None) -> QuotaSnapshot | None:
+        """只读缓存快照（playground 每调用闸门的零 DB 快路径）。"""
+        if organization_id is None:
+            return None
+        snapshot = _QUOTA_SNAPSHOTS.get(int(organization_id))
+        if snapshot is not None and snapshot.expires_at > time.monotonic():
+            return snapshot
+        return None
+
+    async def ensure_monthly_quota_cached(
+        self,
+        session_factory: Callable[[], Any],
+        organization_id: int | None,
+        *,
+        user: Any = None,
+        request: Any = None,
+    ) -> None:
+        """短会话版本：缓存命中时零 DB 查询，未命中才开会话刷新快照。
+
+        供 Prompt Playground 等「每次 LLM 调用前都检查」的热路径使用；语义与
+        ``ensure_monthly_quota`` 完全一致（硬停 / 429 / fail-open）。
+        """
+        if organization_id is None:
+            BUDGET_NO_ORG_CONTEXT_TOTAL.inc()
+            return
+        snapshot = self.cached_quota_snapshot(organization_id)
+        if snapshot is not None:
+            await self._evaluate_quota(
+                snapshot,
+                organization_id=int(organization_id),
+                user=user,
+                request=request,
+            )
+            return
+        async with session_factory() as db:
+            await self.ensure_monthly_quota(db, organization_id, user=user, request=request)
+            await db.commit()
+
+    async def _evaluate_quota(
+        self,
+        snapshot: QuotaSnapshot,
+        *,
+        organization_id: int,
+        user: Any = None,
+        request: Any = None,
+    ) -> None:
+        """对快照执行硬停判定（超管旁路 + 审计；否则 429）。"""
+        usage = snapshot.usage
+        token_quota = snapshot.token_quota
+        cost_quota = snapshot.cost_quota
+        if token_quota is not None and usage.tokens >= token_quota:
             if user is not None and bool(getattr(user, "is_superuser", False)):
                 await self._audit_quota_bypass(
                     organization_id=organization_id,
                     user=user,
-                    used=summary.tokens,
+                    used=usage.tokens,
                     quota=token_quota,
                     request=request,
                 )
             else:
                 raise QuotaExceededError(
                     detail={
-                        "used": summary.tokens,
+                        "used": usage.tokens,
                         "quota": token_quota,
                         "reset_at": self._next_month_start_utc().isoformat(),
                     }
                 )
 
-        if cost_quota is not None and summary.cost_usd >= cost_quota:
+        if cost_quota is not None and usage.cost_usd >= cost_quota:
             if user is not None and bool(getattr(user, "is_superuser", False)):
                 await self._audit_quota_bypass(
                     organization_id=organization_id,
                     user=user,
-                    used=float(summary.cost_usd),
+                    used=float(usage.cost_usd),
                     quota=float(cost_quota),
                     request=request,
                     action="org_cost_quota_bypass",
@@ -452,7 +708,7 @@ class OrganizationSettingsService:
             else:
                 raise OrgCostQuotaExceededError(
                     detail={
-                        "used": float(summary.cost_usd),
+                        "used": float(usage.cost_usd),
                         "quota": float(cost_quota),
                         "reset_at": self._next_month_start_utc().isoformat(),
                     }
@@ -523,17 +779,19 @@ class OrganizationSettingsService:
         db: AsyncSession,
         organization_id: int,
         *,
-        row: OrganizationSettings,
+        row: Any,
         usage: MonthlyUsage,
         token_quota: int | None,
         cost_quota: Decimal | None,
     ) -> int:
         """按阈值派发去重预算告警；返回新建告警数。
 
-        去重真源是 ``budget_alerts`` 唯一约束 ``(org, period, threshold, kind)``：
-        并发/重复进入时只有一次 INSERT 成功，其余命中 IntegrityError 后静默
-        跳过（不再重复通知）。通知复用站内 ``notification_service``，接收人
-        默认组织管理员；告警失败由调用方兜底（不阻断业务）。
+        ``row`` 可以是 OrganizationSettings，也可以是快照里的
+        ``BudgetAlertPolicy``（属性名一致）。去重真源仍是 ``budget_alerts``
+        唯一约束 ``(org, period, threshold, kind)``；批次六十七起已存在告警键
+        额外缓存 ``QUOTA_ALERT_KEYS_TTL_SECONDS``，超限稳态下不再每次调用都
+        查询告警表。通知复用站内 ``notification_service``，接收人默认组织
+        管理员；告警失败由调用方兜底（不阻断业务）。
         """
         if getattr(row, "budget_alert_enabled", None) is False:
             return 0
@@ -585,8 +843,10 @@ class OrganizationSettingsService:
             if not created:
                 # 并发下另一个请求先落库：按已告警处理，不重复通知。
                 existing.add((kind, threshold))
+                _remember_budget_alert_key(organization_id, period, kind, threshold)
                 continue
             existing.add((kind, threshold))
+            _remember_budget_alert_key(organization_id, period, kind, threshold)
             created_count += 1
             await self._notify_budget_alert(
                 db,
@@ -607,6 +867,8 @@ class OrganizationSettingsService:
                 await db.commit()
             except Exception:  # noqa: BLE001 — 告警旁路不得反噬业务
                 BUDGET_ALERT_COMMIT_FAILURES.inc()
+                # 回滚后的告警键不能留在缓存里，否则 TTL 内无法重试。
+                _ALERT_KEYS_CACHE.pop((int(organization_id), period), None)
                 # CodeQL：固定文案、无参数。
                 logger.warning("组织预算告警持久化失败（不影响业务）")
         return created_count
@@ -617,12 +879,23 @@ class OrganizationSettingsService:
         organization_id: int,
         period: str,
     ) -> set[tuple[str, int]]:
-        """本组织本周期已存在的告警键（kind, threshold）——一次只读查询。"""
+        """本组织本周期已存在的告警键（kind, threshold）——带 TTL 的只读查询。"""
+        cache_key = (int(organization_id), str(period))
+        cached = _ALERT_KEYS_CACHE.get(cache_key)
+        if cached is not None and cached[0] > time.monotonic():
+            return set(cached[1])
         stmt = select(BudgetAlert.kind, BudgetAlert.threshold).where(
             BudgetAlert.organization_id == int(organization_id),
             BudgetAlert.period == period,
         )
-        return {(str(kind), int(threshold)) for kind, threshold in (await db.execute(stmt)).all()}
+        keys = frozenset(
+            (str(kind), int(threshold)) for kind, threshold in (await db.execute(stmt)).all()
+        )
+        _ALERT_KEYS_CACHE[cache_key] = (
+            time.monotonic() + QUOTA_ALERT_KEYS_TTL_SECONDS,
+            keys,
+        )
+        return set(keys)
 
     async def _create_budget_alert(
         self,
@@ -860,6 +1133,9 @@ class OrganizationSettingsService:
 
         await db.commit()
         await db.refresh(row)
+        # 批次六十七：配额/告警策略变更必须立刻让预算快照失效，下一次 LLM
+        # 入口检查看到新值（而不是等 TTL）。用量写入走 invalidate_quota_snapshot。
+        invalidate_quota_cache(organization_id)
         return row, changes
 
 
