@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import and_, desc, or_, select
+from sqlalchemy import and_, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -124,6 +124,87 @@ async def _ensure_prompt_writable(
         raise AuthorizationError(detail="无权修改此模板")
 
 
+async def _lock_prompt_for_write(db: AsyncSession, prompt_id: int) -> PromptTemplate:
+    """锁定模板行并读取最新已提交状态（并发编辑串行化）。
+
+    MySQL 上 ``SELECT ... FOR UPDATE`` 会阻塞并发写者直到本事务提交，因此后续
+    读取的是最新版本号；SQLite 忽略 ``FOR UPDATE``，此时由
+    ``_apply_prompt_row_update`` 的版本守卫兜底。``populate_existing`` 强制覆盖
+    会话身份映射中的旧值（读取事务已在调用前提交）。
+    """
+    result = await db.execute(
+        select(PromptTemplate)
+        .where(PromptTemplate.id == prompt_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    db_prompt = result.scalars().first()
+    if not db_prompt:
+        raise NotFoundError(detail="模板不存在")
+    return db_prompt
+
+
+async def _next_prompt_version(db: AsyncSession, prompt_id: int, current_version: int) -> int:
+    """下一版本号 = max(当前指针, 已记录的最大版本) + 1。
+
+    回滚只移动指针、不新增版本行；指针可能回退到旧版本。后续编辑必须追加
+    在历史最大版本之后，绝不能复用/覆盖既有版本行。
+    """
+    result = await db.execute(
+        select(func.max(PromptTemplateVersion.version)).where(
+            PromptTemplateVersion.prompt_id == prompt_id
+        )
+    )
+    max_recorded = result.scalar()
+    return max(int(current_version or 1), int(max_recorded or 0)) + 1
+
+
+async def _apply_prompt_row_update(
+    db: AsyncSession,
+    *,
+    prompt_id: int,
+    expected_version: int,
+    new_version: int,
+    values: dict,
+) -> None:
+    """带版本守卫的条件 UPDATE：模板行未被并发改写才生效，否则 409。
+
+    ``WHERE version = expected_version`` 是防止并发请求写出重复/错位版本行的
+    最后一道闸门（行锁在 SQLite 上不可用）。
+    """
+    result = await db.execute(
+        update(PromptTemplate)
+        .where(
+            PromptTemplate.id == prompt_id,
+            PromptTemplate.version == expected_version,
+        )
+        .values(version=new_version, updated_at=datetime.now(UTC), **values)
+    )
+    if result.rowcount != 1:
+        await db.rollback()
+        raise ConflictError(detail="模板已被并发修改，请刷新后重试")
+
+
+async def _audit_prompt_event(
+    current_user: User,
+    action: str,
+    db_prompt: PromptTemplate,
+    detail: str,
+) -> None:
+    """模板生命周期审计（create/update/delete/restore）。
+
+    只写元数据（名称、层级、版本号、变更字段名），**不得**写提示词正文。
+    审计为旁路（独立 session，失败只记日志），不影响已提交的模板变更。
+    """
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action=action,
+        target_type="prompt_template",
+        target_id=str(db_prompt.id),
+        detail=detail,
+    )
+
+
 @router.get("/", response_model=list[PromptTemplateResponse])
 async def list_prompts(
     db: AsyncSession = Depends(get_db),
@@ -189,10 +270,9 @@ async def create_prompt(
         version=1,
     )
     db.add(db_prompt)
-    await db.commit()
-    await db.refresh(db_prompt)
+    await db.flush()
 
-    # Auto-create initial version
+    # 初始版本行必须与模板 v1 完全一致（同一事务提交，避免主表无历史的窗口）。
     version = PromptTemplateVersion(
         prompt_id=db_prompt.id,
         version=1,
@@ -204,6 +284,14 @@ async def create_prompt(
     )
     db.add(version)
     await db.commit()
+    await db.refresh(db_prompt)
+
+    await _audit_prompt_event(
+        current_user,
+        "create_prompt",
+        db_prompt,
+        f"创建提示词模板《{db_prompt.name}》（{db_prompt.scope}，v1）",
+    )
 
     # 「激活即审计」：管理员创建即激活的组织模板同样是一次激活动作。
     if requested_scope == "organization" and db_prompt.is_active:
@@ -232,6 +320,17 @@ async def update_prompt(
 
     update_data = prompt_in.model_dump(exclude_unset=True, exclude={"change_note"})
 
+    # 读取事务到此结束：写路径从最新已提交状态开始，版本守卫才有意义
+    # （SQLite 上 FOR UPDATE 不可用，且读事务会阻碍并发写者提交）。
+    await db.commit()
+
+    # 行锁 + 版本守卫：并发编辑要么串行化，要么在版本不匹配时 409。
+    db_prompt = await _lock_prompt_for_write(db, prompt_id)
+    # 锁内重验写权限：初始读取之后模板可能被并发激活（B4-02），
+    # 草稿态创建者不得借旧快照绕过「激活后仅管理员可改」的门。
+    await _ensure_prompt_writable(db, current_user, db_prompt)
+    expected_version = db_prompt.version
+
     # 安全加固（A2）+ B4（D6）：激活/停用必须审计；
     # 组织模板仅组织管理员可切换；个人模板由创建者自己切换（只影响自己）。
     # 前端编辑表单会回传未变化的 is_active，因此只在值真正变化时触发。
@@ -249,27 +348,50 @@ async def update_prompt(
         elif not await is_org_admin(db, current_user, db_prompt.organization_id):
             raise AuthorizationError(detail="激活或停用组织模板需要管理员权限")
 
-    # Snapshot current state as a version BEFORE applying changes
-    old_version = PromptTemplateVersion(
-        prompt_id=db_prompt.id,
-        version=db_prompt.version + 1,
-        name=db_prompt.name,
-        content=db_prompt.content,
-        description=db_prompt.description,
-        change_note=prompt_in.change_note or f"更新至 v{db_prompt.version + 1}",
-        creator_id=current_user.id,
+    next_version = await _next_prompt_version(db, prompt_id, expected_version)
+
+    # 版本行必须精确描述「新版本」：本次未提供的字段沿用锁定后的当前值。
+    # 旧实现把变更前的内容写成 v{N+1}，导致恢复 v{N+1} 得到错误内容。
+    new_name = update_data.get("name", db_prompt.name)
+    new_content = update_data.get("content", db_prompt.content)
+    new_description = update_data.get("description", db_prompt.description)
+
+    await _apply_prompt_row_update(
+        db,
+        prompt_id=prompt_id,
+        expected_version=expected_version,
+        new_version=next_version,
+        values=dict(update_data),
     )
-    db.add(old_version)
-
-    # Apply changes
-    for field, value in update_data.items():
-        setattr(db_prompt, field, value)
-
-    db_prompt.version += 1
-    db_prompt.updated_at = datetime.now(UTC)
+    db.add(
+        PromptTemplateVersion(
+            prompt_id=prompt_id,
+            version=next_version,
+            name=new_name,
+            content=new_content,
+            description=new_description,
+            change_note=prompt_in.change_note or f"更新至 v{next_version}",
+            creator_id=current_user.id,
+        )
+    )
 
     await db.commit()
     await db.refresh(db_prompt)
+
+    # 纯激活/停用已有独立 activate/deactivate 审计，不重复记 update_prompt；
+    # 内容/名称/描述/分类等元数据变更记 update_prompt（只含字段名，不含正文）。
+    audited_fields = sorted(set(update_data) - {"is_active"})
+    if audited_fields or not update_data:
+        await _audit_prompt_event(
+            current_user,
+            "update_prompt",
+            db_prompt,
+            (
+                f"更新提示词模板《{db_prompt.name}》（{db_prompt.scope}，"
+                f"v{expected_version}→v{next_version}，字段："
+                f"{'、'.join(audited_fields) or '无'}）"
+            ),
+        )
 
     if is_active_change:
         activated = bool(db_prompt.is_active)
@@ -328,27 +450,41 @@ async def restore_prompt_version(
     if not ver:
         raise NotFoundError(detail="版本不存在")
 
-    # Snapshot current state before restoring
-    old_version = PromptTemplateVersion(
-        prompt_id=db_prompt.id,
-        version=db_prompt.version + 1,
-        name=db_prompt.name,
-        content=db_prompt.content,
-        description=db_prompt.description,
-        change_note=f"回滚到 v{version}",
-        creator_id=current_user.id,
-    )
-    db.add(old_version)
+    # 读取事务到此结束，写路径重新加锁并读取最新指针。
+    await db.commit()
+    db_prompt = await _lock_prompt_for_write(db, prompt_id)
+    # 锁内重验：初始读取后模板可能被并发激活，防止旧快照绕过权限门。
+    await _ensure_prompt_writable(db, current_user, db_prompt)
+    expected_version = db_prompt.version
 
-    # Restore from version
-    db_prompt.name = ver.name
-    db_prompt.content = ver.content
-    db_prompt.description = ver.description
-    db_prompt.version += 1
-    db_prompt.updated_at = datetime.now(UTC)
+    # 回滚 = 把当前指针移回目标版本，并原样恢复该版本行记录的内容。
+    # 版本行是不可变历史，绝不能在这里覆盖/复用；也不消耗新版本号，
+    # 这样下一次编辑仍会追加 max(历史版本)+1（如 create v1→update v2→
+    # restore v1→update 生成 v3），不会产生重复或错位版本。
+    await _apply_prompt_row_update(
+        db,
+        prompt_id=prompt_id,
+        expected_version=expected_version,
+        new_version=ver.version,
+        values={
+            "name": ver.name,
+            "content": ver.content,
+            "description": ver.description,
+        },
+    )
 
     await db.commit()
     await db.refresh(db_prompt)
+
+    await _audit_prompt_event(
+        current_user,
+        "restore_prompt",
+        db_prompt,
+        (
+            f"回滚提示词模板《{db_prompt.name}》（{db_prompt.scope}）到 v{ver.version}"
+            f"（原 v{expected_version}）"
+        ),
+    )
     return db_prompt
 
 
@@ -385,8 +521,18 @@ async def delete_prompt(
     db_prompt = await _load_prompt_in_scope(db, current_user, prompt_id, org_id)
     await _ensure_prompt_writable(db, current_user, db_prompt)
 
+    deleted_name = db_prompt.name
+    deleted_scope = db_prompt.scope
+    deleted_version = db_prompt.version
     await db.delete(db_prompt)
     await db.commit()
+
+    await _audit_prompt_event(
+        current_user,
+        "delete_prompt",
+        db_prompt,
+        f"删除提示词模板《{deleted_name}》（{deleted_scope}，v{deleted_version}）",
+    )
     return {"message": "模板删除成功"}
 
 
