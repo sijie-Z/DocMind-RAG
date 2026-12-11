@@ -30,6 +30,7 @@
 
 from __future__ import annotations
 
+import base64
 import heapq
 import json
 import time
@@ -37,7 +38,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from sqlalchemy import Float, and_, case, cast, func, or_, select, text
+from sqlalchemy import Double, String, and_, case, cast, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.approval import approval_expired, summarize_tool_args
@@ -63,11 +64,13 @@ STATUS_FILTERS: frozenset[str] = frozenset(
 
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
-MAX_PAGE = 10_000
+# 批次六十七评审：页码 API 保留，但 offset 必须有界——深层翻页请用 cursor。
+# 5,000 行 offset 上限（page_size=50 时第 100 页）避免 page=400 的线性扫描。
+MAX_OFFSET_ROWS = 5_000
 
-# 批次六十七：仅非 SQLite/MySQL/MariaDB 方言会走 Python 侧全量扫描回落路径；
-# 即使如此也给候选行一个硬上限，绝不允许把整表 20k JSON 快照拉进进程。
-FALLBACK_SCAN_LIMIT = 2000
+# 仅非 SQLite/MySQL/MariaDB 方言会走 Python 侧全量扫描回落路径。回落路径
+# 必须先过滤再分页（SQL LIMIT 会截断未过滤候选行，产生假阴性）；该路径只在
+# 未知方言下可达，生产不使用。
 
 # 终态任务上残留的 pending：审批已不可能再被应答。
 _TERMINAL_STATUSES = (
@@ -207,6 +210,84 @@ def split_approval_id(approval_id: str) -> tuple[str, str] | None:
     ):
         return None
     return task_id, args_hash
+
+
+# ── 游标分页（keyset）──────────────────────────────────────────────────────
+#
+# 稳定排序键 = (sort_epoch, task_id, args_hash) 倒序；它与 SQL 的
+# ORDER BY sort_epoch DESC, t.id DESC, args_hash DESC 完全一致。游标只携带
+# 上一页最后一行的键，下一页用 (key) < cursor 的键集条件读取——并发插入新行
+# （键更大）不会把后续页整体后移造成重复行。页码 API 保留，但 offset 有界
+# （MAX_OFFSET_ROWS）；深层翻页走 cursor。
+
+
+def _encode_cursor(row: dict[str, Any]) -> str | None:
+    """把一行的稳定键编码为不透明游标（base64url JSON）。"""
+    epoch = row.get("_sort_epoch")
+    task_id = row.get("task_id")
+    args_hash = row.get("args_hash")
+    if epoch is None or task_id is None or args_hash is None:
+        return None
+    payload = {
+        "v": 1,
+        "e": float(epoch),
+        "t": str(task_id),
+        "h": str(args_hash),
+    }
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(value: str | None) -> tuple[float, str, str] | None:
+    """解析游标；形状非法 → ValueError（端点映射 400）。"""
+    if not value:
+        return None
+    try:
+        padded = value + "=" * (-len(value) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        epoch = float(payload["e"])
+        task_id = str(payload["t"])
+        args_hash = str(payload["h"])
+    except Exception as exc:  # noqa: BLE001 — 任何损坏游标都是 400
+        raise ValueError("无效的分页游标") from exc
+    if not task_id or not args_hash:
+        raise ValueError("无效的分页游标")
+    return epoch, task_id, args_hash
+
+
+def _row_sort_key(item: dict[str, Any]) -> tuple[float, str, str]:
+    """页面合并/回落路径的统一排序键（与 SQL 键集游标一致）。"""
+    epoch = item.get("_sort_epoch")
+    if epoch is None:
+        sort_dt = item.get("_sort_dt")
+        epoch = sort_dt.replace(tzinfo=UTC).timestamp() if sort_dt is not None else 0.0
+    return (
+        float(epoch),
+        str(item.get("task_id") or ""),
+        str(item.get("args_hash") or ""),
+    )
+
+
+def _after_cursor(item: dict[str, Any], cursor: tuple[float, str, str] | None) -> bool:
+    """回落路径的 Python 键集过滤：(key) < cursor 才属于下一页。"""
+    return cursor is None or _row_sort_key(item) < cursor
+
+
+def _pending_cursor_condition(
+    sort_expr: Any, hash_expr: Any, cursor: tuple[float, str, str]
+) -> Any:
+    """pending 侧 SQL 键集条件（sort_epoch, task_id, args_hash 倒序的下一页）。"""
+    epoch, task_id, args_hash = cursor
+    return or_(
+        sort_expr < epoch,
+        and_(
+            sort_expr == epoch,
+            or_(
+                AgentTask.id < task_id,
+                and_(AgentTask.id == task_id, hash_expr < args_hash),
+            ),
+        ),
+    )
 
 
 # ── 纯行提取（可单测，不依赖 DB）────────────────────────────────────────────
@@ -371,6 +452,20 @@ def _pending_expr() -> Any:
     return _json_fragment(AgentTask.context_snapshot, "$.run.pending_approval")
 
 
+def _pending_hash_expr() -> Any:
+    return _json_fragment(AgentTask.context_snapshot, "$.run.pending_approval.args_hash")
+
+
+def _pending_hash_condition() -> Any:
+    """pending 必须具备非空 args_hash。
+
+    否则 SQL 把该行计入 total，而 ``approval_rows_for_task``（``if
+    pending.get("args_hash")``）不会产出任何行 → total=1/rows=0。计数与行
+    两侧必须使用同一资格判定。
+    """
+    return func.coalesce(cast(_pending_hash_expr(), String), "") != ""
+
+
 def _decisions_expr() -> Any:
     return _json_fragment(AgentTask.context_snapshot, "$.run.approval_decisions")
 
@@ -388,7 +483,7 @@ def _pending_expiry_condition(now_epoch: float) -> Any:
     return or_(
         expires.is_(None),
         func.lower(func.json_type(expires)) == "null",
-        cast(expires, Float) > now_epoch,
+        cast(expires, Double) > now_epoch,
     )
 
 
@@ -429,6 +524,7 @@ def _pending_base_conditions(db: AsyncSession, scope: ApprovalScope, now_epoch: 
         *_scope_conditions(scope),
         AgentTask.status == TaskStatus.WAITING_APPROVAL,
         _pending_expr().isnot(None),
+        _pending_hash_condition(),
         _pending_expiry_condition(now_epoch),
         _pending_not_already_decided(db),
     ]
@@ -488,6 +584,7 @@ def _decorate_row(
     requester_id = row.pop("requester_id", None)
     decision_by_id = row.pop("decision_by_id", None)
     sort_dt = row.pop("_sort_dt", None)
+    row.pop("_sort_epoch", None)
     row["created_at"] = _iso_out(sort_dt)
     row["expires_at"] = _iso_out(row.get("expires_at"))
     row["decided_at"] = _iso_out(row.get("decided_at"))
@@ -524,6 +621,7 @@ async def _query_pending_page(
     created_after: datetime | None,
     created_before: datetime | None,
     now_epoch: float,
+    cursor: tuple[float, str, str] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """pending 原始页（未装饰用户名）；``total`` 为同过滤条件下的精确计数。"""
     conditions = _pending_base_conditions(db, scope, now_epoch)
@@ -537,6 +635,8 @@ async def _query_pending_page(
     pending_requested_at = _json_fragment(
         AgentTask.context_snapshot, "$.run.pending_approval.requested_at"
     )
+    pending_hash = _pending_hash_expr()
+    sort_expr = cast(pending_requested_at, Double)
     if tool_name:
         conditions.append(
             _json_fragment(AgentTask.context_snapshot, "$.run.pending_approval.tool_name")
@@ -544,16 +644,14 @@ async def _query_pending_page(
         )
     after = _to_naive_utc(created_after)
     if after is not None:
-        conditions.append(
-            cast(pending_requested_at, Float) >= after.replace(tzinfo=UTC).timestamp()
-        )
+        conditions.append(sort_expr >= after.replace(tzinfo=UTC).timestamp())
     before = _to_naive_utc(created_before)
     if before is not None:
         # created_before 过滤的是**审批请求时间**（requested_at），不是任务创建
         # 时间；后者只是任务级粗上界，不能替代审批时间语义。
-        conditions.append(
-            cast(pending_requested_at, Float) <= before.replace(tzinfo=UTC).timestamp()
-        )
+        conditions.append(sort_expr <= before.replace(tzinfo=UTC).timestamp())
+    if cursor is not None:
+        conditions.append(_pending_cursor_condition(sort_expr, pending_hash, cursor))
 
     total = int(
         (await db.execute(select(func.count(AgentTask.id)).where(*conditions))).scalar_one() or 0
@@ -568,13 +666,16 @@ async def _query_pending_page(
             AgentTask.last_error_type,
             _pending_expr().label("pending_fragment"),
             _decisions_expr().label("decisions_fragment"),
+            sort_expr.label("sort_epoch"),
+            pending_hash.label("pending_hash"),
         )
         .where(*conditions)
         .order_by(
-            cast(pending_requested_at, Float).desc(),
+            sort_expr.desc(),
             AgentTask.id.desc(),
+            pending_hash.desc(),
         )
-        .offset((page - 1) * page_size)
+        .offset(0 if cursor is not None else (page - 1) * page_size)
         .limit(page_size)
     )
     raw_rows = (await db.execute(rows_query)).all()
@@ -593,7 +694,9 @@ async def _query_pending_page(
         )
         pending_rows = [item for item in extracted if item["status"] == APPROVAL_STATUS_PENDING]
         if pending_rows:
-            items.append(pending_rows[0])
+            item = pending_rows[0]
+            item["_sort_epoch"] = float(row.sort_epoch) if row.sort_epoch is not None else None
+            items.append(item)
     return total, items
 
 
@@ -601,7 +704,6 @@ async def _fetch_pending_page(
     db: AsyncSession,
     scope: ApprovalScope,
     *,
-    actor_id: int | None,
     page: int,
     page_size: int,
     tool_name: str | None,
@@ -611,8 +713,10 @@ async def _fetch_pending_page(
     created_after: datetime | None,
     created_before: datetime | None,
     now_epoch: float,
+    cursor: tuple[float, str, str] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
-    total, items = await _query_pending_page(
+    """pending 原始页（未装饰）；装饰与游标编码由 ``list_approvals`` 统一做。"""
+    return await _query_pending_page(
         db,
         scope,
         page=page,
@@ -624,17 +728,8 @@ async def _fetch_pending_page(
         created_after=created_after,
         created_before=created_before,
         now_epoch=now_epoch,
+        cursor=cursor,
     )
-    names = await _username_map(
-        db,
-        {
-            uid
-            for item in items
-            for uid in (item.get("requester_id"), item.get("decision_by_id"))
-            if isinstance(uid, int)
-        },
-    )
-    return total, [_decorate_row(item, names, actor_id=actor_id, scope=scope) for item in items]
 
 
 def _epoch_value(value: Any) -> float | None:
@@ -676,6 +771,7 @@ async def _scan_non_pending(
     now_epoch: float,
     offset: int,
     page_size: int,
+    cursor: tuple[float, str, str] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """扫描决定账本/残留 pending，返回 (total, 当前页行)。
 
@@ -685,8 +781,9 @@ async def _scan_non_pending(
 
     批次六十七：SQLite/MySQL/MariaDB 的 expired/cancelled/all 已走
     ``_scan_pending_rows``（SQL 排序 + LIMIT + COUNT），本函数只剩未知方言的
-    兜底。即便如此也加 ``FALLBACK_SCAN_LIMIT`` 硬上限，绝不再把整表快照拉回
-    进程；代价是未知方言下的 total 只覆盖已扫描窗口（有界降级）。
+    兜底。回落路径的 tool/时间/状态过滤依赖 JSON 解析，只能在 Python 侧做；
+    **必须先过滤再截断**——在 SQL 上加 LIMIT 会截断尚未过滤的候选行，产生
+    假阴性。该路径仅在未知方言下可达，生产不使用。
     """
     need_pending = status_filter in ("expired", "cancelled", "all")
     ctx = "context_snapshot"
@@ -718,15 +815,12 @@ async def _scan_non_pending(
     else:
         where.append(f"({decisions_frag} IS NOT NULL OR {pending_frag} IS NOT NULL)")
     select_pending = pending_frag if need_pending else "NULL"
-    keep = max(0, offset) + page_size
-    scan_limit = max(1, min(keep, FALLBACK_SCAN_LIMIT)) if keep > 0 else 1
-    params["fallback_limit"] = scan_limit
     raw_sql = (
         "SELECT id, user_id, session_id, status, created_at, last_error_type, "  # nosec B608 - static SQL fragments; all user values bound via params
         f"{select_pending} AS pending_fragment, "
         f"{decisions_frag} AS decisions_fragment "
         "FROM agent_tasks WHERE " + " AND ".join(where) + " "
-        "ORDER BY created_at DESC, id DESC LIMIT :fallback_limit"
+        "ORDER BY created_at DESC, id DESC"
     )
     raw_rows = (await db.execute(text(raw_sql), params)).all()
     after = _to_naive_utc(created_after)
@@ -734,7 +828,7 @@ async def _scan_non_pending(
     after_epoch = after.replace(tzinfo=UTC).timestamp() if after is not None else None
     before_epoch = before.replace(tzinfo=UTC).timestamp() if before is not None else None
     allowed = _status_allowed(status_filter)
-    matches: list[tuple[float, str, int]] = []
+    matches: list[tuple[float, str, str, int]] = []
     want_tool = tool_name is not None
     want_requester = requester_id is not None
     has_after = after_epoch is not None
@@ -790,7 +884,7 @@ async def _scan_non_pending(
                     continue
                 if has_before and created_epoch > before_epoch:
                     continue
-                matches.append((created_epoch, approval_id, row_index))
+                matches.append((created_epoch, str(task_id_value), args_hash, row_index))
         if isinstance(pending, dict) and pending.get("args_hash"):
             args_hash = str(pending["args_hash"])
             if args_hash not in decided_hashes:
@@ -808,14 +902,20 @@ async def _scan_non_pending(
                         continue
                     if has_before and created_epoch > before_epoch:
                         continue
-                    matches.append((created_epoch, f"{task_id_value}:{args_hash}", row_index))
+                    matches.append((created_epoch, str(task_id_value), args_hash, row_index))
 
     total = len(matches)
+    # total 与游标无关；先按游标收敛候选，再取 Top-K/页。
+    if cursor is not None:
+        matches = [match for match in matches if (match[0], match[1], match[2]) < cursor]
+    keep = page_size if cursor is not None else max(0, offset) + page_size
     top = heapq.nlargest(keep, matches) if keep > 0 else []
-    selected = sorted(top, reverse=True)[offset : offset + page_size]
+    ordered = sorted(top, reverse=True)
+    selected = ordered[:page_size] if cursor is not None else ordered[offset : offset + page_size]
     cache: dict[int, dict[str, dict[str, Any]]] = {}
     page_items: list[dict[str, Any]] = []
-    for _created_epoch, approval_id, row_index in selected:
+    for _created_epoch, task_id_value, args_hash, row_index in selected:
+        approval_id = _approval_id(task_id_value, args_hash)
         if row_index not in cache:
             (
                 task_id_value,
@@ -847,6 +947,7 @@ async def _scan_non_pending(
             }
         item = cache[row_index].get(approval_id)
         if item is not None:
+            item["_sort_epoch"] = _created_epoch
             page_items.append(item)
     return total, page_items
 
@@ -925,6 +1026,28 @@ def _decision_source(db: AsyncSession) -> tuple[str, dict[str, str], str] | None
         )
         return from_clause, exprs, sort_epoch
     return None
+
+
+def _decision_cursor_fragment(
+    dialect: str,
+    args_hash_sql: str,
+    sort_epoch_sql: str,
+    cursor: tuple[float, str, str],
+) -> tuple[str, dict[str, Any]]:
+    """决定账本的键集游标条件；与 ORDER BY (sort_epoch, t.id, args_hash) 对齐。"""
+    epoch, task_id, args_hash = cursor
+    if dialect in ("mysql", "mariadb"):
+        epoch_expr = f"CAST({sort_epoch_sql} AS DOUBLE)"
+        key_cmp = (
+            "(CAST(t.id AS BINARY) < CAST(:cursor_t AS BINARY) OR "
+            "(CAST(t.id AS BINARY) = CAST(:cursor_t AS BINARY) AND "
+            f"CAST({args_hash_sql} AS BINARY) < CAST(:cursor_h AS BINARY)))"
+        )
+    else:
+        epoch_expr = f"CAST({sort_epoch_sql} AS REAL)"
+        key_cmp = f"(t.id < :cursor_t OR (t.id = :cursor_t AND {args_hash_sql} < :cursor_h))"
+    fragment = f"({epoch_expr} < :cursor_e OR ({epoch_expr} = :cursor_e AND {key_cmp}))"
+    return fragment, {"cursor_e": float(epoch), "cursor_t": task_id, "cursor_h": args_hash}
 
 
 def _decision_where(
@@ -1009,6 +1132,7 @@ def _decision_row_from_raw(row: Any) -> dict[str, Any]:
         "run_status": str(m["run_status"]).lower(),
         "more_pending": 0,
         "_sort_dt": sort_dt,
+        "_sort_epoch": float(sort_epoch) if sort_epoch is not None else None,
     }
 
 
@@ -1072,6 +1196,7 @@ async def _scan_decisions(
     created_before: datetime | None,
     offset: int,
     page_size: int,
+    cursor: tuple[float, str, str] | None = None,
 ) -> tuple[int, list[dict[str, Any]]] | None:
     """SQL 展开决定账本；不支持的方言返回 None（调用方回落）。"""
     source = _decision_source(db)
@@ -1091,6 +1216,7 @@ async def _scan_decisions(
         sort_epoch=sort_epoch,
     )
     where_sql = " AND ".join(where)
+    # total 与游标无关：COUNT 始终覆盖全部过滤命中行。
     total = await _fast_decision_total(
         db,
         scope,
@@ -1106,7 +1232,16 @@ async def _scan_decisions(
         count_sql = f"SELECT COUNT(*) AS total FROM {from_clause} WHERE {where_sql}"  # nosec B608 - static SQL fragments; all user values bound via params
         total = int((await db.execute(text(count_sql), params)).scalar_one() or 0)
 
-    select_params = dict(params)
+    page_where_sql = where_sql
+    page_params = dict(params)
+    if cursor is not None:
+        fragment, cursor_params = _decision_cursor_fragment(
+            db.get_bind().dialect.name, exprs["args_hash"], sort_epoch, cursor
+        )
+        page_where_sql = f"{where_sql} AND {fragment}"
+        page_params.update(cursor_params)
+
+    select_params = dict(page_params)
     select_params["limit"] = int(page_size)
     select_params["offset"] = int(offset)
     page_sql = (
@@ -1120,7 +1255,7 @@ async def _scan_decisions(
         f"{exprs['args_summary']} AS args_summary, "
         f"{exprs['args_redacted']} AS args_redacted, "
         f"{exprs['expires_at']} AS expires_at, {sort_epoch} AS sort_epoch "
-        f"FROM {from_clause} WHERE {where_sql} "
+        f"FROM {from_clause} WHERE {page_where_sql} "
         f"ORDER BY sort_epoch DESC, t.id DESC, {exprs['args_hash']} DESC "
         "LIMIT :limit OFFSET :offset"
     )
@@ -1136,14 +1271,25 @@ async def _scan_decisions(
     return total, items
 
 
-# pending 候选状态：完成（COMPLETED）的 run 不可能仍有待审批（决策会 pop
-# pending），排除它让 MySQL 先按 status 索引收敛，避免为 20k 完成行做 JSON 全扫。
+# pending 候选状态（批次六十七评审修正）：
+# - ``all`` 沿用历史口径：COMPLETED 已完成即弹 pending，不进入 all；
+# - expired/cancelled 必须覆盖 COMPLETED 的残留快照（旧 _scan_non_pending 没有
+#   status 过滤，COMPLETED 行会按 _pending_status 归为 expired/cancelled），
+#   否则修复后这些行会从两个视图消失（base 1 -> 0）。
 _PENDING_TERMINAL_RUN_STATUSES = (
     TaskStatus.FAILED,
     TaskStatus.REJECTED,
     TaskStatus.ABANDONED,
+    TaskStatus.COMPLETED,
 )
-_PENDING_CANDIDATE_RUN_STATUSES = (
+_PENDING_ALL_RUN_STATUSES = (
+    TaskStatus.WAITING_APPROVAL,
+    TaskStatus.CANCELLED,
+    TaskStatus.FAILED,
+    TaskStatus.REJECTED,
+    TaskStatus.ABANDONED,
+)
+_PENDING_CLASSIFY_RUN_STATUSES = (
     TaskStatus.WAITING_APPROVAL,
     TaskStatus.CANCELLED,
     *_PENDING_TERMINAL_RUN_STATUSES,
@@ -1162,8 +1308,8 @@ def _pending_sort_expr(db: AsyncSession) -> Any:
     if db.get_bind().dialect.name in ("mysql", "mariadb"):
         created_epoch = func.unix_timestamp(AgentTask.created_at)
     else:
-        created_epoch = cast(func.strftime("%s", AgentTask.created_at), Float)
-    return func.coalesce(cast(requested_at, Float), created_epoch)
+        created_epoch = cast(func.strftime("%s", AgentTask.created_at), Double)
+    return func.coalesce(cast(requested_at, Double), created_epoch)
 
 
 def _pending_expires_at_expr() -> Any:
@@ -1174,7 +1320,7 @@ def _pending_expired_expr(now_epoch: float) -> Any:
     """与 ``approval_expired`` 同义：expires_at 为数值且 now 已严格超过它。"""
     expires_at = _pending_expires_at_expr()
     numeric = func.lower(func.json_type(expires_at)).in_(_JSON_NUMERIC_TYPES)
-    return and_(numeric, cast(expires_at, Float) < float(now_epoch))
+    return and_(numeric, cast(expires_at, Double) < float(now_epoch))
 
 
 def _pending_status_class_condition(status_filter: str, now_epoch: float) -> Any:
@@ -1198,7 +1344,7 @@ def _pending_status_class_condition(status_filter: str, now_epoch: float) -> Any
     json_type_lower = func.lower(func.coalesce(func.json_type(expires_at), "null"))
     not_expired = or_(
         json_type_lower.notin_(_JSON_NUMERIC_TYPES),
-        cast(expires_at, Float) >= float(now_epoch),
+        cast(expires_at, Double) >= float(now_epoch),
     )
     not_timeout = func.coalesce(AgentTask.last_error_type, "") != "approval_timeout"
     return or_(
@@ -1225,6 +1371,7 @@ async def _scan_pending_rows(
     now_epoch: float,
     offset: int,
     page_size: int,
+    cursor: tuple[float, str, str] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """``all`` / ``expired`` / ``cancelled`` 的 pending 侧——SQL 排序 + LIMIT。
 
@@ -1233,12 +1380,17 @@ async def _scan_pending_rows(
     （requested_at → 任务创建时间）、状态分类（expired/cancelled）、同指纹已决
     去重、工具/时间窗过滤全部下推 SQL；total 用 ``COUNT``，单页只取
     ``page_size`` 行。``run.pending_approval`` 每个任务至多一条，故 total 与
-    行数一一对应。
+    行数一一对应。深层翻页用键集游标 ``(sort_epoch, id, args_hash)``。
     """
+    if status_filter in ("expired", "cancelled"):
+        candidate_statuses = _PENDING_CLASSIFY_RUN_STATUSES
+    else:
+        candidate_statuses = _PENDING_ALL_RUN_STATUSES
     conditions: list[Any] = [
         AgentTask.organization_id == scope.organization_id,
-        AgentTask.status.in_(_PENDING_CANDIDATE_RUN_STATUSES),
+        AgentTask.status.in_(candidate_statuses),
         _pending_expr().isnot(None),
+        _pending_hash_condition(),
         _pending_not_already_decided(db),
     ]
     if scope.user_id is not None:
@@ -1255,6 +1407,7 @@ async def _scan_pending_rows(
             == tool_name
         )
     sort_expr = _pending_sort_expr(db)
+    pending_hash = _pending_hash_expr()
     after = _to_naive_utc(created_after)
     if after is not None:
         conditions.append(sort_expr >= after.replace(tzinfo=UTC).timestamp())
@@ -1263,6 +1416,8 @@ async def _scan_pending_rows(
         conditions.append(sort_expr <= before.replace(tzinfo=UTC).timestamp())
     if status_filter in ("expired", "cancelled"):
         conditions.append(_pending_status_class_condition(status_filter, now_epoch))
+    if cursor is not None:
+        conditions.append(_pending_cursor_condition(sort_expr, pending_hash, cursor))
 
     total = int(
         (await db.execute(select(func.count(AgentTask.id)).where(*conditions))).scalar_one() or 0
@@ -1277,10 +1432,12 @@ async def _scan_pending_rows(
             AgentTask.last_error_type,
             _pending_expr().label("pending_fragment"),
             _decisions_expr().label("decisions_fragment"),
+            sort_expr.label("sort_epoch"),
+            pending_hash.label("pending_hash"),
         )
         .where(*conditions)
-        .order_by(sort_expr.desc(), AgentTask.id.desc())
-        .offset(max(0, int(offset)))
+        .order_by(sort_expr.desc(), AgentTask.id.desc(), pending_hash.desc())
+        .offset(0 if cursor is not None else max(0, int(offset)))
         .limit(max(1, int(page_size)))
     )
     rows = (await db.execute(rows_query)).all()
@@ -1306,6 +1463,7 @@ async def _scan_pending_rows(
                 continue
             if allowed is not None and item["status"] not in allowed:
                 continue
+            item["_sort_epoch"] = float(row.sort_epoch) if row.sort_epoch is not None else None
             items.append(item)
     return total, items
 
@@ -1343,13 +1501,24 @@ async def list_approvals(
     session_id: str | None = None,
     created_after: datetime | None = None,
     created_before: datetime | None = None,
+    cursor: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """列表 + 分页 + ``pending_count``（同一可见范围内的待处理总数）。"""
+    """列表 + 分页 + ``pending_count``（同一可见范围内的待处理总数）。
+
+    分页有两种模式：页码（``page``/``page_size``，offset 有界到
+    ``MAX_OFFSET_ROWS``）与键集游标（``cursor``，取自上一页 ``next_cursor``）。
+    游标使用稳定键 ``(sort_epoch, task_id, args_hash)``，并发插入不会造成
+    重复/跳页。
+    """
     if status_filter not in STATUS_FILTERS:
         raise ValueError(f"非法审批状态过滤: {status_filter!r}")
-    page = max(1, min(int(page), MAX_PAGE))
     page_size = max(1, min(int(page_size), MAX_PAGE_SIZE))
+    page = max(1, int(page))
+    # 页码 API 保留，但 offset 有界；更深翻页必须用 cursor。
+    max_page = max(1, MAX_OFFSET_ROWS // page_size)
+    page = min(page, max_page)
+    decoded_cursor = _decode_cursor(cursor)
     now_epoch = time.time() if now is None else now
     if created_after is not None and created_before is not None:
         after_naive = _to_naive_utc(created_after)
@@ -1361,14 +1530,31 @@ async def list_approvals(
         # 普通用户不能借 requester 过滤查看他人审批：仍以本人为准。
         requester_id = scope.user_id
 
-    offset = (page - 1) * page_size
+    offset = 0 if decoded_cursor is not None else (page - 1) * page_size
+    # 游标模式多取一行用于判断 has_more；页码模式用 total 判断。
+    fetch_size = page_size + 1 if decoded_cursor is not None else page_size
+    next_cursor: str | None = None
+
+    def _finish_page(
+        rows: list[dict[str, Any]], total_rows: int
+    ) -> tuple[list[dict[str, Any]], bool]:
+        nonlocal next_cursor
+        if decoded_cursor is not None:
+            more = len(rows) > page_size
+            page_rows = rows[:page_size]
+        else:
+            more = page * page_size < total_rows
+            page_rows = rows
+        if page_rows:
+            next_cursor = _encode_cursor(page_rows[-1]) if more else None
+        return page_rows, more
+
     if status_filter == "pending":
-        total, items = await _fetch_pending_page(
+        total, page_rows = await _fetch_pending_page(
             db,
             scope,
-            actor_id=actor_id,
             page=page,
-            page_size=page_size,
+            page_size=fetch_size,
             tool_name=tool_name,
             task_id=task_id,
             session_id=session_id,
@@ -1376,7 +1562,10 @@ async def list_approvals(
             created_after=created_after,
             created_before=created_before,
             now_epoch=now_epoch,
+            cursor=decoded_cursor,
         )
+        page_rows, has_more = _finish_page(page_rows, total)
+        items = await _decorate_items(db, page_rows, actor_id=actor_id, scope=scope)
     elif status_filter in ("approved", "rejected", "decided"):
         scanned = await _scan_decisions(
             db,
@@ -1389,7 +1578,8 @@ async def list_approvals(
             created_after=created_after,
             created_before=created_before,
             offset=offset,
-            page_size=page_size,
+            page_size=fetch_size,
+            cursor=decoded_cursor,
         )
         if scanned is not None:
             total, page_rows = scanned
@@ -1406,11 +1596,12 @@ async def list_approvals(
                 created_before=created_before,
                 now_epoch=now_epoch,
                 offset=offset,
-                page_size=page_size,
+                page_size=fetch_size,
+                cursor=decoded_cursor,
             )
+        page_rows, has_more = _finish_page(page_rows, total)
         items = await _decorate_items(db, page_rows, actor_id=actor_id, scope=scope)
     elif status_filter == "all":
-        keep = offset + page_size
         scanned = await _scan_decisions(
             db,
             scope,
@@ -1422,7 +1613,8 @@ async def list_approvals(
             created_after=created_after,
             created_before=created_before,
             offset=0,
-            page_size=keep,
+            page_size=fetch_size if decoded_cursor is not None else offset + page_size,
+            cursor=decoded_cursor,
         )
         if scanned is None:
             total, page_rows = await _scan_non_pending(
@@ -1437,8 +1629,10 @@ async def list_approvals(
                 created_before=created_before,
                 now_epoch=now_epoch,
                 offset=offset,
-                page_size=page_size,
+                page_size=fetch_size if decoded_cursor is not None else page_size,
+                cursor=decoded_cursor,
             )
+            page_rows, has_more = _finish_page(page_rows, total)
             items = await _decorate_items(db, page_rows, actor_id=actor_id, scope=scope)
         else:
             decisions_total, decision_rows = scanned
@@ -1454,18 +1648,20 @@ async def list_approvals(
                 created_before=created_before,
                 now_epoch=now_epoch,
                 offset=0,
-                page_size=keep,
-            )
-            merged = decision_rows + pending_rows
-            merged.sort(
-                key=lambda item: (
-                    item.get("_sort_dt") or datetime.min,
-                    item["approval_id"],
-                ),
-                reverse=True,
+                page_size=fetch_size if decoded_cursor is not None else offset + page_size,
+                cursor=decoded_cursor,
             )
             total = decisions_total + pending_filtered_total
-            page_rows = merged[offset : offset + page_size]
+            merged = decision_rows + pending_rows
+            merged.sort(key=_row_sort_key, reverse=True)
+            if decoded_cursor is not None:
+                has_more = len(merged) > page_size
+                page_rows = merged[:page_size]
+            else:
+                page_rows = merged[offset : offset + page_size]
+                has_more = page * page_size < total
+            if page_rows:
+                next_cursor = _encode_cursor(page_rows[-1]) if has_more else None
             items = await _decorate_items(db, page_rows, actor_id=actor_id, scope=scope)
     elif status_filter in ("expired", "cancelled") and _supports_json_pending_sql(db):
         # 批次六十七：expired/cancelled 不再全量扫描 + Python 排序；状态分类、
@@ -1482,8 +1678,10 @@ async def list_approvals(
             created_before=created_before,
             now_epoch=now_epoch,
             offset=offset,
-            page_size=page_size,
+            page_size=fetch_size,
+            cursor=decoded_cursor,
         )
+        page_rows, has_more = _finish_page(page_rows, total)
         items = await _decorate_items(db, page_rows, actor_id=actor_id, scope=scope)
     else:
         total, page_rows = await _scan_non_pending(
@@ -1498,8 +1696,10 @@ async def list_approvals(
             created_before=created_before,
             now_epoch=now_epoch,
             offset=offset,
-            page_size=page_size,
+            page_size=fetch_size,
+            cursor=decoded_cursor,
         )
+        page_rows, has_more = _finish_page(page_rows, total)
         items = await _decorate_items(db, page_rows, actor_id=actor_id, scope=scope)
 
     pending_total, pending_count = await pending_counts(db, scope, now=now_epoch)
@@ -1508,7 +1708,8 @@ async def list_approvals(
         "total": total,
         "page": page,
         "page_size": page_size,
-        "has_more": page * page_size < total,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
         "pending_count": pending_count,
         "pending_total": pending_total,
         "scope": "organization" if scope.org_wide else "self",
