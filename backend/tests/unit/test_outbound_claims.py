@@ -667,3 +667,58 @@ def test_readme_pending_hardening_is_not_stale():
     _assert_absent("README.md", ["后续加固：Agent 记忆接口按用户隔离"])
     # 已完成的加固收口应与 README_EN 口径一致。
     _assert_present("README.md", ["加固收口（已完成）"])
+
+
+# ── 批次六十九：分块口径不得回退为「语义分块」 ──────────────────────
+# 实现是确定性字符 n-gram 哈希边界检测（semantic_chunker.py），不是神经语义
+# 模型。文档/演示如写裸「语义分块」或 "semantic chunking" 而不带词法哈希 /
+# 非神经限定语，就是把实现说得比真实能力更强 —— 静态门禁直接红。
+_SEMANTIC_CHUNK_CLAIM_FILES = (
+    "README.md",
+    "README_EN.md",
+    "docs/USER_GUIDE.md",
+    "docs/USER_GUIDE_EN.md",
+    "docs/product-definition.md",
+    "backend/app/api/v1/endpoints/demo.py",
+)
+_SEMANTIC_CHUNK_CLAIM_RE = re.compile(r"语义分块|semantic\s+chunk(?:ing|er)?", re.IGNORECASE)
+_SEMANTIC_CHUNK_QUALIFIER_RE = re.compile(
+    r"词法哈希|非神经|not\s+neural|lexical[- ]hash|not\s+a\s+neural"
+    r"|deterministic\s+character\s+n-gram",
+    re.IGNORECASE,
+)
+# 文件名/代码路径不是能力声明，扫描时先剥掉（否则 `semantic_chunker.py` 误报）。
+_SEMANTIC_CHUNKER_FILENAME_RE = re.compile(r"semantic_chunker\.py", re.IGNORECASE)
+
+
+def _bare_semantic_chunking_lines(text: str) -> list[int]:
+    """返回含未限定语义分块声明的行号（1-based）。"""
+    violations: list[int] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = _SEMANTIC_CHUNKER_FILENAME_RE.sub("", line)
+        if _SEMANTIC_CHUNK_CLAIM_RE.search(stripped) and not _SEMANTIC_CHUNK_QUALIFIER_RE.search(
+            line
+        ):
+            violations.append(lineno)
+    return violations
+
+
+def test_semantic_chunking_claims_are_qualified():
+    """变异守护：把文档回退为裸「语义分块」必须红。"""
+    problems: list[str] = []
+    for rel in _SEMANTIC_CHUNK_CLAIM_FILES:
+        path = _REPO_ROOT / rel
+        assert path.is_file(), f"扫描目标缺失: {rel}"
+        for lineno in _bare_semantic_chunking_lines(path.read_text(encoding="utf-8")):
+            problems.append(f"{rel}:{lineno}")
+    assert not problems, (
+        "以下位置把分块写成裸「语义分块/semantic chunking」："
+        f"{problems}；必须明确为词法哈希边界分块 / 非神经语义（实现见 "
+        "backend/app/services/semantic_chunker.py）"
+    )
+
+    # 判别力自检：当前标准写法通过，裸声明/英文裸声明/无限定语全部红。
+    assert _bare_semantic_chunking_lines("分块边界检测是词法哈希边界分块（非神经语义模型）") == []
+    assert _bare_semantic_chunking_lines("`semantic_chunker.py` 是文件名，不是声明") == []
+    assert _bare_semantic_chunking_lines("系统支持语义分块、混合检索") == [1]
+    assert _bare_semantic_chunking_lines("The system supports semantic chunking.") == [1]
