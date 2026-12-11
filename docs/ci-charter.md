@@ -14,6 +14,8 @@
 - **Migration (MySQL)**：真实 MySQL 上 alembic upgrade/downgrade/upgrade 往返 + 生产路径 create_all
 - **Eval Gate**（#208 第⑤步）：真实 ES 上跑检索评估门禁——专用评估索引先删后建 + 确定性伪嵌入 + 与入库基线比对（floor/cap，容差 0）；非零退出 = 红。口径与维护纪律见 `backend/docs/eval-gate-phase1.md` §6
 - **Frontend Tests**：eslint → vue-tsc → vitest(+coverage) → build
+- **Frontend E2E Smoke**：纯前端 Playwright + `page.route` 打桩（无后端依赖）
+- **Frontend E2E (real stack)**（批次六十二）：真实浏览器 + 真实 FastAPI/MySQL/Redis/ES/MinIO/SSE；只有外部 LLM/Embedding 换成确定性 OpenAI 兼容 stub。失败上传 screenshot/video/trace，并计入 CI Pass（阻塞合并）
 - **Workflow Lint**：actionlint 校验 workflow 文件自身
 - **CI Pass**：上述无条件 jobs 的聚合门禁（把并行结果收敛成单一结论；eval-gate 是无条件 job，直接进汇聚——红点必须有人消费，见 §8 孤儿检查教训）
 
@@ -37,14 +39,14 @@ Eval Gate 的触发面比 integration 宽：**每个 PR / 每次 push 都跑**�
 
 ## 5. 明确不做的事
 
-- **E2E（真实浏览器 / Playwright）**：单人项目维护不起；前端由 vitest + vue-tsc + build 兜底。
+- **跨浏览器矩阵 / 移动端原生 E2E**：先稳定 Chromium；其它浏览器由 vitest + 手工验收兜底。
 - **mypy**：全量整改成本 > 收益；后端回归靠测试覆盖，不靠类型检查。
 - **license gate**：没有许可证策略；dependency-review 的 license-check 保持关闭。
 - **没有对应回归类型的「专业摆设」job**：见 §11，先回答三问再动手。
 
 ## 6. 时间 / 墙钟预算
 
-硬上限（timeout-minutes，超时 = 失败）：backend 20 / migration 15 / eval 15 / frontend 20 / workflow-lint 5 / integration 30 / docker 30 / codeql 30。
+硬上限（timeout-minutes，超时 = 失败）：backend 45 / migration 15 / eval 15 / frontend 20 / frontend-e2e 15 / frontend-e2e-real 35 / workflow-lint 5 / integration 45 / docker 30 / codeql 30。
 已做的瘦身：integration 只留 3.12 一条腿（省 ~95s/次合并）；docker 构建移出 nightly（曾占 nightly 墙钟 429s/432s）改为路径触发；nightly 从每天改为每周一。
 原则：**快速门禁的墙钟是稀缺资源——加检查前先想清楚它替代谁、以及会不会把发现问题的时刻推得更晚。**
 

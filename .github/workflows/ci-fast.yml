@@ -592,6 +592,238 @@ jobs:
             frontend/test-results/
           retention-days: 7
 
+  # 真实栈 E2E（批次六十二）：真实浏览器 + 真实 FastAPI/MySQL/Redis/ES/MinIO/SSE。
+  # 只把外部 LLM/Embedding 换成确定性 OpenAI 兼容 stub（scripts/e2e/fake_llm_server.py），
+  # 不 mock 任何 DocMind 业务 API。失败上传 screenshot/video/trace，并计入 CI Pass。
+  #
+  # 设计说明：
+  # - Kafka 指向不可达地址，文档处理走真实进程内 fallback（app.worker.doc_processor），
+  #   避免在 PR 门禁里再起 Kafka + worker；SSE/DB/队列语义仍由真实代码路径覆盖。
+  # - E2E 自带 seed（scripts/e2e/seed_e2e.py），每个 run 使用独立 org/user/文档前缀；
+  #   测试后 cleanup 只在库名以 _e2e 结尾时执行，并清空专用 ES 索引。
+  frontend-e2e-real:
+    name: Frontend E2E (real stack)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    services:
+      mysql:
+        image: mysql:8.0
+        command: >-
+          --character-set-server=utf8mb4
+          --collation-server=utf8mb4_unicode_ci
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: docmind_e2e
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+      elasticsearch:
+        # 与 compose / integration / eval-gate 同版本：CI 验的是生产行为。
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: 'false'
+          ES_JAVA_OPTS: -Xms512m -Xmx512m
+        ports:
+          - 9200:9200
+        options: >-
+          --health-cmd="curl -sf http://localhost:9200/_cluster/health"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+      minio:
+        # 同 integration job：Chainguard 签名镜像、digest 固定、非 root。
+        image: cgr.dev/chainguard/minio:latest-dev@sha256:8eab66bc22c945ec72d421773d6d382ed03637fe1f66f604bc3e7d0119fdcec0
+        env:
+          MINIO_ROOT_USER: docmind-test-access
+          MINIO_ROOT_PASSWORD: docmind-test-secret-32chars
+        command: "server /data --console-address :9001"
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd="wget -q -O - http://127.0.0.1:9000/minio/health/live"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=20
+
+    env:
+      DATABASE_URL: mysql+aiomysql://root:root@127.0.0.1:3306/docmind_e2e
+      REDIS_HOST: 127.0.0.1
+      REDIS_PORT: '6379'
+      ELASTICSEARCH_HOSTS: '["http://localhost:9200"]'
+      ELASTICSEARCH_INDEX_NAME: docmind_knowledge_e2e
+      # 不可达 Kafka -> 文档处理走真实进程内 fallback，不需要 worker 容器。
+      KAFKA_BOOTSTRAP_SERVERS: 127.0.0.1:1
+      MINIO_ENDPOINT: localhost:9000
+      MINIO_ACCESS_KEY: docmind-test-access
+      MINIO_SECRET_KEY: docmind-test-secret-32chars
+      MINIO_BUCKET_NAME: docmind-e2e
+      MINIO_SECURE: 'false'
+      # 测试用非机密密钥（每次 CI run 独立数据库/索引）。
+      SECRET_KEY: test-secret-key-for-e2e-only-32chars!
+      JWT_SECRET_KEY: test-jwt-secret-key-for-e2e-only!
+      DEEPSEEK_API_KEY: e2e-fake-key
+      DEEPSEEK_API_URL: http://127.0.0.1:8011/v1
+      DEEPSEEK_MODEL: fake-chat
+      EMBEDDING_API_KEY: e2e-fake-key
+      EMBEDDING_API_URL: http://127.0.0.1:8011/v1
+      EMBEDDING_MODEL: hash-embed-v1
+      VECTOR_DIMENSION: '64'
+      EMBEDDING_STARTUP_PROBE: 'true'
+      RAG_ENABLE_RERANKER: 'false'
+      ENABLE_RATE_LIMIT: 'false'
+      ENABLE_MONITORING: 'false'
+      ENABLE_SCHEDULER: 'false'
+      ENABLE_DEMO_ACCOUNT: 'false'
+      ENABLE_ENSURE_DEMO_ENDPOINT: 'false'
+      SCHEMA_GUARD: 'true'
+      AUTO_MIGRATE: 'false'
+      SANDBOX_MODE: ast
+      CHAT_DEEP_ANALYSIS_GUARD: 'false'
+      MAX_FILE_SIZE: '10485760'
+      IM_GATEWAY_ENABLED: 'true'
+      # Deterministic low-entropy Fernet key (base64 of 32 zero bytes) for E2E
+      # only; not a credential and never reused outside this isolated job.
+      IM_ENCRYPTION_KEY: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+      LLM_CALL_LOG_ENABLED: 'true'
+      LLM_CALL_LOG_FILE: logs/llm_calls_e2e.jsonl
+      USE_TORCH: '0'
+      USE_TF: '0'
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      E2E_PYTHON: python
+      # Fake low-entropy credential for disposable CI fixture users only.
+      E2E_PASSWORD: 'E2eCiOnlyPassword1'
+      E2E_API_URL: http://127.0.0.1:8010
+      E2E_REAL_BASE_URL: http://127.0.0.1:5180
+      E2E_LLM_STUB_URL: http://127.0.0.1:8011
+      # CI 用独立 cleanup step（if: always()），不依赖 Playwright teardown。
+      E2E_CLEANUP_ON_TEARDOWN: '0'
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: 'backend/requirements*.txt'
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv pip install --system -r requirements.txt
+
+      - name: Create E2E MinIO bucket
+        run: |
+          python - <<'PY'
+          import os
+          from minio import Minio
+          client = Minio(
+              os.environ["MINIO_ENDPOINT"],
+              access_key=os.environ["MINIO_ACCESS_KEY"],
+              secret_key=os.environ["MINIO_SECRET_KEY"],
+              secure=False,
+          )
+          bucket = os.environ["MINIO_BUCKET_NAME"]
+          if not client.bucket_exists(bucket):
+              client.make_bucket(bucket)
+          print(f"bucket ready: {bucket}")
+          PY
+
+      - name: Migrate E2E database
+        working-directory: backend
+        run: |
+          alembic upgrade head
+          python scripts/check_schema.py
+
+      - name: Start deterministic provider stub
+        run: |
+          nohup python scripts/e2e/fake_llm_server.py --port 8011 > fake-llm.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8011/health && break
+            sleep 1
+          done
+
+      - name: Start backend
+        working-directory: backend
+        run: |
+          nohup python -m uvicorn app.main:app --host 127.0.0.1 --port 8010 > ../backend-e2e.log 2>&1 &
+          for _ in $(seq 1 90); do
+            if curl -fsS -m 3 http://127.0.0.1:8010/health -o /tmp/e2e-health.json && \
+              python -c 'import json,sys; d=json.load(open("/tmp/e2e-health.json")); s=d.get("services") or {}; sys.exit(0 if d.get("ready") and all(s.get(n)=="healthy" for n in ("database","redis","elasticsearch","minio")) else 1)'; then
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8010/health
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Check E2E harness invariants
+        run: python scripts/e2e/check_harness.py
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-real-${{ hashFiles('frontend/package-lock.json') }}
+
+      - name: Install Playwright chromium
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+
+      - name: Run real-stack E2E
+        working-directory: frontend
+        run: npx playwright test -c playwright.real.config.ts
+
+      - name: Cleanup E2E rows (always)
+        if: always()
+        run: |
+          python scripts/e2e/seed_e2e.py --cleanup \
+            --state-dir frontend/e2e-real/.state \
+            --database-url "$DATABASE_URL" \
+            --es-index "$ELASTICSEARCH_INDEX_NAME"
+
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-real-failure-artifacts
+          path: |
+            frontend/test-results-real/
+            frontend/playwright-report-real/
+            backend-e2e.log
+            fake-llm.log
+          retention-days: 7
+
   # 校验 workflow 文件本身：表达式、needs 引用、shellcheck run 块
   workflow-lint:
     name: Workflow Lint
@@ -618,7 +850,7 @@ jobs:
     if: always()
     # eval-gate 是无条件 job（每个 PR 都跑），因此直接进汇聚：
     # 红 = CI Pass 红 = 分支保护拦下（不是孤儿检查）。
-    needs: [backend-tests, migration-mysql, eval-gate, frontend-tests, frontend-e2e, workflow-lint]
+    needs: [backend-tests, migration-mysql, eval-gate, frontend-tests, frontend-e2e, frontend-e2e-real, workflow-lint]
     runs-on: ubuntu-latest
     steps:
       - name: Check all jobs
@@ -630,6 +862,7 @@ jobs:
             "eval-gate=${{ needs.eval-gate.result }}" \
             "frontend-tests=${{ needs.frontend-tests.result }}" \
             "frontend-e2e=${{ needs.frontend-e2e.result }}" \
+            "frontend-e2e-real=${{ needs.frontend-e2e-real.result }}" \
             "workflow-lint=${{ needs.workflow-lint.result }}"; do
             name="${r%%=*}"; result="${r#*=}"
             if [ "$result" != "success" ]; then echo "::error::$name -> $result"; failed=1; fi

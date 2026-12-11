@@ -83,7 +83,7 @@ describe('响应拦截器 · 全局错误 toast 跟随语言（en）', () => {
     expect(lastToast()).toBe('Too many requests. Please try again later.')
   })
 
-  it('429 ORG_TOKEN_QUOTA_EXCEEDED → 英文配额文案（used/quota/reset_at）', async () => {
+  it('429 ORG_TOKEN_QUOTA_EXCEEDED → 认证请求展示详细用量与重置时间', async () => {
     await reject(429, {
       data: {
         error_code: 'ORG_TOKEN_QUOTA_EXCEEDED',
@@ -99,7 +99,7 @@ describe('响应拦截器 · 全局错误 toast 跟随语言（en）', () => {
     expect(toast).not.toContain('2026-12-01T00:00:00+00:00')
   })
 
-  it('429 ORG_COST_QUOTA_EXCEEDED → 英文成本配额文案（used/quota/reset_at）', async () => {
+  it('429 ORG_COST_QUOTA_EXCEEDED → 认证请求展示详细成本用量', async () => {
     await reject(429, {
       data: {
         error_code: 'ORG_COST_QUOTA_EXCEEDED',
@@ -109,8 +109,22 @@ describe('响应拦截器 · 全局错误 toast 跟随语言（en）', () => {
     const toast = lastToast()
     expect(toast).toContain('150')
     expect(toast).toContain('100')
+    expect(toast).toContain('USD')
     expect(toast).toContain('cost quota')
     expect(toast).not.toBe('Too many requests. Please try again later.')
+    expect(toast).not.toContain('2026-12-01T00:00:00+00:00')
+  })
+
+  it('429 匿名掩码 detail（仅 reset_at）→ 通用文案，不泄露用量', async () => {
+    await reject(429, {
+      data: {
+        error_code: 'ORG_TOKEN_QUOTA_EXCEEDED',
+        detail: { reset_at: '2026-12-01T00:00:00+00:00' },
+      },
+    })
+    const toast = lastToast()
+    expect(toast).toContain('token quota')
+    expect(toast).not.toMatch(/150|100|USD/)
     expect(toast).not.toContain('2026-12-01T00:00:00+00:00')
   })
 

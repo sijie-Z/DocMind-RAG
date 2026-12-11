@@ -1,11 +1,11 @@
 <template>
-  <div class="approvals-page">
+  <div class="approvals-page" data-testid="approvals-page">
     <header class="page-head">
       <div class="page-head-text">
         <h1>{{ t('menu.approvals') }}</h1>
         <p class="page-subtitle">{{ t('approvals.subtitle') }}</p>
       </div>
-      <button type="button" class="btn" :disabled="loading" @click="reload(true)">
+      <button type="button" class="btn" data-testid="approvals-refresh" :disabled="loading" @click="reload(true)">
         {{ t('approvals.refresh') }}
       </button>
     </header>
@@ -17,6 +17,7 @@
         type="button"
         role="tab"
         class="tab"
+        :data-testid="`approvals-tab-${tab}`"
         :class="{ 'tab-active': filters.status === tab }"
         :aria-selected="filters.status === tab"
         @click="switchTab(tab)"
@@ -78,15 +79,15 @@
       <p class="state-title">{{ t('approvals.error.noOrgTitle') }}</p>
       <p class="state-hint">{{ t('approvals.error.noOrgHint') }}</p>
     </div>
-    <div v-else-if="error" class="state state-error" role="alert">
+    <div v-else-if="error" class="state state-error" role="alert" data-testid="approvals-error">
       <p class="state-title">{{ t(errorTitleKey) }}</p>
       <p class="state-hint">{{ t(errorHintKey) }}</p>
       <button type="button" class="btn" @click="reload(true)">{{ t('approvals.error.retry') }}</button>
     </div>
-    <div v-else-if="loading" class="state state-loading" aria-live="polite">
+    <div v-else-if="loading" class="state state-loading" aria-live="polite" data-testid="approvals-loading">
       {{ t('approvals.loading') }}
     </div>
-    <div v-else-if="items.length === 0" class="state state-empty">
+    <div v-else-if="items.length === 0" class="state state-empty" data-testid="approvals-empty">
       <p class="state-title">{{ t(`approvals.empty.${filters.status}Title`) }}</p>
       <p class="state-hint">{{ t(`approvals.empty.${filters.status}Hint`) }}</p>
     </div>
@@ -108,6 +109,10 @@
               v-for="item in items"
               :key="item.approval_id"
               class="approval-row"
+              data-testid="approval-row"
+              :data-approval-id="item.approval_id"
+              :data-task-id="item.task_id"
+              :data-status="item.status"
               tabindex="0"
               :aria-label="t('approvals.table.open', { tool: item.tool_name })"
               @click="openDetail(item)"
@@ -187,6 +192,7 @@
         role="dialog"
         aria-modal="true"
         tabindex="-1"
+        data-testid="approval-drawer"
         :aria-label="t('approvals.drawer.title')"
         @keydown="onDrawerKeydown"
       >
@@ -200,7 +206,7 @@
           </button>
         </header>
 
-        <p v-if="decisionNotice" class="decision-notice" role="alert">{{ decisionNotice }}</p>
+        <p v-if="decisionNotice" class="decision-notice" role="alert" data-testid="approval-decision-notice">{{ decisionNotice }}</p>
 
         <div v-if="detailLoading" class="state state-loading" aria-live="polite">
           {{ t('approvals.drawer.loading') }}
@@ -278,14 +284,15 @@
                   v-model="decisionText"
                   rows="3"
                   :maxlength="decisionTextMax"
+                  data-testid="approval-note"
                   :placeholder="t('approvals.drawer.instructionPlaceholder')"
                 />
               </label>
               <div v-if="decisionDraft === null" class="decision-actions">
-                <button type="button" class="btn btn-primary" :disabled="decisionBusy" @click="beginDecision('approve')">
+                <button type="button" class="btn btn-primary" data-testid="approval-approve" :disabled="decisionBusy" @click="beginDecision('approve')">
                   {{ t('approvals.drawer.approve') }}
                 </button>
-                <button type="button" class="btn btn-danger" :disabled="decisionBusy" @click="beginDecision('deny')">
+                <button type="button" class="btn btn-danger" data-testid="approval-reject" :disabled="decisionBusy" @click="beginDecision('deny')">
                   {{ t('approvals.drawer.reject') }}
                 </button>
               </div>
@@ -300,12 +307,13 @@
                     type="button"
                     class="btn"
                     :class="decisionDraft === 'approve' ? 'btn-primary' : 'btn-danger'"
+                    data-testid="approval-confirm"
                     :disabled="decisionBusy"
                     @click="submitDecision"
                   >
                     {{ decisionBusy ? t('approvals.drawer.submitting') : t('approvals.drawer.confirm') }}
                   </button>
-                  <button type="button" class="btn" :disabled="decisionBusy" @click="cancelDecision">
+                  <button type="button" class="btn" data-testid="approval-cancel" :disabled="decisionBusy" @click="cancelDecision">
                     {{ t('approvals.drawer.cancel') }}
                   </button>
                 </div>

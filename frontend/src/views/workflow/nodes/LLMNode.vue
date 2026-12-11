@@ -1,6 +1,7 @@
 <template>
   <div
     class="vue-flow__node-llm bg-white dark:bg-gray-800 rounded-lg border-2 p-3 min-w-[180px] transition-all"
+    data-testid="workflow-node"
     :class="[borderColor, { 'ring-2 ring-opacity-50 animate-pulse': executing, 'ring-2': selected }]"
     :style="{ '--tw-ring-color': ringColor }"
   >

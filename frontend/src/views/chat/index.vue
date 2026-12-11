@@ -24,7 +24,7 @@
     @select="handleSelectBranch"
   />
 
-  <div class="flex h-full w-full bg-gray-50 dark:bg-gray-950 overflow-hidden transition-colors duration-300">
+  <div class="flex h-full w-full bg-gray-50 dark:bg-gray-950 overflow-hidden transition-colors duration-300" data-testid="chat-page">
     <!-- Mobile overlay for sidebar -->
     <div
       v-if="sidebarOpen && windowWidth < 1024"
@@ -137,6 +137,20 @@
           </div>
         </div>
       </transition>
+
+      <!-- Persistent send/stream error (stable E2E hook; not a transient toast) -->
+      <div
+        v-if="chatError"
+        data-testid="chat-error"
+        :data-error-code="chatErrorCode"
+        role="alert"
+        class="mx-4 mb-2 flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-800/40 dark:bg-red-900/20 dark:text-red-400"
+      >
+        <span class="min-w-0 break-words">{{ chatError }}</span>
+        <n-button size="tiny" quaternary data-testid="chat-error-dismiss" @click="clearChatError">
+          {{ t('common.close') }}
+        </n-button>
+      </div>
 
       <ChatInput
         v-model:inputMessage="inputMessage"
@@ -363,7 +377,7 @@ const toggleDebug = () => {
 
 const {
   inputMessage, strictMode, privacyMode, handleSend: baseHandleSend, regenerateMessage,
-  resetSendState, stopGeneration
+  chatError, chatErrorCode, clearChatError, resetSendState, stopGeneration
 } = useChatSend(
   messages, attachedFiles, attachedFileIds,
   baseScrollToBottom, fetchConversations,
