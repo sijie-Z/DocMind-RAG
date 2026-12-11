@@ -157,6 +157,7 @@ class _FakePipeline:
                 "document_ids": document_ids,
                 "viewer_user_id": viewer_user_id,
                 "search_mode": kwargs.get("search_mode"),
+                "enable_llm_rewrite": kwargs.get("enable_llm_rewrite"),
             }
         )
         return self.hits, None
@@ -444,6 +445,9 @@ async def test_default_disabled_uniform_404_then_admin_enable(factory, fake_pipe
         assert fake_pipeline.calls[0]["document_ids"] == ["doc-a"]
         assert fake_pipeline.calls[0]["viewer_user_id"] is None
         assert fake_pipeline.calls[0]["search_mode"] == "hybrid"
+        assert fake_pipeline.calls[0]["enable_llm_rewrite"] is False, (
+            "F5：匿名公开聊天检索必须关闭未归因的 LLM 改写"
+        )
 
 
 async def test_global_switch_off_and_public_kb_off_are_uniform_404(

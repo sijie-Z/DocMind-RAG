@@ -889,6 +889,9 @@ async def public_search(
         # 公开面固定 hybrid（不跑自动路由的 HyDE/查询分解）：匿名检索不应
         # 消耗不可预测的 LLM 预算；成本上限由 query/top_k + 限流共同约束。
         search_mode="hybrid",
+        # F5：匿名检索没有可归因用户，连关键词臂的 LLM 查询改写也关闭——
+        # 否则匿名流量可持续消耗服务端 token 而不入账。
+        enable_llm_rewrite=False,
     )
 
     public_results: list[dict[str, Any]] = []
@@ -980,8 +983,9 @@ async def public_chat_context(
         document_ids=sorted(whitelist),
         viewer_user_id=None,
         # 与公开检索一致：固定 hybrid，不跑自动路由的 HyDE/查询分解，
-        # 匿名聊天的检索成本必须可预测。
+        # 并关闭关键词臂的 LLM 改写（F5：匿名流量不得消耗未归因 token）。
         search_mode="hybrid",
+        enable_llm_rewrite=False,
     )
 
     context: list[dict[str, Any]] = []

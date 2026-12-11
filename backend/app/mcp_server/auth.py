@@ -75,10 +75,14 @@ class FixedWindowRateLimiter:
         *,
         window_seconds: int = RATE_LIMIT_WINDOW_SECONDS,
         max_buckets: int = 10_000,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._window_seconds = max(1, int(window_seconds))
         self._max_buckets = max(1, int(max_buckets))
         self._buckets: dict[str, tuple[int, int]] = {}
+        # 可注入时钟：生产用 monotonic；测试冻结它，避免固定窗口在两次请求之间
+        # 恰好翻页造成不确定的 200/429（CI 慢机器上偶发）。
+        self._clock = clock or time.monotonic
 
     def hit(self, key: str, limit: int) -> tuple[bool, int]:
         """记一次请求；返回 ``(allowed, retry_after_seconds)``。
@@ -88,7 +92,7 @@ class FixedWindowRateLimiter:
         if limit <= 0:
             return True, 0
 
-        now = time.monotonic()
+        now = self._clock()
         window = int(now // self._window_seconds)
         bucket = self._buckets.get(key)
         if bucket is None or bucket[0] != window:

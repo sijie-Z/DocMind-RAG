@@ -3,6 +3,7 @@ Agent 工作流 API 端点
 """
 
 import asyncio
+import inspect
 import json
 import logging
 from typing import Any
@@ -209,6 +210,41 @@ async def _version_pointer_payload(db: AsyncSession, workflow: Workflow) -> dict
         ),
         "published_version_number": published_number,
     }
+
+
+def _build_workflow_engine(workflow_config: Any, **kwargs: Any) -> WorkflowEngine:
+    """构造工作流引擎（M-11 兼容层）。
+
+    测试替身/外部引擎实现可能不接受新增的 ``quota_check`` 关键字；按实际
+    ``__init__`` 签名决定是否传参，避免新增安全钩子变成破坏性签名变更。
+    """
+    quota_check = kwargs.pop("quota_check", None)
+    try:
+        parameters = inspect.signature(WorkflowEngine).parameters
+        accepts_quota_check = "quota_check" in parameters or any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_quota_check = False
+    if accepts_quota_check and quota_check is not None:
+        kwargs["quota_check"] = quota_check
+    return WorkflowEngine(workflow_config, **kwargs)
+
+
+def _workflow_quota_check(organization_id: int | None, user_id: int | None):
+    """M-11：工作流每个 LLM 节点前的组织配额复查回调。
+
+    用短会话复用 ``enforce_organization_quota``（与入口检查同一评估器）；
+    读取失败按其既有 fail-open 策略放行，不让 DB 抖动打死执行中的工作流。
+    """
+
+    async def _check() -> None:
+        from app.core.database import AsyncSessionLocal
+        from app.services.organization_settings_service import enforce_organization_quota
+
+        await enforce_organization_quota(AsyncSessionLocal, organization_id, user_id=user_id)
+
+    return _check
 
 
 async def _record_workflow_token_usage(
@@ -866,11 +902,12 @@ async def execute_workflow(
 
                 config = WConfig(**execution_flow_data)
 
-                engine = WorkflowEngine(
+                engine = _build_workflow_engine(
                     config,
                     organization_id=effective_org_id,
                     user_id=current_user.id,
                     session_id=_workspace_session_from_input(input_data),
+                    quota_check=_workflow_quota_check(effective_org_id, current_user.id),
                 )
 
                 # 收集所有事件
@@ -1007,11 +1044,12 @@ async def execute_workflow(
 
         config = WConfig(**execution_flow_data)
 
-        engine = WorkflowEngine(
+        engine = _build_workflow_engine(
             config,
             organization_id=effective_org_id,
             user_id=current_user.id,
             session_id=_workspace_session_from_input(input_data),
+            quota_check=_workflow_quota_check(effective_org_id, current_user.id),
         )
 
         execution.status = "running"
