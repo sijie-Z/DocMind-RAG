@@ -1128,6 +1128,9 @@ async def test_run_worker_stop_drains_inflight_before_exit(env, monkeypatch):
     """SIGTERM equivalent: stop claiming, finish the in-flight run, then exit."""
     fake, factory = env
     monkeypatch.setattr(agent_worker, "reconcile_orphans", AsyncMock(return_value={}))
+    # 预算闸门有独立测试；graceful-shutdown 用例只关心 drain 语义，注入零延迟
+    # 替身避免 CI 上 DB/首次连接抖动把 started 10s 等待拖红。
+    monkeypatch.setattr(agent_worker, "enforce_organization_quota", AsyncMock())
     task_id = await _prepare_owned(factory)
     await store.enqueue_run(task_id)
     started = asyncio.Event()
@@ -1166,6 +1169,7 @@ async def test_run_worker_stop_after_grace_releases_lease(env, monkeypatch):
     monkeypatch.setattr(settings, "AGENT_WORKER_SHUTDOWN_GRACE_SECONDS", 0.2)
     fake, factory = env
     monkeypatch.setattr(agent_worker, "reconcile_orphans", AsyncMock(return_value={}))
+    monkeypatch.setattr(agent_worker, "enforce_organization_quota", AsyncMock())
     task_id = await _prepare_owned(factory)
     await store.enqueue_run(task_id)
     started = asyncio.Event()

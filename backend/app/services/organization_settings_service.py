@@ -18,6 +18,7 @@
 审计），白名单经 ``AgentConfig.tool_whitelist`` 注入 schema 与执行层。
 """
 
+import asyncio
 import json
 import logging
 import math
@@ -53,6 +54,10 @@ from app.services import notification_service
 from app.services.audit_service import audit_service
 
 logger = logging.getLogger(__name__)
+
+# 批次六十一：入口级预算检查（短会话封装）的最长等待。管理面策略库/连接池
+# 抖动不得把 worker 启动或请求入口拖住；超时按 fail-open + metric 处理。
+QUOTA_CHECK_TIMEOUT_SECONDS = 3.0
 
 # 批次六十一：默认预算告警阈值（配额百分比）。NULL = 使用该默认值；
 # 显式 [] = 不产生阈值告警（告警开关另有一层）。
@@ -878,12 +883,21 @@ async def enforce_organization_quota(
     if organization_id is None:
         BUDGET_NO_ORG_CONTEXT_TOTAL.inc()
         return
-    try:
+
+    async def _check() -> None:
         async with session_factory() as db:
             user = await db.get(User, int(user_id)) if user_id is not None else None
             await organization_settings_service.ensure_monthly_quota(db, organization_id, user=user)
+
+    try:
+        # 有界等待：慢 DB/连接池不得阻塞入口；超时按 fail-open 计数放行。
+        await asyncio.wait_for(_check(), timeout=QUOTA_CHECK_TIMEOUT_SECONDS)
     except QuotaExceededError:
         raise
+    except TimeoutError:
+        BUDGET_POLICY_READ_FAILURES.inc()
+        # CodeQL：固定文案、无参数。
+        logger.warning("组织预算检查超时（fail-open）")
     except Exception:  # noqa: BLE001 — 会话/策略不可用不得打死入口
         BUDGET_POLICY_READ_FAILURES.inc()
         # CodeQL：固定文案、无参数。
