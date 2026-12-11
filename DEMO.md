@@ -32,6 +32,9 @@ powershell -ExecutionPolicy Bypass -File scripts/demo-up.ps1
 
 ## 2. 端口与地址
 
+> 演示栈固定使用 **后端 8010 / 前端 5180**（以及 MySQL 3308 / Redis 6390 等），
+> 与 README 中标准开发的 8000 / 5173 是两套独立端口，不要混用。
+
 | 组件 | 地址 | 说明 |
 |---|---|---|
 | 前端 | http://127.0.0.1:5180 | Vite dev server（`--mode demo`） |

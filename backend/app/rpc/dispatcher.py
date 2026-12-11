@@ -784,6 +784,43 @@ class RPCService:
     async def _notify_status(self, session_id: str, status: str) -> None:
         await self._notify("session.status", {"sessionId": session_id, "status": status})
 
+    async def _ensure_quota_or_error(self, session_id: str) -> bool:
+        """批次六十一：RPC 调用 LLM 前的组织预算闸门。
+
+        配额是终态拒绝：不发起 run、不发 session.event，只把会话状态置
+        ``error``（与既有失败路径同口径）。DB/策略抖动由评估器 fail-open。
+        """
+        from app.exceptions import QuotaExceededError
+        from app.services.organization_settings_service import enforce_organization_quota
+
+        try:
+            await enforce_organization_quota(
+                self._db_factory, self.organization_id, user_id=self.user_id
+            )
+        except QuotaExceededError:
+            # CodeQL：固定文案、无参数（不回显组织用量/配额）。
+            logger.warning("RPC 请求因组织配额已用尽被拒绝")
+            await self._notify_status(session_id, "error")
+            return False
+        return True
+
+    @staticmethod
+    async def _fail_task_on_quota(task_id: str) -> None:
+        """配额拒绝后的审批续跑任务：诚实终态化，避免 RUNNING 僵尸。"""
+        try:
+            from app.agent import checkpoint
+            from app.models.agent_task import TaskStatus
+
+            await checkpoint.mark_terminal(
+                task_id,
+                TaskStatus.FAILED,
+                error="组织本月配额已用尽，续跑未执行",
+                error_type="org_quota_exceeded",
+            )
+        except Exception:  # noqa: BLE001 — 终态化失败只 warning（不得反噬协议）
+            # CodeQL：固定文案、无参数。
+            logger.warning("配额拒绝后的任务终态化失败")
+
     @staticmethod
     def _status_for(last_type: str) -> str:
         """agent 事件终态 → session.status（不把 error/计划审批谎报成 done）。"""
@@ -896,6 +933,10 @@ class RPCService:
         from app.agent.config import AgentConfig
         from app.agent.service import agent_service
 
+        # 批次六十一：配额检查在任何 LLM 调用前；拒绝时只发 error 状态。
+        if not await self._ensure_quota_or_error(session_id):
+            return
+
         try:
             answers = FinalAnswerAccumulator()
             last_type, answer, permission_handled = await self._stream_events(
@@ -934,6 +975,12 @@ class RPCService:
     async def _run_resume(self, session_id: str, task_id: str) -> None:
         from app.agent.config import AgentConfig
         from app.agent.service import agent_service
+
+        # 审批续跑同样会调用 LLM：续跑前后都不允许绕过组织预算。
+        if not await self._ensure_quota_or_error(session_id):
+            # 审批 CAS 已把任务置 RUNNING；预算拒绝必须诚实收敛，不能留僵尸。
+            await self._fail_task_on_quota(task_id)
+            return
 
         try:
             answers = FinalAnswerAccumulator()

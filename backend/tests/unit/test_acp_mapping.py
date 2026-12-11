@@ -522,3 +522,71 @@ async def test_cancel_unknown_session_returns_not_found():
     with pytest.raises(RPCError) as exc:
         await server.session_cancel({"sessionId": "missing"})
     assert exc.value.code == -32004
+
+
+# ── 批次六十一：ACP 入口组织预算闸门 ───────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_prompt_blocked_by_org_quota_before_llm(tmp_path):
+    """ACP session/prompt：配额超限 → JSON-RPC -32603，且不启动 Agent。"""
+    from datetime import UTC, datetime
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    import app.models  # noqa: F401 — create_all 需要全部表
+    from app.core.database import Base
+    from app.models.organization import Organization
+    from app.models.organization_settings import OrganizationSettings
+    from app.models.token_usage import TokenUsageRecord
+    from app.models.user import User
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'acp_quota.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as db:
+        db.add_all(
+            [
+                Organization(id=1, name="org-q", owner_id=7),
+                User(
+                    id=7,
+                    username="acp-quota",
+                    email="acp-quota@example.com",
+                    hashed_password="x",
+                    organization_id=1,
+                    is_active=True,
+                ),
+                OrganizationSettings(organization_id=1, monthly_token_quota=1),
+                TokenUsageRecord(
+                    user_id=7,
+                    organization_id=1,
+                    model="m",
+                    source="rag_chat",
+                    input_tokens=5,
+                    output_tokens=0,
+                    created_at=datetime.now(UTC),
+                ),
+            ]
+        )
+        await db.commit()
+
+    server = AcpServer(
+        organization_id=1,
+        user_id=7,
+        db_factory=factory,
+        redirect_stdout=False,
+        install_signal_handlers=False,
+    )
+    state = server.sessions.ensure("s-q", send=_noop_send)
+    try:
+        with pytest.raises(RPCError) as excinfo:
+            await server.session_prompt(
+                {"sessionId": "s-q", "prompt": [{"type": "text", "text": "hi"}]}
+            )
+        assert excinfo.value.code == -32603
+        assert "配额" in excinfo.value.message
+    finally:
+        server.sessions.pop("s-q")
+        await state.close()
+        await engine.dispose()

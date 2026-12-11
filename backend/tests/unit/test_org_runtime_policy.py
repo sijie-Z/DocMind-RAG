@@ -229,7 +229,7 @@ async def test_non_int_usage_value_reads_as_zero(db, caplog):
     """用量 SUM 的标量类型漂移按 0 处理（不回溢成 1 触发误判）。"""
     await _set_quota(db, 1, 100)
     fake = MagicMock()
-    fake.execute = AsyncMock(return_value=SimpleNamespace(scalar=lambda: "oops"))
+    fake.execute = AsyncMock(return_value=SimpleNamespace(one=lambda: ("oops", "oops")))
     with caplog.at_level(logging.WARNING):
         usage = await SERVICE.get_monthly_usage(fake, 1)
     assert usage == 0
@@ -244,7 +244,9 @@ async def test_non_int_usage_value_reads_as_zero(db, caplog):
 
 async def test_get_monthly_usage_accepts_mysql_decimal():
     fake = MagicMock()
-    fake.execute = AsyncMock(return_value=SimpleNamespace(scalar=lambda: Decimal("150")))
+    fake.execute = AsyncMock(
+        return_value=SimpleNamespace(one=lambda: (Decimal("150"), Decimal("0")))
+    )
     assert await SERVICE.get_monthly_usage(fake, 1) == 150
 
 
@@ -253,7 +255,7 @@ async def test_integral_decimal_usage_triggers_quota():
     row_result = SimpleNamespace(
         scalars=lambda: SimpleNamespace(first=lambda: SimpleNamespace(monthly_token_quota=100))
     )
-    usage_result = SimpleNamespace(scalar=lambda: Decimal("150"))
+    usage_result = SimpleNamespace(one=lambda: (Decimal("150"), Decimal("0")))
     db = SimpleNamespace(execute=AsyncMock(side_effect=[row_result, usage_result]))
 
     with pytest.raises(QuotaExceededError) as excinfo:
@@ -268,7 +270,7 @@ async def test_decimal_quota_value_is_accepted():
             first=lambda: SimpleNamespace(monthly_token_quota=Decimal("100"))
         )
     )
-    usage_result = SimpleNamespace(scalar=lambda: Decimal("100"))
+    usage_result = SimpleNamespace(one=lambda: (Decimal("100"), Decimal("0")))
     db = SimpleNamespace(execute=AsyncMock(side_effect=[row_result, usage_result]))
 
     with pytest.raises(QuotaExceededError):
@@ -277,7 +279,9 @@ async def test_decimal_quota_value_is_accepted():
 
 async def test_non_integral_decimal_usage_fails_open_with_warning(caplog):
     fake = MagicMock()
-    fake.execute = AsyncMock(return_value=SimpleNamespace(scalar=lambda: Decimal("1.5")))
+    fake.execute = AsyncMock(
+        return_value=SimpleNamespace(one=lambda: (Decimal("1.5"), Decimal("0")))
+    )
     with caplog.at_level(logging.WARNING):
         usage = await SERVICE.get_monthly_usage(fake, 1)
     assert usage == 0

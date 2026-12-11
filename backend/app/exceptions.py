@@ -142,6 +142,19 @@ class QuotaExceededError(AppError):
     message = "组织本月 token 配额已用尽"
 
 
+class OrgCostQuotaExceededError(QuotaExceededError):
+    """429 — organization monthly cost quota exhausted（批次六十一）。
+
+    与 token 配额同语义、同响应形状（``detail`` 带 ``used`` / ``quota`` /
+    ``reset_at``），只有 ``error_code`` 区分成本口径。继承
+    ``QuotaExceededError``：既有入口的 ``except QuotaExceededError`` 无需逐个
+    改造也能把两种硬停都拦在 LLM 调用之前；客户端按 error_code 选择文案。
+    """
+
+    error_code = "ORG_COST_QUOTA_EXCEEDED"
+    message = "组织本月成本配额已用尽"
+
+
 class PublicKbChatBudgetError(AppError):
     """429 — 单个公开知识库发布的每日 token 预算用尽（批次十七）。
 

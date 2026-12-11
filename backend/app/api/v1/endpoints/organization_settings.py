@@ -14,7 +14,7 @@
 
 import json
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import desc, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,12 +36,15 @@ from app.exceptions import (
     UnprocessableEntityError,
     ValidationError,
 )
+from app.models.budget_alert import BudgetAlert
 from app.models.organization import Organization, user_organization
 from app.models.rbac import PermissionType
 from app.models.sso import OrganizationSsoDomain
 from app.models.user import User
 from app.models.user_audit import UserActivityLog
 from app.schemas.organization_settings import (
+    BudgetAlertItem,
+    BudgetAlertListResponse,
     OrganizationSettingsAuditItem,
     OrganizationSettingsAuditResponse,
     OrganizationSettingsResponse,
@@ -96,6 +99,31 @@ async def _ensure_org_admin(db: AsyncSession, current_user: User, organization_i
     await require_org_admin(db, current_user, organization_id)
 
 
+async def _ensure_membership_or_404(
+    db: AsyncSession, current_user: User, organization_id: int
+) -> None:
+    """批次六十一：跨组织访问按「组织不存在」处理（404），不做组织枚举 oracle。
+
+    与 ``_ensure_membership``（403）分开：审计/告警历史等跨租户读路径使用
+    404 语义；成员但非管理员仍由后续 ``_ensure_org_admin`` 返回 403。
+    """
+    if getattr(current_user, "is_superuser", False):
+        return
+    bound_key_org_id = get_bound_api_key_org_id(current_user)
+    if bound_key_org_id is not None and organization_id != bound_key_org_id:
+        raise NotFoundError("组织不存在")
+    if current_user.organization_id == organization_id:
+        return
+    membership = await db.execute(
+        select(user_organization.c.user_id).where(
+            user_organization.c.user_id == current_user.id,
+            user_organization.c.organization_id == organization_id,
+        )
+    )
+    if membership.scalar_one_or_none() is None:
+        raise NotFoundError("组织不存在")
+
+
 async def _org_or_404(db: AsyncSession, organization_id: int) -> Organization:
     org = await db.get(Organization, organization_id)
     if org is None:
@@ -105,8 +133,9 @@ async def _org_or_404(db: AsyncSession, organization_id: int) -> Organization:
 
 async def _build_response(db: AsyncSession, organization_id: int) -> OrganizationSettingsResponse:
     settings_map = await organization_settings_service.get_effective_settings(db, organization_id)
-    usage = await organization_settings_service.get_monthly_usage(db, organization_id)
-    quota = settings_map["monthly_token_quota"]["value"]
+    summary = await organization_settings_service.get_monthly_usage_summary(db, organization_id)
+    token_quota = settings_map["monthly_token_quota"]["value"]
+    cost_quota = settings_map["monthly_cost_quota_usd"]["value"]
     workspace_usage = (await workspace_service.get_usage(db, organization_id=organization_id))[
         "organization"
     ]
@@ -114,8 +143,20 @@ async def _build_response(db: AsyncSession, organization_id: int) -> Organizatio
         organization_id=organization_id,
         settings=settings_map,
         usage={
-            "month_tokens": usage,
-            "monthly_token_quota": quota,
+            "month_tokens": summary.tokens,
+            "monthly_token_quota": token_quota,
+            "month_cost_usd": float(summary.cost_usd),
+            "monthly_cost_quota_usd": cost_quota,
+            "token_usage_percent": organization_settings_service.usage_percent(
+                summary.tokens, token_quota
+            ),
+            "cost_usage_percent": organization_settings_service.usage_percent(
+                summary.cost_usd, cost_quota
+            ),
+            "budget_warning_thresholds": settings_map["budget_warning_thresholds"]["value"],
+            "budget_alert_enabled": bool(
+                settings_map["budget_alert_enabled"]["value"] is not False
+            ),
             "workspace": workspace_usage,
         },
     )
@@ -210,6 +251,46 @@ async def get_organization_settings_audit(
         for log, username in rows
     ]
     return OrganizationSettingsAuditResponse(items=items)
+
+
+@router.get(
+    "/{organization_id}/settings/budget-alerts",
+    response_model=BudgetAlertListResponse,
+    summary="组织预算告警历史（管理员；只含聚合值）",
+)
+async def get_organization_budget_alerts(
+    organization_id: int,
+    period: str | None = Query(None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    limit: int = 50,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """按周期/阈值去重的告警历史；响应绝不含 prompt、内容或明细。"""
+    # 批次六十一：跨组织读按 404（非成员不得探测组织存在性）；成员非管理员 403。
+    await _ensure_membership_or_404(db, current_user, organization_id)
+    await _ensure_org_admin(db, current_user, organization_id)
+    await _org_or_404(db, organization_id)
+
+    stmt = select(BudgetAlert).where(BudgetAlert.organization_id == organization_id)
+    if period is not None:
+        stmt = stmt.where(BudgetAlert.period == period)
+    stmt = stmt.order_by(desc(BudgetAlert.id)).limit(max(1, min(int(limit), 200)))
+    rows = (await db.execute(stmt)).scalars().all()
+    return BudgetAlertListResponse(
+        items=[
+            BudgetAlertItem(
+                id=row.id,
+                period=row.period,
+                threshold=row.threshold,
+                kind=row.kind,
+                status=row.status,
+                used_value=(float(row.used_value) if row.used_value is not None else None),
+                quota_value=(float(row.quota_value) if row.quota_value is not None else None),
+                created_at=row.created_at,
+            )
+            for row in rows
+        ]
+    )
 
 
 # ── 企业 SSO（批次十九）：管理 CRUD + 域名 ────────────────────────────

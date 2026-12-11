@@ -329,3 +329,21 @@ async def test_agent_api_and_benchmark_use_authoritative_answer(monkeypatch):
     )
     assert failed_benchmark.answer == "Error: Agent execution failed"
     assert failed_benchmark.tool_failures == 1
+
+
+def test_webhook_chat_blocked_by_org_quota_is_terminal(monkeypatch):
+    """批次六十一：webhook Agent 入口配额超限 → 终态失败，不调用 Agent。"""
+    from app.exceptions import QuotaExceededError
+    from app.services import organization_settings_service as oss
+
+    async def _raise(*_args, **_kwargs):
+        raise QuotaExceededError(detail={"reset_at": "2027-01-01T00:00:00+00:00"})
+
+    monkeypatch.setattr(oss, "enforce_organization_quota", _raise)
+    called: list[int] = []
+    service = object.__new__(WebhookService)
+    agent = SimpleNamespace(chat=lambda **_kwargs: called.append(1))
+    rule = SimpleNamespace(org_id=1, created_by=1)
+    with pytest.raises(WebhookDeliveryTerminalError):
+        asyncio.run(service._run_chat(agent, rule, "session-1", "q"))
+    assert called == [], "配额拒绝必须先于 Agent/LLM 调用"

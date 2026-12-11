@@ -160,7 +160,7 @@ powershell -ExecutionPolicy Bypass -File scripts/demo-up.ps1
 ./scripts/demo-up.sh
 ```
 
-脚本会检查 Docker/WSL、启动 MySQL/Redis/ES/MinIO/Kafka、执行迁移、通过真实 API seed 演示组织/账号/合同案件、启动后端 8010 与前端 5180，并逐项检查 `/health`、DB/Redis/ES/MinIO、迁移 head、演示登录、知识库列表和一次流式问答。演示账号与本地密钥只写入 `.scratch/demo-local/demo.env`（不提交）。端口、重置数据和常见故障见 **[DEMO.md](DEMO.md)**。
+脚本会检查 Docker/WSL、启动 MySQL/Redis/ES/MinIO/Kafka、执行迁移、通过真实 API seed 演示组织/账号/合同案件、启动后端 8010 与前端 5180，并逐项检查 `/health`、DB/Redis/ES/MinIO、迁移 head、演示登录、知识库列表和一次流式问答。演示账号与本地密钥只写入 `.scratch/demo-local/demo.env`（不提交）。**演示栈固定使用 8010/5180，与上文标准开发的 8000/5173 是两套独立端口。** 端口、重置数据和常见故障见 **[DEMO.md](DEMO.md)**。
 
 ### 1. 克隆
 
@@ -236,7 +236,7 @@ DocMind/
 │   │   │   ├── router.py            # 主路由（注册 41 个模块）
 │   │   │   └── endpoints/           # 端点实现（41 个文件）
 │   │   ├── services/                # 业务服务层（70 个服务）
-│   │   ├── models/                  # ORM 模型（38 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   ├── models/                  # ORM 模型（39 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）
 │   ├── alembic/                     # 数据库迁移

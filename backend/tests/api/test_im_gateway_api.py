@@ -986,3 +986,117 @@ async def test_feishu_channel_requires_shared_secret_and_rejects_unsigned(api):
         content=raw,
     )
     assert token_auth.status_code == 202, token_auth.text
+
+
+# ── 批次六十一：IM 入口组织预算闸门 ────────────────────────────────────────
+
+
+async def _seed_org_quota(api, *, monthly_token_quota=1, tokens=5):
+    from datetime import UTC, datetime
+
+    from app.models.organization_settings import OrganizationSettings
+    from app.models.token_usage import TokenUsageRecord
+
+    async with api.factory() as db:
+        db.add(OrganizationSettings(organization_id=1, monthly_token_quota=monthly_token_quota))
+        db.add(
+            TokenUsageRecord(
+                user_id=42,
+                organization_id=1,
+                model="m",
+                source="rag_chat",
+                input_tokens=tokens,
+                output_tokens=0,
+                created_at=datetime.now(UTC),
+            )
+        )
+        await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_im_inbound_blocked_by_org_quota_before_agent(api):
+    channel = await _create_channel(api)
+    binding = await _seed_binding(api, channel["id"])
+    assert binding.status_code == 200, binding.text
+    await _seed_org_quota(api)
+
+    payload = _feishu_event_payload(event_id="evt-quota", text="超限问题")
+    raw = json.dumps({"encrypt": _feishu_encrypt("encrypt-key", payload)}).encode()
+    response = await api.client.post(
+        f"{BASE}/feishu/{channel['id']}/events",
+        content=raw,
+        headers=_feishu_headers("encrypt-key", raw, nonce="n-quota"),
+    )
+    assert response.status_code == 202, response.text
+
+    from app.services.im_gateway.service import im_gateway_service
+
+    agent = ApiFakeAgent()
+    sender = ApiFakeSender()
+    await im_gateway_service.poll_once(
+        session_factory=api.factory, agent_service=agent, sender=sender
+    )
+    assert agent.calls == [], "配额拒绝必须先于 Agent/LLM 调用"
+    await im_gateway_service.poll_once(
+        session_factory=api.factory, agent_service=agent, sender=sender
+    )
+    assert sender.calls and "配额" in sender.calls[0]["text"]
+    assert "5" not in sender.calls[0]["text"], "IM 回复不得回显组织用量"
+    async with api.factory() as db:
+        event = (
+            (await db.execute(select(IMInboundEvent).where(IMInboundEvent.event_id == "evt-quota")))
+            .scalars()
+            .one()
+        )
+    # 成功发送后 last_error_code 会被清空；终态回复类型仍如实标记 error。
+    assert event.reply_kind == "error"
+
+
+@pytest.mark.asyncio
+async def test_im_approval_resume_blocked_by_quota_marks_failed(api, monkeypatch):
+    from datetime import UTC, datetime
+
+    from app.agent import checkpoint
+    from app.agent.service import AgentService
+    from app.api.v1.endpoints import im_gateway as im_gateway_endpoint
+    from app.models.agent_task import AgentTask, TaskStatus
+
+    await _seed_org_quota(api)
+    async with api.factory() as db:
+        db.add(
+            AgentTask(
+                id="task-im-quota",
+                user_id=42,
+                organization_id=1,
+                query="审批续跑",
+                status=TaskStatus.RUNNING,
+                created_at=datetime.now(UTC),
+            )
+        )
+        await db.commit()
+
+    monkeypatch.setattr(im_gateway_endpoint, "AsyncSessionLocal", api.factory)
+    monkeypatch.setattr(checkpoint, "AsyncSessionLocal", api.factory)
+    import app.agent.tool_ledger as tool_ledger
+
+    monkeypatch.setattr(tool_ledger, "AsyncSessionLocal", api.factory)
+
+    async def _no_resume(*_args, **_kwargs):
+        raise AssertionError("quota must block before resume_chat")
+
+    monkeypatch.setattr(AgentService, "resume_chat", _no_resume)
+    sent: list[dict] = []
+
+    async def _fake_send(self, **kwargs):
+        sent.append(kwargs)
+
+    monkeypatch.setattr(im_gateway_endpoint.IMReplySender, "send", _fake_send)
+
+    await im_gateway_endpoint.resume_after_im_approval(
+        "task-im-quota", 42, "https://response.example/hook"
+    )
+    assert sent and "配额" in sent[0]["text"]
+    async with api.factory() as db:
+        row = await db.get(AgentTask, "task-im-quota")
+    assert row.status == TaskStatus.FAILED
+    assert row.last_error_type == "org_quota_exceeded"

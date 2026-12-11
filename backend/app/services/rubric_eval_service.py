@@ -1281,12 +1281,32 @@ def _extract_json_object(text: str) -> Any:
             raise RubricJudgeContractError("评委输出不是合法 JSON") from None
 
 
-def make_llm_verdict_fn(client: Any, model: str) -> VerdictFn:
+def make_llm_verdict_fn(
+    client: Any, model: str, usage_by_model: dict[str, tuple[int, int]] | None = None
+) -> VerdictFn:
     """构造真实 LLM 评委函数：严格 JSON 契约 + 明确失败（不静默给 0 分）。
 
     调用异常 → ``RubricJudgeUnavailableError``；输出非 JSON/缺键/非法值 →
     ``RubricJudgeContractError``。两者都由 ``execute_run`` 转成失败运行。
+    批次六十一：传入 ``usage_by_model`` 时累计真实 token 用量（端点负责记账），
+    使 rubric 评委进入组织月度用量事实源。
     """
+
+    def _account_usage(response: Any) -> None:
+        if usage_by_model is None:
+            return
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return
+        try:
+            tokens_in = int(getattr(usage, "prompt_tokens", 0) or 0)
+            tokens_out = int(getattr(usage, "completion_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        if tokens_in <= 0 and tokens_out <= 0:
+            return
+        previous_in, previous_out = usage_by_model.get(model, (0, 0))
+        usage_by_model[model] = (previous_in + tokens_in, previous_out + tokens_out)
 
     async def _verdict_fn(case: dict[str, Any], items: list[dict[str, Any]]) -> dict[str, str]:
         prompt = build_judge_prompt(items, case["answer"])
@@ -1307,6 +1327,7 @@ def make_llm_verdict_fn(client: Any, model: str) -> VerdictFn:
                 # 预算，800 会把内容挤空（见 core_tools.py 的同型先例）。
                 max_tokens=4000,
             )
+            _account_usage(response)
             content = response.choices[0].message.content or ""
             if not content.strip():
                 # 推理模型偶发把预算全花在 reasoning_content 上：重试一次再判失败，
@@ -1319,6 +1340,7 @@ def make_llm_verdict_fn(client: Any, model: str) -> VerdictFn:
                     temperature=0.0,
                     max_tokens=4000,
                 )
+                _account_usage(retry)
                 content = retry.choices[0].message.content or ""
         except Exception as exc:  # noqa: BLE001 - 统一转成显式的评委不可用
             raise RubricJudgeUnavailableError(

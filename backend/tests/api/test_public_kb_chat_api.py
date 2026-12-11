@@ -387,6 +387,7 @@ async def _insert_usage(
     org_id=ORG,
     input_tokens=5,
     output_tokens=6,
+    cost_usd=0.0,
 ):
     """插入一条 usage 行；``created_at`` 必须显式给出。
 
@@ -402,7 +403,7 @@ async def _insert_usage(
                 source="test",
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                cost_usd=0.0,
+                cost_usd=cost_usd,
                 feature=feature,
                 created_at=created_at,
             )
@@ -678,9 +679,45 @@ async def test_org_monthly_quota_429_before_llm(
         assert resp.status_code == 429, resp.text
         body = resp.json()
         assert body["error_code"] == "ORG_TOKEN_QUOTA_EXCEEDED"
-        assert body["detail"]["used"] == 5
-        assert body["detail"]["quota"] == 1
+        # 匿名入口不得回显组织 used/quota：只给重置时间。
+        assert "used" not in body["detail"]
+        assert "quota" not in body["detail"]
         # 固定时钟 2026-01-15 → 下月重置 2026-02-01T00:00:00Z。
+        assert body["detail"]["reset_at"] == "2026-02-01T00:00:00+00:00"
+        assert fake_rag.stream_calls == []
+
+
+async def test_org_monthly_cost_quota_429_before_llm(
+    factory, fake_pipeline, fake_rag, fixed_budget_clock
+):
+    """批次六十一：成本配额与 token 配额同一评估器，超限同样在 LLM 前 429。"""
+    async with _Ctx(_user(), factory) as ac:
+        _pub, token = await _create_chat_ready(ac)
+        async with factory() as db:
+            db.add(
+                OrganizationSettings(
+                    organization_id=ORG,
+                    monthly_token_quota=1_000_000,
+                    monthly_cost_quota_usd=1,
+                )
+            )
+            await db.commit()
+        await _insert_usage(
+            factory,
+            feature="rag_chat",
+            input_tokens=1,
+            output_tokens=0,
+            cost_usd=5.0,
+            created_at=fixed_budget_clock,
+        )
+
+        resp = await _chat(ac, token)
+        assert resp.status_code == 429, resp.text
+        body = resp.json()
+        assert body["error_code"] == "ORG_COST_QUOTA_EXCEEDED"
+        # 匿名入口不回显组织成本用量/配额（租户信息最小化）。
+        assert "used" not in body["detail"]
+        assert "quota" not in body["detail"]
         assert body["detail"]["reset_at"] == "2026-02-01T00:00:00+00:00"
         assert fake_rag.stream_calls == []
 

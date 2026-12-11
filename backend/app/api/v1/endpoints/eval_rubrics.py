@@ -53,6 +53,7 @@ from app.schemas.eval_rubric import (
 )
 from app.services import rubric_eval_service as rubric_service
 from app.services.audit_service import audit_service
+from app.services.organization_settings_service import organization_settings_service
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -474,10 +475,18 @@ async def create_rubric_run(
         rubric = await rubric_service.get_rubric(db, organization_id=org_id, rubric_id=rubric_id)
         verdict_fn = None
         judge_model = None
+        usage_by_model: dict[str, tuple[int, int]] = {}
         if body.mode == rubric_service.RUN_MODE_JUDGE:
+            # 批次六十一：judge 模式一次运行最多 50 次 LLM 调用——开跑前检查
+            # 组织预算；用量在运行后进入 token_usage_records。
+            await organization_settings_service.ensure_monthly_quota(
+                db, org_id, user=current_user, request=request
+            )
             client, model = await _judge_client_and_model(db, current_user)
             judge_model = model
-            verdict_fn = rubric_service.make_llm_verdict_fn(client, model or "")
+            verdict_fn = rubric_service.make_llm_verdict_fn(
+                client, model or "", usage_by_model=usage_by_model
+            )
         run = await rubric_service.execute_run(
             db,
             organization_id=org_id,
@@ -489,6 +498,20 @@ async def create_rubric_run(
             verdict_fn=verdict_fn,
             judge_model=judge_model,
         )
+        if usage_by_model:
+            # 批次六十一：评委 usage 入组织用量事实源（旁路失败不影响结果）。
+            from types import SimpleNamespace
+
+            from app.api.v1.endpoints.monitoring import _record_rag_eval_token_usage
+
+            await _record_rag_eval_token_usage(
+                SimpleNamespace(usage_by_model=usage_by_model),
+                db,
+                current_user,
+                source="rubric_eval",
+                feature="rubric_eval",
+                organization_id=org_id,
+            )
         await audit_service.log_activity(
             user_id=current_user.id,
             action="run_eval_rubric",

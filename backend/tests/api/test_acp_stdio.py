@@ -1840,3 +1840,70 @@ async def test_entrypoint_subprocess_handshake_with_sqlite_identity(sqlite_env, 
     elapsed = time.perf_counter() - started_at
     assert exit_code == 0, stderr
     assert elapsed < 30.0, f"握手全链必须在 30s 内完成（实测 {elapsed:.1f}s，issue #494）"
+
+
+# ── 批次六十一：后台 resume 配额拒绝必须终态化已认领任务 ───────────────────
+
+
+@pytest.mark.asyncio
+async def test_background_resume_quota_rejection_terminalizes_task(sqlite_env, monkeypatch):
+    from datetime import UTC, datetime
+
+    from app.acp.server import AcpServer
+    from app.agent import checkpoint
+    from app.models.agent_task import AgentTask, TaskStatus
+    from app.models.organization_settings import OrganizationSettings
+    from app.models.token_usage import TokenUsageRecord
+
+    async with sqlite_env.factory() as db:
+        db.add_all(
+            [
+                OrganizationSettings(organization_id=ORG_ID, monthly_token_quota=1),
+                TokenUsageRecord(
+                    user_id=USER_ID,
+                    organization_id=ORG_ID,
+                    model="m",
+                    source="rag_chat",
+                    input_tokens=5,
+                    output_tokens=0,
+                    created_at=datetime.now(UTC),
+                ),
+                AgentTask(
+                    id="task-quota-resume",
+                    user_id=USER_ID,
+                    organization_id=ORG_ID,
+                    query="resume",
+                    status=TaskStatus.RUNNING,
+                ),
+            ]
+        )
+        await db.commit()
+
+    import app.agent.tool_ledger as tool_ledger
+
+    monkeypatch.setattr(checkpoint, "AsyncSessionLocal", sqlite_env.factory)
+    monkeypatch.setattr(tool_ledger, "AsyncSessionLocal", sqlite_env.factory)
+
+    server = AcpServer(
+        organization_id=ORG_ID,
+        user_id=USER_ID,
+        db_factory=sqlite_env.factory,
+        redirect_stdout=False,
+        install_signal_handlers=False,
+    )
+    sent: list[dict] = []
+
+    async def _send(message: dict) -> None:
+        sent.append(message)
+
+    state = server.sessions.ensure("s-quota-resume", send=_send)
+    try:
+        await server._background_resume(state, "task-quota-resume")
+        async with sqlite_env.factory() as db:
+            row = await db.get(AgentTask, "task-quota-resume")
+        assert row.status == TaskStatus.FAILED
+        assert row.last_error_type == "org_quota_exceeded"
+        assert sent and sent[-1]["params"]["update"]["content"]["text"]
+    finally:
+        server.sessions.pop("s-quota-resume")
+        await state.close()

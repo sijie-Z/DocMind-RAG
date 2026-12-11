@@ -225,10 +225,38 @@ describe('sseService · ORG_TOKEN_QUOTA_EXCEEDED', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(errors).toHaveLength(1)
     expect(errors[0].code).toBe('ORG_TOKEN_QUOTA_EXCEEDED')
-    expect(errors[0].content).toContain('150')
-    expect(errors[0].content).toContain('100')
+    expect(errors[0].content).toContain('token 配额')
+    expect(errors[0].content).not.toContain('150')
+    expect(errors[0].content).not.toContain('100')
     expect(errors[0].content).not.toContain('请求过于频繁')
     expect(errors[0].detail).toMatchObject({ used: 150, quota: 100 })
+  })
+
+  it('成本配额 429：不重试，error 事件保留 ORG_COST_QUOTA_EXCEEDED 与四语文案', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 429,
+      headers: { get: () => null },
+      json: async () => ({
+        success: false,
+        error_code: 'ORG_COST_QUOTA_EXCEEDED',
+        detail: { used: 5, quota: 1, reset_at: '2026-12-01T00:00:00+00:00' },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const errors: SSEMessage[] = []
+    sseService.on('error', (d: SSEMessage) => errors.push(d))
+
+    const ok = await sseService.post('stream', {})
+
+    expect(ok).toBe(false)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(errors).toHaveLength(1)
+    expect(errors[0].code).toBe('ORG_COST_QUOTA_EXCEEDED')
+    expect(errors[0].content).toContain('成本配额')
+    expect(errors[0].content).not.toContain('USD')
+    expect(errors[0].content).not.toContain('请求过于频繁')
+    expect(errors[0].detail).toMatchObject({ used: 5, quota: 1 })
   })
 
   it('普通 429（非配额）仍按限流退避重试，不被配额分支吞掉', async () => {

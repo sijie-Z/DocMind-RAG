@@ -369,13 +369,14 @@ const chatErrorText = computed(() => {
   const detail = chatErrorDetail.value || {}
   const used = Number(detail.used ?? 0)
   const budget = Number(detail.budget ?? 0)
-  const quota = Number(detail.quota ?? 0)
   const resetAt = typeof detail.reset_at === 'string' ? formatTime(detail.reset_at) : ''
   if (code === 'PUBLIC_KB_CHAT_BUDGET_EXCEEDED') {
     return t('publicKb.public.chatBudgetExceeded', { used, budget, resetAt })
   }
-  if (code === 'ORG_TOKEN_QUOTA_EXCEEDED') {
-    return t('publicKb.public.chatOrgQuota', { used, quota, resetAt })
+  if (code === 'ORG_TOKEN_QUOTA_EXCEEDED' || code === 'ORG_COST_QUOTA_EXCEEDED') {
+    // 批次六十一：匿名入口后端只回重置时间（不回显组织 used/quota），
+    // 前端按通用额度文案展示，token/cost 共用。
+    return t('publicKb.public.chatOrgQuotaExhausted', { resetAt })
   }
   if (code === 'RATE_LIMIT_EXCEEDED') return t('publicKb.public.chatRateLimited')
   if (code === 'CHAT_UNAVAILABLE') return t('publicKb.public.chatUnavailable')

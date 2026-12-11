@@ -42,7 +42,13 @@ from pydantic import Field
 from app.core.config import settings
 from app.core.request_id import get_request_id
 from app.core.security import get_document_for_user
-from app.exceptions import AuthorizationError, NotFoundError, QuotaExceededError, ValidationError
+from app.exceptions import (
+    AuthorizationError,
+    NotFoundError,
+    OrgCostQuotaExceededError,
+    QuotaExceededError,
+    ValidationError,
+)
 from app.mcp_server.auth import MCPIdentity, get_mcp_identity
 from app.models.document import DocumentStatus
 from app.rag.errors import LLMNotConfiguredError, RetrievalUnavailableError
@@ -371,6 +377,26 @@ def register_readonly_tools(server: MCPServer) -> None:
         scoped_document_ids = [
             value for value in (document_ids or []) if isinstance(value, str) and value.strip()
         ] or None
+
+        # 批次六十一：检索期可能触发 LLM 查询改写；MCP 机器入口同样受组织预算
+        # 约束（MCP key 不携带超管语义，不启用旁路）。
+        try:
+            async with identity.session_factory() as quota_db:
+                await organization_settings_service.ensure_monthly_quota(
+                    quota_db,
+                    identity.organization_id,
+                    user=None,
+                    request=None,
+                )
+        except QuotaExceededError:
+            await _audit_tool_call(
+                identity,
+                tool="search_knowledge_base",
+                started_at=started_at,
+                result_count=0,
+                outcome="quota",
+            )
+            raise ToolError("Organization monthly quota exceeded") from None
 
         try:
             results, _ = await knowledge_service.search_knowledge_with_meta(
@@ -825,6 +851,9 @@ def register_readonly_tools(server: MCPServer) -> None:
                 org_policy = await organization_settings_service.get_runtime_policy(
                     db, identity.organization_id
                 )
+        except OrgCostQuotaExceededError:
+            await _audit_ask_call(identity, started_at=started_at, outcome="quota")
+            raise ToolError("Organization monthly cost quota exceeded") from None
         except QuotaExceededError:
             await _audit_ask_call(identity, started_at=started_at, outcome="quota")
             raise ToolError("Organization monthly token quota exceeded") from None

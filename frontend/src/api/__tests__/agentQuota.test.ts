@@ -1,7 +1,7 @@
 /**
  * 批次十四：Agent 聊天入口的配额 429 文案。
  *
- * 契约：`ORG_TOKEN_QUOTA_EXCEEDED` 必须给出明确四语文案（含 used/quota），
+ * 契约：`ORG_TOKEN_QUOTA_EXCEEDED` 必须给出明确四语文案（匿名，不泄露 used/quota），
  * 不能被当成网络错误或普通限流；非配额 429 保留既有状态码错误。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
@@ -20,7 +20,7 @@ describe('agentApi.chat · 组织配额 429', () => {
     localStorage.clear()
   })
 
-  it('配额用尽：抛出含 used/quota 的本地化文案，不触发事件回调', async () => {
+  it('配额用尽：抛出匿名本地化文案（不含 used/quota），不触发事件回调', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: false,
       status: 429,
@@ -33,9 +33,34 @@ describe('agentApi.chat · 组织配额 429', () => {
     vi.stubGlobal('fetch', fetchMock)
     const onEvent = vi.fn()
 
-    await expect(agentApi.chat('你好', onEvent)).rejects.toThrow(/150/)
-    await expect(agentApi.chat('你好', onEvent)).rejects.toThrow(/100/)
+    let error: unknown
+    try {
+      await agentApi.chat('你好', onEvent)
+    } catch (caught) {
+      error = caught
+    }
+    const message = String(error)
+    expect(message).toContain('token 配额')
+    expect(message).not.toMatch(/150|100/)
     expect(fetchMock).toHaveBeenCalled()
+    expect(onEvent).not.toHaveBeenCalled()
+  })
+
+  it('成本配额用尽：抛出本地化成本文案（ORG_COST_QUOTA_EXCEEDED）', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 429,
+        json: async () => ({
+          success: false,
+          error_code: 'ORG_COST_QUOTA_EXCEEDED',
+          detail: { used: 5, quota: 1, reset_at: '2026-12-01T00:00:00+00:00' },
+        }),
+      }),
+    )
+    const onEvent = vi.fn()
+    await expect(agentApi.chat('你好', onEvent)).rejects.toThrow(/成本配额/)
     expect(onEvent).not.toHaveBeenCalled()
   })
 

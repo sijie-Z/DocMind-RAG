@@ -413,16 +413,26 @@ request.interceptors.response.use(
           }
           break
         case 429: {
-          // 批次十四：组织配额用尽 = 本周期不再放行，必须有别于「稍后重试」
-          // 的普通限流文案（并按后端 detail 给出真实用量 / 重置时间）。
-          if (data?.error_code === 'ORG_TOKEN_QUOTA_EXCEEDED') {
+          // 批次十四/六十一：组织配额用尽（token 或成本）= 本周期不再放行，
+          // 必须有别于「稍后重试」的普通限流文案（并按后端 detail 给出真实
+          // 用量 / 重置时间）。
+          const quotaCode = data?.error_code
+          if (
+            quotaCode === 'ORG_TOKEN_QUOTA_EXCEEDED' ||
+            quotaCode === 'ORG_COST_QUOTA_EXCEEDED'
+          ) {
             const rawDetail = data?.detail
             const detail = rawDetail && typeof rawDetail === 'object' ? rawDetail : {}
-            errorMsg = t('errors.orgTokenQuotaExceeded', {
-              used: Number(detail.used ?? 0),
-              quota: Number(detail.quota ?? 0),
-              resetAt: formatQuotaResetAt(detail.reset_at),
-            })
+            errorMsg = t(
+              quotaCode === 'ORG_COST_QUOTA_EXCEEDED'
+                ? 'errors.orgCostQuotaExceeded'
+                : 'errors.orgTokenQuotaExceeded',
+              {
+                used: Number(detail.used ?? 0),
+                quota: Number(detail.quota ?? 0),
+                resetAt: formatQuotaResetAt(detail.reset_at),
+              },
+            )
           } else {
             errorMsg = t('errors.rateLimited')
           }

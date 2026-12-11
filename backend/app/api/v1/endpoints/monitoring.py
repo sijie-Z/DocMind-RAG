@@ -1104,14 +1104,22 @@ class BatchEvalRequest(BaseModel):
 
 
 async def _record_rag_eval_token_usage(
-    evaluator: Any, db: AsyncSession, current_user: User
+    evaluator: Any,
+    db: AsyncSession,
+    current_user: User,
+    *,
+    source: str = "rag_eval",
+    feature: str = "rag_eval",
+    organization_id: int | None = None,
 ) -> None:
-    """把本次评委调用的真实 token 用量写 ``token_usage_records``（source=rag_eval）。
+    """把本次评委调用的真实 token 用量写 ``token_usage_records``。
 
     批次十四 B1：``RAGEvaluator._score`` 此前丢弃 ``response.usage``，配额对
     eval 入口空转。失败条目（契约违规/部分批量失败）已产生的 token 也由
     evaluator 累加器保留，因此这里在 finally 调用可覆盖失败路径。
     记账是旁路：任何异常只 warning，绝不覆盖评估结果/错误码。
+    批次六十一：同一 helper 复用给 answer-quality / rubric 评委；调用方传入
+    **与预算闸门相同的 organization_id**（避免 token 组织口径与判定口径漂移）。
     """
     usage = getattr(evaluator, "usage_by_model", None)
     if not isinstance(usage, dict) or not usage:
@@ -1122,7 +1130,9 @@ async def _record_rag_eval_token_usage(
         user_id = getattr(current_user, "id", 0)
         if type(user_id) is not int:
             return
-        organization_id = get_user_org_id(current_user)
+        effective_org_id = (
+            organization_id if organization_id is not None else get_user_org_id(current_user)
+        )
         for model, counts in usage.items():
             if not isinstance(model, str) or not model:
                 continue
@@ -1137,12 +1147,12 @@ async def _record_rag_eval_token_usage(
             await record_token_usage(
                 db=db,
                 user_id=user_id,
-                organization_id=organization_id,
+                organization_id=effective_org_id,
                 model=model,
-                source="rag_eval",
+                source=source,
                 input_tokens=tokens_in,
                 output_tokens=tokens_out,
-                feature="rag_eval",
+                feature=feature,
             )
     except Exception:  # noqa: BLE001 — 记账旁路
         # CodeQL：完全固定文案、无参数。

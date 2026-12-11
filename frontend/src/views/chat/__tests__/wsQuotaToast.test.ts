@@ -66,7 +66,7 @@ describe('useChatConnection · WS 配额错误帧', () => {
     messageSpies.error.mockClear()
   })
 
-  it('ORG_TOKEN_QUOTA_EXCEEDED → 四语配额文案（used/quota/resetAt），不回显后端中文', async () => {
+  it('ORG_TOKEN_QUOTA_EXCEEDED → 四语匿名配额文案，不回显用量或后端中文', async () => {
     const conn = mountConnection()
     conn.useSSE.value = false
     await conn.connectWebSocket()
@@ -82,9 +82,9 @@ describe('useChatConnection · WS 配额错误帧', () => {
 
     expect(messageSpies.error).toHaveBeenCalledTimes(1)
     const text = String(messageSpies.error.mock.calls[0][0])
-    expect(text).toContain('150')
-    expect(text).toContain('100')
-    expect(text).toContain('配额')
+    expect(text).toContain('token 配额')
+    expect(text).not.toContain('150')
+    expect(text).not.toContain('100')
     expect(text).not.toBe('组织本月 token 配额已用尽')
   })
 
