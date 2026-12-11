@@ -33,6 +33,7 @@ from app.models.token_usage import TokenUsageRecord
 from app.models.user import User
 from app.services.organization_settings_service import (
     QUOTA_SNAPSHOT_TTL_SECONDS,
+    MonthlyUsage,
 )
 from app.services.organization_settings_service import (
     organization_settings_service as settings_service,
@@ -166,16 +167,63 @@ async def test_settings_update_invalidates_quota_snapshot(db_factory):
     await _assert_quota_raises(db_factory, expected_used=500)
 
 
-async def test_record_token_usage_invalidates_quota_snapshot(db_factory):
+async def test_record_token_usage_updates_quota_snapshot(db_factory):
     await _set_budget(db_factory, token_quota=1000)
     await _add_usage(db_factory, tokens=500)
     async with db_factory() as session:
         await settings_service.ensure_monthly_quota(session, ORG)  # 缓存 500/1000
 
-    # 生产用量写路径：独立 session 落库后必须失效快照（否则 TTL 内允许超限）。
+    # 生产用量写路径：独立 session 落库后必须把增量并入快照（否则 TTL 内允许超限）。
     await record_token_usage(None, USER, ORG, "m", "rag_chat", 600, 0)
 
     await _assert_quota_raises(db_factory, expected_used=1100)
+
+
+async def test_stale_refresh_cannot_overwrite_invalidated_snapshot(db_factory, monkeypatch):
+    """刷新在途时被失效：旧读值不得写回缓存（否则 TTL 内可超限放行）。"""
+    await _set_budget(db_factory, token_quota=1000)
+    calls = {"n": 0}
+
+    async def _flaky_usage(db, organization_id):  # noqa: ANN001
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # 模拟另一次用量写入在本次刷新读库后完成并失效。
+            from app.services.organization_settings_service import invalidate_quota_snapshot
+
+            invalidate_quota_snapshot(ORG)
+            return MonthlyUsage(tokens=500, cost_usd=Decimal("0"))
+        return MonthlyUsage(tokens=1100, cost_usd=Decimal("0"))
+
+    monkeypatch.setattr(settings_service, "get_monthly_usage_summary", _flaky_usage)
+
+    async with db_factory() as session:
+        with pytest.raises(QuotaExceededError) as excinfo:
+            await settings_service.ensure_monthly_quota(session, ORG)
+    assert excinfo.value.detail["used"] == 1100
+    assert calls["n"] >= 2, "代次变化后必须重读，而不是把旧快照写回缓存"
+
+
+async def test_interleaved_checks_and_usage_writes_keep_gate_cached(db_factory):
+    """200 次闸门 + 200 次记账不得退化成 ~400 次 SELECT（增量更新快照）。"""
+    await _set_budget(db_factory, token_quota=10_000_000_000)
+    engine = db_factory.kw["bind"]
+    statements, detach = _capture(engine)
+    started = time.perf_counter()
+    try:
+        for _ in range(200):
+            await settings_service.ensure_monthly_quota_cached(db_factory, ORG)
+            await record_token_usage(None, USER, ORG, "m", "rag_chat", 1, 0)
+    finally:
+        elapsed = time.perf_counter() - started
+        detach()
+
+    selects = [sql for sql in statements if sql.lstrip().lower().startswith("select")]
+    # 1 次快照刷新 = settings SELECT + 月度 SUM；TTL 若在循环中过期会多一轮。
+    assert len(selects) <= 8, (
+        f"200 次闸门 + 200 次记账触发了 {len(selects)} 条 SELECT；"
+        "usage 增量/失效策略未生效：" + "\n".join(selects[:10])
+    )
+    assert elapsed < 10.0, f"200 次闸门+记账耗时 {elapsed:.2f}s"
 
 
 async def test_existing_alert_keys_are_cached_per_org_period(db_factory):

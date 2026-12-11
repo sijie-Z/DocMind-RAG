@@ -106,13 +106,22 @@ class QuotaSnapshot:
 _QUOTA_SNAPSHOTS: dict[int, QuotaSnapshot] = {}
 _QUOTA_LOCKS: dict[int, asyncio.Lock] = {}
 _ALERT_KEYS_CACHE: dict[tuple[int, str], tuple[float, frozenset[tuple[str, int]]]] = {}
+# 失效代次：刷新在途期间发生的失效必须让本次刷新作废（不能把旧用量写回缓存）。
+_QUOTA_GENERATIONS: dict[int, int] = {}
+_QUOTA_REFRESH_ATTEMPTS = 3
+
+
+def _bump_quota_generation(organization_id: int) -> None:
+    _QUOTA_GENERATIONS[organization_id] = _QUOTA_GENERATIONS.get(organization_id, 0) + 1
 
 
 def invalidate_quota_snapshot(organization_id: int | None) -> None:
     """用量写入后失效快照（settings/告警策略不变）。"""
     if organization_id is None:
         return
-    _QUOTA_SNAPSHOTS.pop(int(organization_id), None)
+    org_id = int(organization_id)
+    _QUOTA_SNAPSHOTS.pop(org_id, None)
+    _bump_quota_generation(org_id)
 
 
 def invalidate_quota_cache(organization_id: int | None = None) -> None:
@@ -120,11 +129,51 @@ def invalidate_quota_cache(organization_id: int | None = None) -> None:
     if organization_id is None:
         _QUOTA_SNAPSHOTS.clear()
         _ALERT_KEYS_CACHE.clear()
+        for org_id in list(_QUOTA_GENERATIONS):
+            _bump_quota_generation(org_id)
         return
     org_id = int(organization_id)
     _QUOTA_SNAPSHOTS.pop(org_id, None)
+    _bump_quota_generation(org_id)
     for key in [k for k in _ALERT_KEYS_CACHE if k[0] == org_id]:
         _ALERT_KEYS_CACHE.pop(key, None)
+
+
+def apply_usage_delta(
+    organization_id: int | None, *, tokens: int, cost_usd: Decimal | float | int
+) -> None:
+    """把一次已提交的用量写入并入缓存快照（替代每次写都整体失效）。
+
+    游乐园 200 次调用 = 200 次闸门 + 200 次记账。若每次记账都失效快照，
+    下一次闸门又做 settings SELECT + 月度 SUM（400 次 SELECT）。这里原地累加
+    token/成本，保持硬停基于最新用量；没有可复用快照时只推进代次（让在途
+    刷新作废），下一次检查从 DB 读全量。
+
+    幂等边界（P3）：调用方必须保证**每条已提交记录只调用一次**；重复调用会
+    重复累加内存快照。`record_token_usage` 每次成功 commit 后调用一次且不重试；
+    数据库 SUM 始终是权威值，TTL 到期后的刷新会覆盖任何内存偏差。
+    """
+    if organization_id is None:
+        return
+    org_id = int(organization_id)
+    snapshot = _QUOTA_SNAPSHOTS.get(org_id)
+    now = time.monotonic()
+    if snapshot is None or snapshot.expires_at <= now:
+        # 没有可增量更新的快照：只保证在途刷新不能把旧值写回。
+        _bump_quota_generation(org_id)
+        return
+    cost = _as_decimal_scalar(cost_usd) or Decimal("0")
+    updated_usage = MonthlyUsage(
+        tokens=max(0, snapshot.usage.tokens + max(0, int(tokens))),
+        cost_usd=max(Decimal("0"), snapshot.usage.cost_usd + max(Decimal("0"), cost)),
+    )
+    _QUOTA_SNAPSHOTS[org_id] = QuotaSnapshot(
+        expires_at=snapshot.expires_at,
+        token_quota=snapshot.token_quota,
+        cost_quota=snapshot.cost_quota,
+        usage=updated_usage,
+        policy=snapshot.policy,
+    )
 
 
 def reset_quota_caches() -> None:
@@ -132,6 +181,7 @@ def reset_quota_caches() -> None:
     _QUOTA_SNAPSHOTS.clear()
     _QUOTA_LOCKS.clear()
     _ALERT_KEYS_CACHE.clear()
+    _QUOTA_GENERATIONS.clear()
 
 
 def _remember_budget_alert_key(
@@ -246,6 +296,12 @@ class OrganizationSettingsService:
     def reset_quota_cache(self) -> None:
         """清空全部进程内预算缓存（测试隔离）。"""
         reset_quota_caches()
+
+    def apply_usage_delta(
+        self, organization_id: int | None, *, tokens: int, cost_usd: Decimal | float | int
+    ) -> None:
+        """已提交用量写入 → 增量更新缓存快照（不整体失效）。"""
+        apply_usage_delta(organization_id, tokens=tokens, cost_usd=cost_usd)
 
     async def get_row(
         self, db: AsyncSession, organization_id: int | None
@@ -546,7 +602,12 @@ class OrganizationSettingsService:
         )
 
     async def _get_quota_snapshot(self, db: AsyncSession, organization_id: int) -> QuotaSnapshot:
-        """命中缓存直接返回；未命中时按组织加锁，避免并发刷新风暴。"""
+        """命中缓存直接返回；未命中时按组织加锁，避免并发刷新风暴。
+
+        刷新在途期间若发生失效（settings/用量写入），代次会变化；此时本次
+        刷新读到的可能是旧数据，绝不能写回缓存。重试到代次稳定为止；持续
+        竞争则返回但不缓存（下一次检查重新读库）。
+        """
         org_id = int(organization_id)
         snapshot = _QUOTA_SNAPSHOTS.get(org_id)
         if snapshot is not None and snapshot.expires_at > time.monotonic():
@@ -556,8 +617,13 @@ class OrganizationSettingsService:
             snapshot = _QUOTA_SNAPSHOTS.get(org_id)
             if snapshot is not None and snapshot.expires_at > time.monotonic():
                 return snapshot
-            snapshot = await self._load_quota_snapshot(db, org_id)
-            _QUOTA_SNAPSHOTS[org_id] = snapshot
+            for _attempt in range(_QUOTA_REFRESH_ATTEMPTS):
+                generation = _QUOTA_GENERATIONS.get(org_id, 0)
+                snapshot = await self._load_quota_snapshot(db, org_id)
+                if _QUOTA_GENERATIONS.get(org_id, 0) == generation:
+                    _QUOTA_SNAPSHOTS[org_id] = snapshot
+                    return snapshot
+            # 持续被并发写入打断：不写回旧快照，交给下一次检查重读。
             return snapshot
 
     def cached_quota_snapshot(self, organization_id: int | None) -> QuotaSnapshot | None:

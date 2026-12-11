@@ -283,7 +283,10 @@ async def list_knowledge_bases(
 @router.post(
     "/search",
     response_model=KnowledgeSearchResponse,
-    dependencies=[Depends(permission_required([PermissionType.SEARCH_KNOWLEDGE_BASE]))],
+    dependencies=[
+        Depends(permission_required([PermissionType.SEARCH_KNOWLEDGE_BASE])),
+        Depends(require_scope("knowledge:read")),
+    ],
 )
 async def search_knowledge(
     request: KnowledgeSearchRequest,

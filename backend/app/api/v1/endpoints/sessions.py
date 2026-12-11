@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import get_current_user, require_scope
 from app.exceptions import NotFoundError, ValidationError
 from app.models.user import User
 from app.schemas.chat import ChatShareCreate
@@ -223,7 +223,11 @@ async def _execute_lineage(
     return {"success": True, "message": "获取成功", "data": data}
 
 
-@router.post("/{session_id}/fork", response_model=dict, dependencies=[Depends(get_current_user)])
+@router.post(
+    "/{session_id}/fork",
+    response_model=dict,
+    dependencies=[Depends(get_current_user), Depends(require_scope("chat:write"))],
+)
 async def fork_session_endpoint(
     session_id: str,
     request: Request,
@@ -255,7 +259,11 @@ async def fork_session_endpoint(
     )
 
 
-@router.get("/{session_id}/lineage", response_model=dict, dependencies=[Depends(get_current_user)])
+@router.get(
+    "/{session_id}/lineage",
+    response_model=dict,
+    dependencies=[Depends(get_current_user), Depends(require_scope("chat:read"))],
+)
 async def get_session_lineage(
     session_id: str,
     current_user: User = Depends(get_current_user),
@@ -468,7 +476,7 @@ async def _audit_tree_share_action(
     response_model=dict,
     include_in_schema=False,
     deprecated=True,
-    dependencies=[Depends(get_current_user)],
+    dependencies=[Depends(get_current_user), Depends(require_scope("chat:write"))],
 )
 async def fork_session_compat_endpoint(
     session_id: str,
@@ -496,7 +504,7 @@ async def fork_session_compat_endpoint(
     response_model=dict,
     include_in_schema=False,
     deprecated=True,
-    dependencies=[Depends(get_current_user)],
+    dependencies=[Depends(get_current_user), Depends(require_scope("chat:read"))],
 )
 async def get_session_lineage_compat(
     session_id: str,

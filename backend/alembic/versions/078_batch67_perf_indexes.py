@@ -16,7 +16,7 @@ final_performance_audit.md 实测缺口与修复：
   兼容手工/带外建库。该组索引归 066/067 所有，本迁移的 downgrade 不删除。
 
 所有 ``create_index`` 都先 inspect 表/索引名，可重复执行；downgrade 只回收
-本迁移新增的 5 个索引，不触碰既有表/行/索引。
+本迁移新增的 6 个索引，不触碰既有表/行/索引。
 """
 
 from __future__ import annotations

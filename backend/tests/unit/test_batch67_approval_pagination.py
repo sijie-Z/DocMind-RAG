@@ -29,7 +29,9 @@ from app.services.approval_inbox_service import (
     DEFAULT_PAGE_SIZE,
     MAX_PAGE_SIZE,
     ApprovalScope,
+    _scan_non_pending,
     list_approvals,
+    pending_counts,
 )
 
 ORG = 1
@@ -212,10 +214,25 @@ def _capture(sync_engine):
     return statements, lambda: event.remove(sync_engine, "before_cursor_execute", _before)
 
 
-async def _fetch(db, *, status_filter: str, page: int = 1, page_size: int | None = None):
+async def _fetch(
+    db,
+    *,
+    status_filter: str,
+    page: int = 1,
+    page_size: int | None = None,
+    cursor: str | None = None,
+    session_id: str | None = None,
+    task_id: str | None = None,
+):
     kwargs = {}
     if page_size is not None:
         kwargs["page_size"] = page_size
+    if cursor is not None:
+        kwargs["cursor"] = cursor
+    if session_id is not None:
+        kwargs["session_id"] = session_id
+    if task_id is not None:
+        kwargs["task_id"] = task_id
     return await list_approvals(
         db,
         ApprovalScope(organization_id=ORG, user_id=None),
@@ -292,3 +309,344 @@ async def test_page_size_is_clamped_50_default_200_max(db):
     smallest = await _fetch(db, status_filter="all", page_size=1)
     assert smallest["page_size"] == 1
     assert len(smallest["approvals"]) == 1
+
+
+# ── 批次六十七评审：游标稳定性 / COMPLETED 残留 / 畸形快照 / 回落过滤 ──────
+
+
+def _base_epoch() -> float:
+    return datetime(2026, 12, 1, tzinfo=UTC).timestamp()
+
+
+async def test_cursor_pagination_is_stable_under_concurrent_insert(db):
+    """游标翻页不因新插入（键更大）而重复/跳页；页码 offset 做不到。"""
+    first = await _fetch(db, status_filter="pending")
+    assert first["has_more"] is True
+    assert first["next_cursor"], "有下一页时必须返回 next_cursor"
+    first_ids = [item["approval_id"] for item in first["approvals"]]
+    assert first_ids[0] == "pend-0299:1111111111111111"
+
+    # 并发插入一条比所有既有行都新的 pending（若用 offset 会把第二页整体后移）。
+    db.add(
+        AgentTask(
+            id="pend-new",
+            user_id=1,
+            organization_id=ORG,
+            status=TaskStatus.WAITING_APPROVAL,
+            query="q",
+            context_snapshot=_pending_snapshot(
+                hash_char="9",
+                requested_at=_base_epoch() + 100_000,
+                expires_at=time.time() + 3600,
+            ),
+            created_at=datetime(2026, 12, 10, tzinfo=UTC),
+        )
+    )
+    await db.commit()
+
+    second = await _fetch(db, status_filter="pending", cursor=first["next_cursor"])
+    second_ids = [item["approval_id"] for item in second["approvals"]]
+    assert len(second_ids) == 50
+    assert set(first_ids).isdisjoint(second_ids), "游标页不得与上一页重叠"
+    assert "pend-new:9999999999999999" not in second_ids
+    # 原序列第 51–100 行（requested_at 降序）。
+    assert second_ids[0] == "pend-0249:1111111111111111"
+    assert second_ids[-1] == "pend-0200:1111111111111111"
+
+
+async def test_cursor_all_view_is_stable_under_concurrent_insert(db):
+    first = await _fetch(db, status_filter="all")
+    first_ids = [item["approval_id"] for item in first["approvals"]]
+    db.add(
+        AgentTask(
+            id="all-new",
+            user_id=1,
+            organization_id=ORG,
+            status=TaskStatus.WAITING_APPROVAL,
+            query="q",
+            context_snapshot=_pending_snapshot(
+                hash_char="8",
+                requested_at=_base_epoch() + 200_000,
+                expires_at=time.time() + 3600,
+            ),
+            created_at=datetime(2026, 12, 10, tzinfo=UTC),
+        )
+    )
+    await db.commit()
+
+    second = await _fetch(db, status_filter="all", cursor=first["next_cursor"])
+    second_ids = [item["approval_id"] for item in second["approvals"]]
+    assert len(second_ids) == 50
+    assert set(first_ids).isdisjoint(second_ids)
+    assert "all-new:8888888888888888" not in second_ids
+
+
+async def test_completed_residual_pending_stays_in_expired_and_cancelled(db):
+    """COMPLETED 上的残留 pending 旧口径在 expired/cancelled 可见，不得消失。"""
+    now = time.time()
+    db.add_all(
+        [
+            AgentTask(
+                id="comp-expired",
+                user_id=1,
+                organization_id=ORG,
+                status=TaskStatus.COMPLETED,
+                query="q",
+                last_error_type="approval_timeout",
+                context_snapshot=_pending_snapshot(
+                    hash_char="e",
+                    requested_at=_base_epoch() + 50_000,
+                    expires_at=None,
+                ),
+                created_at=datetime(2026, 12, 2, tzinfo=UTC),
+            ),
+            AgentTask(
+                id="comp-cancelled",
+                user_id=1,
+                organization_id=ORG,
+                status=TaskStatus.COMPLETED,
+                query="q",
+                context_snapshot=_pending_snapshot(
+                    hash_char="f",
+                    requested_at=_base_epoch() + 50_001,
+                    expires_at=None,
+                ),
+                created_at=datetime(2026, 12, 2, tzinfo=UTC),
+            ),
+        ]
+    )
+    await db.commit()
+
+    expired = await _fetch(db, status_filter="expired", page_size=MAX_PAGE_SIZE)
+    expired_ids = {item["approval_id"] for item in expired["approvals"]}
+    assert "comp-expired:eeeeeeeeeeeeeeee" in expired_ids
+    assert "comp-cancelled:ffffffffffffffff" not in expired_ids
+
+    cancelled = await _fetch(db, status_filter="cancelled", page_size=MAX_PAGE_SIZE)
+    cancelled_ids = {item["approval_id"] for item in cancelled["approvals"]}
+    assert "comp-cancelled:ffffffffffffffff" in cancelled_ids
+    assert "comp-expired:eeeeeeeeeeeeeeee" not in cancelled_ids
+    assert now > 0
+
+
+async def test_malformed_pending_without_args_hash_count_matches_rows(db):
+    """缺 args_hash 的 pending 不得计入 total（否则 total=1/rows=0）。"""
+    now = time.time()
+    db.add_all(
+        [
+            AgentTask(
+                id="mal-valid",
+                user_id=1,
+                organization_id=ORG,
+                status=TaskStatus.WAITING_APPROVAL,
+                query="q",
+                session_id="malformed-sess",
+                context_snapshot=_pending_snapshot(
+                    hash_char="a",
+                    requested_at=_base_epoch() + 60_000,
+                    expires_at=now + 3600,
+                ),
+                created_at=datetime(2026, 12, 3, tzinfo=UTC),
+            ),
+            AgentTask(
+                id="mal-no-hash",
+                user_id=1,
+                organization_id=ORG,
+                status=TaskStatus.WAITING_APPROVAL,
+                query="q",
+                session_id="malformed-sess",
+                context_snapshot={"run": {"pending_approval": {"tool_name": "execute_sql"}}},
+                created_at=datetime(2026, 12, 3, tzinfo=UTC),
+            ),
+            AgentTask(
+                id="mal-empty-hash",
+                user_id=1,
+                organization_id=ORG,
+                status=TaskStatus.WAITING_APPROVAL,
+                query="q",
+                session_id="malformed-sess",
+                context_snapshot={
+                    "run": {"pending_approval": {"tool_name": "execute_sql", "args_hash": ""}}
+                },
+                created_at=datetime(2026, 12, 3, tzinfo=UTC),
+            ),
+        ]
+    )
+    await db.commit()
+
+    for status_filter in ("pending", "all"):
+        data = await _fetch(db, status_filter=status_filter, session_id="malformed-sess")
+        assert data["total"] == 1, status_filter
+        assert len(data["approvals"]) == 1, status_filter
+        assert data["approvals"][0]["approval_id"] == "mal-valid:aaaaaaaaaaaaaaaa", status_filter
+
+
+async def test_unknown_dialect_fallback_filters_before_paging(db):
+    """回落路径必须先过滤再取页；先 LIMIT 会把更老的命中行截掉（假阴性）。"""
+    now = time.time()
+    tasks = []
+    for index in range(5):
+        tasks.append(
+            AgentTask(
+                id=f"fb-other-{index}",
+                user_id=1,
+                organization_id=ORG,
+                status=TaskStatus.CANCELLED,
+                query="q",
+                session_id="fallback-sess",
+                context_snapshot={
+                    "run": {
+                        "pending_approval": {
+                            "tool_name": "other",
+                            "args_hash": f"b{index:015d}",
+                            "requested_at": _base_epoch() + 70_000 + index,
+                        }
+                    }
+                },
+                created_at=datetime(2026, 12, 4, 0, 0, index, tzinfo=UTC),
+            )
+        )
+    # 命中行故意更老：旧实现 LIMIT=5 时只会取到 5 条 newer 行，过滤后为空。
+    tasks.append(
+        AgentTask(
+            id="fb-target",
+            user_id=1,
+            organization_id=ORG,
+            status=TaskStatus.CANCELLED,
+            query="q",
+            session_id="fallback-sess",
+            context_snapshot={
+                "run": {
+                    "pending_approval": {
+                        "tool_name": "target",
+                        "args_hash": "c" * 16,
+                        "requested_at": _base_epoch() + 60_000,
+                    }
+                }
+            },
+            created_at=datetime(2026, 12, 1, tzinfo=UTC),
+        )
+    )
+    db.add_all(tasks)
+    await db.commit()
+
+    total, rows = await _scan_non_pending(
+        db,
+        ApprovalScope(organization_id=ORG, user_id=None),
+        status_filter="cancelled",
+        tool_name="target",
+        requester_id=None,
+        task_id=None,
+        session_id="fallback-sess",
+        created_after=None,
+        created_before=None,
+        now_epoch=now,
+        offset=0,
+        page_size=5,
+    )
+    assert total == 1, "total 必须覆盖所有过滤命中行，而不是被截断的候选窗口"
+    assert [row["approval_id"] for row in rows] == ["fb-target:cccccccccccccccc"]
+
+
+async def test_page_beyond_cap_returns_use_cursor_error(db):
+    """页码 API 保留到 offset 上限；超过上限必须 400 提示 cursor，不能静默 clamp。"""
+    ok = await _fetch(db, status_filter="pending", page=100)  # 5000 // 50
+    assert ok["page"] == 100
+    with pytest.raises(ValueError, match="cursor"):
+        await _fetch(db, status_filter="pending", page=101)
+    with pytest.raises(ValueError, match="cursor"):
+        # page_size=200 → 上限 25 页
+        await _fetch(db, status_filter="pending", page=26, page_size=200)
+
+
+async def test_cursor_total_is_full_filtered_total(db):
+    """游标页的 total 必须是全量过滤总数（不随 cursor 递减），且等于页码模式。"""
+    for status_filter in ("pending", "expired", "all"):
+        first = await _fetch(db, status_filter=status_filter, page_size=10)
+        assert first["total"] > 0, status_filter
+        page_mode = await _fetch(db, status_filter=status_filter, page=1, page_size=10)
+        assert first["total"] == page_mode["total"], status_filter
+        assert first["next_cursor"], status_filter
+        second = await _fetch(
+            db, status_filter=status_filter, page_size=10, cursor=first["next_cursor"]
+        )
+        assert second["total"] == first["total"], (
+            f"{status_filter}: cursor total 不得变成剩余数；"
+            f"first={first['total']} second={second['total']}"
+        )
+        # all 不得把 decided 的全量 total 与 pending 的剩余 total 混加。
+        if status_filter == "all":
+            assert second["total"] > first["total"] // 2
+
+
+async def test_pending_counts_ignore_malformed_pending(db):
+    """角标计数必须与列表/total 同资格：缺 args_hash 的 pending 不得计入。"""
+    scope = ApprovalScope(organization_id=ORG, user_id=None)
+    now = time.time()
+    before = await pending_counts(db, scope, now=now)
+    db.add(
+        AgentTask(
+            id="counts-ghost",
+            user_id=1,
+            organization_id=ORG,
+            status=TaskStatus.WAITING_APPROVAL,
+            query="q",
+            session_id="counts-mal",
+            context_snapshot={
+                "run": {
+                    "pending_approval": {
+                        "tool_name": "execute_sql",
+                        "expires_at": now - 60,  # 看似过期但没有 args_hash
+                    }
+                }
+            },
+            created_at=datetime(2026, 12, 5, tzinfo=UTC),
+        )
+    )
+    await db.commit()
+    after = await pending_counts(db, scope, now=now)
+    assert after == before, f"畸形 pending 产生了幽灵角标：{before} -> {after}"
+
+
+async def test_duplicate_decisions_total_matches_distinct_rows(db):
+    """同一 approval_id 的重复决策不得把 total 撑大（COUNT DISTINCT 与行一致）。"""
+    decided_at = datetime(2026, 12, 6, 12, 0, tzinfo=UTC).isoformat()
+    db.add(
+        AgentTask(
+            id="dup-dec",
+            user_id=1,
+            organization_id=ORG,
+            status=TaskStatus.COMPLETED,
+            query="q",
+            session_id="dup-sess",
+            context_snapshot={
+                "run": {
+                    "approval_decisions": [
+                        {
+                            "tool_name": "execute_sql",
+                            "args_hash": "d" * 16,
+                            "decision": "approve",
+                            "requested_at": _base_epoch() + 90_000,
+                            "decided_at": decided_at,
+                            "decided_by": 1,
+                        },
+                        {
+                            "tool_name": "execute_sql",
+                            "args_hash": "d" * 16,
+                            "decision": "deny",
+                            "requested_at": _base_epoch() + 90_001,
+                            "decided_at": decided_at,
+                            "decided_by": 1,
+                        },
+                    ]
+                }
+            },
+            created_at=datetime(2026, 12, 6, tzinfo=UTC),
+        )
+    )
+    await db.commit()
+
+    for status_filter in ("decided", "all"):
+        data = await _fetch(db, status_filter=status_filter, task_id="dup-dec", page_size=50)
+        assert data["total"] == 1, status_filter
+        assert len(data["approvals"]) == 1, status_filter

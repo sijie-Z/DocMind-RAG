@@ -65,11 +65,16 @@ async def record_token_usage(
         ts.add(record)
         await ts.commit()
 
-    # 批次六十七：用量落库后立即失效该组织的预算快照；否则同一进程内
-    # 后续 LLM 调用最多会在 QUOTA_SNAPSHOT_TTL_SECONDS 内看到旧用量。
-    from app.services.organization_settings_service import invalidate_quota_snapshot
+    # 批次六十七评审：用量落库后**增量更新**预算快照，而不是整体失效——
+    # 否则 200 次 playground 调用（200 次记账 + 200 次闸门）会退化成 ~400 次
+    # settings/月度聚合 SELECT。没有可复用快照时只推进代次，让在途刷新作废。
+    from app.services.organization_settings_service import apply_usage_delta
 
-    invalidate_quota_snapshot(organization_id)
+    apply_usage_delta(
+        organization_id,
+        tokens=input_tokens + output_tokens,
+        cost_usd=cost_usd,
+    )
 
 
 # 兜底费率：配置加载期已 fail-fast 校验（AISettings.CostRate），这里再兜一层，

@@ -35,7 +35,12 @@ from app.api.v1.streaming import ClosingStreamingResponse
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.llm_failures import UserLLMRequestError
-from app.core.security import get_current_user, require_org_admin, require_organization
+from app.core.security import (
+    get_current_user,
+    require_org_admin,
+    require_organization,
+    require_scope,
+)
 from app.exceptions import (
     AppError,
     ConflictError,
@@ -207,7 +212,11 @@ def _set_public_headers(response: Response) -> None:
 # ── 管理面 ──────────────────────────────────────────────────────────────────
 
 
-@router.post("", response_model=dict)
+@router.post(
+    "",
+    response_model=dict,
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
 async def create_publication(
     payload: PublicationCreate,
     db: AsyncSession = Depends(get_db),
@@ -314,7 +323,11 @@ async def get_publication_status(
         raise AppError("获取公开知识库失败") from e
 
 
-@router.post("/{publication_id}/rotate", response_model=dict)
+@router.post(
+    "/{publication_id}/rotate",
+    response_model=dict,
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
 async def rotate_publication(
     publication_id: str,
     payload: PublicationRotateRequest | None = None,
@@ -353,7 +366,11 @@ async def rotate_publication(
         raise AppError("轮换公开知识库链接失败") from e
 
 
-@router.post("/{publication_id}/revoke", response_model=dict)
+@router.post(
+    "/{publication_id}/revoke",
+    response_model=dict,
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
 async def revoke_publication(
     publication_id: str,
     db: AsyncSession = Depends(get_db),

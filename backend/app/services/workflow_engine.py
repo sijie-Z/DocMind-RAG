@@ -6,11 +6,9 @@ Agent 工作流引擎
 
 import asyncio
 import hashlib
-import ipaddress
 import logging
 import math
 import re
-import socket
 import traceback
 from collections.abc import Callable
 from datetime import date, datetime
@@ -1009,52 +1007,70 @@ class CodeExecuteNodeExecutor(NodeExecutor):
 
 
 class APICallNodeExecutor(NodeExecutor):
-    """API 调用节点执行器 — 含 SSRF 防护"""
+    """API 调用节点执行器 — 复用加固出站抓取（批次六十四 / H-02）。
 
-    import ipaddress
-    import re
+    旧实现用 7 个私网网段的黑名单 + ``getaddrinfo``，可被 IPv4-mapped IPv6、
+    NAT64、CGNAT、``0.0.0.0`` 与 DNS rebinding 绕过。现在统一走
+    ``connector_fetch.ConnectorFetcher.fetch_bytes``：全量 DNS 校验 + 连接
+    固定到已校验 IP、仅 http/https 标准端口、拒绝重定向、流式大小上限、
+    ``trust_env=False``。
+    """
 
-    _PRIVATE_NETWORKS = (
-        ipaddress.ip_network("127.0.0.0/8"),
-        ipaddress.ip_network("10.0.0.0/8"),
-        ipaddress.ip_network("172.16.0.0/12"),
-        ipaddress.ip_network("192.168.0.0/16"),
-        ipaddress.ip_network("169.254.0.0/16"),  # 云元数据
-        ipaddress.ip_network("::1/128"),
-        ipaddress.ip_network("fc00::/7"),
+    API_CALL_MAX_BYTES = 2 * 1024 * 1024
+    API_CALL_MAX_TIMEOUT_SECONDS = 60.0
+    #: 这些错误重试不会改变结果：按确定性失败（ValueError）上报，不触发重试。
+    _DETERMINISTIC_FETCH_CODES = frozenset(
+        {
+            "invalid_url",
+            "invalid_scheme",
+            "invalid_port",
+            "invalid_method",
+            "blocked_host",
+            "redirect_blocked",
+            "url_too_long",
+            "too_large",
+            "content_type",
+        }
     )
 
     @classmethod
     def _validate_url(cls, url: str) -> str:
-        from urllib.parse import urlparse
+        """同步 URL 安全预检；不解析 DNS（DNS 校验发生在 fetch 连接前一次完成）。"""
+        from urllib.parse import urlsplit
 
-        parsed = urlparse(url)
-        if parsed.scheme not in ("https", "http"):
-            raise ValueError(f"不允许的协议: {parsed.scheme}，仅支持 http/https")
-        if not parsed.hostname:
-            raise ValueError("URL 缺少主机名")
+        from app.services.connector_fetch import ConnectorFetchError, parse_connector_url
 
-        # 解析 DNS 并检查 IP
         try:
-            addrinfos = socket.getaddrinfo(parsed.hostname, None)
-            for _, _, _, _, sockaddr in addrinfos:
-                ip = ipaddress.ip_address(sockaddr[0])
-                for net in cls._PRIVATE_NETWORKS:
-                    if ip in net:
-                        raise ValueError(f"不允许访问内网地址: {ip}")
-        except socket.gaierror:
-            raise ValueError(f"无法解析主机名: {parsed.hostname}")
+            target = parse_connector_url(url)
+        except ConnectorFetchError as exc:
+            if exc.code == "invalid_scheme":
+                scheme = (urlsplit(url).scheme or "").lower()
+                raise ValueError(f"不允许的协议: {scheme}，仅支持 http/https") from exc
+            raise ValueError(f"URL 安全校验失败: {exc.message}") from exc
+        return target.normalized
 
-        return url
+    def _build_fetcher(self, timeout: float):
+        """构造本节点专用的加固抓取器；测试可覆写以注入 resolver/transport。"""
+        from app.services.connector_fetch import ConnectorFetcher
+
+        return ConnectorFetcher(
+            timeout_seconds=timeout,
+            total_timeout_seconds=max(timeout, self.API_CALL_MAX_TIMEOUT_SECONDS),
+            max_bytes=self.API_CALL_MAX_BYTES,
+            max_redirects=0,
+            user_agent="DocMind-Workflow/1.0",
+        )
 
     async def execute(self, state: WorkflowState) -> dict[str, Any]:
-        import httpx
+        import json
+
+        from app.services.connector_fetch import ConnectorFetchError
 
         url = self.node.data.get("url", "")
         method = self.node.data.get("method", "GET").upper()
         headers = self.node.data.get("headers", {})
         body_template = self.node.data.get("body", "{}")
-        timeout = self.node.data.get("timeout", 30)
+        timeout_raw = self.node.data.get("timeout", 30)
 
         if not url:
             raise ValueError("API 调用节点需要提供 URL")
@@ -1067,7 +1083,7 @@ class APICallNodeExecutor(NodeExecutor):
                 body_template = body_template.replace(f"{{{{{key}}}}}", str(value))
                 url = url.replace(f"{{{{{key}}}}}", str(value))
 
-        # SSRF 防护：验证 URL 不指向内网
+        # SSRF 防护：确定性拒绝非 http/https、非标准端口、私网/元数据/保留地址。
         url = self._validate_url(url)
 
         # 方法校验是确定性错误，放在 try 外：不落入下面的"瞬时故障"包裹而被重试
@@ -1075,28 +1091,44 @@ class APICallNodeExecutor(NodeExecutor):
             raise ValueError(f"不支持的方法: {method}")
 
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                if method == "GET":
-                    response = await client.get(url, headers=headers)
-                elif method == "POST":
-                    response = await client.post(url, headers=headers, content=body_template)
-                elif method == "PUT":
-                    response = await client.put(url, headers=headers, content=body_template)
-                else:  # DELETE（其余方法已在上方放行前拦下）
-                    response = await client.delete(url, headers=headers)
+            timeout = float(timeout_raw)
+        except (TypeError, ValueError):
+            timeout = 30.0
+        timeout = min(max(timeout, 1.0), self.API_CALL_MAX_TIMEOUT_SECONDS)
 
-                result = (
-                    response.json()
-                    if response.headers.get("content-type", "").startswith("application/json")
-                    else response.text
-                )
+        if not isinstance(headers, dict):
+            headers = {}
+        request_headers = {str(k): str(v) for k, v in headers.items()}
+        content = str(body_template).encode("utf-8") if method in ("POST", "PUT") else None
 
-                return {
-                    "node_outputs": {
-                        self.node.id: {"status_code": response.status_code, "response": result}
-                    },
-                    "context": {"api_result": result},
-                }
+        try:
+            result = await self._build_fetcher(timeout).fetch_bytes(
+                url,
+                method=method,
+                headers=request_headers,
+                content=content,
+                max_bytes=self.API_CALL_MAX_BYTES,
+            )
+            content_type = result.content_type or ""
+            if content_type.startswith("application/json"):
+                parsed: Any = json.loads(result.body.decode("utf-8"))
+            else:
+                parsed = result.body.decode("utf-8", errors="replace")
+
+            return {
+                "node_outputs": {
+                    self.node.id: {"status_code": result.status_code, "response": parsed}
+                },
+                "context": {"api_result": parsed},
+            }
+        except ConnectorFetchError as exc:
+            if exc.code in self._DETERMINISTIC_FETCH_CODES:
+                # 安全/配置类失败：重试结果不变，按确定性错误上抛。
+                raise ValueError(f"API 调用被拒绝: {exc.message}") from exc
+            # 网络/上游瞬时故障：包裹为 TransientNodeError 以保留重试（#277 R4）
+            raise TransientNodeError(f"API 调用失败: {exc.message}") from exc
+        except ValueError:
+            raise
         except Exception as e:
             # 网络/上游瞬时故障：包裹为 TransientNodeError 以保留重试（#277 R4）
             raise TransientNodeError(f"API 调用失败: {str(e)}")
