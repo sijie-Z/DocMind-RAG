@@ -2,10 +2,12 @@
 DocMind 文档问答与合同核验平台 - 认证端点
 """
 
+import asyncio
 import hashlib
 import json
 import logging
 import secrets
+import time as time_module
 from datetime import UTC
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -888,6 +890,19 @@ _GENERIC_FORGOT_RESPONSE = {
 }
 
 
+async def _pad_forgot_password_response(started_at: float) -> None:
+    """把 `forgot-password` 响应补足到固定下限，消除账号存在性时序侧信道。
+
+    存在账号与不存在账号执行路径不同（插入令牌/渲染邮件 vs 直接返回），
+    但都在返回前补足到同一最小耗时；邮箱发送走后台任务，不把 SMTP 延迟
+    计入响应时间。
+    """
+    floor = float(getattr(settings, "PASSWORD_RESET_MIN_RESPONSE_SECONDS", 0.05) or 0)
+    remaining = floor - (time_module.monotonic() - started_at)
+    if remaining > 0:
+        await asyncio.sleep(remaining)
+
+
 @router.post("/forgot-password", response_model=dict, summary="申请密码重置邮件")
 async def forgot_password(
     body: ForgotPasswordRequest,
@@ -895,6 +910,7 @@ async def forgot_password(
     db: AsyncSession = Depends(get_db),
 ):
     """恒定响应防枚举；SMTP 全局未配置时明确 503（绝不假装发送成功）。"""
+    started_at = time_module.monotonic()
     client_ip = _sso_client_ip(request)
     normalized_email = str(body.email).strip().lower()
     await identity_rate_limit.enforce(
@@ -910,6 +926,7 @@ async def forgot_password(
         window_seconds=3600,
     )
     if not await email_service.any_smtp_configured(db):
+        await _pad_forgot_password_response(started_at)
         raise ServiceUnavailableError(
             "邮件服务未配置，无法发送密码重置邮件",
             error_code="SMTP_NOT_CONFIGURED",
@@ -920,7 +937,8 @@ async def forgot_password(
         await db.execute(select(User).where(func.lower(User.email) == normalized_email))
     ).scalar_one_or_none()
     if user is None or not user.is_active:
-        # 与命中分支完全相同的响应（含状态码/文案/结构）。
+        # 与命中分支完全相同的响应（含状态码/文案/结构/最小耗时）。
+        await _pad_forgot_password_response(started_at)
         return _GENERIC_FORGOT_RESPONSE
 
     raw_token = await password_reset_service.create_token(db, user)
@@ -929,18 +947,26 @@ async def forgot_password(
     action_url = (
         f"{email_service.frontend_base_url()}/reset-password?token={quote(raw_token, safe='')}"
     )
-    await email_service.send_email(
-        db,
-        organization_id=user.organization_id,
-        recipient=user.email,
-        template="password_reset",
-        locale=locale,
-        context={
-            "user_name": user.full_name or user.username,
-            "action_url": action_url,
-            "expires_minutes": password_reset_service.ttl_minutes(),
-        },
-    )
+    # 只落库，不等待 SMTP：响应时间不得随投递耗时变化（防时序枚举）。
+    try:
+        outbox = await email_service.queue_email(
+            db,
+            organization_id=user.organization_id,
+            recipient=user.email,
+            template="password_reset",
+            locale=locale,
+            context={
+                "user_name": user.full_name or user.username,
+                "action_url": action_url,
+                "expires_minutes": password_reset_service.ttl_minutes(),
+            },
+            commit=True,
+        )
+        asyncio.create_task(email_service.deliver_outbox_row(outbox.id))
+    except Exception as exc:  # noqa: BLE001 — 邮件是旁路
+        logger.warning(
+            "password_reset_email_queue_failed user_id=%s type=%s", user.id, type(exc).__name__
+        )
     await audit_service.log_activity(
         user_id=user.id,
         action="password_reset_requested",
@@ -949,6 +975,7 @@ async def forgot_password(
         detail="已受理密码重置申请（未记录令牌）",
         request=request,
     )
+    await _pad_forgot_password_response(started_at)
     return _GENERIC_FORGOT_RESPONSE
 
 

@@ -656,6 +656,25 @@ async def send_email(
         return None
 
 
+async def deliver_outbox_row(outbox_id: int) -> None:
+    """后台投递单封 outbox 邮件（fire-and-forget；任何失败不外抛）。
+
+    用途：忘记密码等「响应时间不得泄漏账号是否存在」的端点——先落库并立即
+    返回，再由后台任务投递 SMTP，响应时间与账号存在性无关。
+    """
+    try:
+        from app.core.database import AsyncSessionLocal
+
+        async with AsyncSessionLocal() as db:
+            row = await db.get(NotificationOutbox, int(outbox_id))
+            if row is not None and row.status == "pending":
+                await _attempt_delivery(db, row)
+    except Exception as exc:  # noqa: BLE001 — 后台邮件是旁路
+        logger.warning(
+            "email_background_delivery_failed outbox_id=%s type=%s", outbox_id, type(exc).__name__
+        )
+
+
 async def process_due_outbox(
     db: AsyncSession, *, limit: int | None = None, organization_id: int | None = None
 ) -> int:

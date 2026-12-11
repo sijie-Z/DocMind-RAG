@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import logging
 import re
+import statistics
 import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -73,6 +75,9 @@ async def batch68_api(monkeypatch):
         sent.append({"recipient": recipient, "subject": subject, "text": text, "html": html})
 
     monkeypatch.setattr(email_service, "_smtp_send", _fake_smtp)
+    # forgot-password 改为后台投递；测试里用 AsyncMock 避免后台任务连真实 DB。
+    background_delivery = AsyncMock()
+    monkeypatch.setattr(email_service, "deliver_outbox_row", background_delivery)
     audit_mock = AsyncMock()
     monkeypatch.setattr(audit_service, "log_activity", audit_mock)
 
@@ -525,6 +530,130 @@ async def test_invitation_admin_only_and_email_failure_non_blocking(batch68_api)
             )
         ).scalar_one()
         assert outbox.status == "sent"
+
+
+@pytest.mark.asyncio
+async def test_logs_never_contain_secrets_recovery_codes_or_tokens(batch68_api, caplog):
+    """MFA secret/恢复码、重置 token、邀请 token、SMTP 密码都不得进入日志。
+
+    变异：任一服务在 logger 中输出这些值 → 本用例红（见变异脚本
+    log_mfa_secret / log_recovery_codes / log_reset_token）。
+    """
+    caplog.set_level(logging.INFO)
+
+    client, state, factory = batch68_api.client, batch68_api.state, batch68_api.factory
+
+    alice = await _user(factory, 10)
+    secret, recovery_codes = await _enable_mfa(client, state, alice)
+    # 登录（TOTP）与恢复码登录均覆盖日志路径。
+    response = await client.post(
+        "/api/v1/auth/login/json",
+        json={
+            "username": "alice",
+            "password": "Password123",
+            "totp_code": code_at(secret, time.time() + 30),
+        },
+    )
+    assert response.status_code == 200, response.text
+    response = await client.post(
+        "/api/v1/auth/login/json",
+        json={
+            "username": "alice",
+            "password": "Password123",
+            "recovery_code": recovery_codes[1],
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    response = await client.post(
+        "/api/v1/auth/forgot-password", json={"email": "alice@example.com"}
+    )
+    assert response.status_code == 200
+    reset_payload = await _latest_payload(factory, "password_reset")
+    reset_match = TOKEN_RE.search(reset_payload["text"])
+    assert reset_match is not None
+    reset_token = reset_match.group(1)
+    response = await client.post(
+        "/api/v1/auth/reset-password",
+        json={"token": reset_token, "new_password": "NewPassword123"},
+    )
+    assert response.status_code == 200, response.text
+
+    admin = await _user(factory, 11)
+    state.user = admin
+    response = await client.post(
+        "/api/v1/organizations/1/invitations",
+        json={"email": "newbie@example.com", "role": "member"},
+    )
+    assert response.status_code == 200, response.text
+    invite_payload = await _latest_payload(factory, "org_invitation")
+    invite_match = TOKEN_RE.search(invite_payload["text"])
+    assert invite_match is not None
+    invite_token = invite_match.group(1)
+
+    smtp_password = "smtp-super-secret-123"
+    response = await client.put(
+        "/api/v1/organizations/1/smtp",
+        json={
+            "host": "smtp.example.com",
+            "port": 587,
+            "username": "mailer",
+            "password": smtp_password,
+            "from_email": "noreply@example.com",
+            "from_name": "DocMind",
+            "use_tls": True,
+        },
+    )
+    assert response.status_code == 200, response.text
+    response = await client.post(
+        "/api/v1/organizations/1/smtp/test", json={"recipient": "admin1@example.com"}
+    )
+    assert response.status_code == 200, response.text
+
+    forbidden = [secret, *recovery_codes, reset_token, invite_token, smtp_password]
+    # 只检查应用自身日志（app.*）：SQLite 驱动在 DEBUG 下会打印 SQL 参数，
+    # 那是第三方驱动的调试输出，生产默认不开启（SQL_ECHO=false）。
+    app_log_text = "\n".join(
+        record.getMessage() for record in caplog.records if record.name.startswith("app.")
+    )
+    assert app_log_text, "应捕获到应用日志"
+    for value in forbidden:
+        assert value not in app_log_text, "敏感值出现在应用日志中"
+
+
+@pytest.mark.asyncio
+async def test_forgot_password_timing_bounded(batch68_api, monkeypatch):
+    """存在/不存在账号的响应时间差有界（固定下限 + 邮箱后台投递，不 flaky）。"""
+    client = batch68_api.client
+    monkeypatch.setattr(settings, "PASSWORD_RESET_EMAIL_PER_HOUR", 1000)
+    monkeypatch.setattr(settings, "PASSWORD_RESET_IP_PER_HOUR", 1000)
+    monkeypatch.setattr(settings, "PASSWORD_RESET_MIN_RESPONSE_SECONDS", 0.05)
+    identity_rate_limit.reset_caches()
+
+    async def _post(email: str) -> float:
+        started = time.perf_counter()
+        response = await client.post("/api/v1/auth/forgot-password", json={"email": email})
+        elapsed = time.perf_counter() - started
+        assert response.status_code == 200
+        return elapsed
+
+    # 预热：排除首次依赖/连接建立的开销。
+    await _post("alice@example.com")
+    await _post("nobody@example.com")
+
+    existing: list[float] = []
+    missing: list[float] = []
+    for _ in range(5):
+        existing.append(await _post("alice@example.com"))
+        missing.append(await _post("nobody@example.com"))
+
+    median_existing = statistics.median(existing)
+    median_missing = statistics.median(missing)
+    # 两条路径都被补足到同一 50ms 下限；差异应远小于网络/调度噪声阈值。
+    assert median_existing >= 0.02 and median_missing >= 0.02
+    assert abs(median_existing - median_missing) <= 0.15, (
+        f"exists={median_existing:.3f}s missing={median_missing:.3f}s"
+    )
 
 
 @pytest.mark.asyncio

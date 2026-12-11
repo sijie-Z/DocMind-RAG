@@ -44,6 +44,9 @@ class IdentitySettings(BaseSettings):
     PASSWORD_RESET_IP_PER_HOUR: int = 10
     # 重置提交（兑换 token）每 IP 每小时上限。
     PASSWORD_RESET_SUBMIT_PER_HOUR: int = 10
+    # `forgot-password` 响应最小耗时（秒）：存在/不存在账号都补足到该下限，
+    # 避免「是否注册」通过响应时间差异泄漏（防枚举的时序侧信道）。
+    PASSWORD_RESET_MIN_RESPONSE_SECONDS: float = 0.05
 
     # ── 组织邀请 ────────────────────────────────────────────────────────
     INVITATION_TTL_DAYS: int = 7
