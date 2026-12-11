@@ -32,6 +32,7 @@ import time
 from collections.abc import AsyncGenerator
 from typing import Any
 
+from app.agent import untrusted_content as untrusted
 from app.agent.config import AgentConfig
 from app.agent.events import AgentEvent
 from app.agent.exec_context import ExecutionContext
@@ -59,6 +60,8 @@ class ExecutorAgent:
         organization_id: int | None = None,
         user_id: int = 0,
         execution_mode: str = "dag",
+        *,
+        untrusted_tracker: untrusted.UntrustedInfluenceTracker | None = None,
     ):
         # A2 P0（fail-closed）：执行器直接调用工具，必须有组织上下文。
         if organization_id is None:
@@ -69,6 +72,11 @@ class ExecutorAgent:
         self._execution_mode = execution_mode  # "dag" or "serial"
         self._seen_fingerprints: set[int] = set()
         self._consecutive_low_gain: int = 0
+        # 批次七十（A17 残留旁路）：本执行器不走 PER Executor 的审批门，但
+        # 工具调用必须使用同一套不可信影响判定。Orchestrator 可注入已登记
+        # 上下文文档的 tracker；未注入时自建（工具输出会登记为来源），后续
+        # 受影响的写/执行/外发调用直接拒绝（本路径没有 HITL 通道）。
+        self.untrusted_tracker = untrusted_tracker or untrusted.UntrustedInfluenceTracker()
 
     async def run(
         self,
@@ -464,6 +472,30 @@ class ExecutorAgent:
                 error_message=arg_error,
             )
 
+        # 批次七十（A17 残留旁路）：与主 Executor 同源的不可信影响护栏。
+        # 本路径没有审批通道，受影响的 execute_python/execute_sql/MCP 写/
+        # workspace 写删改/web fetch/send/webhook 直接结构化拒绝，绝不派发。
+        influence = untrusted.evaluate_influence(self.untrusted_tracker, step.tool_hint, arguments)
+        if influence.required:
+            message = (
+                f"工具 {step.tool_hint} 的调用受不可信内容影响"
+                f"（signal={influence.signal or 'unknown'}）；"
+                "该执行路径没有审批通道，已拒绝执行（approval_denied）"
+            )
+            untrusted.record_untrusted_influence(
+                tool_name=step.tool_hint,
+                decision="deny",
+                decision_info=influence,
+            )
+            tr = ToolResult.fail(code="approval_denied", message=message)
+            return tr, ToolCallRecord(
+                tool_name=step.tool_hint,
+                args_summary=str({k: str(v)[:50] for k, v in arguments.items()})[:200],
+                success=False,
+                error_code="approval_denied",
+                error_message=message,
+            )
+
         start = time.perf_counter()
         result = await registry.execute_detailed(
             step.tool_hint,
@@ -472,6 +504,16 @@ class ExecutorAgent:
             user_id=self._user_id,
         )
         elapsed = (time.perf_counter() - start) * 1000
+        # 外部工具输出登记为不可信来源：后续高风险调用可做参数溯源。
+        if result.success:
+            source = untrusted.source_for_tool(step.tool_hint)
+            if source:
+                try:
+                    self.untrusted_tracker.register_untrusted(source, str(result))
+                except Exception:  # pragma: no cover - 登记失败不阻塞工具结果
+                    logger.warning(
+                        "ExecutorAgent: failed to register untrusted tool output", exc_info=True
+                    )
 
         record = ToolCallRecord(
             tool_name=step.tool_hint,
