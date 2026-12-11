@@ -159,6 +159,47 @@ def test_api_key_management_routes_remain_jwt_only(method, path):
     assert CREDENTIAL_SCOPE not in scopes
 
 
+#: SDK README / MCP 文档中承诺可用的 API-key 路由 → 必须显式声明的 scope。
+DOCUMENTED_API_KEY_ROUTES = (
+    ("GET", "/api/v1/agent/tools", "chat:read"),
+    ("POST", "/api/v1/agent/sessions", "chat:write"),
+    ("DELETE", "/api/v1/agent/sessions/{session_id}", "chat:write"),
+    ("GET", "/api/v1/agent/tasks", "chat:read"),
+    ("GET", "/api/v1/agent/tasks/{task_id}", "chat:read"),
+    ("GET", "/api/v1/agent/tasks/{task_id}/stream", "chat:read"),
+    ("GET", "/api/v1/agent/tasks/{task_id}/replay", "chat:read"),
+    ("POST", "/api/v1/agent/feedback", "chat:write"),
+    ("POST", "/api/v1/sessions/{session_id}/fork", "chat:write"),
+    ("GET", "/api/v1/sessions/{session_id}/lineage", "chat:read"),
+    ("POST", "/api/v1/agent/sessions/{session_id}/fork", "chat:write"),
+    ("GET", "/api/v1/agent/sessions/{session_id}/lineage", "chat:read"),
+    ("POST", "/api/v1/knowledge/search", "knowledge:read"),
+    ("GET", "/api/v1/mcp/servers", "chat:read"),
+    ("POST", "/api/v1/mcp/servers", "chat:write"),
+    ("PATCH", "/api/v1/mcp/servers/{server_id}", "chat:write"),
+    ("DELETE", "/api/v1/mcp/servers/{server_id}", "chat:write"),
+    ("POST", "/api/v1/mcp/servers/{server_id}/test", "chat:write"),
+    ("POST", "/api/v1/mcp/servers/{server_id}/reload", "chat:write"),
+    ("PUT", "/api/v1/mcp/servers/{server_id}/enablement", "chat:write"),
+    ("GET", "/api/v1/mcp/servers/{server_id}/audit", "chat:read"),
+    ("POST", "/api/v1/mcp/server", "knowledge:read"),
+    ("POST", "/api/v1/mcp/server/", "knowledge:read"),
+)
+
+
+@pytest.mark.parametrize("method,path,expected", DOCUMENTED_API_KEY_ROUTES)
+def test_documented_api_key_routes_declare_scopes(method, path, expected):
+    """SDK/MCP 文档化的 API-key 路由必须显式声明 scope，否则 default-deny 误杀。
+
+    变异：删掉任一 `Depends(require_scope(...))` → 对应参数化行红，且
+    真实 app 请求会退化为 403（见 tests/api/test_batch64_api_key_default_deny.py）。
+    """
+    route = _route_index().get((method, path))
+    assert route is not None, f"路由不存在: {method} {path}"
+    scopes, _ = route_api_key_policy(route)
+    assert expected in scopes, f"{method} {path} 缺少 {expected}: {scopes}"
+
+
 def test_unscoped_user_profile_route_has_no_policy():
     """``/users/me`` 未声明策略 → 由默认拒绝拦截 dm_ key。"""
     route = _route_index()[("GET", "/api/v1/users/me")]

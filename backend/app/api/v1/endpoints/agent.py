@@ -947,7 +947,7 @@ async def _fallback_resume_config(user_id: int) -> AgentConfig:
 async def list_agent_tasks(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_scope("chat:read")),
     db: AsyncSession = Depends(get_db),
 ):
     """最近任务列表（回放消费面的发现性入口）。
@@ -978,7 +978,7 @@ async def list_agent_tasks(
 @router.get("/tasks/{task_id}")
 async def get_agent_task(
     task_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_scope("chat:read")),
     db: AsyncSession = Depends(get_db),
 ):
     """任务状态视图（checkpoint/resume 的发现性入口；只读行、不解快照）。
@@ -1018,7 +1018,7 @@ async def get_agent_task(
 async def stream_agent_task(
     task_id: str,
     request: Request,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_scope("chat:read")),
     db: AsyncSession = Depends(get_db),
 ):
     """批次四十八：跟随/续读 queue 模式 run 的事件流（SSE）。
@@ -1059,7 +1059,7 @@ async def stream_agent_task(
 async def get_agent_task_replay(
     task_id: str,
     format_: Literal["json", "text"] = Query("json", alias="format"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_scope("chat:read")),
     db: AsyncSession = Depends(get_db),
 ):
     """执行回放读取（Redis 优先 → 本地 benchmark/replay/ 兜底；无数据如实 404）。
@@ -2203,7 +2203,7 @@ class AgentFeedbackRequest(BaseModel):
 @router.post("/feedback")
 async def agent_feedback(
     body: AgentFeedbackRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_scope("chat:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """Submit user feedback on an agent response.
@@ -2294,7 +2294,7 @@ async def agent_feedback(
 
 @router.get("/tools")
 async def list_tools(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_scope("chat:read")),
 ):
     """List all available agent tools with their metadata.
 
@@ -2440,7 +2440,7 @@ async def list_sessions(
 @router.post("/sessions")
 async def create_session(
     body: SessionCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_scope("chat:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """Create a new agent session."""
@@ -2550,7 +2550,7 @@ async def get_session(
 @router.delete("/sessions/{session_id}")
 async def delete_session(
     session_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_scope("chat:write")),
     db: AsyncSession = Depends(get_db),
 ):
     """Delete an agent session and its messages."""

@@ -380,3 +380,162 @@ async def test_chat_and_knowledge_api_key_flows_still_work(env):
     knowledge_key = await _make_key(env, ["knowledge:read"])
     response = await env.client.get("/api/v1/knowledge/", headers=_auth(knowledge_key))
     assert response.status_code == 200, response.text
+
+
+# ── 5. 文档化 API-key 路由（SDK / MCP）：显式 scope 放行，缺失仍 403 ────────
+
+
+@pytest.mark.asyncio
+async def test_agent_tools_accepts_chat_read_scope(env):
+    """SDK `client.tools.list()`：chat:read key 必须可用（不是默认拒绝）。"""
+    raw = await _make_key(env, ["chat:read"])
+    response = await env.client.get("/api/v1/agent/tools", headers=_auth(raw))
+    assert response.status_code == 200, response.text
+    assert response.json()["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_agent_session_create_accepts_chat_write_scope(env, monkeypatch):
+    """SDK quick start 第一步 `sessions.create()`：chat:write key 必须可用。"""
+    import app.core.database as db_module
+
+    monkeypatch.setattr(db_module, "AsyncSessionLocal", env.factory)
+    raw = await _make_key(env, ["chat:write"])
+    response = await env.client.post(
+        "/api/v1/agent/sessions",
+        json={"title": "sdk-demo"},
+        headers=_auth(raw),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_session_fork_accepts_chat_write_scope(env):
+    """SDK `sessions.fork()`：chat:write key 越过 scope 门禁（源会话不存在 → 404）。"""
+    raw = await _make_key(env, ["chat:write"])
+    response = await env.client.post(
+        "/api/v1/sessions/missing-session/fork",
+        json={},
+        headers=_auth(raw),
+    )
+    assert response.status_code == 404, response.text
+
+
+@pytest.mark.asyncio
+async def test_knowledge_search_accepts_knowledge_read_scope(env, monkeypatch):
+    """SDK `knowledge.search()`：knowledge:read key 越过门禁并完成 handler。"""
+    from app.api.v1.endpoints import knowledge as knowledge_endpoint
+
+    async def _fake_search(**kwargs):  # noqa: ANN003
+        return (
+            [
+                {
+                    "id": "chunk-1",
+                    "text": "hello",
+                    "score": 0.9,
+                    "source": {"filename": "doc.txt"},
+                }
+            ],
+            {},
+        )
+
+    async def _no_quota(*args, **kwargs):  # noqa: ANN002, ANN003
+        return None
+
+    monkeypatch.setattr(
+        knowledge_endpoint.knowledge_service, "search_knowledge_with_meta", _fake_search
+    )
+    monkeypatch.setattr(
+        knowledge_endpoint.organization_settings_service, "ensure_monthly_quota", _no_quota
+    )
+
+    raw = await _make_key(env, ["knowledge:read"])
+    response = await env.client.post(
+        "/api/v1/knowledge/search",
+        json={"query": "hello", "organization_id": ORG_ID, "top_k": 3},
+        headers=_auth(raw),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["results"][0]["id"] == "chunk-1"
+
+
+@pytest.mark.asyncio
+async def test_mcp_management_accepts_chat_read_scope(env):
+    """`/mcp/servers` 读面：chat:read key 必须可用。"""
+    raw = await _make_key(env, ["chat:read"])
+    response = await env.client.get("/api/v1/mcp/servers", headers=_auth(raw))
+    assert response.status_code == 200, response.text
+    assert response.json()["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_inbound_mcp_accepts_knowledge_read_scope(env, monkeypatch):
+    """入站 MCP（dm_ key-only）：knowledge:read key 放行并由 MCP 中间件认证。
+
+    路由层用 ``api_key_scope_declaration`` 只做策略声明；真实认证由
+    ``MCPAuthMiddleware`` 完成。这里把它接到 fake 下游 app 上，验证：
+    knowledge:read key → 200；chat:read key → 中间件 403 insufficient_scope。
+    """
+    from starlette.responses import JSONResponse
+
+    import app.mcp_server.server as inbound_server
+    from app.mcp_server.auth import MCPAuthMiddleware
+
+    monkeypatch.setattr(settings, "MCP_SERVER_ENABLED", True)
+
+    class _FakeInbound:
+        asgi_app = MCPAuthMiddleware(
+            JSONResponse({"ok": True}),
+            session_factory=env.factory,
+            is_running=lambda: True,
+        )
+
+    monkeypatch.setattr(inbound_server, "get_inbound_mcp_server", lambda: _FakeInbound())
+
+    good = await _make_key(env, ["knowledge:read"])
+    response = await env.client.post("/api/v1/mcp/server", json={}, headers=_auth(good))
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True}
+
+    weak = await _make_key(env, ["chat:read"])
+    denied = await env.client.post("/api/v1/mcp/server", json={}, headers=_auth(weak))
+    assert denied.status_code == 403, denied.text
+    assert denied.json()["error"] == "insufficient_scope"
+
+
+# scope 缺失的 key 在这些文档化路由上仍必须被拒绝（默认拒绝/逐项 scope）。
+DOCUMENTED_ROUTE_DENIALS = (
+    ("agent_tools", "get", "/api/v1/agent/tools", ["knowledge:read"], {}),
+    (
+        "agent_session_create",
+        "post",
+        "/api/v1/agent/sessions",
+        ["chat:read"],
+        {"json": {"title": "nope"}},
+    ),
+    (
+        "session_fork",
+        "post",
+        "/api/v1/sessions/missing-session/fork",
+        ["chat:read"],
+        {"json": {}},
+    ),
+    (
+        "knowledge_search",
+        "post",
+        "/api/v1/knowledge/search",
+        ["chat:write"],
+        {"json": {"query": "x", "organization_id": ORG_ID}},
+    ),
+    ("mcp_servers", "get", "/api/v1/mcp/servers", ["knowledge:read"], {}),
+    ("agent_tasks", "get", "/api/v1/agent/tasks", ["knowledge:read"], {}),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,method,path,scopes,kwargs", DOCUMENTED_ROUTE_DENIALS)
+async def test_documented_routes_still_deny_unscoped_keys(env, name, method, path, scopes, kwargs):
+    raw = await _make_key(env, scopes)
+    response = await getattr(env.client, method)(path, headers=_auth(raw), **kwargs)
+    _assert_scope_denied(response)

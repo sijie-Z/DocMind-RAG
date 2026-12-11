@@ -49,6 +49,26 @@ def is_api_key_token(token: str) -> bool:
     return not any(token.startswith(prefix) for prefix in _NON_API_KEY_DM_PREFIXES)
 
 
+def api_key_scope_declaration(scope: str):
+    """**仅声明**路由允许哪个 scope 的 API key，不做认证（无 DB 依赖）。
+
+    专供已有独立认证链路的原样 ASGI 端点（入站 MCP Server）：其
+    ``MCPAuthMiddleware`` 自己完成 key 认证、``knowledge:read`` scope 与绑定
+    组织校验，路由层只需要让全局 default-deny 知道「这不是未声明端点」。
+    否则路由依赖会再跑一遍 ``auth_service``（双 bcrypt、额外 DB 会话，并改变
+    错误信封）。
+
+    安全约束：使用本声明的前提是端点**必须**另有真实认证/授权实现；它绝不
+    等价于 ``require_scope``，不要用于普通 FastAPI 端点。
+    """
+
+    async def _declaration() -> None:
+        return None
+
+    setattr(_declaration, SCOPE_MARKER, (scope,))
+    return _declaration
+
+
 def iter_dependant_calls(dependant: Any) -> Iterator[Any]:
     """深度遍历 FastAPI ``Dependant`` 树，逐项产出依赖 callable。
 
@@ -128,6 +148,7 @@ __all__ = [
     "CREDENTIALS_MANAGE_SCOPE",
     "JWT_ONLY_MARKER",
     "SCOPE_MARKER",
+    "api_key_scope_declaration",
     "enforce_api_key_route_scope",
     "is_api_key_token",
     "iter_dependant_calls",
