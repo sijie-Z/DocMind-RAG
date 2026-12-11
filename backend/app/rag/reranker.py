@@ -29,6 +29,7 @@ from functools import lru_cache
 
 from app.core.config import settings
 from app.core.llm_failfast import LLMUnreachableError, create_chat_completion
+from app.core.llm_usage import record_response_usage
 
 logger = logging.getLogger(__name__)
 
@@ -352,6 +353,8 @@ async def _rerank_llm(
             ],
             temperature=0,
         )
+        # H-05：LLM 重排是检索期真实成本；usage 无论解析成败都先记账。
+        await record_response_usage(rsp, model=model_name)
         content = (rsp.choices[0].message.content or "").strip()
         ordered, used = [], set()
         for n, score in _parse_llm_rerank(content):

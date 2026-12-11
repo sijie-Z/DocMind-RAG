@@ -406,6 +406,41 @@ async def test_llm_summary_blocked_by_org_quota(client, db_factory):
 
 
 @pytest.mark.asyncio
+async def test_llm_summary_quota_gate_precedes_llm_resolution(client, db_factory, monkeypatch):
+    """M-08：配额 429 必须发生在解析 provider/构造 LLM 客户端之前。"""
+    await _seed_tree(db_factory)
+    async with db_factory() as db:
+        db.add(OrganizationSettings(organization_id=ORG_ID, monthly_token_quota=1))
+        db.add(
+            TokenUsageRecord(
+                user_id=USER_ID,
+                organization_id=ORG_ID,
+                model="m",
+                source="rag_chat",
+                input_tokens=5,
+                output_tokens=0,
+                created_at=datetime.now(UTC),
+            )
+        )
+        await db.commit()
+
+    from app.services import llm_settings_service
+
+    resolved: list[bool] = []
+
+    async def _resolver(*_args, **_kwargs):
+        resolved.append(True)
+        raise AssertionError("配额拒绝后不得解析/调用 LLM")
+
+    monkeypatch.setattr(llm_settings_service, "resolve_for_user", _resolver)
+
+    r = client.post("/api/v1/sessions/t-child/summary", json={"mode": "llm"})
+    assert r.status_code == 429, r.text
+    assert r.json()["error_code"] == "ORG_TOKEN_QUOTA_EXCEEDED"
+    assert resolved == [], "预算闸门必须先于任何 LLM 解析/调用"
+
+
+@pytest.mark.asyncio
 async def test_llm_summary_records_usage(client, db_factory, monkeypatch):
     """批次六十一：摘要 LLM 的真实 usage 进入 token_usage_records 口径。"""
     await _seed_tree(db_factory)
