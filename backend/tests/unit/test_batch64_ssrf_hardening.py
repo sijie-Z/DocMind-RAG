@@ -176,6 +176,48 @@ async def test_fetch_bytes_requires_https_when_requested():
 
 
 @pytest.mark.asyncio
+async def test_fetch_bytes_production_transport_connects_to_validated_ip(monkeypatch):
+    """传输层级回归：生产 pinned transport 的 connect_tcp 收到的必须是已校验 IP。
+
+    不使用 ``httpx.MockTransport``（它绕过 httpcore，无法证明连接目标被钉扎）。
+    这里 mock ``httpcore.AnyIOBackend.connect_tcp``，让真实 pinned 传输走到
+    连接层：解析器只被调用一次，connect_tcp 的 host 必须是解析出的公网 IP，
+    而不是原始 hostname（二次解析结果）。
+
+    变异：把 ``_PinnedAsyncHTTPTransport`` 换成普通 ``httpx.AsyncHTTPTransport``
+    → connect_tcp 收到 "example.com"（DNS 由 httpcore 自行解析）→ 本用例红。
+    """
+    import httpcore
+
+    resolutions: list[str] = []
+
+    async def resolver(host: str, port: int) -> list[str]:
+        resolutions.append(host)
+        return [PUBLIC_IP] if len(resolutions) == 1 else ["10.0.0.5"]
+
+    captured: dict[str, object] = {}
+
+    async def fake_connect(self, host, port, timeout=None, local_address=None, socket_options=None):  # noqa: ANN001
+        captured["host"] = host
+        captured["port"] = port
+        raise RuntimeError("stop before real socket")
+
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", fake_connect)
+    fetcher = ConnectorFetcher(
+        resolver=resolver,
+        timeout_seconds=2,
+        total_timeout_seconds=5,
+        max_bytes=1024,
+    )
+    with pytest.raises(Exception):  # noqa: B017 — 连接在 fake_connect 处被主动中断
+        await fetcher.fetch_bytes("https://example.com/")
+
+    assert captured["host"] == PUBLIC_IP, "connect_tcp 必须连接已校验 IP，而非 hostname"
+    assert captured["port"] == 443
+    assert resolutions == ["example.com"], "连接前不得二次 DNS 解析"
+
+
+@pytest.mark.asyncio
 async def test_fetch_bytes_public_url_works_with_method_and_body():
     seen: dict[str, object] = {}
 
