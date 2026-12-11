@@ -153,6 +153,39 @@ def test_gate_rejects_skipped_rerank_and_degradation():
     assert any("降级" in problem for problem in problems)
 
 
+def test_compare_rejects_fake_mode_without_local_coverage():
+    """纵深防御：runner 断言被绕过时，compare 也不能放行「声称跑了 rerank」的报告。"""
+    report = build_report(
+        _golden(),
+        [_run()],
+        index="eval_idx",
+        org_id=9901,
+        top_k=5,
+        retriever_label="unit",
+        retriever_mode="hybrid",
+        embedding_mode="fake",
+        provenance_mode="compat",
+        rerank_mode="fake",
+        rerank_impl=CI_RERANK_IMPL,
+    )
+    report["aggregates"].update(
+        {
+            "clause_hit@1": 0.8,
+            "clause_hit@3": 0.84,
+            "clause_hit@5": 0.84,
+            "near_miss@5": 0.16,
+            "mrr": 0.82,
+            "empty_accuracy": 1.0,
+            "counts": {"errors": 0},
+        }
+    )
+    report["meta"]["corpus_chunks"] = {"a.md": 1}
+    baseline = stamp_baseline(report)
+    tampered = {**report, "meta": {**report["meta"], "rerank_provider": "none"}}
+    with pytest.raises(CompareError, match="local"):
+        compare_report(tampered, baseline)
+
+
 def test_rerank_mode_is_part_of_gate_protocol():
     off_report = build_report(
         _golden(),

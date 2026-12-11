@@ -1070,6 +1070,16 @@ def compare_report(report: dict, baseline: dict) -> list[dict]:
     mismatches = _protocol_mismatches(report, baseline)
     if mismatches:
         raise CompareError("报告与基线协议不一致：" + "；".join(mismatches))
+    # rerank 门禁的纵深防御：即使 runner 内的覆盖断言被绕过，报告声称
+    # rerank_mode=fake 却没有 local provider（或标记降级）时，compare 仍然红。
+    meta = report.get("meta")
+    if isinstance(meta, dict) and meta.get("rerank_mode") == "fake":
+        if meta.get("rerank_provider") != "local" or meta.get("rerank_degraded"):
+            raise CompareError(
+                "rerank_mode=fake 但报告未证明 local 覆盖："
+                f"provider={meta.get('rerank_provider')!r} "
+                f"degraded={meta.get('rerank_degraded')!r}"
+            )
     rows: list[dict] = []
     for name, kind, section in CI_METRIC_SPECS:
         expected = baseline["metrics"][name]["value"]
