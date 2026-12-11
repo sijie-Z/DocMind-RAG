@@ -76,6 +76,7 @@
             :model="form"
             :rules="rules"
             size="large"
+            data-testid="login-form"
             @submit.prevent="handleSubmit"
             label-placement="top"
           >
@@ -84,6 +85,7 @@
                 v-model:value="form.username"
                 :placeholder="t('login.usernamePlaceholder')"
                 clearable
+                data-testid="login-username"
                 class="login-input !rounded-xl"
               >
                 <template #prefix>
@@ -112,6 +114,7 @@
                 :placeholder="t('login.passwordPlaceholder')"
                 show-password-on="click"
                 clearable
+                data-testid="login-password"
                 class="login-input !rounded-xl"
               >
                 <template #prefix>
@@ -128,6 +131,7 @@
                 :disabled="loading"
                 block
                 attr-type="submit"
+                data-testid="login-submit"
                 class="!rounded-xl !h-12 !font-semibold login-cta press focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-slate-900"
               >
                 {{ isRegister ? t('login.register') : t('login.login') }}
@@ -175,6 +179,7 @@
             {{ isRegister ? t('login.hasAccount') : t('login.noAccount') }}
             <button
               type="button"
+              data-testid="login-toggle-mode"
               class="ml-1 inline-flex min-h-11 items-center border-0 bg-transparent px-1 font-semibold text-slate-800 hover:underline dark:text-slate-200"
               @click.prevent="toggleMode"
             >

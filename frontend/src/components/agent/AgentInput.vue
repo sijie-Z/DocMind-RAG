@@ -85,6 +85,7 @@
         :placeholder="placeholder"
         :disabled="disabled"
         class="agent-textarea"
+        data-testid="agent-input"
         rows="1"
         ref="textareaEl"
       ></textarea>
@@ -103,6 +104,7 @@
         <button
           v-if="loading"
           class="stop-btn"
+          data-testid="agent-stop"
           :disabled="stopping"
           @click="$emit('stop')"
         >
@@ -112,6 +114,7 @@
       <button
         v-else-if="!loading"
         class="send-btn"
+        data-testid="agent-send"
         :disabled="!inputText.trim() || disabled"
         @click="handleSend"
       >
@@ -120,6 +123,7 @@
       <button
         v-else
         class="stop-btn"
+        data-testid="agent-stop"
         :disabled="stopping"
         @click="$emit('stop')"
       >

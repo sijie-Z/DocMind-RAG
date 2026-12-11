@@ -1,5 +1,5 @@
 <template>
-  <div class="admin-dashboard p-4 md:p-6 space-y-5">
+  <div class="admin-dashboard p-4 md:p-6 space-y-5" data-testid="dashboard-page">
     <div class="mb-1">
       <h1 class="text-2xl font-semibold tracking-tight text-slate-900 dark:text-white md:text-[28px]">
         {{ t('dashboard.adminTitle') }}

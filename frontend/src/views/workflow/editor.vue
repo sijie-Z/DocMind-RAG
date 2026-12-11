@@ -1,5 +1,5 @@
 <template>
-  <div class="h-full flex flex-col">
+  <div class="h-full flex flex-col" data-testid="workflow-editor-page">
     <!-- T9 定位三件套：面包屑（DocMind / Agent 工作流 / 工作流编辑器）+ 返回出口（→ Agent 工作流） -->
     <div class="flex items-center border-b border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-1.5">
       <PageBreadcrumb :show-back="true" />
@@ -192,19 +192,19 @@
       <div class="p-3 border-t border-gray-200 dark:border-gray-700">
         <div class="text-xs text-gray-500 mb-2">快速模板</div>
         <div class="space-y-2">
-          <n-button size="small" block quaternary @click="loadTemplate('rag')">
+          <n-button size="small" block quaternary data-testid="workflow-template-rag" @click="loadTemplate('rag')">
             <template #icon><n-icon><SearchOutline /></n-icon></template>
             RAG 问答流程
           </n-button>
-          <n-button size="small" block quaternary @click="loadTemplate('chat')">
+          <n-button size="small" block quaternary data-testid="workflow-template-chat" @click="loadTemplate('chat')">
             <template #icon><n-icon><ChatbubbleEllipsesOutline /></n-icon></template>
             多轮对话流程
           </n-button>
-          <n-button size="small" block quaternary @click="loadTemplate('agent')">
+          <n-button size="small" block quaternary data-testid="workflow-template-agent" @click="loadTemplate('agent')">
             <template #icon><n-icon><HardwareChipOutline /></n-icon></template>
             Agent 记忆流程
           </n-button>
-          <n-button size="small" block quaternary @click="loadTemplate('report')">
+          <n-button size="small" block quaternary data-testid="workflow-template-report" @click="loadTemplate('report')">
             <template #icon><n-icon><FlashOutline /></n-icon></template>
             报告生成流程
           </n-button>
@@ -221,7 +221,7 @@
         class="min-h-14 bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 px-4 py-2"
       >
         <div class="flex flex-wrap items-center gap-3 min-w-0">
-          <n-input v-model:value="workflowStore.workflowName" placeholder="工作流名称" style="width: 200px" />
+          <n-input v-model:value="workflowStore.workflowName" placeholder="工作流名称" style="width: 200px" data-testid="workflow-name" />
           <!-- 引擎选择器暂未接入：后端无 engine_type 字段（B11），禁用并明示，
                不再做出「可保存」的暗示 -->
           <n-tooltip trigger="hover">
@@ -264,7 +264,7 @@
             </template>
             {{ saveStatusHint }}
           </n-tooltip>
-          <n-button type="primary" @click="saveWorkflow" :loading="saving">
+          <n-button type="primary" data-testid="workflow-save" @click="saveWorkflow" :loading="saving">
             <template #icon><n-icon><SaveOutline /></n-icon></template>
             保存
           </n-button>
@@ -323,15 +323,15 @@
             <template #icon><n-icon><RocketOutline /></n-icon></template>
             {{ t('workflow.editor.publishCurrent') }}
           </n-button>
-          <n-button quaternary @click="handleCreateNew">
+          <n-button quaternary data-testid="workflow-new" @click="handleCreateNew">
             <template #icon><n-icon><AddOutline /></n-icon></template>
             新建
           </n-button>
-          <n-button quaternary @click="openLoadModal">
+          <n-button quaternary data-testid="workflow-load" @click="openLoadModal">
             <template #icon><n-icon><FolderOpenOutline /></n-icon></template>
             加载
           </n-button>
-          <n-button type="info" @click="openDebugPanel" :disabled="workflowStore.nodes.length === 0">
+          <n-button type="info" data-testid="workflow-debug-run" @click="openDebugPanel" :disabled="workflowStore.nodes.length === 0">
             <template #icon><n-icon><PlayOutline /></n-icon></template>
             调试运行
           </n-button>
@@ -532,6 +532,7 @@
                 placeholder="定义AI的角色和行为..."
                 :autosize="{ minRows: 4, maxRows: 10 }"
                 class="mt-1"
+                data-testid="workflow-node-system-prompt"
               />
             </div>
             <div class="grid grid-cols-2 gap-3">

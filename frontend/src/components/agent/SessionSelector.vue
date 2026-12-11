@@ -3,6 +3,7 @@
     <select
       :value="modelValue"
       :aria-label="t('agent.sessionSelectorLabel')"
+      data-testid="agent-session-select"
       @change="$emit('update:modelValue', ($event.target as HTMLSelectElement).value)"
       class="session-select"
     >

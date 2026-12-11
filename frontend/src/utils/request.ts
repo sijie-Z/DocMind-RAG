@@ -5,6 +5,7 @@ import { useUserStore } from '@/stores/user'
 import { useAppStore } from '@/stores/app'
 import { createDiscreteApi } from 'naive-ui'
 import { getToken, getRefreshToken, setToken, setRefreshToken } from '@/utils/auth'
+import { quotaMessageKey } from '@/utils/quotaI18n'
 import i18n from '@/locales'
 
 const t = (key: string, params: Record<string, string | number> = {}): string =>
@@ -184,6 +185,21 @@ request.interceptors.request.use(
     }
     const requestId = readHeaderValue(headers, REQUEST_ID_HEADER) || generateRequestId()
     setHeaderValue(headers, REQUEST_ID_HEADER, requestId)
+    // The instance default is application/json. For FormData the browser must
+    // own the Content-Type so it can append the multipart boundary; forcing
+    // JSON here made workspace/document multipart uploads arrive without a
+    // `file` part (backend -> 422 "Field required").
+    if (typeof FormData !== 'undefined' && config.data instanceof FormData) {
+      const headersWithDelete = headers as AxiosRequestHeaders & {
+        delete?: (name: string) => void
+      }
+      if (typeof headersWithDelete.delete === 'function') {
+        headersWithDelete.delete('Content-Type')
+      } else {
+        delete (headers as Record<string, unknown>)['Content-Type']
+        delete (headers as Record<string, unknown>)['content-type']
+      }
+    }
     return config
   },
   (error) => {
@@ -408,16 +424,11 @@ request.interceptors.response.use(
           ) {
             const rawDetail = data?.detail
             const detail = rawDetail && typeof rawDetail === 'object' ? rawDetail : {}
-            errorMsg = t(
-              quotaCode === 'ORG_COST_QUOTA_EXCEEDED'
-                ? 'errors.orgCostQuotaExceeded'
-                : 'errors.orgTokenQuotaExceeded',
-              {
-                used: Number(detail.used ?? 0),
-                quota: Number(detail.quota ?? 0),
-                resetAt: formatQuotaResetAt(detail.reset_at),
-              },
-            )
+            errorMsg = t(quotaMessageKey(quotaCode, rawDetail), {
+              used: Number(detail.used ?? 0),
+              quota: Number(detail.quota ?? 0),
+              resetAt: formatQuotaResetAt(detail.reset_at),
+            })
           } else {
             errorMsg = t('errors.rateLimited')
           }

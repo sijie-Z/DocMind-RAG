@@ -13,6 +13,7 @@
       <n-button
         block
         round
+        data-testid="chat-new"
         class="flex-1 mr-2 bg-slate-600 hover:bg-slate-700 text-white border-none shadow-lg shadow-slate-500/20 transition-all duration-300"
         @click="$emit('newConversation')"
       >
@@ -108,6 +109,8 @@
       <div
         v-for="conv in conversations"
         :key="conv.id"
+        data-testid="chat-conversation-row"
+        :data-conv-id="conv.id"
         class="group relative flex items-center p-3 rounded-xl cursor-pointer transition-all duration-300 border border-transparent"
         :class="[
           currentConversationId === conv.id

@@ -1,5 +1,5 @@
 <template>
-  <div class="min-h-screen bg-gray-50 dark:bg-gray-900 p-6">
+  <div class="min-h-screen bg-gray-50 dark:bg-gray-900 p-6" data-testid="workflow-page">
     <div class="max-w-6xl mx-auto">
       <!-- 头部 -->
       <div class="flex items-center justify-between mb-6">
@@ -12,7 +12,7 @@
             <template #icon><n-icon><ServerOutline /></n-icon></template>
             记忆管理
           </n-button>
-          <n-button type="primary" @click="createNewWorkflow">
+          <n-button type="primary" data-testid="workflow-new" @click="createNewWorkflow">
             <template #icon><n-icon><AddOutline /></n-icon></template>
             新建工作流
           </n-button>
@@ -26,6 +26,7 @@
           placeholder="搜索工作流..."
           clearable
           style="max-width: 300px"
+          data-testid="workflow-search"
         >
           <template #prefix>
             <n-icon><SearchOutline /></n-icon>
@@ -40,7 +41,7 @@
         </template>
 
         <!-- Skeleton loading state -->
-        <div v-if="loading" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div v-if="loading" data-testid="workflow-loading" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           <div v-for="n in 6" :key="n" class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 overflow-hidden">
             <n-skeleton height="96px" class="bg-gradient-to-br from-gray-100 to-gray-200 dark:from-gray-700 dark:to-gray-800" />
             <div class="p-4 space-y-3">
@@ -59,7 +60,7 @@
         </div>
 
         <!-- Error state -->
-        <div v-if="!loading && loadError" class="py-16 text-center">
+        <div v-if="!loading && loadError" class="py-16 text-center" data-testid="workflow-load-error">
           <n-result status="error" :title="t('workflow.loadFailed')" :description="loadErrorMsg">
             <template #footer>
               <n-button type="primary" @click="loadWorkflows">{{ t('common.retry') }}</n-button>
@@ -68,7 +69,7 @@
         </div>
 
         <!-- Empty state：搜索无命中（≠ 空库，不劝创建） -->
-        <div v-else-if="!loadError && !loading && filteredWorkflows.length === 0 && hasActiveSearch" class="py-16 text-center">
+        <div v-else-if="!loadError && !loading && filteredWorkflows.length === 0 && hasActiveSearch" class="py-16 text-center" data-testid="workflow-search-empty">
           <n-empty :description="t('workflow.searchEmpty')">
             <template #extra>
               <div class="space-y-3">
@@ -80,7 +81,7 @@
         </div>
 
         <!-- Empty state：空库 → 创建引导 -->
-        <div v-else-if="!loadError && filteredWorkflows.length === 0 && !loading" class="py-16 text-center">
+        <div v-else-if="!loadError && filteredWorkflows.length === 0 && !loading" class="py-16 text-center" data-testid="workflow-empty">
           <n-empty :description="t('workflow.empty')">
             <template #extra>
               <n-button type="primary" @click="createNewWorkflow">{{ t('workflow.createFirst') }}</n-button>
@@ -92,6 +93,8 @@
           <div
             v-for="item in filteredWorkflows"
             :key="item.id"
+            data-testid="workflow-card"
+            :data-workflow-id="item.id"
             class="group bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 hover:border-blue-300 dark:hover:border-blue-500 hover:shadow-lg transition-all overflow-hidden"
           >
               <!-- 节点预览：列表响应不含 flow_data（workflow.py:57-72，B7），
@@ -149,11 +152,11 @@
 
               <!-- 操作按钮 -->
               <div class="flex gap-2 mt-3">
-                <n-button size="small" type="primary" class="flex-1" @click="openEditor(item.id)">
+                <n-button size="small" type="primary" class="flex-1" data-testid="workflow-edit" :data-workflow-id="item.id" @click="openEditor(item.id)">
                   <template #icon><n-icon><CreateOutline /></n-icon></template>
                   编辑
                 </n-button>
-                <n-button size="small" :aria-label="t('workflow.history.button')" :title="t('workflow.history.button')" @click="openHistory(item.id)">
+                <n-button size="small" :aria-label="t('workflow.history.button')" :title="t('workflow.history.button')" data-testid="workflow-history" :data-workflow-id="item.id" @click="openHistory(item.id)">
                   <template #icon><n-icon><TimeOutline /></n-icon></template>
                 </n-button>
                 <n-button size="small" @click="duplicateWorkflow(item)">
@@ -168,12 +171,14 @@
 
     <n-drawer v-model:show="showHistory" :width="560" placement="right">
       <n-drawer-content :title="t('workflow.history.title')" closable>
+        <div data-testid="workflow-history-drawer">
         <n-spin :show="historyLoading">
           <n-data-table
             v-if="historyRows.length"
             :columns="historyColumns"
             :data="historyRows"
             :row-key="(row: ExecutionSummary) => row.id"
+            :row-props="(row: ExecutionSummary) => ({ 'data-testid': 'workflow-execution-row', 'data-execution-id': row.id, 'data-version': String(row.version_number ?? '') }) as any"
             size="small"
           />
           <n-empty
@@ -186,11 +191,13 @@
         </p>
         <n-descriptions v-if="selectedExecution" bordered :column="1" class="mt-4">
           <n-descriptions-item :label="t('workflow.history.version')">
-            {{
-              selectedExecution.version_number != null
-                ? `v${selectedExecution.version_number}`
-                : t('workflow.history.unknownVersion')
-            }}
+            <span data-testid="workflow-execution-detail-version" :data-version="String(selectedExecution.version_number ?? '')">
+              {{
+                selectedExecution.version_number != null
+                  ? `v${selectedExecution.version_number}`
+                  : t('workflow.history.unknownVersion')
+              }}
+            </span>
           </n-descriptions-item>
           <n-descriptions-item :label="t('workflow.history.detailTitle')">
             <n-timeline>
@@ -208,6 +215,7 @@
             </n-timeline>
           </n-descriptions-item>
         </n-descriptions>
+        </div>
       </n-drawer-content>
     </n-drawer>
   </div>
@@ -288,8 +296,11 @@ const historyColumns = [
   { title: () => t('workflow.history.startedAt'), key: 'started_at',
     render: (row: ExecutionSummary) => row.started_at ? formatDateTime(row.started_at, locale.value) : '-' },
   { title: () => t('workflow.history.version'), key: 'version_number',
-    render: (row: ExecutionSummary) => row.version_number != null
-      ? `v${row.version_number}` : t('workflow.history.unknownVersion') },
+    render: (row: ExecutionSummary) => h('span', {
+      'data-testid': 'workflow-execution-version',
+      'data-version': String(row.version_number ?? ''),
+    }, row.version_number != null
+      ? `v${row.version_number}` : t('workflow.history.unknownVersion')) },
   { title: () => t('workflow.history.nodeStatus'), key: 'status',
     render: (row: ExecutionSummary) => t(`workflow.history.status.${row.status}`) },
   { title: () => t('workflow.history.duration'), key: 'duration',

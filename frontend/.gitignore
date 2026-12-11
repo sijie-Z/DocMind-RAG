@@ -14,7 +14,10 @@ dist-ssr
 
 # Playwright
 test-results/
+test-results-real/
 playwright-report/
+playwright-report-real/
+e2e-real/.state/
 
 # Editor directories and files
 .vscode/*

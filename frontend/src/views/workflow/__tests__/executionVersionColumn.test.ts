@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
-import { defineComponent, h } from 'vue'
+import { defineComponent, h, type VNodeChild } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import naive, { NMessageProvider, NDialogProvider } from 'naive-ui'
@@ -68,7 +68,18 @@ async function mountList() {
 interface HistoryColumn {
   key: string
   title: () => string
-  render: (row: { version_number?: number | null }) => string
+  render: (row: { version_number?: number | null }) => VNodeChild
+}
+
+function renderVersionCell(column: HistoryColumn, row: { version_number?: number | null }) {
+  const cell = mount(
+    defineComponent({
+      render: () => column.render(row),
+    }),
+  )
+  const el = cell.find('[data-testid="workflow-execution-version"]')
+  expect(el.exists(), '版本列渲染必须保留 data-testid="workflow-execution-version"').toBe(true)
+  return el
 }
 
 describe('workflow 执行历史 · 版本列（批次五十一）', () => {
@@ -87,8 +98,18 @@ describe('workflow 执行历史 · 版本列（批次五十一）', () => {
     const column = vm.historyColumns.find(item => item.key === 'version_number')
     expect(column, '执行历史必须提供版本列').toBeDefined()
     expect(column!.title()).toBe('workflow.history.version')
-    expect(column!.render({ version_number: 4 })).toBe('v4')
-    expect(column!.render({ version_number: null })).toBe('workflow.history.unknownVersion')
-    expect(column!.render({})).toBe('workflow.history.unknownVersion')
+
+    // render 返回 VNode（不是字符串）：挂载后按可见文本与 data-version 断言。
+    const current = renderVersionCell(column!, { version_number: 4 })
+    expect(current.text()).toBe('v4')
+    expect(current.attributes('data-version')).toBe('4')
+
+    const legacy = renderVersionCell(column!, { version_number: null })
+    expect(legacy.text()).toBe('workflow.history.unknownVersion')
+    expect(legacy.attributes('data-version')).toBe('')
+
+    const missing = renderVersionCell(column!, {})
+    expect(missing.text()).toBe('workflow.history.unknownVersion')
+    expect(missing.attributes('data-version')).toBe('')
   })
 })
