@@ -321,7 +321,7 @@ async def login(
         logger.info("Preparing final successful login response.")
         return {"success": True, "message": "登录成功", "data": data}
 
-    except (AuthenticationError, RateLimitError):
+    except (AuthenticationError, RateLimitError, ServiceUnavailableError):
         raise
     except Exception as e:
         logger.exception("登录过程异常")
@@ -359,7 +359,7 @@ async def login_json(
             logger.warning(f"Failed to commit login session (non-critical): {db_err}")
             await db.rollback()
         return {"success": True, "message": "登录成功", "data": data}
-    except (AuthenticationError, RateLimitError):
+    except (AuthenticationError, RateLimitError, ServiceUnavailableError):
         raise
     except Exception as e:
         logger.exception("login_json 异常")
