@@ -25,6 +25,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
+from app.core.llm_usage import LLMUsageAttribution, llm_usage_attribution, record_response_usage
 from app.core.time_utils import utcnow
 from app.models.document import Document, DocumentChunk, DocumentStatus
 from app.rag.source_provenance import LEGACY_UNVERIFIED, PARSER_ORIGINAL
@@ -56,6 +57,176 @@ _PPTX_MAX_ERROR_CHARS = 300
 
 # 按解码顺序（shape tree）拼接同一页内的多个文本块；页与页之间空行分隔。
 _PPTX_SLIDE_HEADER = "【幻灯片 {number}】"
+
+# ── 解析资源上限（安全审计 H-04）──────────────────────────────────────────
+# 所有 OOXML（docx/xlsx/pptx）在交给 python-docx/openpyxl/python-pptx 之前，
+# 先按 zip 中央目录做一次 fail-closed 预检：条目数、单项/总解压大小、压缩比。
+# 中央目录可以伪造，因此真正的成员读取统一走 _read_zip_member_bounded 的
+# 分块读取 + 实际字节上限（纵深防御），绝不裸 zf.read(untrusted)。
+_OOXML_MAX_ENTRIES = 2048
+_OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+_OOXML_MAX_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+_OOXML_MAX_COMPRESSION_RATIO = 200
+_OOXML_RATIO_MIN_BYTES = 1024 * 1024
+_OOXML_MAX_DOCUMENT_XML_BYTES = 32 * 1024 * 1024
+_OOXML_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_OOXML_IMAGE_PREFIXES = ("word/media/", "ppt/media/", "xl/media/")
+_OOXML_READ_CHUNK_BYTES = 1024 * 1024
+
+# 单文档总提取字符 / 结构化条目上限：防止“压缩包不大、解压后文本巨大”的
+# 内存与下游分块/嵌入放大（PDF 页数、PPTX slide 数、XLSX 行数、各种格式的
+# 总字符数）。测试通过 monkeypatch 这些模块常量来构造边界，无需真实大文件。
+_MAX_EXTRACTED_CHARS = 2_000_000
+_PDF_MAX_PAGES = 500
+_PDF_MAX_PAGE_DIMENSION_POINTS = 14400.0  # 200 英寸（PDF 规范的页面上限）
+_PPTX_MAX_SLIDES = 1000
+_XLSX_MAX_ROWS = 100_000
+
+
+class DocumentResourceLimitError(ValueError):
+    """文档超出服务端解析资源上限（zip bomb / 页数 / 行数 / 字符数）。
+
+    继承 ``ValueError``：属于客户端可修正的输入问题，不是服务端故障。
+    调用方（``/chat/parse-upload``）必须映射为明确 4xx，不得落 500。
+    """
+
+    error_code = "DOCUMENT_RESOURCE_LIMIT"
+
+    def __init__(self, message: str, *, limit_type: str, limit: int | float | None = None):
+        super().__init__(message)
+        self.limit_type = limit_type
+        self.limit = limit
+
+
+def _limit_error(
+    message: str, *, limit_type: str, limit: int | float
+) -> DocumentResourceLimitError:
+    return DocumentResourceLimitError(message, limit_type=limit_type, limit=limit)
+
+
+def _enforce_extracted_chars(text: str, *, parser: str) -> str:
+    """单文档总提取字符硬上限；返回原文本（调用方直接链式使用）。"""
+    if len(text) > _MAX_EXTRACTED_CHARS:
+        raise _limit_error(
+            f"{parser} 提取文本超过上限（{_MAX_EXTRACTED_CHARS} 字符）",
+            limit_type="max_extracted_chars",
+            limit=_MAX_EXTRACTED_CHARS,
+        )
+    return text
+
+
+def _preflight_ooxml_zip(file_path: str) -> None:
+    """OOXML zip 包资源预检（必须在任何解压/库解析之前调用）。
+
+    拒绝：条目过多、单项/总解压体积超限、压缩比异常（zip bomb）、加密条目、
+    超大的内嵌图片。读取中央目录本身不接触成员内容，不会触发解压膨胀。
+    """
+    try:
+        with zipfile.ZipFile(file_path) as zf:
+            infos = zf.infolist()
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"不是有效的 OOXML 压缩包: {exc}") from exc
+    except OSError as exc:
+        raise ValueError(f"无法读取 OOXML 压缩包: {exc}") from exc
+
+    if len(infos) > _OOXML_MAX_ENTRIES:
+        raise _limit_error(
+            f"OOXML 条目数超过上限（{len(infos)} > {_OOXML_MAX_ENTRIES}）",
+            limit_type="ooxml_max_entries",
+            limit=_OOXML_MAX_ENTRIES,
+        )
+
+    total_uncompressed = 0
+    total_compressed = 0
+    for info in infos:
+        if info.flag_bits & 0x1:
+            raise _limit_error(
+                f"OOXML 包含加密条目，拒绝解析: {info.filename[:200]}",
+                limit_type="ooxml_encrypted_entry",
+                limit=1,
+            )
+        size = max(0, int(info.file_size or 0))
+        compressed = max(0, int(info.compress_size or 0))
+        if size > _OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES:
+            raise _limit_error(
+                f"OOXML 单条目解压后超过上限（{size} > "
+                f"{_OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES} 字节）",
+                limit_type="ooxml_max_entry_bytes",
+                limit=_OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES,
+            )
+        if size > _OOXML_MAX_IMAGE_BYTES and info.filename.lower().startswith(
+            _OOXML_IMAGE_PREFIXES
+        ):
+            raise _limit_error(
+                f"OOXML 内嵌图片超过上限（{size} > {_OOXML_MAX_IMAGE_BYTES} 字节）",
+                limit_type="ooxml_max_image_bytes",
+                limit=_OOXML_MAX_IMAGE_BYTES,
+            )
+        total_uncompressed += size
+        total_compressed += compressed
+        if total_uncompressed > _OOXML_MAX_TOTAL_UNCOMPRESSED_BYTES:
+            raise _limit_error(
+                f"OOXML 总解压大小超过上限（>{_OOXML_MAX_TOTAL_UNCOMPRESSED_BYTES} 字节）",
+                limit_type="ooxml_max_total_bytes",
+                limit=_OOXML_MAX_TOTAL_UNCOMPRESSED_BYTES,
+            )
+        # 小条目（如纯 XML 声明）的比率没有统计意义，只在有效体积上判断。
+        if (
+            size >= _OOXML_RATIO_MIN_BYTES
+            and compressed > 0
+            and size / compressed > _OOXML_MAX_COMPRESSION_RATIO
+        ):
+            raise _limit_error(
+                f"OOXML 压缩比异常（{size}/{compressed}），疑似 zip bomb",
+                limit_type="ooxml_max_compression_ratio",
+                limit=_OOXML_MAX_COMPRESSION_RATIO,
+            )
+
+    if (
+        total_uncompressed >= _OOXML_RATIO_MIN_BYTES
+        and total_compressed > 0
+        and total_uncompressed / total_compressed > _OOXML_MAX_COMPRESSION_RATIO
+    ):
+        raise _limit_error(
+            "OOXML 总体压缩比异常，疑似 zip bomb",
+            limit_type="ooxml_max_compression_ratio",
+            limit=_OOXML_MAX_COMPRESSION_RATIO,
+        )
+
+
+def _read_zip_member_bounded(zf: zipfile.ZipFile, name: str, *, max_bytes: int) -> bytes:
+    """读取 zip 成员的实际字节上限（分块，绝不一次性 read() 未知大小成员）。
+
+    中央目录声明的 ``file_size`` 只用于提前拒绝；实际读取同样有硬上限，
+    防止伪造中央目录让解压流量突破预检。
+    """
+    try:
+        info = zf.getinfo(name)
+    except KeyError as exc:
+        raise ValueError(f"OOXML 缺少必需条目: {name}") from exc
+    if int(info.file_size or 0) > max_bytes:
+        raise _limit_error(
+            f"OOXML 条目解压后超过上限（{name}）",
+            limit_type="ooxml_member_bytes",
+            limit=max_bytes,
+        )
+    chunks: list[bytes] = []
+    remaining = max_bytes + 1
+    with zf.open(name) as member:
+        while remaining > 0:
+            chunk = member.read(min(_OOXML_READ_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) > max_bytes:
+        raise _limit_error(
+            f"OOXML 条目实际解压大小超过上限（{name}）",
+            limit_type="ooxml_member_bytes",
+            limit=max_bytes,
+        )
+    return data
 
 
 def normalize_parse_profile(value: Any) -> ParseProfile:
@@ -152,6 +323,8 @@ class DocumentParser:
         file_path: str,
         organization_id: str,
         parse_profile: str | None = None,
+        *,
+        user_id: int | None = None,
     ) -> dict[str, Any]:
         """
         解析文档
@@ -160,6 +333,8 @@ class DocumentParser:
             file_path: 文件路径 (可以是本地路径，也可以是 MinIO 对象名称或 URL)
             organization_id: 组织ID
             parse_profile: 可选档位（auto/ocr/table_accurate），默认 auto=旧行为
+            user_id: 可选上传者；仅用于把文档背景摘要的 LLM usage 归因到
+                ``source=document_summary``（不传时行为与旧版逐字一致）
 
         Returns:
             解析结果，包含内容 and 元数据
@@ -220,10 +395,11 @@ class DocumentParser:
             # 调用对应的解析方法；只有 PDF 有档位差异（其它格式本来就是
             # 固定策略，OCR 位图永远走 OCR），避免给所有 handler 加无用形参。
             parse_method = self.supported_extensions[extension]
-            if extension == ".pdf" and profile != "auto":
-                result = await self._parse_pdf(current_file_path, profile)
-            else:
-                result = await parse_method(current_file_path)
+            with self._parse_usage_context(organization_id, user_id):
+                if extension == ".pdf" and profile != "auto":
+                    result = await self._parse_pdf(current_file_path, profile)
+                else:
+                    result = await parse_method(current_file_path)
 
             # 添加通用元数据
             result["file_name"] = path.name
@@ -243,6 +419,29 @@ class DocumentParser:
             if temp_file_path and os.path.exists(temp_file_path):
                 with contextlib.suppress(OSError):
                     os.remove(temp_file_path)
+
+    @staticmethod
+    def _parse_usage_context(organization_id: Any, user_id: int | None):
+        """解析期 LLM（文档背景摘要）用量归因上下文。
+
+        无真实用户（内部脚本/单测直调 parser）时不设置归因、不写账——绝不把
+        成本记到 0 号用户或伪造上传者。
+        """
+        if user_id is None:
+            return contextlib.nullcontext()
+        try:
+            org_id = int(organization_id)
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return contextlib.nullcontext()
+        return llm_usage_attribution(
+            LLMUsageAttribution(
+                organization_id=org_id,
+                user_id=uid,
+                source="document_summary",
+                feature="document_summary",
+            )
+        )
 
     @staticmethod
     def _stamp_parse_profile(result: dict[str, Any], profile: ParseProfile) -> None:
@@ -265,11 +464,14 @@ class DocumentParser:
         file_path: str,
         organization_id: str,
         parse_profile: str | None = None,
+        *,
+        user_id: int | None = None,
     ) -> dict[str, Any]:
         """解析本地文件，不经过 MinIO 下载逻辑（用于聊天即时解析）。
 
         W0-6：organization_id 必填，且必须是正整数组织 ID。旧默认值 ``"0"``
         会把漏传组织的解析结果标成 0 号组织（fail-open 哨兵），已删除。
+        ``user_id`` 仅用于文档摘要 usage 归因（可选）。
         """
         profile = normalize_parse_profile(parse_profile)
         org_raw = "" if organization_id is None else str(organization_id).strip()
@@ -294,10 +496,11 @@ class DocumentParser:
             raise ValueError(f"不支持的文件格式: {extension}")
 
         parse_method = self.supported_extensions[extension]
-        if extension == ".pdf" and profile != "auto":
-            result = await self._parse_pdf(str(path), profile)
-        else:
-            result = await parse_method(str(path))
+        with self._parse_usage_context(org_id, user_id):
+            if extension == ".pdf" and profile != "auto":
+                result = await self._parse_pdf(str(path), profile)
+            else:
+                result = await parse_method(str(path))
         result["file_name"] = path.name
         result["file_size"] = path.stat().st_size
         result["file_extension"] = extension
@@ -350,6 +553,64 @@ class DocumentParser:
             logger.warning(f"页面 {page_num} OCR 失败: {e}")
             return ""
 
+    @staticmethod
+    def _collect_pdf_pages(file_path: str, profile: ParseProfile) -> list[dict[str, Any]]:
+        """同步提取每页文本与表格（由调用方放进线程池，不阻塞事件循环）。
+
+        页数、页面尺寸与累计字符在提取过程中 fail-closed；表格在同步侧就转成
+        Markdown，异步侧只负责可选的逐页 OCR（它本身也走线程池）。
+        """
+        with pdfplumber.open(file_path) as pdf:
+            page_count = len(pdf.pages)
+            if page_count > _PDF_MAX_PAGES:
+                raise _limit_error(
+                    f"PDF 页数超过上限（{page_count} > {_PDF_MAX_PAGES}）",
+                    limit_type="pdf_max_pages",
+                    limit=_PDF_MAX_PAGES,
+                )
+            pages: list[dict[str, Any]] = []
+            total_chars = 0
+            for page in pdf.pages:
+                width = float(getattr(page, "width", 0) or 0)
+                height = float(getattr(page, "height", 0) or 0)
+                if (
+                    width > _PDF_MAX_PAGE_DIMENSION_POINTS
+                    or height > _PDF_MAX_PAGE_DIMENSION_POINTS
+                ):
+                    raise _limit_error(
+                        "PDF 页面尺寸超过上限"
+                        f"（{width:.0f}x{height:.0f} > {_PDF_MAX_PAGE_DIMENSION_POINTS:.0f}pt）",
+                        limit_type="pdf_max_page_dimension",
+                        limit=_PDF_MAX_PAGE_DIMENSION_POINTS,
+                    )
+
+                extracted_text = page.extract_text()
+                page_text: str = str(extracted_text) if extracted_text else ""
+
+                if profile == "table_accurate":
+                    tables = page.extract_tables(table_settings=_TABLE_ACCURATE_SETTINGS)
+                else:
+                    tables = page.extract_tables()
+                table_mds: list[str] = []
+                for table in tables:
+                    if table:
+                        df = pd.DataFrame(table)
+                        df = df.dropna(how="all").fillna("")
+                        if not df.empty:
+                            markdown_str = df.to_markdown(index=False)
+                            if markdown_str is not None:
+                                table_mds.append("\n" + str(markdown_str) + "\n")
+
+                total_chars += len(page_text) + sum(len(t_md) for t_md in table_mds)
+                if total_chars > _MAX_EXTRACTED_CHARS:
+                    raise _limit_error(
+                        f"PDF 提取文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
+                        limit_type="max_extracted_chars",
+                        limit=_MAX_EXTRACTED_CHARS,
+                    )
+                pages.append({"text": page_text, "table_mds": table_mds})
+            return pages
+
     async def _parse_pdf(self, file_path: str, profile: ParseProfile = "auto") -> dict[str, Any]:
         """
         高级 PDF 解析 - 支持文本提取、表格识别与 OCR 兜底
@@ -371,67 +632,56 @@ class DocumentParser:
             # chunk 的起始位置映射成页码（页信息不再只停在文档级 metadata）。
             page_ranges: list[tuple[int, int, int]] = []
 
-            with pdfplumber.open(file_path) as pdf:
-                for page_num, page in enumerate(pdf.pages, 1):
-                    # 1. 提取页面文本
-                    extracted_text = page.extract_text()
-                    page_text: str = str(extracted_text) if extracted_text else ""
+            # H-04：pdfplumber 的逐页 extract_text/extract_tables 是同步 CPU/IO
+            # 工作。放进线程池后，超大/畸形 PDF 只占一个 worker 线程，不会阻塞
+            # 共享事件循环（worker 心跳与全体租户 API 不受影响）。
+            page_payloads = await asyncio.to_thread(self._collect_pdf_pages, file_path, profile)
 
-                    # 2. 如果文本太少，尝试 OCR (扫描件识别)
-                    #    渲染用 pypdfium2（纯 wheel，无 poppler 依赖），识别用
-                    #    项目既有的 RapidOCR —— 与图片上传/DOCX 内嵌图同一条链路。
-                    #    旧分支依赖 pytesseract + pdf2image，两者在生产环境都未安装，
-                    #    等于扫描件 PDF 永远拿不到文字（实测 2026-11-14）。
-                    # ocr 档位对每一页强制 OCR（有上限保护），auto 仍按 <50 字兜底
-                    if profile == "ocr" or len(page_text.strip()) < 50:
-                        ocr_text = await self._ocr_pdf_page(file_path, page_num)
-                        if ocr_text.strip():
-                            if profile == "ocr":
-                                # 强制档：OCR 文本优先，但保留文本层补充（去重拼接）
-                                page_text = (
-                                    ocr_text
-                                    if not page_text.strip()
-                                    else page_text + "\n" + ocr_text
-                                )
-                            else:
-                                page_text = ocr_text
-                            metadata["ocr_used"] = True
-                            logger.info(f"✅ 页面 {page_num} OCR 识别成功，长度: {len(page_text)}")
+            for page_num, payload in enumerate(page_payloads, 1):
+                page_text: str = payload["text"]
+                table_mds: list[str] = payload["table_mds"]
 
-                    # 3. 提取表格并转换为 Markdown
-                    if profile == "table_accurate":
-                        tables = page.extract_tables(table_settings=_TABLE_ACCURATE_SETTINGS)
-                    else:
-                        tables = page.extract_tables()
-                    table_mds = []
-                    for table in tables:
-                        if table:
-                            df = pd.DataFrame(table)
-                            df = df.dropna(how="all").fillna("")
-                            if not df.empty:
-                                markdown_str = df.to_markdown(index=False)
-                                if markdown_str is not None:
-                                    table_md = "\n" + str(markdown_str) + "\n"
-                                    table_mds.append(table_md)
-                                    metadata["tables_count"] += 1
+                # 如果文本太少，尝试 OCR (扫描件识别)
+                #    渲染用 pypdfium2（纯 wheel，无 poppler 依赖），识别用
+                #    项目既有的 RapidOCR —— 与图片上传/DOCX 内嵌图同一条链路。
+                #    ocr 档位对每一页强制 OCR（有上限保护），auto 仍按 <50 字兜底
+                if profile == "ocr" or len(page_text.strip()) < 50:
+                    ocr_text = await self._ocr_pdf_page(file_path, page_num)
+                    if ocr_text.strip():
+                        if profile == "ocr":
+                            # 强制档：OCR 文本优先，但保留文本层补充（去重拼接）
+                            page_text = (
+                                ocr_text if not page_text.strip() else page_text + "\n" + ocr_text
+                            )
+                        else:
+                            page_text = ocr_text
+                        metadata["ocr_used"] = True
+                        logger.info(f"✅ 页面 {page_num} OCR 识别成功，长度: {len(page_text)}")
 
-                    # 4. 合并文本和表格
-                    combined_text: str = page_text
-                    for t_md in table_mds:
-                        combined_text += t_md
+                # 合并文本和表格
+                combined_text: str = page_text
+                for t_md in table_mds:
+                    combined_text += t_md
 
-                    # #197：记录本页在 text_content 中的字符区间（含页尾分隔符）
-                    page_start = len(text_content)
-                    text_content += combined_text + "\n\n"
-                    page_ranges.append((page_num, page_start, len(text_content)))
-
-                    metadata["pages"].append(
-                        {
-                            "page_number": page_num,
-                            "text_length": len(page_text),
-                            "tables_found": len(table_mds),
-                        }
+                # #197：记录本页在 text_content 中的字符区间（含页尾分隔符）
+                page_start = len(text_content)
+                text_content += combined_text + "\n\n"
+                if len(text_content) > _MAX_EXTRACTED_CHARS:
+                    raise _limit_error(
+                        f"PDF 提取文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
+                        limit_type="max_extracted_chars",
+                        limit=_MAX_EXTRACTED_CHARS,
                     )
+                page_ranges.append((page_num, page_start, len(text_content)))
+                metadata["tables_count"] += len(table_mds)
+
+                metadata["pages"].append(
+                    {
+                        "page_number": page_num,
+                        "text_length": len(page_text),
+                        "tables_found": len(table_mds),
+                    }
+                )
 
             # issue #301 批 D（#28）：全页无有效文本（扫描件 + OCR 依赖缺失是生产
             # 常见组合）必须显式失败，对齐 _parse_docx 的先例——修前这里返回
@@ -450,21 +700,39 @@ class DocumentParser:
                     text_content, page_ranges=page_ranges
                 ),
             }
+        except DocumentResourceLimitError:
+            # 资源上限是确定性拒绝，必须是清晰的 4xx/失败原因，不得被包装成
+            # 普通解析失败（否则调用方无法区分“文件太大”与“文件损坏”）。
+            raise
         except Exception as e:
             logger.error(f"PDF 解析失败: {str(e)}")
             raise Exception(f"PDF 解析失败: {str(e)}")
 
     async def _parse_docx(self, file_path: str) -> dict[str, Any]:
-        """解析Word文档"""
-        text_content = ""
+        """解析Word文档（OOXML 预检 + 库解析移出事件循环）。
+
+        H-04：交给 python-docx 之前先按中央目录检查条目数/解压大小/压缩比；
+        python-docx 的包加载与段落/表格遍历是同步 CPU 工作，放入线程池执行，
+        避免恶意文件阻塞共享事件循环。
+        """
+        # 资源上限 fail-closed：DocumentResourceLimitError 直接上抛，不进入
+        # 下面的 fallback 链（fallback 也读同一 zip，绕过预检毫无意义）。
+        is_zip = await asyncio.to_thread(zipfile.is_zipfile, file_path)
+        if is_zip:
+            await asyncio.to_thread(_preflight_ooxml_zip, file_path)
+
         metadata: dict[str, Any] = {"paragraphs": [], "tables": []}
-        try:
+        text_content = ""
+
+        def _extract_docx_document() -> tuple[str, dict[str, Any]]:
+            text = ""
+            meta: dict[str, Any] = {"paragraphs": [], "tables": []}
             doc = DocxDocument(file_path)
 
             # 提取段落文本
             for para_num, paragraph in enumerate(doc.paragraphs, 1):
                 if paragraph.text.strip():
-                    text_content += paragraph.text + "\n\n"
+                    text += paragraph.text + "\n\n"
 
                     # 记录段落信息
                     para_info = {
@@ -472,7 +740,7 @@ class DocumentParser:
                         "text_length": len(paragraph.text),
                         "style": paragraph.style.name if paragraph.style else "Normal",
                     }
-                    metadata["paragraphs"].append(para_info)
+                    meta["paragraphs"].append(para_info)
 
             # 提取表格内容
             for table_num, table in enumerate(doc.tables, 1):
@@ -484,7 +752,7 @@ class DocumentParser:
                     table_text += " | ".join(row_text) + "\n"
 
                 if table_text.strip():
-                    text_content += f"\n【表格 {table_num}】\n{table_text}\n"
+                    text += f"\n【表格 {table_num}】\n{table_text}\n"
 
                     # 记录表格信息
                     table_info = {
@@ -493,11 +761,11 @@ class DocumentParser:
                         "columns": len(table.columns) if table.rows else 0,
                         "text_length": len(table_text),
                     }
-                    metadata["tables"].append(table_info)
+                    meta["tables"].append(table_info)
 
             # 提取文档属性
             if doc.core_properties:
-                metadata.update(
+                meta.update(
                     {
                         "title": doc.core_properties.title or "",
                         "author": doc.core_properties.author or "",
@@ -510,20 +778,28 @@ class DocumentParser:
                         else "",
                     }
                 )
+            return text, meta
+
+        try:
+            text_content, metadata = await asyncio.to_thread(_extract_docx_document)
+        except DocumentResourceLimitError:
+            raise
         except Exception as e:
             logger.warning(f"python-docx 解析失败，尝试回退方案: {str(e)}")
 
         if len(text_content.strip()) < 20:
             try:
-                fallback = docx2txt.process(file_path) or ""
+                fallback = await asyncio.to_thread(docx2txt.process, file_path) or ""
                 if fallback.strip():
                     text_content = fallback.strip()
                     metadata["fallback_parser"] = "docx2txt"
+            except DocumentResourceLimitError:
+                raise
             except Exception as e:
                 logger.warning(f"docx2txt 解析失败: {str(e)}")
 
         if len(text_content.strip()) < 20:
-            xml_text = self._extract_docx_text_from_xml(file_path)
+            xml_text = await asyncio.to_thread(self._extract_docx_text_from_xml, file_path)
             if xml_text.strip():
                 text_content = xml_text.strip()
                 metadata["fallback_parser"] = "zip_xml"
@@ -539,7 +815,7 @@ class DocumentParser:
                 metadata["fallback_parser"] = "ocr_docx_images"
 
         if not text_content.strip():
-            media = self._docx_media_count(file_path)
+            media = await asyncio.to_thread(self._docx_media_count, file_path)
             if media:
                 raise Exception(
                     f"DOCX解析失败：未提取到有效文本内容（文档内嵌 {media} 张图片，"
@@ -549,6 +825,7 @@ class DocumentParser:
                 "DOCX解析失败：未提取到有效文本内容（文档本身没有文字内容，既非扫描件也无正文）"
             )
 
+        _enforce_extracted_chars(text_content, parser="DOCX")
         return {
             "content": text_content.strip(),
             "content_length": len(text_content),
@@ -563,55 +840,84 @@ class DocumentParser:
             with zipfile.ZipFile(file_path, "r") as zf:
                 if "word/document.xml" not in zf.namelist():
                     return ""
-                xml_bytes = zf.read("word/document.xml")
+                # H-04：绝不裸 zf.read —— 分块读取 + 实际字节上限，中央目录
+                # 声明大小不可信。
+                xml_bytes = _read_zip_member_bounded(
+                    zf,
+                    "word/document.xml",
+                    max_bytes=_OOXML_MAX_DOCUMENT_XML_BYTES,
+                )
             # 解析的是用户上传文件的内嵌 XML：defusedxml 会拒绝实体定义与外部引用，
             # 防住实体膨胀/XXE（对应 bandit B314）。
             root = _safe_xml_fromstring(xml_bytes)
             namespace = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
             texts = [node.text for node in root.findall(".//w:t", namespace) if node.text]
             return "\n".join([t.strip() for t in texts if t and t.strip()])
+        except DocumentResourceLimitError:
+            # 资源上限不得被 fallback 吞成“没有文本”而让其它路径继续解压。
+            raise
         except Exception as e:
             logger.warning(f"zip_xml 解析失败: {str(e)}")
             return ""
 
     async def _parse_excel(self, file_path: str) -> dict[str, Any]:
-        """解析Excel文件"""
-        try:
-            text_content = ""
-            metadata: dict[str, Any] = {"sheets": []}
+        """解析Excel文件（OOXML 预检 + 行数/字符上限 + 库解析移出事件循环）。"""
+        # xlsx 也是 OOXML zip：openpyxl 打开前先做包级预检（防止 zip bomb）。
+        is_zip = await asyncio.to_thread(zipfile.is_zipfile, file_path)
+        if is_zip:
+            await asyncio.to_thread(_preflight_ooxml_zip, file_path)
 
-            # 加载工作簿
+        def _extract_workbook() -> tuple[str, dict[str, Any]]:
+            text = ""
+            meta: dict[str, Any] = {"sheets": []}
             workbook = load_workbook(file_path, read_only=True)
+            try:
+                total_rows = 0
+                for sheet_name in workbook.sheetnames:
+                    worksheet = workbook[sheet_name]
+                    sheet_text = f"【工作表: {sheet_name}】\n\n"
 
-            # 遍历每个工作表
-            for sheet_name in workbook.sheetnames:
-                worksheet = workbook[sheet_name]
-                sheet_text = f"【工作表: {sheet_name}】\n\n"
+                    # 提取表格数据
+                    for _row_num, row in enumerate(worksheet.iter_rows(values_only=True), 1):
+                        total_rows += 1
+                        if total_rows > _XLSX_MAX_ROWS:
+                            raise _limit_error(
+                                f"XLSX 行数超过上限（>{_XLSX_MAX_ROWS}）",
+                                limit_type="xlsx_max_rows",
+                                limit=_XLSX_MAX_ROWS,
+                            )
+                        row_data = []
+                        for cell_value in row:
+                            if cell_value is not None:
+                                row_data.append(str(cell_value))
 
-                # 提取表格数据
-                for _row_num, row in enumerate(worksheet.iter_rows(values_only=True), 1):
-                    row_data = []
-                    for cell_value in row:
-                        if cell_value is not None:
-                            row_data.append(str(cell_value))
+                        if row_data:
+                            sheet_text += " | ".join(row_data) + "\n"
+                        if len(text) + len(sheet_text) > _MAX_EXTRACTED_CHARS:
+                            raise _limit_error(
+                                f"XLSX 提取文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
+                                limit_type="max_extracted_chars",
+                                limit=_MAX_EXTRACTED_CHARS,
+                            )
 
-                    if row_data:
-                        sheet_text += " | ".join(row_data) + "\n"
+                    if sheet_text.strip():
+                        text += sheet_text + "\n"
 
-                if sheet_text.strip():
-                    text_content += sheet_text + "\n"
+                        # 记录工作表信息
+                        sheet_info = {
+                            "sheet_name": sheet_name,
+                            "max_row": worksheet.max_row,
+                            "max_column": worksheet.max_column,
+                            "text_length": len(sheet_text),
+                        }
+                        meta["sheets"].append(sheet_info)
+            finally:
+                workbook.close()
+            return text, meta
 
-                    # 记录工作表信息
-                    sheet_info = {
-                        "sheet_name": sheet_name,
-                        "max_row": worksheet.max_row,
-                        "max_column": worksheet.max_column,
-                        "text_length": len(sheet_text),
-                    }
-                    metadata["sheets"].append(sheet_info)
-
-            workbook.close()
-
+        try:
+            text_content, metadata = await asyncio.to_thread(_extract_workbook)
+            _enforce_extracted_chars(text_content, parser="XLSX")
             return {
                 "content": text_content.strip(),
                 "content_length": len(text_content),
@@ -619,6 +925,8 @@ class DocumentParser:
                 "chunks": await self._create_contextual_chunks(text_content),
             }
 
+        except DocumentResourceLimitError:
+            raise
         except Exception as e:
             raise Exception(f"Excel文件解析失败: {str(e)}")
 
@@ -700,23 +1008,35 @@ class DocumentParser:
         ``doc_processor`` 的 CHUNK_EMPTY 空分块护栏判为处理失败，不会落入 INDEXED。
         损坏/加密/非 OOXML 文件统一包装成有界 ``PPTX解析失败`` 异常，绝不泄漏
         原始异常类型或超长正文。
+
+        H-04：OOXML 预检、python-pptx 的包加载与逐页遍历均在线程池执行；
+        slide 数超过服务端上限时显式拒绝。
         """
-        try:
+
+        def _package_names() -> set[str]:
             # 先做 OOXML 包级预检：python-pptx 对损坏包会抛 PackageNotFoundError，
             # 预先判断能给调用方更可操作的错误；加密的 PPTX 是 OLE 容器（非 zip）。
             if not zipfile.is_zipfile(file_path):
                 raise ValueError("不是有效的 PPTX（OOXML zip），可能已损坏、加密或是旧版 .ppt")
+            _preflight_ooxml_zip(file_path)
             with zipfile.ZipFile(file_path) as zf:
-                names = set(zf.namelist())
-            if "ppt/presentation.xml" not in names:
-                raise ValueError("不是有效的 PPTX（缺少 ppt/presentation.xml）")
+                return set(zf.namelist())
 
+        def _extract_presentation() -> tuple[str, dict[str, Any]]:
             try:
                 from pptx import Presentation
             except ImportError as exc:  # 依赖缺失与文件损坏区分开，便于运维定位
                 raise RuntimeError("PPTX 解析依赖 python-pptx 未安装") from exc
 
             presentation = Presentation(file_path)
+            slide_total = len(presentation.slides)
+            if slide_total > _PPTX_MAX_SLIDES:
+                raise _limit_error(
+                    f"PPTX slide 数超过上限（{slide_total} > {_PPTX_MAX_SLIDES}）",
+                    limit_type="pptx_max_slides",
+                    limit=_PPTX_MAX_SLIDES,
+                )
+
             counters: dict[str, int] = {
                 "tables": 0,
                 "skipped_media": 0,
@@ -727,6 +1047,7 @@ class DocumentParser:
             text_parts: list[str] = []
             slide_count = 0
             text_slide_count = 0
+            total_chars = 0
 
             for slide_number, slide in enumerate(presentation.slides, 1):
                 slide_count = slide_number
@@ -736,9 +1057,15 @@ class DocumentParser:
                     slide_texts.extend(self._pptx_shape_texts(shape, 0, counters))
                 slide_text = "\n".join(part for part in slide_texts if part.strip())
                 if slide_text.strip():
-                    text_parts.append(
-                        f"{_PPTX_SLIDE_HEADER.format(number=slide_number)}\n{slide_text}"
-                    )
+                    part = f"{_PPTX_SLIDE_HEADER.format(number=slide_number)}\n{slide_text}"
+                    total_chars += len(part)
+                    if total_chars > _MAX_EXTRACTED_CHARS:
+                        raise _limit_error(
+                            f"PPTX 提取文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
+                            limit_type="max_extracted_chars",
+                            limit=_MAX_EXTRACTED_CHARS,
+                        )
+                    text_parts.append(part)
                     text_slide_count += 1
                 if len(slide_infos) < _PPTX_MAX_SLIDES_IN_METADATA:
                     slide_infos.append(
@@ -764,6 +1091,15 @@ class DocumentParser:
             if slide_count > _PPTX_MAX_SLIDES_IN_METADATA:
                 # 逐页明细有界截断，但页数总量仍如实记录。
                 metadata["slides_truncated"] = True
+            return text_content, metadata
+
+        try:
+            names = await asyncio.to_thread(_package_names)
+            if "ppt/presentation.xml" not in names:
+                raise ValueError("不是有效的 PPTX（缺少 ppt/presentation.xml）")
+
+            text_content, metadata = await asyncio.to_thread(_extract_presentation)
+            _enforce_extracted_chars(text_content, parser="PPTX")
 
             return {
                 "content": text_content.strip(),
@@ -772,6 +1108,8 @@ class DocumentParser:
                 "chunks": await self._create_contextual_chunks(text_content),
             }
 
+        except DocumentResourceLimitError:
+            raise
         except Exception as e:
             message = str(e).strip().replace("\n", " ") or type(e).__name__
             message = message[:_PPTX_MAX_ERROR_CHARS]
@@ -779,24 +1117,26 @@ class DocumentParser:
             raise Exception(f"PPTX解析失败: {message}") from e
 
     async def _parse_txt(self, file_path: str) -> dict[str, Any]:
-        """解析文本文件"""
-        try:
-            # 检测文件编码
-            encodings = ["utf-8", "gbk", "gb2312", "utf-16"]
-            text_content = None
-            encoding_used = "utf-8"
+        """解析文本文件（读取在线程池 + 总字符上限）。"""
+        encodings = ["utf-8", "gbk", "gb2312", "utf-16"]
 
+        def _read_text() -> tuple[str | None, str]:
+            # 只读到上限 + 1：超大文本文件不会先整文件进内存再判超限。
             for encoding in encodings:
                 try:
                     with open(file_path, encoding=encoding) as file:
-                        text_content = file.read()
-                        encoding_used = encoding
-                    break
+                        return file.read(_MAX_EXTRACTED_CHARS + 1), encoding
                 except UnicodeDecodeError:
                     continue
+            return None, "utf-8"
+
+        try:
+            text_content, encoding_used = await asyncio.to_thread(_read_text)
 
             if text_content is None:
                 raise Exception("无法识别的文件编码")
+
+            _enforce_extracted_chars(text_content, parser="文本")
 
             metadata: dict[str, Any] = {
                 "encoding": encoding_used,
@@ -811,6 +1151,8 @@ class DocumentParser:
                 "chunks": await self._create_contextual_chunks(text_content),
             }
 
+        except DocumentResourceLimitError:
+            raise
         except Exception as e:
             raise Exception(f"文本文件解析失败: {str(e)}")
 
@@ -849,7 +1191,12 @@ class DocumentParser:
 
         try:
             with zipfile.ZipFile(file_path) as zf:
-                blobs = [(n, zf.read(n)) for n in names]
+                blobs = [
+                    (n, _read_zip_member_bounded(zf, n, max_bytes=_OOXML_MAX_IMAGE_BYTES))
+                    for n in names
+                ]
+        except DocumentResourceLimitError:
+            raise
         except Exception as e:
             logger.warning(f"读取 DOCX 内嵌图片失败: {e}")
             return "", {}
@@ -898,7 +1245,10 @@ class DocumentParser:
         def _extract() -> tuple[str, str]:
             from bs4 import BeautifulSoup
 
-            raw = Path(file_path).read_text(encoding="utf-8", errors="ignore")
+            # 上限按字符读取：HTML 标签会放大字符数，给正文上限留 4 倍余量，
+            # 但绝不把任意大文件整体读入内存。
+            with open(file_path, encoding="utf-8", errors="ignore") as fh:
+                raw = fh.read(_MAX_EXTRACTED_CHARS * 4)
             soup = BeautifulSoup(raw, "lxml")
             title = soup.title.get_text(strip=True) if soup.title else ""
             for tag in soup(
@@ -917,6 +1267,7 @@ class DocumentParser:
             raise Exception(f"HTML解析失败: {e}") from e
 
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        _enforce_extracted_chars(text, parser="HTML")
         if len(text) < 20:
             raise Exception(
                 "HTML解析失败：未提取到有效正文（页面可能是纯脚本渲染的空壳，"
@@ -1101,6 +1452,9 @@ class DocumentParser:
                 temperature=0.3,
                 max_tokens=200,
             )
+            # M-10：文档背景摘要使用服务端 key 真实消耗 token——usage 有值就
+            # 归因到 document_summary（无归因上下文时 helper 自动跳过）。
+            await record_response_usage(resp, model=model, source="document_summary")
             return (resp.choices[0].message.content or "").strip()
         except Exception as e:
             logger.warning(f"Summary generation failed: {e}")

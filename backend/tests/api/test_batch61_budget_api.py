@@ -396,7 +396,15 @@ async def test_budget_alert_history_admin_only(api):
 
 async def test_parse_upload_returns_cost_429_before_parse(api, monkeypatch):
     """POST /chat/parse-upload 的 LLM 摘要路径必须先过预算闸门。"""
+    from app.models.rbac import PermissionType
     from app.services.document_parser import DocumentParser
+
+    # H-04 之后该端点还要求 DOCUMENT_UPLOAD RBAC；本用例只验证配额优先于
+    # 解析，因此显式授予上传权限，让请求能走到配额闸门。
+    async def _grant(_db, _user, organization_id=None):
+        return {PermissionType.DOCUMENT_UPLOAD.value}
+
+    monkeypatch.setattr("app.core.security.permission_service.get_user_permissions", _grant)
 
     parsed: list[str] = []
 
