@@ -86,6 +86,23 @@ def _reset_acl_generation():
         _cache_mod._ACL_GENERATION_LOCAL.update(before)
 
 
+@pytest.fixture(autouse=True)
+def _reset_quota_caches():
+    """隔离批次六十七的进程内预算快照/告警键缓存。
+
+    服务是模块级单例；不同用例复用相同 organization_id 的内存库，缓存若跨
+    用例存活会让「刚写入的用量」被旧快照遮住。生产语义由写入路径显式失效
+    保证，测试进程另在用例边界清空。
+    """
+    from app.services.organization_settings_service import reset_quota_caches
+
+    reset_quota_caches()
+    try:
+        yield
+    finally:
+        reset_quota_caches()
+
+
 @pytest.fixture(scope="session")
 def client():
     """创建 FastAPI TestClient（session 级别复用）。"""

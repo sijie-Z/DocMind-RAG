@@ -65,6 +65,12 @@ async def record_token_usage(
         ts.add(record)
         await ts.commit()
 
+    # 批次六十七：用量落库后立即失效该组织的预算快照；否则同一进程内
+    # 后续 LLM 调用最多会在 QUOTA_SNAPSHOT_TTL_SECONDS 内看到旧用量。
+    from app.services.organization_settings_service import invalidate_quota_snapshot
+
+    invalidate_quota_snapshot(organization_id)
+
 
 # 兜底费率：配置加载期已 fail-fast 校验（AISettings.CostRate），这里再兜一层，
 # 防止运行期 monkeypatch / 直接改 settings 对象绕过校验时 IndexError → 500。
