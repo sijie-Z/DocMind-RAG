@@ -25,6 +25,13 @@ npm run e2e
 
 Playwright starts the Vite dev server itself (`--mode` default, port 5180).
 
+The fixture password is never persisted: `playwright.real.config.ts` generates
+one per run (or uses an explicit `E2E_PASSWORD`) and passes it via the process
+environment to both the seed script and the test workers. `seed.json` and the
+storage states contain no password. CI sets a fixed low-entropy fake value.
+Reusing a previous fixture with `E2E_SKIP_SEED=1` therefore requires exporting
+the same `E2E_PASSWORD` used by that seed run.
+
 ## Fixture lifecycle
 
 1. `global-setup.ts` invokes `scripts/e2e/seed_e2e.py` (unless `E2E_SKIP_SEED=1`).

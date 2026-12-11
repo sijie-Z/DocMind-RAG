@@ -1,5 +1,6 @@
 import request from '@/utils/request'
 import { getToken } from '@/utils/auth'
+import { quotaMessageKey } from '@/utils/quotaI18n'
 import i18n from '@/locales'
 import type { AxiosResponse } from 'axios'
 import type { ApiResponse } from '@/types/common'
@@ -51,16 +52,11 @@ async function quotaExceededError(response: Response): Promise<Error | null> {
   const detail =
     rawDetail && typeof rawDetail === 'object' ? (rawDetail as Record<string, unknown>) : {}
   return new Error(
-    t(
-      code === 'ORG_COST_QUOTA_EXCEEDED'
-        ? 'errors.orgCostQuotaExceeded'
-        : 'errors.orgTokenQuotaExceeded',
-      {
-        used: Number(detail.used ?? 0),
-        quota: Number(detail.quota ?? 0),
-        resetAt: formatQuotaResetAt(detail.reset_at),
-      },
-    ),
+    t(quotaMessageKey(code, rawDetail), {
+      used: Number(detail.used ?? 0),
+      quota: Number(detail.quota ?? 0),
+      resetAt: formatQuotaResetAt(detail.reset_at),
+    }),
   )
 }
 

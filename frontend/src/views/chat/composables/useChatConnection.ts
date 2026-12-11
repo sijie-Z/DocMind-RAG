@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { useChatStore } from '@/stores/chat'
 import { useUserStore } from '@/stores/user'
 import { wsService } from '@/utils/websocket'
+import { quotaMessageKey } from '@/utils/quotaI18n'
 import type { ChatMessage, KnowledgeSource } from '@/types/chat'
 import type { WebSocketMessage } from '@/utils/websocket'
 
@@ -100,16 +101,11 @@ export function useChatConnection(
         // 不回退成后端中文 content，也不当网络错误。
         const detail = data.detail || {}
         message.error(
-          t(
-            data.code === 'ORG_COST_QUOTA_EXCEEDED'
-              ? 'errors.orgCostQuotaExceeded'
-              : 'errors.orgTokenQuotaExceeded',
-            {
-              used: Number(detail.used ?? 0),
-              quota: Number(detail.quota ?? 0),
-              resetAt: formatQuotaResetAt(detail.reset_at),
-            },
-          )
+          t(quotaMessageKey(data.code, data.detail), {
+            used: Number(detail.used ?? 0),
+            quota: Number(detail.quota ?? 0),
+            resetAt: formatQuotaResetAt(detail.reset_at),
+          }),
         )
       } else if (data.code === 'USER_LLM_REQUEST_FAILED') {
         message.error(t('chat.userLlmRequestFailed'))

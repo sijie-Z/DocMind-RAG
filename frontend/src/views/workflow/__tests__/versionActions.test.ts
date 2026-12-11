@@ -67,6 +67,7 @@ vi.mock('@/api/agent', () => ({
 
 import WorkflowEditor from '../editor.vue'
 import { useUserStore } from '@/stores/user'
+import { useWorkflowStore } from '@/stores/workflow'
 import zh from '@/locales/zh'
 
 const i18n = createI18n({ legacy: false, locale: 'zh', messages: { zh } })
@@ -143,6 +144,7 @@ describe('workflow editor · 版本发布/回滚入口（批次五十一）', ()
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     // 模块级 composable 单例：清理用户态，避免污染其它用例。
     const user = useUserStore()
     user.userInfo = null
@@ -209,6 +211,71 @@ describe('workflow editor · 版本发布/回滚入口（批次五十一）', ()
 
     expect(dialogWarning).toHaveBeenCalledTimes(1)
     expect(apiMocks.publishWorkflowVersion).toHaveBeenCalledWith(7, 3)
+  })
+
+  it('回滚后的程序化重载不自动保存；真实编辑后才恢复自动保存', async () => {
+    const wrapper = await mountEditor()
+    const vm = wrapper.findComponent(WorkflowEditor).vm as unknown as EditorVm
+    const store = useWorkflowStore()
+    apiMocks.updateWorkflow.mockClear()
+
+    apiMocks.rollbackWorkflow.mockResolvedValueOnce({
+      data: {
+        data: {
+          version: { version_number: 3 },
+          current_version_number: 3,
+          published_version_number: 2,
+        },
+      },
+    })
+    // 回滚后的静默重载：服务端返回 v3 快照（单节点）。
+    apiMocks.getWorkflow.mockResolvedValueOnce({
+      data: {
+        data: {
+          id: 7,
+          name: 'wf',
+          is_active: true,
+          flow_data: {
+            nodes: [
+              {
+                id: 'input_1',
+                type: 'input',
+                position: { x: 0, y: 0 },
+                data: { label: '输入', type: 'input' },
+              },
+            ],
+            edges: [],
+          },
+          current_version_number: 3,
+          published_version_number: 2,
+        },
+      },
+    })
+
+    vi.useFakeTimers()
+    dialogState.decision = 'confirm'
+    vm.confirmRollback(1)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1_000)
+
+    // 回滚触发的画布重载等同于已持久化基线：不得生成 v4。
+    expect(apiMocks.updateWorkflow).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="workflow-current-version"]').text()).toContain('v3')
+
+    // 真实用户编辑 → 自动保存恢复。
+    store.setNodes([
+      ...store.nodes,
+      {
+        id: 'output_new',
+        type: 'output',
+        position: { x: 200, y: 0 },
+        data: { label: '输出', type: 'output' },
+      },
+    ])
+    await nextTick()
+    await vi.advanceTimersByTimeAsync(600)
+    await flushPromises()
+    expect(apiMocks.updateWorkflow).toHaveBeenCalledTimes(1)
   })
 
   it('版本历史里发布指定版本也先确认', async () => {

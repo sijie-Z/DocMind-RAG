@@ -226,8 +226,8 @@ describe('sseService · ORG_TOKEN_QUOTA_EXCEEDED', () => {
     expect(errors).toHaveLength(1)
     expect(errors[0].code).toBe('ORG_TOKEN_QUOTA_EXCEEDED')
     expect(errors[0].content).toContain('token 配额')
-    expect(errors[0].content).not.toContain('150')
-    expect(errors[0].content).not.toContain('100')
+    expect(errors[0].content).toContain('150')
+    expect(errors[0].content).toContain('100')
     expect(errors[0].content).not.toContain('请求过于频繁')
     expect(errors[0].detail).toMatchObject({ used: 150, quota: 100 })
   })
@@ -254,9 +254,35 @@ describe('sseService · ORG_TOKEN_QUOTA_EXCEEDED', () => {
     expect(errors).toHaveLength(1)
     expect(errors[0].code).toBe('ORG_COST_QUOTA_EXCEEDED')
     expect(errors[0].content).toContain('成本配额')
-    expect(errors[0].content).not.toContain('USD')
+    expect(errors[0].content).toContain('USD')
+    expect(errors[0].content).toContain('5')
+    expect(errors[0].content).toContain('1')
     expect(errors[0].content).not.toContain('请求过于频繁')
     expect(errors[0].detail).toMatchObject({ used: 5, quota: 1 })
+  })
+
+  it('匿名公开入口掩码 detail（仅 reset_at）→ 通用文案，不展示用量', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 429,
+      headers: { get: () => null },
+      json: async () => ({
+        success: false,
+        error_code: 'ORG_TOKEN_QUOTA_EXCEEDED',
+        detail: { reset_at: '2026-12-01T00:00:00+00:00' },
+      }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const errors: SSEMessage[] = []
+    sseService.on('error', (d: SSEMessage) => errors.push(d))
+
+    const ok = await sseService.post('stream', {})
+
+    expect(ok).toBe(false)
+    expect(errors).toHaveLength(1)
+    expect(errors[0].content).toContain('token 配额')
+    expect(errors[0].content).not.toMatch(/150|100|USD/)
+    expect(errors[0].detail).toEqual({ reset_at: '2026-12-01T00:00:00+00:00' })
   })
 
   it('普通 429（非配额）仍按限流退避重试，不被配额分支吞掉', async () => {

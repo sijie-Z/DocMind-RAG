@@ -9,14 +9,14 @@ export interface SeedState {
   frontend_origin: string
   main: {
     username: string
-    password: string
     org_id: number
     user_id: number
     token: string
+    is_org_admin?: boolean
+    is_superuser?: boolean
   }
   quota: {
     username: string
-    password: string
     org_id: number
     user_id: number
   }
@@ -36,6 +36,13 @@ export const SEED: SeedState = JSON.parse(
 )
 export const MAIN_STATE = path.join(STATE_DIR, 'main.storage.json')
 export const QUOTA_STATE = path.join(STATE_DIR, 'quota.storage.json')
+export const E2E_PASSWORD = process.env.E2E_PASSWORD || ''
+
+if (!E2E_PASSWORD) {
+  throw new Error(
+    'E2E_PASSWORD is required (the seed credential is passed via env, never seed.json)',
+  )
+}
 
 export const test = base.extend<{
   api: APIRequestContext
@@ -52,7 +59,7 @@ export const test = base.extend<{
   quotaApi: async ({}, use) => {
     const login = await request.newContext({ baseURL: SEED.base_url })
     const resp = await login.post('/api/v1/auth/login/json', {
-      data: { username: SEED.quota.username, password: SEED.quota.password },
+      data: { username: SEED.quota.username, password: E2E_PASSWORD },
     })
     const body = await resp.json()
     const token = body?.data?.access_token as string

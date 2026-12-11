@@ -1,4 +1,5 @@
 import { getToken } from '@/utils/auth'
+import { quotaMessageKey } from '@/utils/quotaI18n'
 import i18n from '@/locales'
 
 const t = (key: string, params: Record<string, string | number> = {}): string =>
@@ -13,16 +14,11 @@ const formatQuotaResetAt = (value: unknown): string => {
 
 /** 组织配额用尽文案（429 ORG_TOKEN_QUOTA_EXCEEDED / ORG_COST_QUOTA_EXCEEDED，四语 i18n）。 */
 const quotaErrorMessage = (detail: Record<string, unknown>, code?: unknown): string =>
-  t(
-    code === 'ORG_COST_QUOTA_EXCEEDED'
-      ? 'errors.orgCostQuotaExceeded'
-      : 'errors.orgTokenQuotaExceeded',
-    {
-      used: Number(detail.used ?? 0),
-      quota: Number(detail.quota ?? 0),
-      resetAt: formatQuotaResetAt(detail.reset_at),
-    },
-  )
+  t(quotaMessageKey(code, detail), {
+    used: Number(detail.used ?? 0),
+    quota: Number(detail.quota ?? 0),
+    resetAt: formatQuotaResetAt(detail.reset_at),
+  })
 import type { SSEMessage } from '@/types/api'
 
 interface RetryOptions {

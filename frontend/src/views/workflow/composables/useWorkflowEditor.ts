@@ -861,6 +861,9 @@ const autoSave = () => {
   if (autoSaveTimer) clearTimeout(autoSaveTimer)
   autoSaveTimer = setTimeout(async () => {
     if (loadingWorkflow) return
+    // 程序化加载/回滚后画布已回到持久化基线：即使旧防抖计时器漏到这里，
+    // 也不得凭「对象引用变化」再写一个用户未编辑的新版本。
+    if (!isDirty.value) return
     if (!workflowStore.currentWorkflowId || !workflowStore.workflowName.trim()) return
     // 空画布保护：节点=0 且已保存版本非空（source 非空）时不得静默写回——
     // 误删最后一个节点 / 确认清空画布后，防抖到点会把服务端版本覆盖成空。
@@ -1031,6 +1034,15 @@ function confirmPublishCurrent() {
 async function performRollback(versionNumber: number) {
   const workflowId = workflowStore.currentWorkflowId
   if (!workflowId) return
+  // 回滚是「用旧快照替换草稿」的显式动作：先取消排队中的自动保存并等待
+  // 在途保存结束，避免回滚刚生成 vN 又被旧画布的防抖保存覆盖成 vN+1。
+  if (autoSaveTimer) {
+    clearTimeout(autoSaveTimer)
+    autoSaveTimer = null
+  }
+  while (saveInFlight) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
   versionActionLoading.value = versionNumber
   try {
     const res = await rollbackWorkflow(workflowId, versionNumber)
@@ -1346,9 +1358,12 @@ export function useWorkflowEditor() {
   watch(
     () => [workflowStore.nodes, workflowStore.edges, workflowStore.workflowName],
     () => {
-      // B8：本地改动发生 → 状态点如实回退为「未保存」
+      // 加载/回滚是程序化写入：加载期间由 loadingWorkflow 静默；加载完成
+      // 刷新 persistedBaseline 后，watcher 的迟到回调会看到 isDirty=false。
+      // 只有相对已持久化基线发生真实内容变化才标脏并排队自动保存。
+      if (loadingWorkflow || !isDirty.value) return
       markCanvasDirty()
-      if (!loadingWorkflow && workflowStore.currentWorkflowId) {
+      if (workflowStore.currentWorkflowId) {
         autoSave()
       }
     },
@@ -1370,9 +1385,10 @@ export function useWorkflowEditor() {
         if (!storeNode || storeNode.data !== selected.data) {
           workflowStore.updateNodeData(selected.id, { ...selected.data })
         }
+        if (loadingWorkflow || !isDirty.value) return
         markCanvasDirty()
-        // 同时触发自动保存到后端
-        if (!loadingWorkflow && workflowStore.currentWorkflowId) {
+        // 同时触发自动保存到后端（仅真实内容变化；程序化回填不排队）
+        if (workflowStore.currentWorkflowId) {
           autoSave()
         }
       }

@@ -5,6 +5,7 @@ import { useUserStore } from '@/stores/user'
 import { useAppStore } from '@/stores/app'
 import { createDiscreteApi } from 'naive-ui'
 import { getToken, getRefreshToken, setToken, setRefreshToken } from '@/utils/auth'
+import { quotaMessageKey } from '@/utils/quotaI18n'
 import i18n from '@/locales'
 
 const t = (key: string, params: Record<string, string | number> = {}): string =>
@@ -423,16 +424,11 @@ request.interceptors.response.use(
           ) {
             const rawDetail = data?.detail
             const detail = rawDetail && typeof rawDetail === 'object' ? rawDetail : {}
-            errorMsg = t(
-              quotaCode === 'ORG_COST_QUOTA_EXCEEDED'
-                ? 'errors.orgCostQuotaExceeded'
-                : 'errors.orgTokenQuotaExceeded',
-              {
-                used: Number(detail.used ?? 0),
-                quota: Number(detail.quota ?? 0),
-                resetAt: formatQuotaResetAt(detail.reset_at),
-              },
-            )
+            errorMsg = t(quotaMessageKey(quotaCode, rawDetail), {
+              used: Number(detail.used ?? 0),
+              quota: Number(detail.quota ?? 0),
+              resetAt: formatQuotaResetAt(detail.reset_at),
+            })
           } else {
             errorMsg = t('errors.rateLimited')
           }

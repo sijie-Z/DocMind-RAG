@@ -66,7 +66,7 @@ describe('useChatConnection · WS 配额错误帧', () => {
     messageSpies.error.mockClear()
   })
 
-  it('ORG_TOKEN_QUOTA_EXCEEDED → 四语匿名配额文案，不回显用量或后端中文', async () => {
+  it('ORG_TOKEN_QUOTA_EXCEEDED → 认证帧展示详细用量/重置时间，不回显后端中文', async () => {
     const conn = mountConnection()
     conn.useSSE.value = false
     await conn.connectWebSocket()
@@ -83,9 +83,27 @@ describe('useChatConnection · WS 配额错误帧', () => {
     expect(messageSpies.error).toHaveBeenCalledTimes(1)
     const text = String(messageSpies.error.mock.calls[0][0])
     expect(text).toContain('token 配额')
-    expect(text).not.toContain('150')
-    expect(text).not.toContain('100')
+    expect(text).toContain('150')
+    expect(text).toContain('100')
     expect(text).not.toBe('组织本月 token 配额已用尽')
+  })
+
+  it('匿名掩码 detail（仅 reset_at）→ 通用文案，不展示用量', async () => {
+    const conn = mountConnection()
+    conn.useSSE.value = false
+    await conn.connectWebSocket()
+
+    handlers.get('error')!({
+      type: 'error',
+      code: 'ORG_TOKEN_QUOTA_EXCEEDED',
+      content: '组织本月 token 配额已用尽',
+      detail: { reset_at: '2026-12-01T00:00:00+00:00' },
+    })
+
+    expect(messageSpies.error).toHaveBeenCalledTimes(1)
+    const text = String(messageSpies.error.mock.calls[0][0])
+    expect(text).toContain('token 配额')
+    expect(text).not.toMatch(/150|100|USD/)
   })
 
   it('普通 error 帧（无配额码）保持后端 content 兜底', async () => {

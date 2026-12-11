@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { defineConfig, devices } from '@playwright/test'
 
 /**
@@ -17,6 +18,20 @@ import { defineConfig, devices } from '@playwright/test'
  * E2E_SKIP_SEED=1.
  */
 const BASE_URL = process.env.E2E_REAL_BASE_URL || 'http://127.0.0.1:5180'
+
+// The fixture credential is passed through the process environment to both the
+// seed script and the Playwright workers. It is never written to seed.json or
+// any storage state. CI supplies a fixed low-entropy test value; local runs
+// generate a per-run secret (E2E_SKIP_SEED reuse must supply E2E_PASSWORD).
+if (!process.env.E2E_PASSWORD) {
+  if (process.env.E2E_SKIP_SEED === '1') {
+    throw new Error(
+      'E2E_SKIP_SEED=1 requires E2E_PASSWORD for the existing fixture users; ' +
+        'export the password used by the seed run.',
+    )
+  }
+  process.env.E2E_PASSWORD = `E2e-${randomBytes(12).toString('hex')}!`
+}
 
 export default defineConfig({
   testDir: './e2e-real',

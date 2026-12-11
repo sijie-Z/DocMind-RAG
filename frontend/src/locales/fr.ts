@@ -142,8 +142,12 @@ export default {
     rateLimited: 'Trop de requêtes. Veuillez réessayer plus tard.',
     orgTokenQuotaExceeded:
       "Le quota mensuel de jetons de votre organisation est épuisé. Contactez votre administrateur ou réessayez plus tard.",
+    orgTokenQuotaExceededDetailed:
+      'Le quota mensuel de jetons de votre organisation est épuisé ({used} utilisés / {quota}). Réinitialisation le {resetAt}.',
     orgCostQuotaExceeded:
       "Le quota mensuel de coûts de votre organisation est épuisé. Contactez votre administrateur ou réessayez plus tard.",
+    orgCostQuotaExceededDetailed:
+      'Le quota mensuel de coûts de votre organisation est épuisé ({used} USD utilisés / {quota} USD). Réinitialisation le {resetAt}.',
     serverError: 'Erreur interne du serveur. Veuillez réessayer plus tard.',
     networkFailed: 'Échec de la connexion réseau. Vérifiez que le service backend est démarré.',
     withRequestId: '{message} (ID de requête : {requestId})',

@@ -26,7 +26,7 @@ test.describe('backend unavailable', () => {
 test.describe('quota 429', () => {
   test.use({ storageState: QUOTA_STATE })
 
-  test('anonymous localized error without leaking usage', async ({ page }) => {
+  test('authenticated 429 shows detailed usage for a real quota hit', async ({ page }) => {
     await page.goto('/chat')
     await expect(page.locator('[data-testid="chat-page"]')).toBeVisible()
 
@@ -38,9 +38,11 @@ test.describe('quota 429', () => {
     const banner = page.locator('[data-testid="chat-error"]')
     await expect(banner).toBeVisible({ timeout: 30_000 })
     await expect(banner).toHaveAttribute('data-error-code', 'ORG_TOKEN_QUOTA_EXCEEDED')
-    // Anonymous copy: no numeric usage / quota figures from the backend detail.
-    await expect(banner).not.toHaveText(/\d/)
-    await expect(banner).not.toHaveText(/used\s+\d+/i)
+    // Authenticated quota hit: backend returns used/quota/reset_at, and the UI
+    // must render the detailed copy (not the anonymous generic fallback).
+    await expect(banner).toContainText('token 配额')
+    await expect(banner).toContainText(/已用\s*\d+\s*\/\s*配额\s*\d+/)
+    await expect(banner).toContainText('重置')
     await expect(page.locator('[data-testid="chat-page"]')).toBeVisible()
     await expect(page.locator('[data-testid="generation-loading"]')).toHaveCount(0)
     const input = page.locator('[data-testid="chat-input"] textarea')

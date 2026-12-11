@@ -142,8 +142,12 @@ export default {
     rateLimited: 'リクエストが多すぎます。しばらくしてから再試行してください',
     orgTokenQuotaExceeded:
       '組織の今月のトークンクォータを使い切りました。管理者に問い合わせるか、後で再試行してください。',
+    orgTokenQuotaExceededDetailed:
+      '組織の今月のトークンクォータを使い切りました（使用 {used} / クォータ {quota}）。{resetAt} にリセットされます。',
     orgCostQuotaExceeded:
       '組織の今月のコストクォータを使い切りました。管理者に問い合わせるか、後で再試行してください。',
+    orgCostQuotaExceededDetailed:
+      '組織の今月のコストクォータを使い切りました（使用 {used} USD / クォータ {quota} USD）。{resetAt} にリセットされます。',
     serverError: 'サーバー内部エラーです。しばらくしてから再試行してください',
     networkFailed: 'ネットワーク接続に失敗しました。バックエンドサービスの稼働を確認してください',
     withRequestId: '{message}（リクエストID: {requestId}）',

@@ -1,11 +1,11 @@
 import { test, expect } from '@playwright/test'
-import { MAIN_STATE, SEED } from './fixtures'
+import { E2E_PASSWORD, MAIN_STATE, SEED } from './fixtures'
 
 test.describe('auth and dashboard', () => {
   test('explicit login lands on dashboard', async ({ page }) => {
     await page.goto('/login')
     await page.locator('[data-testid="login-username"] input').fill(SEED.main.username)
-    await page.locator('[data-testid="login-password"] input').fill(SEED.main.password)
+    await page.locator('[data-testid="login-password"] input').fill(E2E_PASSWORD)
     await page.locator('[data-testid="login-submit"]').click()
 
     await expect(page).toHaveURL(/\/dashboard/)

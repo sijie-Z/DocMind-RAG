@@ -25,7 +25,6 @@ import argparse
 import json
 import os
 import re
-import secrets
 import sys
 import time
 import uuid
@@ -391,8 +390,14 @@ def seed(args: argparse.Namespace) -> int:
 
     main_username = f"e2e_main_{run_id}"
     quota_username = f"e2e_quota_{run_id}"
-    # Per-run fixture credential; never a repository literal.
-    password = f"E2e-{secrets.token_hex(12)}!"
+    # Fixture credential comes from the process environment; never persist it
+    # (CodeQL: seed.json is a state artifact that must not store clear text).
+    password = os.environ.get("E2E_PASSWORD", "").strip()
+    if not password:
+        raise SystemExit(
+            "[seed] E2E_PASSWORD is required; the fixture password is never "
+            "written to seed.json"
+        )
     main_login = register(session, base, main_username, password)
     quota_login = register(session, base, quota_username, password)
     main_token = main_login["access_token"]
@@ -487,7 +492,6 @@ def seed(args: argparse.Namespace) -> int:
         "frontend_origin": origin,
         "main": {
             "username": main_username,
-            "password": password,
             "org_id": main_org,
             "user_id": main_me["id"],
             "token": main_token,
@@ -496,7 +500,6 @@ def seed(args: argparse.Namespace) -> int:
         },
         "quota": {
             "username": quota_username,
-            "password": password,
             "org_id": quota_org,
             "user_id": quota_me["id"],
         },
