@@ -145,7 +145,7 @@ code,.mono{font-family:'SF Mono','Fira Code','JetBrains Mono','Cascadia Code',mo
   <div class="sub">企业级 AI Agent 平台 · v1.25</div>
   <div class="badge-row">
     <span class="badge"><span class="dot g"></span><a href="index.html" style="color:var(--text2);text-decoration:none;">← 返回首页</a></span>
-    <span class="badge"><span class="dot g"></span>3084 个测试</span>
+    <span class="badge"><span class="dot g"></span>904 个测试文件（静态派生）</span>
     <span class="badge"><span class="dot b"></span>42 API 模块</span>
     <span class="badge"><span class="dot a"></span>33 Agent 工具</span>
     <span class="badge"><span class="dot a"></span>33 Agent 工具</span>    <span class="badge">100,000+ LOC</span>
@@ -158,10 +158,10 @@ code,.mono{font-family:'SF Mono','Fira Code','JetBrains Mono','Cascadia Code',mo
   <div class="sec-head"><span class="sec-num">01</span><h2>系统总览</h2><span class="meta">2026.05</span></div>
 
   <div class="g3" style="margin-bottom:14px">
-    <div class="card" style="text-align:center;padding:24px"><div class="big">42</div><div class="sl">后端 API 模块</div></div>    <div class="card" style="text-align:center;padding:24px"><div class="big">29</div><div class="sl">前端视图</div></div>
+    <div class="card" style="text-align:center;padding:24px"><div class="big">42</div><div class="sl">后端 API 模块</div></div>    <div class="card" style="text-align:center;padding:24px"><div class="big">28</div><div class="sl">前端视图</div></div>
     <div class="card" style="text-align:center;padding:24px"><div class="big">4</div><div class="sl">语言支持</div></div>
     <div class="card" style="text-align:center;padding:24px"><div class="big">33</div><div class="sl">Agent 工具</div></div>
-    <div class="card" style="text-align:center;padding:24px"><div class="big">3084</div><div class="sl">自动化测试（后端 2223 · 前端 861）</div></div>
+    <div class="card" style="text-align:center;padding:24px"><div class="big">904</div><div class="sl">测试文件（后端 580 个测试文件 · 前端 324 个测试文件）</div></div>
     <div class="card" style="text-align:center;padding:24px"><div class="big">2</div><div class="sl">部署方案</div></div>
   </div>
 
@@ -771,13 +771,13 @@ cd frontend && npm run dev</code></pre>
 
 <!-- ═══ 12. 测试体系 ═══ -->
 <div class="sec" id="testing">
-  <div class="sec-head"><span class="sec-num">11</span><h2>测试体系</h2><span class="meta">2223 后端 + 861 前端</span></div>
+  <div class="sec-head"><span class="sec-num">11</span><h2>测试体系</h2><span class="meta">后端 580 个测试文件 + 前端 324 个测试文件</span></div>
 
   <div class="g2">
-    <div class="card green-ac" style="text-align:center;padding:20px"><div class="big">3084</div><div class="sl">后端 2223 · 前端 861</div></div>
+    <div class="card green-ac" style="text-align:center;padding:20px"><div class="big">904</div><div class="sl">测试文件（后端 580 个测试文件 · 前端 324 个测试文件）</div></div>
     <div class="card blue-ac" style="text-align:center;padding:20px"><div class="big b">5</div><div class="sl">只缩不涨棘轮（覆盖率 + 前端四道）</div></div>
   </div>
-  <p style="font-size:.72rem;color:var(--text3);margin:8px 2px 0">数字为 2026-10-15 冻结快照：后端 2223 passed / 51 skipped、前端 861 passed（128 个测试文件）、vue-tsc 0 错误——随 CI 实时演进，CI 为实时真源；口径与命令见 <a href="METRICS.md" style="color:var(--green);text-decoration:none;">docs/METRICS.md</a>。</p>
+  <p style="font-size:.72rem;color:var(--text3);margin:8px 2px 0">数字为代码静态派生（2026-12-12）：测试文件数由 `docs/facts.json` 在 CI 校验；通过/跳过/失败数以 CI 为实时唯一真源，本页不再记录易失的 passed 快照；口径与命令见 <a href="METRICS.md" style="color:var(--green);text-decoration:none;">docs/METRICS.md</a>。</p>
   <div class="card">
     <div class="card-title"><span class="arrow" onclick="toggle(this)">▶</span> 🧪 测试分类</div>
     <div class="card-body show">

@@ -188,11 +188,27 @@ def test_product_definition_image_capability_matches_code():
     """产品定义须承认图片 OCR 能力，同时写清不做图像理解/生成。"""
     _assert_absent(
         "docs/product-definition.md",
-        ["不处理图片", "911 个后端测试", "111 个前端测试", "89 个测试文件", "guest 账号自动初始化"],
+        [
+            "不处理图片",
+            "911 个后端测试",
+            "111 个前端测试",
+            "89 个测试文件",
+            "guest 账号自动初始化",
+            "2223",
+            "861",
+            "冻结快照 2026-10-15",
+        ],
     )
     _assert_present(
         "docs/product-definition.md",
-        ["OCR", "冻结快照", "2223", "861", "ENABLE_DEMO_ACCOUNT", "ENABLE_ENSURE_DEMO_ENDPOINT"],
+        [
+            "OCR",
+            "580 个测试文件",
+            "324 个测试文件",
+            "合计 904 个测试文件",
+            "ENABLE_DEMO_ACCOUNT",
+            "ENABLE_ENSURE_DEMO_ENDPOINT",
+        ],
     )
     parser = _read("backend/app/services/document_parser.py")
     # 引号风格随 ruff format 归一（#216），断言按 AST 语义容忍单双引号。
@@ -203,7 +219,7 @@ def test_product_definition_image_capability_matches_code():
 
 
 def test_architecture_numbers_match_code():
-    """架构页数字与代码一致：32 个内置工具（默认注入 10 个）、37 个路由模块，且不得虚报 Celery。"""
+    """架构页数字与代码一致：33 个内置工具（默认注入 10 个）、42 个路由模块，且不得虚报 Celery。"""
     _assert_absent(
         "docs/architecture.html",
         [
@@ -285,12 +301,13 @@ def test_index_page_stats_are_current():
         [
             "1022",
             "v1.2 ·",
+            "3084",
+            "冻结快照",
             'stat-num">17<',
             'stat-num">23<',
             'stat-num">24<',
             'stat-num">25<',
             'stat-num">26<',
-            'stat-num">28<',
             'stat-num">34<',
             'stat-num">35<',
             'stat-num">38<',
@@ -301,7 +318,7 @@ def test_index_page_stats_are_current():
     )
     _assert_present(
         "docs/index.html",
-        ["v1.25", "3084", "冻结快照", 'stat-num">29<', 'stat-num">33<', 'stat-num">42<'],
+        ["v1.25", "904", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">42<'],
     )
 
 
@@ -323,7 +340,10 @@ def test_readme_module_counts_match_code():
     views = [
         p
         for p in (_REPO_ROOT / "frontend" / "src" / "views").iterdir()
-        if (p.is_dir() and p.name != "__tests__") or (p.is_file() and p.suffix == ".vue")
+        if p.is_dir()
+        and p.name != "__tests__"
+        and any(p.rglob("*.vue"))  # 只有测试/辅助文件（如 search/）的目录不是页面模块
+        or (p.is_file() and p.suffix == ".vue")
     ]
     route_source = _read("frontend/src/router/index.ts")
     route_records = re.findall(r"^\s*path: '", route_source, re.MULTILINE)
@@ -342,7 +362,7 @@ def test_readme_module_counts_match_code():
         "routers": 42,
         "services": 71,
         "models": 40,
-        "views": 29,
+        "views": 28,
         "route_records": 54,
         "route_names": 49,
     }, f"代码侧计数已漂移: {counts}；请同步 README 与本测试"
@@ -479,6 +499,7 @@ def test_readme_module_counts_match_code():
             "70 个服务",
             "39 个模型文件",
             "28 个页面模块，53 条路由记录 / 48 条具名路由",
+            "29 个页面模块，54 条路由记录 / 49 条具名路由",
             "53 条路由记录（48 条具名路由",
         ],
     )
@@ -490,7 +511,7 @@ def test_readme_module_counts_match_code():
             "42 个文件",
             "71 个服务",
             "40 个模型文件",
-            "29 个页面模块，54 条路由记录 / 49 条具名路由",
+            "28 个页面模块，54 条路由记录 / 49 条具名路由",
             "54 条路由记录（49 条具名路由",
         ],
     )
@@ -608,6 +629,7 @@ def test_readme_module_counts_match_code():
             "70 services",
             "39 model files",
             "28 page modules, 53 route records / 48 named routes",
+            "29 page modules, 54 route records / 49 named routes",
             "53 route records (48 named routes",
         ],
     )
@@ -619,7 +641,7 @@ def test_readme_module_counts_match_code():
             "42 files",
             "71 services",
             "40 model files",
-            "29 page modules, 54 route records / 49 named routes",
+            "28 page modules, 54 route records / 49 named routes",
             "54 route records (49 named routes",
         ],
     )

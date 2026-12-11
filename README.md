@@ -32,7 +32,7 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 
 三个典型用法：
 
-- **带出处的知识问答** — 上传 PDF/Word/Excel/PowerPoint/TXT/Markdown、扫描件（OCR），系统解析、分块、混合检索（BM25 + 向量 + RRF）、重排后流式回答；每个引用都来自**未加工的解析原文**，可溯源到条款/页码/字符区间，而不是检索用的增强文本。
+- **带出处的知识问答** — 上传 PDF/Word/Excel/PowerPoint/TXT/Markdown、扫描件（OCR），系统解析、分块、混合检索（BM25 + 向量 + RRF）、重排后流式回答；引用默认来自**未加工的解析原文**（parser_original），可溯源到条款/页码/字符区间。默认 `compat` 迁移模式下，尚未重建的 legacy 文档可能回退到检索文本并**显式标记 `legacy_unverified`**；`strict` 模式则对此类文档显式返回 409 `SOURCE_ORIGINAL_UNAVAILABLE`，绝不把检索文本伪装成原文。
 - **能规划、能执行、能自检的 Agent** — PER（Plan → Execute → Reflect）循环，可调用 33 个工具完成多步任务；每轮运行产出 RunReport（做了什么、为何这么做、结果如何），支持执行回放与经验记忆。
 - **合同核验（垂直场景）** — 把「制度/模板 + 合同 V1 + V2」绑成核验案件：文档版本身份与内容哈希、readiness 门禁、原文证据快照、确定性条款抽取与差异对齐，最后交付带覆盖范围与免责声明的核验单。这是本仓库最「产品化」的一块，见下文。
 
@@ -63,7 +63,7 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 ```
 上传 → 解析(原文 O 与检索文本 E 分离落库) → 分块 → 嵌入 → ES 索引
 提问 → 意图/复杂度分类 → 混合检索 → 重排 → 上下文压缩 → LLM 流式生成
-     → 引用只展示 parser 原文(O)；legacy 文档显式 409，绝不回退增强文本
+     → 引用默认只展示 parser 原文(O)；compat 迁移模式下 legacy 文档回退检索文本且显式标记 legacy_unverified，strict 模式显式 409，绝不伪装成原文
 ```
 
 合同核验的端到端路径：
@@ -77,7 +77,7 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 
 | 方向 | 能力 | 关键事实 |
 |------|------|----------|
-| 知识库 / RAG | 多格式解析（含 OCR）、语义分块、混合检索、重排、查询改写/HyDE、语义缓存、严格模式、分块浏览与人工纠正、bad case 一键存为评测用例 | 检索评分按增强文本、**证据出口只放 parser 原文**；不可用文档显式 `SOURCE_ORIGINAL_UNAVAILABLE`；人工修正只写独立审计行并标 `manual_override`，永不覆盖原文/证据哈希；评测用例按组织内 query+金标集合去重，重复保存幂等返回既有用例 |
+| 知识库 / RAG | 多格式解析（含 OCR）、词法哈希边界分块（非神经语义：边界检测用确定性字符 n-gram 哈希向量，最终 chunk 向量仍由正式 embedding 模型生成）、混合检索、重排、查询改写/HyDE、语义缓存、严格模式、分块浏览与人工纠正、bad case 一键存为评测用例 | 检索评分按增强文本、**证据出口默认 parser 原文（compat 迁移期 legacy 回退显式标记）**；不可用文档显式 `SOURCE_ORIGINAL_UNAVAILABLE`；人工修正只写独立审计行并标 `manual_override`，永不覆盖原文/证据哈希；评测用例按组织内 query+金标集合去重，重复保存幂等返回既有用例 |
 | Agent | PER 三阶段循环、DAG 并行调度、超时/重试/回退、对抗式 Reviewer、RunReport、执行回放、经验记忆 | **33 个内置工具**（默认注入 10 个工具，终端/飞书/委派按门控开放） |
 | 合同核验 | 文档角色/版本族/版本序/内容哈希、readiness、核验案件、原文证据快照、确定性抽取与对齐 | 只输出文本事实与差异类型（modified/renumbered/…），不输出任何法律结论；未识别不猜值 |
 | 平台化 | 多租户组织隔离、RBAC + API Key scope、审计日志、Prometheus/Grafana、OpenTelemetry、25 种 SSE 事件 | 组织隔离贯穿检索/会话/文档/缓存/WS；失败语义可判定（4xx + error_code） |
@@ -86,7 +86,7 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 <details>
 <summary><b>33 个内置工具一览</b>（点击展开）</summary>
 
-`core_tools.py` 11 个 + `tools/` 21 个，默认注入 10 个；口径见 `docs/METRICS.md`。兼容口径：`disabled_tools` 中的旧工具名按**能力粒度**生效（如 `calculate` 只禁用 `utility` 的 calculate operation），写规范名则禁用整个工具。
+`core_tools.py` 11 个 + `tools/` 22 个，默认注入 10 个；口径见 `docs/METRICS.md`。兼容口径：`disabled_tools` 中的旧工具名按**能力粒度**生效（如 `calculate` 只禁用 `utility` 的 calculate operation），写规范名则禁用整个工具。
 
 **企业身份（SSO / SCIM）**：SSO 走 `/api/v1/auth/sso/*`（OIDC BFF，JIT 只接受显式域名白名单）。SCIM 2.0 在应用根提供 `/scim/v2/ServiceProviderConfig`、`/scim/v2/Users` 与 `/scim/v2/Groups`（`GET` 列表/单个、`POST`、`PUT`、`PATCH`、`DELETE`；Users 的 `DELETE` 是**软禁用**，不删除用户/文档/会话），令牌由组织管理员在 `/api/v1/organizations/{id}/scim/tokens` 生成/列表/撤销，明文只展示一次。令牌即组织边界：跨组织 id/userName/displayName/externalId 一律 404/409，组成员只能是令牌组织内的用户；owner、平台超管与最后一名 active 组织管理员不可被禁用或降权；禁用后登录与刷新由既有 `is_active` 校验立即拒绝。Groups 组名 `displayName` 上限 128 字符（与映射键上限一致）。组→角色映射独立于 SSO 配置：组织管理员可在 `/api/v1/organizations/{id}/scim/settings` 维护 SCIM 组映射（`SCIM_ENABLED` 门控；空对象/null 清除）；同步时优先级为 **SCIM 设置映射 > SSO `group_role_mapping` > 无映射**——SCIM 映射非空时按用户所有 SCIM 组中的最高角色同步、未命中降为 `user`；未配置 SCIM 映射时回退 SSO 映射；两者都为空时**只同步成员关系、不改角色**。组改名/成员变化/删除后重算受影响用户。角色写入只走 `permission_service.set_org_admin`，`users.role` 仅作展示标签，绝不写 `is_superuser`。
 
@@ -244,7 +244,7 @@ DocMind/
 │   └── docker-compose.yml           # 基础设施与全量编排
 ├── frontend/
 │   └── src/
-│       ├── views/                   # 页面（29 个页面模块，54 条路由记录 / 49 条具名路由）
+│       ├── views/                   # 页面（28 个页面模块，54 条路由记录 / 49 条具名路由）
 │       ├── components/ · api/ · stores/ · router/ · composables/ · locales/
 └── docs/                            # 架构页 / 使用手册 / 决策记录 / 指标口径
 ```
@@ -542,7 +542,7 @@ Swagger 文档：`http://localhost:8000/docs`（OpenAPI：`/api/v1/openapi.json`
 ## 设计取舍（面试最常问的五个问题）
 
 1. **为什么是 PER，而不是单轮 ReAct？** 企业任务需要「先规划、可回放、能解释」。Planner 产出可审阅的步骤 DAG，Executor 依赖感知并行执行，Reflector 在结束前自检；每次运行都有 RunReport 与回放快照——出问题能复盘，而不是只剩一段聊天记录。
-2. **为什么把 `original_text` 和检索增强文本分开？** 检索要的是召回率，引用要的是可核验。长文档会拼接摘要增强文本（E）参与评分，但证据出口只放解析原文（O），并用 `text_provenance` 标记来源；legacy 文档显式 409 `SOURCE_ORIGINAL_UNAVAILABLE`，绝不把增强文本伪装成原文。
+2. **为什么把 `original_text` 和检索增强文本分开？** 检索要的是召回率，引用要的是可核验。长文档会拼接摘要增强文本（E）参与评分，但证据出口以解析原文（O）为准，并用 `text_provenance` 标记来源。默认 `compat` 迁移模式允许尚未重建的 legacy 文档回退检索文本，但必须显式标记 `legacy_unverified`；`strict` 模式对无原文的文档显式 409 `SOURCE_ORIGINAL_UNAVAILABLE`，绝不把增强文本伪装成原文。
 3. **为什么「不能核验」是一个状态，而不是一个异常？** 合同核验里「文档缺版本身份/是 legacy/跨版本族」都是业务事实，必须让用户看到原因码（`side:reason`）并阻止流程继续；异常只留给真正的程序错误。`blocked` 案件不能选择证据、不能完成，更不会被导出成「已核验」。
 4. **为什么评测门禁要进 CI？** 检索/生成质量的退化是静默的。把 80 条 golden set 的七项指标做成零容差门禁，任何下跌直接红；基线更新必须走显式 PR——把「质量不可静默回退」变成流程约束，而不是人的自觉。
 5. **为什么合同核验先做规则 + 人工，而不是 LLM 抽取？** 先建立可判定的 gold 与证据链：规则只输出「期限值/单位、起算事件、条件、例外」这类可逐字段比对的文本事实，无法确定就标 `ambiguous`/`not_found`；人工逐项决策并留痕。等 golden 稳定后，再考虑用模型增强，而不是让模型直接产出不可复核的结论。
@@ -601,7 +601,7 @@ make eval-ci                                    # 评测门禁（CI 同口径）
 cd ../frontend && npm run test                  # 前端测试
 ```
 
-测试基线（冻结快照 2026-10-15）：后端 `pytest tests/` **2223 passed / 51 skipped**（0 failed）；前端 **861 passed**（128 个测试文件）+ `vue-tsc --noEmit` 0 错误。数字随 CI 实时演进——CI 是唯一真源，本页只记录冻结快照；口径见 `docs/METRICS.md`。
+测试口径（代码派生，2026-12-12）：后端 **580 个测试文件**、前端 **324 个测试文件**，合计 **904 个测试文件**（由 `docs/facts.json` 在 CI 自动校验）。通过/跳过/失败数以 CI 为唯一真源，本页不再记录易失的 passed 快照；口径见 `docs/METRICS.md`。
 
 ---
 

@@ -279,6 +279,9 @@ def test_required_doc_anchor_missing_is_reported(tmp_path):
             "frontend_routes": 34,
             "registered_tools": 33,
             "default_tools": 12,
+            "backend_test_files": 0,
+            "frontend_test_files": 0,
+            "test_files_total": 0,
         },
     )
     assert any("锚点缺失" in problem for problem in problems)
@@ -291,7 +294,8 @@ def test_optional_doc_anchor_missing_is_allowed(tmp_path):
         "可调用 33 个工具。Tool Registry (33)。\n"
         "**33 个内置工具**。合计 33 个内置工具。默认注入 12 个工具。\n"
         "22 个端点模块。注册 22 个模块。端点实现（22 个文件）。\n"
-        "34 条路由。20 种 SSE 事件。SSE 事件类型（20 种）。\n",
+        "34 条路由。20 种 SSE 事件。SSE 事件类型（20 种）。\n"
+        "后端 **0 个测试文件**、前端 **0 个测试文件**，合计 **0 个测试文件**。\n",
         encoding="utf-8",
     )
     problems = checker.check_doc_anchors(
@@ -303,6 +307,9 @@ def test_optional_doc_anchor_missing_is_allowed(tmp_path):
             "frontend_routes": 34,
             "registered_tools": 33,
             "default_tools": 12,
+            "backend_test_files": 0,
+            "frontend_test_files": 0,
+            "test_files_total": 0,
         },
     )
     assert problems == []
@@ -374,7 +381,8 @@ def _make_mini_repo(tmp_path: Path) -> Path:
         "端点实现（1 个文件）\n"
         "共 1 条路由。\n"
         "共 2 种 SSE 事件。\n"
-        "SSE 事件类型（2 种）\n",
+        "SSE 事件类型（2 种）\n"
+        "后端 **0 个测试文件**、前端 **0 个测试文件**，合计 **0 个测试文件**。\n",
         encoding="utf-8",
     )
     facts = {
@@ -388,6 +396,9 @@ def _make_mini_repo(tmp_path: Path) -> Path:
             "default_tools": 2,
             "http_route_decorators": 1,
             "websocket_route_decorators": 1,
+            "backend_test_files": 0,
+            "frontend_test_files": 0,
+            "test_files_total": 0,
         },
     }
     (root / "docs" / "facts.json").write_text(
@@ -431,6 +442,9 @@ def _mini_facts() -> dict[str, int]:
         "default_tools": 2,
         "http_route_decorators": 1,
         "websocket_route_decorators": 1,
+        "backend_test_files": 0,
+        "frontend_test_files": 0,
+        "test_files_total": 0,
     }
 
 

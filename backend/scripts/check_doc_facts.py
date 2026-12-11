@@ -72,6 +72,9 @@ FACT_KEYS = (
     "default_tools",
     "http_route_decorators",
     "websocket_route_decorators",
+    "backend_test_files",
+    "frontend_test_files",
+    "test_files_total",
 )
 
 # 需要在文档中至少出现一次的事实（HTTP 装饰器数不在对外文档里陈述，不强制）。
@@ -82,6 +85,9 @@ REQUIRED_DOC_FACTS = frozenset(
         "frontend_routes",
         "registered_tools",
         "default_tools",
+        "backend_test_files",
+        "frontend_test_files",
+        "test_files_total",
     }
 )
 
@@ -624,6 +630,43 @@ def derive_route_decorators(endpoints_dir: Path) -> tuple[list[str], list[str]]:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# 测试文件计数（批次六十九：用代码派生替代易失的 passed 快照）
+# ──────────────────────────────────────────────────────────────────────────────
+
+_FRONTEND_TEST_SUFFIXES = (".spec.ts", ".test.ts", ".spec.tsx", ".test.tsx")
+
+
+def derive_test_file_counts(root: Path = REPO_ROOT) -> tuple[int, int, int]:
+    """返回 (后端测试文件数, 前端测试文件数, 合计)。
+
+    口径是**静态测试文件**，不是 passed/skipped 运行结果：后者只能由 CI 证明。
+    文档不得再写死易失的 passed 快照；文件数由本派生器与 facts JSON 守护。
+    """
+    root = Path(root)
+    backend_tests = root / "backend" / "tests"
+    frontend_src = root / "frontend" / "src"
+    # 合成仓库（判别力测试）可以没有测试目录；真实仓库存在目录却数不到文件
+    # 仍按 DerivationError 失败关闭。
+    if not backend_tests.is_dir():
+        return 0, 0, 0
+    backend_files = sorted(p for p in backend_tests.rglob("test_*.py") if p.is_file())
+    if not backend_files:
+        raise DerivationError(f"{backend_tests}: 未找到 test_*.py 测试文件")
+    frontend_files = (
+        sorted(
+            p
+            for p in frontend_src.rglob("*")
+            if p.is_file() and p.name.endswith(_FRONTEND_TEST_SUFFIXES)
+        )
+        if frontend_src.is_dir()
+        else []
+    )
+    backend_count = len(backend_files)
+    frontend_count = len(frontend_files)
+    return backend_count, frontend_count, backend_count + frontend_count
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # 聚合派生
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -633,6 +676,7 @@ def derive_all(root: Path = REPO_ROOT) -> dict[str, int]:
     root = Path(root)
     backend = root / "backend"
     http, websocket = derive_route_decorators(backend / "app" / "api" / "v1" / "endpoints")
+    backend_test_files, frontend_test_files, test_files_total = derive_test_file_counts(root)
     return {
         "sse_event_types": len(derive_sse_event_types(backend / "app" / "agent" / "events.py")),
         "endpoint_modules": len(
@@ -650,6 +694,9 @@ def derive_all(root: Path = REPO_ROOT) -> dict[str, int]:
         ),
         "http_route_decorators": len(http),
         "websocket_route_decorators": len(websocket),
+        "backend_test_files": backend_test_files,
+        "frontend_test_files": frontend_test_files,
+        "test_files_total": test_files_total,
     }
 
 
@@ -921,6 +968,71 @@ DOC_ANCHORS: tuple[DocAnchor, ...] = (
         "docs/USER_GUIDE_EN.md",
         r"\*\*(\d+) endpoint modules\*\*",
         "endpoint modules (user guide)",
+    ),
+    # ── 测试文件数（批次六十九：用代码派生替代易失的 passed 快照）──
+    DocAnchor(
+        "backend_test_files", "README.md", r"后端 \*\*(\d+) 个测试文件\*\*", "后端测试文件数"
+    ),
+    DocAnchor(
+        "frontend_test_files", "README.md", r"前端 \*\*(\d+) 个测试文件\*\*", "前端测试文件数"
+    ),
+    DocAnchor("test_files_total", "README.md", r"合计 \*\*(\d+) 个测试文件\*\*", "测试文件总数"),
+    DocAnchor(
+        "backend_test_files",
+        "README_EN.md",
+        r"backend \*\*(\d+) test files\*\*",
+        "backend test files",
+    ),
+    DocAnchor(
+        "frontend_test_files",
+        "README_EN.md",
+        r"frontend \*\*(\d+) test files\*\*",
+        "frontend test files",
+    ),
+    DocAnchor(
+        "test_files_total",
+        "README_EN.md",
+        r"\*\*(\d+) test files\*\* in total",
+        "test files total",
+    ),
+    DocAnchor(
+        "backend_test_files",
+        "docs/architecture.html",
+        r"后端 (\d+) 个测试文件",
+        "后端测试文件数（测试体系）",
+    ),
+    DocAnchor(
+        "frontend_test_files",
+        "docs/architecture.html",
+        r"前端 (\d+) 个测试文件",
+        "前端测试文件数（测试体系）",
+    ),
+    DocAnchor(
+        "test_files_total",
+        "docs/architecture.html",
+        r"(\d+) 个测试文件（静态派生）",
+        "测试文件总数（静态派生）",
+    ),
+    DocAnchor(
+        "test_files_total", "docs/index.html", r"(\d+) 个测试文件（静态派生）", "测试文件总数"
+    ),
+    DocAnchor(
+        "backend_test_files",
+        "docs/product-definition.md",
+        r"后端 (\d+) 个测试文件",
+        "后端测试文件数",
+    ),
+    DocAnchor(
+        "frontend_test_files",
+        "docs/product-definition.md",
+        r"前端 (\d+) 个测试文件",
+        "前端测试文件数",
+    ),
+    DocAnchor(
+        "test_files_total",
+        "docs/product-definition.md",
+        r"合计 (\d+) 个测试文件",
+        "测试文件总数",
     ),
 )
 

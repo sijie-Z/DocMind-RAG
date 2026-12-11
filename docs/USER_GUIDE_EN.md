@@ -287,7 +287,7 @@ To change embedding providers:
 | Variable | Default | Notes |
 |----------|---------|-------|
 | `RAG_ENABLE_RERANKER` | `true` | master switch |
-| `RERANK_USE_LOCAL` | `true` | local cross-encoder (`BAAI/bge-reranker-base`), no API key |
+| `RERANK_USE_LOCAL` | `true` | local cross-encoder (`BAAI/bge-reranker-base`); requires the optional `backend/requirements-rerank.txt` (torch/sentence-transformers, ~2GB, not in the default image). Missing deps fall back automatically and expose the real `rerank_provider` in `/health`, `/readyz` and search responses |
 | `RERANK_MODEL` / `RERANK_API_KEY` / `RERANK_API_URL` | empty | cloud rerank; also set `RERANK_USE_LOCAL=false` |
 | `RAG_RERANK_TOP_N` | `20` | candidates to rerank |
 | `RAG_RERANK_TIMEOUT_SECONDS` | `8.0` | timeout triggers degradation (see 3.2) |
@@ -379,7 +379,7 @@ Query
 | Timeout | `RetrievalUnavailableError(kind="timeout")` → also 502; never disguised as "no relevant documents" |
 
 - In strict chat mode, retrieval failure emits an SSE `error`; non-strict mode injects a "retrieval unavailable" notice so the model answers honestly instead of inventing.
-- **Rerank fails open**: unavailable local model, API failure, or LLM rerank failure all degrade to the fused order; the request does not fail. Degraded results are not cached (`reranker.py`, `pipeline.py`).
+- **Rerank fails open**: missing local deps/model, API failure, or LLM rerank failure all degrade to the fused order; the request does not fail. Degradation is no longer silent — `/health`, `/readyz`, search responses and logs expose the real `rerank_provider` / `rerank_degraded`, and degraded results are not cached (`reranker.py`, `pipeline.py`).
 - **A keyword-arm failure aborts that hybrid attempt** (even if the vector arm succeeded); the pipeline retries per sub-query (`RAG_RETRIEVAL_MAX_RETRIES` default 2, i.e. up to 3 attempts).
 - **GraphRAG is an optional third retrieval arm** (`GRAPH_RAG_ENABLED`, off by default): after indexing, entities/mentions/relations are extracted per chunk into MySQL as the source of truth, each with a quote that must be readable from the chunk. At query time, entity linking → 1–2 hop BFS → real chunks filtered by viewer/org ACL → fused into RRF. Graph-arm failures/timeouts degrade to empty without affecting keyword/vector arms. Graphs are visible in the knowledge page (with a retrieval-path/evidence panel) or via `/api/v1/knowledge/graph*`.
 
@@ -463,7 +463,7 @@ Notes:
 - `.doc` / `.xls` / `.ppt` / `.pptx` are **not supported**; uploads are rejected at the entry point with an actionable message. The upload picker now includes `.gif` (first frame only).
 - Image OCR depends on `rapidocr-onnxruntime` (in `requirements.txt`). **Scanned PDFs** need `pytesseract` / `pdf2image` plus system Tesseract/Poppler, which are not default dependencies — scanned PDFs fail without them.
 - Limits: `MAX_FILE_SIZE=100 MB` per file; `USER_STORAGE_LIMIT_BYTES=10 GiB` is currently used for statistics only and is not enforced on upload.
-- Chunking is **semantic** (`semantic_chunker.py`): breakpoints at the 90th percentile of embedding distance, `chunk_max_chars=1200`; short texts (<500 chars) become one chunk; when the text is long enough and summary generation succeeds, each chunk gets a 50-100 char document-summary prefix (contextual retrieval).
+- Chunk boundary detection is **lexical-hash boundary chunking** (`semantic_chunker.py`): deterministic character n-gram hash vectors measure adjacent-window distance and break at the 90th percentile — **not a neural semantic model**. Final chunk vectors are still produced by the real embedding model. `chunk_max_chars=1200`; short texts (<500 chars) become one chunk; when the text is long enough and summary generation succeeds, each chunk gets a 50-100 char document-summary prefix (contextual retrieval).
 - The knowledge page polls every 5 s while documents are pending; failed rows offer "re-parse" and the toolbar offers "rebuild latest failed document", both calling `POST /knowledge/rebuild/{document_id}`.
 
 **What happens after upload**:
