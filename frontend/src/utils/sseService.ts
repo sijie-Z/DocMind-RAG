@@ -11,13 +11,18 @@ const formatQuotaResetAt = (value: unknown): string => {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
 }
 
-/** 组织配额用尽文案（429 ORG_TOKEN_QUOTA_EXCEEDED，四语 i18n）。 */
-const quotaErrorMessage = (detail: Record<string, unknown>): string =>
-  t('errors.orgTokenQuotaExceeded', {
-    used: Number(detail.used ?? 0),
-    quota: Number(detail.quota ?? 0),
-    resetAt: formatQuotaResetAt(detail.reset_at),
-  })
+/** 组织配额用尽文案（429 ORG_TOKEN_QUOTA_EXCEEDED / ORG_COST_QUOTA_EXCEEDED，四语 i18n）。 */
+const quotaErrorMessage = (detail: Record<string, unknown>, code?: unknown): string =>
+  t(
+    code === 'ORG_COST_QUOTA_EXCEEDED'
+      ? 'errors.orgCostQuotaExceeded'
+      : 'errors.orgTokenQuotaExceeded',
+    {
+      used: Number(detail.used ?? 0),
+      quota: Number(detail.quota ?? 0),
+      resetAt: formatQuotaResetAt(detail.reset_at),
+    },
+  )
 import type { SSEMessage } from '@/types/api'
 
 interface RetryOptions {
@@ -195,7 +200,11 @@ class SSEService {
               errorBody = null
             }
           }
-          if (response.status === 429 && errorBody?.error_code === 'ORG_TOKEN_QUOTA_EXCEEDED') {
+          if (
+            response.status === 429 &&
+            (errorBody?.error_code === 'ORG_TOKEN_QUOTA_EXCEEDED' ||
+              errorBody?.error_code === 'ORG_COST_QUOTA_EXCEEDED')
+          ) {
             const rawDetail = errorBody.detail
             const detail =
               rawDetail && typeof rawDetail === 'object'
@@ -204,8 +213,8 @@ class SSEService {
             this.setStatus('error')
             this.emit('error', {
               type: 'error',
-              code: 'ORG_TOKEN_QUOTA_EXCEEDED',
-              content: quotaErrorMessage(detail),
+              code: errorBody.error_code,
+              content: quotaErrorMessage(detail, errorBody.error_code),
               detail,
             } as SSEMessage)
             return false

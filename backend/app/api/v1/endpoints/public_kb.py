@@ -40,6 +40,7 @@ from app.exceptions import (
     AppError,
     ExternalServiceError,
     NotFoundError,
+    QuotaExceededError,
     RateLimitError,
     ServiceUnavailableError,
 )
@@ -541,6 +542,15 @@ async def search_public_kb(
             _check_invalid_rate_limit(request)
             raise
         _check_link_rate_limit(token)
+        # 批次六十一：检索期可能触发 LLM 查询改写——匿名入口同样受组织预算
+        # 约束；拒绝时只回重置时间（不回显组织用量/配额）。
+        try:
+            await organization_settings_service.ensure_monthly_quota(
+                db, publication.organization_id, user=None
+            )
+        except QuotaExceededError as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            raise type(exc)(detail={"reset_at": detail.get("reset_at")}) from None
         results = await service.public_search(
             db,
             publication=publication,
@@ -845,9 +855,15 @@ async def chat_public_kb(
         history, history_mask_mapping = service.mask_chat_history(history)
         # 首帧前：日预算 + 组织月度配额（两者都是 429，但错误码/语义不同）。
         await service.ensure_daily_budget(db, publication)
-        await organization_settings_service.ensure_monthly_quota(
-            db, publication.organization_id, user=None
-        )
+        try:
+            await organization_settings_service.ensure_monthly_quota(
+                db, publication.organization_id, user=None
+            )
+        except QuotaExceededError as exc:
+            # 匿名公开入口不得回显组织用量/配额（租户信息最小化）：只保留
+            # 重置时间，error_code 仍区分 token/cost 供前端选择文案。
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            raise type(exc)(detail={"reset_at": detail.get("reset_at")}) from None
         context, citations = await service.public_chat_context(
             db, publication=publication, query=message
         )

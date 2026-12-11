@@ -1420,7 +1420,11 @@ def _summary_prompt(messages: list[ChatMessage]) -> str:
 
 
 async def _llm_summary(
-    db: AsyncSession, *, user_id: int, messages: list[ChatMessage]
+    db: AsyncSession,
+    *,
+    user_id: int,
+    messages: list[ChatMessage],
+    organization_id: int | None = None,
 ) -> tuple[str, str]:
     """调用已配置的 LLM 生成摘要；不可用/失败一律显式抛 503，绝不伪造成功。
 
@@ -1461,6 +1465,27 @@ async def _llm_summary(
         ) from exc
     if not content:
         raise BranchSummaryUnavailableError(detail={"reason": "empty_completion"})
+    # 批次六十一：摘要也是真实 LLM 成本面——usage 有值就记账（旁路失败不
+    # 影响摘要结果），使配额聚合覆盖该入口。
+    try:
+        from app.api.v1.endpoints.token_usage import record_token_usage
+
+        usage = getattr(response, "usage", None)
+        tokens_in = int(getattr(usage, "prompt_tokens", 0) or 0)
+        tokens_out = int(getattr(usage, "completion_tokens", 0) or 0)
+        if tokens_in > 0 or tokens_out > 0:
+            await record_token_usage(
+                db=db,
+                user_id=user_id,
+                organization_id=organization_id,
+                model=resolution.model,
+                source="session_summary",
+                input_tokens=tokens_in,
+                output_tokens=tokens_out,
+                feature="session_summary",
+            )
+    except Exception:  # noqa: BLE001 — 记账旁路
+        logger.warning("会话摘要 token 记账失败（不影响摘要结果）")
     return content[:BRANCH_SUMMARY_MAX_CHARS], resolution.model
 
 
@@ -1516,7 +1541,21 @@ async def summarize_branch(
         summary = _extractive_summary(messages)
         model_name = "fake"
     else:
-        summary, model_name = await _llm_summary(db, user_id=user_id, messages=messages)
+        # 批次六十一：LLM 摘要前过组织预算闸门（无组织上下文按显式策略放行）。
+        from app.models.user import User
+        from app.services.organization_settings_service import organization_settings_service
+
+        effective_org_id = (
+            organization_id if organization_id is not None else session.organization_id
+        )
+        user = await db.get(User, user_id)
+        await organization_settings_service.ensure_monthly_quota(db, effective_org_id, user=user)
+        summary, model_name = await _llm_summary(
+            db,
+            user_id=user_id,
+            messages=messages,
+            organization_id=effective_org_id,
+        )
 
     if not summary:
         # 全部消息正文为空：与「无消息」同口径，清掉旧摘要、不落占位摘要。

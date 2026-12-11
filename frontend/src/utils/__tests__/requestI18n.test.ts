@@ -99,6 +99,21 @@ describe('响应拦截器 · 全局错误 toast 跟随语言（en）', () => {
     expect(toast).not.toContain('2026-12-01T00:00:00+00:00')
   })
 
+  it('429 ORG_COST_QUOTA_EXCEEDED → 英文成本配额文案（used/quota/reset_at）', async () => {
+    await reject(429, {
+      data: {
+        error_code: 'ORG_COST_QUOTA_EXCEEDED',
+        detail: { used: 150, quota: 100, reset_at: '2026-12-01T00:00:00+00:00' },
+      },
+    })
+    const toast = lastToast()
+    expect(toast).toContain('150')
+    expect(toast).toContain('100')
+    expect(toast).toContain('cost quota')
+    expect(toast).not.toBe('Too many requests. Please try again later.')
+    expect(toast).not.toContain('2026-12-01T00:00:00+00:00')
+  })
+
   it('400 后端 detail 原样展示（不被通用文案覆盖）', async () => {
     await reject(400, { data: { detail: 'field is required' } })
     expect(lastToast()).toBe('field is required')

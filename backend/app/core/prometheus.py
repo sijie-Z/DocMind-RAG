@@ -376,6 +376,33 @@ def _build_metrics() -> dict[str, Any]:
     m["AGENT_WORKER_INFLIGHT_RUNS"] = Gauge(
         "agent_worker_inflight_runs", "Currently executing agent runs in this worker"
     )
+    # 组织预算策略（批次六十一）：读取失败 fail-open 与告警派发失败都必须
+    # 有可观测计数——降级不得静默。
+    m["BUDGET_POLICY_READ_FAILURES"] = Counter(
+        "org_budget_policy_read_failures_total",
+        "Organization budget policy reads that failed open (unlimited)",
+    )
+    m["BUDGET_ALERT_DISPATCH_FAILURES"] = Counter(
+        "org_budget_alert_dispatch_failures_total",
+        "Organization budget alert dispatches that failed (non-blocking)",
+    )
+    m["BUDGET_ALERT_NOTIFY_FAILURES"] = Counter(
+        "org_budget_alert_notify_failures_total",
+        "Organization budget alert notifications that failed per recipient",
+    )
+    m["BUDGET_ALERT_COMMIT_FAILURES"] = Counter(
+        "org_budget_alert_commit_failures_total",
+        "Organization budget alert rows that could not be committed",
+    )
+    m["BUDGET_NO_ORG_CONTEXT_TOTAL"] = Counter(
+        "org_budget_no_org_context_total",
+        "Budget evaluations skipped because the caller has no organization context",
+    )
+    m["BUDGET_UNGATED_SURFACE_TOTAL"] = Counter(
+        "org_budget_ungated_surface_total",
+        "LLM surfaces intentionally outside organization budget policy",
+        ["surface"],
+    )
     return m
 
 
@@ -446,6 +473,12 @@ AGENT_APPROVAL_RESUME_TOTAL = _LazyMetric("AGENT_APPROVAL_RESUME_TOTAL")
 AGENT_LEASE_EXPIRY_TOTAL = _LazyMetric("AGENT_LEASE_EXPIRY_TOTAL")
 AGENT_RECONCILE_TOTAL = _LazyMetric("AGENT_RECONCILE_TOTAL")
 AGENT_WORKER_INFLIGHT_RUNS = _LazyMetric("AGENT_WORKER_INFLIGHT_RUNS")
+BUDGET_POLICY_READ_FAILURES = _LazyMetric("BUDGET_POLICY_READ_FAILURES")
+BUDGET_ALERT_DISPATCH_FAILURES = _LazyMetric("BUDGET_ALERT_DISPATCH_FAILURES")
+BUDGET_ALERT_NOTIFY_FAILURES = _LazyMetric("BUDGET_ALERT_NOTIFY_FAILURES")
+BUDGET_ALERT_COMMIT_FAILURES = _LazyMetric("BUDGET_ALERT_COMMIT_FAILURES")
+BUDGET_NO_ORG_CONTEXT_TOTAL = _LazyMetric("BUDGET_NO_ORG_CONTEXT_TOTAL")
+BUDGET_UNGATED_SURFACE_TOTAL = _LazyMetric("BUDGET_UNGATED_SURFACE_TOTAL")
 
 
 # issue #301：启用但构建失败时的自曝输出（注释行 + 一个 gauge 样本）。

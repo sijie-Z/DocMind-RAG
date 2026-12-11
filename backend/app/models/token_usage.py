@@ -4,7 +4,7 @@ Token usage tracking model — per-user LLM cost accounting.
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
 
@@ -15,6 +15,8 @@ class TokenUsageRecord(Base):
     """Token usage record for cost tracking."""
 
     __tablename__ = "token_usage_records"
+    # 迁移 076：组织月度聚合（org + 时间范围）的索引查询路径。
+    __table_args__ = (Index("ix_token_usage_records_org_created", "organization_id", "created_at"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(

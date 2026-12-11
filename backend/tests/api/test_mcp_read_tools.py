@@ -782,3 +782,45 @@ async def test_invalid_params_are_bounded_tool_errors_not_500(env):
     assert "greater than or equal to 1" in _tool_text(bad_size)
     assert "greater than or equal to 1" in _tool_text(bad_page)
     assert "archived" in _tool_text(bad_status)
+
+
+# ── 批次六十一：检索工具组织预算闸门 ─────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_search_knowledge_base_blocked_by_org_quota(env):
+    """MCP search_knowledge_base 在检索/查询改写前受组织预算约束。"""
+    from datetime import UTC, datetime
+
+    from app.models.organization_settings import OrganizationSettings
+    from app.models.token_usage import TokenUsageRecord
+
+    async with env.factory() as db:
+        db.add_all(
+            [
+                OrganizationSettings(organization_id=ORG_ID, monthly_cost_quota_usd=1),
+                TokenUsageRecord(
+                    user_id=USER_ID,
+                    organization_id=ORG_ID,
+                    model="m",
+                    source="rag_chat",
+                    input_tokens=1,
+                    output_tokens=0,
+                    cost_usd=5.0,
+                    created_at=datetime.now(UTC),
+                ),
+            ]
+        )
+        await db.commit()
+
+    raw = await env.make_key()
+    async with _sdk_session(env, raw) as session:
+        await session.initialize()
+        result = await session.call_tool("search_knowledge_base", {"query": "合同"})
+
+    assert result.is_error is True
+    text = result.content[0].text if result.content else ""
+    assert "quota" in text.lower()
+    assert "5" not in text
+    detail = json.loads(env.audit.calls[-1]["detail"])
+    assert detail["outcome"] == "quota"

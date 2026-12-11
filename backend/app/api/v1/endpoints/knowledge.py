@@ -300,6 +300,11 @@ async def search_knowledge(
     else:
         effective_org_id = await require_organization(current_user, db)
 
+    # 批次六十一：检索期可能触发 LLM 查询改写——调用前过组织预算闸门。
+    await organization_settings_service.ensure_monthly_quota(
+        db, effective_org_id, user=current_user
+    )
+
     try:
         # issue #225 决策 7A：显式 search_mode（hybrid/vector/keyword）强制本次
         # 检索臂组合；缺省（None）走自动路由。旧的 `search_type` 兜底已移除——
@@ -451,6 +456,11 @@ async def get_search_suggestions(
     effective_org_id = await require_organization(current_user, db)
     if not current_user.is_superuser and organization_id != effective_org_id:
         raise AuthorizationError("无权访问该组织的知识库")
+
+    # 批次六十一：复杂查询建议可能触发 LLM 分解——建议前过组织预算闸门。
+    await organization_settings_service.ensure_monthly_quota(
+        db, effective_org_id, user=current_user
+    )
 
     try:
         suggestions = await knowledge_service.get_search_suggestions(
@@ -1530,6 +1540,8 @@ async def _execute_retrieval_eval(
 ):
     """运行评测的共用实现；默认不写库，仅显式 persist/专用端点才固化运行。"""
     org_id = await _retrieval_eval_org_id(current_user, db)
+    # 批次六十一：评测每条用例都会走检索（含 LLM 查询改写）——开跑前闸门。
+    await organization_settings_service.ensure_monthly_quota(db, org_id, user=current_user)
     cases = await retrieval_eval_service.load_cases(
         db, organization_id=org_id, case_ids=body.case_ids
     )

@@ -105,12 +105,13 @@ async def execute_agent_run(request: RunRequest) -> RunOutcome:
             )
     except QuotaExceededError as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {}
+        # 批次六十一：token / 成本两种硬停共用该 catch，原因文案必须取
+        # 异常自身的 message（ORG_TOKEN_... / ORG_COST_...），不得写死 token。
         reason = (
-            "组织 token 配额已用尽，本次未执行"
-            f"（used={detail.get('used')} / quota={detail.get('quota')}）"
+            f"{exc.message}，本次未执行（used={detail.get('used')} / quota={detail.get('quota')}）"
         )
         # CodeQL：完全不记录任务 id / 配额数值等派生数据（固定文案、无参数）。
-        logger.warning("定时任务因组织 token 配额已用尽而跳过执行")
+        logger.warning("定时任务因组织配额已用尽而跳过执行")
         return RunOutcome(ScheduleRunStatus.FAILED.value, None, error=reason)
 
     agent_task_id: str | None = None

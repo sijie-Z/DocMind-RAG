@@ -28,6 +28,7 @@ from sqlalchemy import (
     String,
     Text,
 )
+from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
 
@@ -75,7 +76,9 @@ class UserSkillDraft(Base):
     script_entry: Mapped[str | None] = mapped_column(
         String(64), comment="可选脚本入口文件名（仅 .py）"
     )
-    script_source: Mapped[str | None] = mapped_column(Text, comment="可选脚本源码")
+    script_source: Mapped[str | None] = mapped_column(
+        Text().with_variant(mysql.LONGTEXT(), "mysql"), comment="可选脚本源码"
+    )
     script_sha256: Mapped[str | None] = mapped_column(String(64), comment="脚本内容哈希")
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="draft", comment="draft/submitted/discarded"
@@ -87,11 +90,13 @@ class UserSkillDraft(Base):
         Integer, comment="提交后落到的 pending 版本号"
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql"),
         server_default=func.now(),
         nullable=False,
         comment="创建时间",
     )
     updated_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), onupdate=func.now(), comment="更新时间"
+        DateTime(timezone=True).with_variant(mysql.DATETIME(fsp=6), "mysql"),
+        onupdate=func.now(),
+        comment="更新时间",
     )

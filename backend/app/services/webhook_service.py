@@ -585,6 +585,18 @@ class WebhookService:
         answers: FinalAnswerAccumulator | None = None,
     ) -> str:
         """直接调用 ``AgentService.chat``（禁止 HTTP 自调用），使用权威答案。"""
+        # 批次六十一：webhook 触发的 Agent 同样是 LLM 成本入口——预算拒绝按
+        # 终态失败处理（不重试，避免配额耗尽时形成投递重试风暴）。
+        from app.exceptions import QuotaExceededError
+        from app.services.organization_settings_service import enforce_organization_quota
+
+        try:
+            await enforce_organization_quota(
+                AsyncSessionLocal, rule.org_id, user_id=rule.created_by
+            )
+        except QuotaExceededError:
+            raise WebhookDeliveryTerminalError("组织本月配额已用尽，停止本次投递且不重试") from None
+
         answers = answers or FinalAnswerAccumulator()
         async for event in agent.chat(
             query=prompt,

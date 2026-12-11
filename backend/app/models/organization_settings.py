@@ -19,12 +19,15 @@ C4 运行策略（配额在 LLM 入口前检查；白名单经 AgentConfig 注�
 """
 
 from datetime import datetime
+from decimal import Decimal
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     DateTime,
     ForeignKey,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -61,6 +64,21 @@ class OrganizationSettings(Base):
     )
     monthly_token_quota: Mapped[int | None] = mapped_column(
         Integer, comment="月度 token 配额；NULL=不限额"
+    )
+    # 批次六十一：月度成本预算（USD）与告警。成本配额 NULL=不限额；
+    # 阈值默认 [80, 100]（百分比）；告警开关 NULL/True=启用；接收人 NULL/空
+    # = 组织管理员。只存聚合口径，不含任何内容数据。
+    monthly_cost_quota_usd: Mapped[Decimal | None] = mapped_column(
+        Numeric(18, 6), comment="月度成本配额（USD）；NULL=不限额"
+    )
+    budget_warning_thresholds: Mapped[list | None] = mapped_column(
+        JSON, comment="预算告警阈值百分比数组；NULL=[80,100]"
+    )
+    budget_alert_enabled: Mapped[bool | None] = mapped_column(
+        Boolean, comment="预算告警开关；NULL/True=启用"
+    )
+    budget_alert_recipients: Mapped[list | None] = mapped_column(
+        JSON, comment="告警接收人 user id 数组；NULL/空=组织管理员"
     )
     tool_whitelist: Mapped[str | None] = mapped_column(
         Text, comment="工具白名单 JSON 数组；NULL=不限制"

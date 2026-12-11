@@ -997,3 +997,83 @@ async def test_non_superuser_without_permission_is_denied(factory, monkeypatch):
     async with _Ctx(_user(superuser=False), factory) as ac:
         assert (await ac.get(RUNS)).status_code == 403
         assert (await _post_fake(ac)).status_code == 403
+
+
+# ── 批次六十一：组织预算闸门 + 评委 usage 记账 ─────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_judge_blocked_by_org_quota_before_llm(factory, monkeypatch):
+    """judge 模式调用前检查组织配额：超限 429，且不解析评委客户端。"""
+    from app.models.organization_settings import OrganizationSettings
+    from app.models.token_usage import TokenUsageRecord
+
+    monkeypatch.setattr(
+        "app.core.security.permission_service.get_user_permissions",
+        _grant(PermissionType.SEARCH_KNOWLEDGE_BASE),
+    )
+    resolver_calls: list[int] = []
+
+    async def _resolver(_db, _user):
+        resolver_calls.append(1)
+        return _FakeEvaluator(), "test-judge-model"
+
+    monkeypatch.setattr(
+        "app.api.v1.endpoints.answer_quality_eval._judge_evaluator_and_model", _resolver
+    )
+    async with factory() as db:
+        db.add(OrganizationSettings(organization_id=ORG, monthly_token_quota=1))
+        db.add(
+            TokenUsageRecord(
+                user_id=USER_A,
+                organization_id=ORG,
+                model="m",
+                source="rag_chat",
+                input_tokens=5,
+                output_tokens=0,
+                created_at=datetime.now(UTC),
+            )
+        )
+        await db.commit()
+
+    payload = {"mode": "judge", "cases": [_case("quota-j1")]}
+    async with _Ctx(_user(superuser=False), factory) as ac:
+        r = await ac.post(RUNS, json=payload)
+    assert r.status_code == 429, r.text
+    assert r.json()["error_code"] == "ORG_TOKEN_QUOTA_EXCEEDED"
+    assert resolver_calls == [], "配额拒绝必须先于评委客户端解析/LLM 调用"
+
+
+@pytest.mark.asyncio
+async def test_judge_records_evaluator_usage(factory, monkeypatch):
+    """评委真实 usage 写入组织 token 用量（source=answer_quality_eval）。"""
+    monkeypatch.setattr(
+        "app.core.security.permission_service.get_user_permissions",
+        _grant(PermissionType.SEARCH_KNOWLEDGE_BASE),
+    )
+    evaluator = _FakeEvaluator()
+    evaluator.usage_by_model = {"judge-m": (12, 3)}
+
+    async def _resolver(_db, _user):
+        return evaluator, "judge-m"
+
+    monkeypatch.setattr(
+        "app.api.v1.endpoints.answer_quality_eval._judge_evaluator_and_model", _resolver
+    )
+    captured: list[dict] = []
+
+    async def _record(**kwargs):
+        captured.append(kwargs)
+
+    from app.api.v1.endpoints import token_usage as token_usage_module
+
+    monkeypatch.setattr(token_usage_module, "record_token_usage", _record)
+
+    payload = {"mode": "judge", "cases": [_case("usage-j1")]}
+    async with _Ctx(_user(), factory) as ac:
+        r = await ac.post(RUNS, json=payload)
+    assert r.status_code == 200, r.text
+    assert captured and captured[0]["source"] == "answer_quality_eval"
+    assert captured[0]["feature"] == "answer_quality_eval"
+    assert captured[0]["organization_id"] == ORG, "记账组织必须与预算闸门一致（非 NULL）"
+    assert (captured[0]["input_tokens"], captured[0]["output_tokens"]) == (12, 3)

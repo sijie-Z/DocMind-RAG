@@ -208,7 +208,13 @@ async def env(monkeypatch):
             )
             return raw
 
-    async def _set_quota(quota: int | None, used: int = 0):
+    async def _set_quota(
+        quota: int | None,
+        used: int = 0,
+        *,
+        cost_quota: float | None = None,
+        used_cost: float | None = None,
+    ):
         from sqlalchemy import select
 
         async with factory() as session:
@@ -220,7 +226,9 @@ async def env(monkeypatch):
                 )
             ).scalar_one()
             row.monthly_token_quota = quota
-            if used:
+            if cost_quota is not None:
+                row.monthly_cost_quota_usd = cost_quota
+            if used or used_cost:
                 session.add(
                     TokenUsageRecord(
                         user_id=USER_ID,
@@ -229,6 +237,7 @@ async def env(monkeypatch):
                         source="rag_chat",
                         input_tokens=used,
                         output_tokens=0,
+                        cost_usd=used_cost,
                     )
                 )
             await session.commit()
@@ -346,6 +355,16 @@ async def test_quota_exceeded_stream_is_json_429_before_stream(env):
     await env.set_quota(100, used=150)
     response = await _post(env, _body(stream=True))
     error = _assert_openai_error(response, 429, code="ORG_TOKEN_QUOTA_EXCEEDED")
+    assert error["type"] == "insufficient_quota"
+    assert env.fake.search_calls == []
+    assert env.fake.stream_calls == []
+
+
+async def test_cost_quota_exceeded_is_429_before_retrieval_and_llm(env):
+    """批次六十一：成本硬停同样映射 insufficient_quota，且先于检索/LLM。"""
+    await env.set_quota(1_000_000, used=1, cost_quota=1, used_cost=5.0)
+    response = await _post(env)
+    error = _assert_openai_error(response, 429, code="ORG_COST_QUOTA_EXCEEDED")
     assert error["type"] == "insufficient_quota"
     assert env.fake.search_calls == []
     assert env.fake.stream_calls == []

@@ -39,6 +39,24 @@ describe('agentApi.chat · 组织配额 429', () => {
     expect(onEvent).not.toHaveBeenCalled()
   })
 
+  it('成本配额用尽：抛出本地化成本文案（ORG_COST_QUOTA_EXCEEDED）', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 429,
+        json: async () => ({
+          success: false,
+          error_code: 'ORG_COST_QUOTA_EXCEEDED',
+          detail: { used: 5, quota: 1, reset_at: '2026-12-01T00:00:00+00:00' },
+        }),
+      }),
+    )
+    const onEvent = vi.fn()
+    await expect(agentApi.chat('你好', onEvent)).rejects.toThrow(/成本配额/)
+    expect(onEvent).not.toHaveBeenCalled()
+  })
+
   it('非配额 429 仍按状态码报错（不误标为配额）', async () => {
     vi.stubGlobal(
       'fetch',

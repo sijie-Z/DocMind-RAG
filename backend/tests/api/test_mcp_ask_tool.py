@@ -224,6 +224,7 @@ async def env(monkeypatch):
 
     async def set_org_settings(**values) -> None:
         used_tokens = int(values.pop("used_tokens", 0))
+        used_cost = float(values.pop("used_cost", 0.0))
         async with factory() as session:
             row = (
                 (
@@ -241,7 +242,7 @@ async def env(monkeypatch):
                 session.add(row)
             for key, value in values.items():
                 setattr(row, key, value)
-            if used_tokens:
+            if used_tokens or used_cost:
                 session.add(
                     TokenUsageRecord(
                         user_id=USER_ID,
@@ -250,6 +251,7 @@ async def env(monkeypatch):
                         source="seed",
                         input_tokens=used_tokens,
                         output_tokens=0,
+                        cost_usd=used_cost or None,
                     )
                 )
             await session.commit()
@@ -428,6 +430,25 @@ async def test_ask_quota_exceeded_before_retrieval_and_llm(env):
     assert "Organization monthly token quota exceeded" in text
     # 安全文案不回显用量数字/内部异常。
     assert "150" not in text
+    assert env.fake.retrieve_calls == []
+    assert env.fake.completion_calls == []
+    env.usage_recorder.assert_not_awaited()
+    detail = json.loads(env.audit.calls[-1]["detail"])
+    assert detail["outcome"] == "quota"
+
+
+async def test_ask_cost_quota_exceeded_before_retrieval_and_llm(env):
+    """批次六十一：成本配额同样在检索/LLM 之前硬停，安全文案不回显金额。"""
+    await env.set_org_settings(monthly_cost_quota_usd=1, used_cost=5.0)
+    env.fake.retrieve_results = [{"document_id": "doc-a", "filename": "a.pdf", "score": 0.5}]
+    raw = await env.make_key()
+
+    result = await _call(env, raw, {"query": "question"})
+
+    assert result.is_error is True
+    text = _tool_text(result)
+    assert "Organization monthly cost quota exceeded" in text
+    assert "5" not in text
     assert env.fake.retrieve_calls == []
     assert env.fake.completion_calls == []
     env.usage_recorder.assert_not_awaited()

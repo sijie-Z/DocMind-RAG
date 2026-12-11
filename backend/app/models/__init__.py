@@ -5,6 +5,7 @@ from app.models.answer_quality_eval import AnswerQualityEvalRun
 from app.models.api_key import ApiKey
 from app.models.artifact import ARTIFACT_KINDS, ARTIFACT_STATUSES, AgentArtifact
 from app.models.artifact_share import AgentArtifactShare
+from app.models.budget_alert import BUDGET_ALERT_KINDS, BUDGET_ALERT_STATUSES, BudgetAlert
 from app.models.chat import ChatMessage, ChatSession, DeletedChatSession
 from app.models.document import Document
 from app.models.eval_rubric import EvalRubric, EvalRubricRun, EvalRubricVersion
@@ -99,6 +100,9 @@ __all__ = [
     "ARTIFACT_KINDS",
     "ARTIFACT_STATUSES",
     "AgentArtifactShare",
+    "BudgetAlert",
+    "BUDGET_ALERT_KINDS",
+    "BUDGET_ALERT_STATUSES",
     "WorkspaceFile",
     "WorkspaceUsage",
     "WorkspaceObject",

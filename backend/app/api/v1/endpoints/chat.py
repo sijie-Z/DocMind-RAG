@@ -1345,6 +1345,10 @@ async def chat_parse_upload(
     # 的 require_organization 口径一致），不再把空串 / "0" 传给解析器。
     org_id = await require_organization(current_user, db)
 
+    # 批次六十一：parse_local_file 会对长文本调用 LLM 生成背景摘要——解析/摘要
+    # 之前先过组织预算闸门；拒绝时不落临时文件、不调用解析器。
+    await organization_settings_service.ensure_monthly_quota(db, org_id, user=current_user)
+
     if not file.filename:
         raise ValidationError("文件名不能为空")
 

@@ -18,24 +18,50 @@
 审计），白名单经 ``AgentConfig.tool_whitelist`` 注入 schema 与执行层。
 """
 
+import asyncio
 import json
 import logging
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Callable
 
-from sqlalchemy import func, select
+from sqlalchemy import distinct, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.exceptions import QuotaExceededError
+from app.core.prometheus import (
+    BUDGET_ALERT_COMMIT_FAILURES,
+    BUDGET_ALERT_DISPATCH_FAILURES,
+    BUDGET_ALERT_NOTIFY_FAILURES,
+    BUDGET_NO_ORG_CONTEXT_TOTAL,
+    BUDGET_POLICY_READ_FAILURES,
+)
+from app.exceptions import OrgCostQuotaExceededError, QuotaExceededError
+from app.models.budget_alert import BudgetAlert
+from app.models.organization import user_organization
 from app.models.organization_settings import OrganizationSettings
+from app.models.rbac import (
+    ORG_ADMIN_ROLE_NAME,
+    Role,
+    user_organization_role_association,
+)
 from app.models.token_usage import TokenUsageRecord
+from app.models.user import User
+from app.services import notification_service
 from app.services.audit_service import audit_service
 
 logger = logging.getLogger(__name__)
+
+# 批次六十一：入口级预算检查（短会话封装）的最长等待。管理面策略库/连接池
+# 抖动不得把 worker 启动或请求入口拖住；超时按 fail-open + metric 处理。
+QUOTA_CHECK_TIMEOUT_SECONDS = 3.0
+
+# 批次六十一：默认预算告警阈值（配额百分比）。NULL = 使用该默认值；
+# 显式 [] = 不产生阈值告警（告警开关另有一层）。
+DEFAULT_BUDGET_WARNING_THRESHOLDS: tuple[int, ...] = (80, 100)
 
 
 def _as_integer_scalar(value: Any) -> int | None:
@@ -56,6 +82,34 @@ def _as_integer_scalar(value: Any) -> int | None:
             return None
         return int(value)
     return None
+
+
+def _as_decimal_scalar(value: Any) -> Decimal | None:
+    """DB 标量 → 有限 Decimal（成本/金额口径的值级闸门）。
+
+    接受真实 int、有限 float、有限 Decimal；bool / 非有限值 / 其它类型
+    一律返回 ``None``，由调用方按读取失败（fail-open + metric）处理。
+    float 经 ``str()`` 转 Decimal，避免二进制表示误差进入配额比较。
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return Decimal(str(value))
+    return None
+
+
+@dataclass(frozen=True)
+class MonthlyUsage:
+    """组织本月聚合用量（token 数 / 成本 USD）——配额判定与展示共用。"""
+
+    tokens: int
+    cost_usd: Decimal
 
 
 @dataclass(frozen=True)
@@ -82,6 +136,12 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     "retrieval_top_k": SettingSpec("retrieval_top_k", lambda: settings.TOP_K_RESULTS, False),
     "allow_privacy_mode": SettingSpec("allow_privacy_mode", lambda: True, False),
     "monthly_token_quota": SettingSpec("monthly_token_quota", lambda: None, False),
+    "monthly_cost_quota_usd": SettingSpec("monthly_cost_quota_usd", lambda: None, False),
+    "budget_warning_thresholds": SettingSpec(
+        "budget_warning_thresholds", lambda: list(DEFAULT_BUDGET_WARNING_THRESHOLDS), False
+    ),
+    "budget_alert_enabled": SettingSpec("budget_alert_enabled", lambda: True, False),
+    "budget_alert_recipients": SettingSpec("budget_alert_recipients", lambda: None, False),
     "tool_whitelist": SettingSpec("tool_whitelist", lambda: None, False),
     "skill_scripts_enabled": SettingSpec("skill_scripts_enabled", lambda: False, False),
 }
@@ -123,8 +183,16 @@ class OrganizationSettingsService:
             raw = getattr(row, key, None) if row is not None else None
             if key == "tool_whitelist":
                 value = self.parse_tool_whitelist(raw)
+            elif key == "budget_warning_thresholds":
+                value = (
+                    self.parse_budget_warning_thresholds(raw) if raw is not None else spec.default()
+                )
+            elif key == "budget_alert_recipients":
+                value = self.parse_budget_alert_recipients(raw)
             else:
                 value = raw if raw is not None else spec.default()
+            if isinstance(value, Decimal):
+                value = float(value)
             out[key] = {
                 "value": value,
                 "source": "organization" if raw is not None else "default",
@@ -180,32 +248,60 @@ class OrganizationSettingsService:
             default_model=model,
         )
 
-    async def get_monthly_usage(self, db: AsyncSession, organization_id: int | None) -> int:
-        """本月已用 token（input + output）；管理端展示 + 配额判定共用。"""
+    @staticmethod
+    def _month_start_utc(now: datetime | None = None) -> datetime:
+        """本月 1 日 00:00 UTC（月度聚合窗口起点）。"""
+        current = now or datetime.now(UTC)
+        return current.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+    async def get_monthly_usage_summary(
+        self, db: AsyncSession, organization_id: int | None
+    ) -> MonthlyUsage:
+        """本月已用 token（input+output）与成本（USD）——一次查询完成。
+
+        配额判定与展示共用同一聚合口径：``token_usage_records`` 按 organizaion
+        过滤、按 UTC 月初截断；成本事实来源是记录行上的 ``cost_usd``。
+        值级闸门与 ``get_monthly_usage`` 同族：MySQL 返回 Decimal、SQLite 返回
+        int/float；类型漂移按 0 处理并留 warning，绝不静默转换。
+        """
         if organization_id is None:
-            return 0
-        month_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            return MonthlyUsage(tokens=0, cost_usd=Decimal("0"))
+        month_start = self._month_start_utc()
         stmt = select(
             func.coalesce(
                 func.sum(TokenUsageRecord.input_tokens + TokenUsageRecord.output_tokens),
                 0,
-            )
+            ),
+            func.coalesce(func.sum(TokenUsageRecord.cost_usd), 0),
         ).where(
             TokenUsageRecord.organization_id == int(organization_id),
             TokenUsageRecord.created_at >= month_start,
         )
-        value = (await db.execute(stmt)).scalar()
-        if value is None:
-            return 0
-        # 值级闸门（与 AgentConfig #319 同族）：MySQL 返回 Decimal、SQLite 返回
-        # int；只接受真实 int / 整数值 Decimal。其它类型（替身/驱动漂移）不得
-        # 被 int() 静默转成 1 而误判配额；如实按 0 处理并留 warning。
-        coerced = _as_integer_scalar(value)
-        if coerced is None:
+        row = (await db.execute(stmt)).one()
+        raw_tokens, raw_cost = row[0], row[1]
+        tokens = _as_integer_scalar(raw_tokens)
+        if tokens is None:
             # CodeQL：DB 标量类型（派生值）按敏感数据处理——完全固定文案、无参数。
-            logger.warning("组织月度用量读取值类型漂移，按 0 处理")
-            return 0
-        return max(0, coerced)
+            logger.warning("组织月度 token 用量读取值类型漂移，按 0 处理")
+            tokens = 0
+        cost = _as_decimal_scalar(raw_cost)
+        if cost is None:
+            # CodeQL：同上去参数化，固定文案。
+            logger.warning("组织月度成本用量读取值类型漂移，按 0 处理")
+            cost = Decimal("0")
+        return MonthlyUsage(tokens=max(0, tokens), cost_usd=max(Decimal("0"), cost))
+
+    async def get_monthly_usage(self, db: AsyncSession, organization_id: int | None) -> int:
+        """本月已用 token（input + output）；管理端展示 + 配额判定共用。"""
+        summary = await self.get_monthly_usage_summary(db, organization_id)
+        return summary.tokens
+
+    async def get_monthly_cost_usage(
+        self, db: AsyncSession, organization_id: int | None
+    ) -> Decimal:
+        """本月已用成本（USD）；成本配额判定 + 管理端展示共用。"""
+        summary = await self.get_monthly_usage_summary(db, organization_id)
+        return summary.cost_usd
 
     async def get_tool_whitelist(
         self, db: AsyncSession, organization_id: int | None
@@ -255,80 +351,138 @@ class OrganizationSettingsService:
         user: Any = None,
         request: Any = None,
     ) -> None:
-        """入口级月度 token 配额检查（批次十四 C4）。
+        """入口级月度预算检查（token 配额 + 成本配额，批次十四 C4 / 六十一）。
+
+        单一评估器：所有 LLM / RAG / Agent / 工作流 / 调度 / 公开 KB / MCP
+        入口在调用前复用本方法，不在各入口重复实现阈值语义。
 
         语义（与计划书一致）：
-        - 无组织上下文 / 配额 NULL → 放行（旧行为不变：不限额）；
-        - 本月 ``used >= quota`` → ``QuotaExceededError``（429，
-          ``ORG_TOKEN_QUOTA_EXCEEDED``，detail 带 used/quota/reset_at）；
-        - 显式 ``user.is_superuser`` → 放行，并写审计
-          ``org_token_quota_bypass``（审计失败只 warning，不反噬请求）；
-        - **读取失败 fail-open**：管理面策略库抖动不得把正常聊天打死；配额
-          按 NULL（不限额）处理并留 warning 供观测。
+        - 无组织上下文 / 两种配额都为 NULL → 放行（不限额）；
+        - token 本月 ``used >= quota`` → ``QuotaExceededError``（429，
+          ``ORG_TOKEN_QUOTA_EXCEEDED``）；
+        - 成本本月 ``used >= quota`` → ``OrgCostQuotaExceededError``（429，
+          ``ORG_COST_QUOTA_EXCEEDED``）；两者 detail 均带 used/quota/reset_at；
+        - 显式 ``user.is_superuser`` → 放行，并按命中口径写审计
+          ``org_token_quota_bypass`` / ``org_cost_quota_bypass``（审计失败只
+          warning，不反噬请求）；
+        - 达到告警阈值时尽力派发去重通知；**告警失败绝不阻断业务**；
+        - **读取失败 fail-open**：管理面策略库抖动不得把正常聊天打死；按
+          不限额处理并留 warning + metric 供观测。
 
-        v1 **不预扣**：并发请求只在进入时各读一次 SUM，允许短暂超限（计划书
+        v1 **不预扣**：并发请求只在进入时各读一次聚合，允许短暂超限（计划书
         明确接受）。本方法必须在任何 LLM 调用 / SSE 首帧之前调用。
         """
         if organization_id is None:
+            # 显式策略：无组织上下文的内部任务（reconcile/内部维护）不归属任何
+            # 租户预算，按不限额放行；用独立计数留痕，绝不静默。
+            BUDGET_NO_ORG_CONTEXT_TOTAL.inc()
             return
         try:
             row = await self.get_row(db, organization_id)
-            raw_quota = getattr(row, "monthly_token_quota", None) if row is not None else None
-            if raw_quota is None:
-                return
+            raw_token_quota = getattr(row, "monthly_token_quota", None) if row is not None else None
+            raw_cost_quota = (
+                getattr(row, "monthly_cost_quota_usd", None) if row is not None else None
+            )
             # 值级闸门：接受真实 int 与整数值 Decimal（MySQL 驱动口径）；
             # bool / float / 非整数 Decimal 等一律按未设置 fail-open，绝不
             # int() 静默转换成 1 而误判「已超限」。
-            quota = _as_integer_scalar(raw_quota)
-            if quota is None:
-                # CodeQL：同 get_monthly_usage——完全固定文案、无参数。
+            token_quota = _as_integer_scalar(raw_token_quota)
+            if raw_token_quota is not None and token_quota is None:
+                # CodeQL：固定文案、无参数。
                 logger.warning("组织月度配额值类型漂移，按未设置处理")
+            cost_quota = _as_decimal_scalar(raw_cost_quota)
+            if raw_cost_quota is not None and cost_quota is None:
+                # CodeQL：固定文案、无参数。
+                logger.warning("组织成本配额值类型漂移，按未设置处理")
+            if token_quota is None and cost_quota is None:
                 return
-            used = await self.get_monthly_usage(db, organization_id)
+            summary = await self.get_monthly_usage_summary(db, organization_id)
         except Exception:  # noqa: BLE001 — fail-open 是显式策略
             # CodeQL：异常消息可能含查询值/凭据——完全固定文案、无参数。
-            logger.warning("组织月度配额读取失败（fail-open，按不限额处理）")
+            BUDGET_POLICY_READ_FAILURES.inc()
+            logger.warning("组织月度预算读取失败（fail-open，按不限额处理）")
             return
 
-        if used < quota:
-            return
+        # 阈值告警是旁路观测：先尽力派发，再执行硬停；任何失败只计数不抛出，
+        # 保证告警系统故障绝不阻断业务请求。
+        if row is not None:
+            try:
+                await self.dispatch_budget_alerts(
+                    db,
+                    organization_id,
+                    row=row,
+                    usage=summary,
+                    token_quota=token_quota,
+                    cost_quota=cost_quota,
+                )
+            except Exception:  # noqa: BLE001 — 告警失败不得反噬业务
+                BUDGET_ALERT_DISPATCH_FAILURES.inc()
+                # CodeQL：固定文案、无参数。
+                logger.warning("组织预算告警派发失败（不影响业务）")
 
-        if user is not None and bool(getattr(user, "is_superuser", False)):
-            await self._audit_quota_bypass(
-                organization_id=organization_id,
-                user=user,
-                used=used,
-                quota=quota,
-                request=request,
-            )
-            return
+        if token_quota is not None and summary.tokens >= token_quota:
+            if user is not None and bool(getattr(user, "is_superuser", False)):
+                await self._audit_quota_bypass(
+                    organization_id=organization_id,
+                    user=user,
+                    used=summary.tokens,
+                    quota=token_quota,
+                    request=request,
+                )
+            else:
+                raise QuotaExceededError(
+                    detail={
+                        "used": summary.tokens,
+                        "quota": token_quota,
+                        "reset_at": self._next_month_start_utc().isoformat(),
+                    }
+                )
 
-        raise QuotaExceededError(
-            detail={
-                "used": used,
-                "quota": quota,
-                "reset_at": self._next_month_start_utc().isoformat(),
-            }
-        )
+        if cost_quota is not None and summary.cost_usd >= cost_quota:
+            if user is not None and bool(getattr(user, "is_superuser", False)):
+                await self._audit_quota_bypass(
+                    organization_id=organization_id,
+                    user=user,
+                    used=float(summary.cost_usd),
+                    quota=float(cost_quota),
+                    request=request,
+                    action="org_cost_quota_bypass",
+                    kind="cost",
+                )
+            else:
+                raise OrgCostQuotaExceededError(
+                    detail={
+                        "used": float(summary.cost_usd),
+                        "quota": float(cost_quota),
+                        "reset_at": self._next_month_start_utc().isoformat(),
+                    }
+                )
 
     @staticmethod
     async def _audit_quota_bypass(
         *,
         organization_id: int,
         user: Any,
-        used: int,
-        quota: int,
+        used: int | float,
+        quota: int | float,
         request: Any = None,
+        action: str = "org_token_quota_bypass",
+        kind: str = "token",
     ) -> None:
         """超管旁路审计（best-effort：审计失败只 warning）。"""
         try:
             await audit_service.log_activity(
                 int(getattr(user, "id", 0) or 0),
-                "org_token_quota_bypass",
+                action,
                 target_type="organization_settings",
                 target_id=str(organization_id),
                 detail=json.dumps(
-                    {"organization_id": int(organization_id), "used": used, "quota": quota},
+                    {
+                        "organization_id": int(organization_id),
+                        "kind": kind,
+                        "used": used,
+                        "quota": quota,
+                    },
                     ensure_ascii=False,
                 ),
                 request=request,
@@ -336,6 +490,251 @@ class OrganizationSettingsService:
         except Exception:  # noqa: BLE001 — 审计是旁路，不反噬请求
             # CodeQL：不记录异常消息/对象——完全固定文案、无参数。
             logger.warning("超管配额旁路审计写入失败")
+
+    # ── 预算阈值告警（批次六十一）────────────────────────────────────────
+
+    @staticmethod
+    def _current_period_utc(now: datetime | None = None) -> str:
+        """告警周期键：``YYYY-MM``（UTC，与月度聚合窗口同源）。"""
+        return (now or datetime.now(UTC)).strftime("%Y-%m")
+
+    @staticmethod
+    def _threshold_percent(used: Decimal, quota: Decimal) -> Decimal:
+        """用量 / 配额百分比；配额为 0 视为立即 100%（显式零预算）。"""
+        if quota <= 0:
+            return Decimal("100")
+        return used * Decimal("100") / quota
+
+    @classmethod
+    def usage_percent(
+        cls,
+        used: int | float | Decimal,
+        quota: int | float | Decimal | None,
+    ) -> float | None:
+        """管理端展示用百分比（配额 null / 值漂移返回 None，不臆造数字）。"""
+        quota_d = _as_decimal_scalar(quota)
+        used_d = _as_decimal_scalar(used)
+        if quota_d is None or used_d is None:
+            return None
+        return float(cls._threshold_percent(used_d, quota_d))
+
+    async def dispatch_budget_alerts(
+        self,
+        db: AsyncSession,
+        organization_id: int,
+        *,
+        row: OrganizationSettings,
+        usage: MonthlyUsage,
+        token_quota: int | None,
+        cost_quota: Decimal | None,
+    ) -> int:
+        """按阈值派发去重预算告警；返回新建告警数。
+
+        去重真源是 ``budget_alerts`` 唯一约束 ``(org, period, threshold, kind)``：
+        并发/重复进入时只有一次 INSERT 成功，其余命中 IntegrityError 后静默
+        跳过（不再重复通知）。通知复用站内 ``notification_service``，接收人
+        默认组织管理员；告警失败由调用方兜底（不阻断业务）。
+        """
+        if getattr(row, "budget_alert_enabled", None) is False:
+            return 0
+        thresholds = self.parse_budget_warning_thresholds(
+            getattr(row, "budget_warning_thresholds", None)
+        )
+        if not thresholds:
+            return 0
+        recipients_config = self.parse_budget_alert_recipients(
+            getattr(row, "budget_alert_recipients", None)
+        )
+        period = self._current_period_utc()
+        checks: list[tuple[str, Decimal | None, Decimal]] = [
+            (
+                "token",
+                (Decimal(token_quota) if token_quota is not None else None),
+                Decimal(usage.tokens),
+            ),
+            ("cost", cost_quota, usage.cost_usd),
+        ]
+
+        created_count = 0
+        # 只对已跨过阈值的 (kind, threshold) 做「先读后写」：未跨阈值时零查询，
+        # 已存在时零写尝试；唯一约束仍是并发下的最终去重真源。
+        pending: list[tuple[str, Decimal, Decimal, int]] = []
+        for kind, quota, used in checks:
+            if quota is None:
+                continue
+            percent = self._threshold_percent(used, quota)
+            for threshold in thresholds:
+                if percent >= Decimal(threshold):
+                    pending.append((kind, used, quota, threshold))
+        if not pending:
+            return 0
+
+        existing = await self._existing_budget_alert_keys(db, organization_id, period)
+        for kind, used, quota, threshold in pending:
+            if (kind, threshold) in existing:
+                continue
+            created = await self._create_budget_alert(
+                db,
+                organization_id=organization_id,
+                period=period,
+                threshold=threshold,
+                kind=kind,
+                used=used,
+                quota=quota,
+            )
+            if not created:
+                # 并发下另一个请求先落库：按已告警处理，不重复通知。
+                existing.add((kind, threshold))
+                continue
+            existing.add((kind, threshold))
+            created_count += 1
+            await self._notify_budget_alert(
+                db,
+                organization_id=organization_id,
+                period=period,
+                threshold=threshold,
+                kind=kind,
+                used=used,
+                quota=quota,
+                percent=self._threshold_percent(used, quota),
+                recipients_config=recipients_config,
+            )
+
+        if created_count:
+            # 告警行必须跨请求持久化（去重键下一次才能生效）。提交失败只
+            # warning + metric：告警是旁路，不影响业务响应。
+            try:
+                await db.commit()
+            except Exception:  # noqa: BLE001 — 告警旁路不得反噬业务
+                BUDGET_ALERT_COMMIT_FAILURES.inc()
+                # CodeQL：固定文案、无参数。
+                logger.warning("组织预算告警持久化失败（不影响业务）")
+        return created_count
+
+    async def _existing_budget_alert_keys(
+        self,
+        db: AsyncSession,
+        organization_id: int,
+        period: str,
+    ) -> set[tuple[str, int]]:
+        """本组织本周期已存在的告警键（kind, threshold）——一次只读查询。"""
+        stmt = select(BudgetAlert.kind, BudgetAlert.threshold).where(
+            BudgetAlert.organization_id == int(organization_id),
+            BudgetAlert.period == period,
+        )
+        return {(str(kind), int(threshold)) for kind, threshold in (await db.execute(stmt)).all()}
+
+    async def _create_budget_alert(
+        self,
+        db: AsyncSession,
+        *,
+        organization_id: int,
+        period: str,
+        threshold: int,
+        kind: str,
+        used: Decimal,
+        quota: Decimal,
+    ) -> bool:
+        """插入一条告警；唯一约束冲突 = 已告警过，返回 False（去重）。"""
+        try:
+            # savepoint 保证唯一冲突只回滚本行，不破坏调用方事务。
+            async with db.begin_nested():
+                db.add(
+                    BudgetAlert(
+                        organization_id=organization_id,
+                        period=period,
+                        threshold=threshold,
+                        kind=kind,
+                        status="created",
+                        used_value=used,
+                        quota_value=quota,
+                    )
+                )
+                await db.flush()
+            return True
+        except IntegrityError:
+            return False
+
+    async def _notify_budget_alert(
+        self,
+        db: AsyncSession,
+        *,
+        organization_id: int,
+        period: str,
+        threshold: int,
+        kind: str,
+        used: Decimal,
+        quota: Decimal,
+        percent: Decimal,
+        recipients_config: list[int] | None,
+    ) -> None:
+        """给接收人发站内通知；单收件人失败不影响其它收件人/业务。"""
+        recipients = await self.resolve_budget_alert_recipients(
+            db, organization_id, recipients_config
+        )
+        if not recipients:
+            return
+        kind_label = "token" if kind == "token" else "成本（USD）"
+        used_text = str(int(used)) if kind == "token" else f"${used:.4f}"
+        quota_text = str(int(quota)) if kind == "token" else f"${quota:.4f}"
+        title = f"组织 {organization_id} 预算告警：{period} {kind_label} 用量达到 {threshold}%"
+        content = (
+            f"组织 {organization_id} 在 {period} 的{kind_label}用量为 {used_text}，"
+            f"配额 {quota_text}，已用 {percent:.1f}%，达到告警阈值 {threshold}%。"
+            "请前往组织设置的成本控制台查看。"
+        )
+        for user_id in recipients:
+            try:
+                await notification_service.create_notification(
+                    db,
+                    user_id,
+                    title=title,
+                    content=content,
+                    type="system",
+                    target_route="OrganizationSettings",
+                    target_id=str(organization_id),
+                )
+            except Exception:  # noqa: BLE001 — 单收件人失败不阻断其余
+                BUDGET_ALERT_NOTIFY_FAILURES.inc()
+                # CodeQL：固定文案、无参数。
+                logger.warning("组织预算告警通知写入失败（不影响业务）")
+
+    async def resolve_budget_alert_recipients(
+        self,
+        db: AsyncSession,
+        organization_id: int,
+        configured: list[int] | None,
+    ) -> list[int]:
+        """解析告警接收人：配置的非空列表优先（且必须仍是本组织有效成员），
+        否则回退到本组织管理员（权威来源：user_organization_role_association）。
+        """
+        if configured:
+            stmt = select(User.id).where(
+                User.id.in_(configured),
+                User.is_active.is_(True),
+                or_(
+                    User.organization_id == int(organization_id),
+                    User.id.in_(
+                        select(user_organization.c.user_id).where(
+                            user_organization.c.organization_id == int(organization_id)
+                        )
+                    ),
+                ),
+            )
+            ids = [int(row[0]) for row in (await db.execute(stmt)).all()]
+            if ids:
+                return ids
+        stmt = (
+            select(distinct(user_organization_role_association.c.user_id))
+            .join(Role, Role.id == user_organization_role_association.c.role_id)
+            .join(User, User.id == user_organization_role_association.c.user_id)
+            .where(
+                user_organization_role_association.c.organization_id == int(organization_id),
+                Role.name == ORG_ADMIN_ROLE_NAME,
+                User.is_active.is_(True),
+            )
+        )
+        return [int(row[0]) for row in (await db.execute(stmt)).all()]
 
     # ── 序列化 / 解析 ─────────────────────────────────────────────────
 
@@ -357,6 +756,60 @@ class OrganizationSettingsService:
         if values is None:
             return None
         return json.dumps(values, ensure_ascii=False)
+
+    @staticmethod
+    def parse_budget_warning_thresholds(raw: Any) -> list[int]:
+        """阈值 JSON → 合法百分比列表（1-100，去重升序）。
+
+        ``None`` = 未设置 → 默认 [80, 100]；显式 ``[]`` = 不产生阈值告警；
+        非法 JSON/非数组/非 int/越界项被忽略（数据漂移不得把告警打成 500）。
+        """
+        if raw is None:
+            return list(DEFAULT_BUDGET_WARNING_THRESHOLDS)
+        data = raw
+        if isinstance(raw, str):
+            try:
+                data = json.loads(raw)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "organization_settings.budget_warning_thresholds 不是合法 JSON，按默认处理"
+                )
+                return list(DEFAULT_BUDGET_WARNING_THRESHOLDS)
+        if not isinstance(data, list):
+            logger.warning("organization_settings.budget_warning_thresholds 不是数组，按默认处理")
+            return list(DEFAULT_BUDGET_WARNING_THRESHOLDS)
+        values: list[int] = []
+        for item in data:
+            if isinstance(item, bool) or not isinstance(item, int):
+                continue
+            if 1 <= item <= 100 and item not in values:
+                values.append(item)
+        return sorted(values)
+
+    @staticmethod
+    def parse_budget_alert_recipients(raw: Any) -> list[int] | None:
+        """接收人 JSON → 正整数 user id 列表；``None``/空 = 回退组织管理员。"""
+        if raw is None:
+            return None
+        data = raw
+        if isinstance(raw, str):
+            try:
+                data = json.loads(raw)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "organization_settings.budget_alert_recipients 不是合法 JSON，按管理员回退"
+                )
+                return None
+        if not isinstance(data, list):
+            logger.warning("organization_settings.budget_alert_recipients 不是数组，按管理员回退")
+            return None
+        ids: list[int] = []
+        for item in data:
+            if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
+                continue
+            if item not in ids:
+                ids.append(item)
+        return ids or None
 
     # ── 写入 ──────────────────────────────────────────────────────────
 
@@ -411,3 +864,41 @@ class OrganizationSettingsService:
 
 
 organization_settings_service = OrganizationSettingsService()
+
+
+async def enforce_organization_quota(
+    session_factory: Callable[[], Any],
+    organization_id: int | None,
+    *,
+    user_id: int | None = None,
+) -> None:
+    """入口级预算检查的短会话封装（RPC / ACP / worker / headless / IM 复用）。
+
+    行为契约：
+    - 有组织上下文：打开短会话（读用户 → 单一评估器）；**只有**
+      ``QuotaExceededError`` 会向上抛出，其余异常按 fail-open 计数后放行；
+    - 无组织上下文：平台内部任务不归属租户预算，按不限额放行并计数
+      （``org_budget_no_org_context_total``），绝不静默打开无主会话。
+    """
+    if organization_id is None:
+        BUDGET_NO_ORG_CONTEXT_TOTAL.inc()
+        return
+
+    async def _check() -> None:
+        async with session_factory() as db:
+            user = await db.get(User, int(user_id)) if user_id is not None else None
+            await organization_settings_service.ensure_monthly_quota(db, organization_id, user=user)
+
+    try:
+        # 有界等待：慢 DB/连接池不得阻塞入口；超时按 fail-open 计数放行。
+        await asyncio.wait_for(_check(), timeout=QUOTA_CHECK_TIMEOUT_SECONDS)
+    except QuotaExceededError:
+        raise
+    except TimeoutError:
+        BUDGET_POLICY_READ_FAILURES.inc()
+        # CodeQL：固定文案、无参数。
+        logger.warning("组织预算检查超时（fail-open）")
+    except Exception:  # noqa: BLE001 — 会话/策略不可用不得打死入口
+        BUDGET_POLICY_READ_FAILURES.inc()
+        # CodeQL：固定文案、无参数。
+        logger.warning("组织预算检查会话不可用（fail-open）")

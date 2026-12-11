@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,8 @@ from app.core.database import Base, get_db
 from app.core.security import get_current_user
 from app.models.artifact import AgentArtifact
 from app.models.chat import ChatMessage, ChatSession, ChatSessionStatus, MessageType
+from app.models.organization_settings import OrganizationSettings
+from app.models.token_usage import TokenUsageRecord
 from app.services import session_fork_service
 
 USER_ID = 1
@@ -376,6 +379,70 @@ async def test_llm_summary_unavailable_is_503(client, db_factory, monkeypatch):
     tree = client.get("/api/v1/sessions/t-child/tree").json()["data"]
     branch = next(n for n in tree["branches"] if n["session_id"] == "t-child")
     assert branch["branch_summary"] is None, "失败不得落 fake 摘要"
+
+
+@pytest.mark.asyncio
+async def test_llm_summary_blocked_by_org_quota(client, db_factory):
+    """批次六十一：LLM 摘要入口受组织预算约束（429，不调用 LLM）。"""
+    await _seed_tree(db_factory)
+    async with db_factory() as db:
+        db.add(OrganizationSettings(organization_id=ORG_ID, monthly_token_quota=1))
+        db.add(
+            TokenUsageRecord(
+                user_id=USER_ID,
+                organization_id=ORG_ID,
+                model="m",
+                source="rag_chat",
+                input_tokens=5,
+                output_tokens=0,
+                created_at=datetime.now(UTC),
+            )
+        )
+        await db.commit()
+
+    r = client.post("/api/v1/sessions/t-child/summary", json={"mode": "llm"})
+    assert r.status_code == 429, r.text
+    assert r.json()["error_code"] == "ORG_TOKEN_QUOTA_EXCEEDED"
+
+
+@pytest.mark.asyncio
+async def test_llm_summary_records_usage(client, db_factory, monkeypatch):
+    """批次六十一：摘要 LLM 的真实 usage 进入 token_usage_records 口径。"""
+    await _seed_tree(db_factory)
+    from app.api.v1.endpoints import token_usage as token_usage_module
+    from app.services import llm_settings_service
+
+    captured: list[dict] = []
+
+    async def _record(**kwargs):
+        captured.append(kwargs)
+
+    monkeypatch.setattr(token_usage_module, "record_token_usage", _record)
+
+    class _Completions:
+        async def create(self, **_kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="摘要正文"))],
+                usage=SimpleNamespace(prompt_tokens=11, completion_tokens=7),
+            )
+
+    class _Client:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=_Completions())
+
+    async def _resolved(_db, user=None, *, user_id=None):
+        return SimpleNamespace(
+            client=_Client(), model="summary-model", source="server", has_api_key=False
+        )
+
+    monkeypatch.setattr(llm_settings_service, "resolve_for_user", _resolved)
+
+    r = client.post("/api/v1/sessions/t-child/summary", json={"mode": "llm"})
+    assert r.status_code == 200, r.text
+    assert captured and captured[0]["source"] == "session_summary"
+    assert captured[0]["feature"] == "session_summary"
+    assert captured[0]["organization_id"] == ORG_ID
+    assert (captured[0]["input_tokens"], captured[0]["output_tokens"]) == (11, 7)
 
 
 @pytest.mark.asyncio

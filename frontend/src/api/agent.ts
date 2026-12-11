@@ -45,16 +45,22 @@ async function quotaExceededError(response: Response): Promise<Error | null> {
   } catch {
     return null
   }
-  if (body?.error_code !== 'ORG_TOKEN_QUOTA_EXCEEDED') return null
+  const code = body?.error_code
+  if (code !== 'ORG_TOKEN_QUOTA_EXCEEDED' && code !== 'ORG_COST_QUOTA_EXCEEDED') return null
   const rawDetail = body.detail
   const detail =
     rawDetail && typeof rawDetail === 'object' ? (rawDetail as Record<string, unknown>) : {}
   return new Error(
-    t('errors.orgTokenQuotaExceeded', {
-      used: Number(detail.used ?? 0),
-      quota: Number(detail.quota ?? 0),
-      resetAt: formatQuotaResetAt(detail.reset_at),
-    }),
+    t(
+      code === 'ORG_COST_QUOTA_EXCEEDED'
+        ? 'errors.orgCostQuotaExceeded'
+        : 'errors.orgTokenQuotaExceeded',
+      {
+        used: Number(detail.used ?? 0),
+        quota: Number(detail.quota ?? 0),
+        resetAt: formatQuotaResetAt(detail.reset_at),
+      },
+    ),
   )
 }
 

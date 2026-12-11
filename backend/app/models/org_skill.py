@@ -32,6 +32,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
 
@@ -131,7 +132,8 @@ class OrgSkillVersion(Base):
         String(64), comment="脚本入口文件名（仅 .py；NULL=无脚本）"
     )
     script_source: Mapped[str | None] = mapped_column(
-        Text, comment="脚本源码（有界；仅 Docker 沙箱执行，绝不进程内执行）"
+        Text().with_variant(mysql.LONGTEXT(), "mysql"),
+        comment="脚本源码（有界；仅 Docker 沙箱执行，绝不进程内执行）",
     )
     script_sha256: Mapped[str | None] = mapped_column(
         String(64), comment="脚本源码的 SHA-256（读取/执行前复验）"

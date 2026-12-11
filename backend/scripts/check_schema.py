@@ -135,7 +135,9 @@ def _normalize_mysql_type(ddl_type: str) -> str:
 
     - 关键字大小写：SQLAlchemy 渲染 ``VARCHAR(36)``，information_schema 给
       ``varchar(36)`` —— 类型关键字大小写不敏感，统一小写。
-    - 同义名：``INTEGER`` ≡ ``int``；``BOOL``/``BOOLEAN`` ≡ ``tinyint(1)``。
+    - 同义名：``INTEGER`` ≡ ``int``；``BOOL``/``BOOLEAN`` ≡ ``tinyint(1)``；
+      ``NUMERIC(p,s)`` ≡ ``decimal(p,s)``（SQLAlchemy 对 Numeric 渲染
+      ``NUMERIC(18, 6)``，MySQL 回显 ``decimal(18,6)``，二者是同一类型）。
     - 枚举类型**不折叠值的大小写**（enum('A') 与 enum('a') 是不同 schema，
       这正是 issue #150 类4 要抓的漂移），只把函数名 ``ENUM`` 归一成 ``enum``。
     """
@@ -144,6 +146,13 @@ def _normalize_mysql_type(ddl_type: str) -> str:
         m = re.match(r"^([A-Za-z]+)(\(.*\))$", t)
         return m.group(1).lower() + m.group(2) if m else t
     low = t.lower()
+    # numeric/decimal 是 SQL 标准同义词；参数内的空格（"18, 6" vs "18,6"）
+    # 只是渲染差异，统一去掉后再比较。
+    if low.startswith("numeric(") or low.startswith("decimal("):
+        compact = re.sub(r"\s+", "", low)
+        if compact.startswith("numeric("):
+            compact = "decimal" + compact[len("numeric") :]
+        return compact
     if low == "integer":
         return "int"
     if low in ("bool", "boolean"):
