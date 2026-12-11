@@ -43,6 +43,7 @@ from app.api.v1.endpoints import (
     org_skills,
     organization_settings,
     organizations,
+    prompt_playground,
     prompts,
     public_artifacts,
     public_kb,
@@ -114,6 +115,13 @@ ROUTER_SPECS: dict[str, tuple[APIRouter, str, list[str], str]] = {
     "monitoring": (monitoring.router, "/monitoring", ["系统监控"], "observability"),
     "notifications": (notifications.router, "/notifications", ["通知管理"], "core"),
     "prompts": (prompts.router, "/prompts", ["提示词管理"], "rag"),
+    # 批次六十三：Prompt Playground（实验创建/后台运行/评分/对比/导出/提升）。
+    "prompt_playground": (
+        prompt_playground.router,
+        "/prompt-playground",
+        ["提示词实验"],
+        "rag",
+    ),
     "token_usage": (token_usage.router, "/token-usage", ["Token用量"], "agent"),
     "manuals": (manuals.router, "/manuals", ["操作手册"], "rag"),
     "workflow": (workflow.router, "/workflows", ["Agent工作流"], "agent"),
