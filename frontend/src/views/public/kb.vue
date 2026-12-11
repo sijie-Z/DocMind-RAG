@@ -89,8 +89,15 @@
                 <span class="public-kb-result-rank">#{{ item.rank }}</span>
                 <span class="public-kb-result-title">{{ item.title }}</span>
                 <span class="public-kb-result-score">{{ item.score.toFixed(3) }}</span>
+                <span v-if="item.stale" class="public-kb-stale" data-testid="public-kb-stale-badge">{{ t('chat.sourceStale') }}</span>
               </div>
-              <p class="public-kb-result-snippet">{{ item.snippet }}</p>
+              <p class="public-kb-result-snippet">{{ item.quote || item.snippet }}</p>
+              <div class="public-kb-citation-meta">
+                <span v-if="typeof item.page === 'number'">{{ t('chat.sourcePage', { page: item.page }) }}</span>
+                <span v-if="item.clause_no && item.clause_no.length">{{ t('chat.sourceClause', { clause: item.clause_no.join(', ') }) }}</span>
+                <span v-if="typeof item.start_pos === 'number' && typeof item.end_pos === 'number'">{{ t('chat.sourceRange', { start: item.start_pos, end: item.end_pos }) }}</span>
+                <span v-if="item.text_provenance !== 'parser_original' || item.verified === false">{{ t('chat.sourceLegacyWarningShort') }}</span>
+              </div>
             </li>
           </ul>
         </template>
@@ -170,8 +177,15 @@
                       <span class="public-kb-result-rank">#{{ source.rank }}</span>
                       <span class="public-kb-result-title">{{ source.title }}</span>
                       <span class="public-kb-result-score">{{ Number(source.score ?? 0).toFixed(3) }}</span>
+                      <span v-if="source.stale" class="public-kb-stale" data-testid="public-kb-chat-stale-badge">{{ t('chat.sourceStale') }}</span>
                     </div>
-                    <p class="public-kb-result-snippet">{{ source.snippet }}</p>
+                    <p class="public-kb-result-snippet">{{ source.quote || source.snippet }}</p>
+                    <div class="public-kb-citation-meta">
+                      <span v-if="typeof source.page === 'number'">{{ t('chat.sourcePage', { page: source.page }) }}</span>
+                      <span v-if="source.clause_no && source.clause_no.length">{{ t('chat.sourceClause', { clause: source.clause_no.join(', ') }) }}</span>
+                      <span v-if="typeof source.start_pos === 'number' && typeof source.end_pos === 'number'">{{ t('chat.sourceRange', { start: source.start_pos, end: source.end_pos }) }}</span>
+                      <span v-if="source.text_provenance !== 'parser_original' || source.verified === false">{{ t('chat.sourceLegacyWarningShort') }}</span>
+                    </div>
                   </li>
                 </ul>
               </div>
@@ -712,6 +726,30 @@ onMounted(() => {
 }
 .dark .public-kb-result-snippet {
   color: #cbd5e1;
+}
+.public-kb-citation-meta {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 11px;
+  color: #64748b;
+}
+.dark .public-kb-citation-meta {
+  color: #94a3b8;
+}
+.public-kb-stale {
+  border-radius: 9999px;
+  background: #fef3c7;
+  color: #b45309;
+  padding: 0 6px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+}
+.dark .public-kb-stale {
+  background: rgba(180, 83, 9, 0.2);
+  color: #fbbf24;
 }
 .public-kb-page-footer {
   border-top: 1px solid #e2e8f0;

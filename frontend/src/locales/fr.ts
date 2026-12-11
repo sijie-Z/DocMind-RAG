@@ -594,6 +594,10 @@ export default {
     rerankScore: 'Score de rerank : {score}',
     // issue #197 : numéro de page de la source (PDF)
     sourcePage: 'Page {page}',
+    sourceStale: 'Source mise à jour',
+    sourceClause: 'Article {clause}',
+    sourceRange: 'Caractères {start}-{end}',
+    sourceLegacyWarningShort: 'legacy_unverified : non utilisable comme preuve originale',
     rerankResultTitle: 'Résultat du rerank',
     rerankPath: 'Chemin : {path}',
     rerankStatus: {
@@ -1668,6 +1672,10 @@ export default {
     chunkLabel: 'Segment',
     sectionLabel: 'Section',
     clauseLabel: 'Article {no}',
+    charRange: 'Caractères {start}-{end}',
+    charRangeLabel: 'Plage de caractères',
+    quoteLabel: 'Citation',
+    staleBadge: 'Source mise à jour',
     hitKeyword: 'Mot-clé',
     hitVector: 'Vecteur',
     indexEmpty: "L'index est vide",

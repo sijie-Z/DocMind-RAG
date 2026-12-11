@@ -593,6 +593,10 @@ export default {
     rerankScore: 'リランクスコア: {score}',
     // issue #197: 出典のページ番号（PDF）
     sourcePage: '{page}ページ',
+    sourceStale: '原文が更新されました',
+    sourceClause: '条項 {clause}',
+    sourceRange: '文字 {start}-{end}',
+    sourceLegacyWarningShort: 'legacy_unverified：原文証拠として使用できません',
     rerankResultTitle: 'リランク結果',
     rerankPath: 'パス: {path}',
     rerankStatus: {
@@ -1660,6 +1664,10 @@ export default {
     chunkLabel: 'チャンク',
     sectionLabel: 'セクション',
     clauseLabel: '第 {no} 条',
+    charRange: '文字 {start}-{end}',
+    charRangeLabel: '文字範囲',
+    quoteLabel: '引用原文',
+    staleBadge: '原文が更新されました',
     hitKeyword: 'キーワード',
     hitVector: 'ベクトル',
     indexEmpty: 'インデックスが空です',
