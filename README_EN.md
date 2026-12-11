@@ -225,8 +225,8 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # main router (42 modules registered)
 │   │   │   └── endpoints/           # Endpoint implementations (42 files)
-│   │   ├── services/                # business services (70 services)
-│   │   ├── models/                  # ORM models (39 model files)│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   ├── services/                # business services (71 services)
+│   │   ├── models/                  # ORM models (40 model files)│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
 │   ├── tests/                       # backend tests (unit + API + integration)
 │   ├── alembic/                     # migrations
@@ -268,6 +268,7 @@ DocMind/
 | Monitoring | `/monitoring` | Performance metrics, health checks, alerts, RAG quality scoring |
 | Notifications | `/notifications` | Notification CRUD, read marking, WebSocket push |
 | Prompts | `/prompts` | Prompt template CRUD + versioning |
+| Prompt Playground | `/prompt-playground` | experiments: dataset snapshot / 2–5 variants / background runs / scoring & compare / promote new version |
 | Token Usage | `/token-usage` | Usage tracking + reports |
 | Manuals | `/manuals` | System user guide management |
 | Workflows | `/workflows` | Workflow CRUD, execution, debugging, node definitions |

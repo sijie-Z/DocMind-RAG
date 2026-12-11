@@ -235,8 +235,8 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 42 个模块）
 │   │   │   └── endpoints/           # 端点实现（42 个文件）
-│   │   ├── services/                # 业务服务层（70 个服务）
-│   │   ├── models/                  # ORM 模型（39 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   ├── services/                # 业务服务层（71 个服务）
+│   │   ├── models/                  # ORM 模型（40 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）
 │   ├── alembic/                     # 数据库迁移
@@ -278,6 +278,7 @@ DocMind/
 | 系统监控 | `/monitoring` | 性能指标、健康检查、告警、RAG 质量评估 |
 | 通知 | `/notifications` | 通知 CRUD、已读标记、WebSocket 推送 |
 | 提示词 | `/prompts` | 提示词模板 CRUD + 版本控制 |
+| 提示词实验 | `/prompt-playground` | Prompt Playground：数据集快照 / 2–5 变体 / 后台运行 / 评分对比 / 提升新版本 |
 | Token 用量 | `/token-usage` | 使用追踪 + 报告 |
 | 操作手册 | `/manuals` | 系统手册管理 |
 | 工作流 | `/workflows` | 工作流 CRUD、执行、调试、节点定义 |
