@@ -163,6 +163,16 @@ class TestConditionNodeExecutor:
         assert result["context"]["condition_result"] == "translate"
 
     @pytest.mark.asyncio
+    async def test_auto_condition_routes_translate_and_summarize(self):
+        """批次六十九评审：新建条件节点用 auto，必须按关键词路由而非短路 default。"""
+        cases = [("请翻译这段话", "translate"), ("帮我总结一下", "summarize")]
+        for text, expected in cases:
+            node = _make_node(data={"condition": "auto"})
+            state = _make_state(input={"text": text})
+            result = await ConditionNodeExecutor(node).execute(state)
+            assert result["context"]["condition_result"] == expected
+
+    @pytest.mark.asyncio
     async def test_uses_last_message_content(self):
         node = _make_node(data={"condition": "auto"})
         state = _make_state(input={"text": ""}, messages=[HumanMessage(content="请分析这个数据")])

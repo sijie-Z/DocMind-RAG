@@ -526,7 +526,11 @@ const buildNode = (
 ): WorkflowNode => {
   const defaultData: Record<string, unknown> = {
     systemPrompt: '', temperature: 0.7, maxTokens: 2048,
-    prompt: '', topK: 5, scoreThreshold: 0.5, condition: '',
+    prompt: '', topK: 5, scoreThreshold: 0.5,
+    // 批次六十九评审：条件节点必须有非空 condition，否则引擎 `if not condition`
+    // 直接返回 default，新节点永远不会按关键词路由。`auto` 表示自动关键词路由
+    // （translate/summarize/code/analyze），与后端既有测试口径一致。
+    condition: type === 'condition' ? 'auto' : '',
     memoryType: 'short_term', action: 'store',
     method: 'GET', url: '', timeout: 30,
     language: 'python', code: '', transformType: 'json_extract',

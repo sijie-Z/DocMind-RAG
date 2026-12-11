@@ -683,9 +683,9 @@
           <!-- 条件分支配置：引擎按输入文本关键词路由，condition 字段不参与判定 -->
           <template v-if="selectedNode.type === 'condition'">
             <n-alert type="info" title="条件节点按输入文本关键词路由">
-              引擎匹配 <code>translate</code> / <code>summarize</code> / <code>code</code> /
-              <code>analyze</code>，其余走 <code>default</code> 分支；表达式字段不会被求值
-              （批次六十九已移除，避免误导）。
+              新节点默认 <code>condition=auto</code>，引擎匹配 <code>translate</code> /
+              <code>summarize</code> / <code>code</code> / <code>analyze</code>，其余走
+              <code>default</code> 分支；表达式本身不会被求值（字段已移除，避免误导）。
             </n-alert>
             <div class="p-2 bg-cyan-50 dark:bg-cyan-900/20 rounded text-xs mt-3">
               <div class="font-medium mb-1">连接多条边时：</div>

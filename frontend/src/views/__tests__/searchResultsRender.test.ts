@@ -31,7 +31,7 @@ import { NMessageProvider } from 'naive-ui'
 
 import SearchView from '../search.vue'
 import { searchKnowledgeResponse } from '@/api/search'
-import type { SearchResult } from '@/api/search'
+import type { KnowledgeSearchResponse, SearchResult } from '@/api/search'
 import { useUserStore } from '@/stores/user'
 import type { UserInfo } from '@/types/user'
 import zh from '@/locales/zh'
@@ -142,8 +142,12 @@ function mountView() {
   return wrapper
 }
 
-async function doSearch(wrapper: ReturnType<typeof mountView>, results: SearchResult[]) {
-  mockedSearch.mockResolvedValue(searchResponse(results))
+async function doSearch(
+  wrapper: ReturnType<typeof mountView>,
+  results: SearchResult[],
+  extra: Partial<KnowledgeSearchResponse> = {},
+) {
+  mockedSearch.mockResolvedValue({ ...searchResponse(results), ...extra })
   await wrapper.find('input').setValue('架构')
   await wrapper.find('button').trigger('click')
   await flushPromises()
@@ -398,5 +402,36 @@ describe('SearchView · 结果卡键盘与内部按钮（I1）', () => {
     expect(event.defaultPrevented).toBe(false)
     // 内部按钮的 Enter 不得触发卡片详情（模态内容不出现该结果的类型列）。
     expect(wrapper2.find('.n-modal-stub').text()).not.toContain('MD')
+  })
+})
+
+describe('SearchView · rerank 部署真实性 badge（批次六十九）', () => {
+  it('rerank_degraded=true：显示降级 badge 与真实 provider', async () => {
+    const wrapper = mountView()
+    await doSearch(wrapper, [REAL_RESULT], {
+      rerank_provider: 'zhipu',
+      rerank_degraded: true,
+      rerank_status: 'degraded',
+    })
+
+    const badge = wrapper.find('[data-testid="search-rerank-degraded"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('重排降级')
+    expect(badge.text()).toContain('zhipu')
+    expect(wrapper.find('[data-testid="search-rerank-provider"]').exists()).toBe(false)
+  })
+
+  it('正常 provider：显示 provider 标签且不误报降级', async () => {
+    const wrapper = mountView()
+    await doSearch(wrapper, [REAL_RESULT], {
+      rerank_provider: 'local',
+      rerank_degraded: false,
+      rerank_status: 'ok',
+    })
+
+    const label = wrapper.find('[data-testid="search-rerank-provider"]')
+    expect(label.exists()).toBe(true)
+    expect(label.text()).toContain('local')
+    expect(wrapper.find('[data-testid="search-rerank-degraded"]').exists()).toBe(false)
   })
 })

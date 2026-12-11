@@ -55,6 +55,7 @@ vi.mock('@/api/workflow', () => ({
         { id: 4, node_type: 'llm', name: '通用LLM', category: 'llm', description: '' },
         { id: 5, node_type: 'router', name: '智能路由', category: 'logic', description: '' },
         { id: 6, node_type: 'tool_tts', name: '语音合成', category: 'tool', description: '' },
+        { id: 7, node_type: 'condition', name: '条件分支', category: 'logic', description: '' },
       ],
     },
   }),
@@ -195,6 +196,17 @@ describe('批次六十九 · 工作流编辑器不再展示死控件', () => {
     expect(text).toContain('translate')
     expect(text).not.toContain('条件表达式')
     expect(text).not.toContain('contains()')
+  })
+
+  it('新建条件节点默认 condition=auto，避免引擎短路到 default', async () => {
+    const wrapper = await mountEditor()
+    await wrapper.get('[data-testid="node-card-condition"]').trigger('click')
+    await nextTick()
+
+    const store = useWorkflowStore()
+    const node = store.nodes.find(n => n.type === 'condition')
+    expect(node, '点击条件节点卡片后未创建节点').toBeTruthy()
+    expect(node?.data?.condition).toBe('auto')
   })
 
   it('代码节点不再提供 JavaScript（引擎仅支持 Python）', async () => {
