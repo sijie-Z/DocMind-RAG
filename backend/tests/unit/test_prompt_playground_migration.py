@@ -71,6 +71,17 @@ RUN_COLUMNS = {
     "created_at",
     "completed_at",
 }
+PROMOTION_COLUMNS = {
+    "id",
+    "organization_id",
+    "experiment_id",
+    "variant_id",
+    "template_id",
+    "version",
+    "created_new_template",
+    "created_by",
+    "created_at",
+}
 
 
 def _cfg() -> Config:
@@ -161,10 +172,16 @@ def test_batch63_migration_single_head_and_round_trip(tmp_path, monkeypatch):
     # ── 3. 升到 077：三表 + 唯一键 + 索引 ──
     command.upgrade(cfg, NEW_REV)
     tables = _table_names(db_path)
-    assert {"prompt_experiments", "prompt_variants", "prompt_variant_runs"} <= tables
+    assert {
+        "prompt_experiments",
+        "prompt_variants",
+        "prompt_variant_runs",
+        "prompt_experiment_promotions",
+    } <= tables
     assert set(_columns(db_path, "prompt_experiments")) >= EXPERIMENT_COLUMNS
     assert set(_columns(db_path, "prompt_variants")) >= VARIANT_COLUMNS
     assert set(_columns(db_path, "prompt_variant_runs")) >= RUN_COLUMNS
+    assert set(_columns(db_path, "prompt_experiment_promotions")) >= PROMOTION_COLUMNS
     assert _columns(db_path, "prompt_experiments")["dataset_json"]["notnull"] is True
     assert _columns(db_path, "prompt_variants")["prompt_text"]["notnull"] is True
     assert _columns(db_path, "prompt_variant_runs")["case_id"]["notnull"] is True
@@ -194,6 +211,17 @@ def test_batch63_migration_single_head_and_round_trip(tmp_path, monkeypatch):
     }
     assert ("variant_id", "case_id") in run_unique_sets, f"运行唯一键缺失: {run_indexes}"
 
+    promotion_indexes = _indexes(db_path, "prompt_experiment_promotions")
+    promotion_unique_sets = {
+        tuple(cols)
+        for name, cols in promotion_indexes.items()
+        if name.startswith("sqlite_autoindex_") or "uq_" in name
+    }
+    assert ("experiment_id", "variant_id") in promotion_unique_sets, (
+        f"提升台账唯一键缺失: {promotion_indexes}"
+    )
+    assert "ix_prompt_experiment_promotions_org" in promotion_indexes
+
     experiment_indexes = _indexes(db_path, "prompt_experiments")
     assert experiment_indexes.get("ix_prompt_experiments_org_created") == (
         "organization_id",
@@ -215,13 +243,21 @@ def test_batch63_migration_single_head_and_round_trip(tmp_path, monkeypatch):
 
     # ── 4. 降级回 076：只删本迁移对象，存量行保留 ──
     command.downgrade(cfg, PREV_REV)
-    assert {"prompt_experiments", "prompt_variants", "prompt_variant_runs"}.isdisjoint(
-        _table_names(db_path)
-    )
+    assert {
+        "prompt_experiments",
+        "prompt_variants",
+        "prompt_variant_runs",
+        "prompt_experiment_promotions",
+    }.isdisjoint(_table_names(db_path))
     assert _scalar(db_path, "SELECT COUNT(*) FROM prompt_templates") == 1
     assert _scalar(db_path, "SELECT content FROM prompt_templates") == "旧内容"
 
     # ── 5. 再升级（双向往返可重放） ──
     command.upgrade(cfg, NEW_REV)
-    assert {"prompt_experiments", "prompt_variants", "prompt_variant_runs"} <= _table_names(db_path)
+    assert {
+        "prompt_experiments",
+        "prompt_variants",
+        "prompt_variant_runs",
+        "prompt_experiment_promotions",
+    } <= _table_names(db_path)
     assert "ix_prompt_variant_runs_variant_status" in _indexes(db_path, "prompt_variant_runs")

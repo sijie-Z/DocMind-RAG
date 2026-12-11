@@ -15,7 +15,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401
@@ -25,6 +25,7 @@ from app.models.organization import Organization
 from app.models.prompt import PromptTemplate
 from app.models.prompt_playground import (
     PromptExperiment,
+    PromptExperimentPromotion,
     PromptVariant,
     PromptVariantRun,
 )
@@ -862,4 +863,195 @@ async def test_reset_fences_live_run_writes(factory):
         refreshed = await db.get(PromptExperiment, experiment.id)
     assert refreshed.status == "draft", "旧 token 不得把实验改回 completed"
     assert all(run.status != "completed" for run in runs), "reset 后不得写回迟到答案"
+    assert all(run.error_code == "INTERRUPTED" for run in runs)
+
+
+# ── 9. 并发提升：唯一台账幂等，重试不再 MultipleResultsFound ──────────────
+
+
+@pytest.mark.asyncio
+async def test_concurrent_promote_is_idempotent_and_retry_safe(factory):
+    template_id = await _seed_template(factory, content="并发旧内容")
+    async with factory() as db:
+        experiment = await service.create_experiment(
+            db,
+            organization_id=ORG,
+            user_id=USER,
+            payload=_payload(
+                variants=[
+                    {
+                        "name": "模板变体",
+                        "prompt_template_id": template_id,
+                        "model": "deepseek-chat",
+                    },
+                    {"name": "内联变体", "prompt": "x", "model": "deepseek-chat"},
+                ]
+            ),
+        )
+        experiment.status = "completed"
+        experiment.completed_at = service._now()
+        await db.commit()
+        variant = (
+            await db.execute(
+                select(PromptVariant).where(
+                    PromptVariant.experiment_id == experiment.id,
+                    PromptVariant.prompt_template_id == template_id,
+                )
+            )
+        ).scalar_one()
+        variant_id = variant.id
+        experiment_id = experiment.id
+
+    async def do_promote():
+        async with factory() as db:
+            return await service.promote_variant(
+                db,
+                organization_id=ORG,
+                experiment_id=experiment_id,
+                variant_id=variant_id,
+                user_id=USER,
+            )
+
+    results = await asyncio.gather(do_promote(), do_promote(), return_exceptions=True)
+    errors = [result for result in results if isinstance(result, BaseException)]
+    assert not errors, f"并发提升不得抛异常: {errors}"
+    assert sum(1 for result in results if result["idempotent"] is False) == 1
+
+    async with factory() as db:
+        versions = (
+            (
+                await db.execute(
+                    select(PromptTemplateVersion)
+                    .where(PromptTemplateVersion.prompt_id == template_id)
+                    .order_by(PromptTemplateVersion.version)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        promotions = (
+            (
+                await db.execute(
+                    select(PromptExperimentPromotion).where(
+                        PromptExperimentPromotion.experiment_id == experiment_id,
+                        PromptExperimentPromotion.variant_id == variant_id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert [row.version for row in versions] == [1, 2], "并发提升只能追加一个 v2"
+    assert len(promotions) == 1
+
+    # 重试：必须幂等返回，不得因历史 marker 重复触发 MultipleResultsFound。
+    retry = await do_promote()
+    assert retry["idempotent"] is True
+    assert retry["version"] == 2
+    async with factory() as db:
+        count = len(
+            (
+                await db.execute(
+                    select(PromptTemplateVersion).where(
+                        PromptTemplateVersion.prompt_id == template_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert count == 2
+
+
+# ── 10. reset 固定观察到的 run_token：不误杀更新租约 ───────────────────────
+
+
+@pytest.mark.asyncio
+async def test_reset_pins_observed_token_and_does_not_kill_newer_lease(factory):
+    async with factory() as db:
+        experiment = await service.create_experiment(
+            db, organization_id=ORG, user_id=USER, payload=_payload()
+        )
+    await _claim(factory, experiment.id)
+    async with factory() as db:
+        observed = await service.get_experiment_for_admin(
+            db, organization_id=ORG, experiment_id=experiment.id
+        )
+        observed_token = observed.run_token
+    assert observed_token
+
+    # 模拟：执行者完成旧租约后，管理员又启动了一次（新 token B）。
+    async with factory() as db:
+        await db.execute(
+            update(PromptExperiment)
+            .where(PromptExperiment.id == experiment.id)
+            .values(status="completed", run_token=None, heartbeat_at=None)
+        )
+        await db.execute(
+            update(PromptExperiment)
+            .where(PromptExperiment.id == experiment.id)
+            .values(
+                status="running",
+                run_token="newer-lease-token",
+                heartbeat_at=service._now(),
+            )
+        )
+        await db.commit()
+
+    async with factory() as db:
+        applied = await service._reset_lease_if_token(
+            db,
+            organization_id=ORG,
+            experiment_id=experiment.id,
+            expected_run_token=observed_token,
+        )
+        await db.commit()
+    assert applied is False, "旧 reset 不得匹配新租约"
+    async with factory() as db:
+        fresh = await db.get(PromptExperiment, experiment.id)
+    assert fresh.status == "running"
+    assert fresh.run_token == "newer-lease-token"
+
+
+# ── 11. CancelledError：取消后不留 running 行/租约 ─────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_cancelled_run_cleans_up_running_rows_and_lease(factory):
+    async with factory() as db:
+        experiment = await service.create_experiment(
+            db, organization_id=ORG, user_id=USER, payload=_payload()
+        )
+    experiment, _ = await _claim(factory, experiment.id)
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def handler(messages, model, params):
+        started.set()
+        await never.wait()
+        return _completion("never")
+
+    task = asyncio.create_task(
+        service.execute_experiment(
+            factory,
+            organization_id=ORG,
+            experiment_id=experiment.id,
+            llm_completer=_Completer(handler),
+            timeout_seconds=30,
+            max_concurrency=1,
+            quota_check=lambda: _noop(),
+            record_usage=_noop,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    runs = await _runs(factory, experiment.id)
+    async with factory() as db:
+        refreshed = await db.get(PromptExperiment, experiment.id)
+    assert refreshed.status == "draft"
+    assert refreshed.run_token is None
+    assert runs, "预建的 running 行必须被对账"
+    assert all(run.status == "failed" for run in runs)
     assert all(run.error_code == "INTERRUPTED" for run in runs)
