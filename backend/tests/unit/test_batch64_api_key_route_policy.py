@@ -119,19 +119,52 @@ JWT_ONLY_ROUTES = (
 )
 
 
-def _route_index():
-    from app.main import app
+def _iter_effective_routes(routes):
+    """展开 FastAPI 路由树，产出 ``(route, full_path, methods)``。
 
-    index = {}
-    for route in app.routes:
+    FastAPI ≥ 0.142 把 ``include_router`` 表示为惰性 ``_IncludedRouter`` 节点；
+    ``app.routes``/``router.routes`` 里没有具体 APIRoute，必须经
+    ``effective_route_contexts()`` 才能拿到挂载后的完整 path 与原始 route
+    （policy 标记挂在原始 route 的 ``dependant`` 上）。旧版本（如 0.135）
+    include 会立即展开，走下面的 eager 分支。两条路径都不跳过任何路由。
+    """
+    for route in routes:
+        expand = getattr(route, "effective_route_contexts", None)
+        if callable(expand):
+            for context in expand():
+                original = getattr(context, "original_route", None)
+                path = getattr(context, "path", None)
+                methods = getattr(context, "methods", None) or set()
+                if original is not None and path is not None:
+                    yield original, path, methods
+            continue
         path = getattr(route, "path", None)
         methods = getattr(route, "methods", None) or set()
-        if path is None:
-            continue
+        if path is not None:
+            yield route, path, methods
+
+
+def _route_index():
+    """基于**全量 bundle** 的 API router 建索引（与测试进程 profile 解耦）。
+
+    CI 全量套件里其它测试可能已加载非 web profile；直接读 ``app.main.app``
+    会因 bundle 组合不同而缺路由（此前误报“路由不存在”）。这里显式构建
+    ``ALL_BUNDLES`` router 并挂到 ``/api/v1``，再展开惰性 include，确保
+    文档化路由逐条可断言。
+    """
+    from fastapi import APIRouter
+
+    from app.api.v1.router import ALL_BUNDLES, build_router
+
+    mounted = APIRouter()
+    mounted.include_router(build_router(list(ALL_BUNDLES)), prefix="/api/v1")
+    index = {}
+    for route, path, methods in _iter_effective_routes(mounted.routes):
         for method in methods:
             if method in ("HEAD", "OPTIONS"):
                 continue
             index[(method, path)] = route
+    assert index, "路由矩阵为空：FastAPI include 展开失败（拒绝静默跳过）"
     return index
 
 
