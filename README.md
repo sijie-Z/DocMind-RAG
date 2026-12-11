@@ -151,6 +151,17 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 
 Docker Desktop（推荐），或手动安装：Python 3.11+ · Node.js 18+ · MySQL 8 · Redis 7 · Elasticsearch 8 · Kafka · MinIO。
 
+### 一键本地演示（推荐首次体验）
+
+```powershell
+# Windows
+powershell -ExecutionPolicy Bypass -File scripts/demo-up.ps1
+# Linux / macOS / WSL
+./scripts/demo-up.sh
+```
+
+脚本会检查 Docker/WSL、启动 MySQL/Redis/ES/MinIO/Kafka、执行迁移、通过真实 API seed 演示组织/账号/合同案件、启动后端 8010 与前端 5180，并逐项检查 `/health`、DB/Redis/ES/MinIO、迁移 head、演示登录、知识库列表和一次流式问答。演示账号与本地密钥只写入 `.scratch/demo-local/demo.env`（不提交）。端口、重置数据和常见故障见 **[DEMO.md](DEMO.md)**。
+
 ### 1. 克隆
 
 ```bash
