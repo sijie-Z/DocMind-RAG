@@ -1587,9 +1587,9 @@ async def execute_experiment(
                 organization_settings_service as settings_service,
             )
 
-            async with session_factory() as quota_session:
-                await settings_service.ensure_monthly_quota(quota_session, organization_id)
-                await quota_session.commit()
+            # 批次六十七：预算快照命中时零 DB 查询；未命中才开短会话刷新。
+            # 每次调用不再做 settings SELECT + 月度 SUM + 告警键查询。
+            await settings_service.ensure_monthly_quota_cached(session_factory, organization_id)
 
         quota = quota_check or _fresh_quota
 
@@ -1622,7 +1622,9 @@ async def execute_experiment(
 
         heartbeat_task = asyncio.create_task(_heartbeat_loop())
         stop_event = asyncio.Event()
-        gate_lock = asyncio.Lock()
+        # 批次六十七：不再持有全局 gate_lock 串行化闸门。预算检查走进程内
+        # 快照（未命中时服务内部按组织加锁），并发槽位可同时评估；v1 本就
+        # 不预扣，允许短暂并发超限。stop_event 仍保证首个超限后停止调度。
         semaphore = asyncio.Semaphore(max(1, int(max_concurrency)))
         run_owner_id = int(experiment.created_by)
 
@@ -1634,17 +1636,14 @@ async def execute_experiment(
                 # 条目直接记 BUDGET_EXCEEDED，不触达模型、不做无限重试。
                 if stop_event.is_set():
                     return {"run": run, "error_code": ERROR_BUDGET_SKIPPED}
-                async with gate_lock:
-                    if stop_event.is_set():
-                        return {"run": run, "error_code": ERROR_BUDGET_SKIPPED}
-                    try:
-                        await quota()
-                    except QuotaExceededError as exc:
-                        stop_event.set()
-                        return {
-                            "run": run,
-                            "error_code": getattr(exc, "error_code", "ORG_TOKEN_QUOTA_EXCEEDED"),
-                        }
+                try:
+                    await quota()
+                except QuotaExceededError as exc:
+                    stop_event.set()
+                    return {
+                        "run": run,
+                        "error_code": getattr(exc, "error_code", "ORG_TOKEN_QUOTA_EXCEEDED"),
+                    }
                 started = time.monotonic()
                 try:
                     completion = await asyncio.wait_for(
