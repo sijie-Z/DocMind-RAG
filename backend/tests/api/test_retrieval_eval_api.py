@@ -611,7 +611,13 @@ async def test_run_uses_viewer_acl_retrieval_path_and_does_not_count_blocked_doc
     async def _fake_retrieve(query, organization_id, top_k, document_ids, **kwargs):
         blocked = set(kwargs.get("blocked_document_ids") or [])
         hits = [
-            {"document_id": doc_id, "filename": f"{doc_id}.md", "text": f"t-{doc_id}"}
+            {
+                "document_id": doc_id,
+                "filename": f"{doc_id}.md",
+                "text": f"t-{doc_id}",
+                "original_text": f"t-{doc_id}",
+                "text_provenance": "parser_original",
+            }
             for doc_id in [DOC_PRIVATE, DOC_A1, DOC_A2]
             if doc_id not in blocked
         ]

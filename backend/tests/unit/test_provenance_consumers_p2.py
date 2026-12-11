@@ -15,6 +15,7 @@ from sqlalchemy.dialects import sqlite
 
 import app.services.document_parser as parser_mod
 from app.agent.tools.code_execution import ALLOWED_SQL_COLUMNS, _is_safe_select_sql
+from app.core.config import settings
 from app.rag.source_provenance import LEGACY_UNVERIFIED, PARSER_ORIGINAL
 from app.services.document_parser import DocumentParser
 from app.services.knowledge_service import KnowledgeService
@@ -140,6 +141,9 @@ async def test_backfill_fetch_text_requires_attested_original():
 @pytest.mark.asyncio
 async def test_search_suggestions_use_formatted_content(monkeypatch):
     """search_knowledge 的真实返回结构：content = O 派生 snippet，text = E。"""
+    # 本用例同时验证 legacy 建议的兼容展示；批次 66 默认 strict 会过滤 legacy，
+    # 因此显式使用 compat（默认 strict 的拒答由专门用例覆盖）。
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
 
     async def _search(self, query, organization_id, top_k=5, search_mode=None, **kwargs):
         return [
@@ -147,6 +151,7 @@ async def test_search_suggestions_use_formatted_content(monkeypatch):
                 "document_id": "doc-1",
                 "text": E_SENTINEL,
                 "snippet": O_SENTINEL,
+                "original_text": O_SENTINEL,
                 "text_provenance": PARSER_ORIGINAL,
                 "score": 1.0,
                 "filename": "a.txt",
@@ -163,6 +168,7 @@ async def test_search_suggestions_use_formatted_content(monkeypatch):
                 "document_id": "doc-3",
                 "text": "E-LONG",
                 "snippet": "长" * 60,
+                "original_text": "长" * 60,
                 "text_provenance": PARSER_ORIGINAL,
                 "score": 0.4,
                 "filename": "c.txt",
@@ -242,6 +248,9 @@ class _DocRow:
     parse_error = None
     file_path = "1/doc-1.txt"
     organization_id = 1
+    # 批次 66：内容版本/指纹字段（真实 Document 必有；测试替身同步）。
+    version_seq = 1
+    content_sha256 = None
 
 
 class _SingleResult:

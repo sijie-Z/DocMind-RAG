@@ -299,9 +299,11 @@ async def test_pre_es_rebuild_failures_preserve_indexed_version(
             return [[0.3, 0.4]]
 
     elif fault == "db":
-        # Both new rows get one primary key. SQLite flushes the delete and inserts,
-        # then the second insert aborts commit; session close must roll everything back.
-        monkeypatch.setattr(dp_mod, "uuid", SimpleNamespace(uuid4=lambda: "duplicate-new-chunk"))
+        # 批次 66：chunk id 改为确定性。强制两行同 id，SQLite 在 commit 时
+        # UNIQUE 失败；session 关闭必须把 delete+insert 一起回滚。
+        monkeypatch.setattr(
+            dp_mod, "deterministic_chunk_id", lambda *_args, **_kwargs: "duplicate-new-chunk"
+        )
 
     monkeypatch.setattr(processor.parser, "parse_document", parse_ok)
     monkeypatch.setattr(processor, "_get_embeddings", embed_ok)

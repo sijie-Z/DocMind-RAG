@@ -34,6 +34,14 @@ from app.services.llm_settings_service import (
     resolve_for_user,
 )
 
+
+@pytest.fixture(autouse=True)
+def _compat_provenance(monkeypatch):
+    """本文件验证个人模型接线（空命中语境）；批次 66 默认 strict 零命中拒答
+    由专门用例覆盖，这里显式 compat。"""
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
+
+
 SECRET = "user-secret-1234567890"
 USER = SimpleNamespace(id=7)
 

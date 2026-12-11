@@ -13,6 +13,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -128,6 +129,21 @@ class Document(Base):
     content_length: Mapped[int | None] = mapped_column(Integer, comment="文本内容长度")
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, comment="分块数量")
 
+    # 稳定证据身份（批次六十六 / P11）：文档族 = document_id，版本序列 =
+    # version_seq，内容指纹 = content_sha256（规范化证据文本的有序指纹）。
+    # 只有内容真正变化时 version_seq 才 +1；重建相同内容保持同一版本，因此
+    # 确定性 chunk id 也保持不变。
+    version_seq: Mapped[int] = mapped_column(
+        Integer,
+        default=1,
+        server_default=sa.text("1"),
+        nullable=False,
+        comment="内容版本序（同文档族=document_id；内容变化才递增）",
+    )
+    content_sha256: Mapped[str | None] = mapped_column(
+        String(64), comment="当前版本规范化证据文本指纹；旧文档为 NULL"
+    )
+
     # 权限和归属
     organization_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("organizations.id"), index=True, comment="所属组织"
@@ -206,10 +222,26 @@ class DocumentChunk(Base):
     """文档分块表 - 存储文档解析后的文本块"""
 
     __tablename__ = "document_chunks"
+    __table_args__ = (
+        # 版本族查询（同文档某版本的全部 chunk）与 chunk 哈希回查。
+        Index(
+            "ix_document_chunks_document_version",
+            "document_id",
+            "document_version",
+        ),
+        Index("ix_document_chunks_chunk_sha256", "chunk_sha256"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     document_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("documents.id"), index=True, comment="所属文档"
+    )
+    # 批次 66：chunk 所属的内容版本与规范化文本哈希。旧行保持 NULL（legacy）。
+    document_version: Mapped[int | None] = mapped_column(
+        Integer, comment="chunk 所属文档内容版本序；旧行为 NULL"
+    )
+    chunk_sha256: Mapped[str | None] = mapped_column(
+        String(64), comment="规范化证据文本 SHA-256；旧行为 NULL"
     )
 
     # 分块信息

@@ -58,7 +58,17 @@ class _BrokenRedis:
         yield  # pragma: no cover
 
 
-DATA = [{"_id": "chunk-1", "_score": 1.0, "_source": {"content": "私有资料"}}]
+DATA = [
+    {
+        "_id": "chunk-1",
+        "_score": 1.0,
+        "_source": {
+            "content": "私有资料",
+            "original_text": "私有资料",
+            "text_provenance": "parser_original",
+        },
+    }
+]
 
 
 def _key(**overrides):
@@ -234,6 +244,8 @@ class TestCacheFailureFallback:
                     {
                         "chunk_id": "c1",
                         "content": "资料",
+                        "original_text": "资料",
+                        "text_provenance": "parser_original",
                         "filename": "a.pdf",
                         "score": 0.9,
                         "document_id": "d1",
@@ -413,6 +425,8 @@ class TestPipelineViewerCache:
                     {
                         "chunk_id": "c1",
                         "content": "资料",
+                        "original_text": "资料",
+                        "text_provenance": "parser_original",
                         "filename": "a.pdf",
                         "score": 0.9,
                         "document_id": "d1",
@@ -452,6 +466,8 @@ class TestPipelineViewerCache:
                     {
                         "chunk_id": "c1",
                         "content": "资料",
+                        "original_text": "资料",
+                        "text_provenance": "parser_original",
                         "filename": "a.pdf",
                         "score": 0.9,
                         "document_id": "d1",
@@ -482,6 +498,8 @@ class TestPipelineViewerCache:
                     {
                         "chunk_id": "c1",
                         "content": "资料",
+                        "original_text": "资料",
+                        "text_provenance": "parser_original",
                         "filename": "a.pdf",
                         "score": 0.9,
                         "document_id": "d1",
@@ -531,6 +549,8 @@ class TestPipelineViewerCache:
                     {
                         "chunk_id": "c1",
                         "content": "资料",
+                        "original_text": "资料",
+                        "text_provenance": "parser_original",
                         "filename": "a.pdf",
                         "score": 0.9,
                         "document_id": "d1",

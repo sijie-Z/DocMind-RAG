@@ -21,10 +21,19 @@ from app.core.elasticsearch import ElasticsearchTools
 HITS = {
     "hits": {
         "hits": [
-            {"_source": {"content": "# 贡献指南正文第一段", "filename": "CONTRIBUTING.md"}},
+            {
+                "_source": {
+                    "content": "# 贡献指南正文第一段",
+                    "original_text": "# 贡献指南正文第一段",
+                    "text_provenance": "parser_original",
+                    "filename": "CONTRIBUTING.md",
+                }
+            },
             {
                 "_source": {
                     "content": "## 行为准则：Contributor Covenant",
+                    "original_text": "## 行为准则：Contributor Covenant",
+                    "text_provenance": "parser_original",
                     "filename": "CONTRIBUTING.md",
                 }
             },

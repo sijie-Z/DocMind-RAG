@@ -32,8 +32,28 @@
           <div v-if="msg.sources?.length" class="mt-3 border-t border-gray-100 pt-3 dark:border-gray-800">
             <div class="mb-1 text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('chat.share.sources') }}</div>
             <ul class="flex flex-wrap gap-2">
-              <li v-for="(source, i) in msg.sources" :key="i" class="rounded border border-gray-200 px-2 py-1 text-xs text-gray-600 dark:border-gray-700 dark:text-gray-300">
-                {{ source.filename || t('chat.sourceDoc') }}
+              <li
+                v-for="(source, i) in msg.sources"
+                :key="i"
+                class="max-w-full rounded border border-gray-200 px-2 py-1 text-xs text-gray-600 dark:border-gray-700 dark:text-gray-300"
+              >
+                <div class="flex items-center gap-1.5">
+                  <span class="font-medium">[{{ source.rank ?? i + 1 }}] {{ source.filename || t('chat.sourceDoc') }}</span>
+                  <span
+                    v-if="source.stale"
+                    data-testid="share-source-stale-badge"
+                    class="rounded-full bg-amber-50 px-1.5 py-[1px] text-[10px] font-medium text-amber-700 dark:bg-amber-900/20 dark:text-amber-400"
+                  >{{ t('chat.sourceStale') }}</span>
+                </div>
+                <div v-if="source.quote || source.content" class="mt-1 max-w-xl whitespace-pre-wrap text-[11px] text-gray-500 dark:text-gray-400">
+                  {{ source.quote || source.content }}
+                </div>
+                <div class="mt-0.5 flex flex-wrap gap-x-2 text-[10px] text-gray-400">
+                  <span v-if="typeof source.pageNumber === 'number'">{{ t('chat.sourcePage', { page: source.pageNumber }) }}</span>
+                  <span v-if="source.clauseNo && source.clauseNo.length">{{ t('chat.sourceClause', { clause: source.clauseNo.join(', ') }) }}</span>
+                  <span v-if="typeof source.startPos === 'number' && typeof source.endPos === 'number'">{{ t('chat.sourceRange', { start: source.startPos, end: source.endPos }) }}</span>
+                  <span v-if="source.textProvenance !== 'parser_original' || source.verified === false">{{ t('chat.sourceLegacyWarningShort') }}</span>
+                </div>
               </li>
             </ul>
           </div>

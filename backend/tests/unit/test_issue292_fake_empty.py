@@ -29,15 +29,25 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.core.config import settings
 from app.rag.errors import RetrievalUnavailableError
 from app.rag.pipeline import RAGPipeline
 from app.services.knowledge_service import KnowledgeService
+
+
+@pytest.fixture(autouse=True)
+def _compat_provenance(monkeypatch):
+    """本文件验证 compat 下的故障/空结果降级语义；批次 66 默认 strict 的
+    零命中拒答由 test_batch59 / batch66 用例覆盖。"""
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
 
 
 def _healthy_doc(chunk_id: str = "c1") -> dict:
     return {
         "chunk_id": chunk_id,
         "content": "真实文档内容",
+        "original_text": "真实文档内容",
+        "text_provenance": "parser_original",
         "filename": "真实.pdf",
         "score": 0.9,
         "document_id": "d1",

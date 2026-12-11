@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm.exc import StaleDataError
 
 import app.models  # noqa: F401
+from app.core.config import settings
 from app.core.database import Base
 from app.models.chat import ChatMessage, ChatSession, ChatSessionStatus, MessageType
 from app.models.organization import Organization
@@ -26,6 +27,13 @@ from app.services import chat_service
 CONV = "conv-regenerate"
 ORG = 1
 USER = 1
+
+
+@pytest.fixture(autouse=True)
+def _compat_provenance(monkeypatch):
+    """本文件验证重新生成/清空语义（空命中语境）；批次 66 默认 strict 零命中
+    拒答由专门用例覆盖，这里显式 compat。"""
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
 
 
 class FakeRag:
@@ -290,6 +298,9 @@ async def test_regenerate_foreign_session_is_rejected(factory, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_regenerate_cached_answer_still_updates_in_place(factory, monkeypatch):
+    # 语义缓存命中路径在 strict 下被禁用（无法证明整篇答案只用原文）；
+    # 本用例验证缓存命中后的原地更新，需显式 compat。
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
     await _seed(factory)
     fake_rag = FakeRag()
     monkeypatch.setattr(chat_service, "rag_service", fake_rag)

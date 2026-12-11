@@ -251,6 +251,18 @@
                       <n-tag v-if="sectionLabelOf(result)" :bordered="false" size="small" round class="max-w-[12rem] truncate" :title="sectionLabelOf(result)">
                         {{ sectionLabelOf(result) }}
                       </n-tag>
+                      <n-tag
+                        v-if="typeof result.start_pos === 'number' && typeof result.end_pos === 'number'"
+                        :bordered="false"
+                        size="small"
+                        round
+                        data-testid="search-char-range"
+                      >
+                        {{ t('search.charRange', { start: result.start_pos, end: result.end_pos }) }}
+                      </n-tag>
+                      <n-tag v-if="result.stale" :bordered="false" size="small" round type="warning" data-testid="search-stale-badge">
+                        {{ t('search.staleBadge') }}
+                      </n-tag>
                       <n-tag v-if="result.has_keyword" :bordered="false" size="small" round>
                         {{ t('search.hitKeyword') }}
                       </n-tag>
@@ -264,6 +276,14 @@
 
               <div class="text-sm leading-relaxed text-slate-600 line-clamp-2 dark:text-slate-300">
                 {{ contentOf(result) }}
+              </div>
+              <div
+                v-if="result.quote"
+                data-testid="search-citation-quote"
+                class="mt-1 text-xs leading-relaxed text-slate-500 line-clamp-3 dark:text-slate-400"
+                :title="result.quote"
+              >
+                {{ t('search.quoteLabel') }}：{{ result.quote }}
               </div>
               <div
                 v-if="isUnverifiedText(result)"
@@ -391,7 +411,13 @@
           </div>
           <div class="min-w-0 rounded-md border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/50">
             <span class="mb-1 block text-xs text-slate-500 dark:text-slate-400">{{ t('search.pageLabel') }}</span>
-            <span class="font-semibold text-slate-800 dark:text-slate-100">{{ selectedResult.page_number ?? '—' }}</span>
+            <span class="font-semibold text-slate-800 dark:text-slate-100">{{ selectedResult.page_number ?? selectedResult.page ?? '—' }}</span>
+          </div>
+          <div class="min-w-0 rounded-md border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/50">
+            <span class="mb-1 block text-xs text-slate-500 dark:text-slate-400">{{ t('search.charRangeLabel') }}</span>
+            <span class="font-semibold tabular-nums text-slate-800 dark:text-slate-100">
+              {{ typeof selectedResult.start_pos === 'number' && typeof selectedResult.end_pos === 'number' ? `${selectedResult.start_pos}-${selectedResult.end_pos}` : '—' }}
+            </span>
           </div>
           <div class="min-w-0 rounded-md border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/50">
             <span class="mb-1 block text-xs text-slate-500 dark:text-slate-400">{{ t('search.chunkLabel') }}</span>
@@ -407,6 +433,21 @@
           <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">{{ t('search.fileContent') }}</h4>
           <div class="max-h-96 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm leading-relaxed text-slate-700 custom-scrollbar dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-300">
             {{ contentOf(selectedResult) }}
+          </div>
+          <div
+            v-if="selectedResult.quote"
+            data-testid="search-modal-quote"
+            class="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-xl border border-blue-100 bg-blue-50/60 p-3 text-xs leading-relaxed text-slate-700 custom-scrollbar dark:border-blue-900/40 dark:bg-blue-950/20 dark:text-slate-300"
+          >
+            <div class="mb-1 font-medium text-slate-500 dark:text-slate-400">{{ t('search.quoteLabel') }}</div>
+            {{ selectedResult.quote }}
+          </div>
+          <div
+            v-if="selectedResult.stale"
+            data-testid="search-modal-stale-badge"
+            class="text-xs text-amber-700 dark:text-amber-400"
+          >
+            {{ t('search.staleBadge') }}
           </div>
           <div
             v-if="isUnverifiedText(selectedResult)"

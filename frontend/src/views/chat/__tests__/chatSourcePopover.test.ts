@@ -57,6 +57,11 @@ const i18n = createI18n({
         // 与 locales/zh.ts 真实口径一致（issue #185：重排绝对分 / 排序序位）
         rankPosition: '排序 #{rank}',
         rerankScore: '重排分: {score}',
+        // 批次 66：引用完整性字段
+        sourceStale: '原文已更新',
+        sourceClause: '条款 {clause}',
+        sourceRange: '字符 {start}-{end}',
+        sourcePage: '第 {page} 页',
         useful: '有用',
         notUseful: '没用',
         regenerate: '重新生成',
@@ -188,5 +193,44 @@ describe('ChatMessages · 来源片段空白内容', () => {
     } as unknown as ChatMessage
     const wrapper = mountChat([msg])
     expect(wrapper.find('[data-testid="source-provenance-warning"]').exists()).toBe(true)
+  })
+})
+
+
+describe('ChatMessages · 批次 66 引用完整性卡片', () => {
+  it('展示 quote/页码/条款/字符范围与 stale 徽标', () => {
+    const msg = {
+      id: 6,
+      content: '回答',
+      messageType: 'assistant',
+      conversationId: 1,
+      sources: [
+        {
+          filename: 'policy.md',
+          rank: 1,
+          documentId: 'doc-66',
+          documentVersion: 2,
+          chunkId: 'chunk-66',
+          pageNumber: 7,
+          clauseNo: [9, 10],
+          startPos: 100,
+          endPos: 140,
+          quote: '第九条 文档保存期限为十年。',
+          quoteSha256: 'q'.repeat(64),
+          chunkSha256: 'c'.repeat(64),
+          content: '另一段展示摘要',
+          textProvenance: 'parser_original',
+          verified: true,
+          stale: true,
+        },
+      ],
+    } as unknown as ChatMessage
+    const wrapper = mountChat([msg])
+
+    expect(wrapper.find('[data-testid="source-stale-badge"]').text()).toBe('原文已更新')
+    expect(wrapper.find('[data-testid="source-quote"]').text()).toContain('第九条 文档保存期限为十年。')
+    expect(wrapper.find('[data-testid="source-page"]').text()).toContain('第 7 页')
+    expect(wrapper.find('[data-testid="source-clause"]').text()).toContain('条款 9, 10')
+    expect(wrapper.find('[data-testid="source-range"]').text()).toContain('字符 100-140')
   })
 })

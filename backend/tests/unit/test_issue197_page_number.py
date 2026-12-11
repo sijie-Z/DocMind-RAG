@@ -50,11 +50,19 @@ import pytest
 
 import app.rag.retriever as retriever_mod
 import app.worker.doc_processor as doc_processor_mod
+from app.core.config import settings
 from app.core.elasticsearch import _knowledge_index_mapping
 from app.rag.retriever import HybridRetriever
 from app.services.document_parser import DocumentParser
 from app.services.semantic_chunker import SemanticChunker
 from app.worker.doc_processor import DocumentProcessor
+
+
+@pytest.fixture(autouse=True)
+def _compat_provenance(monkeypatch):
+    """本文件锁页码透传，不锁 provenance 模式；legacy 命中按显式 compat 构造。"""
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
+
 
 # 两页 PDF 风格文本：各含一个条款分区（第二条在行首 → 独立分区），
 # 总长 > 500 触发分区切分路径。每条分区的句数 < 5，不会走 embedding；

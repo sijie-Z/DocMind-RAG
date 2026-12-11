@@ -53,7 +53,18 @@ class TestWorkflowRetrievalOrgScope:
         # 类方法替身：首参 self 承接描述符绑定（类级 patch 的既有语义）
         async def fake_search(self, query, organization_id, top_k=5, **kwargs):
             calls.append(organization_id)
-            return [{"content": "命中内容", "score": 0.9, "title": "资料"}], None
+            return (
+                [
+                    {
+                        "content": "命中内容",
+                        "original_text": "命中内容",
+                        "text_provenance": "parser_original",
+                        "score": 0.9,
+                        "title": "资料",
+                    }
+                ],
+                None,
+            )
 
         # 必须打在**类**上。此前打单例实例（monkeypatch.setattr(rag_service, …)）：
         # monkeypatch 撤销时经 hasattr 把「绑定方法」写回成实例属性（实测确认

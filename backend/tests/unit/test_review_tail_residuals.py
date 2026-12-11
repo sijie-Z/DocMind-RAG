@@ -37,6 +37,7 @@ import pytest
 from app.agent.config import AgentConfig
 from app.agent.events import AgentEvent
 from app.agent.loop import PERAgentLoop
+from app.core.config import settings
 
 # ══════════════════════════════════════════════════════════════════════════
 # 项 1 · reviewer 判定值形态（#301 收口延伸）
@@ -449,6 +450,8 @@ def _doc(chunk_id: str, filename: str) -> dict:
     return {
         "chunk_id": chunk_id,
         "content": f"{chunk_id} 正文",
+        "original_text": f"{chunk_id} 正文",
+        "text_provenance": "parser_original",
         "filename": filename,
         "score": 0.9,
         "document_id": chunk_id,
@@ -501,6 +504,11 @@ class TestSemanticCacheWriteScope:
     变异验证（M2）：摘掉语义写条件 `and not document_ids` → 第一个用例
     "语义缓存零写入"断言精确红。
     """
+
+    @pytest.fixture(autouse=True)
+    def _compat(self, monkeypatch):
+        """语义缓存断言只适用于显式 compat（批次 66 默认 strict 禁用）。"""
+        monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
 
     @pytest.mark.asyncio
     async def test_scoped_query_uses_scoped_exact_cache_but_no_org_semantic_cache(
@@ -600,6 +608,10 @@ class TestSemanticCacheScopedCausal:
     假 Redis 出现 rag:sem:retrieval 条目），第二段随之红（无范围同 query
     retrieve=0、吃到限定结果）。
     """
+
+    @pytest.fixture(autouse=True)
+    def _compat(self, monkeypatch):
+        monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
 
     @pytest.mark.asyncio
     async def test_scoped_write_does_not_leak_into_unscoped_causal_chain(self, monkeypatch):

@@ -180,6 +180,20 @@ export interface KnowledgeSourceRef {
   relevanceScore?: number
   snippet?: string
   content?: string
+  /** 批次 66：统一引用 DTO（与 KnowledgeSource 同形）。 */
+  documentId?: string | number | null
+  documentVersion?: number | null
+  chunkId?: string | null
+  pageNumber?: number | null
+  clauseNo?: number[]
+  startPos?: number | null
+  endPos?: number | null
+  quote?: string
+  quoteSha256?: string | null
+  chunkSha256?: string | null
+  stale?: boolean
+  verified?: boolean
+  textProvenance?: 'parser_original' | 'legacy_unverified'
 }
 
 export interface RateLimitInfo {
