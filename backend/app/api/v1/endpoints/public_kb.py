@@ -38,6 +38,7 @@ from app.core.llm_failures import UserLLMRequestError
 from app.core.security import get_current_user, require_org_admin, require_organization
 from app.exceptions import (
     AppError,
+    ConflictError,
     ExternalServiceError,
     NotFoundError,
     QuotaExceededError,
@@ -46,6 +47,7 @@ from app.exceptions import (
 )
 from app.models.user import User
 from app.rag.errors import LLMNotConfiguredError, RetrievalUnavailableError
+from app.rag.source_provenance import SourceProvenanceUnavailableError
 from app.schemas.public_kb import (
     PublicationChatSettingsUpdate,
     PublicationCreate,
@@ -573,6 +575,14 @@ async def search_public_kb(
             "知识库检索服务暂不可用，请稍后重试",
             error_code="RETRIEVAL_UNAVAILABLE",
         ) from e
+    except SourceProvenanceUnavailableError as e:
+        # 批次 66：公开面与认证检索同一「需重建」契约，绝不 500/空结果。
+        logger.warning("Public kb search refused: source original unavailable")
+        raise ConflictError(
+            "知识库原文尚未完成迁移，无法在 strict 模式下返回检索结果；请先重建相关文档",
+            error_code="SOURCE_ORIGINAL_UNAVAILABLE",
+            detail=e.as_dict(),
+        ) from e
     except AppError:
         raise
     except Exception as e:  # noqa: BLE001 — 映射为统一失败信封
@@ -875,6 +885,14 @@ async def chat_public_kb(
         raise ExternalServiceError(
             "知识库检索服务暂不可用，请稍后重试",
             error_code="RETRIEVAL_UNAVAILABLE",
+        ) from e
+    except SourceProvenanceUnavailableError as e:
+        # 批次 66：匿名聊天与认证聊天一致，legacy 全命中 = 明确 needs_rebuild 409。
+        logger.warning("Public kb chat refused: source original unavailable")
+        raise ConflictError(
+            "知识库原文尚未完成迁移，无法在 strict 模式下生成带证据的回答；请先重建相关文档",
+            error_code="SOURCE_ORIGINAL_UNAVAILABLE",
+            detail=e.as_dict(),
         ) from e
     except Exception as e:  # noqa: BLE001 — 统一失败信封
         logger.error("Public kb chat failed: %s", type(e).__name__)

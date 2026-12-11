@@ -574,6 +574,13 @@ async def run_rag_pipeline(
         if event_queue is not None:
             event_queue.put_nowait(event)
 
+    # 批次 66：服务端 provenance 模式决定「证据/拒答」契约，不能只信客户端
+    # payload 的 strictMode（默认 false）。客户端 strictMode 仍控制强约束提示词；
+    # 证据出口的严格性由服务端配置兜底——默认 strict 下零命中/无可核验引用
+    # 必须在调用 LLM 前拒答，否则默认安装仍会凭空作答。
+    server_strict = normalize_mode(settings.RAG_SOURCE_PROVENANCE_MODE) == STRICT
+    evidence_strict = strict_mode or server_strict
+
     # 清空水位比较的基准：本轮任一保存都不得越过「运行开始后被清空」。
     run_started_at = datetime.now(UTC)
 
@@ -881,7 +888,7 @@ async def run_rag_pipeline(
             retrieval_unavailable.kind,
             retrieval_unavailable,
         )
-        if strict_mode:
+        if evidence_strict:
             # 严格模式承诺「只根据文档作答」，检索不可用即无法兑现——如实拒答
             # （与 issue #268 的无组织拒绝同一显式风格），不伪装成「文档里没有」。
             _emit(
@@ -914,7 +921,7 @@ async def run_rag_pipeline(
                 len(context_results),
             )
         elif top_relevance < gate_threshold:
-            if strict_mode:
+            if evidence_strict:
                 RAG_RELEVANCE_GATE_TOTAL.labels(outcome="strict_refused").inc()
                 logger.info(
                     "RAG relevance gate refused (strict): top=%.4f threshold=%.4f",
@@ -948,7 +955,7 @@ async def run_rag_pipeline(
                 "threshold": gate_threshold,
                 "top_relevance": top_relevance,
                 "refused": gate_refused,
-                "strict": strict_mode,
+                "strict": evidence_strict,
             }
 
     if debug and debug_info:
@@ -987,7 +994,7 @@ async def run_rag_pipeline(
     # 批次五十九：strict 模式「检索成功但无证据」确定性拒答——不依赖提示词，
     # 也不发起任何 LLM 调用。覆盖两种形态：① strict 未绑定文档（当前不执行
     # 组织级检索）→ 无证据；② 绑定/检索后确实零命中。故障态已在上方单独拒答。
-    if strict_mode and retrieval_unavailable is None and not context_results:
+    if evidence_strict and retrieval_unavailable is None and not context_results:
         _emit(
             RAGEvent(
                 type="error",
@@ -1005,7 +1012,7 @@ async def run_rag_pipeline(
     # 批次 66：strict 承诺「只引用本次检索可核验的原文」。若检索命中了文本，
     # 但没有任何一条能生成可定位的引用（quote 漂移/身份缺失），必须在调用
     # LLM 之前显式拒答，而不是生成一篇没有可靠引用的答案。
-    if strict_mode and context_results and not has_verified_citation(sources_list):
+    if evidence_strict and context_results and not has_verified_citation(sources_list):
         _emit(
             RAGEvent(
                 type="error",
@@ -1155,13 +1162,13 @@ async def run_rag_pipeline(
         if any(
             1 <= i == int(src.get("rank") or 0)
             # strict 只接受可核验引用；compat 显式开启时 legacy 卡片可被引用但带标记。
-            and (not strict_mode or src.get("verified"))
+            and (not evidence_strict or src.get("verified"))
             for src in sources_list
         )
     }
     citation_validation = ""
     best_effort = False
-    if strict_mode:
+    if evidence_strict:
         if valid_cited_indices:
             citation_validation = "ok"
             cited_sources = [
@@ -1220,9 +1227,9 @@ async def run_rag_pipeline(
 
     meta_data: dict = {
         "sources": cited_sources,
-        "citations_used": sorted(valid_cited_indices if strict_mode else cited_indices),
+        "citations_used": sorted(valid_cited_indices if evidence_strict else cited_indices),
     }
-    if strict_mode:
+    if evidence_strict:
         meta_data["citation_validation"] = citation_validation
         if best_effort:
             meta_data["best_effort"] = True

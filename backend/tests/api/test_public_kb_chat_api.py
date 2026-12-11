@@ -36,6 +36,7 @@ from app.models.organization import Organization
 from app.models.organization_settings import OrganizationSettings
 from app.models.public_kb import DocumentPublication, KbPublication
 from app.models.token_usage import TokenUsageRecord
+from app.rag.source_provenance import SourceProvenanceUnavailableError
 from app.services import openai_compat_service as compat_service
 from app.services import organization_settings_service, public_kb_service
 
@@ -603,6 +604,23 @@ async def test_whitelist_second_filter_and_read_time_document_status(
         assert "doc-a" in body and "chunk-doc-a" in body
         for forbidden in ("secret/", "organization_id", "uploaded_by", "file_path"):
             assert forbidden not in body
+
+
+async def test_public_chat_provenance_refusal_is_structured_409(factory, monkeypatch):
+    """批次 66：公开聊天 legacy 全命中 → 409 needs_rebuild，不是 500。"""
+    async with _Ctx(_user(), factory) as ac:
+        _pub, token = await _create_chat_ready(ac)
+
+        async def _raise(*_args, **_kwargs):
+            raise SourceProvenanceUnavailableError(["doc-a"], unverified_count=3)
+
+        monkeypatch.setattr(public_kb_service, "public_chat_context", _raise)
+        resp = await _chat(ac, token)
+        assert resp.status_code == 409, resp.text
+        body = resp.json()
+        assert body["error_code"] == "SOURCE_ORIGINAL_UNAVAILABLE"
+        assert body["detail"]["status"] == "needs_rebuild"
+        assert body["detail"]["document_ids"] == ["doc-a"]
 
 
 async def test_private_document_flip_after_publish_blocks_chat(factory, fake_pipeline, fake_rag):

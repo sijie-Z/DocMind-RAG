@@ -19,6 +19,14 @@ from app.models.chat import ChatMessage, ChatSession, ChatSessionStatus
 from app.services import chat_service
 from app.services.session_service import save_session_interaction
 
+
+@pytest.fixture(autouse=True)
+def _compat_provenance(monkeypatch):
+    """本文件验证清空水位竞态（空命中语境）；批次 66 默认 strict 零命中拒答
+    由专门用例覆盖，这里显式 compat。"""
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
+
+
 CONV = "conv-clear-race"
 ORG = 1
 

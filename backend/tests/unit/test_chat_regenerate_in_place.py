@@ -29,6 +29,13 @@ ORG = 1
 USER = 1
 
 
+@pytest.fixture(autouse=True)
+def _compat_provenance(monkeypatch):
+    """本文件验证重新生成/清空语义（空命中语境）；批次 66 默认 strict 零命中
+    拒答由专门用例覆盖，这里显式 compat。"""
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
+
+
 class FakeRag:
     def __init__(self, *, fail_with: Exception | None = None):
         self.openai_client = object()

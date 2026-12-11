@@ -108,6 +108,55 @@ async def test_missing_chunk_and_quote_drift_are_stale(session):
 
 
 @pytest.mark.asyncio
+async def test_version_compare_uses_current_document_not_chunk_row(session):
+    """文档 v2 + 保留的 v1 chunk 行：引用 v1 必须按当前文档 v2 判 stale。"""
+    chunk = await session.get(DocumentChunk, CHUNK_ID)
+    chunk.document_version = 1  # 模拟重建后仍保留的旧 chunk 行
+    await session.commit()
+
+    out = await enrich_sources_with_current_state(session, [_citation(documentVersion=1)])
+    assert out[0]["stale"] is True
+    assert "document_version_changed" in out[0]["stale_reasons"]
+
+
+@pytest.mark.asyncio
+async def test_more_than_batch_size_citations_are_not_false_stale(session):
+    """>500 引用：分页读取全部 chunk 状态，绝不能把未查询的引用误标 stale。"""
+    chunks = []
+    sources = []
+    for index in range(501):
+        chunk_id = f"bulk-{index:04d}"
+        text = f"第{index}条 测试正文。"
+        chunk_hash = chunk_text_sha256(text)
+        chunks.append(
+            DocumentChunk(
+                id=chunk_id,
+                document_id=DOC_ID,
+                document_version=VERSION,
+                chunk_sha256=chunk_hash,
+                chunk_index=index + 1,
+                chunk_text=text,
+                original_text=text,
+                chunk_length=len(text),
+            )
+        )
+        sources.append(
+            _citation(
+                chunkId=chunk_id,
+                chunkSha256=chunk_hash,
+                quote=text,
+                quoteSha256=quote_sha256(text),
+            )
+        )
+    session.add_all(chunks)
+    await session.commit()
+
+    out = await enrich_sources_with_current_state(session, sources)
+    assert len(out) == 501
+    assert all(item["stale"] is False for item in out), "超过单批 IN 上限的合法引用被误标 stale"
+
+
+@pytest.mark.asyncio
 async def test_old_record_without_identity_is_legacy_not_stale(session):
     out = await enrich_sources_with_current_state(
         session,

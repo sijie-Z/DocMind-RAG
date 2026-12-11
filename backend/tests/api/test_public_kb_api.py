@@ -32,6 +32,7 @@ from app.models.document import Document, DocumentStatus, DocumentType
 from app.models.knowledge_base import KnowledgeBase
 from app.models.organization import Organization
 from app.models.public_kb import DocumentPublication, KbPublication
+from app.rag.source_provenance import SourceProvenanceUnavailableError
 from app.services import public_kb_service
 
 ORG = 1
@@ -318,6 +319,23 @@ async def test_create_status_public_search_revoke_roundtrip(factory, fake_pipeli
         assert after.status_code == missing.status_code == 404
         assert after.json()["message"] == missing.json()["message"]
         assert after.json()["error_code"] == missing.json()["error_code"]
+
+
+async def test_public_search_provenance_refusal_is_structured_409(factory, monkeypatch):
+    """批次 66：公开检索 legacy 全命中 → 409 needs_rebuild，不是 500/空结果。"""
+    async with _Ctx(_user(), factory) as ac:
+        created = await _create_ok(ac)
+
+        async def _raise(*_args, **_kwargs):
+            raise SourceProvenanceUnavailableError(["doc-a"], unverified_count=2)
+
+        monkeypatch.setattr(public_kb_service, "public_search", _raise)
+        resp = await ac.post(f"/api/v1/public/kb/{created['token']}/search", json={"query": "制度"})
+        assert resp.status_code == 409, resp.text
+        body = resp.json()
+        assert body["error_code"] == "SOURCE_ORIGINAL_UNAVAILABLE"
+        assert body["detail"]["status"] == "needs_rebuild"
+        assert body["detail"]["document_ids"] == ["doc-a"]
 
 
 async def test_token_plaintext_never_persisted_and_rotate_invalidates(factory):

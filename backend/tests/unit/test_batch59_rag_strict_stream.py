@@ -198,6 +198,49 @@ async def test_strict_no_document_scope_refuses_without_search():
 
 
 @pytest.mark.asyncio
+async def test_server_strict_zero_hit_refuses_without_client_strict(monkeypatch):
+    """批次 66：默认服务端 strict 不能依赖客户端 strictMode（默认 false）。"""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "strict")
+    fake_rag = _FakeRag(hits=[])
+    events, added, memory = await _run(fake_rag, strict_mode=False, file_ids=["doc-1"])
+
+    assert fake_rag.chat_stream_calls == 0, "服务端 strict 零命中必须在 LLM 前拒答"
+    errors = [e for e in events if e.type == "error"]
+    assert len(errors) == 1
+    assert errors[0].debug_data == {"error_code": "STRICT_NO_EVIDENCE"}
+    assert _assistant_messages(added) == []
+    assert memory.store_calls == []
+
+
+@pytest.mark.asyncio
+async def test_server_strict_unverifiable_citation_refuses_without_client_strict(monkeypatch):
+    """批次 66：服务端 strict 下 legacy 命中同样不得进入 LLM。"""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "strict")
+    legacy_hit = {
+        "chunk_id": "d1_c1",
+        "document_id": "d1",
+        "filename": "legacy.md",
+        "snippet": "检索增强文本",
+        "text": "检索增强文本",
+        "score": 1.0,
+        "rank_score": 1.0,
+        "relevance_score": 0.9,
+    }
+    fake_rag = _FakeRag(hits=[legacy_hit])
+    events, added, _memory = await _run(fake_rag, strict_mode=False, file_ids=["doc-1"])
+
+    assert fake_rag.chat_stream_calls == 0
+    errors = [e for e in events if e.type == "error"]
+    assert len(errors) == 1
+    assert errors[0].debug_data == {"error_code": "STRICT_NO_VERIFIED_CITATION"}
+    assert _assistant_messages(added) == []
+
+
+@pytest.mark.asyncio
 async def test_strict_unverifiable_citation_refuses_before_llm():
     """批次 66：有命中但没有可核验引用（legacy/quote 不可定位）→ 显式拒答。"""
     legacy_hit = {
