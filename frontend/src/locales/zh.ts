@@ -1677,6 +1677,8 @@ export default {
     legacyTextWarning: '该结果的部分或全部来源缺少解析器原文，展示文本可能包含系统生成的背景摘要，不能作为原文证据。',
     manualOverrideWarning: '该检索文本经人工修正；原文证据仍以解析器原文为准。',
     searchFailed: '搜索失败',
+    rerankProvider: '重排',
+    rerankDegraded: '重排降级',
     // bad-case → 评测用例（检索结果不理想时保存 query + 期望文档）
     captureAsEvalCase: '保存为评测用例',
     captureTitle: '保存为评测用例',

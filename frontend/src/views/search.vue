@@ -198,6 +198,19 @@
           <span>{{ t('search.results') }}: <span class="font-semibold tabular-nums text-blue-700 dark:text-blue-400">{{ searchResults.length }}</span></span>
           <span v-if="lastResponse?.search_mode" data-testid="search-effective-mode">{{ searchModeLabel }}</span>
           <span v-if="lastResponse?.search_time != null">· {{ lastResponse.search_time }}s</span>
+          <span
+            v-if="lastResponse?.rerank_degraded"
+            data-testid="search-rerank-degraded"
+            class="rounded bg-amber-100 px-2 py-0.5 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
+          >
+            {{ t('search.rerankDegraded') }} ({{ lastResponse.rerank_provider || 'none' }})
+          </span>
+          <span
+            v-else-if="lastResponse?.rerank_provider && lastResponse.rerank_provider !== 'none'"
+            data-testid="search-rerank-provider"
+          >
+            · {{ t('search.rerankProvider') }}: {{ lastResponse.rerank_provider }}
+          </span>
           <n-button
             size="small"
             secondary

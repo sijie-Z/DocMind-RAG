@@ -52,6 +52,9 @@ vi.mock('@/api/workflow', () => ({
         { id: 1, node_type: 'input', name: '输入节点', category: 'io', description: '工作流入口' },
         { id: 2, node_type: 'llm_deepseek', name: 'DeepSeek', category: 'llm', description: '' },
         { id: 3, node_type: 'output', name: '输出节点', category: 'io', description: '工作流出口' },
+        { id: 4, node_type: 'llm', name: '通用LLM', category: 'llm', description: '' },
+        { id: 5, node_type: 'router', name: '智能路由', category: 'logic', description: '' },
+        { id: 6, node_type: 'tool_tts', name: '语音合成', category: 'tool', description: '' },
       ],
     },
   }),
@@ -141,16 +144,18 @@ describe('B3 · 工作流编辑器不再请求已弃用的 /llm-config', () => {
   })
 })
 
-describe('B3 · 全局配置 UI 入口移除', () => {
-  it('工具栏不再有「LLM配置」按钮', async () => {
+describe('批次六十九 · 工作流编辑器不再展示死控件', () => {
+  it('节点面板隐藏无 executor / 不可配置的节点（通用 LLM、router、TTS）', async () => {
     const wrapper = await mountEditor()
-    expect(wrapper.text()).not.toContain('LLM配置')
+    const text = wrapper.text()
+    expect(text).toContain('DeepSeek')
+    expect(text).not.toContain('通用LLM')
+    expect(text).not.toContain('智能路由')
+    expect(text).not.toContain('语音合成')
   })
 
-  it('LLM 节点属性面板不再有「使用全局配置」开关与配置下拉', async () => {
+  it('LLM 节点面板不再展示 Skill 注入 / 供应商 / 输入输出参数', async () => {
     const wrapper = await mountEditor()
-
-    // 选中一个 LLM 节点，让属性面板渲染出该分支
     const store = useWorkflowStore()
     const node = {
       id: 'llm_x',
@@ -164,8 +169,50 @@ describe('B3 · 全局配置 UI 入口移除', () => {
     await flushPromises()
 
     const text = wrapper.text()
-    expect(text, '属性面板未渲染 LLM 节点分支，断言无判别力').toContain('系统提示词')
-    expect(text).not.toContain('使用全局配置')
-    expect(text).not.toContain('将从所选全局配置自动加载')
+    expect(text).toContain('系统提示词')
+    expect(text).not.toContain('关联 Skill')
+    expect(text).not.toContain('选择供应商')
+    expect(text).not.toContain('输入参数')
+    expect(text).not.toContain('输出参数')
+    expect(text).not.toContain('Prompt 中可使用')
+  })
+
+  it('条件节点不再展示不会被求值的表达式/函数', async () => {
+    const wrapper = await mountEditor()
+    const store = useWorkflowStore()
+    const node = {
+      id: 'cond_x',
+      type: 'condition',
+      position: { x: 0, y: 0 },
+      data: { label: '条件分支', condition: '' },
+    }
+    store.setNodes([node] as never)
+    store.selectNode(node as never)
+    await nextTick()
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('translate')
+    expect(text).not.toContain('条件表达式')
+    expect(text).not.toContain('contains()')
+  })
+
+  it('代码节点不再提供 JavaScript（引擎仅支持 Python）', async () => {
+    const wrapper = await mountEditor()
+    const store = useWorkflowStore()
+    const node = {
+      id: 'code_x',
+      type: 'code',
+      position: { x: 0, y: 0 },
+      data: { label: '代码执行', language: 'python', code: '' },
+    }
+    store.setNodes([node] as never)
+    store.selectNode(node as never)
+    await nextTick()
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('引擎仅支持 Python')
+    expect(text).not.toContain('JavaScript')
   })
 })
