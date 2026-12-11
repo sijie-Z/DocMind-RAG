@@ -364,6 +364,9 @@ class Executor:
         self.config = config
         self.memory = memory_bridge
         self._execution_mode = execution_mode  # "dag" or "serial"
+        # 批次六十：组织已启用技能名（casefold）→ 执行器提示词遮蔽同名 curated。
+        # loop 在 run 开始时刷新并注入；裸执行器默认空集合。
+        self.curated_skill_exclusions: set[str] = set()
         # Information gain tracking: hashes of seen result content
         self._seen_fingerprints: set[int] = set()
         self._consecutive_low_gain: int = 0
@@ -1881,6 +1884,12 @@ class Executor:
                 plan_step_id=step.id,
             )
 
+    def _skills_index_text(self) -> str:
+        """执行器提示词的技能索引（应用组织>curated 同名遮蔽）。"""
+        from app.agent.skill_prompt import build_skills_index
+
+        return build_skills_index(excluded_names=self.curated_skill_exclusions)
+
     async def _execute_step_once(
         self,
         step: PlanStep,
@@ -1988,9 +1997,7 @@ class Executor:
         # 受限工具上下文（tool_tags 非空，如子代理）不得注入：技能工具在其白名单外，
         # 提示词不能承诺一个必被拒绝的工具（issue #200 评审 B1）。
         if self.config.enable_skills and not self.config.tool_tags:
-            from app.agent.skill_prompt import build_skills_index
-
-            skills_index = build_skills_index()
+            skills_index = self._skills_index_text()
             if skills_index:
                 system_prompt += f"\n\n{skills_index}"
 

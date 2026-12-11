@@ -83,6 +83,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     "allow_privacy_mode": SettingSpec("allow_privacy_mode", lambda: True, False),
     "monthly_token_quota": SettingSpec("monthly_token_quota", lambda: None, False),
     "tool_whitelist": SettingSpec("tool_whitelist", lambda: None, False),
+    "skill_scripts_enabled": SettingSpec("skill_scripts_enabled", lambda: False, False),
 }
 
 
@@ -151,6 +152,11 @@ class OrganizationSettingsService:
         if row is None or row.allow_privacy_mode is None:
             return True
         return bool(row.allow_privacy_mode)
+
+    async def skill_scripts_enabled(self, db: AsyncSession, organization_id: int | None) -> bool:
+        """组织是否允许技能脚本；NULL/False 一律关闭（只有显式 True 生效）。"""
+        row = await self.get_row(db, organization_id)
+        return bool(row is not None and row.skill_scripts_enabled is True)
 
     async def get_effective_model(self, db: AsyncSession, organization_id: int | None) -> str:
         row = await self.get_row(db, organization_id)

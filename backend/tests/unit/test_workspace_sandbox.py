@@ -150,6 +150,9 @@ async def test_docker_command_keeps_isolation_and_mounts_workspace(monkeypatch):
     cmd = captured["cmd"]
     joined = " ".join(cmd)
     assert "--rm" in cmd
+    assert "--name" in cmd
+    container_name = cmd[cmd.index("--name") + 1]
+    assert container_name.startswith("docmind-sbx-")
     assert "--network" in cmd and "none" in cmd
     assert "--read-only" in cmd
     from app.core.sandbox_identity import sandbox_identity
@@ -173,6 +176,8 @@ async def test_docker_command_keeps_isolation_and_mounts_workspace(monkeypatch):
     )
     assert output == "ok"
     assert "/host/ws:/workspace:ro" in " ".join(captured["cmd"])
+    second_name = captured["cmd"][captured["cmd"].index("--name") + 1]
+    assert second_name != container_name, "每次执行必须使用唯一容器名"
 
     # 无工作区：不得出现 /workspace 挂载或工作目录。
     output = await _execute_in_docker("print(3)")
@@ -198,14 +203,60 @@ async def test_client_timeout_kills_container(monkeypatch):
             return -9
 
     proc = _SlowProc()
+    captured: dict = {}
+    killed: dict = {}
+
+    async def _fake_subprocess(*args, **kwargs):
+        captured["cmd"] = list(args)
+        return proc
+
+    async def _fake_kill(name: str) -> None:
+        killed["name"] = name
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_subprocess)
+    monkeypatch.setattr("app.agent.tools.docker_sandbox._kill_named_container", _fake_kill)
+    with pytest.raises(DockerSandboxTimeout):
+        await _execute_in_docker("print(1)", timeout=0.01)
+    assert proc.killed
+    # 超时必须按名杀真实容器（只杀 CLI 会留下孤儿容器）。
+    expected = captured["cmd"][captured["cmd"].index("--name") + 1]
+    assert killed["name"] == expected
+
+
+async def test_bounded_output_is_capped_while_reading(monkeypatch):
+    """有输出上限时边读边截断，不把无界输出全量缓冲。"""
+
+    class _Stream:
+        def __init__(self, data: bytes):
+            self.data = data
+            self.pos = 0
+
+        async def read(self, size: int) -> bytes:
+            if self.pos >= len(self.data):
+                return b""
+            chunk = self.data[self.pos : self.pos + min(size, 4096)]
+            self.pos += len(chunk)
+            return chunk
+
+    class _Proc:
+        returncode = 0
+
+        def __init__(self):
+            self.stdout = _Stream(b"a" * 200_000)
+            self.stderr = _Stream(b"")
+
+        async def wait(self):
+            return 0
+
+    proc = _Proc()
 
     async def _fake_subprocess(*args, **kwargs):
         return proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_subprocess)
-    with pytest.raises(DockerSandboxTimeout):
-        await _execute_in_docker("print(1)", timeout=0.01)
-    assert proc.killed
+    output = await _execute_in_docker("print(1)", max_output_bytes=1024)
+    assert output.endswith("[output truncated]")
+    assert len(output.encode("utf-8")) <= 1024
 
 
 @pytest.mark.skipif(not DOCKER_AVAILABLE, reason="DOCKER_AVAILABLE=false：跳过真实容器用例")

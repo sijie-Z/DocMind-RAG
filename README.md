@@ -222,10 +222,10 @@ DocMind/
 │   │   │   └── tools/               #   扩展工具（22 个；合计 33 个内置工具）
 │   │   ├── rag/                     # 检索管线：retriever / reranker / pipeline / cache
 │   │   ├── api/v1/
-│   │   │   ├── router.py            # 主路由（注册 40 个模块）
-│   │   │   └── endpoints/           # 端点实现（40 个文件）
-│   │   ├── services/                # 业务服务层（66 个服务）
-│   │   ├── models/                  # ORM 模型（37 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   │   ├── router.py            # 主路由（注册 41 个模块）
+│   │   │   └── endpoints/           # 端点实现（41 个文件）
+│   │   ├── services/                # 业务服务层（70 个服务）
+│   │   ├── models/                  # ORM 模型（38 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）
 │   ├── alembic/                     # 数据库迁移
@@ -240,7 +240,7 @@ DocMind/
 
 ### 🌐 API 层 (`backend/app/api/v1/`)
 
-40 个端点模块，统一 `/api/v1` 前缀：
+41 个端点模块，统一 `/api/v1` 前缀：
 | 模块 | 路由前缀 | 说明 |
 |------|----------|------|
 | 认证 | `/auth` | 注册、登录、刷新 Token、密码重置、登出 |
@@ -262,7 +262,8 @@ DocMind/
 | 公开知识库（公开检索） | `/public` | 知识库公开面 `/kb/{token}`（与公开工件共用前缀）：匿名凭 token 的只读检索，只查显式白名单文档，返回 title/snippet/score，不含内部标识；撤销/过期/开关关闭一律 404，带限流；成功元数据读取计一次访问（iframe/嵌入同口径） |
 | 组织管理 | `/organizations` | 组织 CRUD、成员管理、角色分配；组织级审批收件箱（列表/计数/详情/决定，审批监督者/管理员，跨组织 404，批次五十六）；公开知识库访问/聊天聚合分析 `GET /{org_id}/publications/{publication_id}/analytics`（组织管理员 + `VIEW_ORGANIZATION`，跨组织 404，days clamp 1–90）；组织级 Agent Run Trace/成本 `GET /{org_id}/agent-runs[/{task_id}/trace][/export]`（分页 ≤50，CSV ≤10k 行，跨组织 404，不含 query/回答/prompt） |
 | 组织设置 | `/organizations` | 组织级设置读写与审计（与组织管理共用前缀） |
-| 组织技能 | `/org-skills` | 评审门控的组织技能库：提议 / 审核 / 启用 / 回滚 / 归档 |
+| 组织技能 | `/org-skills` | 评审门控的组织技能库：手工创作/克隆版本/提议 / 审核 / 启用 / 回滚 / 归档；技能包导入导出（只落 pending）、有效目录优先级、脚本试运行（Docker 沙箱，默认关闭） |
+| 个人技能草稿 | `/skill-drafts` | 作者私有草稿：创建/编辑/提交组织评审；跨用户/跨组织 404；API Key 403（批次六十） |
 | 系统监控 | `/monitoring` | 性能指标、健康检查、告警、RAG 质量评估 |
 | 通知 | `/notifications` | 通知 CRUD、已读标记、WebSocket 推送 |
 | 提示词 | `/prompts` | 提示词模板 CRUD + 版本控制 |

@@ -215,6 +215,9 @@ class PERAgentLoop:
         self.client = openai_client
         self.config = config or AgentConfig()
         self.organization_id = organization_id
+        # 批次六十：组织已启用技能名（casefold）→ 规划提示词中遮蔽同名 curated。
+        # run() 开始时异步刷新；构造期为空集合（fail-open 到 curated 索引）。
+        self._curated_skill_exclusions: set[str] = set()
         # MCP 动态工具的租户可见性：组织私有 server 的 enabled_predicate 读取
         # 此 ContextVar；缺失 = 无组织上下文 → 组织私有工具 fail closed 不可见。
         try:
@@ -315,6 +318,7 @@ class PERAgentLoop:
             self._executor = Executor(
                 self.client, self.config, self.memory, execution_mode=self._execution_mode
             )
+            self._executor.curated_skill_exclusions = set(self._curated_skill_exclusions)
         return self._executor
 
     @property
@@ -469,6 +473,13 @@ class PERAgentLoop:
         """
         start_time = time.perf_counter()
         unified = ai_config.unified_final_enabled()
+
+        # 批次六十：规划前刷新「组织已启用技能名」；同名 curated 条目在提示词中
+        # 被组织技能遮蔽（优先级在真实注入点生效，而非仅目录接口）。
+        await self._refresh_curated_skill_exclusions()
+        if self._executor is not None:
+            # 执行器路径与规划器路径共用同一份遮蔽集合。
+            self._executor.curated_skill_exclusions = set(self._curated_skill_exclusions)
 
         # Each run gets a clean working-memory scope: step ids ("s1", "s2", …)
         # repeat across turns, so stale results from a previous run would
@@ -2353,6 +2364,33 @@ class PERAgentLoop:
                 yield _legacy_step_result_event(plan, step, "".join(legacy_retry_chunks))
             return
 
+    async def _refresh_curated_skill_exclusions(self) -> None:
+        """刷新组织已启用技能名（同名 curated 在规划提示词中让位）。
+
+        失败只降级为空集合（curated 索引仍可用），不阻断 run；组织技能匹配
+        本身仍由 ``_apply_skill_hints`` 的 reviewed-only 查询独立完成。
+        """
+        self._curated_skill_exclusions = set()
+        if not (self.config.enable_skills and self.organization_id):
+            return
+        try:
+            from app.services import org_skill_service
+
+            async with AsyncSessionLocal() as session:
+                rows = await org_skill_service.list_runtime_skills(
+                    session, organization_id=self.organization_id
+                )
+            self._curated_skill_exclusions = {
+                str(row.get("name") or "").casefold()
+                for row in rows
+                if str(row.get("name") or "").strip()
+            }
+        except Exception as exc:  # noqa: BLE001 — 目录刷新失败不得拖垮 run
+            logger.warning(
+                "Refresh curated skill exclusions failed and was skipped: %s",
+                type(exc).__name__,
+            )
+
     async def _apply_skill_hints(self, plan: Plan, query: str) -> str | None:
         """读侧（批次十）：命中**已评审 + 已启用**的组织技能 → 补全工具提示。
 
@@ -2531,7 +2569,7 @@ class PERAgentLoop:
         # 单次 LLM 调用不带 tools 参数，索引文案（"用 load_skill_reference 工具加载"）
         # 是悬挂引用——与 B1 同理，不承诺一个不可达的工具。
         if self.config.enable_skills and self.config.enable_tools and not self.config.tool_tags:
-            skills_index = build_skills_index()
+            skills_index = build_skills_index(excluded_names=self._curated_skill_exclusions)
             if skills_index:
                 system_prompt += f"\n\n{skills_index}"
 

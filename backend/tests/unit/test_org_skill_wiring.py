@@ -81,13 +81,13 @@ class _RedisSpy:
         self.data[key] = value
 
 
-async def _seed_enabled_skill(factory) -> str:
+async def _seed_enabled_skill(factory, *, name: str = "季度总结") -> str:
     async with factory() as db:
         skill, version = await svc.create_proposal(
             db,
             organization_id=ORG,
             user_id=AUTHOR,
-            name="季度总结",
+            name=name,
             payload=PAYLOAD,
         )
         await svc.review_version(
@@ -410,3 +410,54 @@ async def test_full_run_injects_reviewed_skill(factory, monkeypatch):
 
 async def _collect(loop) -> list:
     return [event async for event in loop.run("帮我总结季度财务报告")]
+
+
+@pytest.mark.asyncio
+async def test_org_skill_shadows_same_name_curated_in_planner_prompt(factory, monkeypatch):
+    """优先级在真实规划注入点生效：组织已启用技能遮蔽同名 curated 索引。"""
+    from app.agent import loop as loop_module
+    from app.agent.curated_skills import curated_skill_registry
+    from app.agent.loop import PERAgentLoop
+    from app.agent.skill_prompt import build_skills_index
+
+    await _seed_enabled_skill(factory, name="ai-podcast")
+    monkeypatch.setattr(loop_module, "AsyncSessionLocal", factory)
+    monkeypatch.setattr(curated_skill_registry, "load_all", lambda: 0)
+    monkeypatch.setattr(
+        curated_skill_registry,
+        "list_summaries",
+        lambda: [
+            {"name": "ai-podcast", "description": "curated", "reference_count": 2},
+            {"name": "global-only", "description": "global", "reference_count": 1},
+        ],
+    )
+    # 未加载组织排除项时，curated 同名条目仍会出现（证明测试确实在测遮蔽）。
+    assert "ai-podcast" in build_skills_index()
+
+    loop = PERAgentLoop(MagicMock(), AgentConfig(), organization_id=ORG)
+    await loop._refresh_curated_skill_exclusions()
+    messages = loop._build_messages("帮我总结季度财务报告", None, None, "")
+    system_prompt = messages[0]["content"]
+    assert "- ai-podcast:" not in system_prompt
+    assert "global-only" in system_prompt
+
+
+def test_executor_prompt_applies_curated_exclusions(monkeypatch):
+    """执行器路径同样应用组织>curated 遮蔽（不能只修规划器）。"""
+    from app.agent.curated_skills import curated_skill_registry
+    from app.agent.executor import Executor
+
+    monkeypatch.setattr(curated_skill_registry, "load_all", lambda: 0)
+    monkeypatch.setattr(
+        curated_skill_registry,
+        "list_summaries",
+        lambda: [
+            {"name": "ai-podcast", "description": "curated", "reference_count": 2},
+            {"name": "global-only", "description": "global", "reference_count": 1},
+        ],
+    )
+    executor = Executor(MagicMock(), AgentConfig(), MagicMock())
+    executor.curated_skill_exclusions = {"ai-podcast"}
+    text = executor._skills_index_text()
+    assert "- ai-podcast:" not in text
+    assert "global-only" in text

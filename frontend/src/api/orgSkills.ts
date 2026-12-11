@@ -58,6 +58,10 @@ export interface OrgSkillVersion {
   review_note: string | null
   created_by: number
   created_at: string | null
+  /** 批次六十：可选脚本（哈希独立于 payload）。 */
+  script_entry?: string | null
+  script_sha256?: string | null
+  script_source?: string | null
   payload?: OrgSkillPayload
 }
 
@@ -90,6 +94,12 @@ export interface OrgSkillDiff {
     added: string[]
     removed: string[]
   }
+  /** 批次六十：脚本入口/哈希差异（正文由版本详情展示）。 */
+  script?: {
+    base: { entry: string | null; sha256: string | null }
+    target: { entry: string | null; sha256: string | null }
+    changed: boolean
+  }
 }
 
 export interface OrgSkillProposalPayload {
@@ -97,12 +107,68 @@ export interface OrgSkillProposalPayload {
   description?: string | null
   skill_id?: string
   payload?: OrgSkillPayload
+  /** 批次六十：可选脚本 {entry, source}；组织未开启脚本时后端拒绝。 */
+  script?: { entry: string; source: string } | null
   source_task_id?: string
 }
 
 export interface OrgSkillProposalResult {
   skill: OrgSkillSummary
   version: OrgSkillVersion
+}
+
+export interface OrgSkillClonePayload {
+  skill_id?: string
+  name?: string
+  description?: string | null
+}
+
+export type OrgSkillBundleFormat = 'json' | 'zip'
+
+export interface OrgSkillBundleManifest {
+  format: 'docmind.skill.bundle'
+  schema_version: 1
+  name: string
+  description: string | null
+  version: number | null
+  triggers: string[]
+  tools: string[]
+  payload_sha256: string
+  script: { entry: string; sha256: string } | null
+}
+
+export interface OrgSkillBundle {
+  manifest: OrgSkillBundleManifest
+  skill_md: string
+  script: { entry: string; source: string } | null
+}
+
+export interface OrgSkillImportPayload {
+  bundle?: OrgSkillBundle
+  archive_base64?: string
+  target_organization_id?: number
+}
+
+export interface OrgSkillImportResult {
+  skill: OrgSkillSummary
+  version: OrgSkillVersion
+  created_new: boolean
+  review_status: OrgSkillReviewStatus
+  enabled: false
+}
+
+export interface OrgSkillScriptRunResult {
+  skill_id: string
+  version_no: number
+  script_entry: string
+  script_sha256: string
+  exit_code: number
+  output: string
+  truncated: boolean
+  duration_ms: number
+  network: 'none'
+  read_only_rootfs: true
+  non_root: true
 }
 
 const SILENT_HEADERS = { headers: { 'X-Silent-Error': '1' } }
@@ -184,5 +250,43 @@ export const orgSkillsApi = {
   /** 归档（只读终态，不删除任何行） */
   archive(skillId: string) {
     return request.post(`/org-skills/${encodeURIComponent(skillId)}/archive`, undefined, SILENT_HEADERS)
+  },
+
+  /** 克隆不可变版本 → 新的 pending 版本（同技能追加或新建技能）。 */
+  clone(skillId: string, versionNo: number, payload: OrgSkillClonePayload) {
+    return request.post(
+      `/org-skills/${encodeURIComponent(skillId)}/versions/${versionNo}/clone`,
+      payload,
+      SILENT_HEADERS,
+    )
+  },
+
+  /** 导出技能包（JSON；管理员 + JWT）。 */
+  exportBundle(skillId: string, versionNo?: number) {
+    return request.get(`/org-skills/${encodeURIComponent(skillId)}/export`, {
+      params: versionNo ? { version_no: versionNo } : {},
+    })
+  },
+
+  /** 导出技能包（zip blob；管理员 + JWT）。 */
+  exportBundleZip(skillId: string, versionNo?: number) {
+    return request.get(`/org-skills/${encodeURIComponent(skillId)}/export`, {
+      params: { ...(versionNo ? { version_no: versionNo } : {}), format: 'zip' },
+      responseType: 'blob',
+    })
+  },
+
+  /** 导入技能包 → 只落 pending（管理员 + JWT；跨组织需显式目标 org）。 */
+  importBundle(payload: OrgSkillImportPayload) {
+    return request.post('/org-skills/import', payload, SILENT_HEADERS)
+  },
+
+  /** 在 Docker 沙箱试运行已批准版本脚本（管理员 + JWT）。 */
+  runScript(skillId: string, versionNo: number, timeoutSeconds = 10) {
+    return request.post(
+      `/org-skills/${encodeURIComponent(skillId)}/versions/${versionNo}/script/run`,
+      { timeout_seconds: timeoutSeconds },
+      SILENT_HEADERS,
+    )
   },
 }

@@ -27,6 +27,8 @@ PREVIOUS = "045_artifact_share"
 SKILL = "org_skill"
 VERSION = "org_skill_version"
 ORG_REVIEW_INDEX = "ix_org_skill_version_org_review"
+# 046 之后新增到 org_skill_version 的列（批次六十 075：可选脚本）。
+SCRIPT_COLUMNS = {"script_entry", "script_source", "script_sha256"}
 
 
 def _cfg() -> Config:
@@ -90,8 +92,12 @@ def test_046_schema_and_downgrade_roundtrip(tmp_path, monkeypatch):
     with sqlite3.connect(str(db_path)) as conn:
         for table in (SKILL, VERSION):
             cols = {row[1]: row for row in conn.execute(f"PRAGMA table_info({table})")}
-            assert set(cols) == {c.name for c in Base.metadata.tables[table].columns}, (
-                f"{table} 迁移列与 ORM 模型漂移"
+            orm_columns = {c.name for c in Base.metadata.tables[table].columns}
+            # 046 之后允许的增量列（批次六十 075 给版本表加了可选脚本三列）。
+            later_columns = SCRIPT_COLUMNS if table == VERSION else set()
+            assert set(cols) <= orm_columns, f"{table} 出现 ORM 未声明的列"
+            assert orm_columns - set(cols) == later_columns, (
+                f"{table} 迁移列与 ORM 模型漂移（046 后预期新增 {sorted(later_columns)}）"
             )
             assert cols["created_at"][3] == 1 and cols["created_at"][4] is not None
             # 其余列不得偷偷带 DDL 默认值（由服务层/ORM 提供）。

@@ -55,8 +55,12 @@ def test_migration_074_single_head_and_roundtrip(tmp_path, monkeypatch):
 
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == [NEW_REV], f"迁移必须单头且为 074，实际 {heads}"
+    # 只要求单头、074 在 head 的祖先链上、且 073 紧邻其前（同 068/069 用例模式：
+    # 后续新增迁移时本用例不应因 head 前移而红）。
+    assert len(heads) == 1, f"迁移必须单头，实际 {heads}"
     chain = [rev.revision for rev in script.iterate_revisions(heads[0], "base")]
+    assert NEW_REV in chain, f"head {heads[0]} 的链上缺少 074"
+    assert PREV_REV in chain, f"head {heads[0]} 的链上缺少 073"
     assert chain.index(PREV_REV) == chain.index(NEW_REV) + 1
     assert len(heads[0]) <= 32
 
