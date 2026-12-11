@@ -21,10 +21,11 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Callable
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Depends, Response
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp
 from mcp.server.transport_security import TransportSecuritySettings
 
+from app.core.api_key_policy import api_key_scope_declaration
 from app.core.database import AsyncSessionLocal
 from app.mcp_server.auth import FixedWindowRateLimiter, MCPAuthMiddleware
 from app.mcp_server.resources import DocumentResourceServer
@@ -166,4 +167,8 @@ def register_mcp_server_routes(router: APIRouter) -> None:
             methods=["GET", "POST", "DELETE", "PUT", "PATCH"],
             include_in_schema=False,
             response_model=None,
+            # 批次六十四 / H-01：入站 MCP 是 dm_ key 的合法入口，显式声明
+            # knowledge:read；真正的凭据校验（key 认证、scope、绑定组织、限流）
+            # 由 MCPAuthMiddleware 完成，这里只做路由策略声明，避免重复认证。
+            dependencies=[Depends(api_key_scope_declaration("knowledge:read"))],
         )

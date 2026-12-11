@@ -24,6 +24,7 @@ from app.core.security import (
     get_current_user,
     is_org_admin,
     is_platform_admin,
+    require_scope,
 )
 from app.exceptions import (
     AuthorizationError,
@@ -160,7 +161,13 @@ def _delivery_item(delivery) -> OutboundWebhookDeliveryItem:
     )
 
 
-router = APIRouter(dependencies=[Depends(_require_outbound_webhooks_enabled_dep)])
+router = APIRouter(
+    dependencies=[
+        Depends(_require_outbound_webhooks_enabled_dep),
+        # 批次六十四 / H-01：出站 Webhook 端点持有一次性 secret，属凭证铸造面。
+        Depends(require_scope("credentials:manage")),
+    ]
+)
 
 
 @router.get(

@@ -49,6 +49,7 @@ from app.core.security import (
     get_user_org_id,
     is_platform_admin,
     require_org_admin,
+    require_scope,
 )
 from app.exceptions import (
     AuthenticationError,
@@ -690,7 +691,11 @@ async def list_channels(
     return {"success": True, "data": {"items": [_channel_data(row) for row in rows]}}
 
 
-@router.post("/channels", summary="创建 IM 渠道（组织管理员）")
+@router.post(
+    "/channels",
+    summary="创建 IM 渠道（组织管理员）",
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
 async def create_channel(
     payload: ChannelCreateRequest,
     request: Request,
@@ -741,7 +746,11 @@ async def create_channel(
     return {"success": True, "data": _channel_data(channel)}
 
 
-@router.patch("/channels/{channel_id}", summary="更新 IM 渠道（组织管理员）")
+@router.patch(
+    "/channels/{channel_id}",
+    summary="更新 IM 渠道（组织管理员）",
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
 async def update_channel(
     channel_id: str,
     payload: ChannelUpdateRequest,
@@ -801,7 +810,11 @@ async def update_channel(
     return {"success": True, "data": _channel_data(channel)}
 
 
-@router.delete("/channels/{channel_id}", summary="删除 IM 渠道（组织管理员）")
+@router.delete(
+    "/channels/{channel_id}",
+    summary="删除 IM 渠道（组织管理员）",
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
 async def delete_channel(
     channel_id: str,
     request: Request,
@@ -826,7 +839,11 @@ async def delete_channel(
     return {"success": True, "data": {"deleted": True, "id": channel_id}}
 
 
-@router.post("/channels/{channel_id}/rotate-secret", summary="更新/轮换 IM 渠道密钥")
+@router.post(
+    "/channels/{channel_id}/rotate-secret",
+    summary="更新/轮换 IM 渠道密钥",
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
 async def rotate_channel_secret(
     channel_id: str,
     payload: RotateSecretsRequest,

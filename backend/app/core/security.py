@@ -11,6 +11,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import api_key_policy
 from app.core.database import get_db
 from app.exceptions import AuthorizationError, NotFoundError
 from app.models.organization import Organization
@@ -53,6 +54,9 @@ def require_scope(scope: str):
             raise AuthorizationError(f"API Key 缺少所需 scope: {scope}")
         return current_user
 
+    # 批次六十四 / H-01：把「本端点声明了这个 scope」写进依赖树，供全局
+    # default-deny 依赖收集。没有该标记的端点对 dm_ key 一律 403。
+    setattr(_checker, api_key_policy.SCOPE_MARKER, (scope,))
     return _checker
 
 
@@ -71,6 +75,11 @@ async def require_jwt_user(current_user: User = Depends(get_current_user)) -> Us
     ):
         raise AuthorizationError("API Key 不能管理 API Key，请使用 JWT 登录会话操作")
     return current_user
+
+
+# 批次六十四 / H-01：JWT-only 也是显式 API-key 策略，全局 default-deny 依赖
+# 见到该标记时放行到本函数，由它抛出更具体的 403 文案。
+setattr(require_jwt_user, api_key_policy.JWT_ONLY_MARKER, True)
 
 
 _optional_bearer = HTTPBearer(auto_error=False)
