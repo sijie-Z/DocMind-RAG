@@ -389,3 +389,45 @@ async def test_budget_alert_history_admin_only(api):
     api.state.user = _make_user(uid=2, org=2)
     r = await api.client.get(f"{SETTINGS}/1/settings/budget-alerts")
     assert r.status_code == 404, r.text
+
+
+# ── 批次六十一：解析上传 / 搜索建议入口预算闸门 ───────────────────────────
+
+
+async def test_parse_upload_returns_cost_429_before_parse(api, monkeypatch):
+    """POST /chat/parse-upload 的 LLM 摘要路径必须先过预算闸门。"""
+    from app.services.document_parser import DocumentParser
+
+    parsed: list[str] = []
+
+    async def _parse(self, path, **kwargs):
+        parsed.append(path)
+        return {"chunks": []}
+
+    monkeypatch.setattr(DocumentParser, "parse_local_file", _parse)
+
+    r = await api.client.post(
+        "/api/v1/chat/parse-upload",
+        files={"file": ("a.txt", b"hello world", "text/plain")},
+    )
+    _assert_cost_429(r)
+    assert parsed == [], "配额拒绝必须先于解析/LLM 摘要调用"
+
+
+async def test_suggestions_returns_cost_429_before_llm(api, monkeypatch):
+    """GET /knowledge/suggestions 的 LLM 分解路径必须先过预算闸门。"""
+    from app.models.rbac import PermissionType
+    from app.services.knowledge_service import knowledge_service
+
+    async def _grant(_db, _user, organization_id=None):
+        return {PermissionType.SEARCH_KNOWLEDGE_BASE.value}
+
+    monkeypatch.setattr("app.core.security.permission_service.get_user_permissions", _grant)
+    suggestions = AsyncMock()
+    monkeypatch.setattr(knowledge_service, "get_search_suggestions", suggestions)
+
+    r = await api.client.get(
+        "/api/v1/knowledge/suggestions", params={"q": "annual", "organization_id": 1}
+    )
+    _assert_cost_429(r)
+    suggestions.assert_not_awaited()

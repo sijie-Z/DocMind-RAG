@@ -457,6 +457,11 @@ async def get_search_suggestions(
     if not current_user.is_superuser and organization_id != effective_org_id:
         raise AuthorizationError("无权访问该组织的知识库")
 
+    # 批次六十一：复杂查询建议可能触发 LLM 分解——建议前过组织预算闸门。
+    await organization_settings_service.ensure_monthly_quota(
+        db, effective_org_id, user=current_user
+    )
+
     try:
         suggestions = await knowledge_service.get_search_suggestions(
             query=q,

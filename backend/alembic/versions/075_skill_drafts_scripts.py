@@ -161,9 +161,10 @@ def downgrade() -> None:
     tables = _tables()
 
     # 先删本迁移的新对象，再回收既有表上的新增列。
+    # 注意：不要显式 drop_index(ix_user_skill_draft_owner)——该索引服务于
+    # organization_id 外键；MySQL 会以 1553（索引被 FK 需要）拒绝先删索引。
+    # drop_table 会连同其索引/外键一起回收。
     if DRAFTS in tables:
-        if DRAFT_OWNER_INDEX in _index_names(DRAFTS):
-            op.drop_index(DRAFT_OWNER_INDEX, table_name=DRAFTS)
         op.drop_table(DRAFTS)
 
     if VERSIONS in tables:
