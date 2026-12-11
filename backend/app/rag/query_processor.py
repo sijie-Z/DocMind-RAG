@@ -7,6 +7,7 @@ from typing import Literal
 
 from app.core.config import settings
 from app.core.llm_failfast import LLMUnreachableError, create_chat_completion
+from app.core.llm_usage import record_response_usage
 from app.core.prometheus import RAG_QUERY_REWRITE_TOTAL
 
 logger = logging.getLogger(__name__)
@@ -363,6 +364,8 @@ async def rewrite_query_llm(query: str, openai_client, model: str) -> list[str]:
             max_tokens=200,
             response_format={"type": "json_object"},
         )
+        # H-05：检索期 LLM 调用必须计入组织预算（source=rag_retrieval）。
+        await record_response_usage(resp, model=model)
         content = resp.choices[0].message.content or ""
         parsed = json.loads(content)
         queries = parsed.get("queries") or parsed.get("variants") or parsed.get("results") or []
@@ -414,6 +417,9 @@ async def decompose_query(
             max_tokens=300,
             response_format={"type": "json_object"},
         )
+        # H-05：查询分解的 provider usage 必须先记账，JSON 解析失败也不例外
+        # （tokens 已真实消耗）。记账是旁路，失败不影响分解结果。
+        await record_response_usage(resp, model=model)
         content = resp.choices[0].message.content or ""
         parsed = json.loads(content)
         subqueries = (
@@ -468,6 +474,8 @@ async def generate_hyde_doc(query: str, intent: QueryIntent, openai_client, mode
             temperature=0.3,
             max_tokens=300,
         )
+        # H-05：HyDE 也是检索期真实 LLM 成本面，同样归因到 rag_retrieval。
+        await record_response_usage(resp, model=model)
         return resp.choices[0].message.content or ""
     except LLMUnreachableError as e:
         # issue #467：连接级不可达——立即跳过 HyDE。
@@ -508,6 +516,7 @@ async def generate_multi_hyde_docs(
                 temperature=0.4,
                 max_tokens=200,
             )
+            await record_response_usage(resp, model=model)
             content = resp.choices[0].message.content or ""
             if content:
                 docs.append(content)

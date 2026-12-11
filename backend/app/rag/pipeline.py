@@ -6,6 +6,7 @@ import inspect
 import logging
 import time
 from collections.abc import AsyncGenerator
+from contextlib import nullcontext
 from typing import Any, cast
 
 import anyio
@@ -20,6 +21,7 @@ from app.core.llm_failures import (
     UserLLMRequestError,  # noqa: F401 — 兼容既有导入路径
     is_user_llm_client,
 )
+from app.core.llm_usage import LLMUsageAttribution, llm_usage_attribution
 from app.core.prometheus import (
     LLM_LATENCY,
     LLM_REQUEST_ERRORS,
@@ -184,23 +186,51 @@ class RAGPipeline:
         记录放在 pipeline 最低层而不是 facade：Agent 工作流等路径直接调用本方法，
         若只在 facade 记录，avg_docs_per_query 的人群会小于 retrieval_total。
         """
+        # H-05：检索期查询分解 / HyDE / LLM rerank 的 provider usage 统一归因到
+        # 发起检索的组织与用户（viewer_user_id；请求编号由请求 contextvar 补齐）。
+        # 无 viewer 的内部任务不写 usage（token_usage_records.user_id 非空），
+        # 不能把成本记到任意用户或 0 号用户上。
+        attribution_user_id: int | None = None
+        if viewer_user_id is not None:
+            try:
+                attribution_user_id = int(viewer_user_id)
+            except (TypeError, ValueError):
+                attribution_user_id = None
         try:
-            results, debug_info = await self._search_knowledge_base_impl(
-                query,
-                organization_id,
-                top_k,
-                document_ids,
-                metadata_filters,
-                knowledge_base_id,
-                debug=debug,
-                search_mode=search_mode,
-                viewer_user_id=viewer_user_id,
-                degradation_sink=degradation_sink,
+            attribution_org_id: int | None = int(organization_id)
+        except (TypeError, ValueError):
+            attribution_org_id = None
+
+        usage_ctx = (
+            llm_usage_attribution(
+                LLMUsageAttribution(
+                    organization_id=attribution_org_id,
+                    user_id=attribution_user_id,
+                    source="rag_retrieval",
+                    feature="rag_retrieval",
+                )
             )
-        except Exception:
-            # 失败检索同样计入分母（0 条）：与 retrieval_total 的入口计数同人群。
-            self._record_docs_retrieved(0)
-            raise
+            if attribution_user_id is not None
+            else nullcontext()
+        )
+        with usage_ctx:
+            try:
+                results, debug_info = await self._search_knowledge_base_impl(
+                    query,
+                    organization_id,
+                    top_k,
+                    document_ids,
+                    metadata_filters,
+                    knowledge_base_id,
+                    debug=debug,
+                    search_mode=search_mode,
+                    viewer_user_id=viewer_user_id,
+                    degradation_sink=degradation_sink,
+                )
+            except Exception:
+                # 失败检索同样计入分母（0 条）：与 retrieval_total 的入口计数同人群。
+                self._record_docs_retrieved(0)
+                raise
         self._record_docs_retrieved(len(results or []))
         return results, debug_info
 
