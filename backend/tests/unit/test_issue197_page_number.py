@@ -63,6 +63,7 @@ def _compat_provenance(monkeypatch):
     """本文件锁页码透传，不锁 provenance 模式；legacy 命中按显式 compat 构造。"""
     monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
 
+
 # 两页 PDF 风格文本：各含一个条款分区（第二条在行首 → 独立分区），
 # 总长 > 500 触发分区切分路径。每条分区的句数 < 5，不会走 embedding；
 # 仍按既有测试惯例 patch embedding_service，避免共享单例被意外调用。

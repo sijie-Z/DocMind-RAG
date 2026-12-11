@@ -1333,9 +1333,7 @@ async def get_branch_context(
         artifacts = artifacts[:MAX_BRANCH_ARTIFACTS]
     # 批次 66：分支上下文与 chat 详情同口径——旧引用补 legacy 标记，
     # 并与当前 chunk hash/版本比较标记 stale。
-    branch_messages = await enrich_message_sources(
-        db, [_message_payload(msg) for msg in messages]
-    )
+    branch_messages = await enrich_message_sources(db, [_message_payload(msg) for msg in messages])
     return {
         "session_id": session.id,
         "title": session.title,
