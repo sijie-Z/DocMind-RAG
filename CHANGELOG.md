@@ -115,6 +115,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   统一 404，days 收敛到 1–90，空日补零），发布管理页新增分析抽屉（最近 30 天
   汇总 + 按日柱状趋势，四语文案）；无新前端路由，无 IP/UA/query/回答等个人数据。
 
+### Fixed
+
+- **提示词版本对齐与生命周期治理（批次六十五，P1-4）**：模板更新改为按
+  「新内容」写版本行（v{N}→v{N+1}），配合行锁 + `WHERE version = expected`
+  条件 UPDATE 守卫并发（过期写者 409，不产生重复/错位版本）；回滚只移动
+  当前版本指针、不新增或复用版本号，恢复 vN 原样得到 vN 的
+  name/content/description，回滚后下一次编辑追加 max(历史版本)+1；创建/更新/
+  删除/回滚新增审计（create_prompt / update_prompt / delete_prompt /
+  restore_prompt，detail 仅元数据、不含提示词正文），纯激活/停用仍只记
+  activate/deactivate；删除在行锁内重新读取并重验权限（读取后被管理员并发
+  激活的模板，草稿创建者删除返回 403 且模板保留），条件 DELETE 再以版本号
+  收紧窗口；只带未变化 `is_active`（或空负载）的 PUT 为幂等无操作，不制造
+  空版本行、不写审计。
+
 ## [1.25.0] - 2026-12-04
 
 ### Added
