@@ -101,22 +101,18 @@ class TestTransientStillRetried:
         ex = APICallNodeExecutor(node, {"max_retries": 3, "retry_delay": 0.01})
         attempts = {"n": 0}
 
-        monkeypatch.setattr(
-            "app.services.workflow_engine.APICallNodeExecutor._validate_url",
-            staticmethod(lambda url: url),  # 跳过 DNS/内网校验（本用例只测失败分类）
-        )
-
-        class _BoomClient:
-            def __init__(self, *args, **kwargs):
+        class _BoomFetcher:
+            async def fetch_bytes(self, *args, **kwargs):
                 attempts["n"] += 1
-
-            async def __aenter__(self):
                 raise RuntimeError("connection reset")
 
-            async def __aexit__(self, *exc):
-                return False
-
-        monkeypatch.setattr("httpx.AsyncClient", _BoomClient)
+        # 批次六十四：APICall 改走 ConnectorFetcher（SSRF 加固），网络故障注入点
+        # 相应改到 _build_fetcher；失败分类契约（TransientNodeError → 重试）不变。
+        monkeypatch.setattr(
+            APICallNodeExecutor,
+            "_build_fetcher",
+            lambda self, timeout: _BoomFetcher(),
+        )
 
         with pytest.raises(TransientNodeError, match="API 调用失败"):
             await ex.execute_with_retry(_STATE)
