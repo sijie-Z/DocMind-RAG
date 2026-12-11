@@ -89,34 +89,81 @@ def _safe_attr(value: Any, *, limit: int = 120) -> str:
 def sanitize_label(value: Any, *, limit: int = 200) -> str:
     """清洗不可信标题/文件名，使其可安全插值到 spotlight 边界之外。
 
-    NFKC 规范化、去零宽字符、中性化伪造分隔符与 webhook 标记、折叠空白、
-    去掉尖括号、长度帽。仅用于“标签/标题”位置；正文使用 ``wrap_untrusted``。
+    去零宽字符、中性化伪造分隔符与 webhook 标记、折叠空白、去掉尖括号、
+    长度帽。仅用于“标签/标题”位置；正文使用 ``wrap_untrusted``。
+    不做全局 NFKC：非标签字符（含全角标点）保持原样以维持引用保真。
     """
-    text = unicodedata.normalize("NFKC", str(value or ""))
-    text = _ZERO_WIDTH_RE.sub("", text)
+    text = _ZERO_WIDTH_RE.sub("", str(value or ""))
     text = neutralize_delimiters(text)
     text = re.sub(r"[\r\n\t]+", " ", text)
     text = re.sub(r"[<>＜＞]", "", text)
     return " ".join(text.split())[:limit]
 
 
+def _canonical_with_map(text: str) -> tuple[str, list[int]]:
+    """逐字符 NFKC 并记录“规范形位置 → 原始字符下标”映射。
+
+    用于只在命中伪造标签的原始区间内做替换，标签之外的标点/全角字符不动。
+    逐字符规范化对标签检测足够（标签由 ASCII/全角拉丁/零宽字符构成），
+    同时避免全局 NFKC 改写正文标点造成引用失真。
+    """
+    parts: list[str] = []
+    index_map: list[int] = []
+    for idx, char in enumerate(text):
+        normalized = unicodedata.normalize("NFKC", char)
+        if not normalized:
+            continue
+        parts.append(normalized)
+        index_map.extend([idx] * len(normalized))
+    return "".join(parts), index_map
+
+
 def neutralize_delimiters(text: str) -> str:
     """中性化内容里伪造的 ``<untrusted>`` / webhook 标记，防止数据越界成指令边界。
 
-    先做 NFKC 规范化（评审 R2：全角拉丁 ``</ｕｎｔｒｕｓｔｅｄ>`` 与全角尖括号
-    必须在同一规范形下判定），再覆盖零宽字符拆分的伪造标签；只替换标签
-    尖括号，不删除正文，同时保证真实分隔符不可被内容伪造。
+    检测在逐字符 NFKC 规范形上进行（评审 R2：全角拉丁 ``</ｕｎｔｒｕｓｔｅｄ>``
+    与全角尖括号必须可识别），但**只替换命中标签的原始区间**——标签之外
+    的正文（包括全角标点 ``；：，``）保持原字符，维持引用/引文保真。
     """
-    text = unicodedata.normalize("NFKC", str(text or ""))
+    raw = str(text or "")
+    if not raw:
+        return raw
+    # 快速路径：全局 NFKC 只用于判断是否存在候选标签；没有则原样返回。
+    probe = unicodedata.normalize("NFKC", raw)
+    if not (_WEBHOOK_MARKER_RE.search(probe) or _FORGED_DELIMITER_RE.search(probe)):
+        return raw
+
+    canonical, index_map = _canonical_with_map(raw)
+    if not index_map:
+        return raw
 
     def _replace(match: re.Match[str]) -> str:
         return (
             match.group(0).replace("<", "‹").replace("＜", "‹").replace(">", "›").replace("＞", "›")
         )
 
-    # 先中性化 webhook 标记（其内部包含 "UNTRUSTED" 字样，若后处理会被
-    # `<untrusted>` 规则部分匹配而留下半截尖括号），再处理本地标签。
-    return _FORGED_DELIMITER_RE.sub(_replace, _WEBHOOK_MARKER_RE.sub(_replace, text))
+    replacements: list[tuple[int, int, str]] = []
+    blocked: list[tuple[int, int]] = []
+    # 先处理 webhook 标记（其内部包含 "UNTRUSTED" 字样，避免被标签规则
+    # 部分匹配后留下半截尖括号），再处理本地标签且跳过与其重叠的区间。
+    for match in _WEBHOOK_MARKER_RE.finditer(canonical):
+        replacements.append(
+            (index_map[match.start()], index_map[match.end() - 1] + 1, _replace(match))
+        )
+        blocked.append((match.start(), match.end()))
+    for match in _FORGED_DELIMITER_RE.finditer(canonical):
+        if any(match.start() < end and start < match.end() for start, end in blocked):
+            continue
+        replacements.append(
+            (index_map[match.start()], index_map[match.end() - 1] + 1, _replace(match))
+        )
+    if not replacements:
+        return raw
+
+    result = raw
+    for start, end, replacement in sorted(replacements, key=lambda item: item[0], reverse=True):
+        result = result[:start] + replacement + result[end:]
+    return result
 
 
 def wrap_untrusted(

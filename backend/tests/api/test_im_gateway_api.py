@@ -865,7 +865,12 @@ async def test_feishu_encrypted_event_end_to_end_mapped(api):
     assert len(agent.calls) == 1
     assert agent.calls[0]["user_id"] == 42
     assert agent.calls[0]["organization_id"] == 1
-    assert agent.calls[0]["query"] == "加密端到端问题"
+    # 批次七十：IM 正文是不可信外部输入，Agent 收到的是 spotlight 包裹后的
+    # 问题；提取内部原文断言，而不是与裸问题做等值比较。
+    query = agent.calls[0]["query"]
+    assert '<untrusted source="im"' in query
+    assert "加密端到端问题" in query
+    assert "不可信消息" in query
     assert agent.calls[0]["session_id"]
     assert (
         await im_gateway_service.poll_once(
@@ -933,7 +938,10 @@ async def test_dingtalk_encrypted_event_end_to_end_mapped(api):
         session_factory=api.factory, agent_service=agent, sender=sender
     )
     assert agent.calls and agent.calls[0]["user_id"] == 42
-    assert agent.calls[0]["query"] == "钉钉加密问题"
+    query = agent.calls[0]["query"]
+    assert '<untrusted source="im"' in query
+    assert "钉钉加密问题" in query
+    assert "不可信消息" in query
     await im_gateway_service.poll_once(
         session_factory=api.factory, agent_service=agent, sender=sender
     )
