@@ -578,6 +578,24 @@ def build_lifespan(deps: LifespanDeps):
             except Exception as e:
                 logger.warning(f"本机处理任务对账失败（不影响启动）: {e}")
 
+            # 批次六十三：Prompt Playground 运行对账——上次进程退出时仍 running
+            # 的实验复位为 draft、遗留 running 行标 failed(INTERRUPTED)。
+            # 对账失败只告警，不阻塞启动（管理员的 reset 端点仍可手工恢复）。
+            try:
+                from app.core.database import AsyncSessionLocal
+                from app.services.prompt_playground_service import (
+                    reconcile_interrupted_experiments,
+                )
+
+                recovered_experiments = await reconcile_interrupted_experiments(AsyncSessionLocal)
+                if recovered_experiments:
+                    logger.info(
+                        "Prompt Playground 启动对账：已复位 %s 个实验",
+                        recovered_experiments,
+                    )
+            except Exception as e:
+                logger.warning(f"Prompt Playground 对账失败（不影响启动）: {e}")
+
             # MCP client（动态外部工具）：批次五十五起配置真源 = DB（迁移 070）。
             # 旧 backend/mcp_servers.json 仅在 DB 为空时一次性导入（不删除旧文件）；
             # DB 读取失败（迁移未跑/库不可用）则回退旧 JSON 加载，保持可启动。
