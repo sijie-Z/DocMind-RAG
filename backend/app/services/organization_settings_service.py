@@ -148,6 +148,10 @@ def apply_usage_delta(
     下一次闸门又做 settings SELECT + 月度 SUM（400 次 SELECT）。这里原地累加
     token/成本，保持硬停基于最新用量；没有可复用快照时只推进代次（让在途
     刷新作废），下一次检查从 DB 读全量。
+
+    幂等边界（P3）：调用方必须保证**每条已提交记录只调用一次**；重复调用会
+    重复累加内存快照。`record_token_usage` 每次成功 commit 后调用一次且不重试；
+    数据库 SUM 始终是权威值，TTL 到期后的刷新会覆盖任何内存偏差。
     """
     if organization_id is None:
         return

@@ -168,11 +168,11 @@
       </div>
 
       <div v-if="total > 0" class="pager">
-        <button type="button" class="btn" :disabled="page <= 1 || loading" @click="goPage(page - 1)">
+        <button type="button" class="btn" :disabled="!hasPrev || loading" @click="goPrev">
           {{ t('approvals.pagination.prev') }}
         </button>
         <span class="pager-info">{{ t('approvals.pagination.summary', { page, pages, total }) }}</span>
-        <button type="button" class="btn" :disabled="page >= pages || loading" @click="goPage(page + 1)">
+        <button type="button" class="btn" :disabled="!hasNext || loading" @click="goNext">
           {{ t('approvals.pagination.next') }}
         </button>
         <label class="page-size">
@@ -355,7 +355,15 @@ const approvalsStore = useApprovalsStore()
 
 const items = ref<ApprovalItem[]>([])
 const total = ref(0)
-const page = ref(1)
+// 键集游标分页：cursorStack[pageIndex] 是当前页的起始游标（首页为 null）。
+// 超过后端 5000 行 offset 上限后仍可继续 next_cursor，避免页码被截断。
+const cursorStack = ref<Array<string | null>>([null])
+const pageIndex = ref(0)
+const nextCursor = ref<string | null>(null)
+const cursor = computed(() => cursorStack.value[pageIndex.value] ?? null)
+const page = computed(() => pageIndex.value + 1)
+const hasPrev = computed(() => pageIndex.value > 0)
+const hasNext = computed(() => Boolean(nextCursor.value))
 const pageSize = ref(20)
 const pendingCount = ref(0)
 const scope = ref<'organization' | 'self'>('self')
@@ -379,7 +387,7 @@ const decisionBusy = ref(false)
 const decisionNotice = ref('')
 const drawerEl = ref<HTMLElement | null>(null)
 
-const pages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+const pages = computed(() => Math.max(page.value, Math.ceil(total.value / pageSize.value)))
 // 后端 note 账本上限 500；批准指令上限 2000（与 durable 决定记录一致）。
 const decisionTextMax = computed(() => (decisionDraft.value === 'deny' ? 500 : 2000))
 
@@ -436,14 +444,24 @@ function syncFromRoute(): void {
   filters.task = typeof q.task === 'string' ? q.task : ''
   filters.from = typeof q.from === 'string' ? q.from : ''
   filters.to = typeof q.to === 'string' ? q.to : ''
-  const p = Number(q.page)
-  page.value = Number.isFinite(p) && p >= 1 ? Math.floor(p) : 1
+  // 游标是唯一的分页位置来源；URL 里没有 cursor 即第一页。内部 next/prev 已
+  // 维护的 cursorStack 在 URL 同步时保持（仅当 cursor 不匹配时才重建）。
+  const qCursor = typeof q.cursor === 'string' && q.cursor ? q.cursor : null
+  if (qCursor !== cursor.value) {
+    cursorStack.value = qCursor ? [null, qCursor] : [null]
+    pageIndex.value = qCursor ? 1 : 0
+    nextCursor.value = null
+  }
   const size = Number(q.page_size)
   pageSize.value = size === 50 ? 50 : 20
 }
 
 function buildQuery(): Record<string, string> {
-  const q: Record<string, string> = { status: filters.status, page: String(page.value), page_size: String(pageSize.value) }
+  const q: Record<string, string> = {
+    status: filters.status,
+    page_size: String(pageSize.value),
+  }
+  if (cursor.value) q.cursor = cursor.value
   if (filters.tool) q.tool = filters.tool
   if (filters.requester) q.requester = filters.requester
   if (filters.task) q.task = filters.task
@@ -486,8 +504,8 @@ async function reload(force = false): Promise<void> {
   try {
     const res = await listApprovals(orgId, {
       status: filters.status,
-      page: page.value,
       page_size: pageSize.value,
+      cursor: cursor.value || undefined,
       tool_name: filters.tool || undefined,
       requester_id: filters.requester ? Number(filters.requester) : undefined,
       task_id: filters.task || undefined,
@@ -501,7 +519,7 @@ async function reload(force = false): Promise<void> {
     // 列表 meta 与角标同源；页面先刷新时同步 store，避免菜单继续显示旧值。
     approvalsStore.setPendingCount(pendingCount.value)
     scope.value = data?.scope === 'organization' ? 'organization' : 'self'
-    page.value = Number(data?.page) || page.value
+    nextCursor.value = data?.next_cursor ?? null
     pageSize.value = Number(data?.page_size) || pageSize.value
     if (force) void approvalsStore.refresh(orgId, { force: true })
   } catch (err) {
@@ -515,14 +533,20 @@ async function reload(force = false): Promise<void> {
   }
 }
 
+function resetCursor(): void {
+  cursorStack.value = [null]
+  pageIndex.value = 0
+  nextCursor.value = null
+}
+
 function switchTab(tab: 'pending' | 'decided' | 'all'): void {
   filters.status = tab
-  page.value = 1
+  resetCursor()
   commitRouteAndReload()
 }
 
 function applyFilters(): void {
-  page.value = 1
+  resetCursor()
   commitRouteAndReload()
 }
 
@@ -532,20 +556,27 @@ function resetFilters(): void {
   filters.task = ''
   filters.from = ''
   filters.to = ''
-  page.value = 1
+  resetCursor()
   commitRouteAndReload()
 }
 
-function goPage(target: number): void {
-  if (target < 1 || target > pages.value) return
-  page.value = target
+function goNext(): void {
+  if (!nextCursor.value || loading.value) return
+  cursorStack.value = [...cursorStack.value.slice(0, pageIndex.value + 1), nextCursor.value]
+  pageIndex.value += 1
+  commitRouteAndReload()
+}
+
+function goPrev(): void {
+  if (pageIndex.value <= 0 || loading.value) return
+  pageIndex.value -= 1
   commitRouteAndReload()
 }
 
 function changePageSize(event: Event): void {
   const value = Number((event.target as HTMLSelectElement).value)
   pageSize.value = value === 50 ? 50 : 20
-  page.value = 1
+  resetCursor()
   commitRouteAndReload()
 }
 
@@ -687,7 +718,7 @@ watch(
   },
 )
 
-defineExpose({ reload, switchTab, applyFilters, resetFilters, goPage, openDetail, submitDecision, beginDecision })
+defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, openDetail, submitDecision, beginDecision })
 </script>
 
 <style scoped>

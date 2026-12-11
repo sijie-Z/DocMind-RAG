@@ -103,7 +103,7 @@ describe('approvals inbox page', () => {
     const { wrapper } = await mountPage()
     expect(apiMocks.listApprovals).toHaveBeenCalledWith(
       1,
-      expect.objectContaining({ status: 'pending', page: 1, page_size: 20 }),
+      expect.objectContaining({ status: 'pending', page_size: 20 }),
     )
     expect(wrapper.text()).toContain('execute_python')
     expect(wrapper.text()).toContain('alice')
@@ -208,5 +208,42 @@ describe('approvals inbox page', () => {
     await flushPromises()
     expect(wrapper.find('input[type="number"]').exists()).toBe(true)
     expect(wrapper.text()).not.toContain('当前仅显示你本人发起的审批')
+  })
+
+  it('paginates with next_cursor (beyond the 5000-row page cap) and back', async () => {
+    apiMocks.listApprovals.mockResolvedValueOnce(
+      listPayload([pendingItem], { next_cursor: 'cursor-1', has_more: true, total: 6000 }),
+    )
+    const { wrapper } = await mountPage()
+    const firstParams = apiMocks.listApprovals.mock.calls.at(-1)![1] as Record<string, unknown>
+    expect(firstParams).toEqual(expect.objectContaining({ status: 'pending', page_size: 20 }))
+    expect(firstParams.page).toBeUndefined()
+
+    apiMocks.listApprovals.mockResolvedValueOnce(
+      listPayload([{ ...pendingItem, approval_id: 'taskC:cccccccccccccccc' }], {
+        next_cursor: 'cursor-2',
+        has_more: true,
+        total: 6000,
+      }),
+    )
+    const next = wrapper.findAll('button').find((b) => b.text() === '下一页')
+    expect(next).toBeTruthy()
+    await next!.trigger('click')
+    await flushPromises()
+    expect(apiMocks.listApprovals).toHaveBeenLastCalledWith(
+      1,
+      expect.objectContaining({ status: 'pending', page_size: 20, cursor: 'cursor-1' }),
+    )
+
+    apiMocks.listApprovals.mockResolvedValueOnce(
+      listPayload([pendingItem], { next_cursor: 'cursor-1', has_more: true, total: 6000 }),
+    )
+    const prev = wrapper.findAll('button').find((b) => b.text() === '上一页')
+    expect(prev).toBeTruthy()
+    await prev!.trigger('click')
+    await flushPromises()
+    const backParams = apiMocks.listApprovals.mock.calls.at(-1)![1] as Record<string, unknown>
+    expect(backParams.cursor).toBeUndefined()
+    expect(backParams.page).toBeUndefined()
   })
 })

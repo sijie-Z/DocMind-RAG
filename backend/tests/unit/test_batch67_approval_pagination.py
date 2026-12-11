@@ -31,6 +31,7 @@ from app.services.approval_inbox_service import (
     ApprovalScope,
     _scan_non_pending,
     list_approvals,
+    pending_counts,
 )
 
 ORG = 1
@@ -221,6 +222,7 @@ async def _fetch(
     page_size: int | None = None,
     cursor: str | None = None,
     session_id: str | None = None,
+    task_id: str | None = None,
 ):
     kwargs = {}
     if page_size is not None:
@@ -229,6 +231,8 @@ async def _fetch(
         kwargs["cursor"] = cursor
     if session_id is not None:
         kwargs["session_id"] = session_id
+    if task_id is not None:
+        kwargs["task_id"] = task_id
     return await list_approvals(
         db,
         ApprovalScope(organization_id=ORG, user_id=None),
@@ -544,8 +548,105 @@ async def test_unknown_dialect_fallback_filters_before_paging(db):
     assert [row["approval_id"] for row in rows] == ["fb-target:cccccccccccccccc"]
 
 
-async def test_deep_offset_page_is_bounded(db):
-    """页码 API 保留，但 offset 有界；更深数据用 cursor。"""
-    deep = await _fetch(db, status_filter="pending", page=400)
-    assert deep["page"] == 100  # MAX_OFFSET_ROWS=5000 / page_size=50
-    assert deep["approvals"] == []
+async def test_page_beyond_cap_returns_use_cursor_error(db):
+    """页码 API 保留到 offset 上限；超过上限必须 400 提示 cursor，不能静默 clamp。"""
+    ok = await _fetch(db, status_filter="pending", page=100)  # 5000 // 50
+    assert ok["page"] == 100
+    with pytest.raises(ValueError, match="cursor"):
+        await _fetch(db, status_filter="pending", page=101)
+    with pytest.raises(ValueError, match="cursor"):
+        # page_size=200 → 上限 25 页
+        await _fetch(db, status_filter="pending", page=26, page_size=200)
+
+
+async def test_cursor_total_is_full_filtered_total(db):
+    """游标页的 total 必须是全量过滤总数（不随 cursor 递减），且等于页码模式。"""
+    for status_filter in ("pending", "expired", "all"):
+        first = await _fetch(db, status_filter=status_filter, page_size=10)
+        assert first["total"] > 0, status_filter
+        page_mode = await _fetch(db, status_filter=status_filter, page=1, page_size=10)
+        assert first["total"] == page_mode["total"], status_filter
+        assert first["next_cursor"], status_filter
+        second = await _fetch(
+            db, status_filter=status_filter, page_size=10, cursor=first["next_cursor"]
+        )
+        assert second["total"] == first["total"], (
+            f"{status_filter}: cursor total 不得变成剩余数；"
+            f"first={first['total']} second={second['total']}"
+        )
+        # all 不得把 decided 的全量 total 与 pending 的剩余 total 混加。
+        if status_filter == "all":
+            assert second["total"] > first["total"] // 2
+
+
+async def test_pending_counts_ignore_malformed_pending(db):
+    """角标计数必须与列表/total 同资格：缺 args_hash 的 pending 不得计入。"""
+    scope = ApprovalScope(organization_id=ORG, user_id=None)
+    now = time.time()
+    before = await pending_counts(db, scope, now=now)
+    db.add(
+        AgentTask(
+            id="counts-ghost",
+            user_id=1,
+            organization_id=ORG,
+            status=TaskStatus.WAITING_APPROVAL,
+            query="q",
+            session_id="counts-mal",
+            context_snapshot={
+                "run": {
+                    "pending_approval": {
+                        "tool_name": "execute_sql",
+                        "expires_at": now - 60,  # 看似过期但没有 args_hash
+                    }
+                }
+            },
+            created_at=datetime(2026, 12, 5, tzinfo=UTC),
+        )
+    )
+    await db.commit()
+    after = await pending_counts(db, scope, now=now)
+    assert after == before, f"畸形 pending 产生了幽灵角标：{before} -> {after}"
+
+
+async def test_duplicate_decisions_total_matches_distinct_rows(db):
+    """同一 approval_id 的重复决策不得把 total 撑大（COUNT DISTINCT 与行一致）。"""
+    decided_at = datetime(2026, 12, 6, 12, 0, tzinfo=UTC).isoformat()
+    db.add(
+        AgentTask(
+            id="dup-dec",
+            user_id=1,
+            organization_id=ORG,
+            status=TaskStatus.COMPLETED,
+            query="q",
+            session_id="dup-sess",
+            context_snapshot={
+                "run": {
+                    "approval_decisions": [
+                        {
+                            "tool_name": "execute_sql",
+                            "args_hash": "d" * 16,
+                            "decision": "approve",
+                            "requested_at": _base_epoch() + 90_000,
+                            "decided_at": decided_at,
+                            "decided_by": 1,
+                        },
+                        {
+                            "tool_name": "execute_sql",
+                            "args_hash": "d" * 16,
+                            "decision": "deny",
+                            "requested_at": _base_epoch() + 90_001,
+                            "decided_at": decided_at,
+                            "decided_by": 1,
+                        },
+                    ]
+                }
+            },
+            created_at=datetime(2026, 12, 6, tzinfo=UTC),
+        )
+    )
+    await db.commit()
+
+    for status_filter in ("decided", "all"):
+        data = await _fetch(db, status_filter=status_filter, task_id="dup-dec", page_size=50)
+        assert data["total"] == 1, status_filter
+        assert len(data["approvals"]) == 1, status_filter

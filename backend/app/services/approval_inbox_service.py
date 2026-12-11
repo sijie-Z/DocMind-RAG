@@ -651,8 +651,14 @@ async def _query_pending_page(
         # 时间；后者只是任务级粗上界，不能替代审批时间语义。
         conditions.append(sort_expr <= before.replace(tzinfo=UTC).timestamp())
     if cursor is not None:
-        conditions.append(_pending_cursor_condition(sort_expr, pending_hash, cursor))
+        page_conditions = [
+            *conditions,
+            _pending_cursor_condition(sort_expr, pending_hash, cursor),
+        ]
+    else:
+        page_conditions = conditions
 
+    # total 与游标无关：COUNT 始终覆盖全部过滤命中行（游标只收窄行/页）。
     total = int(
         (await db.execute(select(func.count(AgentTask.id)).where(*conditions))).scalar_one() or 0
     )
@@ -669,7 +675,7 @@ async def _query_pending_page(
             sort_expr.label("sort_epoch"),
             pending_hash.label("pending_hash"),
         )
-        .where(*conditions)
+        .where(*page_conditions)
         .order_by(
             sort_expr.desc(),
             AgentTask.id.desc(),
@@ -1136,53 +1142,6 @@ def _decision_row_from_raw(row: Any) -> dict[str, Any]:
     }
 
 
-async def _fast_decision_total(
-    db: AsyncSession,
-    scope: ApprovalScope,
-    *,
-    status_filter: str,
-    tool_name: str | None,
-    requester_id: int | None,
-    task_id: str | None,
-    session_id: str | None,
-    created_after: datetime | None,
-    created_before: datetime | None,
-) -> int | None:
-    """decided/all 且无决定级过滤时的 O(1) 计数：SUM(JSON_ARRAY_LENGTH)。
-
-    只按任务级条件收敛（org/user/task/session/requester）；tool/时间过滤作用在
-    每条决定上，必须走展开计数，返回 None 让调用方回退。
-    """
-    if status_filter not in ("decided", "all"):
-        return None
-    if tool_name or created_after is not None or created_before is not None:
-        return None
-    dialect = db.get_bind().dialect.name
-    if dialect not in ("sqlite", "mysql", "mariadb"):
-        return None
-    where = ["organization_id = :org_id"]
-    params: dict[str, Any] = {"org_id": scope.organization_id}
-    if scope.user_id is not None:
-        where.append("user_id = :scope_user_id")
-        params["scope_user_id"] = scope.user_id
-    if task_id:
-        where.append("id = :task_id")
-        params["task_id"] = task_id
-    if session_id:
-        where.append("session_id = :session_id")
-        params["session_id"] = session_id
-    if requester_id is not None:
-        where.append("user_id = :requester_id")
-        params["requester_id"] = int(requester_id)
-    if dialect == "sqlite":
-        where.append("json_valid(context_snapshot) = 1")
-        length_expr = "json_array_length(context_snapshot, '$.run.approval_decisions')"
-    else:
-        length_expr = "JSON_LENGTH(context_snapshot, '$.run.approval_decisions')"
-    sql = f"SELECT COALESCE(SUM({length_expr}), 0) FROM agent_tasks WHERE " + " AND ".join(where)  # nosec B608 - static SQL fragments; all user values bound via params
-    return int((await db.execute(text(sql), params)).scalar_one() or 0)
-
-
 async def _scan_decisions(
     db: AsyncSession,
     scope: ApprovalScope,
@@ -1216,21 +1175,16 @@ async def _scan_decisions(
         sort_epoch=sort_epoch,
     )
     where_sql = " AND ".join(where)
-    # total 与游标无关：COUNT 始终覆盖全部过滤命中行。
-    total = await _fast_decision_total(
-        db,
-        scope,
-        status_filter=status_filter,
-        tool_name=tool_name,
-        requester_id=requester_id,
-        task_id=task_id,
-        session_id=session_id,
-        created_after=created_after,
-        created_before=created_before,
+    # total 与游标无关，且按 approval_id=(task_id, args_hash) 去重——页面同样按
+    # approval_id 去重；同一行动被重复记账不得把 total 撑大（审查 REVIEW-4）。
+    count_sql = (
+        "SELECT COUNT(*) AS total FROM ("
+        "SELECT DISTINCT t.id AS task_id, "
+        f"COALESCE(CAST({exprs['args_hash']} AS CHAR), '') AS args_hash "
+        f"FROM {from_clause} WHERE {where_sql}"
+        ") AS decision_rows"
     )
-    if total is None:
-        count_sql = f"SELECT COUNT(*) AS total FROM {from_clause} WHERE {where_sql}"  # nosec B608 - static SQL fragments; all user values bound via params
-        total = int((await db.execute(text(count_sql), params)).scalar_one() or 0)
+    total = int((await db.execute(text(count_sql), params)).scalar_one() or 0)
 
     page_where_sql = where_sql
     page_params = dict(params)
@@ -1417,8 +1371,14 @@ async def _scan_pending_rows(
     if status_filter in ("expired", "cancelled"):
         conditions.append(_pending_status_class_condition(status_filter, now_epoch))
     if cursor is not None:
-        conditions.append(_pending_cursor_condition(sort_expr, pending_hash, cursor))
+        page_conditions = [
+            *conditions,
+            _pending_cursor_condition(sort_expr, pending_hash, cursor),
+        ]
+    else:
+        page_conditions = conditions
 
+    # total 与游标无关：COUNT 始终覆盖全部过滤命中行（游标只收窄行/页）。
     total = int(
         (await db.execute(select(func.count(AgentTask.id)).where(*conditions))).scalar_one() or 0
     )
@@ -1435,7 +1395,7 @@ async def _scan_pending_rows(
             sort_expr.label("sort_epoch"),
             pending_hash.label("pending_hash"),
         )
-        .where(*conditions)
+        .where(*page_conditions)
         .order_by(sort_expr.desc(), AgentTask.id.desc(), pending_hash.desc())
         .offset(0 if cursor is not None else max(0, int(offset)))
         .limit(max(1, int(page_size)))
@@ -1515,10 +1475,15 @@ async def list_approvals(
         raise ValueError(f"非法审批状态过滤: {status_filter!r}")
     page_size = max(1, min(int(page_size), MAX_PAGE_SIZE))
     page = max(1, int(page))
-    # 页码 API 保留，但 offset 有界；更深翻页必须用 cursor。
-    max_page = max(1, MAX_OFFSET_ROWS // page_size)
-    page = min(page, max_page)
     decoded_cursor = _decode_cursor(cursor)
+    # 页码 API 保留，但 offset 有界；超过上限必须显式 400 并用 cursor 继续，
+    # 不能静默 clamp（否则 page101 == page100，UI 永远无法前进）。
+    max_page = max(1, MAX_OFFSET_ROWS // page_size)
+    if decoded_cursor is None and page > max_page:
+        raise ValueError(
+            f"页码超过上限（最多 {max_page} 页，每页 {page_size} 条）；"
+            "请使用 cursor/next_cursor 继续翻页"
+        )
     now_epoch = time.time() if now is None else now
     if created_after is not None and created_before is not None:
         after_naive = _to_naive_utc(created_after)
@@ -1725,6 +1690,9 @@ async def pending_counts(
         *_scope_conditions(scope),
         AgentTask.status == TaskStatus.WAITING_APPROVAL,
         _pending_expr().isnot(None),
+        # 与列表/total 同一资格：缺 args_hash 的畸形 snapshot 不得计入角标，
+        # 否则 pending_total/expired_count 会出现无对应行的幽灵计数。
+        _pending_hash_condition(),
         _pending_not_already_decided(db),
     ]
     pending_total = int(

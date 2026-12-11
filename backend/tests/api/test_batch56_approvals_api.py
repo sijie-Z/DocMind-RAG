@@ -524,8 +524,14 @@ async def test_admin_scope_filters_and_pagination(api):
     assert cursor_second.status_code == 200
     second_data = cursor_second.json()["data"]
     assert second_data["approvals"][0]["approval_id"] != first_data["approvals"][0]["approval_id"]
+    # 游标页 total 必须是全量过滤总数，不随翻页递减。
+    assert second_data["total"] == first_data["total"]
     bad_cursor = await _get(api, f"{BASE_URL}/1/approvals", status="all", cursor="garbage")
     assert bad_cursor.status_code == 400
+    # 页码超过 offset 上限（5000/50=100）：400 + 提示 cursor，不得静默重复末页。
+    beyond = await _get(api, f"{BASE_URL}/1/approvals", status="all", page=101)
+    assert beyond.status_code == 400
+    assert "cursor" in beyond.text.lower()
     bad = await _get(api, f"{BASE_URL}/1/approvals", status="nope")
     assert bad.status_code == 422
     inverted = await _get(
