@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Prompt Playground：提示词/模型对比实验（竞品批次六十三）**：迁移 077
+  （`prompt_experiments`：组织/名称/说明/固化用例快照 `dataset_json` +
+  `dataset_hash` + 状态机 draft/running/completed/archived + 运行租约
+  `run_owner`/`run_token`/`heartbeat_at`；`prompt_variants`：不可变
+  prompt/model/params 快照与来源模板版本/层级；`prompt_variant_runs`：
+  `(variant_id, case_id)` 唯一，保存答案/引用/延迟/tokens/成本/评分/错误码）。
+  创建实验选择内置 golden 80、组织已保存检索评测用例或自定义用例，提交
+  2–5 个变体（内联提示词或模板版本快照）；组织管理员可运行（后台任务、
+  有界并发、单次超时、逐批落库、心跳续约、reset/归档租约围栏）、人工 1–5
+  分、复用 RAGEvaluator 的三维自动评分（每次评委调用前预算闸门）、对比
+  （clause_hit/faithfulness/relevancy/context_precision/延迟/成本/人工分）、
+  CSV 导出（不含 prompt/答案/上下文/密钥）与提升为组织 PromptTemplate
+  （追加新版本、已激活模板改为新建草稿、未固化内容先入历史、幂等、审计）；
+  组织成员只读自己创建的实验，跨组织一律 404。前端 `/prompt-playground`
+  列表/创建/变体编辑/运行进度轮询/对比表与图表/人工评分/提升确认，四语、
+  no-purple。
 - **组织预算阈值 / 告警 / 硬停（竞品批次六十一）**：迁移 076
   （`organization_settings` 新增 `monthly_cost_quota_usd` /
   `budget_warning_thresholds` / `budget_alert_enabled` / `budget_alert_recipients`；
