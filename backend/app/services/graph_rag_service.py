@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
+from app.core.llm_usage import record_response_usage_for
 from app.core.prometheus import GRAPH_RAG_EXTRACTION_LATENCY, GRAPH_RAG_EXTRACTION_TOTAL
 from app.models.document import Document, DocumentChunk, DocumentChunkOverride, DocumentStatus
 from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
@@ -600,7 +601,13 @@ JSON返回："""
         return relations
 
     async def _llm_extract_batch(
-        self, chunks: list[dict[str, str]], llm_client: Any, model: str
+        self,
+        chunks: list[dict[str, str]],
+        llm_client: Any,
+        model: str,
+        *,
+        organization_id: int | None = None,
+        user_id: int | None = None,
     ) -> Any:
         max_entities = settings.GRAPH_RAG_EXTRACT_MAX_ENTITIES_PER_CHUNK
         blocks = "\n\n".join(
@@ -626,6 +633,16 @@ JSON 数组："""
             messages=[{"role": "user", "content": prompt}],
             temperature=0.1,
         )
+        # M-10：GraphRAG 抽取使用服务端 key——provider usage 有值即按
+        # source=graph_extraction 归因（无 user 上下文的内部任务不写账）。
+        await record_response_usage_for(
+            response,
+            model=model,
+            source="graph_extraction",
+            organization_id=organization_id,
+            user_id=user_id,
+            feature="graph_extraction",
+        )
         content = (response.choices[0].message.content or "").strip()
         if content.startswith("```"):
             content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.IGNORECASE)
@@ -638,8 +655,14 @@ JSON 数组："""
         llm_client: Any = None,
         model: str | None = None,
         timeout: float | None = None,
+        organization_id: int | None = None,
+        user_id: int | None = None,
     ) -> dict[str, Any]:
-        """按 chunk 批量抽取实体/关系；单批失败只回退该批，不阻断整篇。"""
+        """按 chunk 批量抽取实体/关系；单批失败只回退该批，不阻断整篇。
+
+        ``organization_id`` / ``user_id`` 仅用于 LLM usage 归因
+        （source=graph_extraction），不参与抽取逻辑；缺省时保持旧行为。
+        """
         normalized = self._normalize_chunks(chunks)
         if not normalized:
             return {"entities": [], "relations": [], "method": "empty", "batches": 0}
@@ -668,7 +691,13 @@ JSON 数组："""
             if llm_client is not None and remaining > 0.05:
                 try:
                     parsed = await asyncio.wait_for(
-                        self._llm_extract_batch(batch, llm_client, model_name),
+                        self._llm_extract_batch(
+                            batch,
+                            llm_client,
+                            model_name,
+                            organization_id=organization_id,
+                            user_id=user_id,
+                        ),
                         timeout=min(batch_timeout_cap, remaining),
                     )
                     accepted = self._validate_llm_entities(parsed, chunk_map)
@@ -801,6 +830,7 @@ JSON 数组："""
         model: str | None = None,
         timeout: float | None = None,
         session_factory: Any = None,
+        user_id: int | None = None,
     ) -> dict[str, Any]:
         """单文档图谱重建（幂等）：替换该文档的 mentions/relations，不产生重复。
 
@@ -826,7 +856,12 @@ JSON 数组："""
                 llm_client = None
             started = time.perf_counter()
             extraction = await self.extract_graph_from_chunks(
-                normalized_chunks, llm_client=llm_client, model=model, timeout=timeout
+                normalized_chunks,
+                llm_client=llm_client,
+                model=model,
+                timeout=timeout,
+                organization_id=organization_id,
+                user_id=user_id,
             )
             GRAPH_RAG_EXTRACTION_LATENCY.observe(time.perf_counter() - started)
             GRAPH_RAG_EXTRACTION_TOTAL.labels(method=str(extraction.get("method") or "empty")).inc()
@@ -1085,8 +1120,13 @@ JSON 数组："""
         timeout: float | None = None,
         model: str | None = None,
         session_factory: Any = None,
+        user_id: int | None = None,
     ) -> dict[str, Any]:
-        """worker INDEXED 之后 / backfill 的唯一写入口（幂等重建）。"""
+        """worker INDEXED 之后 / backfill 的唯一写入口（幂等重建）。
+
+        ``user_id``：可选的文档上传者；用于把抽取 LLM usage 归因到真实用户
+        （M-10），不影响图谱内容与幂等语义。
+        """
         organization_id = _require_org(organization_id, "ingest_document")
         if chunks is None:
             # 兼容旧 text 调用：合成单块（chunk_id=document_id）。若 DB 中不
@@ -1102,6 +1142,7 @@ JSON 数组："""
             model=model,
             timeout=timeout,
             session_factory=session_factory,
+            user_id=user_id,
         )
 
     async def is_document_extracted(

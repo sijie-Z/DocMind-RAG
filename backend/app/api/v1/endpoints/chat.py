@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ from app.core.redis import redis_client
 from app.core.security import (
     get_current_user,
     get_user_org_id,
+    permission_required,
     require_organization,
     require_scope,
 )
@@ -54,6 +56,7 @@ from app.exceptions import (
     AppError,
     AuthorizationError,
     NotFoundError,
+    PayloadTooLargeError,
     QuotaExceededError,
     ValidationError,
 )
@@ -65,6 +68,7 @@ from app.models.chat import (
     MessageType,
 )
 from app.models.document import Document
+from app.models.rbac import PermissionType
 from app.models.user import User
 from app.rag.source_provenance import (
     LEGACY_UNVERIFIED,
@@ -92,6 +96,14 @@ from app.services.share_link_service import new_share_token, share_token_digest
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+# H-04：/chat/parse-upload 的解析并发上限（每个解析任务占用独立线程池 worker
+# 与内存；不限并发时多名成员可同时上传大文档把进程内存打满）。超过上限的
+# 请求排队等待，不额外创建线程/子进程。
+_PARSE_UPLOAD_CONCURRENCY = 2
+_PARSE_UPLOAD_SEMAPHORE = asyncio.Semaphore(_PARSE_UPLOAD_CONCURRENCY)
+# 单次解析的墙钟上限（秒）：卡死的畸形文件不得永久占住并发槽位。
+_PARSE_UPLOAD_TIMEOUT_SECONDS = 300.0
 
 
 # ── 批次五十九：RAGEvent → SSE/WS 载荷投影（单一入口，可单测）──────────────
@@ -1321,19 +1333,28 @@ async def websocket_endpoint(
 async def chat_parse_upload(
     file: UploadFile = File(...),
     parse_profile: str | None = Form(None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_scope("knowledge:write")),
     db: AsyncSession = Depends(get_db),
+    _upload_permission: None = Depends(permission_required([PermissionType.DOCUMENT_UPLOAD])),
 ):
     """
     上传文件并立即解析文本内容，用于聊天上下文。
     不经过完整的 RAG 链路（不向量化、不索引 ES），直接返回纯文本。
+
+    安全（H-04）：与 /documents/upload 同一权限口径（knowledge:write scope +
+    DOCUMENT_UPLOAD RBAC）；月度组织配额在解析/摘要 LLM 之前检查；解析库工作
+    在线程池执行且全局限流，资源超限返回明确 4xx。
     """
     import inspect
     import os
     import tempfile
     from pathlib import Path
 
-    from app.services.document_parser import document_service, normalize_parse_profile
+    from app.services.document_parser import (
+        DocumentResourceLimitError,
+        document_service,
+        normalize_parse_profile,
+    )
 
     # 非法档位直接 400，不静默按 auto 跑（调用方可据错误修正）
     try:
@@ -1377,20 +1398,32 @@ async def chat_parse_upload(
 
         parse_kwargs = {"organization_id": str(org_id)}
         parse_fn = document_service.parse_local_file
-        # 兼容旧测试替身/外部实现：仅在解析器真的接受 parse_profile（或 **kwargs）
-        # 时传新参数；否则保持旧两参调用，避免把新增档位变成破坏性签名变更。
+        # 兼容旧测试替身/外部实现：仅在解析器真的接受 parse_profile / user_id
+        # （或 **kwargs）时传新参数；否则保持旧调用，避免新增参数变成破坏性变更。
         try:
             signature = inspect.signature(parse_fn)
-            accepts_parse_profile = "parse_profile" in signature.parameters or any(
-                parameter.kind == inspect.Parameter.VAR_KEYWORD
-                for parameter in signature.parameters.values()
+            parameters = signature.parameters
+            accepts_kwargs = any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
             )
+            accepts_parse_profile = "parse_profile" in parameters or accepts_kwargs
+            accepts_user_id = "user_id" in parameters or accepts_kwargs
         except (TypeError, ValueError):
             accepts_parse_profile = False
+            accepts_user_id = False
         if accepts_parse_profile:
             parse_kwargs["parse_profile"] = effective_parse_profile
+        if accepts_user_id:
+            # M-10：文档背景摘要 usage 归因到真实发起者。
+            parse_kwargs["user_id"] = current_user.id
 
-        result = await parse_fn(temp_path, **parse_kwargs)
+        # H-04：解析并发有界 + 单次墙钟上限——恶意/畸形文档不得无限占用
+        # 解析线程与内存；超时/资源超限均为明确 4xx，不是 500。
+        async with _PARSE_UPLOAD_SEMAPHORE:
+            result = await asyncio.wait_for(
+                parse_fn(temp_path, **parse_kwargs),
+                timeout=_PARSE_UPLOAD_TIMEOUT_SECONDS,
+            )
 
         chunks = result.get("chunks", [])
         original_chunk_count = 0
@@ -1432,6 +1465,20 @@ async def chat_parse_upload(
                 "parse_profile_used": result.get("parse_profile_used", effective_parse_profile),
             },
         }
+    except DocumentResourceLimitError as exc:
+        # H-04：zip bomb / 页数 / 行数 / 字符数超限是客户端可修正的输入问题，
+        # 必须以 413 + 可判别的 limit_type 返回，绝不落入 500。
+        raise PayloadTooLargeError(
+            str(exc),
+            error_code="DOCUMENT_RESOURCE_LIMIT",
+            detail={"limit_type": exc.limit_type, "limit": exc.limit},
+        ) from exc
+    except TimeoutError as exc:
+        raise PayloadTooLargeError(
+            f"文件解析超过 {int(_PARSE_UPLOAD_TIMEOUT_SECONDS)} 秒上限，已中止",
+            error_code="DOCUMENT_PARSE_TIMEOUT",
+            detail={"timeout_seconds": _PARSE_UPLOAD_TIMEOUT_SECONDS},
+        ) from exc
     except AppError:
         # issue #98：ValidationError（如文件过大 → 400）等控制流异常自带正确状态码，
         # 先放行；否则会被下面的 except Exception 重新包装成 500。
@@ -1440,8 +1487,12 @@ async def chat_parse_upload(
         logger.error(f"[parse-upload] 解析失败: {e}", exc_info=True)
         raise AppError(f"文件解析失败: {str(e)}")
     finally:
-        if os.path.exists(temp_path):
-            os.unlink(temp_path)
+        # F4：wait_for 超时只取消协程，工作线程可能仍短暂持有临时文件
+        # （Windows unlink 会 PermissionError）。清理失败不得把已确定的
+        # 413/业务错误覆盖成 500；孤儿临时文件由 OS 临时目录策略回收。
+        with contextlib.suppress(OSError):
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
 
 
 @router.post("/stream")

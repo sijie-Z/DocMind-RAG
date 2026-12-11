@@ -186,6 +186,16 @@ class AISettings(BaseSettings):
     OPENAI_API_KEY: str = ""
     DASHSCOPE_API_KEY: str = ""
 
+    # Workflow 单次运行预算（安全审计 M-11）：服务端强制基线，作者配置只能
+    # 收紧、不能关闭——未设置 max_tokens/max_cost_usd 时使用默认值，超过 hard
+    # 上限一律钳制；节点级 maxTokens 同样按 WORKFLOW_MAX_NODE_TOKENS 钳制，
+    # 防止单个节点把整次运行预算一次烧完。
+    WORKFLOW_DEFAULT_MAX_TOKENS: int = Field(default=200_000, ge=1)
+    WORKFLOW_HARD_MAX_TOKENS: int = Field(default=1_000_000, ge=1)
+    WORKFLOW_DEFAULT_MAX_COST_USD: float = Field(default=1.0, ge=0)
+    WORKFLOW_HARD_MAX_COST_USD: float = Field(default=10.0, ge=0)
+    WORKFLOW_MAX_NODE_TOKENS: int = Field(default=8_192, ge=1)
+
     # Local LLM (Ollama / LocalAI)
     ENABLE_LOCAL_LLM: bool = False
     LOCAL_LLM_URL: str = "http://localhost:11434/v1"

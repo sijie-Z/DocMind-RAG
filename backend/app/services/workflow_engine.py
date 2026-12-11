@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import ipaddress
 import logging
+import math
 import re
 import socket
 import traceback
@@ -22,6 +23,7 @@ from langgraph.graph import END, StateGraph
 
 from app.agent.tools.docker_sandbox import _docker_available, run_in_docker
 from app.core.config import settings
+from app.exceptions import QuotaExceededError
 from app.schemas.workflow import NodeResult, WorkflowConfig, WorkflowNode
 
 logger = logging.getLogger(__name__)
@@ -68,6 +70,45 @@ class WorkflowState(TypedDict):
 def merge_dicts(left: dict, right: dict) -> dict:
     """合并字典的 reducer 函数"""
     return {**left, **right}
+
+
+def _clamp_node_max_tokens(value: Any, default: int = 2048) -> int:
+    """节点级 max_tokens 服务端上限（M-11）；非法值回落到默认。"""
+    try:
+        tokens = int(value)
+    except (TypeError, ValueError, OverflowError):
+        tokens = default
+    return max(1, min(tokens, max(1, int(settings.WORKFLOW_MAX_NODE_TOKENS))))
+
+
+def _bounded_run_budget(
+    value: Any,
+    *,
+    default: int | float,
+    hard_max: int | float,
+    integer: bool,
+) -> int | float:
+    """把作者配置的单次运行预算收敛到服务端区间（M-11）。
+
+    - ``None`` → 服务端默认值（作者不能通过省略字段关闭预算）；
+    - 显式值 → clamp 到 ``[0, hard_max]``（只能收紧，不能放宽到无限）；
+    - 非法/非有限数（NaN/Inf）→ 默认值，绝不把预算悄悄变成无限制。
+    """
+
+    def _coerce(raw: Any, fallback: int | float) -> int | float:
+        try:
+            number = int(raw) if integer else float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return fallback
+        if not integer and not math.isfinite(number):
+            return fallback
+        return number
+
+    hard = max(_coerce(hard_max, 1 if integer else 0.0), 0)
+    default_value = min(max(_coerce(default, hard), 0), hard)
+    if value is None:
+        return default_value
+    return min(max(_coerce(value, default_value), 0), hard)
 
 
 def merge_lists(left: list, right: list) -> list:
@@ -315,18 +356,39 @@ def _estimate_node_cost(
     return None
 
 
+def _usage_token_counts(usage: Any) -> tuple[int | None, int | None]:
+    """从 usage dict 提取 (input, output)；兼容 OpenAI 与 DashScope 两种键名。"""
+    if not isinstance(usage, dict):
+        return None, None
+    tokens_in = _valid_token_count(usage.get("input_tokens"))
+    if tokens_in is None:
+        tokens_in = _valid_token_count(usage.get("prompt_tokens"))
+    tokens_out = _valid_token_count(usage.get("output_tokens"))
+    if tokens_out is None:
+        tokens_out = _valid_token_count(usage.get("completion_tokens"))
+    return tokens_in, tokens_out
+
+
 def _llm_call_metadata(
     result: dict[str, Any],
 ) -> tuple[int | None, int | None, str | None, float | None]:
-    """从 LLM 节点真实返回的 AIMessage 提取 usage/model；无 usage 则全 None。"""
+    """从 LLM 节点真实返回的 AIMessage 提取 usage/model；无 usage 则全 None。
+
+    F1：``langchain_community`` 的 ChatTongyi（DashScope）不填
+    ``AIMessage.usage_metadata``，而是把 usage 放进
+    ``response_metadata["token_usage"]``（input_tokens/output_tokens）。两条路径
+    都要读，否则 Qwen 节点的 token 永远为 None，默认成本预算会把合法运行误杀。
+    """
     messages = result.get("messages") or []
     response = next((msg for msg in reversed(list(messages)) if isinstance(msg, AIMessage)), None)
     if response is None:
         return None, None, None, None
 
-    usage = response.usage_metadata or {}
-    tokens_in = _valid_token_count(usage.get("input_tokens"))
-    tokens_out = _valid_token_count(usage.get("output_tokens"))
+    tokens_in, tokens_out = _usage_token_counts(response.usage_metadata or {})
+    if tokens_in is None and tokens_out is None:
+        tokens_in, tokens_out = _usage_token_counts(
+            (response.response_metadata or {}).get("token_usage")
+        )
 
     model = response.response_metadata.get("model_name") or response.response_metadata.get("model")
     if not isinstance(model, str) or not model.strip():
@@ -402,7 +464,11 @@ class NodeExecutor:
                 model = node_data.get("model") or llm_settings.get("model", "gpt-4o-mini")
 
             temperature = node_data.get("temperature", llm_settings.get("temperature", 0.7))
-            max_tokens = node_data.get("maxTokens", node_data.get("max_tokens", 2048))
+            # M-11：节点级 maxTokens 由服务端钳制——作者配置不能把单次输出
+            # 设成无限/超大来一次性烧穿整次运行预算。
+            max_tokens = _clamp_node_max_tokens(
+                node_data.get("maxTokens", node_data.get("max_tokens", 2048))
+            )
 
             return ChatOpenAI(
                 model=model,
@@ -415,10 +481,16 @@ class NodeExecutor:
             # 通义千问。issue #273：DASHSCOPE_API_KEY 现为 Settings 真字段，直读。
             from langchain_community.chat_models import ChatTongyi
 
-            return ChatTongyi(
-                model=node_data.get("model") or llm_settings.get("model", "qwen-plus"),
-                dashscope_api_key=llm_settings.get("api_key") or settings.DASHSCOPE_API_KEY,
-            )
+            qwen_kwargs: dict[str, Any] = {
+                "model": node_data.get("model") or llm_settings.get("model", "qwen-plus"),
+                "dashscope_api_key": llm_settings.get("api_key") or settings.DASHSCOPE_API_KEY,
+            }
+            # 与 openai/deepseek 同一节点级上限；只在该节点显式配置时透传，
+            # 避免改变未配置节点的既有调用形态。
+            raw_node_tokens = node_data.get("maxTokens", node_data.get("max_tokens"))
+            if raw_node_tokens is not None:
+                qwen_kwargs["max_tokens"] = _clamp_node_max_tokens(raw_node_tokens)
+            return ChatTongyi(**qwen_kwargs)
 
         return None
 
@@ -1140,6 +1212,7 @@ class WorkflowEngine:
         organization_id: int | None = None,
         user_id: int | None = None,
         session_id: str | None = None,
+        quota_check: Callable[[], Any] | None = None,
     ):
         self.config = workflow_config
         self.llm_config = llm_config or {}
@@ -1161,11 +1234,24 @@ class WorkflowEngine:
         self.edges = workflow_config.edges
         self.node_results: dict[str, NodeResult] = {}
         self.event_callback: Callable | None = None
-        # 竞品对标 P1：可选 allowlist / 预算。None 一律表示旧行为（不限制），
-        # 不把缺省值猜成 0，保证存量 flow_data 语义不变。
+        # 竞品对标 P1 + 安全审计 M-11：服务端强制运行预算。作者未配置时使用
+        # 服务端默认值（不可关闭），配置值只能收紧、超过 hard 上限一律钳制。
         self.allowed_tools = getattr(workflow_config, "allowed_tools", None)
-        self.max_cost_usd = getattr(workflow_config, "max_cost_usd", None)
-        self.max_tokens = getattr(workflow_config, "max_tokens", None)
+        self.max_tokens = _bounded_run_budget(
+            getattr(workflow_config, "max_tokens", None),
+            default=settings.WORKFLOW_DEFAULT_MAX_TOKENS,
+            hard_max=settings.WORKFLOW_HARD_MAX_TOKENS,
+            integer=True,
+        )
+        self.max_cost_usd = _bounded_run_budget(
+            getattr(workflow_config, "max_cost_usd", None),
+            default=settings.WORKFLOW_DEFAULT_MAX_COST_USD,
+            hard_max=settings.WORKFLOW_HARD_MAX_COST_USD,
+            integer=False,
+        )
+        # M-11：每个 LLM 节点前的组织月度配额复查（API 层接线；None = 内部
+        # 引擎不查，保持既有单测/嵌入调用的零依赖行为）。
+        self.quota_check = quota_check
         self._tokens_used = 0
         self._cost_used = 0.0
         # token 与 cost 的可能来源不同（provider 给了 token 但模型无价格表
@@ -1173,6 +1259,9 @@ class WorkflowEngine:
         # 缺省不设预算时两标志虽会置位，但 _check_budget 立即返回，行为不变。
         self._tokens_data_missing = False
         self._cost_data_missing = False
+        # 有 token 但模型无价格表（Qwen/未定价模型）：成本未知，不阻断运行；
+        # 只用于观测，不参与 fail-closed 判定（F1）。
+        self._cost_unpriced = False
 
     def _check_tool_allowed(self, node: WorkflowNode) -> None:
         """节点调用外部工具前校验 allowlist（None=不限制，[]=拒绝全部）。
@@ -1195,23 +1284,33 @@ class WorkflowEngine:
 
         实际用量来自 LLM 节点已落地的 NodeResult.tokens_in/out/cost_usd
         （provider 没给 usage 的字段为 None）；若设置了预算但拿不到可靠数据，
-        fail-closed 拒绝继续，避免"看不到花费就当作没花钱"。
+        在**下一次付费调用之前** fail-closed 拒绝继续（「看不到花费就当作没
+        花钱」不可接受），但不追溯判定已经完成的运行失败——M-11 强制默认预算
+        后，单个 provider 不返回 usage 的合法工作流仍可完成，只是不能再发起
+        更多 LLM 调用。
 
-        before_call=True：已用 >= 上限即可拒绝（没有剩余额度）；
-        before_call=False：只有 > 上限才拒绝（恰好等于上限不算超支）。
+        before_call=True：已用 >= 上限即可拒绝（没有剩余额度）；数据缺失同样
+        拒绝发起新调用。
+        before_call=False：只有 > 上限才拒绝（恰好等于上限不算超支）。provider
+        完全没给 usage 时不回溯失败本次运行（下一次 before_call 会拦住后续付费
+        调用）；有 token 但模型无价格（Qwen/未定价）不视为超支——只按 token
+        上限约束，成本预算只对可定价节点的实际成本生效（F1）。
         """
         if self.max_tokens is None and self.max_cost_usd is None:
             return
-        if self.max_tokens is not None and self._tokens_data_missing:
-            raise WorkflowBudgetExceededError(
-                "工作流 token 预算无法核验：上游未提供 usage 数据，已拒绝继续调用工具"
-                f"（上限 {self.max_tokens}）"
-            )
-        if self.max_cost_usd is not None and self._cost_data_missing:
-            raise WorkflowBudgetExceededError(
-                "工作流成本预算无法核验：上游未提供成本数据，已拒绝继续调用工具"
-                f"（上限 ${self.max_cost_usd:.6f}）"
-            )
+        if before_call:
+            # 先报成本缺失：作者显式设置了 max_cost_usd 时，旧错误文案就是
+            # “成本预算无法核验”（M-11 默认 token 预算不应覆盖该语义）。
+            if self.max_cost_usd is not None and self._cost_data_missing:
+                raise WorkflowBudgetExceededError(
+                    "工作流成本预算无法核验：上游未提供成本数据，已拒绝继续调用工具"
+                    f"（上限 ${self.max_cost_usd:.6f}）"
+                )
+            if self.max_tokens is not None and self._tokens_data_missing:
+                raise WorkflowBudgetExceededError(
+                    "工作流 token 预算无法核验：上游未提供 usage 数据，已拒绝继续调用工具"
+                    f"（上限 {self.max_tokens}）"
+                )
         if self.max_tokens is not None:
             used, limit = self._tokens_used, self.max_tokens
             exceeded = used >= limit if before_call else used > limit
@@ -1227,19 +1326,47 @@ class WorkflowEngine:
                     f"工作流成本预算已耗尽：已用 ${used:.6f} / 上限 ${limit:.6f}"
                 )
 
+    async def _check_org_quota_before_node(self) -> None:
+        """LLM 节点前的组织月度配额复查（M-11）。
+
+        入口检查之后，单次运行仍可能跨过配额阈值（尤其是长工作流）；每个
+        付费节点前用同一评估器复查。未接线的内部引擎（``quota_check=None``）
+        保持零依赖，不额外查库。
+        """
+        if self.quota_check is None:
+            return
+        try:
+            await self.quota_check()
+        except QuotaExceededError as exc:
+            raise WorkflowBudgetExceededError(
+                f"组织月度配额已用尽，工作流已中止：{exc.message}"
+            ) from exc
+
     def _consume_budget(self, node_result: NodeResult) -> None:
-        """在节点完成后以真实 usage 更新运行累计值（不做字符数估算）。"""
+        """在节点完成后以真实 usage 更新运行累计值（不做字符数估算）。
+
+        F1：区分两种“成本不可得”：
+        - provider 完全没给 usage → ``_tokens_data_missing``/``_cost_data_missing``
+          置位，下一次付费调用前 fail-closed；
+        - token 已知但模型不在价格表（含 Qwen 等未定价模型）→ 只记 token，
+          ``_cost_unpriced`` 留痕，**不当作成本超支/不可核验**；成本预算只对
+          可定价节点的实际成本生效，token 上限仍是硬约束。
+        """
         tokens_in = node_result.tokens_in
         tokens_out = node_result.tokens_out
-        if tokens_in is not None and tokens_out is not None:
+        tokens_known = tokens_in is not None and tokens_out is not None
+        if tokens_known:
             self._tokens_used += tokens_in + tokens_out
         else:
             self._tokens_data_missing = True
         if node_result.cost_usd is not None:
             self._cost_used += node_result.cost_usd
+        elif tokens_known:
+            # 有 token、无价格：成本未知但不阻断运行（成本预算只约束可定价成本）。
+            self._cost_unpriced = True
         else:
-            # 覆盖两种真实情形：provider 无 usage，或有 usage 但模型不在价格表。
-            # 设置了成本预算时两者都不能当作 0 元放行。
+            # provider 没给任何 usage：成本同样不可核验，由下一次调用前的
+            # before_call 检查 fail-closed。
             self._cost_data_missing = True
 
     def set_event_callback(self, callback: Callable) -> None:
@@ -1317,6 +1444,10 @@ class WorkflowEngine:
                     # 权限/预算守卫必须发生在工具调用之前；二者都是确定性
                     # ValueError，execute_with_retry 不重试。
                     self._check_tool_allowed(_node)
+                    if _node.type.startswith("llm_"):
+                        # M-11：逐节点复查组织配额（入口检查后配额可能已被
+                        # 其它请求消耗）；拒绝时整次运行 fail-closed。
+                        await self._check_org_quota_before_node()
                     if _node.type.startswith("llm_") or _node.type in _WORKFLOW_TOOL_NODE_TYPES:
                         self._check_budget()
 

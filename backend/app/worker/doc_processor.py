@@ -6,6 +6,7 @@ stays consistent.
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import socket
@@ -517,15 +518,35 @@ class DocumentProcessor:
 
             # auto 走原有两参调用，兼容既有 parser 替身/自定义实现；
             # 非 auto 才传第三参（档位差异仅在 PDF 解析内部生效）。
+            # M-10：只有解析器真的接受 user_id（或 **kwargs）时才传——旧替身
+            # 不因新增的 usage 归因参数而报 unexpected keyword。
+            parser_extra: dict[str, Any] = {}
+            uploader_id = getattr(doc, "uploaded_by", None)
+            if uploader_id is not None:
+                try:
+                    parameters = inspect.signature(self.parser.parse_document).parameters
+                    accepts_user_id = "user_id" in parameters or any(
+                        parameter.kind == inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_user_id = False
+                if accepts_user_id:
+                    parser_extra["user_id"] = uploader_id
             _enter_stage(IndexStage.PARSE)
             try:
                 if profile == "auto":
                     parse_result = await self.parser.parse_document(
-                        doc.file_path, str(doc.organization_id)
+                        doc.file_path,
+                        str(doc.organization_id),
+                        **parser_extra,
                     )
                 else:
                     parse_result = await self.parser.parse_document(
-                        doc.file_path, str(doc.organization_id), parse_profile=profile
+                        doc.file_path,
+                        str(doc.organization_id),
+                        parse_profile=profile,
+                        **parser_extra,
                     )
             except Exception as exc:
                 # 保留原异常文本（parse_error 契约不变），只附加稳定码。
@@ -1105,6 +1126,9 @@ class DocumentProcessor:
                 organization_id=doc.organization_id,
                 chunks=chunks,
                 llm_client=rag_service.openai_client,
+                # M-10：GraphRAG 抽取 usage 归因到文档上传者（缺失时内部任务
+                # 不写账，绝不记到 0 号用户）。
+                user_id=getattr(doc, "uploaded_by", None),
             )
             logger.info(
                 "[DOC_PROC] graph rebuilt document_id=%s entities=%d mentions=%d relations=%d method=%s",
