@@ -6,6 +6,7 @@ import inspect
 import logging
 import time
 from collections.abc import AsyncGenerator
+from contextlib import nullcontext
 from typing import Any, cast
 
 import anyio
@@ -20,6 +21,7 @@ from app.core.llm_failures import (
     UserLLMRequestError,  # noqa: F401 — 兼容既有导入路径
     is_user_llm_client,
 )
+from app.core.llm_usage import LLMUsageAttribution, llm_usage_attribution
 from app.core.prometheus import (
     LLM_LATENCY,
     LLM_REQUEST_ERRORS,
@@ -170,11 +172,16 @@ class RAGPipeline:
         search_mode: str | None = None,
         viewer_user_id: int | None = None,
         degradation_sink: dict | None = None,
+        enable_llm_rewrite: bool = True,
     ) -> tuple[list[dict[str, Any]], dict | None]:
         """检索入口：统一记录「每次检索返回条数」指标（含失败=0 次）。
 
         viewer_user_id：面向用户的检索必须传；用于从 DB 解析私有文档的
         ACL 可见集。不传则保持组织级行为（内部任务/对账脚本）。
+
+        enable_llm_rewrite（F5）：匿名公开 KB 检索传 False，禁用关键词臂的
+        LLM 查询改写——没有真实用户可归因，也不能让匿名流量免费消耗服务端
+        token；用户面检索保持默认 True。
 
         degradation_sink（批次五十九）：可选可变字典；本次检索发生**部分降级**
         （重排全链失败回退原序 / 部分子查询或检索臂失败但仍有结果）时，写入
@@ -184,23 +191,54 @@ class RAGPipeline:
         记录放在 pipeline 最低层而不是 facade：Agent 工作流等路径直接调用本方法，
         若只在 facade 记录，avg_docs_per_query 的人群会小于 retrieval_total。
         """
+        # H-05：检索期查询分解 / HyDE / LLM rerank 的 provider usage 统一归因到
+        # 发起检索的组织与用户（viewer_user_id；请求编号由请求 contextvar 补齐）。
+        # 无 viewer 的内部任务不写 usage（token_usage_records.user_id 非空），
+        # 不能把成本记到任意用户或 0 号用户上。
+        attribution_user_id: int | None = None
+        if viewer_user_id is not None:
+            try:
+                attribution_user_id = int(viewer_user_id)
+            except (TypeError, ValueError):
+                attribution_user_id = None
         try:
-            results, debug_info = await self._search_knowledge_base_impl(
-                query,
-                organization_id,
-                top_k,
-                document_ids,
-                metadata_filters,
-                knowledge_base_id,
-                debug=debug,
-                search_mode=search_mode,
-                viewer_user_id=viewer_user_id,
-                degradation_sink=degradation_sink,
+            attribution_org_id: int | None = int(organization_id)
+        except (TypeError, ValueError):
+            attribution_org_id = None
+
+        usage_ctx = (
+            llm_usage_attribution(
+                LLMUsageAttribution(
+                    organization_id=attribution_org_id,
+                    user_id=attribution_user_id,
+                    source="rag_retrieval",
+                    feature="rag_retrieval",
+                )
             )
-        except Exception:
-            # 失败检索同样计入分母（0 条）：与 retrieval_total 的入口计数同人群。
-            self._record_docs_retrieved(0)
-            raise
+            if attribution_user_id is not None
+            else nullcontext()
+        )
+        # F5 兼容：默认 True 的既有调用保持原签名（不向测试替身/子类传新关键字）。
+        impl_kwargs: dict[str, bool] = {} if enable_llm_rewrite else {"enable_llm_rewrite": False}
+        with usage_ctx:
+            try:
+                results, debug_info = await self._search_knowledge_base_impl(
+                    query,
+                    organization_id,
+                    top_k,
+                    document_ids,
+                    metadata_filters,
+                    knowledge_base_id,
+                    debug=debug,
+                    search_mode=search_mode,
+                    viewer_user_id=viewer_user_id,
+                    degradation_sink=degradation_sink,
+                    **impl_kwargs,
+                )
+            except Exception:
+                # 失败检索同样计入分母（0 条）：与 retrieval_total 的入口计数同人群。
+                self._record_docs_retrieved(0)
+                raise
         self._record_docs_retrieved(len(results or []))
         return results, debug_info
 
@@ -239,6 +277,7 @@ class RAGPipeline:
         search_mode: str | None = None,
         viewer_user_id: int | None = None,
         degradation_sink: dict | None = None,
+        enable_llm_rewrite: bool = True,
     ) -> tuple[list[dict[str, Any]], dict | None]:
         """Retrieve relevant documents with caching and retry.
 
@@ -609,6 +648,10 @@ class RAGPipeline:
             # 只保留子查询索引和异常，不留存/回显查询原文（可能含个人信息/凭据）。
             failed_sub_queries: list[tuple[int, BaseException]] = []
             degraded_reasons: list[str] = []
+            # F5 兼容：仅在显式关闭时向 retriever 传新关键字。
+            retrieve_kwargs: dict[str, bool] = (
+                {} if enable_llm_rewrite else {"enable_llm_rewrite": False}
+            )
             for sq_index, sq in enumerate(sub_queries):
                 sq_result = []
                 sq_error: BaseException | None = None
@@ -629,6 +672,7 @@ class RAGPipeline:
                             # 再由下方 diversity 截断（条号直查 4/文档、普通 2/文档）。
                             doc_cap=None,
                             blocked_document_ids=blocked_ids,
+                            **retrieve_kwargs,
                         )
                         if sq_degraded:
                             degraded_reasons.extend(sq_degraded)

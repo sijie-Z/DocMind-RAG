@@ -396,7 +396,15 @@ async def test_budget_alert_history_admin_only(api):
 
 async def test_parse_upload_returns_cost_429_before_parse(api, monkeypatch):
     """POST /chat/parse-upload 的 LLM 摘要路径必须先过预算闸门。"""
+    from app.models.rbac import PermissionType
     from app.services.document_parser import DocumentParser
+
+    # H-04 之后该端点还要求 DOCUMENT_UPLOAD RBAC；本用例只验证配额优先于
+    # 解析，因此显式授予上传权限，让请求能走到配额闸门。
+    async def _grant(_db, _user, organization_id=None):
+        return {PermissionType.DOCUMENT_UPLOAD.value}
+
+    monkeypatch.setattr("app.core.security.permission_service.get_user_permissions", _grant)
 
     parsed: list[str] = []
 
@@ -412,6 +420,30 @@ async def test_parse_upload_returns_cost_429_before_parse(api, monkeypatch):
     )
     _assert_cost_429(r)
     assert parsed == [], "配额拒绝必须先于解析/LLM 摘要调用"
+
+
+async def test_parse_upload_requires_document_upload_permission(api, monkeypatch):
+    """F6/H-04：缺少 DOCUMENT_UPLOAD 的成员必须 403，且解析器不被调用。"""
+    from app.services.document_parser import DocumentParser
+
+    async def _grant_empty(_db, _user, organization_id=None):
+        return set()
+
+    monkeypatch.setattr("app.core.security.permission_service.get_user_permissions", _grant_empty)
+    parsed: list[str] = []
+
+    async def _parse(self, path, **kwargs):
+        parsed.append(path)
+        return {"chunks": []}
+
+    monkeypatch.setattr(DocumentParser, "parse_local_file", _parse)
+
+    r = await api.client.post(
+        "/api/v1/chat/parse-upload",
+        files={"file": ("a.txt", b"hello world", "text/plain")},
+    )
+    assert r.status_code == 403, r.text
+    assert parsed == [], "权限拒绝必须发生在读取/解析之前"
 
 
 async def test_suggestions_returns_cost_429_before_llm(api, monkeypatch):

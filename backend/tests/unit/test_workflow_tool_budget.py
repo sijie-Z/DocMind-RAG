@@ -270,11 +270,11 @@ class TestWorkflowRunBudget:
         assert llm.calls == 1  # 判别性：付费节点不得再被调用
 
     @pytest.mark.asyncio
-    async def test_known_tokens_unpriced_model_rejects_cost_budget(self, monkeypatch):
-        """有 token 但模型无价格表：仍须拒绝（保留既有正确路径）。"""
+    async def test_known_tokens_unpriced_model_is_allowed(self, monkeypatch):
+        """F1：有 token 但模型无价格表 → 不视为成本超支，只受 token 上限约束。"""
         response = AIMessage(
             content="ok",
-            response_metadata={"model_name": "unknown-model-xyz"},
+            response_metadata={"model_name": "gpt-3.5-turbo"},
             usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
         )
         llm = _RecordingLLM(response)
@@ -285,8 +285,11 @@ class TestWorkflowRunBudget:
 
         result = await engine.execute({"text": "hi"})
 
-        assert result["success"] is False
-        assert "成本预算无法核验" in result["error"]
+        assert result["success"] is True
+        (node,) = [r for r in engine.get_node_results() if r.node_type == "llm_openai"]
+        assert (node.tokens_in, node.tokens_out) == (10, 5)
+        assert node.cost_usd is None, "未定价模型不得猜测成本"
+        assert engine._cost_unpriced is True
 
     @pytest.mark.asyncio
     async def test_budget_stops_following_llm_node(self, monkeypatch):
