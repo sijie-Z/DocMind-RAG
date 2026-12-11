@@ -17,7 +17,9 @@
 
 import asyncio
 import io
+import sys
 import time
+import types
 import zipfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -277,6 +279,60 @@ class TestEventLoopResponsiveness:
 
         assert result["content"].startswith("AAA")
         assert ticks >= 10, f"解析期间事件循环被阻塞：只跑了 {ticks} 次心跳"
+
+
+# ── F2：PDF OCR 渲染像素预算（分配前降 scale）────────────────────────────
+
+
+class TestPdfOcrRenderBudget:
+    @pytest.mark.asyncio
+    async def test_huge_page_scale_is_capped_before_allocation(self, parser, monkeypatch):
+        """14400pt 页面在 200 DPI 下是 40000×40000 px；必须先按预算降 scale。"""
+        from PIL import Image
+
+        captured: dict[str, float] = {}
+
+        class _Bitmap:
+            def to_pil(self):
+                return Image.new("RGB", (8, 8))
+
+        class _Page:
+            def get_size(self):
+                return (14400.0, 14400.0)
+
+            def render(self, scale):
+                captured["scale"] = scale
+                return _Bitmap()
+
+        class _FakePdf:
+            def __init__(self, _path):
+                pass
+
+            def __getitem__(self, _index):
+                return _Page()
+
+            def close(self):
+                pass
+
+        fake_module = types.ModuleType("pypdfium2")
+        fake_module.PdfDocument = _FakePdf
+        monkeypatch.setitem(sys.modules, "pypdfium2", fake_module)
+        monkeypatch.setattr(document_parser, "_get_ocr_engine", lambda: lambda _img: ([], None))
+
+        text = await parser._ocr_pdf_page("fake.pdf", 1)
+
+        assert text == ""
+        scale = captured["scale"]
+        rendered_pixels = (14400.0 * scale) * (14400.0 * scale)
+        assert rendered_pixels <= parser._PDF_OCR_MAX_RENDER_PIXELS + 1
+        assert 14400.0 * scale <= parser._PDF_OCR_RENDER_LONG_SIDE_CAP + 0.5
+
+    def test_render_scale_floor_rejects_instead_of_allocating(self, parser, monkeypatch):
+        monkeypatch.setattr(parser, "_PDF_OCR_MIN_RENDER_SCALE", 1.0)
+
+        with pytest.raises(DocumentResourceLimitError) as exc:
+            parser._pdf_ocr_render_scale(14400, 14400)
+        assert exc.value.limit_type == "pdf_ocr_render_pixels"
 
 
 # ── /chat/parse-upload：明确 4xx + 线程池 + 权限 ───────────────────────────

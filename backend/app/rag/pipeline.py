@@ -172,11 +172,16 @@ class RAGPipeline:
         search_mode: str | None = None,
         viewer_user_id: int | None = None,
         degradation_sink: dict | None = None,
+        enable_llm_rewrite: bool = True,
     ) -> tuple[list[dict[str, Any]], dict | None]:
         """检索入口：统一记录「每次检索返回条数」指标（含失败=0 次）。
 
         viewer_user_id：面向用户的检索必须传；用于从 DB 解析私有文档的
         ACL 可见集。不传则保持组织级行为（内部任务/对账脚本）。
+
+        enable_llm_rewrite（F5）：匿名公开 KB 检索传 False，禁用关键词臂的
+        LLM 查询改写——没有真实用户可归因，也不能让匿名流量免费消耗服务端
+        token；用户面检索保持默认 True。
 
         degradation_sink（批次五十九）：可选可变字典；本次检索发生**部分降级**
         （重排全链失败回退原序 / 部分子查询或检索臂失败但仍有结果）时，写入
@@ -226,6 +231,7 @@ class RAGPipeline:
                     search_mode=search_mode,
                     viewer_user_id=viewer_user_id,
                     degradation_sink=degradation_sink,
+                    enable_llm_rewrite=enable_llm_rewrite,
                 )
             except Exception:
                 # 失败检索同样计入分母（0 条）：与 retrieval_total 的入口计数同人群。
@@ -269,6 +275,7 @@ class RAGPipeline:
         search_mode: str | None = None,
         viewer_user_id: int | None = None,
         degradation_sink: dict | None = None,
+        enable_llm_rewrite: bool = True,
     ) -> tuple[list[dict[str, Any]], dict | None]:
         """Retrieve relevant documents with caching and retry.
 
@@ -659,6 +666,7 @@ class RAGPipeline:
                             # 再由下方 diversity 截断（条号直查 4/文档、普通 2/文档）。
                             doc_cap=None,
                             blocked_document_ids=blocked_ids,
+                            enable_llm_rewrite=enable_llm_rewrite,
                         )
                         if sq_degraded:
                             degraded_reasons.extend(sq_degraded)

@@ -356,18 +356,39 @@ def _estimate_node_cost(
     return None
 
 
+def _usage_token_counts(usage: Any) -> tuple[int | None, int | None]:
+    """从 usage dict 提取 (input, output)；兼容 OpenAI 与 DashScope 两种键名。"""
+    if not isinstance(usage, dict):
+        return None, None
+    tokens_in = _valid_token_count(usage.get("input_tokens"))
+    if tokens_in is None:
+        tokens_in = _valid_token_count(usage.get("prompt_tokens"))
+    tokens_out = _valid_token_count(usage.get("output_tokens"))
+    if tokens_out is None:
+        tokens_out = _valid_token_count(usage.get("completion_tokens"))
+    return tokens_in, tokens_out
+
+
 def _llm_call_metadata(
     result: dict[str, Any],
 ) -> tuple[int | None, int | None, str | None, float | None]:
-    """从 LLM 节点真实返回的 AIMessage 提取 usage/model；无 usage 则全 None。"""
+    """从 LLM 节点真实返回的 AIMessage 提取 usage/model；无 usage 则全 None。
+
+    F1：``langchain_community`` 的 ChatTongyi（DashScope）不填
+    ``AIMessage.usage_metadata``，而是把 usage 放进
+    ``response_metadata["token_usage"]``（input_tokens/output_tokens）。两条路径
+    都要读，否则 Qwen 节点的 token 永远为 None，默认成本预算会把合法运行误杀。
+    """
     messages = result.get("messages") or []
     response = next((msg for msg in reversed(list(messages)) if isinstance(msg, AIMessage)), None)
     if response is None:
         return None, None, None, None
 
-    usage = response.usage_metadata or {}
-    tokens_in = _valid_token_count(usage.get("input_tokens"))
-    tokens_out = _valid_token_count(usage.get("output_tokens"))
+    tokens_in, tokens_out = _usage_token_counts(response.usage_metadata or {})
+    if tokens_in is None and tokens_out is None:
+        tokens_in, tokens_out = _usage_token_counts(
+            (response.response_metadata or {}).get("token_usage")
+        )
 
     model = response.response_metadata.get("model_name") or response.response_metadata.get("model")
     if not isinstance(model, str) or not model.strip():
@@ -1238,6 +1259,9 @@ class WorkflowEngine:
         # 缺省不设预算时两标志虽会置位，但 _check_budget 立即返回，行为不变。
         self._tokens_data_missing = False
         self._cost_data_missing = False
+        # 有 token 但模型无价格表（Qwen/未定价模型）：成本未知，不阻断运行；
+        # 只用于观测，不参与 fail-closed 判定（F1）。
+        self._cost_unpriced = False
 
     def _check_tool_allowed(self, node: WorkflowNode) -> None:
         """节点调用外部工具前校验 allowlist（None=不限制，[]=拒绝全部）。
@@ -1267,10 +1291,10 @@ class WorkflowEngine:
 
         before_call=True：已用 >= 上限即可拒绝（没有剩余额度）；数据缺失同样
         拒绝发起新调用。
-        before_call=False：只有 > 上限才拒绝（恰好等于上限不算超支）。若
-        provider 给了 token 但模型无价格表（成本不可核验），仍立即失败——
-        与旧语义一致；若 provider 完全没给 usage，则不回溯失败本次运行
-        （下一次 before_call 会拦住后续付费调用）。
+        before_call=False：只有 > 上限才拒绝（恰好等于上限不算超支）。provider
+        完全没给 usage 时不回溯失败本次运行（下一次 before_call 会拦住后续付费
+        调用）；有 token 但模型无价格（Qwen/未定价）不视为超支——只按 token
+        上限约束，成本预算只对可定价节点的实际成本生效（F1）。
         """
         if self.max_tokens is None and self.max_cost_usd is None:
             return
@@ -1287,16 +1311,6 @@ class WorkflowEngine:
                     "工作流 token 预算无法核验：上游未提供 usage 数据，已拒绝继续调用工具"
                     f"（上限 {self.max_tokens}）"
                 )
-        elif (
-            self.max_cost_usd is not None
-            and self._cost_data_missing
-            and not self._tokens_data_missing
-        ):
-            # 有 token、无成本（模型无价格表）：成本预算不可核验，立即失败。
-            raise WorkflowBudgetExceededError(
-                "工作流成本预算无法核验：上游未提供成本数据，已拒绝继续调用工具"
-                f"（上限 ${self.max_cost_usd:.6f}）"
-            )
         if self.max_tokens is not None:
             used, limit = self._tokens_used, self.max_tokens
             exceeded = used >= limit if before_call else used > limit
@@ -1329,18 +1343,30 @@ class WorkflowEngine:
             ) from exc
 
     def _consume_budget(self, node_result: NodeResult) -> None:
-        """在节点完成后以真实 usage 更新运行累计值（不做字符数估算）。"""
+        """在节点完成后以真实 usage 更新运行累计值（不做字符数估算）。
+
+        F1：区分两种“成本不可得”：
+        - provider 完全没给 usage → ``_tokens_data_missing``/``_cost_data_missing``
+          置位，下一次付费调用前 fail-closed；
+        - token 已知但模型不在价格表（含 Qwen 等未定价模型）→ 只记 token，
+          ``_cost_unpriced`` 留痕，**不当作成本超支/不可核验**；成本预算只对
+          可定价节点的实际成本生效，token 上限仍是硬约束。
+        """
         tokens_in = node_result.tokens_in
         tokens_out = node_result.tokens_out
-        if tokens_in is not None and tokens_out is not None:
+        tokens_known = tokens_in is not None and tokens_out is not None
+        if tokens_known:
             self._tokens_used += tokens_in + tokens_out
         else:
             self._tokens_data_missing = True
         if node_result.cost_usd is not None:
             self._cost_used += node_result.cost_usd
+        elif tokens_known:
+            # 有 token、无价格：成本未知但不阻断运行（成本预算只约束可定价成本）。
+            self._cost_unpriced = True
         else:
-            # 覆盖两种真实情形：provider 无 usage，或有 usage 但模型不在价格表。
-            # 设置了成本预算时两者都不能当作 0 元放行。
+            # provider 没给任何 usage：成本同样不可核验，由下一次调用前的
+            # before_call 检查 fail-closed。
             self._cost_data_missing = True
 
     def set_event_callback(self, callback: Callable) -> None:

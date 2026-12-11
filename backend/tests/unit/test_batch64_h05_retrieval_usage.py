@@ -30,8 +30,10 @@ from app.core.llm_usage import (
 )
 from app.exceptions import QuotaExceededError
 from app.rag import query_processor
+from app.rag import retriever as retriever_module
 from app.rag.pipeline import RAGPipeline
 from app.rag.reranker import _rerank_llm
+from app.rag.retriever import HybridRetriever
 
 
 def _usage_response(content: str, *, prompt: int = 11, completion: int = 7):
@@ -125,6 +127,48 @@ async def test_llm_rerank_records_rag_retrieval_usage(capture_usage):
     assert capture_usage[0]["organization_id"] == 5
     assert capture_usage[0]["user_id"] == 6
     assert capture_usage[0]["model"]
+
+
+@pytest.mark.asyncio
+async def test_llm_rewrite_records_rag_retrieval_usage(capture_usage):
+    """F6：关键词臂的 LLM 查询改写也属于检索期成本，必须入账。"""
+    client = _FakeClient(_usage_response('{"queries": ["变体一", "变体二"]}'))
+
+    with llm_usage_attribution(_attr(org=8, user=10)):
+        rewrites = await query_processor.rewrite_query_llm("原始问题", client, "deepseek-x")
+
+    assert rewrites == ["原始问题", "变体一", "变体二"]
+    assert len(capture_usage) == 1
+    record = capture_usage[0]
+    assert record["source"] == "rag_retrieval"
+    assert record["organization_id"] == 8
+    assert record["user_id"] == 10
+    assert (record["input_tokens"], record["output_tokens"]) == (11, 7)
+
+
+@pytest.mark.asyncio
+async def test_anonymous_retrieval_can_disable_llm_rewrite(monkeypatch):
+    """F5：匿名公开 KB 检索传 False 时，关键词臂不得调用 LLM 改写。"""
+    retriever = HybridRetriever()
+    called: list[str] = []
+
+    async def _rewrite(*_args, **_kwargs):
+        called.append("llm")
+        return ["变体"]
+
+    async def _search(_query):
+        return {"hits": {"hits": []}}
+
+    monkeypatch.setattr(retriever_module, "rewrite_query_llm", _rewrite)
+    monkeypatch.setattr(retriever_module.ElasticsearchTools, "search_documents", _search)
+
+    hits = await retriever._keyword_hits("问题", [], 10, enable_llm_rewrite=False)
+    assert hits == []
+    assert called == [], "匿名检索不得触发未归因的 LLM 改写"
+
+    hits = await retriever._keyword_hits("问题", [], 10, enable_llm_rewrite=True)
+    assert hits == []
+    assert called == ["llm"], "用户面检索保持既有 LLM 改写"
 
 
 @pytest.mark.asyncio

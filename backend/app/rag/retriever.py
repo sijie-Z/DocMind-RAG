@@ -508,9 +508,14 @@ class HybridRetriever:
     # ---- Keyword search ----
 
     async def _keyword_hits(
-        self, query: str, filters: list[dict], candidate_size: int
+        self,
+        query: str,
+        filters: list[dict],
+        candidate_size: int,
+        *,
+        enable_llm_rewrite: bool = True,
     ) -> list[dict]:
-        enable_qr = bool(getattr(settings, "RAG_ENABLE_QUERY_REWRITE", True))
+        enable_qr = bool(getattr(settings, "RAG_ENABLE_QUERY_REWRITE", True)) and enable_llm_rewrite
         rewrite_queries = rewrite_query_candidates(query)
         # #208 Phase 2 决策 c：`第X条` 数形互为扩展（查询侧同义扩展）——与本地
         # 改写变体一同走「每变体一次检索 → 合并取最高分」的既有机制，不改索引。
@@ -1275,6 +1280,7 @@ class HybridRetriever:
         search_mode: str | None = None,
         doc_cap: int | None = DOC_CAP_DEFAULT,
         blocked_document_ids: list[str] | None = None,
+        enable_llm_rewrite: bool = True,
     ) -> tuple[list[dict], list[float], dict | None, list[str]]:
         """Execute adaptive retrieval and return (results, query_vector, debug_info, degraded).
 
@@ -1331,7 +1337,9 @@ class HybridRetriever:
         )
 
         if strategy == "keyword_only":
-            kw_hits = await self._keyword_hits(query, filters, candidate_size)
+            kw_hits = await self._keyword_hits(
+                query, filters, candidate_size, enable_llm_rewrite=enable_llm_rewrite
+            )
             # #208 Phase 2 决策 d：keyword-only 序的命中来自 keyword 臂本体，补上与
             # hybrid 序（`_rrf_fuse` 写 `has_keyword`）一致的臂标记——终滤走同一
             # 质量档（has_kw → ov>=0.10），不再按「无臂命中」的最严 0.15 档论处
@@ -1387,10 +1395,14 @@ class HybridRetriever:
         graph_result: GraphArmResult | None = None
         graph_enabled = bool(getattr(settings, "GRAPH_RAG_ENABLED", False))
         if strategy == "hybrid_hyde":
-            kw_coro = self._keyword_hits(query, filters, candidate_size)
+            kw_coro = self._keyword_hits(
+                query, filters, candidate_size, enable_llm_rewrite=enable_llm_rewrite
+            )
             vec_coro = self._vector_hits(query, filters, candidate_size)
         else:
-            kw_coro = self._keyword_hits(query, filters, candidate_size)
+            kw_coro = self._keyword_hits(
+                query, filters, candidate_size, enable_llm_rewrite=enable_llm_rewrite
+            )
             vec_coro = self._vector_hits(query, filters, candidate_size, enable_hyde=False)
         if graph_enabled:
             if self.graph_retriever is None:

@@ -182,6 +182,21 @@ def _llm_response(tokens_in: int, tokens_out: int) -> AIMessage:
     )
 
 
+def _qwen_response(tokens_in: int, tokens_out: int) -> AIMessage:
+    """ChatTongyi/DashScope 形态：usage 在 response_metadata["token_usage"]。"""
+    return AIMessage(
+        content="ok",
+        response_metadata={
+            "model_name": "qwen-plus",
+            "token_usage": {
+                "input_tokens": tokens_in,
+                "output_tokens": tokens_out,
+                "total_tokens": tokens_in + tokens_out,
+            },
+        },
+    )
+
+
 def _flow(*node_types: str, **limits) -> WorkflowConfig:
     nodes = [
         WorkflowNode(id=f"n{i}", type=t, data={}, position={}) for i, t in enumerate(node_types)
@@ -255,6 +270,56 @@ def test_node_max_tokens_is_clamped(monkeypatch):
     workflow_engine.NodeExecutor(node).get_llm("openai")
 
     assert captured and captured[0]["max_tokens"] == 256
+
+
+@pytest.mark.asyncio
+async def test_qwen_two_nodes_usage_recorded_and_run_completes(monkeypatch):
+    """F1：ChatTongyi 的 token_usage 必须被读取，2 节点 Qwen 工作流不得被默认预算误杀。"""
+    monkeypatch.setattr(workflow_engine.settings, "WORKFLOW_DEFAULT_MAX_TOKENS", 1000)
+    monkeypatch.setattr(workflow_engine.settings, "WORKFLOW_HARD_MAX_TOKENS", 10_000)
+    monkeypatch.setattr(workflow_engine.settings, "WORKFLOW_DEFAULT_MAX_COST_USD", 1.0)
+    llm = _RecordingLLM(_qwen_response(60, 40))
+    _patch_llm(monkeypatch, llm)
+
+    engine = WorkflowEngine(_flow("input", "llm_qwen", "llm_qwen", "output"))
+    result = await engine.execute({"text": "hi"})
+
+    assert result["success"] is True, result.get("error")
+    assert llm.calls == 2, "第二个 Qwen 节点必须能执行"
+    qwen_nodes = [r for r in engine.get_node_results() if r.node_type == "llm_qwen"]
+    assert [(r.tokens_in, r.tokens_out) for r in qwen_nodes] == [(60, 40), (60, 40)]
+    assert all(r.cost_usd is None for r in qwen_nodes), "Qwen 未定价，不得猜成本"
+    assert engine._cost_unpriced is True
+    assert engine._tokens_used == 200
+
+
+@pytest.mark.asyncio
+async def test_unpriced_model_two_nodes_complete_with_token_cap(monkeypatch):
+    """F1：未定价模型（gpt-3.5-turbo）有 token 但无价格 → 不触发成本超支。"""
+    monkeypatch.setattr(workflow_engine.settings, "WORKFLOW_DEFAULT_MAX_TOKENS", 1000)
+    monkeypatch.setattr(workflow_engine.settings, "WORKFLOW_HARD_MAX_TOKENS", 10_000)
+    monkeypatch.setattr(workflow_engine.settings, "WORKFLOW_DEFAULT_MAX_COST_USD", 0.0001)
+    response = AIMessage(
+        content="ok",
+        response_metadata={"model_name": "gpt-3.5-turbo"},
+        usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+    )
+    llm = _RecordingLLM(response)
+    _patch_llm(monkeypatch, llm)
+
+    engine = WorkflowEngine(_flow("input", "llm_openai", "llm_openai", "output"))
+    result = await engine.execute({"text": "hi"})
+
+    assert result["success"] is True, result.get("error")
+    assert llm.calls == 2
+    nodes = [r for r in engine.get_node_results() if r.node_type == "llm_openai"]
+    assert [(r.tokens_in, r.tokens_out) for r in nodes] == [(10, 5), (10, 5)]
+    assert all(r.cost_usd is None for r in nodes)
+    # token 上限仍硬生效：把预算调到低于已用值时，后续调用必须被拦。
+    engine2 = WorkflowEngine(_flow("input", max_tokens=10))
+    engine2._tokens_used = 10
+    with pytest.raises(workflow_engine.WorkflowBudgetExceededError):
+        engine2._check_budget()
 
 
 @pytest.mark.asyncio

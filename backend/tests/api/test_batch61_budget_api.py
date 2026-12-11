@@ -422,6 +422,30 @@ async def test_parse_upload_returns_cost_429_before_parse(api, monkeypatch):
     assert parsed == [], "配额拒绝必须先于解析/LLM 摘要调用"
 
 
+async def test_parse_upload_requires_document_upload_permission(api, monkeypatch):
+    """F6/H-04：缺少 DOCUMENT_UPLOAD 的成员必须 403，且解析器不被调用。"""
+    from app.services.document_parser import DocumentParser
+
+    async def _grant_empty(_db, _user, organization_id=None):
+        return set()
+
+    monkeypatch.setattr("app.core.security.permission_service.get_user_permissions", _grant_empty)
+    parsed: list[str] = []
+
+    async def _parse(self, path, **kwargs):
+        parsed.append(path)
+        return {"chunks": []}
+
+    monkeypatch.setattr(DocumentParser, "parse_local_file", _parse)
+
+    r = await api.client.post(
+        "/api/v1/chat/parse-upload",
+        files={"file": ("a.txt", b"hello world", "text/plain")},
+    )
+    assert r.status_code == 403, r.text
+    assert parsed == [], "权限拒绝必须发生在读取/解析之前"
+
+
 async def test_suggestions_returns_cost_429_before_llm(api, monkeypatch):
     """GET /knowledge/suggestions 的 LLM 分解路径必须先过预算闸门。"""
     from app.models.rbac import PermissionType

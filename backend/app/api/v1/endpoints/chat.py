@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -1486,8 +1487,12 @@ async def chat_parse_upload(
         logger.error(f"[parse-upload] 解析失败: {e}", exc_info=True)
         raise AppError(f"文件解析失败: {str(e)}")
     finally:
-        if os.path.exists(temp_path):
-            os.unlink(temp_path)
+        # F4：wait_for 超时只取消协程，工作线程可能仍短暂持有临时文件
+        # （Windows unlink 会 PermissionError）。清理失败不得把已确定的
+        # 413/业务错误覆盖成 500；孤儿临时文件由 OS 临时目录策略回收。
+        with contextlib.suppress(OSError):
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
 
 
 @router.post("/stream")

@@ -5,6 +5,7 @@
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import re
 import shutil
@@ -514,11 +515,55 @@ class DocumentParser:
     _PDF_OCR_MAX_PAGES = 30
     """最多 OCR 的页数：扫描合同/制度通常 ≤ 30 页；超出部分跳过并在 metadata 留痕，
     避免整本影印件把单篇解析拖到分钟级。"""
+    # F2：渲染前的像素预算。14400pt 页面在 200 DPI 下会分配 40000×40000
+    # 像素（BGRA 约 6.4GB）；必须在 page.render 之前按预算降低 scale。
+    _PDF_OCR_MAX_RENDER_PIXELS = 40_000_000
+    _PDF_OCR_RENDER_LONG_SIDE_CAP = _OCR_MAX_IMAGE_SIDE * 2
+    _PDF_OCR_MIN_RENDER_SCALE = 0.05
+
+    def _pdf_ocr_render_scale(self, width_pt: float, height_pt: float) -> float:
+        """按像素预算计算 OCR 渲染 scale（F2，必须在分配 bitmap 之前调用）。
+
+        规则：先按 200 DPI；若长边超过 OCR 目标尺寸的 2 倍则降 scale；再按
+        40MP 总像素预算收紧。低于最小可用 scale 时抛资源上限错误（调用方映射
+        413），绝不先分配再降采样。
+        """
+        try:
+            width = float(width_pt)
+            height = float(height_pt)
+        except (TypeError, ValueError):
+            width = height = 0.0
+        if width <= 0 or height <= 0:
+            raise _limit_error(
+                "PDF 页面尺寸无效，无法 OCR 渲染",
+                limit_type="pdf_ocr_render_pixels",
+                limit=self._PDF_OCR_MAX_RENDER_PIXELS,
+            )
+
+        scale = self._PDF_OCR_DPI / 72.0
+        long_side_pt = max(width, height)
+        long_cap = max(1.0, float(self._PDF_OCR_RENDER_LONG_SIDE_CAP))
+        if long_side_pt * scale > long_cap:
+            scale = long_cap / long_side_pt
+
+        pixels = (width * scale) * (height * scale)
+        max_pixels = max(1, int(self._PDF_OCR_MAX_RENDER_PIXELS))
+        if pixels > max_pixels:
+            scale *= math.sqrt(max_pixels / pixels)
+
+        if scale < self._PDF_OCR_MIN_RENDER_SCALE:
+            raise _limit_error(
+                "PDF 页面 OCR 渲染需要超过像素上限，已拒绝（请拆分页面后重试）",
+                limit_type="pdf_ocr_render_pixels",
+                limit=max_pixels,
+            )
+        return scale
 
     async def _ocr_pdf_page(self, file_path: str, page_num: int) -> str:
         """渲染 PDF 指定页并 OCR，返回识别文本；失败或超限返回空串（不抛异常）。
 
         刻意不抛：单页 OCR 失败不应让整篇 PDF 解析崩掉 —— 其它页仍可能拿到文字。
+        资源上限除外（F2）：超像素预算必须 fail-closed，不能静默跳过。
         """
         if page_num > self._PDF_OCR_MAX_PAGES:
             logger.info(f"📄 页面 {page_num} 超出 OCR 页数上限，跳过")
@@ -532,7 +577,10 @@ class DocumentParser:
                 pdf = pdfium.PdfDocument(file_path)
                 try:
                     page = pdf[page_num - 1]
-                    bitmap = page.render(scale=self._PDF_OCR_DPI / 72)
+                    # F2：渲染前按像素预算计算 scale（page.render 会立即分配）。
+                    width_pt, height_pt = page.get_size()
+                    scale = self._pdf_ocr_render_scale(width_pt, height_pt)
+                    bitmap = page.render(scale=scale)
                     pil_img = bitmap.to_pil()
                 finally:
                     with contextlib.suppress(Exception):
@@ -549,6 +597,9 @@ class DocumentParser:
                 return "\n".join(self._order_ocr_lines(ocr_result)) if ocr_result else ""
 
             return await asyncio.to_thread(_render_and_ocr)
+        except DocumentResourceLimitError:
+            # F2：像素预算超限是确定性拒绝（映射 413），不得降级成“本页无文字”。
+            raise
         except Exception as e:
             logger.warning(f"页面 {page_num} OCR 失败: {e}")
             return ""
@@ -1185,16 +1236,23 @@ class DocumentParser:
         复用与图片上传完全相同的链路（`_load_prepared_image` + RapidOCR +
         `_order_ocr_lines`），因此方向矫正、白底合成、降采样与行序规则保持一致。
         """
-        names = self._docx_media_names(file_path)[: self._DOCX_OCR_MAX_IMAGES]
+        names = (await asyncio.to_thread(self._docx_media_names, file_path))[
+            : self._DOCX_OCR_MAX_IMAGES
+        ]
         if not names:
             return "", {}
 
-        try:
+        def _read_blobs() -> list[tuple[str, bytes]]:
             with zipfile.ZipFile(file_path) as zf:
-                blobs = [
+                return [
                     (n, _read_zip_member_bounded(zf, n, max_bytes=_OOXML_MAX_IMAGE_BYTES))
                     for n in names
                 ]
+
+        try:
+            # F3：媒体清单与解压读取都在线程池；有界但可达数秒的解压不得
+            # 阻塞共享事件循环。
+            blobs = await asyncio.to_thread(_read_blobs)
         except DocumentResourceLimitError:
             raise
         except Exception as e:
