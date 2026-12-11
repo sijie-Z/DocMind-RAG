@@ -1154,7 +1154,13 @@ async def test_run_worker_stop_drains_inflight_before_exit(env, monkeypatch):
             reconcile_seconds=9999,
         )
     )
-    await asyncio.wait_for(started.wait(), timeout=10)
+    # 批次六十七评审：CI 3.12（带 coverage）全量套件下曾出现 started >10s 的
+    # 调度停顿（同一测试 isolated/邻接运行均通过）。本机实测 time-to-started：
+    # isolated n=10 p50 154ms / p95 817ms；12 路 CPU 争用 p95 1.07s；带
+    # coverage 的整测 call 1.26s；整套 worker 文件 47 passed。10s 对正常启动
+    # 有约 10× 余量，但全量 CI 的 GC/调度毛刺仍可能越过；放宽到 30s 仍是有界
+    # 等待——真正卡死会在 30s 内继续失败，且后续 drain/终态断言不会被掩盖。
+    await asyncio.wait_for(started.wait(), timeout=30)
     stop_event.set()
     await asyncio.sleep(0.1)
     assert not worker_task.done(), "graceful stop must wait for the in-flight run"
