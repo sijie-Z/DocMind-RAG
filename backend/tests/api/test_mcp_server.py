@@ -427,7 +427,12 @@ async def env(monkeypatch):
     monkeypatch.setattr(settings, "MCP_SERVER_MAX_TOP_K", 5)
     monkeypatch.setattr(settings, "MCP_SERVER_MAX_CHARS", 20_000)
 
-    inbound = mcp_server_module.create_inbound_mcp_server(session_factory=factory)
+    # 限流器注入冻结时钟：固定窗口不会在两次请求之间恰好翻页，避免
+    # 慢 CI 上偶发的「本应 429 却是 200」抖动（生产仍用 monotonic）。
+    inbound = mcp_server_module.create_inbound_mcp_server(
+        session_factory=factory,
+        rate_limiter=mcp_auth.FixedWindowRateLimiter(clock=lambda: 1_000_000.0),
+    )
     monkeypatch.setattr(mcp_server_module, "get_inbound_mcp_server", lambda: inbound)
 
     from fastapi import FastAPI
@@ -819,7 +824,11 @@ async def test_per_key_rate_limit_returns_429_with_retry_after(env, monkeypatch)
 
 
 async def test_rate_limit_is_per_key_not_per_user_or_ip(env, monkeypatch):
-    """同一 user 的两把 key 各有独立桶；不是按 user 也不是按 IP。"""
+    """同一 user 的两把 key 各有独立桶；不是按 user 也不是按 IP。
+
+    env fixture 注入冻结时钟，三/四次请求必然落在同一窗口内，断言不受
+    固定窗口翻页时间点影响。
+    """
     monkeypatch.setattr(settings, "MCP_SERVER_RATE_LIMIT_PER_MINUTE", 1)
     key_a = await env.make_key()
     key_b = await env.make_key()
@@ -827,9 +836,12 @@ async def test_rate_limit_is_per_key_not_per_user_or_ip(env, monkeypatch):
         first_a = await _raw_post(env.app, headers=_auth(key_a))
         first_b = await _raw_post(env.app, headers=_auth(key_b))
         second_a = await _raw_post(env.app, headers=_auth(key_a))
+        second_b = await _raw_post(env.app, headers=_auth(key_b))
     assert first_a.status_code in (200, 202)
     assert first_b.status_code in (200, 202)
+    # 两把 key 各自的桶都恰好用尽：既不是按 user 共享，也不是按 IP 共享。
     assert second_a.status_code == 429
+    assert second_b.status_code == 429
 
 
 async def test_audit_contains_no_query_body_or_raw_key(env):
