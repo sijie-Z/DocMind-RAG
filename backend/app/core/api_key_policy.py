@@ -101,7 +101,7 @@ def _bearer_token(request: Request) -> str | None:
     return token or None
 
 
-async def enforce_api_key_route_scope(request: Request) -> None:
+async def enforce_api_key_route_scope(request: Request = None) -> None:  # type: ignore[assignment]
     """全局依赖：``dm_`` key 只能进入显式声明了策略的端点。
 
     - 非 ``dm_`` 凭证（JWT / 无凭证 / 其它 scheme）直接放行，由端点自身的
@@ -109,7 +109,13 @@ async def enforce_api_key_route_scope(request: Request) -> None:
     - ``dm_`` key 且路由没有任何 scope/JWT-only 声明 → 403；
     - 声明了 scope 的端点继续由 ``require_scope`` 逐项校验（本函数不重复）；
     - 声明为 JWT-only 的端点由 ``require_jwt_user`` 给出更具体的 403。
+
+    ``request`` 带默认值是为了 WebSocket 路由：FastAPI 的全局依赖同样会挂到
+    WS 路由，但只对 HTTP ``Request`` 注入该参数；WS 下保持 ``None`` 直接放行
+    （WS 只接受 JWT access token，见 ``core/ws_auth.py``，不存在 API-key 面）。
     """
+    if request is None:
+        return
     token = _bearer_token(request)
     if token is None or not is_api_key_token(token):
         return
