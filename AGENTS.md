@@ -88,19 +88,19 @@ npm run check:no-purple
 
 ```
 backend/
-  app/api/v1/endpoints/       # 路由（38 个路由模块 / 38 个端点文件，统一 /api/v1）
-  app/services/               # 业务服务（63 个）
-  app/models/                 # SQLAlchemy 模型（33 个文件）
+  app/api/v1/endpoints/       # 路由（42 个路由模块 / 42 个端点文件，统一 /api/v1）
+  app/services/               # 业务服务（71 个）
+  app/models/                 # SQLAlchemy 模型（40 个文件）
   app/agent/                  # PER Agent、工具、子 Agent、HITL
   app/agent/runtime/          # 持久化 Agent Runtime（批次 48：队列/租约/事件重放）
   app/worker/                 # Kafka 文档 worker + agent_worker.py（Redis Streams）
   app/rag/                    # 检索、缓存、评测、索引
   app/scim/                   # SCIM 2.0 协议层（批次 25/26/37）
   app/mcp_server/             # MCP Server（dm_ API key）
-  alembic/versions/           # 迁移（当前 head 067_agent_run_usage）
+  alembic/versions/           # 迁移（当前 head 078_batch67_perf_indexes）
   tests/{unit,api,integration,behavior}
 frontend/src/
-  views/                      # 27 个页面模块（52 条路由记录/47 具名）
+  views/                      # 28 个页面模块（54 条路由记录/49 具名）
   components/                 # 含 organization/SsoSettingsPanel（SSO + SCIM 令牌 + 组→角色映射）
   api/ stores/ locales/ utils/
 ```

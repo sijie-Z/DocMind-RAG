@@ -616,7 +616,7 @@ Agent 工作台（`/agent`）是「可干预 Agent」的主界面：左侧计划
 | 逻辑 | 条件分支（`condition`） |
 | 数据 | 记忆（`memory`）、代码执行（`code`）、API 调用（`api_call`）、数据转换（`transform`） |
 
-> 批次六十九起，节点面板隐藏三类不可用节点：通用 `llm`（后端无 executor）、智能路由 `router`（引擎读 `routes`，编辑器不提供编辑）、语音合成 `tool_tts`（executor 固定返回 `not_supported`）。条件节点按输入文本关键词路由（translate / summarize / code / analyze / default），编辑器不再提供不会被求值的条件表达式字段。已有旧节点仍可打开，但面板会提示不可用原因。
+> 批次六十九起，节点面板隐藏三类不可用节点：通用 `llm`（后端无 executor）、智能路由 `router`（引擎读 `routes`，编辑器不提供编辑）、语音合成 `tool_tts`（executor 固定返回 `not_supported`）。条件节点按输入文本关键词路由（translate / summarize / code / analyze / default），新节点默认 `condition=auto`，编辑器不再提供不会被求值的条件表达式字段。已有旧节点仍可打开，但面板会提示不可用原因。
 
 API 前缀 `/api/v1/workflows`：工作流 CRUD、执行、调试、节点定义。工作流按组织隔离，归属校验在服务端强制执行。
 

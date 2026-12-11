@@ -1,7 +1,7 @@
 # DocMind 面试口径手册（Cheat Sheet）
 
-> 事实基线：`origin/develop` @ `653715d2`（2026-10-24）。9 个修复 PR 已合入 develop，对应 issue #492–#500 已关闭；#507–#514 仍 open。
-> **历史快照**：本手册是上述基线时点的面试口径（当时 28 条 golden、39/36 工具）。当前口径为 Eval v1.5 80 条、31 registered / 10 default（见 `docs/METRICS.md`）；引用任何数字前先核对 METRICS。
+> 事实基线：`origin/develop` @ `b7080245`（2026-12-12；迁移 head 078）。当前口径：Eval v1.5 80 条、33 registered / 10 default、后端 587 个测试文件 / 前端 324 个测试文件（见 `docs/METRICS.md`）。
+> **历史快照**：本手册早期版本基于 `653715d2`（2026-10-24），当时为 28 条 golden、39/36 工具；引用任何历史数字前先核对 METRICS，勿把旧快照当当前态。
 > 用法：每题按 **承认 → 根因 → 止损（已合并 PR / issue）→ 未完成（issue 链接）→ 教训** 五段回答。先承认，永远比被戳穿强。
 > 禁止：把目标态写成已完成；写未复测的并发 / 延迟数字；使用"精通 / 企业级 / 高并发"等无证据形容词。
 
@@ -63,7 +63,7 @@
 
 ### Q1. "这个项目多少人做的？"（追问：测试数谁维护？）
 
-- **承认**：一个人做的；测试主要是我自己写的；README 2026-10-15 的 "2223 passed / 51 skipped" 冻结快照已由批次六十九删除——现在只写代码派生的测试**文件数**（后端 580 / 前端 324，`docs/facts.json` 在 CI 校验），通过/跳过数只由 CI 证明。
+- **承认**：一个人做的；测试主要是我自己写的；README 2026-10-15 的 "2223 passed / 51 skipped" 冻结快照已由批次六十九删除——现在只写代码派生的测试**文件数**（后端 587 个测试文件、前端 324 个测试文件，`docs/facts.json` 在 CI 校验），通过/跳过数只由 CI 证明。
 - **根因**：单人项目没有第二双眼睛，只能靠对抗审计（FINDINGS / DARK / REDTEAM）和 CI 门禁补位；测试数量不等于测试质量。
 - **止损**：把"可复现"落到命令：checkpoint 49 个单测 2026-10-24 复跑 `49 passed`；索引 8 个真实 ES 集成测试；Eval Gate 每 PR 跑 7 指标零容差 + rerank 门禁（确定性 local adapter）。9 个修复 PR 已合入 develop。
 - **未完成**：全量测试的 passed 数不在文档中固化；CI 是唯一实时真源（这正是批次六十九的口径修复）。
@@ -125,12 +125,12 @@
 - **未完成**：cancel 延迟没有 <2s 的证据，不写；ACP 扩展冻结，先修再谈。
 - **教训**：协议适配器的验收是"真实进程 + stdout 0 字节 + cancel 后状态 CANCELLED + 负向测试全绿"。
 
-### Q9. "39 个工具怎么选？会不会选错？"
+### Q9. "33 个工具怎么选？会不会选错？"
 
-- **承认**：当前注册 **39** 个工具（`docs/facts.json`；`check_doc_facts.py --print-derived`），默认注入 36 个；工具 schema 19,001 chars，默认 36 个约 17,592 chars ≈ **5,026 tok/步**；terminal / feishu / delegate 无条件注入。
+- **承认**：当前注册 **33** 个工具（`docs/facts.json`；`check_doc_facts.py --print-derived`），默认注入 10 个；默认 schema 实测 1,464 tokens（2026-10-25）。历史口径（PR #534 前）为 39/36：39 工具 schema 19,001 chars，默认 36 个约 17,592 chars ≈ 5,026 tok/步——那是旧债，不是当前数。
 - **根因**：功能按"再加一个工具"扩展，没有常驻 schema 预算；审批又按模型原始名判定，别名可绕过。
-- **止损**：issue #509 已开（P1）：`enabled_predicate` + 统一 `build_tool_schemas`（loop / executor / planner / 端点同源）；默认关 terminal / feishu / delegate（预计降到约 12,050 chars ≈ 3,440 tok，**-32%**）；语义同族合并 + 低风险 `utility` 伞形；别名在 executor 入口 canonicalize 后再走审批。
-- **未完成**：#509 open；目标 **10–12** 个常驻（不是 8；8 会破坏审批 / 沙箱语义）。
+- **止损**：issue #509 已合入：`enabled_predicate` + 统一 `build_tool_schemas`（loop / executor / planner / 端点同源）；默认关 terminal / feishu / delegate；语义同族合并 + 低风险 `utility` 伞形；别名在 executor 入口 canonicalize 后再走审批——常驻面从 36 降到 10。
+- **未完成**：无（#509 已关闭）；常驻目标 **10–12** 已达成 10（不是 8；8 会破坏审批 / 沙箱语义）。
 - **教训**：工具数量是成本，不是功能勋章；先做门控，再做合并。
 
 ### Q10. "RAG 效果怎么证明？"（追问：28 条够吗？）
@@ -207,7 +207,7 @@
 
 ### Q19. "最大的技术债是什么？"
 
-- **承认**：最大的技术债是功能通胀 + 验收标准太低：把"代码合并 / 单测通过"当成"能力可用"；证据是 39 工具、4 套 tracing、8 项 harness 的缺口、GraphRAG 孤岛、Workflow 编辑器无消费者。
+- **承认**：最大的技术债是功能通胀 + 验收标准太低：把"代码合并 / 单测通过"当成"能力可用"；历史证据是 39/36 工具、4 套 tracing、8 项 harness 的缺口、GraphRAG 孤岛、Workflow 编辑器无消费者（工具面现已收口到 33/10）。
 - **根因**：单人项目用功能数量替代验收深度；没有统一的 METRICS / 契约门禁。
 - **止损**：9 个修复 PR + Eval Gate + 8 个索引集成测试 + 49 个 checkpoint 单测，是把"验收"往前提的一步；#509 / #510 / #511 是减法。
 - **未完成**：减法未完成；#513 还没建立统一 METRICS。
@@ -295,5 +295,5 @@
 | S11 | 14 merged / 11 项目 | GitHub Search API 查询（`_scratch/career-gh/opensource_merged.json`） |
 | S12 | pnpm #12284 / storybook #35055 的 review | GitHub Reviews API（`_scratch/career-gh/reviews_pnpm_pnpm_12284.json`、`reviews_storybookjs_storybook_35055.json`） |
 | S13 | MiqroForge 241 / 188（待确认） | `_scratch/audit/REDTEAM_FINDINGS.md` §2；本次核查 repo 404 / search 0 |
-| S14 | 39 工具 / schema 19,001 chars / 默认约 5,026 tok/步 | `docs/facts.json`；`backend/scripts/check_doc_facts.py --print-derived`；测量记录见 `_scratch/audit/STRATEGY.md` §4.2 / `REDTEAM_FINDINGS.md` B3 |
+| S14 | 33 工具 / 默认 10 / 默认 schema 1,464 tokens（历史 39/36 与 5,026 tok/步为 PR #534 前口径） | `docs/facts.json`；`backend/scripts/check_doc_facts.py --print-derived`；测量记录见 `_scratch/audit/STRATEGY.md` §4.2 / `REDTEAM_FINDINGS.md` B3 |
 | S15 | 23 个 RBAC 权限点 / 缓存键不含 user_id | `backend/app/models/rbac.py:24-92`；`backend/app/rag/cache.py:330-338` |

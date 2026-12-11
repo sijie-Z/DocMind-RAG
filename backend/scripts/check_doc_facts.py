@@ -1034,6 +1034,51 @@ DOC_ANCHORS: tuple[DocAnchor, ...] = (
         r"合计 (\d+) 个测试文件",
         "测试文件总数",
     ),
+    # ── 历史/职业文档中的当前口径（批次六十九评审：防止旧数字回潮）──
+    DocAnchor(
+        "registered_tools",
+        "docs/career/INTERVIEW_CHEATSHEET.md",
+        r"当前注册 \*\*(\d+)\*\* 个工具",
+        "工具数（面试手册 Q9）",
+    ),
+    DocAnchor(
+        "default_tools",
+        "docs/career/INTERVIEW_CHEATSHEET.md",
+        r"默认注入 (\d+) 个",
+        "默认注入工具数（面试手册 Q9）",
+    ),
+    DocAnchor(
+        "backend_test_files",
+        "docs/career/INTERVIEW_CHEATSHEET.md",
+        r"后端 (\d+) 个测试文件",
+        "后端测试文件数（面试手册）",
+    ),
+    DocAnchor(
+        "frontend_test_files",
+        "docs/career/INTERVIEW_CHEATSHEET.md",
+        r"前端 (\d+) 个测试文件",
+        "前端测试文件数（面试手册）",
+    ),
+    DocAnchor(
+        "registered_tools",
+        "docs/career/RESUME_CURRENT.md",
+        r"(\d+) 个注册工具",
+        "工具数（简历事实表 S14）",
+    ),
+    DocAnchor(
+        "backend_test_files",
+        "docs/career/RESUME_CURRENT.md",
+        r"后端 (\d+) 个测试文件",
+        "后端测试文件数（简历事实表）",
+    ),
+    DocAnchor(
+        "frontend_test_files",
+        "docs/career/RESUME_CURRENT.md",
+        r"前端 (\d+) 个测试文件",
+        "前端测试文件数（简历事实表）",
+    ),
+    DocAnchor("endpoint_modules", "AGENTS.md", r"路由（(\d+) 个路由模块", "端点模块数（架构地图）"),
+    DocAnchor("endpoint_files", "AGENTS.md", r"(\d+) 个端点文件", "端点文件数（架构地图）"),
 )
 
 

@@ -604,12 +604,12 @@ The workflow page (`/workflow`) is a visual DAG editor (Vue Flow). Common node t
 | Category | Nodes |
 |----------|-------|
 | LLM | OpenAI GPT, DeepSeek, Qwen |
-| Tool | knowledge retrieval (`tool_search`), TTS (`tool_tts`) |
+| Tool | knowledge retrieval (`tool_search`) |
 | I/O | input, output |
-| Logic | condition, smart router |
+| Logic | condition |
 | Data | memory, code execution, API call, transform |
 
-> The backend executor supports exactly these types (`backend/app/services/workflow_engine.py`). When node definitions fail to load, the frontend shows a generic `llm` fallback node, but the backend has no `llm` executor — running it raises `Unknown node type: llm`. Use the three named LLM nodes.
+> Since batch 69 the palette hides three unusable nodes: generic `llm` (no backend executor), smart router `router` (the engine reads `routes` but the editor cannot edit them), and TTS `tool_tts` (the executor always returns `not_supported`). Condition nodes route on input-text keywords (translate / summarize / code / analyze / default) and new nodes default to `condition=auto`; the dead expression field is no longer shown. Existing legacy nodes can still be opened, with an explanation instead of dead controls.
 
 API prefix `/api/v1/workflows`: workflow CRUD, execution, debugging, node definitions. Workflows are org-scoped; ownership is enforced server-side.
 

@@ -203,9 +203,9 @@ def test_product_definition_image_capability_matches_code():
         "docs/product-definition.md",
         [
             "OCR",
-            "580 个测试文件",
+            "587 个测试文件",
             "324 个测试文件",
-            "合计 904 个测试文件",
+            "合计 911 个测试文件",
             "ENABLE_DEMO_ACCOUNT",
             "ENABLE_ENSURE_DEMO_ENDPOINT",
         ],
@@ -318,7 +318,7 @@ def test_index_page_stats_are_current():
     )
     _assert_present(
         "docs/index.html",
-        ["v1.25", "904", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">42<'],
+        ["v1.25", "911", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">42<'],
     )
 
 
@@ -701,6 +701,26 @@ def _bare_semantic_chunking_lines(text: str) -> list[int]:
         ):
             violations.append(lineno)
     return violations
+
+
+def test_user_guides_do_not_advertise_dead_workflow_nodes():
+    """批次六十九评审：USER_GUIDE 中英不得再把 TTS/router/通用 LLM 当可用节点。"""
+    _assert_absent(
+        "docs/USER_GUIDE.md",
+        [
+            "知识库检索（`tool_search`）、语音合成（`tool_tts`）",
+            "条件分支（`condition`）、智能路由（`router`）",
+        ],
+    )
+    _assert_absent(
+        "docs/USER_GUIDE_EN.md",
+        [
+            "knowledge retrieval (`tool_search`), TTS (`tool_tts`)",
+            "condition, smart router",
+        ],
+    )
+    _assert_present("docs/USER_GUIDE.md", ["隐藏三类不可用节点", "condition=auto"])
+    _assert_present("docs/USER_GUIDE_EN.md", ["hides three unusable nodes", "condition=auto"])
 
 
 def test_semantic_chunking_claims_are_qualified():
