@@ -103,9 +103,11 @@ def sanitize_label(value: Any, *, limit: int = 200) -> str:
 def neutralize_delimiters(text: str) -> str:
     """中性化内容里伪造的 ``<untrusted>`` / webhook 标记，防止数据越界成指令边界。
 
-    覆盖全角尖括号与零宽字符拆分的伪造标签（评审 F6）；只替换标签尖括号，
-    不删除正文，同时保证真实分隔符不可被内容伪造。
+    先做 NFKC 规范化（评审 R2：全角拉丁 ``</ｕｎｔｒｕｓｔｅｄ>`` 与全角尖括号
+    必须在同一规范形下判定），再覆盖零宽字符拆分的伪造标签；只替换标签
+    尖括号，不删除正文，同时保证真实分隔符不可被内容伪造。
     """
+    text = unicodedata.normalize("NFKC", str(text or ""))
 
     def _replace(match: re.Match[str]) -> str:
         return (
