@@ -619,3 +619,39 @@ async def test_deleted_document_drops_out_of_public_search(factory, monkeypatch)
         assert resp.status_code == 200
         assert resp.json()["data"]["results"] == []
         assert pipeline.calls == [], "空白名单绝不能回退到 KB 全量检索"
+
+
+# ── 批次六十一：匿名检索的组织预算闸门 ───────────────────────────────────
+
+
+async def test_public_search_blocked_by_org_quota_masks_usage(factory, fake_pipeline):
+    from app.models.organization_settings import OrganizationSettings
+    from app.models.token_usage import TokenUsageRecord
+
+    async with _Ctx(_user(), factory) as ac:
+        created = await _create_ok(ac)
+        async with factory() as db:
+            db.add_all(
+                [
+                    OrganizationSettings(organization_id=ORG, monthly_token_quota=1),
+                    TokenUsageRecord(
+                        user_id=USER,
+                        organization_id=ORG,
+                        model="m",
+                        source="rag_chat",
+                        input_tokens=5,
+                        output_tokens=0,
+                        created_at=datetime.now(UTC),
+                    ),
+                ]
+            )
+            await db.commit()
+
+        calls_before = len(fake_pipeline.calls)
+        resp = await ac.post(f"/api/v1/public/kb/{created['token']}/search", json={"query": "制度"})
+        assert resp.status_code == 429, resp.text
+        body = resp.json()
+        assert body["error_code"] == "ORG_TOKEN_QUOTA_EXCEEDED"
+        assert "used" not in body["detail"] and "quota" not in body["detail"]
+        assert body["detail"]["reset_at"]
+        assert len(fake_pipeline.calls) == calls_before, "配额拒绝必须先于检索/查询改写"

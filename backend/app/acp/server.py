@@ -1344,6 +1344,8 @@ class AcpServer:
                 await self._ensure_quota()
             except RPCError as exc:
                 logger.warning("ACP background resume blocked by quota: %s", exc.message)
+                # 与其它 resume 路径一致：被拒的已认领任务必须诚实终态化。
+                await self._fail_task_on_quota(task_id)
                 state.enqueue_update(
                     {
                         "sessionUpdate": "agent_message_chunk",

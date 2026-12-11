@@ -2,6 +2,9 @@
 
 Dev-only：独立于主应用（未挂载进 ``app.main``）、不随生产部署发布；用途为
 Agent 离线评估与轨迹调试（issue #242 定性；与 #255 对 trace 链的定性一致）。
+**预算策略（批次六十一）**：本入口没有组织上下文，按「开发期内部工具」显式
+不参与组织月度预算；每次调用计入 ``org_budget_ungated_surface_total{surface=
+"dev_agent_api"}``，绝不静默。
 
 Endpoints:
     POST /chat     — Run agent, return answer + metrics
@@ -58,6 +61,19 @@ from app.core.step_runner import StepRunner
 from app.core.trace_logger import AgentTracer, TraceExporter
 
 LLM_MODEL = os.environ.get("AGENT_API_MODEL", "deepseek-v4-flash")
+
+
+def _note_ungated_surface() -> None:
+    """预算策略留痕：dev-only 入口每次调用计数（见模块 docstring）。
+
+    该入口不挂载进 ``app.main``、无组织上下文；显式不参与组织预算，但绝不
+    静默——Prometheus 计数供观测。
+    """
+    from app.core.prometheus import BUDGET_UNGATED_SURFACE_TOTAL
+
+    BUDGET_UNGATED_SURFACE_TOTAL.labels(surface="dev_agent_api").inc()
+
+
 AGENT_TIMEOUT = 90.0
 
 # Trace persistence
@@ -507,6 +523,7 @@ async def eval_benchmark(
 @app.post("/chat")
 async def chat(req: AgentRequest, _: None = Depends(verify_agent_api_key)):
     """Run agent, return answer + metrics (no full trace)."""
+    _note_ungated_surface()
     result = await run_agent(
         query=req.query,
         mode=req.mode,
@@ -532,6 +549,7 @@ async def chat(req: AgentRequest, _: None = Depends(verify_agent_api_key)):
 @app.post("/trace", response_model=TraceResponse)
 async def trace(req: AgentRequest, _: None = Depends(verify_agent_api_key)):
     """Run agent, return full execution trace."""
+    _note_ungated_surface()
     result = await run_agent(
         query=req.query,
         mode=req.mode,
@@ -554,6 +572,7 @@ async def trace(req: AgentRequest, _: None = Depends(verify_agent_api_key)):
 @app.post("/plan")
 async def plan(req: AgentRequest, _: None = Depends(verify_agent_api_key)):
     """Run planner only, return decomposition."""
+    _note_ungated_surface()
     result = await run_agent(
         query=req.query,
         mode=req.mode,

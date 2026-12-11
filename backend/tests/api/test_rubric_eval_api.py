@@ -710,4 +710,5 @@ async def test_judge_records_rubric_usage(factory, monkeypatch):
     assert run.status_code == 200, run.text
     assert captured and captured[0]["source"] == "rubric_eval"
     assert captured[0]["feature"] == "rubric_eval"
+    assert captured[0]["organization_id"] == ORG, "记账组织必须与预算闸门一致（非 NULL）"
     assert (captured[0]["input_tokens"], captured[0]["output_tokens"]) == (9, 4)

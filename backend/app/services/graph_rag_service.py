@@ -811,6 +811,19 @@ JSON 数组："""
         organization_id = _require_org(organization_id, "rebuild_document_graph")
         normalized_chunks = self._normalize_chunks(chunks)
         if extraction is None:
+            # 批次六十一：LLM 抽取是真实成本面——预算超限时降级为规则抽取
+            # （llm_client=None），图谱可能更稀疏但绝不偷偷烧模型。
+            from app.exceptions import QuotaExceededError
+            from app.services.organization_settings_service import enforce_organization_quota
+
+            try:
+                await enforce_organization_quota(
+                    session_factory or AsyncSessionLocal,
+                    organization_id,
+                    user_id=None,
+                )
+            except QuotaExceededError:
+                llm_client = None
             started = time.perf_counter()
             extraction = await self.extract_graph_from_chunks(
                 normalized_chunks, llm_client=llm_client, model=model, timeout=timeout

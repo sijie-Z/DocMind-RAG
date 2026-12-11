@@ -500,6 +500,21 @@ class DocumentProcessor:
                 await self._mark_job_failed(job_id, "文档不存在，任务无法继续（终局）")
                 return True
 
+            # 批次六十一：解析阶段包含 LLM 背景摘要与嵌入生成——预算闸门必须先于
+            # 任何 LLM/嵌入调用；拒绝时文档/任务诚实 FAILED，不再偷偷烧模型。
+            from app.exceptions import QuotaExceededError
+            from app.services.organization_settings_service import enforce_organization_quota
+
+            try:
+                await enforce_organization_quota(
+                    AsyncSessionLocal,
+                    doc.organization_id,
+                    user_id=getattr(doc, "uploaded_by", None),
+                )
+            except QuotaExceededError as exc:
+                await self._mark_failed(document_id, exc.message, job_id)
+                return True
+
             # auto 走原有两参调用，兼容既有 parser 替身/自定义实现；
             # 非 auto 才传第三参（档位差异仅在 PDF 解析内部生效）。
             _enter_stage(IndexStage.PARSE)

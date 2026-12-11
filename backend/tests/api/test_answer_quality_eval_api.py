@@ -1075,4 +1075,5 @@ async def test_judge_records_evaluator_usage(factory, monkeypatch):
     assert r.status_code == 200, r.text
     assert captured and captured[0]["source"] == "answer_quality_eval"
     assert captured[0]["feature"] == "answer_quality_eval"
+    assert captured[0]["organization_id"] == ORG, "记账组织必须与预算闸门一致（非 NULL）"
     assert (captured[0]["input_tokens"], captured[0]["output_tokens"]) == (12, 3)

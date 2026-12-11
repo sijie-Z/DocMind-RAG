@@ -26,7 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   LLM 摘要与答案质量/rubric 评委 usage 入 `token_usage_records`。组织设置
   新增成本配额、阈值、告警开关、接收人与成本控制台（阈值状态 + 告警历史）；
   匿名公开知识库 429 只回重置时间，跨组织告警历史按 404 处理；429 文案四语
-  （no-purple）。
+  （no-purple）。检索期 LLM 查询改写（知识库搜索/检索评测、公开 KB 检索、
+  MCP `search_knowledge_base`）、文档解析摘要与 GraphRAG LLM 抽取同样纳入
+  闸门（预算拒绝时文档诚实失败、图谱降级为规则抽取）；dev-only
+  `app.agent_api` 显式不计组织预算并计入 `org_budget_ungated_surface_total`。
 - **技能创作 / 个人草稿 / 导入导出 / 脚本沙箱（竞品批次六十）**：迁移 075
   （`user_skill_drafts` 作者私有草稿表；`org_skill_version` 可选脚本三列
   `script_entry` / `script_source` / `script_sha256`；组织设置

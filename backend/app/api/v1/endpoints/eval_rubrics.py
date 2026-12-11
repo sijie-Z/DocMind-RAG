@@ -510,6 +510,7 @@ async def create_rubric_run(
                 current_user,
                 source="rubric_eval",
                 feature="rubric_eval",
+                organization_id=org_id,
             )
         await audit_service.log_activity(
             user_id=current_user.id,

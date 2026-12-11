@@ -398,6 +398,11 @@ def _build_metrics() -> dict[str, Any]:
         "org_budget_no_org_context_total",
         "Budget evaluations skipped because the caller has no organization context",
     )
+    m["BUDGET_UNGATED_SURFACE_TOTAL"] = Counter(
+        "org_budget_ungated_surface_total",
+        "LLM surfaces intentionally outside organization budget policy",
+        ["surface"],
+    )
     return m
 
 
@@ -473,6 +478,7 @@ BUDGET_ALERT_DISPATCH_FAILURES = _LazyMetric("BUDGET_ALERT_DISPATCH_FAILURES")
 BUDGET_ALERT_NOTIFY_FAILURES = _LazyMetric("BUDGET_ALERT_NOTIFY_FAILURES")
 BUDGET_ALERT_COMMIT_FAILURES = _LazyMetric("BUDGET_ALERT_COMMIT_FAILURES")
 BUDGET_NO_ORG_CONTEXT_TOTAL = _LazyMetric("BUDGET_NO_ORG_CONTEXT_TOTAL")
+BUDGET_UNGATED_SURFACE_TOTAL = _LazyMetric("BUDGET_UNGATED_SURFACE_TOTAL")
 
 
 # issue #301：启用但构建失败时的自曝输出（注释行 + 一个 gauge 样本）。

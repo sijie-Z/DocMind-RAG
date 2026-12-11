@@ -136,6 +136,7 @@ async def create_answer_quality_run(
                 current_user,
                 source="answer_quality_eval",
                 feature="answer_quality_eval",
+                organization_id=org_id,
             )
         await audit_service.log_activity(
             user_id=current_user.id,

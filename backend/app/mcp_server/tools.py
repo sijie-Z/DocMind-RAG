@@ -378,6 +378,26 @@ def register_readonly_tools(server: MCPServer) -> None:
             value for value in (document_ids or []) if isinstance(value, str) and value.strip()
         ] or None
 
+        # 批次六十一：检索期可能触发 LLM 查询改写；MCP 机器入口同样受组织预算
+        # 约束（MCP key 不携带超管语义，不启用旁路）。
+        try:
+            async with identity.session_factory() as quota_db:
+                await organization_settings_service.ensure_monthly_quota(
+                    quota_db,
+                    identity.organization_id,
+                    user=None,
+                    request=None,
+                )
+        except QuotaExceededError:
+            await _audit_tool_call(
+                identity,
+                tool="search_knowledge_base",
+                started_at=started_at,
+                result_count=0,
+                outcome="quota",
+            )
+            raise ToolError("Organization monthly quota exceeded") from None
+
         try:
             results, _ = await knowledge_service.search_knowledge_with_meta(
                 query=effective_query,

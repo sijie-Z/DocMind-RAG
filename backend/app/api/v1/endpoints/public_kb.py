@@ -542,6 +542,15 @@ async def search_public_kb(
             _check_invalid_rate_limit(request)
             raise
         _check_link_rate_limit(token)
+        # 批次六十一：检索期可能触发 LLM 查询改写——匿名入口同样受组织预算
+        # 约束；拒绝时只回重置时间（不回显组织用量/配额）。
+        try:
+            await organization_settings_service.ensure_monthly_quota(
+                db, publication.organization_id, user=None
+            )
+        except QuotaExceededError as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            raise type(exc)(detail={"reset_at": detail.get("reset_at")}) from None
         results = await service.public_search(
             db,
             publication=publication,
