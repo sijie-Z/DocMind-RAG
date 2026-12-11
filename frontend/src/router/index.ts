@@ -214,6 +214,18 @@ export const routes: RouteRecordRaw[] = [
         }
       },
       {
+        // 批次六十三：Prompt Playground（实验列表 / 对比 / 评分 / 提升）。
+        // 同一视图承载列表与详情，实验 id 为可选参数。
+        path: 'prompt-playground/:id?',
+        name: 'PromptPlayground',
+        component: () => import('@/views/promptPlayground/index.vue'),
+        meta: {
+          title: 'menu.promptPlayground',
+          icon: 'chip',
+          activeMenu: 'PromptPlayground'
+        }
+      },
+      {
         path: 'search',
         name: 'Search',
         component: () => import('@/views/search.vue'),

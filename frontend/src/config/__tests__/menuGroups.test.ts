@@ -59,7 +59,7 @@ const expectedDomains = [
   },
   {
     key: 'menu.groupPrompts',
-    routes: ['Prompts'],
+    routes: ['Prompts', 'PromptPlayground'],
     adminOnly: false,
   },
   {

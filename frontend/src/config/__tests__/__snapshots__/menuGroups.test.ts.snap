@@ -70,6 +70,11 @@ exports[`sidebar menu domains > menu tree snapshot 1`] = `
         "icon": "terminal",
         "routeName": "Prompts",
       },
+      {
+        "i18nKey": "menu.promptPlayground",
+        "icon": "chip",
+        "routeName": "PromptPlayground",
+      },
     ],
   },
   {
