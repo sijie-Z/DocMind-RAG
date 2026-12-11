@@ -4,7 +4,7 @@
 >
 > This guide only *references* the sources of truth:
 > - ports, credentials, and service orchestration: `backend/docker-compose.yml` and `backend/.env.docker.example`;
-> - headline numbers (33 built-in tools / 10 tools injected by default / 41 endpoint modules / 53 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
+> - headline numbers (33 built-in tools / 10 tools injected by default / 42 endpoint modules / 54 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
 > - architecture and design rationale: `README.md`, `AGENT_ARCHITECTURE.md`, `docs/decisions/`.
 >
 > 中文版：[USER_GUIDE.md](USER_GUIDE.md)
@@ -695,7 +695,7 @@ Successful login returns an envelope:
 
 ### 5.2 Endpoint modules
 
-There are **41 endpoint modules** (`docs/facts.json` → `endpoint_modules`, derived from the `ROUTER_SPECS` table in `backend/app/api/v1/router.py`):
+There are **42 endpoint modules** (`docs/facts.json` → `endpoint_modules`, derived from the `ROUTER_SPECS` table in `backend/app/api/v1/router.py`):
 
 | Module | Prefix | Purpose |
 |--------|--------|---------|
@@ -722,6 +722,7 @@ There are **41 endpoint modules** (`docs/facts.json` → `endpoint_modules`, der
 | monitoring | `/api/v1/monitoring` | metrics, health, alerts, RAG quality |
 | notifications | `/api/v1/notifications` | notifications and WebSocket |
 | prompts | `/api/v1/prompts` | templates and versions; three scopes |
+| prompt_playground | `/api/v1/prompt-playground` | prompt experiments: dataset snapshot / 2–5 variants / background runs / scoring & compare / CSV / promote new version |
 | token_usage | `/api/v1/token-usage` | token usage and reports |
 | manuals | `/api/v1/manuals` | operations manuals |
 | workflow | `/api/v1/workflows` | workflow CRUD, execution, debugging |
