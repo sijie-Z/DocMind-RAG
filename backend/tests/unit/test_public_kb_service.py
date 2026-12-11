@@ -353,6 +353,7 @@ async def test_public_search_filters_whitelist_and_hides_internal_fields(db_fact
                 document_ids=document_ids,
                 viewer_user_id=viewer_user_id,
                 search_mode=kwargs.get("search_mode"),
+                enable_llm_rewrite=kwargs.get("enable_llm_rewrite"),
             )
             return (
                 [
@@ -397,6 +398,9 @@ async def test_public_search_filters_whitelist_and_hides_internal_fields(db_fact
         assert calls["document_ids"] == ["doc-a"]
         assert calls["viewer_user_id"] is None
         assert calls["search_mode"] == "hybrid"
+        assert calls["enable_llm_rewrite"] is False, (
+            "F5：匿名公开检索必须显式关闭 LLM 查询改写（无用户可归因）"
+        )
 
         # 2 条 doc-a 命中：第 1 条按 score，第 4 条按 _source.doc_id 识别。
         assert [row["rank"] for row in results] == [1, 2]

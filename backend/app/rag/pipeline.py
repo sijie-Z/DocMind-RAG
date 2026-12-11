@@ -218,6 +218,8 @@ class RAGPipeline:
             if attribution_user_id is not None
             else nullcontext()
         )
+        # F5 兼容：默认 True 的既有调用保持原签名（不向测试替身/子类传新关键字）。
+        impl_kwargs: dict[str, bool] = {} if enable_llm_rewrite else {"enable_llm_rewrite": False}
         with usage_ctx:
             try:
                 results, debug_info = await self._search_knowledge_base_impl(
@@ -231,7 +233,7 @@ class RAGPipeline:
                     search_mode=search_mode,
                     viewer_user_id=viewer_user_id,
                     degradation_sink=degradation_sink,
-                    enable_llm_rewrite=enable_llm_rewrite,
+                    **impl_kwargs,
                 )
             except Exception:
                 # 失败检索同样计入分母（0 条）：与 retrieval_total 的入口计数同人群。
@@ -646,6 +648,10 @@ class RAGPipeline:
             # 只保留子查询索引和异常，不留存/回显查询原文（可能含个人信息/凭据）。
             failed_sub_queries: list[tuple[int, BaseException]] = []
             degraded_reasons: list[str] = []
+            # F5 兼容：仅在显式关闭时向 retriever 传新关键字。
+            retrieve_kwargs: dict[str, bool] = (
+                {} if enable_llm_rewrite else {"enable_llm_rewrite": False}
+            )
             for sq_index, sq in enumerate(sub_queries):
                 sq_result = []
                 sq_error: BaseException | None = None
@@ -666,7 +672,7 @@ class RAGPipeline:
                             # 再由下方 diversity 截断（条号直查 4/文档、普通 2/文档）。
                             doc_cap=None,
                             blocked_document_ids=blocked_ids,
-                            enable_llm_rewrite=enable_llm_rewrite,
+                            **retrieve_kwargs,
                         )
                         if sq_degraded:
                             degraded_reasons.extend(sq_degraded)

@@ -1335,11 +1335,14 @@ class HybridRetriever:
         debug_info = (
             {"strategy": strategy, "query": query, "search_mode": search_mode} if debug else None
         )
+        # F5 兼容：只有显式关闭 LLM 改写时才传新关键字；默认 True 的既有路径
+        # 保持原 3 参调用签名，不破坏测试替身/子类（issue187/192/193/208/225 等）。
+        keyword_kwargs: dict[str, bool] = (
+            {} if enable_llm_rewrite else {"enable_llm_rewrite": False}
+        )
 
         if strategy == "keyword_only":
-            kw_hits = await self._keyword_hits(
-                query, filters, candidate_size, enable_llm_rewrite=enable_llm_rewrite
-            )
+            kw_hits = await self._keyword_hits(query, filters, candidate_size, **keyword_kwargs)
             # #208 Phase 2 决策 d：keyword-only 序的命中来自 keyword 臂本体，补上与
             # hybrid 序（`_rrf_fuse` 写 `has_keyword`）一致的臂标记——终滤走同一
             # 质量档（has_kw → ov>=0.10），不再按「无臂命中」的最严 0.15 档论处
@@ -1395,14 +1398,10 @@ class HybridRetriever:
         graph_result: GraphArmResult | None = None
         graph_enabled = bool(getattr(settings, "GRAPH_RAG_ENABLED", False))
         if strategy == "hybrid_hyde":
-            kw_coro = self._keyword_hits(
-                query, filters, candidate_size, enable_llm_rewrite=enable_llm_rewrite
-            )
+            kw_coro = self._keyword_hits(query, filters, candidate_size, **keyword_kwargs)
             vec_coro = self._vector_hits(query, filters, candidate_size)
         else:
-            kw_coro = self._keyword_hits(
-                query, filters, candidate_size, enable_llm_rewrite=enable_llm_rewrite
-            )
+            kw_coro = self._keyword_hits(query, filters, candidate_size, **keyword_kwargs)
             vec_coro = self._vector_hits(query, filters, candidate_size, enable_hyde=False)
         if graph_enabled:
             if self.graph_retriever is None:

@@ -340,6 +340,90 @@ class TestPdfOcrRenderBudget:
 
 class TestParseUploadErrorMapping:
     @pytest.mark.asyncio
+    async def test_pdf_ocr_render_budget_maps_to_413_end_to_end(self, monkeypatch):
+        """F2 端到端：_ocr_pdf_page 的资源错误必须穿透到 parse-upload 的 413。
+
+        变异：删除 `_ocr_pdf_page` 的 ``except DocumentResourceLimitError: raise``
+        → 错误被降级成“本页无文字”，parse-upload 返回 500 → 本用例红。
+        """
+        from PIL import Image
+
+        import app.api.v1.endpoints.chat as chat_api
+
+        async def _org(_user, _db):
+            return 1
+
+        async def _quota(*_args, **_kwargs):
+            return None
+
+        class _PdfPage:
+            width = 1000
+            height = 1000
+
+            @staticmethod
+            def extract_text():
+                return ""  # <50 字 → auto 档触发 OCR
+
+            @staticmethod
+            def extract_tables(**_kwargs):
+                return []
+
+        class _PdfPlumberDoc:
+            pages = [_PdfPage()]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _Bitmap:
+            def to_pil(self):
+                return Image.new("RGB", (8, 8))
+
+        class _PdfiumPage:
+            def get_size(self):
+                return (14400.0, 14400.0)
+
+            def render(self, scale):
+                return _Bitmap()
+
+        class _PdfiumDoc:
+            def __init__(self, _path):
+                pass
+
+            def __getitem__(self, _index):
+                return _PdfiumPage()
+
+            def close(self):
+                pass
+
+        fake_module = types.ModuleType("pypdfium2")
+        fake_module.PdfDocument = _PdfiumDoc
+        monkeypatch.setitem(sys.modules, "pypdfium2", fake_module)
+        monkeypatch.setattr(document_parser.pdfplumber, "open", lambda _path: _PdfPlumberDoc())
+        monkeypatch.setattr(document_parser, "_get_ocr_engine", lambda: lambda _img: ([], None))
+        # 把最低可用 scale 抬高，使 14400pt 页面必然触发像素预算拒绝。
+        monkeypatch.setattr(DocumentParser, "_PDF_OCR_MIN_RENDER_SCALE", 1.0)
+
+        monkeypatch.setattr(chat_api, "require_organization", _org)
+        monkeypatch.setattr(chat_api.organization_settings_service, "ensure_monthly_quota", _quota)
+
+        upload = SimpleNamespace(
+            filename="big.pdf",
+            file=io.BytesIO(b"%PDF-1.4 fake"),
+            read=AsyncMock(return_value=b"%PDF-1.4 fake"),
+            seek=AsyncMock(),
+        )
+        user = SimpleNamespace(id=7, organization_id=1, is_superuser=False)
+
+        with pytest.raises(PayloadTooLargeError) as exc:
+            await chat_api.chat_parse_upload(file=upload, current_user=user, db=SimpleNamespace())
+        assert exc.value.status_code == 413
+        assert exc.value.error_code == "DOCUMENT_RESOURCE_LIMIT"
+        assert exc.value.detail["limit_type"] == "pdf_ocr_render_pixels"
+
+    @pytest.mark.asyncio
     async def test_resource_limit_maps_to_413(self, monkeypatch):
         import app.api.v1.endpoints.chat as chat_api
 
