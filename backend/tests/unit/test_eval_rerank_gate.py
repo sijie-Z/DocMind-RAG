@@ -10,18 +10,28 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from app.core.config import settings
 from app.rag.reranker import rerank
 from evals.deterministic_reranker import CI_RERANK_IMPL, DeterministicCrossEncoder
-from evals.golden import GoldenItem, GoldenSet
+from evals.golden import GoldenItem, GoldenSet, load_golden_set
 from evals.harness import ItemRun
 from evals.metrics import ItemOutcome
 from evals.report import build_report
-from evals.runner import CompareError, compare_report, rerank_gate_problems, stamp_baseline
+from evals.runner import (
+    DEFAULT_GOLDEN,
+    CompareError,
+    _cmd_run_async,
+    build_parser,
+    compare_report,
+    rerank_gate_problems,
+    stamp_baseline,
+)
 
 
 def _hits() -> list[dict]:
@@ -218,3 +228,26 @@ def test_rerank_mode_is_part_of_gate_protocol():
     }
     with pytest.raises(CompareError, match="rerank_mode"):
         compare_report(fake_report, baseline)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retriever", ["lexical", "graph"])
+async def test_rerank_fake_covers_non_es_retriever_branches(retriever, tmp_path):
+    """评审修复：graph/lexical 分支也必须执行 rerank 且带 rerank_impl（不得 UnboundLocalError）。"""
+    out_dir = tmp_path / "out"
+    argv = ["run", "--retriever", retriever, "--rerank", "fake", "--out", str(out_dir)]
+    if retriever == "graph":
+        argv.extend(["--graph-db", str(tmp_path / "graph.db")])
+    args = build_parser().parse_args(argv)
+    golden = load_golden_set(Path(DEFAULT_GOLDEN))
+
+    rc = await _cmd_run_async(args, golden)
+
+    assert rc == 0
+    report = json.loads((out_dir / "latest.json").read_text(encoding="utf-8"))
+    meta = report["meta"]
+    assert meta["rerank_mode"] == "fake"
+    assert meta["rerank_impl"] == CI_RERANK_IMPL
+    assert meta["rerank_provider"] == "local"
+    assert meta["rerank_status_counts"].get("ok", 0) > 0
+    assert meta["rerank_degraded"] is False

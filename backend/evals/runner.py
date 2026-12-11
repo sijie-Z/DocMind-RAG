@@ -758,6 +758,32 @@ def rerank_gate_problems(runs) -> list[str]:
     return problems
 
 
+def wrap_retrieve_with_rerank(base_retrieve):
+    """给任意检索分支（hybrid/dense/graph/lexical）套上真实 rerank 路径。
+
+    批次六十九评审修复：此前 wrapper 只在 ES 分支定义，graph/lexical 分支
+    既没有 ``rerank_impl`` 也不执行门禁断言。该 helper 与分支无关，统一注入
+    确定性 local 适配器；provider/status 逐条写入 ``RetrievalObservation``。
+    """
+    from app.rag.reranker import rerank as _rerank_hits
+
+    adapter = DeterministicCrossEncoder()
+
+    async def rerank_retrieve(query: str, k: int) -> RetrievalObservation:
+        obs = await base_retrieve(query, k)
+        ordered, info = await _rerank_hits(query, list(obs.results or []), local_model=adapter)
+        return RetrievalObservation(
+            results=list(ordered or []),
+            strategy=obs.strategy,
+            degraded=list(obs.degraded),
+            rerank_provider=info.get("provider"),
+            rerank_status=info.get("status"),
+            rerank_degraded=info.get("status") == "degraded",
+        )
+
+    return rerank_retrieve
+
+
 async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
     import shutil
     import tempfile
@@ -766,6 +792,8 @@ async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
     from evals.harness import RetrievalObservation
 
     retriever_mode = getattr(args, "retriever", "hybrid")
+    rerank_mode = getattr(args, "rerank", "off")
+    rerank_impl: str | None = None
     items = _selected_items(golden, getattr(args, "types", None))
     if not items:
         print("[evals] --type 过滤后无可用用例", file=sys.stderr)
@@ -801,6 +829,9 @@ async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
             retrieve = lexical_retrieve_fn(golden)
             index_name = "offline-lexical"
             mode = "fake"
+        if rerank_mode == "fake":
+            retrieve = wrap_retrieve_with_rerank(retrieve)
+            rerank_impl = CI_RERANK_IMPL
         print(
             f"[evals] 跑分中：{len(items)} 条 × top_k={top_k} "
             f"（检索器={retriever_mode}，无 LLM 辅助，嵌入={mode}）"
@@ -866,27 +897,10 @@ async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
             # 批次六十九：rerank-enabled gate。在检索之后调用**真实** rerank 路径，
             # 用确定性 local 适配器替代 torch 模型（passage 构建/predict/排序/分数
             # 全部照常执行）。provider/status 逐条记录到报告，降级即红。
-            base_retrieve = retrieve
-            rerank_impl = None
-            if args.rerank == "fake":
-                from app.rag.reranker import rerank as _rerank_hits
-
-                adapter = DeterministicCrossEncoder()
+            # 所有检索分支（hybrid/dense/graph/lexical）共用同一 wrapper。
+            if rerank_mode == "fake":
+                retrieve = wrap_retrieve_with_rerank(retrieve)
                 rerank_impl = CI_RERANK_IMPL
-
-                async def retrieve(query: str, k: int) -> RetrievalObservation:
-                    obs = await base_retrieve(query, k)
-                    ordered, info = await _rerank_hits(
-                        query, list(obs.results or []), local_model=adapter
-                    )
-                    return RetrievalObservation(
-                        results=list(ordered or []),
-                        strategy=obs.strategy,
-                        degraded=list(obs.degraded),
-                        rerank_provider=info.get("provider"),
-                        rerank_status=info.get("status"),
-                        rerank_degraded=info.get("status") == "degraded",
-                    )
 
             print(
                 f"[evals] 跑分中：{len(items)} 条 × top_k={top_k} "
@@ -894,16 +908,18 @@ async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
                 f"org 文档数={doc_count}，检索器={retriever_mode}，无 LLM 辅助，嵌入={mode}）"
             )
             runs = await run_eval(items, retrieve, top_k)
-            if args.rerank == "fake":
-                problems = rerank_gate_problems(runs)
-                if problems:
-                    print(
-                        "[evals] rerank gate FAILED：" + "；".join(problems),
-                        file=sys.stderr,
-                    )
-                    return 1
         finally:
             await _close_clients(embed)
+
+    # 批次六十九评审修复：门禁断言对 hybrid/dense/graph/lexical 全部分支生效。
+    if rerank_mode == "fake":
+        problems = rerank_gate_problems(runs)
+        if problems:
+            print(
+                "[evals] rerank gate FAILED：" + "；".join(problems),
+                file=sys.stderr,
+            )
+            return 1
 
     # 分块数（协议记录：CI 基线的 seed 回读断言正是按这些数校验的）
     corpus_chunks = {
@@ -943,7 +959,7 @@ async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
         corpus_digest=_corpus_digest(golden),
         git_commit=_git_commit(),
         provenance_mode=settings.RAG_SOURCE_PROVENANCE_MODE,
-        rerank_mode=args.rerank,
+        rerank_mode=rerank_mode,
         rerank_impl=rerank_impl,
     )
     out_dir = Path(args.out)
