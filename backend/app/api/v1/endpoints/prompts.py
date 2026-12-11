@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import and_, desc, func, or_, select, update
+from sqlalchemy import and_, delete, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -348,6 +348,12 @@ async def update_prompt(
         elif not await is_org_admin(db, current_user, db_prompt.organization_id):
             raise AuthorizationError(detail="激活或停用组织模板需要管理员权限")
 
+    audited_fields = sorted(set(update_data) - {"is_active"})
+    if not audited_fields and not is_active_change:
+        # 幂等 PUT：只带未变化的 is_active（或空负载）不产生内容版本，也不写
+        # 审计——版本行只记录 name/content/description 的变更。
+        return db_prompt
+
     next_version = await _next_prompt_version(db, prompt_id, expected_version)
 
     # 版本行必须精确描述「新版本」：本次未提供的字段沿用锁定后的当前值。
@@ -380,8 +386,7 @@ async def update_prompt(
 
     # 纯激活/停用已有独立 activate/deactivate 审计，不重复记 update_prompt；
     # 内容/名称/描述/分类等元数据变更记 update_prompt（只含字段名，不含正文）。
-    audited_fields = sorted(set(update_data) - {"is_active"})
-    if audited_fields or not update_data:
+    if audited_fields:
         await _audit_prompt_event(
             current_user,
             "update_prompt",
@@ -389,7 +394,7 @@ async def update_prompt(
             (
                 f"更新提示词模板《{db_prompt.name}》（{db_prompt.scope}，"
                 f"v{expected_version}→v{next_version}，字段："
-                f"{'、'.join(audited_fields) or '无'}）"
+                f"{'、'.join(audited_fields)}）"
             ),
         )
 
@@ -521,10 +526,26 @@ async def delete_prompt(
     db_prompt = await _load_prompt_in_scope(db, current_user, prompt_id, org_id)
     await _ensure_prompt_writable(db, current_user, db_prompt)
 
+    # 读取事务到此结束，删除在行锁内重新读取并重验权限：初始读取后模板可能
+    # 被并发激活，草稿创建者不得借旧快照删除已激活模板（B4-02）。
+    await db.commit()
+    db_prompt = await _lock_prompt_for_write(db, prompt_id)
+    await _ensure_prompt_writable(db, current_user, db_prompt)
+
     deleted_name = db_prompt.name
     deleted_scope = db_prompt.scope
     deleted_version = db_prompt.version
-    await db.delete(db_prompt)
+    # 条件 DELETE 收紧「锁内读取 → 删除」窗口（SQLite 无行锁）：版本已被
+    # 并发改写（如管理员激活）则 409，绝不按旧快照删除。
+    result = await db.execute(
+        delete(PromptTemplate).where(
+            PromptTemplate.id == prompt_id,
+            PromptTemplate.version == deleted_version,
+        )
+    )
+    if result.rowcount != 1:
+        await db.rollback()
+        raise ConflictError(detail="模板已被并发修改，请刷新后重试")
     await db.commit()
 
     await _audit_prompt_event(
