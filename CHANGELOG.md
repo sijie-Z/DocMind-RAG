@@ -124,7 +124,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name/content/description，回滚后下一次编辑追加 max(历史版本)+1；创建/更新/
   删除/回滚新增审计（create_prompt / update_prompt / delete_prompt /
   restore_prompt，detail 仅元数据、不含提示词正文），纯激活/停用仍只记
-  activate/deactivate。
+  activate/deactivate；删除在行锁内重新读取并重验权限（读取后被管理员并发
+  激活的模板，草稿创建者删除返回 403 且模板保留），条件 DELETE 再以版本号
+  收紧窗口；只带未变化 `is_active`（或空负载）的 PUT 为幂等无操作，不制造
+  空版本行、不写审计。
 
 ## [1.25.0] - 2026-12-04
 
