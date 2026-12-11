@@ -2331,6 +2331,19 @@ async def promote_variant(
     if source is not None:
         template = source
         current_version = int(template.version or 1)
+        max_recorded = int(
+            (
+                await session.execute(
+                    select(func.max(PromptTemplateVersion.version)).where(
+                        PromptTemplateVersion.prompt_id == template.id
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        # 版本号必须追加在历史最大版本之后：回滚只移动指针，当前指针可能
+        # 小于已记录的最大版本；按「指针 + 1」会复用已存在的版本号。
+        new_version = max(current_version, max_recorded) + 1
         # 既有编辑路径在「内容只在主表、未写入历史」时可能留下未固化内容；
         # 提升前先把它固化为一个版本行，保证任何历史内容都可回滚。
         current_recorded = (
@@ -2342,12 +2355,11 @@ async def promote_variant(
                 )
             )
         ).first() is not None
-        new_version = current_version + 1
         if not current_recorded:
             session.add(
                 PromptTemplateVersion(
                     prompt_id=template.id,
-                    version=current_version + 1,
+                    version=new_version,
                     name=template.name,
                     content=template.content,
                     description=template.description,
@@ -2355,7 +2367,7 @@ async def promote_variant(
                     creator_id=user_id,
                 )
             )
-            new_version = current_version + 2
+            new_version += 1
         template.content = variant.prompt_text
         template.version = new_version
         template.updated_at = _now()

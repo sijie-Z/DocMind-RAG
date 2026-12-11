@@ -27,7 +27,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from app.core.api_key_policy import api_key_scope_declaration
 from app.core.database import AsyncSessionLocal
-from app.mcp_server.auth import MCPAuthMiddleware
+from app.mcp_server.auth import FixedWindowRateLimiter, MCPAuthMiddleware
 from app.mcp_server.resources import DocumentResourceServer
 from app.mcp_server.tools import register_readonly_tools
 
@@ -70,7 +70,12 @@ class ASGIResponse(Response):
 class MCPInboundServer:
     """一个入站 MCP Server 实例：MCP 协议栈 + 认证中间件 + 生命周期。"""
 
-    def __init__(self, *, session_factory: Callable[[], Any] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        session_factory: Callable[[], Any] | None = None,
+        rate_limiter: FixedWindowRateLimiter | None = None,
+    ) -> None:
         self._session_factory = session_factory or AsyncSessionLocal
         self._running = False
 
@@ -95,6 +100,7 @@ class MCPInboundServer:
         self.asgi_app = MCPAuthMiddleware(
             mcp_app,
             session_factory=self._session_factory,
+            rate_limiter=rate_limiter,
             is_running=lambda: self._running,
         )
 
@@ -121,10 +127,16 @@ _singleton: MCPInboundServer | None = None
 
 
 def create_inbound_mcp_server(
-    *, session_factory: Callable[[], Any] | None = None
+    *,
+    session_factory: Callable[[], Any] | None = None,
+    rate_limiter: FixedWindowRateLimiter | None = None,
 ) -> MCPInboundServer:
-    """构造独立的入站 MCP Server（测试用；生产用进程级单例）。"""
-    return MCPInboundServer(session_factory=session_factory)
+    """构造独立的入站 MCP Server（测试用；生产用进程级单例）。
+
+    ``rate_limiter`` 允许测试注入冻结时钟的限流器，消除固定窗口在两次请求
+    之间翻页造成的时序抖动。
+    """
+    return MCPInboundServer(session_factory=session_factory, rate_limiter=rate_limiter)
 
 
 def get_inbound_mcp_server() -> MCPInboundServer:
