@@ -40,6 +40,9 @@ export interface UserInfo {
 export interface LoginForm {
   username: string
   password: string
+  /** 批次六十八：已启用两步验证时必填（TOTP 或恢复码二选一）。 */
+  totp_code?: string
+  recovery_code?: string
 }
 
 export interface RegisterForm {

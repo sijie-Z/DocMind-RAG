@@ -82,6 +82,35 @@ export const routes: RouteRecordRaw[] = [
       requiresAuth: false
     }
   },
+  // 批次六十八：自助密码重置（匿名可达；重置链接只消费一次性 token）。
+  {
+    path: '/forgot-password',
+    name: 'ForgotPassword',
+    component: () => import('@/views/login/ForgotPassword.vue'),
+    meta: {
+      title: 'router.forgotPassword',
+      requiresAuth: false
+    }
+  },
+  {
+    path: '/reset-password',
+    name: 'ResetPassword',
+    component: () => import('@/views/login/ResetPassword.vue'),
+    meta: {
+      title: 'router.resetPassword',
+      requiresAuth: false
+    }
+  },
+  // 组织邀请接受页：需登录（守卫带 redirect 回本页）。
+  {
+    path: '/accept-invitation',
+    name: 'AcceptInvitation',
+    component: () => import('@/views/login/AcceptInvitation.vue'),
+    meta: {
+      title: 'router.acceptInvitation',
+      requiresAuth: true
+    }
+  },
   // 企业 SSO 回调：匿名可达（此时尚未登录），由页面用一次性 code 换 token。
   {
     path: '/auth/sso/callback',

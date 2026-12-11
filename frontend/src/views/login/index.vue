@@ -123,6 +123,50 @@
               </n-input>
             </n-form-item>
 
+            <!-- 批次六十八：MFA 第二步验证（密码正确后由后端挑战触发）。 -->
+            <n-form-item
+              v-if="!isRegister && mfaRequired"
+              path="mfaCode"
+              :label="useMfaRecovery ? t('login.recoveryCode') : t('login.mfaCode')"
+            >
+              <n-input
+                v-model:value="mfaCode"
+                :placeholder="useMfaRecovery ? t('login.recoveryCodePlaceholder') : t('login.mfaCodePlaceholder')"
+                clearable
+                data-testid="login-mfa-code"
+                class="login-input !rounded-xl"
+                @keyup.enter="handleSubmit"
+              >
+                <template #prefix>
+                  <n-icon class="text-slate-400"><KeyOutline /></n-icon>
+                </template>
+              </n-input>
+            </n-form-item>
+            <div
+              v-if="!isRegister && mfaRequired"
+              class="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400"
+            >
+              <span>{{ t('login.mfaRequiredHint') }}</span>
+              <button
+                type="button"
+                class="font-semibold text-slate-700 hover:underline dark:text-slate-200"
+                data-testid="login-mfa-toggle-recovery"
+                @click="toggleMfaRecovery"
+              >
+                {{ useMfaRecovery ? t('login.useTotp') : t('login.useRecoveryCode') }}
+              </button>
+            </div>
+
+            <div v-if="!isRegister" class="flex justify-end -mt-2">
+              <router-link
+                to="/forgot-password"
+                class="text-sm text-blue-600 hover:underline dark:text-blue-400"
+                data-testid="login-forgot-password"
+              >
+                {{ t('login.forgotPassword') }}
+              </router-link>
+            </div>
+
             <div class="pt-2">
               <n-button
                 type="primary"
@@ -251,7 +295,8 @@ import {
   PersonOutline as UserOutline,
   LockClosedOutline,
   MailOutline,
-  BusinessOutline
+  BusinessOutline,
+  KeyOutline
 } from '@vicons/ionicons5'
 import { NButton, NForm, NFormItem, NIcon, NInput, type FormRules } from 'naive-ui'
 
@@ -276,12 +321,31 @@ const formRef = ref()
 const loading = ref(false)
 const isRegister = ref(route.name === 'Register')
 const ssoOrgId = ref('')
+// 批次六十八：MFA 两步验证状态（密码通过后后端返回 MFA_REQUIRED）。
+const mfaRequired = ref(false)
+const mfaCode = ref('')
+const useMfaRecovery = ref(false)
 
 const form = reactive({
   username: '',
   password: '',
   email: ''
 })
+
+const toggleMfaRecovery = () => {
+  useMfaRecovery.value = !useMfaRecovery.value
+  mfaCode.value = ''
+}
+
+// 切换账号/密码后重新走完整认证：旧的 MFA 挑战不再适用。
+watch(
+  () => form.username,
+  () => {
+    mfaRequired.value = false
+    mfaCode.value = ''
+    useMfaRecovery.value = false
+  }
+)
 
 // 注册后后端未直接发放 token 的兜底：带着 username + registered=1 回登录页时，
 // 预填用户名并给出「注册成功」提示。/register → /login 复用同一组件实例，
@@ -396,19 +460,35 @@ const handleSubmit = async () => {
         message.error(res.message || t('login.registerFailed'))
       }
     } else {
+      if (mfaRequired.value && !mfaCode.value.trim()) {
+        message.warning(t('login.mfaCodeRequired'))
+        return
+      }
       const result = await userStore.login({
         username: form.username,
-        password: form.password
+        password: form.password,
+        ...(mfaRequired.value
+          ? useMfaRecovery.value
+            ? { recovery_code: mfaCode.value.trim() }
+            : { totp_code: mfaCode.value.trim() }
+          : {})
       })
       if (result.success) {
+        mfaRequired.value = false
+        mfaCode.value = ''
         message.success(t('login.loginSuccess'))
         await nextTick()
         // 认证后落点统一走共享函数：合法站内 redirect（如守卫传入的 ?redirect=/chat）
         // 优先，其余（含 //evil.com、/\evil.com、/%09 等恶意变体）一律回落 /dashboard
         router.replace(resolvePostAuthTarget(route.query.redirect))
+      } else if (result.mfaRequired) {
+        mfaRequired.value = true
+        message.info(t('login.mfaRequiredHint'))
       } else {
         // 失败后清空密码：错误密码不应该继续留在输入框里
         form.password = ''
+        mfaRequired.value = false
+        mfaCode.value = ''
         message.error(result.message || t('login.loginFailed'))
       }
     }
