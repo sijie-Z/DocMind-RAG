@@ -103,12 +103,14 @@ def test_batch61_migration_single_head_and_round_trip(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{db_path.as_posix()}")
     cfg = _cfg()
 
-    # ── 1. 迁移链：单头 + 076 直接接在 075 之后 ──
+    # ── 1. 迁移链：单头 + 076 在 head 的祖先链上、直接接在 075 之后 ──
+    # 不要求 076 是当前 head：后续批次新增迁移时本测试仍应通过。
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
     assert len(heads) == 1, f"迁移必须单头，实际 {heads}"
-    assert heads[0] == NEW_REV
     chain = [rev.revision for rev in script.iterate_revisions(heads[0], "base")]
+    assert NEW_REV in chain, f"076 必须在当前 head 的祖先链上，实际链 {chain}"
+    assert PREV_REV in chain, f"075 必须在当前 head 的祖先链上，实际链 {chain}"
     assert chain.index(PREV_REV) == chain.index(NEW_REV) + 1, (
         f"076 必须直接接在 {PREV_REV} 之后，实际链 {chain}"
     )

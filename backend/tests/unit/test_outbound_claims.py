@@ -238,6 +238,8 @@ def test_architecture_numbers_match_code():
             "39 个路由模块",
             "40 API 模块",
             "40 个路由模块",
+            "41 API 模块",
+            "41 个路由模块",
             "39 个内置工具",
             "FastAPI · 19 模块",
             "Celery",
@@ -249,8 +251,8 @@ def test_architecture_numbers_match_code():
             "33 个内置工具",
             "默认注入 10 个工具",
             "基础工具（11 个）",
-            "41 API 模块",
-            "41 个路由模块",
+            "42 API 模块",
+            "42 个路由模块",
         ],
     )
     # 静态注册数 = 非隐藏 @register_tool 数（issue #509：hidden=True 的合并旧名
@@ -288,17 +290,18 @@ def test_index_page_stats_are_current():
             'stat-num">24<',
             'stat-num">25<',
             'stat-num">26<',
-            'stat-num">29<',
+            'stat-num">28<',
             'stat-num">34<',
             'stat-num">35<',
             'stat-num">38<',
             'stat-num">39<',
             'stat-num">40<',
+            'stat-num">41<',
         ],
     )
     _assert_present(
         "docs/index.html",
-        ["v1.25", "3084", "冻结快照", 'stat-num">28<', 'stat-num">33<', 'stat-num">41<'],
+        ["v1.25", "3084", "冻结快照", 'stat-num">29<', 'stat-num">33<', 'stat-num">42<'],
     )
 
 
@@ -335,13 +338,13 @@ def test_readme_module_counts_match_code():
         "route_names": len(route_names),
     }
     assert counts == {
-        "endpoints": 41,
-        "routers": 41,
-        "services": 70,
-        "models": 39,
-        "views": 28,
-        "route_records": 53,
-        "route_names": 48,
+        "endpoints": 42,
+        "routers": 42,
+        "services": 71,
+        "models": 40,
+        "views": 29,
+        "route_records": 54,
+        "route_names": 49,
     }, f"代码侧计数已漂移: {counts}；请同步 README 与本测试"
 
     def _api_table_data_rows(rel: str, start: str) -> int:
@@ -470,11 +473,6 @@ def test_readme_module_counts_match_code():
             "39 个端点模块",
             "注册 39 个模块",
             "39 个文件",
-        ],
-    )
-    _assert_present(
-        "README.md",
-        [
             "41 个端点模块",
             "注册 41 个模块",
             "41 个文件",
@@ -482,6 +480,18 @@ def test_readme_module_counts_match_code():
             "39 个模型文件",
             "28 个页面模块，53 条路由记录 / 48 条具名路由",
             "53 条路由记录（48 条具名路由",
+        ],
+    )
+    _assert_present(
+        "README.md",
+        [
+            "42 个端点模块",
+            "注册 42 个模块",
+            "42 个文件",
+            "71 个服务",
+            "40 个模型文件",
+            "29 个页面模块，54 条路由记录 / 49 条具名路由",
+            "54 条路由记录（49 条具名路由",
         ],
     )
     _assert_absent(
@@ -592,11 +602,6 @@ def test_readme_module_counts_match_code():
             "39 endpoint modules",
             "39 modules registered",
             "39 files",
-        ],
-    )
-    _assert_present(
-        "README_EN.md",
-        [
             "41 endpoint modules",
             "41 modules registered",
             "41 files",
@@ -604,6 +609,18 @@ def test_readme_module_counts_match_code():
             "39 model files",
             "28 page modules, 53 route records / 48 named routes",
             "53 route records (48 named routes",
+        ],
+    )
+    _assert_present(
+        "README_EN.md",
+        [
+            "42 endpoint modules",
+            "42 modules registered",
+            "42 files",
+            "71 services",
+            "40 model files",
+            "29 page modules, 54 route records / 49 named routes",
+            "54 route records (49 named routes",
         ],
     )
 

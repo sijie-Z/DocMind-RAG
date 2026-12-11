@@ -82,6 +82,8 @@ export const SIDEBAR_MENU_GROUPS: MenuGroupDef[] = [
     groupI18nKey: 'menu.groupPrompts',
     items: [
       { routeName: 'Prompts', i18nKey: 'menu.prompts', icon: 'terminal' },
+      // 批次六十三：Prompt Playground（实验对比 / 人工评分 / 优胜提升）。
+      { routeName: 'PromptPlayground', i18nKey: 'menu.promptPlayground', icon: 'chip' },
     ],
   },
   {
