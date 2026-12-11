@@ -28,8 +28,13 @@ class User(Base):
         ForeignKey("organizations.id"), nullable=True
     )
 
+    # 批次六十七 P0：这些关系**绝不**隐式加载。此前 ``lazy="selectin"`` 让每次
+    # 加载 User（每个鉴权请求、登录、/auth/me）都顺带执行全文档/会话 SELECT，
+    # 20k 文档组织实测把 /auth/me 拖到 4.2s。全部改为 ``lazy="raise"``：任何
+    # 未显式加载的访问立即报错，而不是在 async 上下文触发隐式 IO（MissingGreenlet）
+    # 或静默拖垮延迟。需要时用显式查询 / ``selectinload`` 加载。
     organization: Mapped[Optional["Organization"]] = relationship(
-        "Organization", back_populates="users", foreign_keys=[organization_id], lazy="selectin"
+        "Organization", back_populates="users", foreign_keys=[organization_id], lazy="raise"
     )
 
     # 用户角色和状态
@@ -57,9 +62,9 @@ class User(Base):
     # API Key
     api_key: Mapped[str | None] = mapped_column(String(100), unique=True, index=True, nullable=True)
 
-    # 关联关系
-    documents = relationship("Document", back_populates="uploader", lazy="selectin")
-    chat_sessions = relationship("ChatSession", back_populates="user", lazy="selectin")
+    # 关联关系（批次六十七 P0：禁止隐式加载，见上）
+    documents = relationship("Document", back_populates="uploader", lazy="raise")
+    chat_sessions = relationship("ChatSession", back_populates="user", lazy="raise")
 
     # 👇👇👇 关键点：这里也要指定 foreign_keys
     owned_organizations = relationship(
@@ -70,14 +75,14 @@ class User(Base):
     )
 
     organizations = relationship(
-        "Organization", secondary="user_organization", back_populates="members", lazy="selectin"
+        "Organization", secondary="user_organization", back_populates="members", lazy="raise"
     )
 
     roles_in_organizations = relationship(
         "Role",
         secondary="user_organization_role_association",
         overlaps="user_organization_roles",  # 消除警告
-        lazy="selectin",
+        lazy="raise",
     )
 
     def __repr__(self):
