@@ -29,6 +29,12 @@ from app.core.log_safety import log_safe
 from app.core.time_utils import utcnow
 from app.models.document import Document, DocumentChunk, DocumentStatus
 from app.models.knowledge_job import KnowledgeJobStatus, KnowledgeProcessingJob
+from app.rag.citation_integrity import (
+    chunk_text_sha256,
+    deterministic_chunk_id,
+    document_content_sha256,
+    next_document_version,
+)
 from app.rag.source_provenance import PARSER_ORIGINAL
 from app.services.clause_refs import extract_clause_fields
 from app.services.document_parser import document_service, normalize_parse_profile
@@ -792,6 +798,13 @@ class DocumentProcessor:
             "user_id": str(doc.uploaded_by),
             "chunk_id": chunk_id,
             "chunk_index": chunk_index,
+            # 批次 66：引用可核验的稳定身份。document_version 与 chunk_sha256
+            # 随命中返回给 chat/search/share，旧索引缺字段时由引用层回退并
+            # 显式标记。
+            "document_version": int(getattr(doc, "version_seq", 1) or 1),
+            "chunk_sha256": chunk_data.get("_chunk_sha256"),
+            "start_pos": chunk_data.get("start_pos"),
+            "end_pos": chunk_data.get("end_pos"),
             "section_title": metadata.get("section_title"),
             # #197：顶层页码（可检索/可过滤）；非 PDF 格式为 None
             "page_number": metadata.get("page_number"),
@@ -814,19 +827,42 @@ class DocumentProcessor:
         chunk_rows: list[DocumentChunk] = []
         es_docs: list[dict] = []
 
+        # 批次 66：版本只在规范化证据文本真正变化时推进。先算整篇指纹，再决定
+        # document_version；确定性 chunk id 依赖该版本，因此重建相同内容会得到
+        # 完全相同的 id 集合（ES _id 也稳定）。
+        evidence_texts: list[str] = []
+        for chunk_data in chunks_data:
+            original_text, _provenance = _original_text_and_provenance(chunk_data)
+            evidence_texts.append(
+                original_text if original_text is not None else chunk_data["chunk_text"]
+            )
+        new_content_sha256 = document_content_sha256(evidence_texts)
+        doc.version_seq = next_document_version(
+            getattr(doc, "version_seq", 1),
+            getattr(doc, "content_sha256", None),
+            new_content_sha256,
+        )
+        doc.content_sha256 = new_content_sha256
+
         for i, (chunk_data, embedding) in enumerate(zip(chunks_data, embeddings, strict=False)):
-            chunk_id = str(uuid.uuid4())
+            chunk_index = chunk_data.get("chunk_index", i)
+            evidence_text = evidence_texts[i]
+            chunk_sha256 = chunk_text_sha256(evidence_text)
+            chunk_id = deterministic_chunk_id(doc.id, doc.version_seq, chunk_index, evidence_text)
             # 批次五十四：把真实 DB chunk id 回写给调用方，图谱抽取的 mention
             # 必须指向真实 document_chunks.id（evidence/provenance 的前提）。
             chunk_data["chunk_id"] = chunk_id
+            chunk_data["_chunk_sha256"] = chunk_sha256
+            chunk_data["_document_version"] = doc.version_seq
             metadata = chunk_data.get("metadata", {}) or {}
             original_text, text_provenance = _original_text_and_provenance(chunk_data)
             row_metadata = {**metadata, "text_provenance": text_provenance}
-            chunk_index = chunk_data.get("chunk_index", i)
             chunk_rows.append(
                 DocumentChunk(
                     id=chunk_id,
                     document_id=doc.id,
+                    document_version=doc.version_seq,
+                    chunk_sha256=chunk_sha256,
                     chunk_index=chunk_index,
                     chunk_text=chunk_data["chunk_text"],
                     original_text=original_text,
@@ -849,6 +885,17 @@ class DocumentProcessor:
             )
 
         async with AsyncSessionLocal() as session:
+            # 版本序/内容指纹必须与 chunk 替换同一事务提交：否则「新 chunk +
+            # 旧版本」会让下一次重建误判内容未变，或让引用校验指向错误版本。
+            await session.execute(
+                update(Document)
+                .where(Document.id == doc.id)
+                .values(
+                    version_seq=doc.version_seq,
+                    content_sha256=doc.content_sha256,
+                )
+                .execution_options(synchronize_session=False)
+            )
             await session.execute(delete(DocumentChunk).where(DocumentChunk.document_id == doc.id))
             session.add_all(chunk_rows)
             await session.commit()
@@ -940,6 +987,8 @@ class DocumentProcessor:
 
         doc 条件更新与 job 终态在**同一事务**提交：避免「文档已 INDEXED、job 仍
         QUEUED」的中间态（单次 commit 保证两者要么都写、要么都不写）。
+        批次 66 的版本序/内容指纹由 ``_replace_document_state`` 与 chunk 替换
+        同事务写入，本函数不重复搬运。
         """
         now = utcnow()
         async with AsyncSessionLocal() as session:

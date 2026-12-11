@@ -363,6 +363,10 @@ _HIT_SOURCE_FIELDS = [
     "upload_time",
     "chunk_id",
     "chunk_index",
+    "document_version",
+    "chunk_sha256",
+    "start_pos",
+    "end_pos",
     "section_title",
     "clause_no",
     "section_no",
@@ -1169,6 +1173,11 @@ class HybridRetriever:
                         "clause_no": source.get("clause_no") or [],
                         "section_no": source.get("section_no") or [],
                         "chunk_index": source.get("chunk_index"),
+                        # 批次 66：稳定引用身份（旧索引缺字段时为 None）
+                        "document_version": source.get("document_version"),
+                        "chunk_sha256": source.get("chunk_sha256"),
+                        "start_pos": source.get("start_pos"),
+                        "end_pos": source.get("end_pos"),
                         # #197：PDF 页码透传（非 PDF / 旧索引为 None）
                         "page_number": source.get("page_number"),
                         "mmr_score": float(hit.get("_mmr_score", 0)),

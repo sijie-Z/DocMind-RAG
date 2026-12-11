@@ -527,7 +527,9 @@ class RetrievalCache:
         文档范围/元数据过滤/知识库、viewer ACL 指纹、组织 acl_generation。
         组织令牌只用于前缀清理，本身也是组织 id 的单向哈希。
         """
-        evidence_mode = normalize_mode(provenance_mode)
+        evidence_mode = normalize_mode(
+            provenance_mode if provenance_mode is not None else settings.RAG_SOURCE_PROVENANCE_MODE
+        )
         viewer_seg = viewer_acl_fingerprint
         if viewer_seg is None:
             # 兼容未传指纹的调用形态：viewer/ACL 段仍进入哈希载荷（键面不可见），
@@ -777,7 +779,10 @@ class SemanticCache:
 
     @classmethod
     def retrieval_namespace(cls, provenance_mode: str | None = None) -> tuple[str, str]:
-        mode = normalize_mode(provenance_mode)
+        # None = 当前生效模式（批次 66 默认 strict）；显式调用方仍可传入模式。
+        mode = normalize_mode(
+            provenance_mode if provenance_mode is not None else settings.RAG_SOURCE_PROVENANCE_MODE
+        )
         return (
             f"{cls.RETRIEVAL_PREFIX}{mode}:",
             f"{cls.RETRIEVAL_INDEX_KEY}:{mode}",

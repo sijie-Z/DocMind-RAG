@@ -42,6 +42,8 @@ from app.models.document import Document, DocumentStatus, DocumentVisibility
 from app.models.knowledge_base import KnowledgeBase
 from app.models.public_kb import DocumentPublication, KbPublication
 from app.models.token_usage import TokenUsageRecord
+from app.rag.citation_integrity import build_citation, citation_view_snake
+from app.rag.source_provenance import STRICT, normalize_mode
 from app.schemas.public_kb import MAX_DAILY_TOKEN_BUDGET
 from app.services.masking_service import masking_service
 from app.services.share_link_service import new_share_token, share_token_digest
@@ -851,8 +853,10 @@ async def public_search(
 ) -> list[dict[str, Any]]:
     """匿名只读检索：显式白名单 → ES 硬过滤 → 结果再按白名单二次过滤。
 
-    返回字段严格为 ``rank/title/snippet/score``，不含 document_id/chunk_id/
-    文件路径/组织/上传者。空白名单返回 ``[]``，绝不回退到 KB 全量。
+    返回字段为 ``rank/title/snippet/score`` 加批次 66 统一引用 DTO
+    （document_id/document_version/chunk_id/page/clause_no/字符范围/quote/hash/
+    stale/verified/text_provenance）。引用定位字段不包含文件路径、组织、上传者
+    或知识库 id；空白名单返回 ``[]``，绝不回退到 KB 全量。
     """
     if not isinstance(query, str):
         raise ValidationError("检索词必须是字符串", field="query")
@@ -908,12 +912,34 @@ async def public_search(
             or source.get("content")
             or ""
         )
+        citation = build_citation(hit, query=cleaned, mode=settings.RAG_SOURCE_PROVENANCE_MODE)
+        if citation is None:
+            if normalize_mode(settings.RAG_SOURCE_PROVENANCE_MODE) == STRICT:
+                # 公开面同样不把 legacy 检索文本当作证据。
+                continue
+            citation = {
+                "document_id": hit.get("document_id"),
+                "document_version": hit.get("document_version") or 1,
+                "chunk_id": hit.get("chunk_id"),
+                "page": hit.get("page_number"),
+                "clause_no": hit.get("clause_no") or [],
+                "start_pos": hit.get("start_pos"),
+                "end_pos": hit.get("end_pos"),
+                "quote": "",
+                "quote_sha256": None,
+                "chunk_sha256": hit.get("chunk_sha256"),
+                "stale": False,
+                "verified": False,
+                "text_provenance": hit.get("text_provenance"),
+            }
         public_results.append(
             {
                 "rank": len(public_results) + 1,
                 "title": whitelist[document_id]["title"],
                 "snippet": _sanitize_snippet(snippet_source),
                 "score": round(score, 6),
+                # 批次 66：与 chat/search/share 同一引用 DTO。
+                **citation_view_snake(citation),
             }
         )
         if len(public_results) >= top_k:
@@ -936,7 +962,8 @@ async def public_chat_context(
     - 交给 LLM 的 context 只保留 ``filename/public title`` 与正文/来源标记：
       移除 document_id、file_path、organization_id、uploaded_by 等内部字段，
       避免模型在回答里转述内部元数据。
-    - 引用（sources）严格只含 ``rank/title/snippet/score``，与公开检索同形。
+    - 引用（sources）含公开标题 + 批次 66 统一引用 DTO；只在 strict 下保留
+      parser 原文可核验的来源，legacy 文本不作为公开证据。
     """
     cleaned = validate_chat_message(query)
     whitelist = await _searchable_whitelist(db, publication)
@@ -984,6 +1011,26 @@ async def public_chat_context(
         if not isinstance(prompt_text, str) or not prompt_text.strip():
             continue
 
+        citation = build_citation(hit, query=cleaned, mode=settings.RAG_SOURCE_PROVENANCE_MODE)
+        if citation is None:
+            if normalize_mode(settings.RAG_SOURCE_PROVENANCE_MODE) == STRICT:
+                continue
+            citation = {
+                "document_id": hit.get("document_id"),
+                "document_version": hit.get("document_version") or 1,
+                "chunk_id": hit.get("chunk_id"),
+                "page": hit.get("page_number"),
+                "clause_no": hit.get("clause_no") or [],
+                "start_pos": hit.get("start_pos"),
+                "end_pos": hit.get("end_pos"),
+                "quote": "",
+                "quote_sha256": None,
+                "chunk_sha256": hit.get("chunk_sha256"),
+                "stale": False,
+                "verified": False,
+                "text_provenance": hit.get("text_provenance"),
+            }
+
         item: dict[str, Any] = {
             # 公开标题替代真实文件名：提示词里不出现上传文件名/路径。
             "filename": title,
@@ -1018,6 +1065,8 @@ async def public_chat_context(
                 "title": title,
                 "snippet": _sanitize_snippet(snippet_source),
                 "score": round(score, 6),
+                # 批次 66：统一引用 DTO（页码/条款/范围/quote/hash/stale）。
+                **citation_view_snake(citation),
             }
         )
         if len(context) >= top_k:

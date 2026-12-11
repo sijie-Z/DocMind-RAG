@@ -56,6 +56,8 @@ from app.agent.registry import tool_registry
 from app.core.log_safety import log_safe
 from app.models.agent_task import AgentTask, TaskStatus
 from app.models.chat import ChatMessage, ChatSession
+from app.rag.citation_integrity import normalize_stored_citation
+from app.services.citation_state_service import enrich_message_sources
 from app.services.session_service import SessionAccessScope, session_access_conditions
 
 logger = logging.getLogger(__name__)
@@ -368,6 +370,59 @@ def _message_role(message: ChatMessage) -> str:
     return "assistant"
 
 
+def _message_sources(message: ChatMessage) -> list[dict[str, Any]]:
+    """Read persisted citation cards; old records get explicit legacy markers."""
+    try:
+        raw_meta = getattr(message, "meta_data", None)
+        meta = json.loads(raw_meta) if raw_meta else {}
+    except (TypeError, ValueError):
+        return []
+    sources = meta.get("sources") if isinstance(meta, dict) else None
+    if not isinstance(sources, list):
+        return []
+    return [normalize_stored_citation(source) for source in sources if isinstance(source, dict)]
+
+
+async def _message_sources_map(
+    ctx: CommandContext, messages: list[ChatMessage]
+) -> list[list[dict[str, Any]]]:
+    """Batch-enrich stored citations with current stale state for export.
+
+    Returns a list aligned with ``messages`` (do not key by message id: command
+    tests and synthetic messages may not carry one).
+    """
+    payload = [
+        {"id": index, "sources": _message_sources(message)}
+        for index, message in enumerate(messages)
+    ]
+    if ctx.db is not None and any(item["sources"] for item in payload):
+        await enrich_message_sources(ctx.db, payload)
+    return [item["sources"] for item in payload]
+
+
+def _citation_export_line(source: dict[str, Any], index: int) -> str:
+    """Compact, human-readable citation line (never fabricates missing locators)."""
+    rank = source.get("rank", index)
+    parts = [f"[{rank}]"]
+    page = source.get("pageNumber")
+    if page is not None:
+        parts.append(f"第 {page} 页")
+    clause = source.get("clauseNo") or []
+    if clause:
+        parts.append("条款 " + ", ".join(str(item) for item in clause))
+    start = source.get("startPos")
+    end = source.get("endPos")
+    if start is not None and end is not None:
+        parts.append(f"字符 {start}-{end}")
+    if source.get("stale"):
+        parts.append("原文已更新")
+    if source.get("textProvenance") != "parser_original":
+        parts.append("legacy_unverified")
+    quote = str(source.get("quote") or source.get("content") or "").strip()
+    suffix = f"：{quote}" if quote else ""
+    return "- " + " · ".join(parts) + suffix
+
+
 async def cmd_export(ctx: CommandContext, args: dict[str, Any]) -> CommandResult:
     if not ctx.session_id:
         raise CommandFailure(
@@ -389,6 +444,7 @@ async def cmd_export(ctx: CommandContext, args: dict[str, Any]) -> CommandResult
     fmt = args.get("format") or "markdown"
     exported_at = datetime.now(UTC).isoformat(timespec="seconds")
     title = session.title or session.id
+    sources_by_message = await _message_sources_map(ctx, messages)
 
     if fmt == "json":
         payload = {
@@ -402,8 +458,10 @@ async def cmd_export(ctx: CommandContext, args: dict[str, Any]) -> CommandResult
                     "role": _message_role(message),
                     "content": message.content,
                     "created_at": message.created_at.isoformat() if message.created_at else "",
+                    # 批次 66：导出与 chat/share 同一引用 DTO（旧记录带 legacy 标记）。
+                    "sources": sources_by_message[index],
                 }
-                for message in messages
+                for index, message in enumerate(messages)
             ],
         }
         content = json.dumps(payload, ensure_ascii=False, indent=2)
@@ -416,7 +474,7 @@ async def cmd_export(ctx: CommandContext, args: dict[str, Any]) -> CommandResult
             + (f"（仅导出最近 {MAX_EXPORT_MESSAGES} 条）" if truncated else ""),
             "",
         ]
-        for message in messages:
+        for index, message in enumerate(messages):
             created_at = message.created_at.isoformat() if message.created_at else ""
             role = {"user": "用户", "system": "系统"}.get(_message_role(message), "助手")
             lines.extend(
@@ -429,6 +487,14 @@ async def cmd_export(ctx: CommandContext, args: dict[str, Any]) -> CommandResult
                     "",
                 ]
             )
+            citations = sources_by_message[index]
+            if citations:
+                lines.append("引用来源：")
+                lines.extend(
+                    _citation_export_line(source, index)
+                    for index, source in enumerate(citations, 1)
+                )
+                lines.append("")
         content = "\n".join(lines).rstrip() + "\n"
         ext = "md"
 

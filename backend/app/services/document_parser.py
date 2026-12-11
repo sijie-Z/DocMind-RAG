@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import tempfile
-import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Literal
@@ -27,6 +26,12 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.time_utils import utcnow
 from app.models.document import Document, DocumentChunk, DocumentStatus
+from app.rag.citation_integrity import (
+    chunk_text_sha256,
+    deterministic_chunk_id,
+    document_content_sha256,
+    next_document_version,
+)
 from app.rag.source_provenance import LEGACY_UNVERIFIED, PARSER_ORIGINAL
 
 logger = logging.getLogger(__name__)
@@ -1206,7 +1211,11 @@ class DocumentParser:
 
                     # 保存文档分块（与 worker 写 DB 的口径一致：原文列 + 写入方
                     # provenance 标记；缺标记/空原文一律 legacy，不冒充原文）。
-                    for chunk_data in parse_result["chunks"]:
+                    # 批次 66：同样使用确定性 chunk id / hash / 文档版本，避免
+                    # 这条兼容路径重新引入可漂移的 uuid。
+                    parsed_chunks = parse_result["chunks"]
+                    evidence_texts: list[str] = []
+                    for chunk_data in parsed_chunks:
                         metadata = chunk_data.get("metadata", {}) or {}
                         original_text = chunk_data.get("original_text")
                         marker = chunk_data.get("text_provenance")
@@ -1217,10 +1226,43 @@ class DocumentParser:
                             and original_text.strip()
                             else LEGACY_UNVERIFIED
                         )
+                        evidence_texts.append(
+                            original_text
+                            if provenance == PARSER_ORIGINAL
+                            else chunk_data["chunk_text"]
+                        )
+                    new_content_sha256 = document_content_sha256(evidence_texts)
+                    document.version_seq = next_document_version(  # type: ignore[attr-defined]
+                        document.version_seq,  # type: ignore[attr-defined]
+                        document.content_sha256,  # type: ignore[attr-defined]
+                        new_content_sha256,
+                    )
+                    document.content_sha256 = new_content_sha256  # type: ignore[attr-defined]
+
+                    for i, chunk_data in enumerate(parsed_chunks):
+                        metadata = chunk_data.get("metadata", {}) or {}
+                        original_text = chunk_data.get("original_text")
+                        marker = chunk_data.get("text_provenance")
+                        provenance = (
+                            marker
+                            if marker == PARSER_ORIGINAL
+                            and isinstance(original_text, str)
+                            and original_text.strip()
+                            else LEGACY_UNVERIFIED
+                        )
+                        chunk_index = chunk_data["chunk_index"]
+                        chunk_id = deterministic_chunk_id(
+                            document_id,
+                            document.version_seq,  # type: ignore[attr-defined]
+                            chunk_index,
+                            evidence_texts[i],
+                        )
                         chunk = DocumentChunk(
-                            id=str(uuid.uuid4()),
+                            id=chunk_id,
                             document_id=document_id,
-                            chunk_index=chunk_data["chunk_index"],
+                            document_version=document.version_seq,  # type: ignore[attr-defined]
+                            chunk_sha256=chunk_text_sha256(evidence_texts[i]),
+                            chunk_index=chunk_index,
                             chunk_text=chunk_data["chunk_text"],
                             # 只有被标记证实的原文才入列：与 preview/review 的
                             # 「列非空 ⟹ 写入方已证实」不变式保持一致。

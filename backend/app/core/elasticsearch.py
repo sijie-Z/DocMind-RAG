@@ -170,6 +170,12 @@ def _source_provenance_mapping_properties() -> dict:
         # strict 原文 replay 只看后者，人工文本不能冒充 parser 原文。
         "is_chunk_enabled": {"type": "boolean"},
         "retrieval_text_provenance": {"type": "keyword"},
+        # 批次 66（P0-1/P11）：引用可核验的稳定身份。旧索引缺这些字段时，
+        # 引用层回退 document_version=1 并从原文计算 chunk hash，不冒充新版本。
+        "document_version": {"type": "integer"},
+        "chunk_sha256": {"type": "keyword"},
+        "start_pos": {"type": "integer"},
+        "end_pos": {"type": "integer"},
     }
 
 

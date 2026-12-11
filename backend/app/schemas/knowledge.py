@@ -120,6 +120,17 @@ class SearchResult(BaseModel):
     fresh_factor: float | None = Field(None, description="新鲜度提升因子")
     # issue #197：PDF 来源页码（解析期页偏移 → chunk → ES 顶层字段逐层透传）
     page_number: int | None = Field(None, description="PDF 来源页码；非 PDF/旧索引为 null")
+    # 批次 66：统一引用 DTO。page 是规范字段名，page_number 保留给旧客户端。
+    document_id: str | None = Field(None, description="引用文档 id")
+    document_version: int | None = Field(None, description="引用文档内容版本序")
+    page: int | None = Field(None, description="引用页码（与 page_number 同值）")
+    start_pos: int | None = Field(None, description="分块在文档中的起始字符位置")
+    end_pos: int | None = Field(None, description="分块在文档中的结束字符位置")
+    quote: str = Field("", description="可核验引用原文（规范化连续片段）")
+    quote_sha256: str | None = Field(None, description="quote 的 SHA-256（规范化后）")
+    chunk_sha256: str | None = Field(None, description="当前分块文本的 SHA-256")
+    stale: bool = Field(False, description="引用是否已与当前分块/文档版本不一致")
+    verified: bool = Field(False, description="引用是否来自 parser 原文且 quote 可定位")
     # 检索命中的分块身份（与聊天引用同源）：rank 为 1-based 检索序位。
     rank: int | None = Field(None, description="1-based 检索序位")
     chunk_id: str | None = Field(None, description="命中的分块 id；旧索引可能为 null")
