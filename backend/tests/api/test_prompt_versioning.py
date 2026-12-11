@@ -263,10 +263,11 @@ async def test_lifecycle_audit_metadata_only(api, monkeypatch):
 
     monkeypatch.setattr(audit_service, "log_activity", _capture)
 
-    secret = "SECRET-PROMPT-BODY-65"
+    # 低熵显式假值（非凭据）：勿改成高熵串，gitleaks 会按密钥误报。
+    body_sentinel = "test-secret-not-real"
     r = await api.client.post(
         f"{PROMPTS}/",
-        json={"name": "audited", "content": secret, "scope": "personal"},
+        json={"name": "audited", "content": body_sentinel, "scope": "personal"},
     )
     assert r.status_code == 200, r.text
     pid = r.json()["id"]
@@ -276,15 +277,15 @@ async def test_lifecycle_audit_metadata_only(api, monkeypatch):
     assert creates[0]["target_type"] == "prompt_template"
     assert creates[0]["target_id"] == str(pid)
     assert "audited" in (creates[0]["detail"] or "")
-    assert secret not in (creates[0]["detail"] or "")
+    assert body_sentinel not in (creates[0]["detail"] or "")
 
-    r = await api.client.put(f"{PROMPTS}/{pid}", json={"content": secret + "-v2"})
+    r = await api.client.put(f"{PROMPTS}/{pid}", json={"content": body_sentinel + "-v2"})
     assert r.status_code == 200, r.text
     updates = [c for c in calls if c["action"] == "update_prompt"]
     assert len(updates) == 1
     assert updates[0]["target_id"] == str(pid)
     assert "content" in (updates[0]["detail"] or ""), "应记录变更字段名"
-    assert secret not in (updates[0]["detail"] or "")
+    assert body_sentinel not in (updates[0]["detail"] or "")
 
     r = await api.client.post(f"{PROMPTS}/{pid}/restore/1")
     assert r.status_code == 200, r.text
@@ -292,7 +293,7 @@ async def test_lifecycle_audit_metadata_only(api, monkeypatch):
     assert len(restores) == 1
     assert restores[0]["target_id"] == str(pid)
     assert "v1" in (restores[0]["detail"] or "")
-    assert secret not in (restores[0]["detail"] or "")
+    assert body_sentinel not in (restores[0]["detail"] or "")
 
     r = await api.client.delete(f"{PROMPTS}/{pid}")
     assert r.status_code == 200, r.text
@@ -300,7 +301,7 @@ async def test_lifecycle_audit_metadata_only(api, monkeypatch):
     assert len(deletes) == 1
     assert deletes[0]["target_id"] == str(pid)
     assert "audited" in (deletes[0]["detail"] or "")
-    assert secret not in (deletes[0]["detail"] or "")
+    assert body_sentinel not in (deletes[0]["detail"] or "")
 
 
 async def test_delete_rechecks_authorization_under_lock_after_concurrent_activation(
