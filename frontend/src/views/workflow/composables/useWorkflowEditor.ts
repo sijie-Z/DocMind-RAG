@@ -641,6 +641,14 @@ const updateEdgeLabel = (label: string) => {
   workflowStore.updateEdge(selectedEdge.value.id, { label })
 }
 
+/** 批次七十一：显式执行边类型（auto = 按源节点推导）。 */
+const updateEdgeType = (edgeType: string) => {
+  if (!selectedEdge.value) return
+  workflowStore.updateEdge(selectedEdge.value.id, {
+    edgeType: edgeType === 'auto' ? undefined : (edgeType as WorkflowEdge['edgeType']),
+  })
+}
+
 const onConnect = (params: Connection) => {
   const newEdge: WorkflowEdge = {
     id: `edge_${Date.now()}`,
@@ -1696,6 +1704,7 @@ const getNodeIconComponent = (type: string) => NODE_ICON_MAP[type] || AppsOutlin
   onEdgeClick,
   onConnect,
   updateEdgeLabel,
+  updateEdgeType,
   addInputParam,
   removeInputParam,
   addOutputParam,

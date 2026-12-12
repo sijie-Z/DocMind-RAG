@@ -480,6 +480,25 @@
             />
             <p class="mt-1 text-xs text-gray-400">{{ t('workflow.editor.edgeLabelHint') }}</p>
           </div>
+          <div>
+            <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ t('workflow.editor.edgeType') }}
+            </label>
+            <n-select
+              :value="selectedEdge.edgeType || 'auto'"
+              size="small"
+              data-testid="workflow-edge-type"
+              :options="[
+                { label: t('workflow.editor.edgeTypes.auto'), value: 'auto' },
+                { label: t('workflow.editor.edgeTypes.normal'), value: 'normal' },
+                { label: t('workflow.editor.edgeTypes.condition'), value: 'condition' },
+                { label: t('workflow.editor.edgeTypes.parallel'), value: 'parallel' },
+                { label: t('workflow.editor.edgeTypes.error'), value: 'error' },
+              ]"
+              @update:value="updateEdgeType"
+            />
+            <p class="mt-1 text-xs text-gray-400">{{ t('workflow.editor.edgeTypeHint') }}</p>
+          </div>
         </div>
         <div v-else-if="!selectedNode" class="text-center text-gray-400 py-8">
           <n-icon size="48" class="mb-2 opacity-30"><LocateOutline /></n-icon>
@@ -1204,6 +1223,7 @@ const {
   onEdgeClick,
   onConnect,
   updateEdgeLabel,
+  updateEdgeType,
   selectedEdge,
   addInputParam,
   removeInputParam,
