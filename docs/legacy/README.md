@@ -57,7 +57,7 @@ git log --all --oneline -- .orchestrate/progress_480.md
 | `backend/*.json`（根目录报告） | `eval_first_report.json` 即本目录归档文件；`mcp_servers.json` 是 MCP 服务配置，不是评测报告 | 报告已移动（本目录）；配置不动 |
 | `backend/benchmark/reports/*` | `skill_report_20260613_180227.md`：2026-06-13 的技能挖掘报告（47 次回放、13 个模式、2 条技能建议，覆盖率均为 0%）。该目录已在 `.gitignore` 中，但此文件在 ignore 规则之前就已被跟踪 | **保持原位**（历史记录；移动 / 删除需另行批准），在此登记以免被当作当前结果 |
 | `docs/reports/*` | 当前分支不存在该目录，无快照 | 无 |
-| 根 `README.md` 测试数字 | `2223 passed / 51 skipped` 已明确标注为「冻结快照 2026-10-15」，并声明 CI 为唯一真源 | 无需修改（保留） |
+| 根 `README.md` 测试数字 | 旧 `2223 passed / 51 skipped` 冻结快照已由批次六十九删除；现为代码派生的测试文件数（`docs/facts.json` 校验），通过数以 CI 为准 | 已修复（批次六十九），不再保留易失 passed 快照 |
 | `docs/career/README.md` | 2026-06-21 求职材料，含 30 题 benchmark、关键词覆盖率评分、33/39 工具等旧口径 | 已加「历史材料」说明并指向 `docs/METRICS.md`（#513）；未删除任何内容 |
 | `docs/roadmap.md`、`docs/decisions/2026-10-06-harness-refactor-plan.md` | 历史文档仍引用旧路径 `backend/eval_first_report.json` | 作为历史记录保留原样（路径未改；超出本 issue 允许修改范围） |
 | `.gitignore` | 已忽略 `backend/benchmark/reports/`、`backend/benchmark/results/`、`backend/evals/reports/`；根级与 `backend/` 根级的一次性 `*_report.json` 未被忽略 | 已追加 `/*_report.json`、`/backend/*_report.json` 忽略规则；`docs/legacy/` 为人工归档目录，不受影响 |

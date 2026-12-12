@@ -4,9 +4,11 @@ Inspired by TradingAgents' data quality gate that sits between analysts and
 debaters. This module checks tool execution results for common failure modes
 before they reach the user.
 
-Two-layer design:
-  Layer 1: Hard checks (code rules, zero LLM cost)
-  Layer 2: LLM review (optional, one call, only if hard checks pass)
+Implemented design (batch 69 correction): **hard checks only** (code rules,
+zero LLM cost). The previously documented optional "Layer 2 LLM review" does
+not exist in this module. Detected issues are recorded/returned for
+observability; the PER loop does not block, fail, or regenerate solely because
+of them (see ``agent/loop.py`` quality-gate call site).
 """
 
 import logging

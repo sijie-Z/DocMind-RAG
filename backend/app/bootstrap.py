@@ -552,6 +552,24 @@ def build_lifespan(deps: LifespanDeps):
             except Exception as e:
                 logger.warning("[EMBEDDING] 启动探测未完成（服务不可达时属预期，继续启动）: %s", e)
 
+            # 批次六十九：重排部署真实性——启动即检测本地依赖，缺失不报错但必须
+            # 显式告警真实 fallback provider（/health、/readyz 同口径暴露）。
+            reranker_status = _reranker_status_payload()
+            if reranker_status.get("rerank_degraded"):
+                logger.warning(
+                    "Reranker deployment degraded: provider=%s reason=%s missing_deps=%s",
+                    reranker_status.get("rerank_provider"),
+                    reranker_status.get("reason"),
+                    ",".join(reranker_status.get("local_missing_deps") or []) or "none",
+                )
+            else:
+                logger.info(
+                    "Reranker deployment: provider=%s model=%s local_available=%s",
+                    reranker_status.get("rerank_provider"),
+                    reranker_status.get("model"),
+                    reranker_status.get("local_available"),
+                )
+
             try:
                 await deps.kafka_producer.start()
                 logger.info("Kafka连接成功")
@@ -1265,6 +1283,34 @@ async def _check_elasticsearch() -> str:
         return "degraded"
 
 
+def _reranker_status_payload() -> dict:
+    """部署真实性：/health、/readyz 与启动日志共用的 reranker 真状态。
+
+    本地交叉编码器依赖不在默认镜像里；缺失时必须显式报告 provider/degraded，
+    不允许把「默认 local」当成实际运行路径。状态探测失败本身按 degraded 暴露
+    （fail-closed 的可观测性，不影响检索可用性/就绪判定）。
+    """
+    try:
+        from app.rag.reranker import rerank_runtime_status
+
+        return rerank_runtime_status()
+    except Exception as e:  # noqa: BLE001 — 诊断端点不得因探测失败整体 500
+        logger.warning("Reranker status probe failed: %s", e)
+        return {
+            "enabled": True,
+            "use_local": True,
+            "local_available": False,
+            "local_missing_deps": [],
+            "local_model": None,
+            "provider": "degraded",
+            "rerank_provider": "degraded",
+            "degraded": True,
+            "rerank_degraded": True,
+            "reason": f"status_probe_failed: {type(e).__name__}",
+            "model": None,
+        }
+
+
 async def _check_minio() -> str:
     try:
         from app.core.minio_client import minio_client as _mc
@@ -1645,6 +1691,7 @@ def build_app(
         services, kb_details = await _run_health_checks()
 
         uptime = time.time() - _APP_START_TIME if _APP_START_TIME > 0 else 0
+        reranker = _reranker_status_payload()
 
         return {
             "status": _overall_status(services),
@@ -1653,6 +1700,10 @@ def build_app(
             "version": settings.APP_VERSION,
             "services": services,
             "uptime_seconds": round(uptime, 1),
+            # 批次六十九：重排部署真相（provider=local/zhipu/llm/degraded/none）。
+            "rerank_provider": reranker.get("rerank_provider"),
+            "rerank_degraded": bool(reranker.get("rerank_degraded")),
+            "reranker": reranker,
             # 仅在有内容时出现，避免给老调用方增加噪音
             **({"knowledge_base": kb_details} if kb_details else {}),
         }
@@ -1675,10 +1726,15 @@ def build_app(
         """
         services, kb_details = await _run_readiness_checks()
         ready = _is_ready(services)
+        reranker = _reranker_status_payload()
         payload = {
             "ready": ready,
             "status": "ready" if ready else "not_ready",
             "services": services,
+            # 批次六十九：重排部署真相（可选增强；degraded 不摘流）。
+            "rerank_provider": reranker.get("rerank_provider"),
+            "rerank_degraded": bool(reranker.get("rerank_degraded")),
+            "reranker": reranker,
             **({"knowledge_base": kb_details} if kb_details else {}),
         }
         return JSONResponse(status_code=200 if ready else 503, content=payload)

@@ -13,6 +13,21 @@ COPY requirements.txt .
 ARG PIP_INDEX_URL
 RUN pip install --no-cache-dir ${PIP_INDEX_URL:+-i "$PIP_INDEX_URL"} --prefix=/install -r requirements.txt
 
+# 批次六十九：本地交叉编码器重排器是**可选**依赖（torch + sentence-transformers
+# 约 2GB），默认不装——否则默认镜像体积翻数倍。需要 free local reranker 时：
+#   docker build --build-arg INSTALL_RERANK=true ...
+# 不装时服务照常启动，/health、/readyz 与检索响应显式报告实际 provider
+# （zhipu/llm/degraded）与 rerank_degraded=true，绝不静默假装 local 生效。
+COPY requirements-rerank.txt .
+ARG INSTALL_RERANK=false
+RUN if [ "$INSTALL_RERANK" = "true" ]; then \
+        echo "Installing optional local reranker dependencies (torch/sentence-transformers)"; \
+        pip install --no-cache-dir ${PIP_INDEX_URL:+-i "$PIP_INDEX_URL"} \
+            --prefix=/install -r requirements-rerank.txt; \
+    else \
+        echo "Skipping optional local reranker dependencies (INSTALL_RERANK=false)"; \
+    fi
+
 # ---------------------------------------------------------------------------
 # 图片 OCR 依赖链换 headless（评审阻塞项修复，2026-10-10）：
 # rapidocr-onnxruntime 的元数据强拉 GUI 版 opencv-python

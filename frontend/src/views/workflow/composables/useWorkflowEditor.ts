@@ -26,9 +26,7 @@ import {
   type Workflow, type WorkflowNode, type WorkflowEdge, type WorkflowConfig, type NodeDefinition,
   type WorkflowVersionSummary, type WorkflowVersionDiff,
 } from '@/api/workflow'
-import { agentApi } from '@/api/agent'
 import { apiUnwrap } from '@/utils/apiUnwrap'
-import type { SkillInfo } from '@/types/agent'
 import { useDedupedMessage } from '@/utils/message'
 import { resolveNodeOverlaps } from '../utils/nodeLayout'
 // 画布根组件（VueFlow/Background/Controls/MiniMap）的 import 归 editor.vue
@@ -65,11 +63,18 @@ const defaultEdgeOptions = {
 }
 
 // ── 从 API 动态加载的节点定义 ──
+// 批次六十九：不在面板展示引擎不支持 / 编辑器无法配置的节点，避免「看似可用」：
+// - llm：后端没有通用 llm executor（运行即 Unknown node type）；
+// - router：引擎读 routes，但编辑器不提供 routes 编辑（条件字段对 router 无效）；
+// - tool_tts：后端 executor 固定返回 not_supported。
+const UNAVAILABLE_NODE_TYPES = new Set(['llm', 'router', 'tool_tts'])
+
 const nodeDefinitions = ref<NodeDefinition[]>([])
 const nodeDefsLoaded = ref(false)
 const nodeDefsByCategory = computed(() => {
   const groups: Record<string, NodeDefinition[]> = {}
   for (const def of nodeDefinitions.value) {
+    if (UNAVAILABLE_NODE_TYPES.has(def.node_type)) continue
     const cat = def.category || 'other'
     if (!groups[cat]) groups[cat] = []
     groups[cat].push(def)
@@ -94,16 +99,13 @@ const CATEGORY_ICONS: Record<string, unknown> = {
 
 // ── 硬编码回退（API 加载失败时使用）──
 const FALLBACK_NODES: NodeDefinition[] = [
-  { id: 0, node_type: 'llm', name: '通用LLM', category: 'llm', description: '支持多供应商的通用大模型节点' },
   { id: 0, node_type: 'llm_openai', name: 'OpenAI GPT', category: 'llm', description: 'GPT-4o 等模型' },
   { id: 0, node_type: 'llm_deepseek', name: 'DeepSeek', category: 'llm', description: '国产推理模型' },
   { id: 0, node_type: 'llm_qwen', name: '通义千问', category: 'llm', description: '阿里云大模型' },
   { id: 0, node_type: 'tool_search', name: '知识库检索', category: 'tool', description: 'RAG检索增强' },
-  { id: 0, node_type: 'tool_tts', name: '语音合成', category: 'tool', description: '文本转语音' },
   { id: 0, node_type: 'input', name: '输入节点', category: 'io', description: '工作流入口' },
   { id: 0, node_type: 'output', name: '输出节点', category: 'io', description: '工作流出口' },
-  { id: 0, node_type: 'condition', name: '条件分支', category: 'logic', description: '根据条件路由' },
-  { id: 0, node_type: 'router', name: '智能路由', category: 'logic', description: 'LLM智能路由' },
+  { id: 0, node_type: 'condition', name: '条件分支', category: 'logic', description: '按输入关键词路由' },
   { id: 0, node_type: 'memory', name: '记忆节点', category: 'data', description: '存储/检索记忆' },
   { id: 0, node_type: 'code', name: '代码执行', category: 'data', description: '执行Python代码' },
   { id: 0, node_type: 'api_call', name: 'API调用', category: 'data', description: 'HTTP请求' },
@@ -152,32 +154,15 @@ const httpMethods = [
   { label: 'DELETE', value: 'DELETE' }
 ]
 
-const codeLanguages = [
-  { label: 'Python', value: 'python' },
-  { label: 'JavaScript', value: 'javascript' }
-]
+// 批次六十九：引擎只支持 Python（language != python 会显式失败），
+// 面板不再提供 JavaScript 选项。
+const codeLanguages = [{ label: 'Python', value: 'python' }]
 
 const transformTypes = [
   { label: 'JSON提取', value: 'json_extract' },
   { label: '文本截取', value: 'text_slice' },
   { label: '正则提取', value: 'regex_extract' }
 ]
-
-// ── Skills 列表 ──
-const skills = ref<SkillInfo[]>([])
-const skillsLoaded = ref(false)
-
-async function loadSkills() {
-  if (skillsLoaded.value) return
-  try {
-    const res = await agentApi.listSkills()
-    // GET /agent/skills → {success, data: <SkillInfo[]>} → apiUnwrap 解一层
-    skills.value = apiUnwrap<SkillInfo[]>(res) || []
-    skillsLoaded.value = true
-  } catch {
-    // 静默失败，skills 是可选功能
-  }
-}
 
 // ── 参数定义接口（Input/LLM/Output 节点共用）──
 interface ParamDef {
@@ -491,17 +476,6 @@ function getReferenceableParams(): { label: string; value: string }[] {
   return params
 }
 
-// 通用 LLM 节点的供应商选项（B3：全局配置入口移除后不再依赖 /llm-config 端点；
-// 与后端 llm_config.SUPPORTED_PROVIDERS/PROVIDER_LABELS 同口径，排除通用 'llm'）
-const llmProviderOptions = [
-  { label: 'OpenAI', value: 'openai' },
-  { label: 'DeepSeek', value: 'deepseek' },
-  { label: '通义千问', value: 'qwen' },
-  { label: '智谱', value: 'zhipu' },
-  { label: '阶跃星辰', value: 'step' },
-  { label: 'AI平', value: 'ai_ping' },
-]
-
 function getNodeOutputFields(nodeType: string): string[] {
   switch (nodeType) {
     case 'input': return ['user_input']
@@ -552,12 +526,15 @@ const buildNode = (
 ): WorkflowNode => {
   const defaultData: Record<string, unknown> = {
     systemPrompt: '', temperature: 0.7, maxTokens: 2048,
-    prompt: '', topK: 5, scoreThreshold: 0.5, condition: '',
+    prompt: '', topK: 5, scoreThreshold: 0.5,
+    // 批次六十九评审：条件节点必须有非空 condition，否则引擎 `if not condition`
+    // 直接返回 default，新节点永远不会按关键词路由。`auto` 表示自动关键词路由
+    // （translate/summarize/code/analyze），与后端既有测试口径一致。
+    condition: type === 'condition' ? 'auto' : '',
     memoryType: 'short_term', action: 'store',
     method: 'GET', url: '', timeout: 30,
     language: 'python', code: '', transformType: 'json_extract',
-    inputParams: [], outputParams: [],  // 参数引用系统
-    skillName: '', skillId: '',           // Skill 选择器
+    inputParams: [], outputParams: [],  // 参数引用系统（input/output 节点使用）
   }
   return {
     id: `${type}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -638,20 +615,6 @@ const onConnect = (params: Connection) => {
 }
 
 // ── 参数管理辅助函数 ──
-function addLlmInputParam() {
-  if (!selectedNode.value) return
-  const data = selectedNode.value.data as any
-  const params = [...(data.inputParams || [])]
-  params.push({ name: '', type: 'input', value: '' })
-  workflowStore.updateNodeData(selectedNode.value.id, { ...data, inputParams: params })
-}
-function removeLlmInputParam(idx: any) {
-  if (!selectedNode.value) return
-  const data = selectedNode.value.data as any
-  const params = [...(data.inputParams || [])]
-  params.splice(Number(idx), 1)
-  workflowStore.updateNodeData(selectedNode.value.id, { ...data, inputParams: params })
-}
 function addInputParam() {
   if (!selectedNode.value) return
   const data = selectedNode.value.data as any
@@ -682,21 +645,6 @@ function removeOutputParam(idx: any) {
 }
 
 // LLM 输出参数管理
-function addLlmOutputParam() {
-  if (!selectedNode.value) return
-  const data = selectedNode.value.data as any
-  const params = [...(data.outputParams || [])]
-  params.push({ name: '', type: 'string', description: '' })
-  workflowStore.updateNodeData(selectedNode.value.id, { ...data, outputParams: params })
-}
-function removeLlmOutputParam(idx: any) {
-  if (!selectedNode.value) return
-  const data = selectedNode.value.data as any
-  const params = [...(data.outputParams || [])]
-  params.splice(Number(idx), 1)
-  workflowStore.updateNodeData(selectedNode.value.id, { ...data, outputParams: params })
-}
-
 // TTS 参数辅助
 function addTtsInputParam() {
   if (!selectedNode.value) return
@@ -1429,7 +1377,6 @@ export function useWorkflowEditor() {
     // 并行加载所有初始化数据
     await Promise.all([
       loadNodeDefinitions(),
-      loadSkills(),
     ])
 
     const id = route.query.id as string
@@ -1502,9 +1449,6 @@ const getNodeIconComponent = (type: string) => NODE_ICON_MAP[type] || AppsOutlin
   httpMethods,
   codeLanguages,
   transformTypes,
-  skills,
-  skillsLoaded,
-  loadSkills,
   saving,
   saveStatus,
   saveStatusText,
@@ -1546,7 +1490,6 @@ const getNodeIconComponent = (type: string) => NODE_ICON_MAP[type] || AppsOutlin
   vueFlowRef,
   engineType,
   engineTypeOptions,
-  llmProviderOptions,
   autoSaveTimer,
   nodes,
   edges,
@@ -1576,14 +1519,10 @@ const getNodeIconComponent = (type: string) => NODE_ICON_MAP[type] || AppsOutlin
   onEdgeClick,
   onConnect,
   updateEdgeLabel,
-  addLlmInputParam,
-  removeLlmInputParam,
   addInputParam,
   removeInputParam,
   addOutputParam,
   removeOutputParam,
-  addLlmOutputParam,
-  removeLlmOutputParam,
   addTtsInputParam,
   removeTtsInputParam,
   addTtsOutputParam,

@@ -7,7 +7,8 @@
 
 - **被测对象**：`HybridRetriever.retrieve`（关键词+向量+RRF+MMR+后处理）。
   有意**不经** rerank / 语义缓存 / LLM 环节，且 LLM 辅助（查询改写、HyDE）关闭——
-  保证可复现。「rerank 前/后」对照与缓存链路属于 Phase 2 的逐阶段 trace 实验。
+  保证可复现。批次六十九另加独立的 **rerank 门禁**（`--rerank fake`，见 §6.5），
+  用确定性 local 适配器覆盖真实 rerank 代码路径；两条门禁分开计数，不可混写。
 - **语料**：仓库内提交的固定语料 `backend/evals/corpus/`（v1 起步为两份 fixture：
   条式《知识库服务管理办法》+ 节式《应急响应手册》；**v1.5 已扩到 8 份**：上述 2 份 +
   6 份公开法律/行政法规，见 §7）。fixture 是**评估夹具**：
@@ -183,6 +184,28 @@ make eval-ci   # 与 CI 逐位一致；门禁红/绿与 CI 相同
   Python 3.12；连续两次 `seed --recreate + run` 报告除 `generated_at`/`elapsed_ms`
   外**逐字段 bit 级一致**（证据存档在 `_orchestrate/round2/`）。CI（Linux runner +
   同版本 ES 容器）与本地逐位一致，由本门禁自身的首次运行验证。
+
+### 6.5 rerank 门禁（批次六十九，2026-12-12）
+
+上面的检索层门禁有意不经过 rerank；为了不出现「测试路径 ≠ 部署路径」，`make eval-ci`
+额外运行一条 rerank-enabled gate：
+
+```bash
+python -m evals run --embedding fake --index docmind_knowledge_eval_ci_v1 \
+  --rerank fake --out evals/reports/ci-rerank
+python -m evals compare --report evals/reports/ci-rerank/latest.json \
+  --baseline evals/baselines/ci_rerank_baseline.json
+```
+
+- **确定性 local 适配器**（`evals/deterministic_reranker.py`，`deterministic-rerank-v1`）
+  通过 `rerank(..., local_model=...)` 注入，真实执行 passage 构建、predict、稳定排序、
+  `rerank_score` 写回与 provider 上报；**无 torch / 无网络**。
+- 门禁要求每条非空结果 `rerank_provider=local`、`status=ok`、`rerank_degraded=false`；
+  任一降级或跳过 rerank 即非零退出码。报告 meta 记录 `rerank_mode/provider/status/impl`，
+  基线 protocol 也含 `rerank_mode`（off/fake 不可混比）。
+- 适配器按输入顺序给分（降序），因此指标与检索层基线一致；它的职责是覆盖部署
+  rerank 代码路径与协议，不是证明语义重排质量。真实模型质量仍由 `eval-rerank-live`
+  的 before/after 报告衡量。
 
 ## 7. v1.5（issue #512，2026-10-24）：扩语料、80 条 golden、dense/hybrid 双基线
 

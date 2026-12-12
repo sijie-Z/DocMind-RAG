@@ -154,7 +154,8 @@ kubectl apply -f deploy/k8s/02-secrets.yaml
 > `kubectl apply -f 02-secrets.yaml` 覆盖（会用空串/占位符回写）。backend 与 worker
 > 通过 `envFrom.secretRef` 注入 Secret，ConfigMap 只提供非敏感配置。
 > 若既有 Secret 中配置过 `RERANK_API_KEY`（云端 Rerank），升级时请保留该键；
-> 模板默认走本地 BGE，不包含该键。
+> 模板默认优先本地 BGE（需可选依赖 `requirements-rerank.txt`；缺失自动 fallback
+> 并暴露真实 provider），不包含该键。
 
 ## Agent Runtime worker (queue mode)
 
@@ -225,7 +226,7 @@ Key environment variables (set in `.env.docker` or the k8s Secret):
 | JWT_SECRET_KEY | Yes | 32-byte hex key for JWT signing |
 | DEEPSEEK_API_KEY | Yes | LLM API key (DeepSeek / OpenAI-compatible) |
 | EMBEDDING_API_KEY | No | Embedding API key（默认本机 Ollama，可复用 DEEPSEEK_API_KEY） |
-| RERANK_API_KEY | No | Rerank model API key（默认本地 BGE，无需） |
+| RERANK_API_KEY | No | Rerank model API key（默认优先本地 BGE，需可选依赖；缺失自动 fallback） |
 | DATABASE_URL | Yes | MySQL 连接串（含口令，仅存 k8s Secret） |
 | SCHEMA_GUARD | No | 默认 `true`：启动期校验数据库版本是否为迁移 head，落后则 exit 2 |
 | AUTO_MIGRATE | No | 默认 `false`：设为 `true` 才允许启动期兜底执行 `alembic upgrade head`（并发副本勿开） |

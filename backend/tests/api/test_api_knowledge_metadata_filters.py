@@ -134,7 +134,11 @@ def test_kb_id_filters_and_document_ids_are_forwarded_exactly(client: TestClient
 
     assert response.status_code == 200, response.text
     mock_ks.search_knowledge_with_meta.assert_awaited_once()
-    assert mock_ks.search_knowledge_with_meta.await_args.kwargs == {
+    kwargs = dict(mock_ks.search_knowledge_with_meta.await_args.kwargs)
+    # 批次六十九：每次检索都传 rerank 状态 sink（可变字典，由 pipeline 填充）；
+    # 它不属于检索入参契约，断言类型后从精确契约里剔除。
+    assert isinstance(kwargs.pop("rerank_status_sink"), dict)
+    assert kwargs == {
         "query": "合同",
         "organization_id": 1,
         "top_k": 7,

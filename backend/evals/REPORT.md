@@ -156,5 +156,5 @@ make eval-ci           # CI 门禁（hybrid，7 项指标 + 基线比对）
 ## 限制
 
 - fake 模式的数字只反映「确定性伪嵌入 + 检索管道」的行为面，**不可**与 live （真实 embedding）数字混比；对外引用必须标注 `mode=fake/live`、日期、语料 commit。
-- 本报告不经过 rerank / 语义缓存 / LLM 改写；live rerank 报告由 `python -m evals.live_rerank` 生成（缺少真实 provider 时只提供占位报告，绝不伪造数字）。
+- 本报告不经过 rerank / 语义缓存 / LLM 改写；live rerank 报告由 `python -m evals.live_rerank` 生成（缺少真实 provider 时只提供占位报告，绝不伪造数字）。批次六十九另有 `run --rerank fake` 门禁（确定性 local 适配器，基线 `evals/baselines/ci_rerank_baseline.json`），只覆盖 rerank 代码路径，不与本报告的检索层数字混写。
 - Wilson 区间按二项比例计算；未引入 bootstrap（重采样单位与收益未论证）。

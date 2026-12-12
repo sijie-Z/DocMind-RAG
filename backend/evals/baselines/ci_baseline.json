@@ -5,6 +5,8 @@
   "protocol": {
     "embedding_mode": "fake",
     "retriever_mode": "hybrid",
+    "rerank_mode": "off",
+    "rerank_impl": null,
     "embedding_impl": "hash-bigram-char-v1 (dim=256)",
     "dataset_id": "docmind_clause_v1_5",
     "dataset_version": 1,

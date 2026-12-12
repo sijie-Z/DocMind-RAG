@@ -64,14 +64,27 @@ def build_report(
     corpus_digest: str | None = None,
     git_commit: str | None = None,
     provenance_mode: str,
+    rerank_mode: str = "off",
+    rerank_impl: str | None = None,
 ) -> dict:
     """构建报告 dict（可直接 json.dump 到文件）。
 
     ``provenance_mode`` 必填：漏传必须立刻 TypeError，而不是静默写成默认值
     ——否则报告会把「不知道跑在哪个原文模式」伪装成 compat。
+
+    ``rerank_mode``（批次六十九）：off = 既有检索层门禁（不经过 rerank）；
+    fake = 确定性 local 适配器覆盖真实 rerank 代码路径。provider/status 从
+    逐条运行记录聚合，报告不得只凭参数宣称「跑过 rerank」。
     """
     outcomes = [run.outcome for run in runs]
     aggregates = aggregate(outcomes, cutoffs=cutoffs)
+    rerank_providers = sorted({r.rerank_provider for r in runs if r.rerank_provider})
+    # 「实际运行过的 provider」汇总：空结果/缓存命中的 none 不算覆盖了重排路径。
+    active_rerank_providers = [p for p in rerank_providers if p != "none"]
+    rerank_statuses: dict[str, int] = {}
+    for run in runs:
+        if run.rerank_status:
+            rerank_statuses[run.rerank_status] = rerank_statuses.get(run.rerank_status, 0) + 1
     return {
         "meta": {
             "phase": 1.5,
@@ -101,6 +114,18 @@ def build_report(
             "text_basis_counts": aggregates["counts"].get("text_basis", {}),
             "es_version": es_version,
             "llm_assist": False,
+            # 批次六十九：rerank 门禁的协议与真实性字段。provider/status 从
+            # 逐条观测聚合；rerank_mode=fake 时若任何一条降级，runner 直接红。
+            "rerank_mode": rerank_mode,
+            "rerank_impl": rerank_impl,
+            "rerank_provider": (
+                active_rerank_providers[0]
+                if len(active_rerank_providers) == 1
+                else ("mixed" if active_rerank_providers else "none")
+            ),
+            "rerank_providers": rerank_providers,
+            "rerank_status_counts": rerank_statuses,
+            "rerank_degraded": any(r.rerank_degraded for r in runs),
             "generated_at": generated_at or datetime.now(UTC).isoformat(timespec="seconds"),
         },
         "aggregates": aggregates,
@@ -124,6 +149,9 @@ def build_report(
                 "strategy": run.outcome.strategy,
                 "elapsed_ms": round(run.elapsed_ms, 1),
                 "degraded": run.degraded,
+                "rerank_provider": run.rerank_provider,
+                "rerank_status": run.rerank_status,
+                "rerank_degraded": run.rerank_degraded,
                 "critical": run.item.critical,
                 "notes": run.item.notes,
                 "gold": [loc.label() for loc in run.item.gold],
