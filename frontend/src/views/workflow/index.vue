@@ -172,6 +172,61 @@
     <n-drawer v-model:show="showHistory" :width="560" placement="right">
       <n-drawer-content :title="t('workflow.history.title')" closable>
         <div data-testid="workflow-history-drawer">
+        <n-card
+          size="small"
+          class="mb-3"
+          :title="t('workflow.history.pausedTitle')"
+          data-testid="workflow-paused-section"
+        >
+          <n-spin :show="pausedLoading">
+            <div v-if="pausedExecutions.length" class="space-y-2">
+              <div
+                v-for="item in pausedExecutions"
+                :key="item.id"
+                class="rounded-md border border-gray-200 dark:border-gray-700 p-3"
+                data-testid="workflow-paused-row"
+                :data-execution-id="item.id"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <div class="text-sm font-medium" data-testid="workflow-paused-reason">
+                    {{ item.pause_reason || t('workflow.history.unknownPauseReason') }}
+                  </div>
+                  <n-tag size="small" type="warning">{{ t('workflow.history.status.paused') }}</n-tag>
+                </div>
+                <div class="mt-1 text-xs text-gray-500">
+                  {{ item.approval_node_id || '-' }}
+                  <span v-if="item.created_at"> · {{ formatDateTime(item.created_at, locale) }}</span>
+                </div>
+                <div class="mt-2 flex gap-2">
+                  <n-button
+                    size="tiny"
+                    type="primary"
+                    :loading="pauseActionLoading === item.id"
+                    data-testid="workflow-paused-approve"
+                    @click="approvePausedExecution(item)"
+                  >
+                    {{ t('workflow.history.resume') }}
+                  </n-button>
+                  <n-button
+                    size="tiny"
+                    tertiary
+                    type="error"
+                    :disabled="pauseActionLoading === item.id"
+                    data-testid="workflow-paused-reject"
+                    @click="openRejectModal(item)"
+                  >
+                    {{ t('workflow.history.reject') }}
+                  </n-button>
+                </div>
+              </div>
+            </div>
+            <n-empty
+              v-else
+              size="small"
+              :description="pausedError ? t('workflow.history.pausedLoadFailed') : t('workflow.history.pausedEmpty')"
+            />
+          </n-spin>
+        </n-card>
         <n-spin :show="historyLoading">
           <n-data-table
             v-if="historyRows.length"
@@ -218,6 +273,36 @@
         </div>
       </n-drawer-content>
     </n-drawer>
+
+    <!-- 批次七十一：拒绝审批（原因进入执行记录与审计） -->
+    <n-modal
+      v-model:show="showRejectModal"
+      preset="card"
+      :title="t('workflow.history.rejectTitle')"
+      :style="{ width: '440px' }"
+      data-testid="workflow-reject-modal"
+    >
+      <n-input
+        v-model:value="rejectReason"
+        type="textarea"
+        :placeholder="t('workflow.history.rejectReasonPlaceholder')"
+        :autosize="{ minRows: 3, maxRows: 6 }"
+        data-testid="workflow-reject-reason"
+      />
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <n-button @click="showRejectModal = false">{{ t('common.cancel') }}</n-button>
+          <n-button
+            type="error"
+            :loading="pauseActionLoading != null"
+            data-testid="workflow-reject-confirm"
+            @click="confirmRejectExecution"
+          >
+            {{ t('workflow.history.reject') }}
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
   </div>
 </template>
 
@@ -242,7 +327,9 @@ import {
   useDialog,
   NEmpty,
   NResult,
-  NSkeleton
+  NSkeleton,
+  NModal,
+  NCard
 } from 'naive-ui'
 import { useDedupedMessage } from '@/utils/message'
 import { getErrorMessage } from '@/utils/apiError'
@@ -253,7 +340,7 @@ import {
   HardwareChipOutline, ChatbubbleEllipsesOutline, VolumeHighOutline, EnterOutline, ExitOutline,
   CompassOutline, AppsOutline
 } from '@vicons/ionicons5'
-import { getWorkflows, getWorkflow, deleteWorkflow as deleteWorkflowApi, createWorkflow, getExecutions, getExecution, type WorkflowConfig, type ExecutionSummary, type NodeResultItem } from '@/api/workflow'
+import { getWorkflows, getWorkflow, deleteWorkflow as deleteWorkflowApi, createWorkflow, getExecutions, getExecution, getPausedExecutions, resumeWorkflowExecution, rejectWorkflowExecution, type WorkflowConfig, type ExecutionSummary, type NodeResultItem, type PausedExecution } from '@/api/workflow'
 import { apiUnwrap } from '@/utils/apiUnwrap'
 import dayjs from 'dayjs'
 
@@ -288,6 +375,72 @@ const selectedExecution = ref<{
 } | null>(null)
 
 const historyTotal = ref(0)
+
+// ── 批次七十一：待审批执行（HITL）────────────────────────────────────
+const pausedExecutions = ref<PausedExecution[]>([])
+const pausedLoading = ref(false)
+const pausedError = ref(false)
+const pauseActionLoading = ref<number | null>(null)
+const showRejectModal = ref(false)
+const rejectTarget = ref<PausedExecution | null>(null)
+const rejectReason = ref('')
+
+const loadPausedExecutions = async (workflowId: number) => {
+  pausedLoading.value = true
+  pausedError.value = false
+  try {
+    const res = await getPausedExecutions({ workflow_id: workflowId, limit: 50 }, { silent: true })
+    const data = apiUnwrap<{ items?: PausedExecution[] } | null>(res)
+    pausedExecutions.value = data?.items || []
+  } catch {
+    pausedError.value = true
+    pausedExecutions.value = []
+  } finally {
+    pausedLoading.value = false
+  }
+}
+
+const approvePausedExecution = async (item: PausedExecution) => {
+  if (!item.resume_token) return
+  pauseActionLoading.value = item.id
+  try {
+    await resumeWorkflowExecution(item.id, {
+      decision: 'approve',
+      resume_token: item.resume_token,
+    })
+    message.success(t('workflow.history.resumeSuccess'))
+    await Promise.all([loadPausedExecutions(item.workflow_id), refreshHistory(item.workflow_id)])
+  } catch (error: unknown) {
+    message.error(t('workflow.history.resumeFailed') + '：' + getErrorMessage(error, t('common.tryAgain')))
+  } finally {
+    pauseActionLoading.value = null
+  }
+}
+
+const openRejectModal = (item: PausedExecution) => {
+  rejectTarget.value = item
+  rejectReason.value = ''
+  showRejectModal.value = true
+}
+
+const confirmRejectExecution = async () => {
+  const item = rejectTarget.value
+  if (!item?.resume_token) return
+  pauseActionLoading.value = item.id
+  try {
+    await rejectWorkflowExecution(item.id, {
+      reason: rejectReason.value.trim() || undefined,
+      resume_token: item.resume_token,
+    })
+    showRejectModal.value = false
+    message.success(t('workflow.history.rejectSuccess'))
+    await Promise.all([loadPausedExecutions(item.workflow_id), refreshHistory(item.workflow_id)])
+  } catch (error: unknown) {
+    message.error(t('workflow.history.rejectFailed') + '：' + getErrorMessage(error, t('common.tryAgain')))
+  } finally {
+    pauseActionLoading.value = null
+  }
+}
 
 const nodeStatusType = (status: string) =>
   status === 'failed' ? 'error' : status === 'completed' ? 'success' : 'default'
@@ -407,6 +560,7 @@ const openHistory = async (workflowId: number) => {
   selectedExecution.value = null
   historyLoading.value = true
   historyError.value = false
+  void loadPausedExecutions(workflowId)
   try {
     const res = await getExecutions({ workflow_id: workflowId, limit: 50 })
     const data = apiUnwrap<{ items: ExecutionSummary[]; total: number } | null>(res)
@@ -419,6 +573,18 @@ const openHistory = async (workflowId: number) => {
     historyTotal.value = 0
   } finally {
     historyLoading.value = false
+  }
+}
+
+/** 审批动作后刷新执行历史（不重复拉暂停列表）。 */
+const refreshHistory = async (workflowId: number) => {
+  try {
+    const res = await getExecutions({ workflow_id: workflowId, limit: 50 })
+    const data = apiUnwrap<{ items: ExecutionSummary[]; total: number } | null>(res)
+    historyRows.value = data?.items || []
+    historyTotal.value = data?.total || 0
+  } catch {
+    // 历史刷新失败不清空已显示数据。
   }
 }
 

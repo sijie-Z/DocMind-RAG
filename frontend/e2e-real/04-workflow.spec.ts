@@ -119,4 +119,57 @@ test.describe('workflow editor and execution versioning', () => {
     const items = (await history.json())?.data?.items ?? []
     expect(items.some((item: { version_number?: number }) => item.version_number === 1)).toBe(true)
   })
+
+  test('paused approval can be resumed from the history drawer', async ({ page, api }) => {
+    const created = await api.post('/api/v1/workflows/', {
+      data: {
+        name: `E2E approval ${SEED.run_id}`,
+        flow_data: {
+          nodes: [
+            {
+              id: 'in1',
+              type: 'input',
+              data: { prompt: '{{input}}' },
+              position: { x: 0, y: 0 },
+            },
+            {
+              id: 'ap1',
+              type: 'approval',
+              data: { reason: 'E2E approval required', timeoutSeconds: 3600 },
+              position: { x: 1, y: 0 },
+            },
+            { id: 'out1', type: 'output', data: {}, position: { x: 2, y: 0 } },
+          ],
+          edges: [
+            { id: 'e1', source: 'in1', target: 'ap1' },
+            { id: 'e2', source: 'ap1', target: 'out1' },
+          ],
+        },
+      },
+    })
+    expect(created.ok()).toBeTruthy()
+    const workflowId = (await created.json()).data.id as number
+
+    const executed = await api.post(
+      `/api/v1/workflows/${workflowId}/execute?stream=false`,
+      { data: { text: 'e2e approval' } },
+    )
+    expect(executed.ok()).toBeTruthy()
+    const paused = (await executed.json()).data
+    expect(paused.status).toBe('paused')
+
+    await page.goto('/workflow')
+    await page
+      .locator(`[data-testid="workflow-history"][data-workflow-id="${workflowId}"]`)
+      .click()
+    const row = page.locator(
+      `[data-testid="workflow-paused-row"][data-execution-id="${paused.execution_id}"]`,
+    )
+    await expect(row).toBeVisible({ timeout: 30_000 })
+    await expect(row.locator('[data-testid="workflow-paused-reason"]')).toContainText(
+      'E2E approval required',
+    )
+    await row.locator('[data-testid="workflow-paused-approve"]').click()
+    await expect(row).toHaveCount(0, { timeout: 30_000 })
+  })
 })

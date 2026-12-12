@@ -701,6 +701,70 @@
             </n-alert>
           </template>
 
+          <!-- 批次七十一：HITL 人工审批节点 -->
+          <template v-if="selectedNode.type === 'approval'">
+            <n-alert type="info" title="人工审批节点（HITL）">
+              执行到这里会暂停并持久化检查点；在调试面板或执行历史中通过「继续/拒绝」恢复。
+              超时未处理会收口为 timed_out。
+            </n-alert>
+            <div>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">暂停原因</label>
+              <n-input v-model:value="nodeData.reason" placeholder="例如：需要主管审批" class="mt-1" />
+            </div>
+            <div>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">审批超时(秒)</label>
+              <n-input-number v-model:value="nodeData.timeoutSeconds" :min="1" :max="604800" class="mt-1 w-full" />
+            </div>
+          </template>
+
+          <!-- 批次七十一：有界循环节点 -->
+          <template v-else-if="selectedNode.type === 'loop'">
+            <n-alert type="info" title="循环节点">
+              环只允许经过 loop 节点。请从 loop 节点连出 label 为 <code>continue</code> 与
+              <code>exit</code> 的两条边；达到 maxIterations 后自动走 exit。
+            </n-alert>
+            <div>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">最大循环次数</label>
+              <n-input-number v-model:value="nodeData.maxIterations" :min="1" :max="100" class="mt-1 w-full" />
+            </div>
+          </template>
+
+          <!-- 批次七十一：子流程节点 -->
+          <template v-else-if="selectedNode.type === 'subworkflow'">
+            <n-alert type="info" title="子流程节点">
+              调用同一组织内可见的工作流；子执行独立记录并关联父执行。映射值为
+              <code v-pre>{{input.text}}</code> / <code v-pre>{{context.key}}</code> 形式。
+            </n-alert>
+            <div>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">工作流 ID</label>
+              <n-input v-model:value="nodeData.workflowId" placeholder="例如：12" class="mt-1" />
+            </div>
+            <div>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">版本</label>
+              <n-input v-model:value="nodeData.version" placeholder="latest 或版本号" class="mt-1" />
+            </div>
+            <div>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">输入映射(JSON)</label>
+              <n-input
+                v-model:value="subworkflowInputMappingText"
+                type="textarea"
+                placeholder='{"text": "{{input.text}}"}'
+                :autosize="{ minRows: 3, maxRows: 8 }"
+                class="mt-1 font-mono"
+              />
+            </div>
+            <div>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">输出映射(JSON)</label>
+              <n-input
+                v-model:value="subworkflowOutputMappingText"
+                type="textarea"
+                placeholder='{"child_answer": "output"}'
+                :autosize="{ minRows: 3, maxRows: 8 }"
+                class="mt-1 font-mono"
+              />
+            </div>
+          </template>
+
           <!-- API调用节点配置 -->
           <template v-if="selectedNode.type === 'api_call'">
             <div>
@@ -798,22 +862,58 @@
             </div>
           </n-card>
 
+          <!-- 批次七十一：HITL 暂停（审批原因 + 继续/拒绝） -->
+          <n-card
+            v-if="pausedExecution"
+            :title="t('workflow.editor.approvalRequired')"
+            size="small"
+            class="shadow-sm"
+            data-testid="workflow-approval-card"
+          >
+            <div class="space-y-3">
+              <div class="text-sm">
+                <span class="text-gray-500">{{ t('workflow.editor.approvalReason') }}: </span>
+                <span data-testid="workflow-approval-reason">{{ pausedExecution.reason || '-' }}</span>
+              </div>
+              <div v-if="pausedExecution.expiresAt" class="text-xs text-gray-500">
+                {{ t('workflow.editor.approvalExpires') }}: {{ pausedExecution.expiresAt }}
+              </div>
+              <div class="flex gap-2">
+                <n-button
+                  type="primary"
+                  data-testid="workflow-approval-approve"
+                  @click="resumePausedExecution('approve')"
+                >
+                  {{ t('workflow.editor.continueRun') }}
+                </n-button>
+                <n-button
+                  type="error"
+                  tertiary
+                  data-testid="workflow-approval-reject"
+                  @click="resumePausedExecution('reject', t('workflow.editor.defaultRejectReason'))"
+                >
+                  {{ t('workflow.editor.rejectRun') }}
+                </n-button>
+              </div>
+            </div>
+          </n-card>
+
           <!-- 执行状态 -->
-          <n-card v-if="executing || executionResults.length > 0" title="执行状态" size="small" class="shadow-sm">
+          <n-card v-if="executing || executionResults.length > 0 || pausedExecution" title="执行状态" size="small" class="shadow-sm">
             <div class="space-y-3">
               <div class="flex items-center justify-between">
                 <span class="text-sm">进度</span>
                 <n-progress
                   type="line"
                   :percentage="executionProgress"
-                  :status="executionStatus === 'failed' ? 'error' : executionStatus === 'success' ? 'success' : 'default'"
+                  :status="executionStatus === 'failed' ? 'error' : executionStatus === 'success' ? 'success' : executionStatus === 'paused' ? 'warning' : 'default'"
                   :show-indicator="false"
                   class="w-32"
                 />
               </div>
               <div class="flex items-center justify-between text-sm text-gray-500">
                 <span>已完成: {{ completedNodes }} / {{ executionResults.length }} 节点</span>
-                <n-tag :type="executionStatus === 'success' ? 'success' : executionStatus === 'failed' ? 'error' : 'info'" size="small">
+                <n-tag :type="executionStatus === 'success' ? 'success' : executionStatus === 'failed' ? 'error' : executionStatus === 'paused' ? 'warning' : 'info'" size="small">
                   {{ statusText }}
                 </n-tag>
               </div>
@@ -1080,9 +1180,12 @@ const {
   selectedNodeId,
   selectedNode,
   nodeData,
+  subworkflowInputMappingText,
+  subworkflowOutputMappingText,
   executionResults,
   executionLogs,
   finalOutput,
+  pausedExecution,
   executionStatus,
   executionProgress,
   completedNodes,
@@ -1119,6 +1222,7 @@ const {
   autoSave,
   openDebugPanel,
   executeWorkflow,
+  resumePausedExecution,
   openLoadModal,
   loadWorkflowById,
   handleCreateNew,

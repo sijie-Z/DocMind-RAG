@@ -37,7 +37,10 @@ export interface WorkflowEdge {
   label?: string
   animated?: boolean
   markerEnd?: string | { type: string; color?: string }
+  /** Vue Flow 渲染类型（smoothstep/default…），与执行语义无关。 */
   type?: string
+  /** 批次七十一：显式执行边类型 normal/condition/parallel/error；缺省按源节点推导。 */
+  edgeType?: 'normal' | 'condition' | 'parallel' | 'error'
 }
 
 export interface WorkflowConfig {
@@ -154,6 +157,8 @@ export interface NodeResultItem {
   completed_at?: string | null
   // 引擎字段名为 duration（毫秒）（schemas/workflow.py:84-86）；旧声明 duration_ms 为死键
   duration?: number | null
+  // 批次七十一：循环/恢复场景下的尝试序号（从 1 开始）。
+  attempt?: number
 }
 
 export interface ExecutionSummary {
@@ -167,13 +172,38 @@ export interface ExecutionSummary {
   started_at?: string | null
   completed_at?: string | null
   created_at: string
+  parent_execution_id?: number | null
 }
 
+/** 批次七十一：暂停中的执行（HITL 待审批）。 */
+export interface PausedExecution {
+  id: number
+  workflow_id: number
+  workflow_name?: string | null
+  status: string
+  approval_node_id?: string | null
+  pause_reason?: string | null
+  expires_at?: string | null
+  resume_token?: string | null
+  started_at?: string | null
+  created_at?: string | null
+}
+
+/**
+ * 执行结果（流式 complete / 非流式响应）。
+ * 批次七十一：HITL 暂停时 status="paused" + pause/resume_token；取消时
+ * status="cancelled"。success=false 仍表示节点失败。
+ */
 export interface ExecutionResult {
   execution_id: number
   status: string
+  success?: boolean
+  paused?: boolean
+  pause?: { node_id?: string; reason?: string; expires_at?: string | null } | null
+  resume_token?: string | null
   output?: Record<string, unknown>
   node_results?: NodeResultItem[]
+  error?: string
 }
 
 // API 函数
@@ -376,6 +406,49 @@ export const getExecutions = async (params: {
   limit?: number
 } = {}) => {
   return request.get('/workflows/executions', { params })
+}
+
+// ── HITL / 暂停恢复（批次七十一）──────────────────────────────────────────
+
+/** 暂停中的执行列表（待审批；过期项由后端收口为 timed_out）。 */
+export const getPausedExecutions = async (
+  params: { workflow_id?: number; limit?: number } = {},
+  options?: SilentRequestOptions,
+) => {
+  return request.get('/workflows/executions/paused', {
+    params,
+    ...(options?.silent ? SILENT_HEADERS : {}),
+  })
+}
+
+/** 恢复暂停执行：approve 继续 / reject 拒绝（终态）。 */
+export const resumeWorkflowExecution = async (
+  executionId: number,
+  body: { decision: 'approve' | 'reject'; comment?: string; resume_token: string },
+) => {
+  return request.post(`/workflows/executions/${executionId}/resume`, body)
+}
+
+/** 拒绝暂停执行（便捷入口；reason 进入执行记录 error_message 与审计）。 */
+export const rejectWorkflowExecution = async (
+  executionId: number,
+  body: { reason?: string; resume_token: string },
+) => {
+  return request.post(`/workflows/executions/${executionId}/reject`, body)
+}
+
+/** 取消执行（pending/running/paused → cancelled，清理暂停令牌与检查点）。 */
+export const cancelWorkflowExecution = async (executionId: number) => {
+  return request.post(`/workflows/executions/${executionId}/cancel`)
+}
+
+/** 严格图校验（入口/终点/可达/环/边类型）；不运行工作流。 */
+export const validateWorkflow = async (workflowId: number, options?: SilentRequestOptions) => {
+  return request.post(
+    `/workflows/${workflowId}/validate`,
+    {},
+    options?.silent ? SILENT_HEADERS : undefined,
+  )
 }
 
 // ── 版本（批次五十一）──────────────────────────────────────────────────

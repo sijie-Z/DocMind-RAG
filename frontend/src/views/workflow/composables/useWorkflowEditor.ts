@@ -23,6 +23,7 @@ import { useUserStore } from '@/stores/user'
 import {
   getWorkflow, createWorkflow, updateWorkflow, executeWorkflowStream, getWorkflows, getNodeDefinitions,
   getWorkflowVersions, diffWorkflowVersions, publishWorkflowVersion, rollbackWorkflow,
+  resumeWorkflowExecution, rejectWorkflowExecution,
   type Workflow, type WorkflowNode, type WorkflowEdge, type WorkflowConfig, type NodeDefinition,
   type WorkflowVersionSummary, type WorkflowVersionDiff,
 } from '@/api/workflow'
@@ -73,8 +74,12 @@ const nodeDefinitions = ref<NodeDefinition[]>([])
 const nodeDefsLoaded = ref(false)
 const nodeDefsByCategory = computed(() => {
   const groups: Record<string, NodeDefinition[]> = {}
-  for (const def of nodeDefinitions.value) {
-    if (UNAVAILABLE_NODE_TYPES.has(def.node_type)) continue
+  const seen = new Set<string>()
+  // 动态定义优先；API 尚未包含的新节点（批次七十一 approval/loop/subworkflow）
+  // 由硬编码回退补齐，保证引擎支持的能力在节点面板可见。
+  for (const def of [...nodeDefinitions.value, ...FALLBACK_NODES]) {
+    if (UNAVAILABLE_NODE_TYPES.has(def.node_type) || seen.has(def.node_type)) continue
+    seen.add(def.node_type)
     const cat = def.category || 'other'
     if (!groups[cat]) groups[cat] = []
     groups[cat].push(def)
@@ -110,6 +115,9 @@ const FALLBACK_NODES: NodeDefinition[] = [
   { id: 0, node_type: 'code', name: '代码执行', category: 'data', description: '执行Python代码' },
   { id: 0, node_type: 'api_call', name: 'API调用', category: 'data', description: 'HTTP请求' },
   { id: 0, node_type: 'transform', name: '数据转换', category: 'data', description: 'JSON/文本处理' },
+  { id: 0, node_type: 'approval', name: '人工审批', category: 'logic', description: '暂停等待人工通过/拒绝（HITL）' },
+  { id: 0, node_type: 'loop', name: '循环', category: 'logic', description: '有界循环（maxIterations）' },
+  { id: 0, node_type: 'subworkflow', name: '子流程', category: 'data', description: '调用另一个工作流并按映射回传结果' },
 ]
 
 // 在 template 中使用的动态节点列表（回退到硬编码）
@@ -299,11 +307,39 @@ const selectedNodeId = computed(() => workflowStore.selectedNode?.id)
 const selectedNode = computed(() => workflowStore.selectedNode)
 const selectedEdge = computed(() => workflowStore.selectedEdge)
 const nodeData = computed(() => (selectedNode.value?.data ?? {}) as Record<string, any>)
+// 子流程输入/输出映射：以 JSON 文本编辑，非法 JSON 不写回（保留上次有效值）。
+const subworkflowInputMappingText = computed({
+  get: () => JSON.stringify(nodeData.value.inputMapping || {}, null, 2),
+  set: (value: string) => {
+    if (!selectedNode.value) return
+    try {
+      const parsed = JSON.parse(value || '{}')
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        workflowStore.updateNodeData(selectedNode.value.id, { inputMapping: parsed })
+      }
+    } catch { /* 编辑中的非法 JSON 不落库 */ }
+  },
+})
+const subworkflowOutputMappingText = computed({
+  get: () => JSON.stringify(nodeData.value.outputMapping || {}, null, 2),
+  set: (value: string) => {
+    if (!selectedNode.value) return
+    try {
+      const parsed = JSON.parse(value || '{}')
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        workflowStore.updateNodeData(selectedNode.value.id, { outputMapping: parsed })
+      }
+    } catch { /* 编辑中的非法 JSON 不落库 */ }
+  },
+})
 const executionResults = computed(() => workflowStore.executionResults)
 const executionLogs = computed(() => workflowStore.executionLogs)
 const finalOutput = computed(() => workflowStore.finalOutput)
+// 批次七十一：HITL 暂停信息（执行停在审批节点）。
+const pausedExecution = computed(() => workflowStore.pausedExecution)
 
 const executionStatus = computed(() => {
+  if (pausedExecution.value) return 'paused'
   if (executionResults.value.length === 0) return 'idle'
   if (executionResults.value.some(r => r.status === 'failed')) return 'failed'
   // 引擎成功态为 "completed"（ExecutionStatus，workflow_engine.py:37-42）——
@@ -325,7 +361,8 @@ const statusText = computed(() => {
     idle: '等待执行',
     running: '执行中',
     success: '执行成功',
-    failed: '执行失败'
+    failed: '执行失败',
+    paused: t('workflow.editor.waitingApproval'),
   }
   return map[executionStatus.value] || '未知'
 })
@@ -535,6 +572,9 @@ const buildNode = (
     method: 'GET', url: '', timeout: 30,
     language: 'python', code: '', transformType: 'json_extract',
     inputParams: [], outputParams: [],  // 参数引用系统（input/output 节点使用）
+    // 批次七十一：HITL / 循环 / 子流程节点默认配置。
+    reason: '', timeoutSeconds: 86400, maxIterations: 3,
+    workflowId: '', version: 'latest', inputMapping: {}, outputMapping: {},
   }
   return {
     id: `${type}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -1064,6 +1104,8 @@ const openDebugPanel = () => {
 
 // 在途流式执行的停止函数（组件卸载/重开执行时中止底层 SSE 请求）
 let stopActiveExecution: (() => void) | null = null
+// 当前流式执行的 execution_id（workflow_start 首帧记录；暂停恢复用）
+let activeExecutionId: number | null = null
 
 const executeWorkflow = async () => {
   if (!testInput.value.trim()) {
@@ -1114,6 +1156,33 @@ const executeWorkflow = async () => {
       { text: testInput.value },
       (event, data) => {
         switch (event) {
+          case 'workflow_start': {
+            // 端点自定义首帧：{execution_id, workflow_name}
+            const d = data as { execution_id?: number }
+            activeExecutionId = typeof d.execution_id === 'number' ? d.execution_id : null
+            break
+          }
+          case 'workflow_paused': {
+            // 批次七十一：审批节点暂停（HITL）；不是失败，等待人工通过/拒绝。
+            const d = data as {
+              execution_id?: number
+              node_id?: string
+              reason?: string
+              resume_token?: string
+              expires_at?: string | null
+            }
+            workflowStore.markExecutionPaused({
+              executionId: d.execution_id ?? activeExecutionId ?? 0,
+              reason: d.reason,
+              resumeToken: d.resume_token,
+              nodeId: d.node_id,
+              expiresAt: d.expires_at,
+            })
+            workflowStore.addExecutionLog(
+              `⏸ ${t('workflow.editor.executionPausedLog', { reason: d.reason || '-' })}`,
+            )
+            break
+          }
           case 'node_start': {
             // 实时帧 {node_id, node_type, timestamp}（workflow_engine.py:816-820）
             executingNodeId.value = (data as { node_id?: string }).node_id ?? null
@@ -1149,9 +1218,30 @@ const executeWorkflow = async () => {
           }
           case 'complete': {
             // 引擎总体结果 {success,output,node_outputs,context,memory}
-            // （workflow_engine.py:1008-1016）；success=false 时带 error 摘要
-            const engineResult = (data ?? {}) as { success?: boolean; output?: unknown; error?: string }
-            if (engineResult.success === false) {
+            // （workflow_engine.py:1008-1016）；success=false 时带 error 摘要。
+            // 批次七十一：status=paused 时是 HITL 暂停，不是成功也不是失败。
+            const engineResult = (data ?? {}) as {
+              success?: boolean
+              status?: string
+              paused?: boolean
+              pause?: { node_id?: string; reason?: string; expires_at?: string | null }
+              resume_token?: string
+              execution_id?: number
+              output?: unknown
+              error?: string
+            }
+            if (engineResult.status === 'paused' || engineResult.paused === true) {
+              workflowStore.markExecutionPaused({
+                executionId: engineResult.execution_id ?? activeExecutionId ?? 0,
+                reason: engineResult.pause?.reason,
+                resumeToken: engineResult.resume_token,
+                nodeId: engineResult.pause?.node_id,
+                expiresAt: engineResult.pause?.expires_at,
+              })
+              workflowStore.addExecutionLog(
+                `⏸ ${t('workflow.editor.executionPausedLog', { reason: engineResult.pause?.reason || '-' })}`,
+              )
+            } else if (engineResult.success === false) {
               const errorText = engineResult.error || t('workflow.editor.executionFailed')
               workflowStore.markExecutionFailed(errorText)
               workflowStore.addExecutionLog(`❌ 执行失败: ${errorText}`)
@@ -1185,7 +1275,88 @@ const executeWorkflow = async () => {
   })
 }
 
-// ── 工作流加载列表 ──
+// ── HITL：暂停恢复/拒绝（批次七十一）──────────────────────────────────
+const resumePausedExecution = async (decision: 'approve' | 'reject', reason = '') => {
+  const pause = workflowStore.pausedExecution
+  if (!pause?.executionId || !pause.resumeToken) return
+  executing.value = true
+  try {
+    const response =
+      decision === 'approve'
+        ? await resumeWorkflowExecution(pause.executionId, {
+            decision: 'approve',
+            comment: reason || undefined,
+            resume_token: pause.resumeToken,
+          })
+        : await rejectWorkflowExecution(pause.executionId, {
+            reason: reason || undefined,
+            resume_token: pause.resumeToken,
+          })
+    const data = apiUnwrap<{
+      status?: string
+      node_results?: Array<{
+        node_id: string
+        node_type?: string
+        status: string
+        output?: unknown
+        error?: string
+        duration?: number | null
+      }>
+      output?: unknown
+      pause?: { node_id?: string; reason?: string; expires_at?: string | null } | null
+      resume_token?: string | null
+      error_message?: string | null
+    } | null>(response)
+
+    for (const item of data?.node_results || []) {
+      workflowStore.updateNodeExecution({
+        nodeId: item.node_id,
+        nodeType: item.node_type ?? '',
+        status: item.status === 'failed' ? 'failed' : item.status === 'running' ? 'running' : 'completed',
+        output: (item.output as Record<string, unknown> | undefined) ?? undefined,
+        error: item.error,
+        duration: item.duration ?? undefined,
+      })
+    }
+
+    if (data?.status === 'paused') {
+      workflowStore.markExecutionPaused({
+        executionId: pause.executionId,
+        reason: data.pause?.reason,
+        resumeToken: data.resume_token,
+        nodeId: data.pause?.node_id,
+        expiresAt: data.pause?.expires_at,
+      })
+      workflowStore.addExecutionLog(`⏸ ${t('workflow.editor.executionPausedLog', { reason: data.pause?.reason || '-' })}`)
+    } else if (data?.status === 'rejected' || data?.status === 'cancelled') {
+      workflowStore.markExecutionFailed(data.error_message || t('workflow.editor.executionRejected'))
+      workflowStore.addExecutionLog(`❌ ${data.error_message || t('workflow.editor.executionRejected')}`)
+      message.warning(t('workflow.editor.executionRejected'))
+    } else if (data?.status === 'failed') {
+      const errorText = data.error_message || t('workflow.editor.executionFailed')
+      workflowStore.markExecutionFailed(errorText)
+      workflowStore.addExecutionLog(`❌ 执行失败: ${errorText}`)
+      message.error(t('workflow.editor.executionFailed'))
+    } else {
+      const engineResult = (data?.output ?? {}) as { output?: unknown }
+      workflowStore.setExecutionComplete(
+        (engineResult.output ?? null) as Record<string, unknown> | string | null,
+      )
+      workflowStore.addExecutionLog('✅ 工作流执行成功!')
+      message.success(t('workflow.editor.resumeSuccess'))
+    }
+  } catch (error: unknown) {
+    const err = error as { response?: { data?: { detail?: string } } }
+    const detail = err.response?.data?.detail || t('workflow.editor.resumeFailed')
+    workflowStore.addExecutionLog(`❌ ${detail}`)
+    message.error(detail)
+  } finally {
+    executing.value = false
+    executingNodeId.value = null
+  }
+}
+
+
 async function openLoadModal() {
   showLoadModal.value = true
   loadingWorkflows.value = true
@@ -1415,6 +1586,9 @@ const NODE_ICON_MAP: Record<string, unknown> = {
   code: CodeSlashOutline,
   api_call: GlobeOutline,
   transform: SyncOutline,
+  approval: CheckmarkCircleOutline,
+  loop: SyncOutline,
+  subworkflow: GitBranchOutline,
 }
 
 const getNodeIconComponent = (type: string) => NODE_ICON_MAP[type] || AppsOutline
@@ -1497,9 +1671,12 @@ const getNodeIconComponent = (type: string) => NODE_ICON_MAP[type] || AppsOutlin
   selectedNode,
   selectedEdge,
   nodeData,
+  subworkflowInputMappingText,
+  subworkflowOutputMappingText,
   executionResults,
   executionLogs,
   finalOutput,
+  pausedExecution,
   executionStatus,
   executionProgress,
   completedNodes,
@@ -1536,6 +1713,7 @@ const getNodeIconComponent = (type: string) => NODE_ICON_MAP[type] || AppsOutlin
   autoSave,
   openDebugPanel,
   executeWorkflow,
+  resumePausedExecution,
   openLoadModal,
   loadWorkflowById,
   handleCreateNew,

@@ -40,6 +40,14 @@ export const useWorkflowStore = defineStore('workflow', () => {
   const executionResults = ref<NodeExecutionResult[]>([])
   const executionLogs = ref<string[]>([])
   const finalOutput = ref<Record<string, unknown> | string | null>(null)
+  // 批次七十一：HITL 暂停（等待审批）。非空 = 当前执行停在审批节点。
+  const pausedExecution = ref<{
+    executionId: number
+    reason: string
+    resumeToken: string
+    nodeId?: string
+    expiresAt?: string | null
+  } | null>(null)
 
   // Actions
   const setNodes = (newNodes: WorkflowNode[]) => {
@@ -142,6 +150,7 @@ export const useWorkflowStore = defineStore('workflow', () => {
     executionResults.value = []
     executionLogs.value = []
     finalOutput.value = null
+    pausedExecution.value = null
   }
 
   const addExecutionLog = (log: string) => {
@@ -160,12 +169,36 @@ export const useWorkflowStore = defineStore('workflow', () => {
 
   const setExecutionComplete = (output: Record<string, unknown> | string | null) => {
     isExecuting.value = false
+    pausedExecution.value = null
     finalOutput.value = output
+  }
+
+  /** 批次七十一：执行暂停在审批节点（等待人工通过/拒绝）。 */
+  const markExecutionPaused = (info: {
+    executionId: number
+    reason?: string | null
+    resumeToken?: string | null
+    nodeId?: string | null
+    expiresAt?: string | null
+  }) => {
+    isExecuting.value = false
+    pausedExecution.value = {
+      executionId: info.executionId,
+      reason: info.reason || '',
+      resumeToken: info.resumeToken || '',
+      nodeId: info.nodeId || undefined,
+      expiresAt: info.expiresAt || null,
+    }
+  }
+
+  const clearExecutionPause = () => {
+    pausedExecution.value = null
   }
 
   /** 整次执行失败：写入一条失败结果，让 executionStatus 判为 failed。 */
   const markExecutionFailed = (error: string) => {
     isExecuting.value = false
+    pausedExecution.value = null
     finalOutput.value = null
     updateNodeExecution({
       nodeId: '__workflow__',
@@ -180,6 +213,7 @@ export const useWorkflowStore = defineStore('workflow', () => {
     executionResults.value = []
     executionLogs.value = []
     finalOutput.value = null
+    pausedExecution.value = null
   }
 
   // 获取 flowData 用于保存
@@ -192,7 +226,17 @@ export const useWorkflowStore = defineStore('workflow', () => {
     //  - animated/markerEnd 后端无字段（保存即剥离），渲染侧由 VueFlow
     //    defaultEdgeOptions 统一兜底（editor.vue :default-edge-options，
     //    vue-flow parseEdge 对全部边合并默认项），不再进入持久化载荷伪装“已保存”。
-    edges: edges.value.map(e => ({ id: e.id, source: e.source, target: e.target, sourceHandle: e.sourceHandle, targetHandle: e.targetHandle, label: e.label }))
+    edges: edges.value.map(e => ({
+      id: e.id,
+      source: e.source,
+      target: e.target,
+      sourceHandle: e.sourceHandle,
+      targetHandle: e.targetHandle,
+      label: e.label,
+      // 批次七十一：显式执行边类型必须持久化（normal/condition/parallel/error）；
+      // 丢弃会让并行 fan-out / error 分支在保存后退化为按源节点推导。
+      ...(e.edgeType ? { edgeType: e.edgeType } : {}),
+    }))
   })
 
   return {
@@ -210,6 +254,7 @@ export const useWorkflowStore = defineStore('workflow', () => {
     executionResults,
     executionLogs,
     finalOutput,
+    pausedExecution,
 
     // Actions
     setNodes,
@@ -229,6 +274,8 @@ export const useWorkflowStore = defineStore('workflow', () => {
     addExecutionLog,
     updateNodeExecution,
     setExecutionComplete,
+    markExecutionPaused,
+    clearExecutionPause,
     markExecutionFailed,
     resetExecution,
     getFlowData
