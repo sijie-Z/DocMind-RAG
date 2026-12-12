@@ -9,10 +9,13 @@
 
 from __future__ import annotations
 
-import pytest
+from datetime import UTC, datetime
 
-from app.services.workflow_engine import WorkflowCancelledError
-from tests.unit._batch71_helpers import CountingEngine, config, edge, node
+import pytest
+from langchain_core.messages import HumanMessage
+
+from app.services.workflow_engine import NodeExecutor, WorkflowCancelledError
+from tests.unit._batch71_helpers import CountingEngine, StubEngine, config, edge, node
 
 
 def _approval_config():
@@ -49,6 +52,12 @@ async def test_approval_node_pauses_with_checkpoint_and_token():
     assert result["pause"]["node_id"] == "approval"
     assert result["pause"]["reason"] == "需要主管审批"
     assert result["resume_token"]
+    # 审批超时必须是时区感知 UTC：本地墙钟会让超时比较偏移 +8h。
+    expires_at = datetime.fromisoformat(result["pause"]["expires_at"])
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    delta = (expires_at - datetime.now(UTC)).total_seconds()
+    assert 3590 <= delta <= 3610, f"expires_at 不是 ~1h UTC: {delta}s"
     assert engine.paused is True
     # 暂停之前只执行了 start；approval 未执行、after/out 未执行。
     assert engine.calls == ["start"]
@@ -109,6 +118,96 @@ async def test_completed_node_outputs_are_replayed_not_reexecuted():
     assert engine.calls == [], "已完成节点被重复执行"
     assert engine.last_checkpoint["state"]["context"]["marker_start"] is True
     assert engine.last_checkpoint["node_status"]["start"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_resume_does_not_duplicate_completed_state_updates_or_message_dicts():
+    """批准恢复：checkpoint 已含 start 增量时，DB node-run 回放不得再 merge。
+
+    旧缺陷：resume 无条件把 DB state_updates 再 merge 一次 → messages 出现两条
+    相同历史，且 DB JSON 的 dict 消息未还原为 HumanMessage，LLM 节点读到原始 dict。
+    """
+    config_obj = _approval_config()
+    seen_messages: list[list[tuple[str, str]]] = []
+
+    class MessageEngine(CountingEngine):
+        def get_executor(self, node_obj: NodeExecutor) -> NodeExecutor:
+            if node_obj.id == "start":
+                engine_ref = self
+
+                class _Start(NodeExecutor):
+                    async def execute(self, state):
+                        engine_ref.calls.append("start")
+                        return {
+                            "messages": [HumanMessage(content="hello")],
+                            "node_outputs": {"start": {"ok": True}},
+                            "context": {"marker_start": True},
+                        }
+
+                return _Start(node_obj, {})
+
+            if node_obj.id == "after":
+
+                class _After(NodeExecutor):
+                    async def execute(self, state):
+                        seen_messages.append(
+                            [
+                                (type(message).__name__, getattr(message, "content", ""))
+                                for message in state.get("messages", [])
+                            ]
+                        )
+                        return {
+                            "node_outputs": {"after": {"ok": True}},
+                            "context": {"marker_after": True},
+                        }
+
+                return _After(node_obj, {})
+            return super().get_executor(node_obj)
+
+    paused = MessageEngine(config_obj)
+    await paused.execute({})
+    checkpoint = paused.last_checkpoint
+    assert checkpoint is not None
+
+    # 模拟 DB 中 start 的 state_updates（JSON 化消息为 dict）。
+    db_updates = {
+        "start": {
+            "messages": [{"type": "human", "content": "hello"}],
+            "node_outputs": {"start": {"ok": True}},
+            "context": {"marker_start": True},
+        }
+    }
+    resumed = MessageEngine(
+        config_obj,
+        resume_checkpoint=checkpoint,
+        approval_decision="approved",
+        completed_node_outputs=db_updates,
+    )
+    result = await resumed.execute({})
+
+    assert result["success"] is True, result
+    assert seen_messages, "after 节点未执行"
+    assert seen_messages[0] == [("HumanMessage", "hello")], (
+        f"恢复后消息重复/类型漂移: {seen_messages[0]}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_initial_run_enforces_total_duration_timeout():
+    """首跑也必须武装 deadline（旧实现仅 resume_checkpoint 时计算）。"""
+    config_obj = config(
+        [node("start"), node("slow"), node("after")],
+        [edge("e1", "start", "slow"), edge("e2", "slow", "after")],
+        timeout_seconds=1,
+    )
+    engine = StubEngine(config_obj, {"slow": (1.2, False)})
+    result = await engine.execute({})
+
+    assert result["success"] is False
+    assert "时长" in (result.get("error") or ""), result
+    assert engine.tracker.calls == ["start", "slow"], "超时后仍执行了 after"
+    results = {item.node_id: item for item in engine.get_node_results()}
+    assert results["slow"].status == "completed"
 
 
 @pytest.mark.asyncio

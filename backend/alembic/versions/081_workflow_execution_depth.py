@@ -106,7 +106,7 @@ def _create_node_runs_table(tables: set[str]) -> None:
         sa.Column("started_at", sa.DateTime(), nullable=True, comment="开始时间"),
         sa.Column("completed_at", sa.DateTime(), nullable=True, comment="完成时间"),
         sa.Column("duration_ms", sa.Integer(), nullable=True, comment="耗时（毫秒）"),
-        sa.Column("created_at", sa.DateTime(), nullable=True, comment="创建时间"),
+        sa.Column("created_at", sa.DateTime(), nullable=False, comment="创建时间"),
         sa.UniqueConstraint(
             "execution_id",
             "node_id",

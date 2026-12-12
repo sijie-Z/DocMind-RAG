@@ -256,6 +256,57 @@ async def test_resume_rejects_wrong_token(audit_calls):
 
 
 @pytest.mark.asyncio
+async def test_resume_lease_blocks_duplicate_engine_until_stale(audit_calls):
+    """同一执行被恢复引擎持有 lease 时重复 resume 409；租约过期后允许接管。"""
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        paused = await _execute_paused(factory, workflow_id)
+        from datetime import UTC, datetime, timedelta
+
+        from app.models.workflow import WorkflowExecution
+
+        async with factory() as session:
+            row = await session.get(WorkflowExecution, paused["execution_id"])
+            checkpoint = dict(row.checkpoint_json)
+            checkpoint["saved_at"] = datetime.now(UTC).isoformat()
+            row.status = "running"
+            row.resume_token = "lease:active"
+            row.checkpoint_json = checkpoint
+            await session.commit()
+
+        blocked = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/executions/{paused['execution_id']}/resume",
+            json={"decision": "approve", "resume_token": paused["resume_token"]},
+        )
+        assert blocked.status_code == 409, blocked.text
+        execution = await _execution_row(factory, paused["execution_id"])
+        assert execution.status == "running"
+
+        # 租约过期（模拟 worker 崩溃）→ 新恢复请求接管并完成。
+        async with factory() as session:
+            row = await session.get(WorkflowExecution, paused["execution_id"])
+            checkpoint = dict(row.checkpoint_json)
+            checkpoint["saved_at"] = (datetime.now(UTC) - timedelta(seconds=3600)).isoformat()
+            row.checkpoint_json = checkpoint
+            await session.commit()
+
+        resumed = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/executions/{paused['execution_id']}/resume",
+            json={"decision": "approve", "resume_token": paused["resume_token"]},
+        )
+        assert resumed.status_code == 200, resumed.text
+        execution = await _execution_row(factory, paused["execution_id"])
+        assert execution.status == "completed"
+        assert execution.resume_token is None
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_reject_endpoint_terminal_and_audited(audit_calls):
     db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
     try:
@@ -312,6 +363,38 @@ async def test_paused_timeout_expires_to_timed_out(audit_calls):
         listing = await _call(factory, "GET", "/api/v1/workflows/executions/paused")
         ids = [item["id"] for item in listing.json()["data"]["items"]]
         assert paused["execution_id"] not in ids
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_conditional_finalize_never_overwrites_cancelled_execution():
+    """cancel 与完成竞态：条件 UPDATE 只允许 pending/running，不覆盖已取消终态。"""
+    from app.api.v1.endpoints.workflow import _conditional_execution_update
+    from app.models.workflow import WorkflowExecution
+
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        async with factory() as session:
+            execution = WorkflowExecution(
+                workflow_id=workflow_id,
+                status="cancelled",
+                input_data={"text": "x"},
+            )
+            session.add(execution)
+            await session.commit()
+            execution_id = execution.id
+
+        async with factory() as session:
+            updated = await _conditional_execution_update(
+                session,
+                execution_id,
+                ("pending", "running"),
+                {"status": "completed", "error_message": None},
+            )
+            assert updated is False
+            row = await session.get(WorkflowExecution, execution_id)
+            assert row.status == "cancelled"
     finally:
         await db_engine.dispose()
 

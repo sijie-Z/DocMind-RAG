@@ -163,6 +163,20 @@ class TestInvalidGraphs:
         )
         assert any("未经 loop 节点的环" in issue for issue in issues)
 
+    def test_cycle_entered_through_non_loop_node_rejected(self):
+        """环入口必须直接连 loop：从 body 进入会让 body 等待 loop 回边而死锁。"""
+        issues = _issues(
+            node("in", "input"),
+            node("loop", "loop"),
+            node("body"),
+            node("out", "output"),
+            edge("e1", "in", "body"),
+            edge("e2", "body", "loop"),
+            edge("e3", "loop", "body", label="continue"),
+            edge("e4", "loop", "out", label="exit"),
+        )
+        assert any("环只能从 loop 节点进入" in issue for issue in issues)
+
     def test_loop_without_exit_rejected(self):
         issues = _issues(
             node("in", "input"),

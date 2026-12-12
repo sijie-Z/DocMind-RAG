@@ -278,6 +278,16 @@ def analyze_workflow_graph(
                 ]
                 if not outside:
                     issues.append(f"循环节点 {loop_node} 没有环外出口，循环无法终止")
+            # 环的入口必须直接连到 loop 节点：若从环内普通节点进入，该节点
+            # 的入边同时来自环外与环内，join 语义会等待尚未执行的 loop 回边
+            # （运行时死锁）。校验期直接拒绝这种图。
+            loop_set = set(loop_nodes)
+            for member in component:
+                if member in loop_set:
+                    continue
+                for edge in incoming[member]:
+                    if component_of.get(edge.source) != component_of[member]:
+                        issues.append(f"环只能从 loop 节点进入：外部边 {edge.id} 指向 {member}")
 
     reachable: set[str] = set()
     if strict and node_by_id:

@@ -13,7 +13,7 @@ import re
 import secrets
 import traceback
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from typing import Any, TypedDict
 
@@ -238,16 +238,30 @@ def _to_jsonable(value: Any) -> Any:
     return str(value)
 
 
+def _utcnow_aware() -> datetime:
+    """时区感知 UTC 时间（deadline / 审批超时比较专用；DB 列仍存 naive UTC）。"""
+    return datetime.now(UTC)
+
+
 def _parse_datetime(value: Any) -> datetime | None:
-    """宽容解析 checkpoint 里的 ISO 时间串（恢复/超时判定用）。"""
+    """宽容解析 checkpoint 里的 ISO 时间串，统一返回时区感知 UTC。
+
+    本地墙钟（无时区）按 UTC 解释：checkpoint 由服务端写入，历史数据也是
+    UTC 语义；绝不再把 naive 值当本地时间参与比较（批次七十一评审 +8h 缺口）。
+    """
+    parsed: datetime | None = None
     if isinstance(value, datetime):
-        return value
-    if not isinstance(value, str) or not value:
+        parsed = value
+    elif isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed is None:
         return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
-    except ValueError:
-        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def _restore_message(value: Any) -> Any:
@@ -1545,18 +1559,28 @@ class WorkflowEngine:
         except (TypeError, ValueError):
             duration = hard_duration
         self.timeout_seconds = max(1, min(duration, hard_duration))
-        self.deadline = deadline
-        if self.deadline is None and self.resume_checkpoint:
-            started_raw = self.resume_checkpoint.get("started_at")
-            started = _parse_datetime(started_raw)
+        checkpoint_started = (
+            _parse_datetime(self.resume_checkpoint.get("started_at"))
+            if self.resume_checkpoint
+            else None
+        )
+        if self.resume_checkpoint:
             budget_seconds = self.resume_checkpoint.get("timeout_seconds")
             try:
                 if budget_seconds is not None:
                     self.timeout_seconds = min(self.timeout_seconds, int(budget_seconds))
             except (TypeError, ValueError):
                 pass
-            if started is not None:
-                self.deadline = started + timedelta(seconds=self.timeout_seconds)
+        if deadline is not None:
+            self.deadline = (
+                deadline if deadline.tzinfo is not None else deadline.replace(tzinfo=UTC)
+            )
+        elif checkpoint_started is not None:
+            # 恢复执行沿用原始开始时间（跨重启不重置时长预算）。
+            self.deadline = checkpoint_started + timedelta(seconds=self.timeout_seconds)
+        else:
+            # 首跑同样必须武装 deadline；此前仅在 resume 时计算，首跑超时形同虚设。
+            self.deadline = _utcnow_aware() + timedelta(seconds=self.timeout_seconds)
 
         self.paused = False
         self.pause_info: dict[str, Any] | None = None
@@ -2216,7 +2240,7 @@ class WorkflowEngine:
             members = set(cycle)
             for node_id in cycle:
                 self._cycle_by_node[node_id] = members
-        self._started_at = datetime.now()
+        self._started_at = _utcnow_aware()
         self._step_count = 0
         checkpoint = self.resume_checkpoint
         if checkpoint:
@@ -2283,9 +2307,16 @@ class WorkflowEngine:
                 continue
             if self._node_status[node_id] not in {"completed", "pending"}:
                 continue
-            _merge_state_updates(state, updates)
-            if self._node_status[node_id] != "completed":
-                replays.append(node_id)
+            if self._node_status[node_id] == "completed":
+                # checkpoint state 已经包含该节点增量；DB 记录再 merge 一次会
+                # 重复 messages/context（LLM 会看到两条相同历史）。completed
+                # 节点只在 checkpoint 落后（状态仍 pending）时才回放。
+                continue
+            normalized = dict(updates)
+            if isinstance(normalized.get("messages"), list):
+                normalized["messages"] = [_restore_message(item) for item in normalized["messages"]]
+            _merge_state_updates(state, normalized)
+            replays.append(node_id)
             self._node_status[node_id] = "completed"
         for node_id in replays:
             self._resolve_outgoing(self.nodes[node_id], "completed", state)
@@ -2308,7 +2339,7 @@ class WorkflowEngine:
         node = self.nodes.get(node_id)
         if node is None:
             return
-        now = datetime.now()
+        now = _utcnow_aware()
         attempt = self._attempts.get(node_id, 0) + 1
         self._attempts[node_id] = attempt
         output = {
@@ -2360,7 +2391,7 @@ class WorkflowEngine:
             raise RuntimeError(f"工作流执行步数超过上限 {hard_steps}（疑似死循环）")
 
     def _check_deadline(self) -> None:
-        if self.deadline is not None and datetime.now() > self.deadline:
+        if self.deadline is not None and _utcnow_aware() > self.deadline:
             raise WorkflowDurationExceededError(
                 f"工作流执行超过总时长上限 {self.timeout_seconds} 秒，已中止"
             )
@@ -2542,7 +2573,8 @@ class WorkflowEngine:
                 "pending_approval": pending_approval,
                 "tokens_used": self._tokens_used,
                 "cost_used": self._cost_used,
-                "paused_at": datetime.now().isoformat() if status == "paused" else None,
+                "saved_at": _utcnow_aware().isoformat(),
+                "paused_at": _utcnow_aware().isoformat() if status == "paused" else None,
             }
         )
 
@@ -2649,7 +2681,7 @@ class WorkflowEngine:
             seconds = int(getattr(settings, "WORKFLOW_DEFAULT_APPROVAL_TIMEOUT_SECONDS", 86400))
         hard = max(1, int(getattr(settings, "WORKFLOW_HARD_APPROVAL_TIMEOUT_SECONDS", 604800)))
         seconds = max(1, min(seconds, hard))
-        return (datetime.now() + timedelta(seconds=seconds)).isoformat()
+        return (_utcnow_aware() + timedelta(seconds=seconds)).isoformat()
 
     def _finalize_payload(self, state: WorkflowState, status: str) -> dict[str, Any]:
         final_output = (state.get("context") or {}).get("final_output", "")

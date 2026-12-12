@@ -207,6 +207,9 @@ class AISettings(BaseSettings):
     WORKFLOW_MAX_STEPS: int = Field(default=5_000, ge=1)
     WORKFLOW_DEFAULT_APPROVAL_TIMEOUT_SECONDS: int = Field(default=86_400, ge=1)
     WORKFLOW_HARD_APPROVAL_TIMEOUT_SECONDS: int = Field(default=604_800, ge=1)
+    # 恢复租约：一次恢复运行持有 lease token；租约内重复 resume 返回 409，
+    # 超过该窗口视为 worker 已崩溃，允许新的恢复接管。
+    WORKFLOW_RESUME_LEASE_SECONDS: int = Field(default=120, ge=1)
 
     # Local LLM (Ollama / LocalAI)
     ENABLE_LOCAL_LLM: bool = False

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -29,14 +29,29 @@ RESUMABLE_STATUSES = frozenset({"paused", "running"})
 
 
 def _as_datetime(value: Any) -> datetime | None:
+    """DB DateTime 列口径：naive UTC（node run 的 started_at/completed_at）。"""
+    parsed = _as_utc_datetime(value)
+    return parsed.replace(tzinfo=None) if parsed is not None else None
+
+
+def _as_utc_datetime(value: Any) -> datetime | None:
+    """时区感知 UTC：审批超时比较必须与引擎 `_utcnow_aware()` 同口径。
+
+    naive 时间按 UTC 解释；历史 checkpoint 的本地墙钟错误不再放大成 +8h。
+    """
+    parsed: datetime | None = None
     if isinstance(value, datetime):
-        return value
-    if isinstance(value, str) and value:
+        parsed = value
+    elif isinstance(value, str) and value:
         try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
             return None
-    return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 def session_factory_for(db: AsyncSession) -> async_sessionmaker[AsyncSession]:
@@ -161,8 +176,8 @@ def approval_expired(execution: WorkflowExecution) -> bool:
     info = checkpoint_pause_info(execution)
     if not info:
         return False
-    expires_at = _as_datetime(info.get("expires_at"))
-    return expires_at is not None and utcnow() > expires_at
+    expires_at = _as_utc_datetime(info.get("expires_at"))
+    return expires_at is not None and datetime.now(UTC) > expires_at
 
 
 async def expire_overdue_paused(db: AsyncSession, execution: WorkflowExecution) -> bool:

@@ -7,6 +7,8 @@ import hmac
 import inspect
 import json
 import logging
+import secrets
+from datetime import UTC, datetime
 from typing import Any
 
 import anyio
@@ -16,6 +18,7 @@ from sqlalchemy import and_, desc, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import AsyncSessionLocal, get_db
 from app.core.security import (
     get_current_user,
@@ -352,6 +355,43 @@ def _execution_db_callbacks(
     return checkpoint_callback, node_run_callback, write_lock
 
 
+def _checkpoint_saved_at(checkpoint: Any) -> datetime | None:
+    """checkpoint 最近保存时间（时区感知 UTC）；旧快照缺失时返回 None。"""
+    if not isinstance(checkpoint, dict):
+        return None
+    raw = checkpoint.get("saved_at")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+async def _conditional_execution_update(
+    db: AsyncSession,
+    execution_id: int,
+    allowed_statuses: tuple[str, ...],
+    values: dict[str, Any],
+) -> bool:
+    """仅当执行仍处于允许状态时落终态（cancel/completion 竞态的最后防线）。
+
+    取消与完成并发时，先提交者获胜：条件 UPDATE rowcount=0 表示状态已被
+    对方迁移，调用方必须读回真实状态而不是覆盖。
+    """
+    result = await db.execute(
+        update(WorkflowExecution)
+        .where(
+            WorkflowExecution.id == execution_id,
+            WorkflowExecution.status.in_(allowed_statuses),
+        )
+        .values(**values)
+    )
+    await db.commit()
+    return result.rowcount == 1
+
+
 def _make_cancel_check(db: AsyncSession, execution_id: int, lock: asyncio.Lock):
     """每个超步前查询执行状态；用户取消后引擎 fail-closed 中止。"""
 
@@ -451,6 +491,7 @@ def _make_subworkflow_runner(
                 subworkflow_depth=depth,
                 workflow_chain=list(chain),
                 deadline=deadline,
+                quota_check=_workflow_quota_check(effective_org_id, current_user.id),
             )
             if remaining_tokens is not None:
                 child_engine.max_tokens = (
@@ -482,6 +523,13 @@ def _make_subworkflow_runner(
             raise ValueError(f"子流程执行失败: {exc}") from exc
 
         async with lock:
+            await _record_workflow_token_usage(
+                engine=child_engine,
+                db=db,
+                organization_id=effective_org_id,
+                user_id=current_user.id,
+                request=None,
+            )
             child_status = result.get("status")
             if child_status == "paused":
                 child_execution.status = "failed"
@@ -927,29 +975,47 @@ async def get_workflow_version(
 @router.post("/{workflow_id}/validate", response_model=dict[str, Any])
 async def validate_workflow_config(
     workflow_id: int,
+    version_number: int | None = Query(None, ge=1),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """执行前的严格图校验（不运行工作流）。
 
-    保存只做结构性 preflight（编辑器允许中间态），真正可执行性在这里
-    提前暴露：入口/终点/不可达/环/深度/边类型/条件默认边等。
+    默认校验当前草稿；传入 ``version_number`` 时校验该固定版本快照——发布前
+    应显式校验即将发布的 target，而不是只看草稿（两者可能不同）。
     """
     workflow, _org_id = await _get_visible_workflow(db, workflow_id, current_user)
-    raw = workflow.flow_data
+    target_version = None
+    if version_number is not None:
+        target_version = await get_version_by_number(db, workflow.id, version_number)
+        if target_version is None:
+            raise NotFoundError(detail="版本不存在")
+        raw = target_version.flow_data
+    else:
+        raw = workflow.flow_data
+    target = {
+        "version_number": (target_version.version_number if target_version is not None else None),
+        "source": "version" if target_version is not None else "draft",
+    }
     if not raw:
-        return {"success": True, "data": {"valid": False, "issues": ["工作流配置为空"]}}
+        return {
+            "success": True,
+            "data": {"valid": False, "issues": ["工作流配置为空"], **target},
+        }
     try:
         config = WorkflowConfig(**raw)
     except Exception as exc:  # noqa: BLE001
         return {
             "success": True,
-            "data": {"valid": False, "issues": [f"工作流配置非法: {exc}"]},
+            "data": {"valid": False, "issues": [f"工作流配置非法: {exc}"], **target},
         }
     try:
         analysis = validate_workflow_graph(config)
     except WorkflowGraphValidationError as exc:
-        return {"success": True, "data": {"valid": False, "issues": exc.issues}}
+        return {
+            "success": True,
+            "data": {"valid": False, "issues": exc.issues, **target},
+        }
     return {
         "success": True,
         "data": {
@@ -958,6 +1024,7 @@ async def validate_workflow_config(
             "entry_id": analysis.entry_id,
             "end_ids": list(analysis.end_ids),
             "depth": analysis.depth,
+            **target,
         },
     }
 
@@ -1128,22 +1195,36 @@ async def execute_workflow(
 
     if stream:
         # 流式执行 - 使用 SSE
+        # 事件泵与收口可能在回滚/断连后运行；主键先缓存，避免 ORM 属性过期
+        # 在同步上下文触发 MissingGreenlet。
+        stream_execution_id = execution.id
+
         # #281：失败收尾助手——执行记录必须落 failed（错误信息 + 完成时间），
         # 不再因事件序列化等异常永卡 running。rollback 先行：异常可能来自上一次
         # commit 失败（会话处于 PendingRollback，直接 commit 会再抛）；收尾自身
         # 失败只记日志、不向上抛——不得掩盖原始错误，也不得吞掉事件流收口。
         async def mark_execution_failed(error_text: str | None) -> None:
+            # rollback 会 expire ORM 属性；同步 f-string/参数取值前先缓存主键，
+            # 否则在事件泵同步上下文里触发 MissingGreenlet。
+            execution_id = stream_execution_id
             try:
                 await db.rollback()
             except Exception:
                 pass
             try:
-                execution.status = "failed"
-                execution.error_message = error_text
-                execution.completed_at = utcnow()
-                await db.commit()
+                await _conditional_execution_update(
+                    db,
+                    execution_id,
+                    ("pending", "running"),
+                    {
+                        "status": "failed",
+                        "error_message": error_text,
+                        "completed_at": utcnow(),
+                        "resume_token": None,
+                    },
+                )
             except Exception as finalize_err:
-                logger.warning(f"执行记录（id={execution.id}）failed 收尾失败: {finalize_err}")
+                logger.warning(f"执行记录（id={execution_id}）failed 收尾失败: {finalize_err}")
 
         async def event_generator():
             # 批次十四 B1：每次执行只记一次账（成功/失败/异常出口共用此闸）。
@@ -1185,16 +1266,19 @@ async def execute_workflow(
                 # 2) 独立 session 收口（正常完成/已失败的行不覆盖）。
                 try:
                     async with AsyncSessionLocal() as final_db:
-                        row = await final_db.get(WorkflowExecution, execution.id)
-                        if row is not None and row.status in ("pending", "running"):
-                            row.status = "failed"
-                            row.error_message = "客户端断开或取消，工作流执行已中止"
-                            row.completed_at = utcnow()
-                            if engine is not None:
-                                row.node_results = [
-                                    r.model_dump(mode="json") for r in engine.get_node_results()
-                                ]
-                            await final_db.commit()
+                        values: dict[str, Any] = {
+                            "status": "failed",
+                            "error_message": "客户端断开或取消，工作流执行已中止",
+                            "completed_at": utcnow(),
+                            "resume_token": None,
+                        }
+                        if engine is not None:
+                            values["node_results"] = [
+                                r.model_dump(mode="json") for r in engine.get_node_results()
+                            ]
+                        await _conditional_execution_update(
+                            final_db, stream_execution_id, ("pending", "running"), values
+                        )
                         # 3) 已发生但尚未记账的 LLM 用量补记（成功路径已记则跳过）。
                         if not usage_recorded:
                             usage_recorded = True
@@ -1227,7 +1311,7 @@ async def execute_workflow(
                     quota_check=_workflow_quota_check(effective_org_id, current_user.id),
                 )
                 checkpoint_cb, node_run_cb, write_lock = _execution_db_callbacks(
-                    db, execution_id=execution.id, workflow_id=workflow_id
+                    db, execution_id=stream_execution_id, workflow_id=workflow_id
                 )
                 if hasattr(engine, "set_checkpoint_callback"):
                     engine.set_checkpoint_callback(checkpoint_cb)
@@ -1242,7 +1326,7 @@ async def execute_workflow(
                         )
                     )
                 if hasattr(engine, "set_cancel_check"):
-                    engine.set_cancel_check(_make_cancel_check(db, execution.id, write_lock))
+                    engine.set_cancel_check(_make_cancel_check(db, stream_execution_id, write_lock))
 
                 # 收集所有事件
                 events_queue = asyncio.Queue()
@@ -1253,10 +1337,10 @@ async def execute_workflow(
                 engine.set_event_callback(callback)
                 if hasattr(engine, "workflow_id"):
                     engine.workflow_id = workflow_id
-                    engine.execution_id = execution.id
+                    engine.execution_id = stream_execution_id
 
                 # 发送开始事件
-                yield f"event: workflow_start\ndata: {json.dumps({'execution_id': execution.id, 'workflow_name': workflow.name}, ensure_ascii=False)}\n\n"
+                yield f"event: workflow_start\ndata: {json.dumps({'execution_id': stream_execution_id, 'workflow_name': workflow.name}, ensure_ascii=False)}\n\n"
 
                 # 更新执行状态
                 execution.status = "running"
@@ -1288,21 +1372,29 @@ async def execute_workflow(
                             if result_status == "paused":
                                 # HITL：执行暂停不是终态——持久化 checkpoint 与
                                 # 一次性恢复令牌，等待 resume/reject/超时收口。
-                                execution.status = "paused"
-                                execution.checkpoint_json = getattr(engine, "last_checkpoint", None)
-                                execution.resume_token = event_data.get("resume_token")
-                                execution.checkpoint_version = 1
-                                execution.output_data = event_data
-                                execution.node_results = [
-                                    r.model_dump(mode="json") for r in engine.get_node_results()
-                                ]
-                                await db.commit()
+                                await _conditional_execution_update(
+                                    db,
+                                    stream_execution_id,
+                                    ("pending", "running"),
+                                    {
+                                        "status": "paused",
+                                        "checkpoint_json": getattr(engine, "last_checkpoint", None),
+                                        "resume_token": event_data.get("resume_token"),
+                                        "checkpoint_version": 1,
+                                        "output_data": event_data,
+                                        "node_results": [
+                                            r.model_dump(mode="json")
+                                            for r in engine.get_node_results()
+                                        ],
+                                    },
+                                )
+                                await db.refresh(execution)
                                 await record_usage_once()
                                 await audit_service.log_activity(
                                     current_user.id,
                                     "workflow_execution_pause",
                                     target_type="workflow_execution",
-                                    target_id=str(execution.id),
+                                    target_id=str(stream_execution_id),
                                     detail=(
                                         f"node={(event_data.get('pause') or {}).get('node_id')}"
                                     ),
@@ -1312,10 +1404,14 @@ async def execute_workflow(
                                     "event: done\ndata: "
                                     + json.dumps(
                                         {
-                                            "success": True,
-                                            "status": "paused",
-                                            "execution_id": execution.id,
-                                            "resume_token": execution.resume_token,
+                                            "success": execution.status == "paused",
+                                            "status": execution.status,
+                                            "execution_id": stream_execution_id,
+                                            "resume_token": (
+                                                execution.resume_token
+                                                if execution.status == "paused"
+                                                else None
+                                            ),
                                         },
                                         ensure_ascii=False,
                                     )
@@ -1323,15 +1419,23 @@ async def execute_workflow(
                                 )
                                 break
                             if result_status == "cancelled":
-                                execution.status = "cancelled"
-                                execution.error_message = event_data.get("error")
-                                execution.completed_at = utcnow()
-                                execution.output_data = event_data
-                                execution.resume_token = None
-                                execution.node_results = [
-                                    r.model_dump(mode="json") for r in engine.get_node_results()
-                                ]
-                                await db.commit()
+                                await _conditional_execution_update(
+                                    db,
+                                    stream_execution_id,
+                                    ("pending", "running", "paused"),
+                                    {
+                                        "status": "cancelled",
+                                        "error_message": event_data.get("error"),
+                                        "completed_at": utcnow(),
+                                        "output_data": event_data,
+                                        "resume_token": None,
+                                        "node_results": [
+                                            r.model_dump(mode="json")
+                                            for r in engine.get_node_results()
+                                        ],
+                                    },
+                                )
+                                await db.refresh(execution)
                                 await record_usage_once()
                                 yield (
                                     "event: done\ndata: "
@@ -1339,7 +1443,7 @@ async def execute_workflow(
                                         {
                                             "success": False,
                                             "status": "cancelled",
-                                            "execution_id": execution.id,
+                                            "execution_id": stream_execution_id,
                                         },
                                         ensure_ascii=False,
                                     )
@@ -1350,22 +1454,35 @@ async def execute_workflow(
                             # 落终态——节点失败时记录 failed + error_message，
                             # 此前无条件 completed）
                             result_ok = event_data.get("success") is not False
-                            if result_ok:
-                                execution.status = "completed"
-                            else:
-                                execution.status = "failed"
-                                execution.error_message = (
-                                    event_data.get("error") or "工作流节点执行失败"
-                                )
-                            execution.completed_at = utcnow()
-                            execution.output_data = event_data
-                            # mode="json"：node_results 含 datetime（started_at/completed_at），
-                            # python 模式的 datetime 对象写不进 JSON 列（StatementError:
-                            # Object of type datetime is not JSON serializable）
-                            execution.node_results = [
-                                r.model_dump(mode="json") for r in engine.get_node_results()
-                            ]
-                            await db.commit()
+                            final_status = "completed" if result_ok else "failed"
+                            await _conditional_execution_update(
+                                db,
+                                stream_execution_id,
+                                ("pending", "running", "paused"),
+                                {
+                                    "status": final_status,
+                                    "error_message": (
+                                        None
+                                        if result_ok
+                                        else (event_data.get("error") or "工作流节点执行失败")
+                                    ),
+                                    "completed_at": utcnow(),
+                                    "output_data": event_data,
+                                    "resume_token": None,
+                                    # mode="json"：node_results 含 datetime，python 模式
+                                    # 的 datetime 对象写不进 JSON 列。
+                                    "node_results": [
+                                        r.model_dump(mode="json") for r in engine.get_node_results()
+                                    ],
+                                },
+                            )
+                            await db.refresh(execution)
+                            result_ok = execution.status == "completed"
+                            event_data = {
+                                **event_data,
+                                "status": execution.status,
+                                "success": result_ok,
+                            }
                             # 成功/节点失败都真实消耗了 LLM token：落账一次。
                             await record_usage_once()
 
@@ -1386,7 +1503,7 @@ async def execute_workflow(
                             # error 事件后照常补发 done，评审 r201p2 实测口径）——工作流
                             # 的全部失败出口（workflow_error 事件、事件泵异常、外层异常）
                             # 都是先 error 再 done，客户端始终能等到流终信号。
-                            yield f"event: done\ndata: {json.dumps({'success': False, 'execution_id': execution.id}, ensure_ascii=False)}\n\n"
+                            yield f"event: done\ndata: {json.dumps({'success': False, 'execution_id': stream_execution_id}, ensure_ascii=False)}\n\n"
                             break
                         else:
                             yield f"event: {event_type}\ndata: {json.dumps(event_data, ensure_ascii=False)}\n\n"
@@ -1406,7 +1523,7 @@ async def execute_workflow(
                         await mark_execution_failed(str(e))
                         await record_usage_once()
                         yield f"event: error\ndata: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
-                        yield f"event: done\ndata: {json.dumps({'success': False, 'execution_id': execution.id}, ensure_ascii=False)}\n\n"
+                        yield f"event: done\ndata: {json.dumps({'success': False, 'execution_id': stream_execution_id}, ensure_ascii=False)}\n\n"
                         break
 
                 # 等待执行任务完成（事件泵错误路径会主动取消后台任务，
@@ -1423,7 +1540,7 @@ async def execute_workflow(
                 await record_usage_once()
 
                 yield f"event: error\ndata: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
-                yield f"event: done\ndata: {json.dumps({'success': False, 'execution_id': execution.id}, ensure_ascii=False)}\n\n"
+                yield f"event: done\ndata: {json.dumps({'success': False, 'execution_id': stream_execution_id}, ensure_ascii=False)}\n\n"
             finally:
                 # 断连（GeneratorExit）/取消/正常结束统一收口。ASGI 2.3 的
                 # http.disconnect 会让 StreamingResponse 在 anyio 已取消的
@@ -1487,14 +1604,22 @@ async def execute_workflow(
         result = await engine.execute(input_data)
         result_status = result.get("status")
 
+        node_results_payload = [r.model_dump(mode="json") for r in engine.get_node_results()]
         if result_status == "paused":
-            execution.status = "paused"
-            execution.checkpoint_json = getattr(engine, "last_checkpoint", None)
-            execution.resume_token = result.get("resume_token")
-            execution.checkpoint_version = 1
-            execution.output_data = result
-            execution.node_results = [r.model_dump(mode="json") for r in engine.get_node_results()]
-            await db.commit()
+            await _conditional_execution_update(
+                db,
+                execution.id,
+                ("pending", "running"),
+                {
+                    "status": "paused",
+                    "checkpoint_json": getattr(engine, "last_checkpoint", None),
+                    "resume_token": result.get("resume_token"),
+                    "checkpoint_version": 1,
+                    "output_data": result,
+                    "node_results": node_results_payload,
+                },
+            )
+            await db.refresh(execution)
             await audit_service.log_activity(
                 current_user.id,
                 "workflow_execution_pause",
@@ -1511,10 +1636,12 @@ async def execute_workflow(
                     "version_number": (
                         execution_version.version_number if execution_version is not None else None
                     ),
-                    "status": "paused",
-                    "paused": True,
-                    "pause": result.get("pause"),
-                    "resume_token": execution.resume_token,
+                    "status": execution.status,
+                    "paused": execution.status == "paused",
+                    "pause": result.get("pause") if execution.status == "paused" else None,
+                    "resume_token": (
+                        execution.resume_token if execution.status == "paused" else None
+                    ),
                     "output": result,
                     "node_results": execution.node_results,
                 },
@@ -1524,24 +1651,29 @@ async def execute_workflow(
         # status=failed + error_message（此前无条件 completed、error_message=null，
         # 响应也恒为 success=true）。取消是独立终态，不混同失败。
         if result_status == "cancelled":
-            execution.status = "cancelled"
-            execution.error_message = result.get("error")
-            result_ok = False
+            final_status = "cancelled"
+            error_message = result.get("error")
         elif result.get("success") is not False:
-            execution.status = "completed"
-            result_ok = True
+            final_status = "completed"
+            error_message = None
         else:
-            execution.status = "failed"
-            execution.error_message = result.get("error") or "工作流节点执行失败"
-            result_ok = False
-        execution.completed_at = utcnow()
-        execution.output_data = result
-        execution.resume_token = None
-        # mode="json"：node_results 含 datetime（started_at/completed_at），python
-        # 模式的 datetime 对象写不进 JSON 列（StatementError: Object of type
-        # datetime is not JSON serializable）
-        execution.node_results = [r.model_dump(mode="json") for r in engine.get_node_results()]
-        await db.commit()
+            final_status = "failed"
+            error_message = result.get("error") or "工作流节点执行失败"
+        await _conditional_execution_update(
+            db,
+            execution.id,
+            ("pending", "running", "paused"),
+            {
+                "status": final_status,
+                "error_message": error_message,
+                "completed_at": utcnow(),
+                "output_data": result,
+                "resume_token": None,
+                "node_results": node_results_payload,
+            },
+        )
+        await db.refresh(execution)
+        result_ok = execution.status == "completed"
 
         return {
             "success": result_ok,
@@ -1558,11 +1690,18 @@ async def execute_workflow(
         }
 
     except Exception as e:
-        execution.status = "failed"
-        execution.error_message = str(e)
-        execution.completed_at = utcnow()
-        await db.commit()
-
+        await _conditional_execution_update(
+            db,
+            execution.id,
+            ("pending", "running", "paused"),
+            {
+                "status": "failed",
+                "error_message": str(e),
+                "completed_at": utcnow(),
+                "resume_token": None,
+            },
+        )
+        await db.refresh(execution)
         raise AppError(detail=str(e))
     finally:
         # 批次十四 B1：成功/失败出口都按真实 LLM 节点用量落账一次。
@@ -1720,6 +1859,23 @@ async def _resume_or_reject(
     except Exception as exc:  # noqa: BLE001
         raise ValidationError(detail=f"工作流配置非法: {exc}") from exc
 
+    # 恢复租约：正在被另一个恢复请求执行的 running 行持有 lease token；
+    # 租约窗口内重复 resume 一律 409，超过窗口视为 worker 崩溃可接管。
+    if execution.status == "running" and (execution.resume_token or "").startswith("lease:"):
+        saved_at = _checkpoint_saved_at(execution.checkpoint_json)
+        lease_seconds = max(1, int(getattr(settings, "WORKFLOW_RESUME_LEASE_SECONDS", 120)))
+        age = (datetime.now(UTC) - saved_at).total_seconds() if saved_at is not None else None
+        if age is None or age < lease_seconds:
+            raise ConflictError("恢复执行已在进行中（租约未过期）")
+
+    lease_token = f"lease:{secrets.token_urlsafe(16)}"
+    checkpoint_for_claim = (
+        dict(execution.checkpoint_json)
+        if isinstance(execution.checkpoint_json, dict)
+        else execution.checkpoint_json
+    )
+    if isinstance(checkpoint_for_claim, dict):
+        checkpoint_for_claim["saved_at"] = datetime.now(UTC).isoformat()
     claim = update(WorkflowExecution).where(
         WorkflowExecution.id == execution.id,
         WorkflowExecution.status.in_(("paused", "running")),
@@ -1727,7 +1883,12 @@ async def _resume_or_reject(
     if execution.status == "paused":
         claim = claim.where(WorkflowExecution.resume_token == resume_token)
     claimed = await db.execute(
-        claim.values(status="running", resume_token=None, error_message=None)
+        claim.values(
+            status="running",
+            resume_token=lease_token,
+            checkpoint_json=checkpoint_for_claim,
+            error_message=None,
+        )
     )
     if claimed.rowcount != 1:
         await db.rollback()
@@ -1750,6 +1911,7 @@ async def _resume_or_reject(
         completed_node_outputs=completed_outputs,
         approval_decision="approved" if decision == "approve" else "rejected",
         approval_comment=comment or "",
+        quota_check=_workflow_quota_check(execution.organization_id, current_user.id),
     )
     checkpoint_cb, node_run_cb, write_lock = _execution_db_callbacks(
         db, execution_id=execution.id, workflow_id=execution.workflow_id
@@ -1768,29 +1930,54 @@ async def _resume_or_reject(
 
     result = await engine.execute(execution.input_data or {})
     result_status = result.get("status")
+    await _record_workflow_token_usage(
+        engine=engine,
+        db=db,
+        organization_id=execution.organization_id,
+        user_id=current_user.id,
+        request=request,
+    )
 
+    node_results_payload = [r.model_dump(mode="json") for r in engine.get_node_results()]
     if result_status == "paused":
-        execution.status = "paused"
-        execution.checkpoint_json = engine.last_checkpoint
-        execution.resume_token = result.get("resume_token")
-        execution.checkpoint_version = 1
-        execution.output_data = result
+        values: dict[str, Any] = {
+            "status": "paused",
+            "checkpoint_json": engine.last_checkpoint,
+            "resume_token": result.get("resume_token"),
+            "checkpoint_version": 1,
+            "output_data": result,
+            "node_results": node_results_payload,
+        }
     elif result_status == "cancelled":
-        execution.status = "cancelled"
-        execution.error_message = result.get("error")
-        execution.completed_at = utcnow()
-        execution.output_data = result
+        values = {
+            "status": "cancelled",
+            "error_message": result.get("error"),
+            "completed_at": utcnow(),
+            "output_data": result,
+            "node_results": node_results_payload,
+            "resume_token": None,
+        }
     elif result.get("success") is not False:
-        execution.status = "completed"
-        execution.completed_at = utcnow()
-        execution.output_data = result
+        values = {
+            "status": "completed",
+            "error_message": None,
+            "completed_at": utcnow(),
+            "output_data": result,
+            "node_results": node_results_payload,
+            "resume_token": None,
+        }
     else:
-        execution.status = "failed"
-        execution.error_message = result.get("error") or "工作流节点执行失败"
-        execution.completed_at = utcnow()
-        execution.output_data = result
-    execution.node_results = [r.model_dump(mode="json") for r in engine.get_node_results()]
-    await db.commit()
+        values = {
+            "status": "failed",
+            "error_message": result.get("error") or "工作流节点执行失败",
+            "completed_at": utcnow(),
+            "output_data": result,
+            "node_results": node_results_payload,
+            "resume_token": None,
+        }
+    # 与 cancel 并发时先提交者获胜；条件更新失败则保留真实终态。
+    await _conditional_execution_update(db, execution.id, ("running", "paused"), values)
+    await db.refresh(execution)
 
     await audit_service.log_activity(
         current_user.id,

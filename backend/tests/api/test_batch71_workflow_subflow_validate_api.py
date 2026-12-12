@@ -154,6 +154,63 @@ async def test_validate_endpoint_reports_unreachable_and_multiple_entries():
 
 
 @pytest.mark.asyncio
+async def test_validate_endpoint_can_target_a_fixed_version():
+    """默认校验草稿；发布前应能校验即将发布的 target 版本快照。"""
+    from app.models.workflow import Workflow, WorkflowVersion
+
+    engine, factory = await _engine_and_factory()
+    try:
+        invalid_version_flow = _linear("v")
+        invalid_version_flow["nodes"].append(
+            {"id": "island", "type": "transform", "data": {}, "position": {"x": 9, "y": 9}}
+        )
+        async with factory() as session:
+            workflow = Workflow(
+                name="draft-vs-version",
+                flow_data=_linear("draft"),
+                created_by=1,
+                organization_id=1,
+            )
+            session.add(workflow)
+            await session.flush()
+            version = WorkflowVersion(
+                workflow_id=workflow.id,
+                organization_id=1,
+                version_number=1,
+                flow_data=invalid_version_flow,
+                name="v1",
+                created_by=1,
+            )
+            session.add(version)
+            await session.commit()
+            workflow_id = workflow.id
+
+        draft = await _call(factory, "POST", f"/api/v1/workflows/{workflow_id}/validate")
+        assert draft.json()["data"]["valid"] is True
+        assert draft.json()["data"]["source"] == "draft"
+
+        target = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/{workflow_id}/validate?version_number=1",
+        )
+        data = target.json()["data"]
+        assert data["valid"] is False
+        assert data["version_number"] == 1
+        assert data["source"] == "version"
+        assert any("不可达" in issue or "起始节点" in issue for issue in data["issues"])
+
+        missing = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/{workflow_id}/validate?version_number=99",
+        )
+        assert missing.status_code == 404
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_subworkflow_creates_child_execution_linked_to_parent():
     from app.models.workflow import Workflow, WorkflowExecution
 

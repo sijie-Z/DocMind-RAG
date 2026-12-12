@@ -43,7 +43,7 @@ NODE_RUN_COLUMNS: dict[str, tuple[str, int]] = {
     "started_at": ("DATETIME", 0),
     "completed_at": ("DATETIME", 0),
     "duration_ms": ("INTEGER", 0),
-    "created_at": ("DATETIME", 0),
+    "created_at": ("DATETIME", 1),
 }
 EXECUTION_INDEXES = (
     "ix_workflow_executions_status_created",
@@ -203,6 +203,19 @@ def test_migration_081_single_head_and_round_trip(tmp_path, monkeypatch):
 
     command.upgrade(cfg, NEW_REV)
     _assert_upgraded(db_path)
+
+
+def test_orm_create_all_node_runs_matches_migration_columns(tmp_path):
+    """create_all 与 alembic 两条建库路径的 workflow_node_runs 必须同形（含 NOT NULL）。"""
+    from app.models import Base
+
+    db_path = tmp_path / "orm_parity_081.db"
+    engine = sa.create_engine(f"sqlite:///{db_path.as_posix()}")
+    try:
+        Base.metadata.create_all(engine)
+    finally:
+        engine.dispose()
+    assert _columns(db_path, NODE_RUNS) == NODE_RUN_COLUMNS
 
 
 def test_workflow_models_match_migration_081():
