@@ -423,6 +423,34 @@ async def test_mfa_wrong_totp_reaches_lockout_after_five_failures(batch68_api, m
 
 
 @pytest.mark.asyncio
+async def test_login_lockout_shared_across_username_case_variants(batch68_api, monkeypatch):
+    """R14：MySQL 用户名大小写不敏感，锁定期计数也必须大小写归一。"""
+    client, state, factory = batch68_api.client, batch68_api.state, batch68_api.factory
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr("app.core.redis.redis_client", fake_redis)
+    alice = await _user(factory, 10)
+    secret, _codes = await _enable_mfa(client, state, alice)
+    wrong_code = _wrong_totp_code(secret)
+
+    variants = ("alice", "Alice", "ALICE", "aLiCe", "alIce")
+    for index, username in enumerate(variants):
+        response = await client.post(
+            "/api/v1/auth/login/json",
+            json={
+                "username": username,
+                "password": "Password123",
+                "totp_code": wrong_code,
+            },
+        )
+        assert response.status_code == 401
+        if index < 4:
+            assert response.json()["error_code"] != "ACCOUNT_LOCKED"
+    # 所有大小写变体共享同一个计数键，达到阈值即锁定。
+    assert fake_redis.values.get("login:fail:alice") == 5
+    assert response.json()["error_code"] == "ACCOUNT_LOCKED"
+
+
+@pytest.mark.asyncio
 async def test_mfa_recovery_code_single_use_and_regenerate(batch68_api):
     client, state, factory = batch68_api.client, batch68_api.state, batch68_api.factory
     alice = await _user(factory, 10)

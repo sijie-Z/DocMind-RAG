@@ -42,6 +42,16 @@ _DUMMY_HASH = bcrypt.hashpw(b"dummy-password-for-timing", bcrypt.gensalt()).deco
 _AUTH_FAILED_DETAIL = "认证失败"
 
 
+def _login_failure_key(username: str | None) -> str:
+    """登录失败计数键：用户名 casefold 归一化（R14）。
+
+    MySQL 的 ``users.username`` 唯一约束使用大小写不敏感 collation，`Alice`
+    与 `alice` 是同一账号；若 Redis 键保留原始大小写，攻击者轮换大小写即可
+    绕过 5 次锁定。所有读写/清除路径统一走本函数。
+    """
+    return f"login:fail:{(username or '').strip().casefold()}"
+
+
 def _auth_failed() -> HTTPException:
     """认证失败：用户不存在 / 账号被禁用 / 主体无法建立，三者共用的唯一响应。
 
@@ -230,7 +240,7 @@ class AuthService:
 
             if not redis_client:
                 return
-            key = f"login:fail:{username}"
+            key = _login_failure_key(username)
             count = await redis_client.get(key)
             if count and int(count) >= MAX_LOGIN_FAILURES:
                 raise AccountLockedError(
@@ -248,7 +258,7 @@ class AuthService:
 
             if not redis_client:
                 return
-            key = f"login:fail:{username}"
+            key = _login_failure_key(username)
             count = await redis_client.incr(key)
             if count == 1:
                 await redis_client.expire(key, LOGIN_LOCKOUT_SECONDS)
@@ -267,7 +277,7 @@ class AuthService:
             from app.core.redis import redis_client
 
             if redis_client:
-                await redis_client.delete(f"login:fail:{username}")
+                await redis_client.delete(_login_failure_key(username))
         except Exception as e:
             logger.warning(f"Clear login failures failed (skip): {e}")
 

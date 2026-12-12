@@ -55,6 +55,7 @@ def test_models_declare_identity_tables_and_indexes():
     for column in SMTP_COLUMNS:
         assert column in settings_table.c, f"模型缺少 organization_settings.{column}"
     assert "password_changed_at" in Base.metadata.tables["users"].c
+    assert "recovery_version" in Base.metadata.tables["user_mfa"].c
 
     expected_indexes = {
         "user_mfa": {"ix_user_mfa_user_id"},
@@ -113,6 +114,7 @@ def test_migration_080_upgrade_downgrade_and_idempotent(tmp_path, monkeypatch):
         assert table in tables, f"upgrade 后缺少表 {table}"
     assert set(SMTP_COLUMNS) <= _columns(db_path, "organization_settings")
     assert "password_changed_at" in _columns(db_path, "users")
+    assert "recovery_version" in _columns(db_path, "user_mfa")
     assert "ix_org_invitations_token_hash" in _index_names(db_path, "org_invitations")
     assert "ix_notification_outbox_status" in _index_names(db_path, "notification_outbox")
 

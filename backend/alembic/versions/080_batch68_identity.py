@@ -127,6 +127,13 @@ def _create_tables(tables: set[str]) -> None:
             sa.Column("enabled_at", sa.DateTime(), nullable=True, comment="启用时间；NULL=待验证"),
             sa.Column("recovery_hashes", sa.JSON(), nullable=True, comment="恢复码 SHA-256 数组"),
             sa.Column(
+                "recovery_version",
+                sa.Integer(),
+                nullable=False,
+                server_default=sa.text("0"),
+                comment="恢复码数组版本号（CAS）",
+            ),
+            sa.Column(
                 "last_used_step", sa.Integer(), nullable=True, comment="最近验证步进（防重放）"
             ),
             sa.Column("created_at", sa.DateTime(), server_default=sa.func.now(), nullable=False),
@@ -207,6 +214,18 @@ def upgrade() -> None:
     for table, name, columns, unique in INDEXES:
         if table in tables and name not in _index_names(table):
             op.create_index(name, table, list(columns), unique=unique)
+    # 兼容「表已存在但尚未含版本列」的重放场景（幂等）。
+    if "user_mfa" in tables and "recovery_version" not in _columns("user_mfa"):
+        op.add_column(
+            "user_mfa",
+            sa.Column(
+                "recovery_version",
+                sa.Integer(),
+                nullable=False,
+                server_default=sa.text("0"),
+                comment="恢复码数组版本号（CAS）",
+            ),
+        )
     if SETTINGS in tables:
         existing = _columns(SETTINGS)
         for column in SMTP_COLUMNS:

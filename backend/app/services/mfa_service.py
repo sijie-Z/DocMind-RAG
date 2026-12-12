@@ -189,6 +189,7 @@ class MfaService:
             raise ValidationError("验证码无效，请确认时间并重试")
         recovery_codes = _new_recovery_codes()
         row.recovery_hashes = [_hash_recovery_code(item) for item in recovery_codes]
+        row.recovery_version = int(row.recovery_version or 0) + 1
         row.enabled_at = utcnow()
         row.last_used_step = matched
         row.updated_at = utcnow()
@@ -239,49 +240,68 @@ class MfaService:
             await db.flush()
         return True
 
+    async def load_recovery_row(self, db: AsyncSession, user_id: int) -> UserMfa | None:
+        """读取恢复码行（不含行锁；原子性由 ``recovery_version`` CAS 保证）。"""
+        result = await db.execute(
+            select(UserMfa)
+            .where(UserMfa.user_id == int(user_id))
+            .execution_options(populate_existing=True)
+        )
+        row = result.scalar_one_or_none()
+        if not isinstance(row, UserMfa) or row.enabled_at is None:
+            return None
+        return row
+
+    async def cas_consume_recovery_code(
+        self, db: AsyncSession, row: UserMfa, candidate_hash: str
+    ) -> bool:
+        """以 ``recovery_version`` 为条件的原子消费（跨 SQLite/MySQL 一致）。"""
+        hashes = row.recovery_hashes if isinstance(row.recovery_hashes, list) else []
+        matched_index = None
+        for index, stored in enumerate(hashes):
+            if isinstance(stored, str) and hmac.compare_digest(stored, candidate_hash):
+                matched_index = index
+                break
+        if matched_index is None:
+            return False
+        remaining = list(hashes)
+        remaining.pop(matched_index)
+        version = int(row.recovery_version or 0)
+        update_result = await db.execute(
+            update(UserMfa)
+            .where(
+                UserMfa.user_id == int(row.user_id),
+                UserMfa.recovery_version == version,
+            )
+            .values(
+                recovery_hashes=remaining,
+                recovery_version=version + 1,
+                updated_at=utcnow(),
+            )
+        )
+        if update_result.rowcount == 1:
+            logger.info(
+                "mfa_recovery_code_used user_id=%s remaining=%s",
+                row.user_id,
+                len(remaining),
+            )
+            return True
+        return False
+
     async def consume_recovery_code(self, db: AsyncSession, user_id: int, code: str) -> bool:
         """原子消费一个恢复码（一次性）；并发双击同码最多一次成功。
 
-        做法：``SELECT ... FOR UPDATE``（MySQL 行锁）+ 以**旧哈希数组**为条件的
-        UPDATE（compare-and-set）。并发事务中只有一个能把数组从旧值改成新值；
-        另一个 rowcount=0 后重新读取并重试（若同码已被消费则返回 False，
-        不同码则按最新数组继续消费自己的码）。
+        使用 ``recovery_version`` 整数 compare-and-set：不依赖 JSON 列等值
+        （MySQL 下 ``json_col = '[...]'`` 恒 false），冲突后按最新版本重试。
         """
         candidate = _hash_recovery_code(code)
         for _ in range(3):
-            result = await db.execute(
-                select(UserMfa)
-                .where(UserMfa.user_id == int(user_id))
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            row = result.scalar_one_or_none()
-            if not isinstance(row, UserMfa) or row.enabled_at is None:
+            row = await self.load_recovery_row(db, user_id)
+            if row is None:
                 return False
-            hashes = row.recovery_hashes if isinstance(row.recovery_hashes, list) else []
-            matched_index = None
-            for index, stored in enumerate(hashes):
-                if isinstance(stored, str) and hmac.compare_digest(stored, candidate):
-                    matched_index = index
-                    break
-            if matched_index is None:
-                return False
-            remaining = list(hashes)
-            remaining.pop(matched_index)
-            update_result = await db.execute(
-                update(UserMfa)
-                .where(
-                    UserMfa.user_id == int(user_id),
-                    UserMfa.recovery_hashes == hashes,
-                )
-                .values(recovery_hashes=remaining, updated_at=utcnow())
-            )
-            if update_result.rowcount == 1:
-                logger.info(
-                    "mfa_recovery_code_used user_id=%s remaining=%s", user_id, len(remaining)
-                )
+            if await self.cas_consume_recovery_code(db, row, candidate):
                 return True
-            # 另一个事务先改了数组：丢弃本会话快照后按最新值重试。
+            # 另一个事务先改了数组/版本：丢弃本会话快照后重试。
             db.expire(row)
         logger.warning("mfa_recovery_code_contention user_id=%s", user_id)
         return False
@@ -300,6 +320,7 @@ class MfaService:
             raise ValidationError("未启用两步验证")
         codes = _new_recovery_codes()
         row.recovery_hashes = [_hash_recovery_code(item) for item in codes]
+        row.recovery_version = int(row.recovery_version or 0) + 1
         row.updated_at = utcnow()
         await db.flush()
         logger.info("mfa_recovery_codes_regenerated user_id=%s", user_id)

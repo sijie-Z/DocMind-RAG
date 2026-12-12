@@ -13,7 +13,16 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, UniqueConstraint, func
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -41,6 +50,16 @@ class UserMfa(Base):
     )
     recovery_hashes: Mapped[list | None] = mapped_column(
         JSON, nullable=True, comment="恢复码 SHA-256 数组（一次性，使用即移除）"
+    )
+    # 恢复码数组版本号：原子消费用整数 CAS（跨 SQLite/MySQL 一致）。
+    # 每次生成/重新生成/消费 +1；绝不用 JSON 列等值做条件（MySQL 下
+    # `json_col = '[...]'` 恒 false，会让消费永远失败）。
+    recovery_version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+        comment="恢复码数组版本号（CAS）",
     )
     last_used_step: Mapped[int | None] = mapped_column(
         Integer, nullable=True, comment="最近成功验证的 TOTP 步进（防重放）"

@@ -175,7 +175,7 @@ async def test_recovery_code_concurrent_double_use_is_atomic(tmp_path, monkeypat
         async with factory() as session:
             consumed = await mfa_service.consume_recovery_code(session, 1, codes[0])
             # 登录事务语义：消费成功后由调用方提交；并发成功的行必须先提交，
-            # 另一个事务的条件 UPDATE 才能观察到数组变化。
+            # 另一个事务的版本 CAS 才能观察到版本变化。
             await session.commit()
             return consumed
 
@@ -186,6 +186,60 @@ async def test_recovery_code_concurrent_double_use_is_atomic(tmp_path, monkeypat
         status = await mfa_service.status(db, 1)
     assert status.recovery_codes_remaining == 9
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_recovery_code_version_cas_is_deterministic(tmp_path, monkeypatch):
+    """R6 确定性：两个事务先读到同一版本，再并发 CAS；只有一个能成功。
+
+    若把版本条件从 UPDATE 中移除（unconditional mutant），两个事务都会
+    rowcount=1 → 本用例红。
+    """
+    from app.services.mfa_service import _hash_recovery_code
+
+    monkeypatch.setattr(settings, "MFA_ENABLED", True)
+    monkeypatch.setattr(settings, "MFA_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'mfa-cas.db'}",
+        connect_args={"check_same_thread": False, "timeout": 10},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as db:
+        user = User(id=1, username="alice", email="alice@example.com", hashed_password="h")
+        db.add(user)
+        await db.flush()
+        org = Organization(id=1, name="org-a", owner_id=user.id)
+        db.add(org)
+        await db.flush()
+        user.organization_id = org.id
+        secret, _uri = await mfa_service.enroll(db, user)
+        codes = await mfa_service.activate(db, user, code_at(secret, time.time()))
+        await db.commit()
+
+    session_a = factory()
+    session_b = factory()
+    try:
+        row_a = await mfa_service.load_recovery_row(session_a, 1)
+        row_b = await mfa_service.load_recovery_row(session_b, 1)
+        assert row_a is not None and row_b is not None
+        assert row_a.recovery_version == row_b.recovery_version
+        candidate = _hash_recovery_code(codes[0])
+        barrier = asyncio.Barrier(2)
+
+        async def cas(session, row) -> bool:
+            await barrier.wait()
+            result = await mfa_service.cas_consume_recovery_code(session, row, candidate)
+            await session.commit()
+            return result
+
+        results = await asyncio.gather(cas(session_a, row_a), cas(session_b, row_b))
+        assert sorted(results) == [False, True], results
+    finally:
+        await session_a.close()
+        await session_b.close()
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
