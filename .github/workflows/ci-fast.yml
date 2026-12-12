@@ -36,9 +36,10 @@ jobs:
   backend-tests:
     name: Backend Tests
     runs-on: ubuntu-latest
-    # 全量后端套件已增长到 ~18 分钟（3.12），20 分钟上限在负载抖动时会误杀；
-    # 放大到 35 分钟，仍保留超时保护。
-    timeout-minutes: 45
+    # 全量后端套件已增长到 ~38 分钟（3.12；审计 p95 约 41.6 分钟），
+    # 35/45 分钟上限会在负载抖动时整 job 被 cancel（PR #848 实测）。
+    # 放宽到 60 分钟，仍保留超时保护；不删除/不 deselect 任何测试。
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -232,10 +233,10 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
       (github.event_name == 'pull_request' && github.base_ref == 'develop')
     runs-on: ubuntu-latest
-    # 30 → 45：批次三十三加入真实 MinIO/Kafka E2E 后，本 job 在 develop 上
-    # 曾于 30 分钟被 cancel（PR 上约 29m45s，余量过小）。保留完整 tests/ 单进程
-    # 语义，只放宽墙钟预算。
-    timeout-minutes: 45
+    # 30 → 45 → 60：批次三十三加入真实 MinIO/Kafka E2E 后曾于 30 分钟被
+    # cancel；PR #848 审计 p95 41.6 分钟，45 分钟余量不足。保留完整 tests/
+    # 单进程语义，只放宽墙钟预算，不删除/不 deselect 测试。
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
