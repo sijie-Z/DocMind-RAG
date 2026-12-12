@@ -722,48 +722,69 @@
 
           <!-- 批次七十一：HITL 人工审批节点 -->
           <template v-if="selectedNode.type === 'approval'">
-            <n-alert type="info" title="人工审批节点（HITL）">
-              执行到这里会暂停并持久化检查点；在调试面板或执行历史中通过「继续/拒绝」恢复。
-              超时未处理会收口为 timed_out。
+            <n-alert type="info" :title="t('workflow.editor.approvalNodeTitle')">
+              {{ t('workflow.editor.approvalNodeHint') }}
             </n-alert>
             <div>
-              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">暂停原因</label>
-              <n-input v-model:value="nodeData.reason" placeholder="例如：需要主管审批" class="mt-1" />
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                {{ t('workflow.editor.approvalReasonLabel') }}
+              </label>
+              <n-input
+                v-model:value="nodeData.reason"
+                :placeholder="t('workflow.editor.approvalReasonPlaceholder')"
+                class="mt-1"
+              />
             </div>
             <div>
-              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">审批超时(秒)</label>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                {{ t('workflow.editor.approvalTimeoutLabel') }}
+              </label>
               <n-input-number v-model:value="nodeData.timeoutSeconds" :min="1" :max="604800" class="mt-1 w-full" />
             </div>
           </template>
 
           <!-- 批次七十一：有界循环节点 -->
           <template v-else-if="selectedNode.type === 'loop'">
-            <n-alert type="info" title="循环节点">
-              环只允许经过 loop 节点。请从 loop 节点连出 label 为 <code>continue</code> 与
-              <code>exit</code> 的两条边；达到 maxIterations 后自动走 exit。
+            <n-alert type="info" :title="t('workflow.editor.loopNodeTitle')">
+              {{ t('workflow.editor.loopNodeHint') }}
             </n-alert>
             <div>
-              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">最大循环次数</label>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                {{ t('workflow.editor.loopMaxIterationsLabel') }}
+              </label>
               <n-input-number v-model:value="nodeData.maxIterations" :min="1" :max="100" class="mt-1 w-full" />
             </div>
           </template>
 
           <!-- 批次七十一：子流程节点 -->
           <template v-else-if="selectedNode.type === 'subworkflow'">
-            <n-alert type="info" title="子流程节点">
-              调用同一组织内可见的工作流；子执行独立记录并关联父执行。映射值为
-              <code v-pre>{{input.text}}</code> / <code v-pre>{{context.key}}</code> 形式。
+            <n-alert type="info" :title="t('workflow.editor.subworkflowNodeTitle')">
+              {{ t('workflow.editor.subworkflowNodeHint') }}
             </n-alert>
             <div>
-              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">工作流 ID</label>
-              <n-input v-model:value="nodeData.workflowId" placeholder="例如：12" class="mt-1" />
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                {{ t('workflow.editor.subworkflowIdLabel') }}
+              </label>
+              <n-input
+                v-model:value="nodeData.workflowId"
+                :placeholder="t('workflow.editor.subworkflowIdPlaceholder')"
+                class="mt-1"
+              />
             </div>
             <div>
-              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">版本</label>
-              <n-input v-model:value="nodeData.version" placeholder="latest 或版本号" class="mt-1" />
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                {{ t('workflow.editor.subworkflowVersionLabel') }}
+              </label>
+              <n-input
+                v-model:value="nodeData.version"
+                :placeholder="t('workflow.editor.subworkflowVersionPlaceholder')"
+                class="mt-1"
+              />
             </div>
             <div>
-              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">输入映射(JSON)</label>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                {{ t('workflow.editor.subworkflowInputMappingLabel') }}
+              </label>
               <n-input
                 v-model:value="subworkflowInputMappingText"
                 type="textarea"
@@ -773,7 +794,9 @@
               />
             </div>
             <div>
-              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">输出映射(JSON)</label>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                {{ t('workflow.editor.subworkflowOutputMappingLabel') }}
+              </label>
               <n-input
                 v-model:value="subworkflowOutputMappingText"
                 type="textarea"

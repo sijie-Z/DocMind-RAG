@@ -42,7 +42,11 @@ def _alembic_config() -> Config:
 
 def test_migration_080_is_single_head_after_079():
     script = ScriptDirectory.from_config(_alembic_config())
-    assert script.get_heads() == [NEW_REV]
+    # 后续迁移（081…）演进后仍必须单 head；080 保持在祖先链上。
+    heads = script.get_heads()
+    assert len(heads) == 1
+    chain = [rev.revision for rev in script.iterate_revisions(heads[0], "base")]
+    assert NEW_REV in chain
     revision = script.get_revision(NEW_REV)
     assert revision.down_revision == PREVIOUS_REV
     assert len(NEW_REV) <= 32
