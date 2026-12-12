@@ -42,7 +42,7 @@ from app.core.prometheus import (
 )
 from app.exceptions import OrgCostQuotaExceededError, QuotaExceededError
 from app.models.budget_alert import BudgetAlert
-from app.models.organization import user_organization
+from app.models.organization import Organization, user_organization
 from app.models.organization_settings import OrganizationSettings
 from app.models.rbac import (
     ORG_ADMIN_ROLE_NAME,
@@ -51,7 +51,7 @@ from app.models.rbac import (
 )
 from app.models.token_usage import TokenUsageRecord
 from app.models.user import User
-from app.services import notification_service
+from app.services import email_service, notification_service
 from app.services.audit_service import audit_service
 
 logger = logging.getLogger(__name__)
@@ -971,6 +971,47 @@ class OrganizationSettingsService:
                 BUDGET_ALERT_NOTIFY_FAILURES.inc()
                 # CodeQL：固定文案、无参数。
                 logger.warning("组织预算告警通知写入失败（不影响业务）")
+
+        # 批次六十八：同时投递邮件（outbox；失败不阻断业务/站内通知）。
+        # 只发送到仍在组织内的有效成员邮箱；语言按个人设置回退 zh。
+        try:
+            org_name = (
+                await db.execute(
+                    select(Organization.name).where(Organization.id == int(organization_id))
+                )
+            ).scalar_one_or_none() or str(organization_id)
+            user_rows = (
+                await db.execute(
+                    select(User.id, User.email).where(
+                        User.id.in_(recipients),
+                        User.is_active.is_(True),
+                        User.email.is_not(None),
+                    )
+                )
+            ).all()
+            for recipient_id, recipient_email in user_rows:
+                if not recipient_email:
+                    continue
+                locale = await email_service.user_locale(db, int(recipient_id))
+                await email_service.send_email(
+                    db,
+                    organization_id=int(organization_id),
+                    recipient=recipient_email,
+                    template="budget_alert",
+                    locale=locale,
+                    context={
+                        "org_name": org_name,
+                        "period": period,
+                        "kind_label": kind_label,
+                        "used": used_text,
+                        "quota": quota_text,
+                        "percent": f"{percent:.1f}",
+                        "threshold": threshold,
+                    },
+                )
+        except Exception:  # noqa: BLE001 — 邮件是旁路
+            BUDGET_ALERT_NOTIFY_FAILURES.inc()
+            logger.warning("组织预算告警邮件投递失败（不影响业务）")
 
     async def resolve_budget_alert_recipients(
         self,

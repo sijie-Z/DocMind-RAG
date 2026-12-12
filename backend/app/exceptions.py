@@ -84,6 +84,24 @@ class AccountLockedError(AuthenticationError):
     message = "登录尝试次数过多，请稍后再试"
 
 
+class MFARequiredError(AuthenticationError):
+    """401 — password accepted but a second factor is required（批次六十八）。
+
+    与普通认证失败区分：客户端据此展示验证码输入框并重试登录，而不是提示
+    「用户名或密码错误」。 ``detail`` 固定包含 ``mfa_required=True``。
+    """
+
+    error_code = "MFA_REQUIRED"
+    message = "请输入两步验证码"
+
+
+class MFAEnrollmentRequiredError(AuthenticationError):
+    """401 — 全局强制 MFA 且用户尚未绑定（预留的全局策略错误形状）。"""
+
+    error_code = "MFA_ENROLLMENT_REQUIRED"
+    message = "当前环境要求绑定两步验证，请先完成绑定"
+
+
 class AuthorizationError(AppError):
     """403 — authenticated but insufficient permissions."""
 

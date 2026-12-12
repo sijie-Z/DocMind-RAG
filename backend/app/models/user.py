@@ -51,6 +51,10 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), onupdate=func.now())
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 批次六十八：密码最近变更时间（naive UTC）。refresh 令牌的 iat 早于它即
+    # 视为旧凭据拒绝——覆盖没有 session_id 的 refresh token（注册/历史签发），
+    # 与「撤销登录会话」一起构成密码重置后的完整吊销面。
+    password_changed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     # 用户配置
     avatar_url: Mapped[str | None] = mapped_column(String(500), nullable=True)

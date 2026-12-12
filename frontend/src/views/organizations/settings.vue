@@ -341,6 +341,9 @@
               </tbody>
             </n-table>
           </n-card>
+
+          <!-- 批次六十八：组织 SMTP / 邮件 outbox（管理员）。 -->
+          <SmtpSettings v-if="orgId" :org-id="orgId" />
         </n-spin>
       </template>
     </div>
@@ -372,6 +375,7 @@ import PublicKbPanel from '@/components/knowledge/PublicKbPanel.vue'
 import OutboundWebhookSection from '@/components/organization/OutboundWebhookSection.vue'
 import ImGatewaySection from '@/components/organization/ImGatewaySection.vue'
 import SsoSettingsPanel from '@/components/organization/SsoSettingsPanel.vue'
+import SmtpSettings from '@/components/identity/SmtpSettings.vue'
 import {
   NAlert,
   NButton,

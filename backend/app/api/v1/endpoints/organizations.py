@@ -10,8 +10,9 @@ import re
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import and_, delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -48,6 +49,7 @@ from app.models.user import User
 from app.schemas.knowledge_source import ConnectorHealthOverviewResponse
 from app.schemas.organization import OrganizationCreate, OrganizationUpdate
 from app.scim import groups as scim_groups
+from app.services import email_service, identity_rate_limit
 from app.services.approval_inbox_service import (
     DEFAULT_PAGE_SIZE as APPROVAL_DEFAULT_PAGE_SIZE,
 )
@@ -63,6 +65,7 @@ from app.services.approval_inbox_service import (
 )
 from app.services.audit_service import audit_service
 from app.services.connector_service import connector_service
+from app.services.invitation_service import invitation_service, invitation_status
 from app.services.organization_service import organization_service
 from app.services.permission_service import permission_service
 from app.services.public_kb_analytics_service import get_series
@@ -1600,3 +1603,140 @@ async def get_organization_approval_detail(
     if item is None:
         raise NotFoundError("审批不存在或无权访问")
     return {"success": True, "data": item}
+
+
+# ── 批次六十八：组织邀请（管理员）────────────────────────────────────────
+
+
+class InvitationCreateRequest(BaseModel):
+    email: EmailStr
+    role: str = Field(default="member", max_length=20)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email_length(cls, v: EmailStr) -> EmailStr:
+        if len(str(v)) > 100:
+            raise ValueError("邮箱长度不能超过100位")
+        return v
+
+
+def _invitation_item(row) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "email": row.email,
+        "role": row.role,
+        "status": invitation_status(row),
+        "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+        "accepted_at": row.accepted_at.isoformat() if row.accepted_at else None,
+        "revoked_at": row.revoked_at.isoformat() if row.revoked_at else None,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+@router.post(
+    "/{org_id}/invitations",
+    response_model=dict,
+    summary="邀请成员加入组织（管理员；重复邀请幂等重发）",
+    dependencies=[Depends(_ensure_org_visible_or_404)],
+)
+async def create_organization_invitation(
+    org_id: int,
+    body: InvitationCreateRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    await identity_rate_limit.enforce(
+        "org_invite",
+        str(org_id),
+        limit=int(getattr(settings, "INVITATION_MAX_PER_HOUR", 30)),
+        window_seconds=3600,
+    )
+    organization = (
+        await db.execute(select(Organization).where(Organization.id == org_id))
+    ).scalar_one_or_none()
+    if organization is None:
+        raise NotFoundError("组织不存在")
+    row, raw_token, is_resend = await invitation_service.create_or_resend(
+        db,
+        organization_id=org_id,
+        email=str(body.email),
+        role=body.role,
+        created_by=current_user.id,
+    )
+    await db.commit()
+
+    locale = await email_service.user_locale(db, current_user.id)
+    action_url = f"{email_service.frontend_base_url()}/accept-invitation?token={raw_token}"
+    role_label = email_service.ROLE_LABELS[row.role][locale]
+    outbox = await email_service.send_email(
+        db,
+        organization_id=org_id,
+        recipient=row.email,
+        template="org_invitation",
+        locale=locale,
+        context={
+            "inviter_name": current_user.full_name or current_user.username,
+            "org_name": organization.name,
+            "role_label": role_label,
+            "action_url": action_url,
+            "expires_days": max(1, int(getattr(settings, "INVITATION_TTL_DAYS", 7))),
+        },
+    )
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="org_invitation_resent" if is_resend else "org_invitation_created",
+        target_type="organization",
+        target_id=str(org_id),
+        detail=f"邀请 invitation_id={row.id}（role={row.role}；邮箱与令牌不写入审计）",
+        request=request,
+    )
+    return {
+        "success": True,
+        "message": "邀请已重发" if is_resend else "邀请已发送",
+        "data": {**_invitation_item(row), "email_queued": outbox is not None},
+    }
+
+
+@router.get(
+    "/{org_id}/invitations",
+    response_model=dict,
+    summary="组织邀请列表（管理员）",
+    dependencies=[Depends(_ensure_org_visible_or_404)],
+)
+async def list_organization_invitations(
+    org_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    rows = await invitation_service.list_for_org(db, org_id)
+    return {"success": True, "data": {"items": [_invitation_item(row) for row in rows]}}
+
+
+@router.delete(
+    "/{org_id}/invitations/{invitation_id}",
+    response_model=dict,
+    summary="撤销组织邀请（管理员）",
+    dependencies=[Depends(_ensure_org_visible_or_404)],
+)
+async def revoke_organization_invitation(
+    org_id: int,
+    invitation_id: int,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    row = await invitation_service.revoke(db, org_id, invitation_id)
+    await db.commit()
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="org_invitation_revoked",
+        target_type="organization",
+        target_id=str(org_id),
+        detail=f"撤销邀请 invitation_id={row.id}",
+        request=request,
+    )
+    return {"success": True, "message": "邀请已撤销", "data": _invitation_item(row)}

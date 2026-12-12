@@ -283,10 +283,21 @@ export const useUserStore = defineStore('user', () => {
       // 用户设置由登录后的布局挂载统一拉取（fetchSettings 单飞）——登录页
       // 不重复发 GET /user/settings，避免首屏两个同源请求。
 
-      return { success: true }
+      return { success: true, mfaRequired: false }
     } catch (error: unknown) {
+      // 批次六十八：MFA 挑战不是「登录失败」——客户端据此展示验证码输入框
+      // 并重新提交（密码 + TOTP/恢复码），不提示用户名/密码错误。
+      const errorCode = (error as AxiosError<{ error_code?: string }>)?.response?.data?.error_code
+      if (errorCode === 'MFA_REQUIRED') {
+        return {
+          success: false,
+          mfaRequired: true,
+          message: _extractErrorMessage(error, '')
+        }
+      }
       return {
         success: false,
+        mfaRequired: false,
         message: _extractErrorMessage(error, '登录失败')
       }
     }

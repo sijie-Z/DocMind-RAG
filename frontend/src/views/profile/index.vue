@@ -329,6 +329,9 @@
                       </n-grid>
                     </n-form>
                   </div>
+
+                  <!-- 批次六十八：两步验证（TOTP）自助管理。 -->
+                  <MfaSettings />
                 </div>
               </n-tab-pane>
 
@@ -468,6 +471,7 @@
 
 <script setup lang="ts">
 import { useProfilePage } from './composables/useProfilePage'
+import MfaSettings from '@/components/identity/MfaSettings.vue'
 import {
   PersonOutline,
   MailOutline,

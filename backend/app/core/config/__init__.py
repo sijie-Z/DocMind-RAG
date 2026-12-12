@@ -12,11 +12,12 @@ issue #479：模块级 ``settings`` 改为惰性代理——import 本包不读 
 from app.core.config.ai import AISettings
 from app.core.config.base import BaseAppSettings
 from app.core.config.database import DatabaseSettings
+from app.core.config.identity import IdentitySettings
 from app.core.config.proxy import SettingsProxy
 from app.core.config.security import SecuritySettings
 
 
-class Settings(BaseAppSettings, DatabaseSettings, AISettings, SecuritySettings):
+class Settings(BaseAppSettings, DatabaseSettings, AISettings, SecuritySettings, IdentitySettings):
     """Combined application settings — inherits all config sections."""
 
     pass
@@ -50,4 +51,5 @@ __all__ = [
     "DatabaseSettings",
     "AISettings",
     "SecuritySettings",
+    "IdentitySettings",
 ]

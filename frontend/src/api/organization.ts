@@ -218,3 +218,118 @@ export const getOrganizationBudgetAlerts = async (
     },
   })
 }
+
+// ── 批次六十八：组织邀请 ──────────────────────────────────────────────
+
+export interface OrgInvitation {
+  id: number
+  email: string
+  role: 'member' | 'admin'
+  status: 'pending' | 'accepted' | 'revoked' | 'expired'
+  expires_at: string | null
+  accepted_at: string | null
+  revoked_at: string | null
+  created_at: string | null
+  email_queued?: boolean
+}
+
+export const getOrganizationInvitations = async (
+  orgId: number
+): Promise<AxiosResponse<ApiResponse<{ items: OrgInvitation[] }>>> => {
+  return request.get(`/organizations/${orgId}/invitations`, {
+    headers: { 'X-Silent-Error': '1' },
+  })
+}
+
+export const createOrganizationInvitation = async (
+  orgId: number,
+  data: { email: string; role: 'member' | 'admin' }
+): Promise<AxiosResponse<ApiResponse<OrgInvitation>>> => {
+  return request.post(`/organizations/${orgId}/invitations`, data)
+}
+
+export const revokeOrganizationInvitation = async (
+  orgId: number,
+  invitationId: number
+): Promise<AxiosResponse<ApiResponse<OrgInvitation>>> => {
+  return request.delete(`/organizations/${orgId}/invitations/${invitationId}`)
+}
+
+// ── 批次六十八：组织 SMTP / 邮件 outbox ──────────────────────────────
+
+export interface SmtpSettings {
+  organization_id: number
+  configured: boolean
+  source: string | null
+  host: string
+  port: number
+  username: string
+  from_email: string
+  from_name: string
+  use_tls: boolean
+  password: string
+}
+
+export interface SmtpSettingsUpdate {
+  host: string
+  port: number
+  username?: string | null
+  password?: string | null
+  from_email: string
+  from_name?: string | null
+  use_tls: boolean
+}
+
+export interface OutboxItem {
+  id: number
+  recipient: string
+  template: string | null
+  locale: string | null
+  status: 'pending' | 'sent' | 'failed'
+  attempts: number
+  next_retry_at: string | null
+  last_error: string | null
+  created_at: string | null
+  sent_at: string | null
+}
+
+export const getOrganizationSmtp = async (
+  orgId: number
+): Promise<AxiosResponse<ApiResponse<SmtpSettings>>> => {
+  return request.get(`/organizations/${orgId}/smtp`, {
+    headers: { 'X-Silent-Error': '1' },
+  })
+}
+
+export const updateOrganizationSmtp = async (
+  orgId: number,
+  data: SmtpSettingsUpdate
+): Promise<AxiosResponse<ApiResponse<SmtpSettings>>> => {
+  return request.put(`/organizations/${orgId}/smtp`, data)
+}
+
+export const testOrganizationSmtp = async (
+  orgId: number,
+  recipient?: string
+): Promise<AxiosResponse<ApiResponse>> => {
+  return request.post(`/organizations/${orgId}/smtp/test`, recipient ? { recipient } : {})
+}
+
+export const getNotificationOutbox = async (
+  orgId: number,
+  params?: { status?: string; limit?: number }
+): Promise<AxiosResponse<ApiResponse<{ items: OutboxItem[] }>>> => {
+  return request.get(`/organizations/${orgId}/notification-outbox`, {
+    params,
+    headers: { 'X-Silent-Error': '1' },
+  })
+}
+
+export const retryNotificationOutbox = async (
+  orgId: number,
+  limit = 20
+): Promise<AxiosResponse<ApiResponse<{ attempted: number }>>> => {
+  return request.post(`/organizations/${orgId}/notification-outbox/retry`, null, {
+    params: { limit },
+  })
+}

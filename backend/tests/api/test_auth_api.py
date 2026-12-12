@@ -63,6 +63,7 @@ class TestLoginEndpoint:
             patch("app.api.v1.endpoints.auth.audit_service") as mock_audit,
         ):
             mock_auth.authenticate_user = AsyncMock(return_value=mock_user)
+            mock_auth.clear_login_failures = AsyncMock()
             mock_auth.create_access_token.return_value = "access_token_123"
             mock_auth.create_refresh_token.return_value = "refresh_token_123"
             mock_audit.log_activity = AsyncMock()

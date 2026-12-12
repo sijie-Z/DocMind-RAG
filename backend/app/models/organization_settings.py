@@ -88,6 +88,19 @@ class OrganizationSettings(Base):
     skill_scripts_enabled: Mapped[bool | None] = mapped_column(
         Boolean, comment="是否允许组织技能携带/执行脚本；NULL/False=关闭"
     )
+    # 批次六十八：组织级 SMTP（审批/预算/邀请/密码重置邮件）。password 只存
+    # Fernet 密文；NULL/空 host/from = 未配置，回退平台 SMTP_* 环境配置。
+    smtp_host: Mapped[str | None] = mapped_column(String(255), comment="SMTP 主机；NULL=未配置")
+    smtp_port: Mapped[int | None] = mapped_column(Integer, comment="SMTP 端口；NULL=587")
+    smtp_username: Mapped[str | None] = mapped_column(String(255), comment="SMTP 用户名")
+    smtp_password_encrypted: Mapped[str | None] = mapped_column(
+        Text, comment="Fernet 加密的 SMTP 密码（明文不入库）"
+    )
+    smtp_from_email: Mapped[str | None] = mapped_column(String(255), comment="发件邮箱")
+    smtp_from_name: Mapped[str | None] = mapped_column(String(100), comment="发件人显示名")
+    smtp_use_tls: Mapped[bool | None] = mapped_column(
+        Boolean, comment="是否 STARTTLS/TLS；NULL/True=启用"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), onupdate=func.now()

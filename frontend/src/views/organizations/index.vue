@@ -308,6 +308,14 @@
                     {{ t('common.noData', '暂无成员') }}
                   </div>
                 </n-list>
+
+                <!-- 批次六十八：邀请管理（邮件邀请 + 角色 + 重发/撤销）。 -->
+                <div v-if="selectedOrg" class="mt-8 border-t border-gray-100 pt-6 dark:border-gray-700">
+                  <h3 class="mb-4 text-base font-semibold text-gray-800 dark:text-white">
+                    {{ t('invitations.title') }}
+                  </h3>
+                  <InvitationManager :org-id="selectedOrg.id" />
+                </div>
               </div>
             </n-tab-pane>
 
@@ -422,6 +430,7 @@ import { useRoute } from 'vue-router'
 import { formatDate, parseApiDate } from '@/utils/format'
 import { useConfirmDangerousAction } from '@/utils/confirm'
 import { useUserStore } from '@/stores/user'
+import InvitationManager from '@/components/identity/InvitationManager.vue'
 
 // W0-1：建/删组织是平台级动作；组织管理员仍可编辑本组织资料与排序。
 const userStore = useUserStore()

@@ -42,6 +42,16 @@ _DUMMY_HASH = bcrypt.hashpw(b"dummy-password-for-timing", bcrypt.gensalt()).deco
 _AUTH_FAILED_DETAIL = "认证失败"
 
 
+def _login_failure_key(username: str | None) -> str:
+    """登录失败计数键：用户名 casefold 归一化（R14）。
+
+    MySQL 的 ``users.username`` 唯一约束使用大小写不敏感 collation，`Alice`
+    与 `alice` 是同一账号；若 Redis 键保留原始大小写，攻击者轮换大小写即可
+    绕过 5 次锁定。所有读写/清除路径统一走本函数。
+    """
+    return f"login:fail:{(username or '').strip().casefold()}"
+
+
 def _auth_failed() -> HTTPException:
     """认证失败：用户不存在 / 账号被禁用 / 主体无法建立，三者共用的唯一响应。
 
@@ -230,7 +240,7 @@ class AuthService:
 
             if not redis_client:
                 return
-            key = f"login:fail:{username}"
+            key = _login_failure_key(username)
             count = await redis_client.get(key)
             if count and int(count) >= MAX_LOGIN_FAILURES:
                 raise AccountLockedError(
@@ -248,7 +258,7 @@ class AuthService:
 
             if not redis_client:
                 return
-            key = f"login:fail:{username}"
+            key = _login_failure_key(username)
             count = await redis_client.incr(key)
             if count == 1:
                 await redis_client.expire(key, LOGIN_LOCKOUT_SECONDS)
@@ -267,9 +277,17 @@ class AuthService:
             from app.core.redis import redis_client
 
             if redis_client:
-                await redis_client.delete(f"login:fail:{username}")
+                await redis_client.delete(_login_failure_key(username))
         except Exception as e:
             logger.warning(f"Clear login failures failed (skip): {e}")
+
+    async def record_login_failure(self, username: str) -> None:
+        """公开入口（批次六十八）：MFA 第二步失败也计入登录失败锁定。"""
+        await self._record_login_failure(username)
+
+    async def clear_login_failures(self, username: str) -> None:
+        """公开入口：清除登录失败计数（MFA 成功后调用）。"""
+        await self._clear_login_failures(username)
 
     async def authenticate_user(
         self, db: AsyncSession, username: str, password: str
@@ -305,8 +323,20 @@ class AuthService:
                 logger.warning(f"Login failed: User {username} is inactive")
                 return None
 
-            # 安全加固：登录成功清除失败计数
-            await self._clear_login_failures(username)
+            # 安全加固（批次六十八 F1）：密码正确但**不一定**是完整登录。
+            # 启用 MFA 的账号必须等第二步验证成功；否则「密码正确 + 连续错误
+            # TOTP」会不断清零计数，账号锁定永远达不到阈值。
+            # 用显式查询判断（绝不访问 User 的懒加载关系，避免 async
+            # MissingGreenlet）；只有无 MFA/功能关闭时才在此清除计数。
+            from app.services.mfa_service import mfa_service
+
+            mfa_row = (
+                await mfa_service.get_enabled_row(db, user.id)
+                if mfa_service.feature_enabled()
+                else None
+            )
+            if mfa_row is None:
+                await self._clear_login_failures(username)
             # 管理端「24 小时活跃用户」的真值来源：此前该字段从未写入，指标恒 0。
             # 由登录端点的会话提交一并持久化；失败不阻塞登录。
             user.last_login_at = utcnow()
@@ -545,6 +575,7 @@ class AuthService:
         # bcrypt 在线程池执行，避免改密路径阻塞事件循环（issue #500）
         hashed_password = await asyncio.to_thread(self.hash_password, new_password)
         user.hashed_password = hashed_password
+        user.password_changed_at = utcnow()
         user.updated_at = datetime.now(UTC)
 
         await db.flush()

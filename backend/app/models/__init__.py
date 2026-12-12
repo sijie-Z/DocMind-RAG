@@ -24,7 +24,10 @@ from app.models.knowledge_job import KnowledgeJobStatus, KnowledgeProcessingJob
 from app.models.knowledge_source import KnowledgeSource, KnowledgeSourceItem, KnowledgeSourceSyncRun
 from app.models.manual import SystemManual
 from app.models.mcp import MCPConfigMeta, MCPOrgEnablement, MCPOutboundAudit, MCPServerConfig
+from app.models.mfa import UserMfa
 from app.models.notification import Notification
+from app.models.notification_outbox import OUTBOX_STATUSES, NotificationOutbox
+from app.models.org_invitation import INVITATION_ROLES, INVITATION_STATUSES, OrgInvitation
 from app.models.org_skill import OrgSkill, OrgSkillVersion
 from app.models.organization import Organization, user_organization
 from app.models.organization_settings import OrganizationSettings
@@ -33,6 +36,7 @@ from app.models.outbound_webhook import (
     OutboundWebhookDeliveryStatus,
     OutboundWebhookEndpoint,
 )
+from app.models.password_reset import PasswordResetToken
 from app.models.prompt import PromptTemplate
 from app.models.prompt_playground import (
     PromptExperiment,
@@ -136,6 +140,13 @@ __all__ = [
     "ChatMessage",
     "DeletedChatSession",
     "Notification",
+    "NotificationOutbox",
+    "OUTBOX_STATUSES",
+    "UserMfa",
+    "PasswordResetToken",
+    "OrgInvitation",
+    "INVITATION_ROLES",
+    "INVITATION_STATUSES",
     "PromptTemplate",
     "PromptTemplateVersion",
     "PromptExperiment",

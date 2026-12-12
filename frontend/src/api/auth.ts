@@ -100,3 +100,71 @@ export function exchangeSsoCode(code: string) {
     user_info: UserInfo
   }>>('/auth/sso/exchange', { code }, config)
 }
+
+// ── 批次六十八：两步验证（TOTP） ──────────────────────────────────────
+
+export interface MfaStatus {
+  enabled: boolean
+  enrolled: boolean
+  recovery_codes_remaining: number
+  enabled_at: string | null
+}
+
+export interface MfaEnrollResult {
+  secret: string
+  otpauth_uri: string
+}
+
+export function getMfaStatus() {
+  return request.get<ApiResponse<MfaStatus>>('/auth/mfa/status')
+}
+
+export function enrollMfa() {
+  return request.post<ApiResponse<MfaEnrollResult>>('/auth/mfa/enroll')
+}
+
+export function verifyMfa(code: string) {
+  return request.post<ApiResponse<{ recovery_codes: string[] }>>('/auth/mfa/verify', { code })
+}
+
+export function disableMfa(password: string, code: string) {
+  return request.post<ApiResponse>('/auth/mfa/disable', { password, code })
+}
+
+export function regenerateRecoveryCodes(password: string, code: string) {
+  return request.post<ApiResponse<{ recovery_codes: string[] }>>(
+    '/auth/mfa/recovery-codes/regenerate',
+    { password, code }
+  )
+}
+
+// ── 批次六十八：自助密码重置 ──────────────────────────────────────────
+
+export function forgotPassword(email: string) {
+  const config = {
+    headers: { 'X-Silent-Error': '1' },
+    _skipAuthRefresh: true,
+  }
+  return request.post<ApiResponse>('/auth/forgot-password', { email }, config)
+}
+
+export function resetPassword(token: string, newPassword: string) {
+  const config = {
+    headers: { 'X-Silent-Error': '1' },
+    _skipAuthRefresh: true,
+  }
+  return request.post<ApiResponse>('/auth/reset-password', {
+    token,
+    new_password: newPassword,
+  }, config)
+}
+
+// ── 批次六十八：接受组织邀请 ──────────────────────────────────────────
+
+export function acceptInvitation(token: string) {
+  return request.post<ApiResponse<{
+    organization_id: number
+    organization_name: string | null
+    role: string
+  }>>('/auth/invitations/accept', { token })
+}
