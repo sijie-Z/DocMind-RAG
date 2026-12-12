@@ -88,7 +88,7 @@ npm run check:no-purple
 
 ```
 backend/
-  app/api/v1/endpoints/       # 路由（42 个路由模块 / 42 个端点文件，统一 /api/v1）
+  app/api/v1/endpoints/       # 路由（45 个路由模块 / 45 个端点文件，统一 /api/v1）
   app/services/               # 业务服务（71 个）
   app/models/                 # SQLAlchemy 模型（40 个文件）
   app/agent/                  # PER Agent、工具、子 Agent、HITL
@@ -100,7 +100,7 @@ backend/
   alembic/versions/           # 迁移（当前 head 079_citation_integrity）
   tests/{unit,api,integration,behavior}
 frontend/src/
-  views/                      # 28 个页面模块（54 条路由记录/49 具名）
+  views/                      # 29 个页面模块（58 条路由记录/53 具名）
   components/                 # 含 organization/SsoSettingsPanel（SSO + SCIM 令牌 + 组→角色映射）
   api/ stores/ locales/ utils/
 ```

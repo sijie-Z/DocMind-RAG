@@ -4,7 +4,7 @@
 >
 > This guide only *references* the sources of truth:
 > - ports, credentials, and service orchestration: `backend/docker-compose.yml` and `backend/.env.docker.example`;
-> - headline numbers (33 built-in tools / 10 tools injected by default / 42 endpoint modules / 57 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
+> - headline numbers (33 built-in tools / 10 tools injected by default / 45 endpoint modules / 58 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
 > - architecture and design rationale: `README.md`, `AGENT_ARCHITECTURE.md`, `docs/decisions/`.
 >
 > 中文版：[USER_GUIDE.md](USER_GUIDE.md)
@@ -616,6 +616,8 @@ API prefix `/api/v1/workflows`: workflow CRUD, execution, debugging, node defini
 
 **Graph execution semantics (batch 71)**: saving/publishing runs structural checks only (mid-edit canvases are allowed); execution strictly validates exactly one entry, at least one end, no unreachable nodes, and cycles only through `loop` nodes. Call `POST /api/v1/workflows/{id}/validate` for a preflight. Multiple outgoing edges from a normal node are a parallel fan-out (bounded by the server concurrency limit); a node with multiple incoming edges waits for every still-active branch (join). Condition/router/loop nodes use `condition` edges (at most one `default`) to select a branch; `error` edges activate when the source fails under the `continue` strategy. `loop` nodes iterate up to `maxIterations`; `subworkflow` nodes call a child workflow by `workflowId` + `latest`/version number (input/output mapping, depth and cycle detection, child execution linked to its parent, permission checks, merged budget). `approval` nodes pause the run and persist a checkpoint: `GET /api/v1/workflows/executions/paused` lists pending approvals; `POST /api/v1/workflows/executions/{id}/resume` (approve/reject plus a one-time `resume_token`), `/reject`, and `/cancel` close them out. After a restart the run resumes from its checkpoint; completed nodes are reused via the unique `(execution,node,attempt)` rows in `workflow_node_runs`, so side effects are not repeated.
 
+**Native triggers (batch 72)**: each workflow card now opens a trigger panel. Schedule triggers use a 5-field cron expression plus an IANA timezone. The scheduler shares the `ENABLE_SCHEDULER` gate and claims work atomically with a conditional UPDATE plus a unique constraint, so a given `scheduled_for` executes exactly once. The per-workflow concurrency limit defaults to 1 (excess runs are recorded as `skipped`); failures retry a bounded number of times and raise an in-app alert; the organization monthly quota, per-run time budget, and auto-disable on workflow disable/delete or missing fixed version all apply. Creation pins the published→current version snapshot by default so later draft edits cannot change an already-configured automation; pass `workflow_version_id: null` explicitly to resolve latest at fire time. Webhook triggers show the URL/token/secret once at create/rotate time (only SHA-256 and Fernet ciphertext are stored; list/detail responses never return plaintext again): `POST /api/v1/workflow-hooks/{token}` verifies `X-DocMind-Signature: sha256=HMAC(secret, timestamp + "." + body)` and `X-DocMind-Timestamp` against the raw body (5-minute window), rate-limits per token/IP, and enforces a body-size cap. Missing/bad/expired signatures are a uniform 401; unknown/disabled/cross-org requests are a uniform 404; replays are rejected by the unique `(trigger, replay_key)` pair. Audit and run records never contain the secret or request body. The management API under `/api/v1/workflows/{id}/triggers` supports CRUD, enable/disable, credential rotation, test-fire (explicitly marked test), and run history. Organization admins can write, members are read-only, cross-organization access is 404, and API keys need `workflow:read` (read) or `workflow:write` (write).
+
 **Code nodes** (security boundary):
 
 - Disabled by default: `ENABLE_WORKFLOW_CODE_NODES=false`. If not enabled, execution fails with `代码执行节点未启用，请设置 ENABLE_WORKFLOW_CODE_NODES=true` (`backend/app/services/workflow_engine.py`).
@@ -698,7 +700,7 @@ Successful login returns an envelope:
 
 ### 5.2 Endpoint modules
 
-There are **42 endpoint modules** (`docs/facts.json` → `endpoint_modules`, derived from the `ROUTER_SPECS` table in `backend/app/api/v1/router.py`):
+There are **45 endpoint modules** (`docs/facts.json` → `endpoint_modules`, derived from the `ROUTER_SPECS` table in `backend/app/api/v1/router.py`):
 
 | Module | Prefix | Purpose |
 |--------|--------|---------|
@@ -712,6 +714,7 @@ There are **42 endpoint modules** (`docs/facts.json` → `endpoint_modules`, der
 | knowledge_bases | `/api/v1/knowledge-bases` | multi-knowledge-base entity CRUD (organization-scoped) |
 | eval_rubrics | `/api/v1/eval` | Rubric eval: answer-level rubric specs (weighted yes/no with NEUTRAL/STRICT/LENIENT remapping), immutable versions and read-only diff, judge/fake runs with human-gold calibration (agreement + confusion matrix); `/eval/rubrics*` manages specs, `/eval/runs*` reads runs |
 | answer_quality_eval | `/api/v1/eval/answer-quality` | answer-quality eval history: immutable snapshots and trends from fixed-dimension judge runs (distinct from rubric and retrieval evals) |
+| evaluation | `/api/v1/evaluation` | Evaluation platform: datasets (org/personal, CSV/JSON import-export, secret scanning), annotation queue (paginated claim, no duplicate claims, complete/skip), online sampling (rate/conditions/cap/retention, PII/secret redaction), A/B experiments (two configs, metrics/cost/latency, failure isolation, budget 429, descriptive statistics only; batch 73) |
 | reviews | `/api/v1/reviews` | contract review: cases, items, evidence snapshots (parser original + version hashes); org template library at `/reviews/templates` (immutable versions + read-only diff); inbound redline ledger at `/reviews/{id}/redlines` (upload/list/ledger/optimistic-locking disposition) |
 | artifacts | `/api/v1/artifacts` | agent artifacts: list/detail/content (content-addressed, version chain, org+user isolation); create/read/revoke read-only share links bound to a specific version (owner-only) |
 | workspaces | `/api/v1/workspaces` | session workspace: virtual-relative-path file list/write/upload/authenticated download/rename/delete plus session/org usage; path confinement, quotas and TTL; cross-tenant/user/session 404 (batch 58) |

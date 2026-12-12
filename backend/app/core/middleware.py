@@ -93,6 +93,10 @@ class MetricsCollector:
                 out.append("{id}")
             else:
                 out.append(part)
+        # 批次七十二：Webhook 触发器路径里的 token 是凭据——绝不能进入
+        # /metrics 标签（泄露 + 无界基数）。统一归一化为 {token}。
+        if len(out) >= 5 and out[1:4] == ["api", "v1", "workflow-hooks"]:
+            out[4] = "{token}"
         return "/".join(out)
 
     async def record_request(

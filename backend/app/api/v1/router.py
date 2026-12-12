@@ -29,6 +29,7 @@ from app.api.v1.endpoints import (
     demo,
     documents,
     eval_rubrics,
+    evaluation,
     files,
     im_gateway,
     knowledge,
@@ -57,6 +58,8 @@ from app.api.v1.endpoints import (
     users,
     webhooks,
     workflow,
+    workflow_hooks,
+    workflow_triggers,
     workspaces,
 )
 from app.rpc.http import router as rpc_http_router
@@ -101,6 +104,10 @@ ROUTER_SPECS: dict[str, tuple[APIRouter, str, list[str], str]] = {
         ["答案质量评测"],
         "rag",
     ),
+    # 批次七十三：通用评测平台（数据集 / 标注队列 / 在线采样 / A-B 实验）。
+    # 与 /knowledge/eval（检索）、/eval/rubrics（评分表）、/eval/answer-quality
+    # （三维分）是不同判定对象，独立前缀 /evaluation。
+    "evaluation": (evaluation.router, "/evaluation", ["通用评测平台"], "rag"),
     "organizations": (organizations.router, "/organizations", ["组织管理"], "core"),
     # 批次十：评审门控的组织技能库（提议/审核/启用/回滚/归档）。
     "org_skills": (org_skills.router, "/org-skills", ["组织技能"], "agent"),
@@ -125,6 +132,15 @@ ROUTER_SPECS: dict[str, tuple[APIRouter, str, list[str], str]] = {
     "token_usage": (token_usage.router, "/token-usage", ["Token用量"], "agent"),
     "manuals": (manuals.router, "/manuals", ["操作手册"], "rag"),
     "workflow": (workflow.router, "/workflows", ["Agent工作流"], "agent"),
+    # 批次七十二：工作流原生触发器（CRUD/启用/轮换/测试触发/运行历史）。
+    "workflow_triggers": (
+        workflow_triggers.router,
+        "/workflows",
+        ["工作流触发器"],
+        "agent",
+    ),
+    # 批次七十二：签名 Webhook 公开入口（token 定位 + HMAC 验签，无 JWT）。
+    "workflow_hooks": (workflow_hooks.router, "/workflow-hooks", ["工作流触发器"], "agent"),
     "llm_config": (llm_config.router, "/llm-config", ["智能Agent"], "agent"),
     "curated_skills": (curated_skills.router, "/curated-skills", ["智能Agent"], "agent"),
     "memory": (memory.router, "/memory", ["Agent记忆"], "rag"),

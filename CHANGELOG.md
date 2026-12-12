@@ -9,6 +9,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **通用评测平台：数据集 / 人工标注队列 / 在线采样 / A-B 实验（竞品批次七十三）**：
+  迁移 083（`eval_datasets` 组织/个人作用域，`(organization_id, owner_key, name)`
+  唯一；`eval_dataset_cases` 的 `(dataset_id, case_key)` 唯一；`eval_annotations`
+  以 `(dataset_id, case_id)` 唯一，认领用条件 UPDATE `annotator_id IS NULL`
+  保证并发只有一人成功；`eval_online_samples` 只存脱敏 payload、按
+  `(organization_id, payload_hash)` 去重；`eval_sampling_settings` 存组织级
+  开关/比例/条件/每日上限/保留期；`eval_experiments` / `eval_experiment_runs`
+  以 `(experiment_id, case_id, variant)` 唯一保证幂等续跑）。数据集支持组织/
+  个人作用域、CSV/JSON 导入导出、从内置 golden、检索 badcase、在线样本加入、
+  用例数/字段/秘密扫描（疑似凭据拒绝保存，导出兜底脱敏）。标注队列支持分页
+  认领、完成/跳过、标签/1–5 分/备注与统计；组织管理员看全组织，成员看未认领
+  与自己认领项，跨组织/他人已认领项一律 404。在线采样按比例（确定性哈希）与
+  条件（来源/长度）采集真实 run，递归脱敏 PII/密钥，强制每日上限与保留期
+  （过期标记 discarded），可推进到数据集并自动建标注项。A/B 实验选择数据集与
+  两个配置（retriever/rerank/prompt/model），逐用例记录完成/失败/预算终止、
+  指标/成本/延迟，单条失败隔离不中断整批；入口复用组织月度预算闸门（超限 429
+  且不产生半截运行），对比只给描述统计并显式 `significance.evaluated=false`，
+  不做统计显著性承诺。API `/api/v1/evaluation/*` 读写分离（`knowledge:read` /
+  `knowledge:write` + `SEARCH_KNOWLEDGE_BASE`），跨组织 404，审计仅元数据；
+  前端 `/evaluation` 四语、no-purple、空/错态与数据集/标注/采样/实验四区。
+- **工作流原生触发器：定时与签名 Webhook（竞品批次七十二）**：迁移 082
+  （`workflow_triggers`：组织/工作流/固定版本或 latest、`schedule|webhook`
+  类型、5 字段 cron + IANA 时区、Webhook token/secret 的 SHA-256 与 Fernet
+  密文（库内无明文）、输入映射、启用状态、`next_run_at` 与最近运行状态；
+  `workflow_trigger_runs`：`(trigger_id, scheduled_for)` 唯一 = 同一调度时刻
+  只执行一次，`(trigger_id, replay_key)` 唯一拒绝签名重放，重试次数/测试
+  标记/错误摘要）。进程内调度器与 `ENABLE_SCHEDULER` 同门控：条件 UPDATE +
+  唯一约束原子领取、单工作流并发上限（超限记 skipped）、失败有界重试与
+  站内告警、组织月配额闸门（拒绝不重试）、执行时间预算与僵尸运行回收、
+  工作流停用/删除或固定版本丢失时自动停用触发器。公开
+  `POST /api/v1/workflow-hooks/{token}` 对原始 body 做 HMAC-SHA256
+  （timestamp + body，5 分钟窗口、按 token/IP 限流、正文硬上限、防重放），
+  未知/停用/跨组织统一 404、签名错误统一 401，输入映射为工作流 input，
+  审计/运行记录不含 secret 或正文。管理 API 提供触发器 CRUD、启停、凭据
+  轮换（token+secret 仅创建/轮换返回一次）、测试触发（明确标记 test）与
+  运行历史；RBAC 组织管理员写/成员只读/跨组织 404，API Key 声明
+  `workflow:read` / `workflow:write`。前端工作流页新增触发器面板（cron/时区、
+  Webhook URL+secret 一次性展示、运行历史、四语、空错态）。
 - **Prompt Playground：提示词/模型对比实验（竞品批次六十三）**：迁移 077
   （`prompt_experiments`：组织/名称/说明/固化用例快照 `dataset_json` +
   `dataset_hash` + 状态机 draft/running/completed/archived + 运行租约

@@ -71,6 +71,15 @@
           >
             {{ t('answerQualityEval.navEntry') }}
           </n-button>
+          <n-button
+            secondary
+            round
+            class="template-lib-btn"
+            data-testid="reviews-evaluation-open"
+            @click="router.push('/evaluation')"
+          >
+            {{ t('evaluationPlatform.navEntry') }}
+          </n-button>
           <n-button type="primary" round class="create-case-btn" data-testid="create-case-open" @click="createVisible = true">
             {{ t('reviews.createCase') }}
           </n-button>

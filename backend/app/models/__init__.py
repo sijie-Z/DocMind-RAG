@@ -8,6 +8,23 @@ from app.models.artifact_share import AgentArtifactShare
 from app.models.budget_alert import BUDGET_ALERT_KINDS, BUDGET_ALERT_STATUSES, BudgetAlert
 from app.models.chat import ChatMessage, ChatSession, DeletedChatSession
 from app.models.document import Document
+from app.models.eval_platform import (
+    ANNOTATION_STATUSES,
+    CASE_SOURCES,
+    DATASET_SCOPES,
+    EXPERIMENT_RUN_STATUSES,
+    EXPERIMENT_STATUSES,
+    EXPERIMENT_VARIANTS,
+    SAMPLE_SOURCES,
+    SAMPLE_STATUSES,
+    EvalAnnotation,
+    EvalDataset,
+    EvalDatasetCase,
+    EvalExperiment,
+    EvalExperimentRun,
+    EvalOnlineSample,
+    EvalSamplingSettings,
+)
 from app.models.eval_rubric import EvalRubric, EvalRubricRun, EvalRubricVersion
 from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
 from app.models.im_gateway import (
@@ -97,6 +114,12 @@ from app.models.workflow import (
     WorkflowNodeRun,
     WorkflowVersion,
 )
+from app.models.workflow_trigger import (
+    TRIGGER_RUN_STATUSES,
+    TRIGGER_TYPES,
+    WorkflowTrigger,
+    WorkflowTriggerRun,
+)
 from app.models.workspace import (
     WORKSPACE_FILE_STATUSES,
     WorkspaceFile,
@@ -174,6 +197,21 @@ __all__ = [
     "ReviewTemplateVersion",
     "RetrievalEvalCase",
     "RetrievalEvalRun",
+    "EvalDataset",
+    "EvalDatasetCase",
+    "EvalAnnotation",
+    "EvalOnlineSample",
+    "EvalSamplingSettings",
+    "EvalExperiment",
+    "EvalExperimentRun",
+    "DATASET_SCOPES",
+    "CASE_SOURCES",
+    "ANNOTATION_STATUSES",
+    "SAMPLE_SOURCES",
+    "SAMPLE_STATUSES",
+    "EXPERIMENT_STATUSES",
+    "EXPERIMENT_VARIANTS",
+    "EXPERIMENT_RUN_STATUSES",
     "EvalRubric",
     "EvalRubricVersion",
     "EvalRubricRun",
@@ -197,6 +235,8 @@ __all__ = [
     "WorkflowExecution",
     "WorkflowNodeRun",
     "WorkflowVersion",
+    "WorkflowTrigger",
+    "WorkflowTriggerRun",
     "NodeDefinition",
     "ScheduledTask",
     "ScheduleType",

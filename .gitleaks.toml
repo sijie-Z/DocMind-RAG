@@ -25,6 +25,9 @@ regexes = [
   '''token-org\.pdf''',                   # backend/tests/api/test_chat_history_attachments.py 夹具文件名
   '''docmind-test-secret-32chars''',      # .github/workflows/ci-fast.yml + ci-nightly.yml MinIO service 的 CI-only 测试密码（4 处 generic-api-key 命中；非真实凭据）
   '''docmind-test-access''',              # 同上 MINIO_ROOT_USER / MINIO_ACCESS_KEY（防御性放行：当前未被 rule 命中，避免后续规则变化误报）
+  '''test-aws-key-not-real''',          # backend/tests/api/test_batch73_* 秘密扫描夹具（明确假值，不匹配 AKIA）
+  '''sk-test-not-a-real-key''',        # backend/tests/api/test_batch73_* 秘密扫描夹具（明确假值）
+  '''tok_plain_once_42''',               # frontend/src/views/workflow/__tests__/workflowTriggerPanel.test.ts 一次性 token 夹具（假值）
   '''sk-live-secret''',                   # backend/tests/api/test_mcp_ask_tool.py + backend/tests/unit/test_batch56_approval_inbox.py 脱敏夹具（假值）
   '''sk-live-abcdef123456''',             # backend/tests/unit/test_batch56_approval_inbox.py 脱敏夹具（假值）
   '''sk_live_51Habcdefghijklmnop''',      # backend/tests/{api,unit}/test_batch56_* 脱敏夹具（Stripe live 形态假值；非真实 token）
