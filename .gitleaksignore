@@ -29,6 +29,8 @@ b0324c14ec457608ad70012a3dc149ccb8ab4daa:backend/docker-compose.yml:generic-api-
 b0324c14ec457608ad70012a3dc149ccb8ab4daa:backend/docker-compose.yml:generic-api-key:75
 # 真实泄露·演示脚本硬编码 Key（本 PR 已改为环境变量读取）；Key 轮换见 CREDENTIAL_ROTATION.md
 c53ba28f31ff028acce7eddb60541361e9bf0ca3:backend/demo.py:generic-api-key:19
+# 真实泄露·同一演示脚本硬编码 Key 的另一历史提交（同值，已轮换；全历史扫描逐提交登记）
+dd6f2c1c889fb21b4fa1b6065ec7e6b02db0cd65:backend/demo.py:generic-api-key:19
 # 真实泄露·已删除脚本中的同一硬编码 Key；轮换见 CREDENTIAL_ROTATION.md
 6598ecd057895a2e6d7f3c7555d1ab047db7e1fe:backend/app/agent_api.py:generic-api-key:23
 # 示例占位值 REPLACE_ME_32_BYTE_HEX（该文件现为空串 + fail-closed，未含真实值）
@@ -74,3 +76,7 @@ e7e4e3bb5259431c0f4c9675059305ec07d0d310:.github/workflows/ci-fast.yml:generic-a
 # CI checkout 会抓取全部远端分支，全历史扫描因此在 batch64a/batch67 PR 中也会命中
 # 该历史提交；登记精确 commit:path:rule:line 指纹，不重写历史。
 2de08ec0a9c9e3eb6d14d4f09433a9bd97ec7fc7:backend/tests/api/test_prompt_versioning.py:generic-api-key:251
+# 批次六十八·RFC 6238 附录 B 公开测试向量（Base32 标准常量，非真实凭据；
+# batch68 后续提交将改为低熵运行时拼接）。CI checkout 全历史扫描会在其它
+# 分支 PR 命中该历史提交；登记精确 commit:path:rule:line 指纹，不重写历史。
+f72a16c8d68e0477b79f3995307c6de887391dce:backend/tests/unit/test_batch68_totp_mfa.py:generic-api-key:35
