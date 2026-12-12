@@ -25,7 +25,6 @@ import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.pool import StaticPool
 
 _MIN_FLOW = {
     "nodes": [
@@ -84,15 +83,22 @@ def _parse_sse_events(body: str) -> list[tuple[str, dict]]:
     return events
 
 
-async def _setup_app(flow_data: dict):
+async def _setup_app(flow_data: dict, db_path):
     """建真库 + 注册依赖覆盖；返回 (async client factory, session factory, workflow_id)。"""
+    import app.models  # noqa: F401 — 注册全部 ORM 表（含 workflow_executions/node_runs）
     from app.core.database import get_db
     from app.core.security import get_current_user
     from app.main import app
     from app.models import Base
-    from app.models.workflow import Workflow
+    from app.models.workflow import (  # noqa: F401 — 显式钉住执行模型
+        Workflow,
+        WorkflowExecution,
+        WorkflowNodeRun,
+    )
 
-    db_engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
+    # 文件型 SQLite：Python 3.11 + aiosqlite 下内存 StaticPool 在中断/取消路径
+    # 可能换连接并丢掉 schema（no such table）；文件库让重建连接仍见同一 schema。
+    db_engine = create_async_engine(f"sqlite+aiosqlite:///{db_path.as_posix()}")
     async with db_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
@@ -128,7 +134,7 @@ async def _execute_stream(factory, wf_id: int, text: str = "你好") -> httpx.Re
 
 
 @pytest.mark.asyncio
-async def test_stream_minimal_flow_completes_and_persists_node_results():
+async def test_stream_minimal_flow_completes_and_persists_node_results(tmp_path):
     """回归主用例：stream=true 端到端 —— node_complete/complete 补齐、消息 JSON 化、终态 completed。
 
     修复前（评审 #280 §7 实测）：SSE 只到 `event: error`（data 为
@@ -136,7 +142,7 @@ async def test_stream_minimal_flow_completes_and_persists_node_results():
     """
     from app.models.workflow import WorkflowExecution
 
-    app, db_engine, factory, wf_id = await _setup_app(_MIN_FLOW)
+    app, db_engine, factory, wf_id = await _setup_app(_MIN_FLOW, tmp_path / "issue281-1.db")
     try:
         r = await _execute_stream(factory, wf_id)
         body = r.text
@@ -191,12 +197,12 @@ async def test_stream_minimal_flow_completes_and_persists_node_results():
 
 
 @pytest.mark.asyncio
-async def test_stream_node_observability_never_persists_raw_key_names():
+async def test_stream_node_observability_never_persists_raw_key_names(tmp_path):
     """评审 CRITICAL：哨兵出现在输入键名时，SSE 新增字段与落库 JSON 都不得泄漏原文。"""
     from app.models.workflow import WorkflowExecution
 
     sentinel_key = "SENTINEL-E2E-QUERY-e2e4f1a2"
-    app, db_engine, factory, wf_id = await _setup_app(_MIN_FLOW)
+    app, db_engine, factory, wf_id = await _setup_app(_MIN_FLOW, tmp_path / "issue281-2.db")
     try:
         # 哨兵放在输入键名里（正文 benign）：新增观测字段只能出现哈希，不得泄漏键名原文。
         # 用 _execute_stream 的 json 参数构造 {sentinel_key: ...} 需要自定义请求：
@@ -226,7 +232,7 @@ async def test_stream_node_observability_never_persists_raw_key_names():
 
 
 @pytest.mark.asyncio
-async def test_stream_serialization_failure_marks_failed_and_emits_done(monkeypatch):
+async def test_stream_serialization_failure_marks_failed_and_emits_done(monkeypatch, tmp_path):
     """序列化失败（回归模拟）→ 执行记录落 failed（不再卡 running）+ error 后补 done。
 
     把源头规整函数还原为恒等（等价于修复前的"事件载荷含 HumanMessage"形态）：
@@ -237,7 +243,7 @@ async def test_stream_serialization_failure_marks_failed_and_emits_done(monkeypa
 
     monkeypatch.setattr("app.services.workflow_engine._to_jsonable", lambda v: v)
 
-    app, db_engine, factory, wf_id = await _setup_app(_MIN_FLOW)
+    app, db_engine, factory, wf_id = await _setup_app(_MIN_FLOW, tmp_path / "issue281-3.db")
     try:
         r = await _execute_stream(factory, wf_id)
         body = r.text
@@ -263,11 +269,11 @@ async def test_stream_serialization_failure_marks_failed_and_emits_done(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_stream_workflow_error_branch_emits_error_then_done():
+async def test_stream_workflow_error_branch_emits_error_then_done(tmp_path):
     """workflow_error 出口（整图异常）→ 记录 failed + error 后补 done。"""
     from app.models.workflow import WorkflowExecution
 
-    app, db_engine, factory, wf_id = await _setup_app(_BAD_TYPE_FLOW)
+    app, db_engine, factory, wf_id = await _setup_app(_BAD_TYPE_FLOW, tmp_path / "issue281-4.db")
     try:
         r = await _execute_stream(factory, wf_id)
         events = _parse_sse_events(r.text)
@@ -288,11 +294,11 @@ async def test_stream_workflow_error_branch_emits_error_then_done():
 
 
 @pytest.mark.asyncio
-async def test_stream_setup_failure_outer_branch_emits_error_then_done():
+async def test_stream_setup_failure_outer_branch_emits_error_then_done(tmp_path):
     """外层 except 出口（流程配置装配失败）→ 记录 failed + error 后补 done。"""
     from app.models.workflow import WorkflowExecution
 
-    app, db_engine, factory, wf_id = await _setup_app(_BROKEN_FLOW)
+    app, db_engine, factory, wf_id = await _setup_app(_BROKEN_FLOW, tmp_path / "issue281-5.db")
     try:
         r = await _execute_stream(factory, wf_id)
         events = _parse_sse_events(r.text)
@@ -308,7 +314,7 @@ async def test_stream_setup_failure_outer_branch_emits_error_then_done():
 
 
 @pytest.mark.asyncio
-async def test_failed_finalize_survives_poisoned_session(monkeypatch):
+async def test_failed_finalize_survives_poisoned_session(monkeypatch, tmp_path):
     """毒化会话（上一次 commit 因 JSON 列写入失败 → PendingRollback）后，失败收尾
     仍须落 failed —— rollback 先行回归网（评审 V6：去 rollback 先行全绿存活）。
 
@@ -331,7 +337,7 @@ async def test_failed_finalize_survives_poisoned_session(monkeypatch):
 
     monkeypatch.setattr(WorkflowEngine, "get_node_results", lambda self: [_PoisonNodeResult()])
 
-    app, db_engine, factory, wf_id = await _setup_app(_MIN_FLOW)
+    app, db_engine, factory, wf_id = await _setup_app(_MIN_FLOW, tmp_path / "issue281-6.db")
     try:
         r = await _execute_stream(factory, wf_id)
         assert r.status_code == 200
