@@ -4,8 +4,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.core.config import settings
 from app.rag.source_provenance import SourceProvenanceUnavailableError
 from app.services.knowledge_service import KnowledgeService
+
+
+@pytest.fixture(autouse=True)
+def _compat_provenance(monkeypatch):
+    """本文件验证兼容面正文/标记透传；批次 66 默认 strict 由专门用例覆盖。"""
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
 
 
 @pytest.mark.asyncio
@@ -17,6 +24,7 @@ async def test_search_formats_content_and_provenance(monkeypatch):
                     "document_id": "doc-1",
                     "text": "【文档背景：生成摘要】原文甲",
                     "snippet": "原文甲",
+                    "original_text": "原文甲",
                     "text_provenance": "parser_original",
                     "score": 1.0,
                     "filename": "a.md",
@@ -33,7 +41,7 @@ async def test_search_formats_content_and_provenance(monkeypatch):
             None,
         )
     )
-    monkeypatch.setattr("app.services.rag_service.rag_service.search_knowledge_base", fake)
+    monkeypatch.setattr("app.services.rag_service.RagServiceFacade.search_knowledge_base", fake)
 
     out = await KnowledgeService().search_knowledge("问题", 1)
 
@@ -47,7 +55,7 @@ async def test_search_formats_content_and_provenance(monkeypatch):
 @pytest.mark.asyncio
 async def test_strict_provenance_refusal_propagates(monkeypatch):
     fake = AsyncMock(side_effect=SourceProvenanceUnavailableError(["doc-1"], unverified_count=3))
-    monkeypatch.setattr("app.services.rag_service.rag_service.search_knowledge_base", fake)
+    monkeypatch.setattr("app.services.rag_service.RagServiceFacade.search_knowledge_base", fake)
 
     with pytest.raises(SourceProvenanceUnavailableError):
         await KnowledgeService().search_knowledge("问题", 1)
@@ -56,6 +64,6 @@ async def test_strict_provenance_refusal_propagates(monkeypatch):
 @pytest.mark.asyncio
 async def test_suggestions_degrade_but_main_search_refuses(monkeypatch):
     fake = AsyncMock(side_effect=SourceProvenanceUnavailableError(["doc-1"], unverified_count=1))
-    monkeypatch.setattr("app.services.rag_service.rag_service.search_knowledge_base", fake)
+    monkeypatch.setattr("app.services.rag_service.RagServiceFacade.search_knowledge_base", fake)
 
     assert await KnowledgeService().get_search_suggestions("问题", "1") == []

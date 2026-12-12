@@ -226,26 +226,51 @@
                         </n-tag>
                       </template>
                       <div class="max-w-sm p-2">
-                        <div class="text-xs font-medium text-gray-700 dark:text-gray-300 mb-1">
-                          {{ source.filename || t('chat.unknownDoc') }}
-                        </div>
-                        <div class="text-xs text-gray-500 dark:text-gray-400 leading-relaxed line-clamp-6">
-                          {{ source.content || t('chat.noPreview') }}
+                        <div class="flex items-start justify-between gap-2">
+                          <div class="text-xs font-medium text-gray-700 dark:text-gray-300 mb-1">
+                            {{ source.filename || t('chat.unknownDoc') }}
+                          </div>
+                          <!-- 批次 66：引用固化的 hash/version 与当前分块不一致 -->
+                          <span
+                            v-if="source.stale"
+                            data-testid="source-stale-badge"
+                            class="shrink-0 rounded-full border border-amber-200 dark:border-amber-800/50 bg-amber-50 dark:bg-amber-900/20 px-1.5 py-[1px] text-[10px] font-medium leading-4 text-amber-700 dark:text-amber-400"
+                          >{{ t('chat.sourceStale') }}</span>
                         </div>
                         <div
-                          v-if="source.content && source.textProvenance !== 'parser_original'"
+                          class="max-h-40 overflow-y-auto text-xs text-gray-500 dark:text-gray-400 leading-relaxed whitespace-pre-wrap"
+                          data-testid="source-quote"
+                        >
+                          {{ source.quote || source.content || t('chat.noPreview') }}
+                        </div>
+                        <div
+                          v-if="source.content && (source.textProvenance !== 'parser_original' || source.verified === false)"
                           data-testid="source-provenance-warning"
                           class="mt-1 text-[10px] text-amber-700 dark:text-amber-400"
                         >
                           {{ t('chat.sourceLegacyWarning') }}
                         </div>
-                        <!-- issue #197：PDF 来源展示页码（后端 pageNumber 真值；非 PDF 不渲染） -->
+                        <!-- issue #197 / 批次 66：页码、条款与字符范围 -->
                         <div
                           v-if="typeof source.pageNumber === 'number'"
                           class="mt-1 text-[10px] text-gray-400"
                           data-testid="source-page"
                         >
                           {{ t('chat.sourcePage', { page: source.pageNumber }) }}
+                        </div>
+                        <div
+                          v-if="source.clauseNo && source.clauseNo.length"
+                          class="mt-0.5 text-[10px] text-gray-400"
+                          data-testid="source-clause"
+                        >
+                          {{ t('chat.sourceClause', { clause: source.clauseNo.join(', ') }) }}
+                        </div>
+                        <div
+                          v-if="typeof source.startPos === 'number' && typeof source.endPos === 'number'"
+                          class="mt-0.5 text-[10px] text-gray-400"
+                          data-testid="source-range"
+                        >
+                          {{ t('chat.sourceRange', { start: source.startPos, end: source.endPos }) }}
                         </div>
                         <!-- issue #185：诚实分数口径——有重排绝对分才显示「重排分」，
                              否则只报排序序位；不再把 min-max 相对分当「相关度 %」 -->

@@ -49,6 +49,13 @@ from app.rag.reranker import (
 from app.rag.retriever import HybridRetriever
 from app.services.chat_service import build_sources_list
 
+
+@pytest.fixture(autouse=True)
+def _compat_provenance(monkeypatch):
+    """本文件只验证分数/降级契约；legacy 命中需显式 compat（批次 66 默认 strict）。"""
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
+
+
 # ── 替身 ──────────────────────────────────────────────────────────
 
 

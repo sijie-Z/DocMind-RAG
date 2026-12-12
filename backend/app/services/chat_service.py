@@ -26,6 +26,12 @@ from app.models.chat import (
 )
 from app.models.prompt import PromptTemplate
 from app.rag.cache import SemanticCache, acl_generation
+from app.rag.citation_integrity import (
+    build_citation,
+    citation_view_camel,
+    has_verified_citation,
+    normalize_stored_citation,
+)
 from app.rag.errors import (
     LLMNotConfiguredError,
     LLMStreamInterruptedError,
@@ -303,29 +309,52 @@ def build_sources_list(context_results: list[dict], *, query: str = "") -> list[
         )
         relevance = r.get("relevance_score")
         text_provenance = provenance_of(r)
+        # 批次 66：引用必须可核验——quote 从本次检索的 parser 原文中截取并校验
+        # 可定位；strict 下无法核验的来源不进入来源卡片（legacy 永不作为证据）。
+        citation = build_citation(r, query=query, rank=idx, mode=provenance_mode)
+        if citation is None:
+            if provenance_mode == STRICT:
+                continue
+            # compat 显式开启：保留旧来源卡片，但无 hash/版本，标记 legacy。
+            citation = {
+                "document_id": r.get("document_id"),
+                "document_version": r.get("document_version") or 1,
+                "chunk_id": r.get("chunk_id") or r.get("chunkId"),
+                "page": r.get("page_number"),
+                "clause_no": list(r.get("clause_no") or []),
+                "start_pos": r.get("start_pos"),
+                "end_pos": r.get("end_pos"),
+                "quote": "",
+                "quote_sha256": None,
+                "chunk_sha256": r.get("chunk_sha256"),
+                "stale": False,
+                "verified": False,
+                "text_provenance": text_provenance,
+            }
         if text_provenance == PARSER_ORIGINAL:
-            content = r["snippet"]
+            content = r.get("snippet") or citation.get("quote") or ""
         elif provenance_mode == STRICT:
             content = ""
         else:
             content = r.get("snippet") or ""
-        sources.append(
-            {
-                "filename": r.get("filename", "未知文档"),
-                "relevanceScore": float(relevance) if relevance is not None else None,
-                "rankScore": r.get("rank_score", r.get("score")),
-                "rank": idx,
-                "content": content,
-                "documentId": r.get("document_id"),
-                "chunkId": r.get("chunk_id") or r.get("chunkId"),
-                "textProvenance": text_provenance,
-                "hasKeyword": r.get("has_keyword", False),
-                "hasVector": r.get("has_vector", False),
-                "rewriteHits": r.get("rewrite_hits", 1),
-                "freshFactor": r.get("fresh_factor", 1.0),
-                "pageNumber": r.get("page_number"),
-            }
-        )
+        source = {
+            "filename": r.get("filename", "未知文档"),
+            "relevanceScore": float(relevance) if relevance is not None else None,
+            "rankScore": r.get("rank_score", r.get("score")),
+            "rank": idx,
+            "content": content,
+            "documentId": citation.get("document_id"),
+            "chunkId": citation.get("chunk_id"),
+            "textProvenance": citation.get("text_provenance", text_provenance),
+            "hasKeyword": r.get("has_keyword", False),
+            "hasVector": r.get("has_vector", False),
+            "rewriteHits": r.get("rewrite_hits", 1),
+            "freshFactor": r.get("fresh_factor", 1.0),
+            "pageNumber": citation.get("page"),
+        }
+        # 统一引用 DTO（camelCase 适配）：页码/条款/字符范围/quote/hash/stale。
+        source.update(citation_view_camel(citation))
+        sources.append(source)
     return sources
 
 
@@ -545,6 +574,13 @@ async def run_rag_pipeline(
         if event_queue is not None:
             event_queue.put_nowait(event)
 
+    # 批次 66：服务端 provenance 模式决定「证据/拒答」契约，不能只信客户端
+    # payload 的 strictMode（默认 false）。客户端 strictMode 仍控制强约束提示词；
+    # 证据出口的严格性由服务端配置兜底——默认 strict 下零命中/无可核验引用
+    # 必须在调用 LLM 前拒答，否则默认安装仍会凭空作答。
+    server_strict = normalize_mode(settings.RAG_SOURCE_PROVENANCE_MODE) == STRICT
+    evidence_strict = strict_mode or server_strict
+
     # 清空水位比较的基准：本轮任一保存都不得越过「运行开始后被清空」。
     run_started_at = datetime.now(UTC)
 
@@ -734,7 +770,7 @@ async def run_rag_pipeline(
             if cached_res and not _cached_answer_provenance_blocked(cached_res):
                 full_response = cached_res.get("answer", "")
                 sources_list = [
-                    normalize_source_metadata(source)
+                    normalize_stored_citation(normalize_source_metadata(source))
                     for source in (cached_res.get("sources") or [])
                     if isinstance(source, dict)
                 ]
@@ -864,7 +900,7 @@ async def run_rag_pipeline(
             retrieval_unavailable.kind,
             retrieval_unavailable,
         )
-        if strict_mode:
+        if evidence_strict:
             # 严格模式承诺「只根据文档作答」，检索不可用即无法兑现——如实拒答
             # （与 issue #268 的无组织拒绝同一显式风格），不伪装成「文档里没有」。
             _emit(
@@ -897,7 +933,7 @@ async def run_rag_pipeline(
                 len(context_results),
             )
         elif top_relevance < gate_threshold:
-            if strict_mode:
+            if evidence_strict:
                 RAG_RELEVANCE_GATE_TOTAL.labels(outcome="strict_refused").inc()
                 logger.info(
                     "RAG relevance gate refused (strict): top=%.4f threshold=%.4f",
@@ -931,7 +967,7 @@ async def run_rag_pipeline(
                 "threshold": gate_threshold,
                 "top_relevance": top_relevance,
                 "refused": gate_refused,
-                "strict": strict_mode,
+                "strict": evidence_strict,
             }
 
     if debug and debug_info:
@@ -970,7 +1006,7 @@ async def run_rag_pipeline(
     # 批次五十九：strict 模式「检索成功但无证据」确定性拒答——不依赖提示词，
     # 也不发起任何 LLM 调用。覆盖两种形态：① strict 未绑定文档（当前不执行
     # 组织级检索）→ 无证据；② 绑定/检索后确实零命中。故障态已在上方单独拒答。
-    if strict_mode and retrieval_unavailable is None and not context_results:
+    if evidence_strict and retrieval_unavailable is None and not context_results:
         _emit(
             RAGEvent(
                 type="error",
@@ -985,6 +1021,22 @@ async def run_rag_pipeline(
         return
 
     sources_list = build_sources_list(context_results, query=user_content)
+    # 批次 66：strict 承诺「只引用本次检索可核验的原文」。若检索命中了文本，
+    # 但没有任何一条能生成可定位的引用（quote 漂移/身份缺失），必须在调用
+    # LLM 之前显式拒答，而不是生成一篇没有可靠引用的答案。
+    if evidence_strict and context_results and not has_verified_citation(sources_list):
+        _emit(
+            RAGEvent(
+                type="error",
+                content=(
+                    "严格模式下本次检索没有可核验的引用证据（原文片段无法定位），"
+                    "已拒绝作答；请重建文档索引后重试"
+                ),
+                debug_data={"error_code": "STRICT_NO_VERIFIED_CITATION"},
+                conversation_id=conversation_id or "",
+            )
+        )
+        return
     if retrieval_unavailable is None:
         # 故障态不是「回答未命中来源」：不污染 groundedness 质量口径（issue #292），
         # 可用性口径由 RAG_RETRIEVAL_UNAVAILABLE 指标承担。
@@ -1116,16 +1168,25 @@ async def run_rag_pipeline(
     # 批次五十九：引用校验。strict 模式禁止「无引用静默回退前 3 个来源」：
     # 只保留真实存在的 1-based 引用；没有任何有效引用时明确标记 best_effort，
     # 由 warning 事件 + 落库 meta 对外可见。非 strict 保持既有回退语义。
-    valid_cited_indices = {i for i in cited_indices if 1 <= i <= len(sources_list)}
+    valid_cited_indices = {
+        i
+        for i in cited_indices
+        if any(
+            1 <= i == int(src.get("rank") or 0)
+            # strict 只接受可核验引用；compat 显式开启时 legacy 卡片可被引用但带标记。
+            and (not evidence_strict or src.get("verified"))
+            for src in sources_list
+        )
+    }
     citation_validation = ""
     best_effort = False
-    if strict_mode:
+    if evidence_strict:
         if valid_cited_indices:
             citation_validation = "ok"
             cited_sources = [
                 {**src, "cited": True}
-                for i, src in enumerate(sources_list, 1)
-                if i in valid_cited_indices
+                for src in sources_list
+                if int(src.get("rank") or 0) in valid_cited_indices
             ]
         else:
             citation_validation = "missing" if not cited_indices else "invalid"
@@ -1133,7 +1194,11 @@ async def run_rag_pipeline(
             cited_sources = []
     else:
         cited_sources = (
-            [{**src, "cited": True} for i, src in enumerate(sources_list, 1) if i in cited_indices]
+            [
+                {**src, "cited": True}
+                for src in sources_list
+                if int(src.get("rank") or 0) in cited_indices
+            ]
             if cited_indices
             else sources_list[:3]
         )
@@ -1174,14 +1239,14 @@ async def run_rag_pipeline(
 
     meta_data: dict = {
         "sources": cited_sources,
-        "citations_used": sorted(valid_cited_indices if strict_mode else cited_indices),
+        "citations_used": sorted(valid_cited_indices if evidence_strict else cited_indices),
         # 批次六十九：回答与会话记录携带本次真实重排路径/降级（不依赖 debug）。
         "rerank_provider": rerank_status.get("rerank_provider", "none"),
         "rerank_degraded": bool(rerank_status.get("rerank_degraded", False)),
         "rerank_status": rerank_status.get("rerank_status"),
         "rerank_model": rerank_status.get("rerank_model"),
     }
-    if strict_mode:
+    if evidence_strict:
         meta_data["citation_validation"] = citation_validation
         if best_effort:
             meta_data["best_effort"] = True

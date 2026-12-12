@@ -50,6 +50,13 @@ from app.services import chat_service
 from app.services.chat_service import run_rag_pipeline
 
 
+@pytest.fixture(autouse=True)
+def _compat_provenance(monkeypatch):
+    """本文件验证非 strict 闸门分支；批次 66 默认 strict 的服务端拒答由
+    test_batch59 / batch66 用例覆盖。"""
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
+
+
 def _hit(score: float | None, chunk_id: str = "d1_c1") -> dict:
     """pipeline 检索结果形状（已带 relevance_score 绝对分）。"""
     return {

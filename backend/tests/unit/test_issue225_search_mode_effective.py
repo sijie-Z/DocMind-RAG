@@ -132,7 +132,13 @@ def _kw_hit(chunk_id: str, text: str, score: float = 0.9) -> dict:
         "_id": chunk_id,
         "_score": score,
         "_rewrite_hits": 1,
-        "_source": {"content": text, "filename": "kw.md", "document_id": chunk_id},
+        "_source": {
+            "content": text,
+            "original_text": text,
+            "text_provenance": "parser_original",
+            "filename": "kw.md",
+            "document_id": chunk_id,
+        },
     }
 
 
@@ -140,7 +146,13 @@ def _vec_hit(chunk_id: str, text: str, score: float = 1.7) -> dict:
     return {
         "_id": chunk_id,
         "_score": score,
-        "_source": {"content": text, "filename": "vec.md", "document_id": chunk_id},
+        "_source": {
+            "content": text,
+            "original_text": text,
+            "text_provenance": "parser_original",
+            "filename": "vec.md",
+            "document_id": chunk_id,
+        },
     }
 
 
@@ -521,6 +533,8 @@ class TestModeScopedCache:
             {
                 "chunk_id": "c1",
                 "content": "报销流程正文",
+                "original_text": "报销流程正文",
+                "text_provenance": "parser_original",
                 "filename": "p.md",
                 "score": 0.9,
                 "document_id": "d1",
@@ -584,6 +598,8 @@ class TestModeScopedCache:
             {
                 "chunk_id": "kw_only",
                 "content": "分域探针查询正文",
+                "original_text": "分域探针查询正文",
+                "text_provenance": "parser_original",
                 "filename": "p.md",
                 "score": 0.9,
                 "document_id": "d1",
@@ -654,6 +670,8 @@ class TestModeScopedCache:
             {
                 "chunk_id": "forced_vec_only",
                 "content": "强制向量臂独有命中",
+                "original_text": "强制向量臂独有命中",
+                "text_provenance": "parser_original",
                 "filename": "f.md",
                 "score": 0.9,
                 "document_id": "d1",
@@ -663,6 +681,8 @@ class TestModeScopedCache:
             {
                 "chunk_id": "auto_route_hit",
                 "content": "自动路由命中",
+                "original_text": "自动路由命中",
+                "text_provenance": "parser_original",
                 "filename": "a.md",
                 "score": 0.8,
                 "document_id": "d2",
@@ -721,6 +741,8 @@ class TestModeScopedCache:
             {
                 "chunk_id": "auto_route_hit",
                 "content": "自动路由命中",
+                "original_text": "自动路由命中",
+                "text_provenance": "parser_original",
                 "filename": "a.md",
                 "score": 0.8,
                 "document_id": "d2",
@@ -730,6 +752,8 @@ class TestModeScopedCache:
             {
                 "chunk_id": "forced_vec_only",
                 "content": "强制向量臂独有命中",
+                "original_text": "强制向量臂独有命中",
+                "text_provenance": "parser_original",
                 "filename": "f.md",
                 "score": 0.9,
                 "document_id": "d1",

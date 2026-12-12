@@ -27,8 +27,9 @@ from app.models.document import (
 from app.models.knowledge_job import KnowledgeProcessingJob
 from app.models.public_kb import DocumentPublication
 from app.models.review import ReviewCase, ReviewDocumentMeta
+from app.rag.citation_integrity import build_citation, citation_view_snake
 from app.rag.errors import RetrievalUnavailableError
-from app.rag.source_provenance import SourceProvenanceUnavailableError
+from app.rag.source_provenance import STRICT, SourceProvenanceUnavailableError, normalize_mode
 from app.services.document_status import (
     require_count_response,
     require_delete_by_query_response,
@@ -224,6 +225,30 @@ class KnowledgeService:
                         f"search_knowledge: skipping non-dict result: {type(res).__name__}"
                     )
                     continue
+                citation = build_citation(
+                    res,
+                    query=query,
+                    mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+                )
+                if citation is None:
+                    if normalize_mode(settings.RAG_SOURCE_PROVENANCE_MODE) == STRICT:
+                        # strict：无法核验的来源不作为搜索结果证据。
+                        continue
+                    citation = {
+                        "document_id": res.get("document_id"),
+                        "document_version": res.get("document_version") or 1,
+                        "chunk_id": res.get("chunk_id"),
+                        "page": res.get("page_number"),
+                        "clause_no": res.get("clause_no") or [],
+                        "start_pos": res.get("start_pos"),
+                        "end_pos": res.get("end_pos"),
+                        "quote": "",
+                        "quote_sha256": None,
+                        "chunk_sha256": res.get("chunk_sha256"),
+                        "stale": False,
+                        "verified": False,
+                        "text_provenance": res.get("text_provenance"),
+                    }
                 formatted_results.append(
                     {
                         "id": res.get("document_id"),
@@ -233,6 +258,8 @@ class KnowledgeService:
                         # 不得把 legacy 文本当原文证据（PR4 消费者）。
                         "content": res.get("snippet"),
                         "text_provenance": res.get("text_provenance"),
+                        # 批次 66：统一引用 DTO。strict 下无法核验的来源不进入结果。
+                        **citation_view_snake(citation),
                         # 分块人工修正标记必须逐层透传：端点再做一次投影，
                         # 任一层漏搬都会让 UI 把人工文本当成 parser 原文展示。
                         "retrieval_text_provenance": res.get("retrieval_text_provenance"),

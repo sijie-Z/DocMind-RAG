@@ -244,6 +244,10 @@ def _workflow_state() -> dict:
 
 @pytest.mark.asyncio
 async def test_workflow_knowledge_node_uses_original_text(monkeypatch):
+    # 下面同时断言 legacy 来源被标记保留 —— 需显式 compat；strict 的跳过行为
+    # 由下一个用例单独钉住（批次 66 默认 strict）。
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
+
     async def _search(self, query, organization_id, top_k=5, **kwargs):
         return [
             {

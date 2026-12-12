@@ -517,6 +517,11 @@ export default {
     rerankScore: '重排分: {score}',
     // issue #197：来源页码（PDF）
     sourcePage: '第 {page} 页',
+    // 批次 66：引用完整性（页码/条款/字符范围/quote/stale）
+    sourceStale: '原文已更新',
+    sourceClause: '条款 {clause}',
+    sourceRange: '字符 {start}-{end}',
+    sourceLegacyWarningShort: 'legacy_unverified：不能作为原文证据',
     rerankResultTitle: '重排结果',
     rerankPath: '路径: {path}',
     rerankStatus: {
@@ -1656,6 +1661,10 @@ export default {
     chunkLabel: '分块',
     sectionLabel: '小节',
     clauseLabel: '第 {no} 条',
+    charRange: '字符 {start}-{end}',
+    charRangeLabel: '字符范围',
+    quoteLabel: '引用原文',
+    staleBadge: '原文已更新',
     hitKeyword: '关键词',
     hitVector: '向量',
     indexEmpty: '索引为空',

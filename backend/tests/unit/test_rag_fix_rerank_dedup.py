@@ -26,6 +26,8 @@ def _post_processed_hit(chunk_id: str, text: str, filename: str, score: float) -
     return {
         "text": text,
         "content": text,
+        "original_text": text,
+        "text_provenance": "parser_original",
         "filename": filename,
         "chunk_id": chunk_id,
         "score": score,

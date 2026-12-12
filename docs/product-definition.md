@@ -415,7 +415,7 @@ Agent = 想得透（推理层）
 | 维度 | 状态 |
 |---|---|
 | **代码完整性** | 核心流程全部实现，仅 1 处 TODO（工作流的 TTS 节点） |
-| **测试覆盖** | 代码派生（2026-12-12）：后端 587 个测试文件、前端 324 个测试文件（合计 911 个测试文件，由 `docs/facts.json` 在 CI 校验）。通过/跳过/失败数以 CI 为唯一真源，不再记录易失的 passed 快照。全量套件（含 MySQL + Redis）在 Python 3.12 上运行 |
+| **测试覆盖** | 代码派生（2026-12-12）：后端 590 个测试文件、前端 324 个测试文件（合计 914 个测试文件，由 `docs/facts.json` 在 CI 校验）。通过/跳过/失败数以 CI 为唯一真源，不再记录易失的 passed 快照。全量套件（含 MySQL + Redis）在 Python 3.12 上运行 |
 | **Guest 体验** | guest 账号仅在部署方开启 `ENABLE_DEMO_ACCOUNT` 时创建（初始密码随机生成，见启动日志 / `DEMO_PASSWORD`；开发端点 `/auth/ensure-demo` 另由 `ENABLE_ENSURE_DEMO_ENDPOINT` 控制）；Demo 数据可一键生成 |
 | **并发能力** | Kafka 异步处理文档上传，支持多用户 |
 | **多租户** | RBAC + Organization 隔离 |

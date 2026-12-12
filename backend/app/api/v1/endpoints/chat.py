@@ -78,6 +78,7 @@ from app.rag.source_provenance import (
 from app.schemas.chat import ChatSessionCreate, ChatShareCreate, ChatStreamRequest, FeedbackRequest
 from app.services.audit_service import audit_service
 from app.services.chat_service import RAGEvent, run_rag_pipeline
+from app.services.citation_state_service import enrich_message_sources
 from app.services.document_preview import TEXT_PROVENANCE_MIXED
 from app.services.llm_settings_service import cache_scope, resolve_for_user
 from app.services.organization_settings_service import organization_settings_service
@@ -206,6 +207,24 @@ def _extract_agent_sources(tool_result: str, sources: list[dict]) -> None:
                         "documentId": str(item.get("documentId") or ""),
                         "chunkId": str(item.get("chunkId") or ""),
                         "textProvenance": provenance_of(item),
+                        # 批次 66：Agent 工具信封若携带稳定引用字段则原样透传；
+                        # 缺字段时显式 verified=false，不冒充可核验引用。
+                        **{
+                            key: item[key]
+                            for key in (
+                                "documentVersion",
+                                "pageNumber",
+                                "clauseNo",
+                                "startPos",
+                                "endPos",
+                                "quote",
+                                "quoteSha256",
+                                "chunkSha256",
+                            )
+                            if key in item
+                        },
+                        "stale": bool(item.get("stale", False)),
+                        "verified": bool(item.get("verified", False)),
                     }
                 )
         return
@@ -230,6 +249,10 @@ def _extract_agent_sources(tool_result: str, sources: list[dict]) -> None:
                     "documentId": "",
                     "chunkId": "",
                     "textProvenance": provenance_of({}),
+                    # 批次 66：旧纯文本格式没有可核验身份，显式标记。
+                    "quote": "",
+                    "stale": False,
+                    "verified": False,
                 }
             )
 
@@ -578,9 +601,32 @@ async def delete_conversation(
 # 则额外收紧为 session.user_id == current_user.id，超管同样需要是所有者。
 # ============================================================
 
-# 公开分享快照中检索来源的字段白名单：只保留排序信号，不携带任何可定位私有
-# 文档的信息（filename / documentId / chunkId）或正文片段（text / snippet）。
-_PUBLIC_SOURCE_FIELDS = frozenset({"score", "rank", "relevanceScore"})
+# 公开分享快照中检索来源的字段白名单（批次 66 扩为引用完整性 DTO）。
+# 保留可核验引用所需的定位/页码/范围/quote/hash/stale；不携带完整正文、
+# 文件名、内部分数以外的路径/组织/上传者信息。
+_PUBLIC_SOURCE_FIELDS = frozenset(
+    {
+        "score",
+        "rank",
+        "relevanceScore",
+        "rankScore",
+        "documentId",
+        "documentVersion",
+        "chunkId",
+        "pageNumber",
+        "clauseNo",
+        "startPos",
+        "endPos",
+        "quote",
+        "quoteSha256",
+        "chunkSha256",
+        "stale",
+        "stale_reasons",
+        "verified",
+        "textProvenance",
+        "cited",
+    }
+)
 
 
 def _share_digest(token: str) -> str:
@@ -827,13 +873,21 @@ async def get_shared_conversation(
                 meta = json.loads(msg.meta_data)
                 if isinstance(meta, dict) and isinstance(meta.get("sources"), list):
                     item["sources"] = [
-                        {k: v for k, v in source.items() if k in _PUBLIC_SOURCE_FIELDS}
-                        for source in meta["sources"]
-                        if isinstance(source, dict)
+                        source for source in meta["sources"] if isinstance(source, dict)
                     ]
             except (TypeError, ValueError):
                 pass
         snapshot.append(item)
+
+    # 批次 66：对旧记录补 legacy 标记，并按当前 chunk hash/版本标记 stale；
+    # 然后才应用公开字段白名单（不泄露完整正文/文件名/路径）。
+    snapshot = await enrich_message_sources(db, snapshot)
+    for item in snapshot:
+        item["sources"] = [
+            {k: v for k, v in source.items() if k in _PUBLIC_SOURCE_FIELDS}
+            for source in item["sources"]
+            if isinstance(source, dict)
+        ]
 
     return {
         "success": True,
@@ -996,6 +1050,10 @@ async def get_conversation(
                         log_safe(conversation_id),
                     )
             formatted_messages.append(msg_dict)
+
+        # 批次 66：历史引用按当前 chunk hash/版本标注 stale；旧记录显式
+        # legacy_unverified，绝不把旧文本静默当成当前证据。
+        formatted_messages = await enrich_message_sources(db, formatted_messages)
 
         fork_meta = session.settings.get("fork") if isinstance(session.settings, dict) else None
         if not isinstance(fork_meta, dict):

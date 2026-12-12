@@ -177,6 +177,17 @@ export interface SearchResult {
   section_no?: string[]
   /** PDF 来源页码（非 PDF/旧索引为 null） */
   page_number?: number | null
+  /** 批次 66：统一引用 DTO。 */
+  document_id?: string | null
+  document_version?: number | null
+  page?: number | null
+  start_pos?: number | null
+  end_pos?: number | null
+  quote?: string
+  quote_sha256?: string | null
+  chunk_sha256?: string | null
+  stale?: boolean
+  verified?: boolean
 }
 
 export interface SearchScopeItem {

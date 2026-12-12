@@ -495,6 +495,8 @@ async def test_core_tool_llm_failure_writes_one_row(log_path, monkeypatch, tool_
                     {
                         "_source": {
                             "content": "doc body",
+                            "original_text": "doc body",
+                            "text_provenance": "parser_original",
                             "filename": "f.txt",
                             "document_id": "d1",
                         }

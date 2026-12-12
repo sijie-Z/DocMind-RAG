@@ -66,6 +66,20 @@ export interface PublicKbSearchHit {
   title: string
   snippet: string
   score: number
+  /** 批次 66：统一引用 DTO。 */
+  document_id?: string | null
+  document_version?: number | null
+  chunk_id?: string | null
+  page?: number | null
+  clause_no?: number[]
+  start_pos?: number | null
+  end_pos?: number | null
+  quote?: string
+  quote_sha256?: string | null
+  chunk_sha256?: string | null
+  stale?: boolean
+  verified?: boolean
+  text_provenance?: string | null
 }
 
 export interface PublicKbSearchResponse {
@@ -85,6 +99,20 @@ export interface PublicKbChatSource {
   title: string
   snippet: string
   score: number
+  /** 批次 66：统一引用 DTO。 */
+  document_id?: string | null
+  document_version?: number | null
+  chunk_id?: string | null
+  page?: number | null
+  clause_no?: number[]
+  start_pos?: number | null
+  end_pos?: number | null
+  quote?: string
+  quote_sha256?: string | null
+  chunk_sha256?: string | null
+  stale?: boolean
+  verified?: boolean
+  text_provenance?: string | null
 }
 
 export interface PublicKbChatResponse {

@@ -81,7 +81,8 @@ def _alembic_config() -> Config:
 
 def test_migration_078_is_single_head_after_077():
     script = ScriptDirectory.from_config(_alembic_config())
-    assert script.get_heads() == ["078_batch67_perf_indexes"]
+    # head 随后续迁移演进（079 引用完整性接在 078 之后）：只钉单头 + 078 在链上。
+    assert script.get_heads() == ["079_citation_integrity"]
     revision = script.get_revision("078_batch67_perf_indexes")
     assert revision.down_revision == "077_prompt_playground"
     assert len("078_batch67_perf_indexes") <= 32

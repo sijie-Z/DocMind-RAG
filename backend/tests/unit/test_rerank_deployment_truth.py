@@ -10,6 +10,9 @@
 
 from __future__ import annotations
 
+import importlib.util
+from types import SimpleNamespace
+
 import pytest
 
 from app.core.config import settings
@@ -19,9 +22,24 @@ from app.rag.reranker import rerank, rerank_runtime_status
 
 
 def _hits() -> list[dict]:
+    # strict 为默认原文模式：pipeline 证据出口需要可验证的 parser_original O。
     return [
-        {"chunk_id": "a", "content": "alpha 条款", "filename": "a.md", "score": 0.9},
-        {"chunk_id": "b", "content": "beta 条款", "filename": "b.md", "score": 0.8},
+        {
+            "chunk_id": "a",
+            "content": "alpha 条款",
+            "original_text": "alpha 条款",
+            "text_provenance": "parser_original",
+            "filename": "a.md",
+            "score": 0.9,
+        },
+        {
+            "chunk_id": "b",
+            "content": "beta 条款",
+            "original_text": "beta 条款",
+            "text_provenance": "parser_original",
+            "filename": "b.md",
+            "score": 0.8,
+        },
     ]
 
 
@@ -34,7 +52,20 @@ def _isolate(monkeypatch, *, missing: list[str], api_key: str | None = None) -> 
     monkeypatch.setattr(settings, "RAG_RERANK_API_URL", None)
     monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", None)
     monkeypatch.setattr(settings, "ENABLE_LOCAL_LLM", False)
-    monkeypatch.setattr(reranker_module, "local_rerank_missing_deps", lambda: list(missing))
+
+    # 不依赖运行环境是否真的装了 torch：直接 mock importlib.util.find_spec。
+    # 缺失 → None；存在 → 假 spec（本地路径由测试注入的 fake cross-encoder 接管）。
+    real_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name, package=None):
+        if name in reranker_module._LOCAL_RERANK_DEPS:
+            return None if name in missing else SimpleNamespace(origin="mocked")
+        return real_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+    # 警告只发一次是进程级状态；同一测试会话里前面的用例可能已置位，必须重置，
+    # 否则 caplog 断言依赖测试顺序（PR #846 失败根因）。
+    monkeypatch.setattr(reranker_module, "_local_deps_warned", False)
 
 
 @pytest.mark.asyncio

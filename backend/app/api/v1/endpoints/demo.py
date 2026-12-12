@@ -32,6 +32,11 @@ from app.models.document import (
 from app.models.knowledge_job import KnowledgeProcessingJob
 from app.models.review import ReviewCase, ReviewDocumentMeta
 from app.models.user import User
+from app.rag.citation_integrity import (
+    chunk_text_sha256,
+    deterministic_chunk_id,
+    document_content_sha256,
+)
 from app.services.document_status import mark_document_failed, mark_document_indexed
 from app.services.embedding_service import embedding_service
 
@@ -224,6 +229,8 @@ async def seed_demo_data(
                 keywords=doc_data["keywords"],
                 content_length=len(full_content),
                 chunk_count=len(doc_data["chunks"]),
+                version_seq=1,
+                content_sha256=document_content_sha256(doc_data["chunks"]),
                 organization_id=org_id,
                 uploaded_by=current_user.id,
                 parsed_at=datetime.now(UTC),
@@ -251,15 +258,20 @@ async def seed_demo_data(
                 # issue #229：embedding 失败 → 不索引 ES，且状态如实写 FAILED（带原因），
                 # 绝不 INDEXED；失败文档明确记账（不再悄然少 1 仍报「加载成功」）。
                 for i, chunk_text in enumerate(doc_data["chunks"]):
+                    chunk_hash = chunk_text_sha256(chunk_text)
                     db.add(
                         DocumentChunk(
-                            id=str(uuid.uuid4()),
+                            id=deterministic_chunk_id(doc_id, 1, i, chunk_text),
                             document_id=doc_id,
+                            document_version=1,
+                            chunk_sha256=chunk_hash,
                             chunk_index=i,
                             chunk_text=chunk_text,
+                            original_text=chunk_text,
                             chunk_length=len(chunk_text),
                             start_pos=i * 500,
                             end_pos=(i + 1) * 500,
+                            meta_data={"text_provenance": "parser_original"},
                         )
                     )
                 # A3-P0：统一状态写入（FAILED 不覆盖 INDEXED；写入点集中）
@@ -277,22 +289,37 @@ async def seed_demo_data(
             for i, (chunk_text, embedding) in enumerate(
                 zip(doc_data["chunks"], embeddings, strict=False)
             ):
-                # 保存 chunk 到数据库
+                # 保存 chunk 到数据库（批次 66：确定性 id/hash/版本）
+                chunk_hash = chunk_text_sha256(chunk_text)
+                chunk_id = deterministic_chunk_id(doc_id, 1, i, chunk_text)
                 chunk = DocumentChunk(
-                    id=str(uuid.uuid4()),
+                    id=chunk_id,
                     document_id=doc_id,
+                    document_version=1,
+                    chunk_sha256=chunk_hash,
                     chunk_index=i,
                     chunk_text=chunk_text,
+                    original_text=chunk_text,
                     chunk_length=len(chunk_text),
                     start_pos=i * 500,
                     end_pos=(i + 1) * 500,
+                    meta_data={"text_provenance": "parser_original"},
                 )
                 db.add(chunk)
 
                 # 索引到 Elasticsearch
                 es_doc = {
                     "content": chunk_text,
+                    "chunk_text": chunk_text,
+                    "original_text": chunk_text,
+                    "text_provenance": "parser_original",
                     "document_id": doc_id,
+                    "chunk_id": chunk_id,
+                    "chunk_index": i,
+                    "document_version": 1,
+                    "chunk_sha256": chunk_hash,
+                    "start_pos": i * 500,
+                    "end_pos": (i + 1) * 500,
                     "filename": doc_data["filename"],
                     "file_type": doc_data["file_type"].value,
                     "file_size": len(full_content.encode("utf-8")),

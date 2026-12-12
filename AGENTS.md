@@ -97,7 +97,7 @@ backend/
   app/rag/                    # 检索、缓存、评测、索引
   app/scim/                   # SCIM 2.0 协议层（批次 25/26/37）
   app/mcp_server/             # MCP Server（dm_ API key）
-  alembic/versions/           # 迁移（当前 head 078_batch67_perf_indexes）
+  alembic/versions/           # 迁移（当前 head 079_citation_integrity）
   tests/{unit,api,integration,behavior}
 frontend/src/
   views/                      # 28 个页面模块（54 条路由记录/49 具名）

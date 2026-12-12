@@ -372,6 +372,17 @@ async def search_knowledge(
                     "fresh_factor": r.get("fresh_factor", 1.0),
                     # issue #197：PDF 来源页码透传（非 PDF / 旧索引为 null）
                     "page_number": r.get("page_number"),
+                    # 批次 66：统一引用 DTO（page 为规范字段名，page_number 保留兼容）。
+                    "document_id": r.get("document_id"),
+                    "document_version": r.get("document_version"),
+                    "page": r.get("page", r.get("page_number")),
+                    "start_pos": r.get("start_pos"),
+                    "end_pos": r.get("end_pos"),
+                    "quote": r.get("quote") or "",
+                    "quote_sha256": r.get("quote_sha256"),
+                    "chunk_sha256": r.get("chunk_sha256"),
+                    "stale": bool(r.get("stale")),
+                    "verified": bool(r.get("verified")),
                     # 分块身份与条号：检索自测/引用定位用。
                     "rank": rank,
                     "chunk_id": r.get("chunk_id"),
