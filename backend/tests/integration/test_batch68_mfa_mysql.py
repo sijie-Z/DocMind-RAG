@@ -141,6 +141,37 @@ def test_mysql_recovery_code_consume_and_version_cas(monkeypatch):
                 assert (await mfa_service.status(db, user_id)).recovery_codes_remaining == 8
 
         asyncio.run(_exercise())
+        asyncio.run(engine.dispose())
+        engine = None
+
+        # 3) MySQL downgrade/upgrade 往返：1553（FK 依赖索引）回归点。
+        with monkeypatch.context() as m:
+            m.setattr(settings, "DATABASE_URL", temp_url.render_as_string(hide_password=False))
+            command.downgrade(cfg, "079_citation_integrity")
+        with admin.connect() as conn:
+            remaining = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM information_schema.tables "
+                    "WHERE table_schema = :schema AND table_name IN "
+                    "('user_mfa','password_reset_tokens','org_invitations','notification_outbox')"
+                ),
+                {"schema": db_name},
+            ).scalar()
+        assert remaining == 0
+
+        with monkeypatch.context() as m:
+            m.setattr(settings, "DATABASE_URL", temp_url.render_as_string(hide_password=False))
+            command.upgrade(cfg, "head")
+        with admin.connect() as conn:
+            restored = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM information_schema.columns "
+                    "WHERE table_schema = :schema AND table_name = 'user_mfa' "
+                    "AND column_name = 'recovery_version'"
+                ),
+                {"schema": db_name},
+            ).scalar()
+        assert restored == 1
     finally:
         if engine is not None:
             asyncio.run(engine.dispose())

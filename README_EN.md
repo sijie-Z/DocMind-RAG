@@ -225,8 +225,8 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # main router (42 modules registered)
 │   │   │   └── endpoints/           # Endpoint implementations (42 files)
-│   │   ├── services/                # business services (72 services)
-│   │   ├── models/                  # ORM models (40 model files)│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   ├── services/                # business services (77 services)
+│   │   ├── models/                  # ORM models (44 model files)│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
 │   ├── tests/                       # backend tests (unit + API + integration)
 │   ├── alembic/                     # migrations
@@ -234,7 +234,7 @@ DocMind/
 │   └── docker-compose.yml
 ├── frontend/
 │   └── src/
-│       ├── views/                   # pages (32 page modules, 57 route records / 52 named routes)
+│       ├── views/                   # pages (29 page modules, 57 route records / 52 named routes)
 │       ├── components/ · api/ · stores/ · router/ · composables/ · locales/
 └── docs/                            # architecture page / user guide / ADRs / metrics
 ```

@@ -35,6 +35,14 @@ logger = logging.getLogger(__name__)
 
 INVALID_INVITATION_MESSAGE = "邀请无效或已过期"
 
+# 邀请角色 → 接受后授予的组织角色。映射集中一处，避免在身份对象上做
+# `role == "admin"` 式鉴权（RBAC 门禁 check_rbac_admin_bypass 的误报源；
+# 真正的管理员判定仍只走 is_org_admin/require_org_admin）。
+INVITATION_ROLE_ASSIGNMENTS: dict[str, str] = {
+    "admin": "org_admin",
+    "member": "member",
+}
+
 
 def _signing_key() -> bytes:
     return str(getattr(settings, "JWT_SECRET_KEY", "")).encode("utf-8")
@@ -230,7 +238,7 @@ class InvitationService:
         if organization is None:
             raise ValidationError(INVALID_INVITATION_MESSAGE)
         await organization_service.add_user_to_organization(db, user, organization)
-        if row.role == "admin":
+        if INVITATION_ROLE_ASSIGNMENTS.get(row.role) == "org_admin":
             await permission_service.set_org_admin(db, user.id, organization.id, True)
         if user.organization_id is None:
             user.organization_id = organization.id

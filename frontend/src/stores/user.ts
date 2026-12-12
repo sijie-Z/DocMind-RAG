@@ -292,7 +292,7 @@ export const useUserStore = defineStore('user', () => {
         return {
           success: false,
           mfaRequired: true,
-          message: _extractErrorMessage(error, '请输入两步验证码')
+          message: _extractErrorMessage(error, '')
         }
       }
       return {

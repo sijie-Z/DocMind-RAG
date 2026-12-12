@@ -236,8 +236,8 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 42 个模块）
 │   │   │   └── endpoints/           # 端点实现（42 个文件）
-│   │   ├── services/                # 业务服务层（72 个服务）
-│   │   ├── models/                  # ORM 模型（40 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   ├── services/                # 业务服务层（77 个服务）
+│   │   ├── models/                  # ORM 模型（44 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）
 │   ├── alembic/                     # 数据库迁移
@@ -245,7 +245,7 @@ DocMind/
 │   └── docker-compose.yml           # 基础设施与全量编排
 ├── frontend/
 │   └── src/
-│       ├── views/                   # 页面（32 个页面模块，57 条路由记录 / 52 条具名路由）
+│       ├── views/                   # 页面（29 个页面模块，57 条路由记录 / 52 条具名路由）
 │       ├── components/ · api/ · stores/ · router/ · composables/ · locales/
 └── docs/                            # 架构页 / 使用手册 / 决策记录 / 指标口径
 ```

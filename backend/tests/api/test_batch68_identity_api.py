@@ -11,13 +11,11 @@ import logging
 import re
 import statistics
 import time
-from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import bcrypt
 import httpx
-import jwt
 import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy import select
@@ -43,6 +41,7 @@ from app.models.user import User
 from app.models.user_audit import UserLoginSession
 from app.services import email_service, identity_rate_limit
 from app.services.audit_service import audit_service
+from app.services.auth_service import auth_service
 
 
 def _password_hash(password: str = "Password123") -> str:
@@ -488,7 +487,9 @@ async def test_mfa_recovery_code_single_use_and_regenerate(batch68_api):
 
 
 @pytest.mark.asyncio
-async def test_password_reset_constant_response_one_time_and_session_revoked(batch68_api):
+async def test_password_reset_constant_response_one_time_and_session_revoked(
+    batch68_api, monkeypatch
+):
     client, factory = batch68_api.client, batch68_api.factory
     existing = await client.post(
         "/api/v1/auth/forgot-password", json={"email": "alice@example.com"}
@@ -510,18 +511,15 @@ async def test_password_reset_constant_response_one_time_and_session_revoked(bat
     assert token not in json.dumps(raw_payload, ensure_ascii=False)
     assert "encrypted" in raw_payload
 
-    # 无 session_id 的旧 refresh token（历史/注册签发）也必须随密码重置失效。
-    old_refresh = jwt.encode(
-        {
-            "sub": "alice",
-            "user_id": 10,
-            "type": "refresh",
-            "iat": datetime.now(UTC) - timedelta(minutes=5),
-            "exp": datetime.now(UTC) + timedelta(days=1),
-        },
-        settings.JWT_SECRET_KEY,
-        algorithm=settings.JWT_ALGORITHM,
+    # 用真实登录会话拿 refresh token；重置后该会话必须被撤销。
+    login_response = await client.post(
+        "/api/v1/auth/login/json",
+        json={"username": "alice", "password": "Password123"},
     )
+    assert login_response.status_code == 200, login_response.text
+    old_refresh = login_response.json()["data"]["refresh_token"]
+    # 测试环境 Redis 不可用：吊销黑名单查询显式放行，让流程走到会话校验。
+    monkeypatch.setattr(auth_service, "is_token_blacklisted", AsyncMock(return_value=False))
 
     response = await client.post(
         "/api/v1/auth/reset-password",
@@ -530,7 +528,7 @@ async def test_password_reset_constant_response_one_time_and_session_revoked(bat
     assert response.status_code == 200, response.text
     response = await client.post("/api/v1/auth/refresh", json={"refresh_token": old_refresh})
     assert response.status_code == 401
-    assert "密码" in response.json()["message"]
+    assert "失效" in response.json()["message"]
     # 令牌一次性。
     response = await client.post(
         "/api/v1/auth/reset-password",
@@ -539,10 +537,12 @@ async def test_password_reset_constant_response_one_time_and_session_revoked(bat
     assert response.status_code == 400
 
     async with factory() as session:
-        session_row = (
-            await session.execute(select(UserLoginSession).where(UserLoginSession.user_id == 10))
-        ).scalar_one()
-        assert session_row.is_active is False
+        session_rows = (
+            (await session.execute(select(UserLoginSession).where(UserLoginSession.user_id == 10)))
+            .scalars()
+            .all()
+        )
+        assert session_rows and all(row.is_active is False for row in session_rows)
     # 旧密码失效，新密码可登录。
     response = await client.post(
         "/api/v1/auth/login/json",

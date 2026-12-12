@@ -13,6 +13,7 @@ import asyncio
 import base64
 import time
 from datetime import timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from cryptography.fernet import Fernet
@@ -240,6 +241,33 @@ async def test_recovery_code_version_cas_is_deterministic(tmp_path, monkeypatch)
         await session_a.close()
         await session_b.close()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_authenticate_user_clears_failures_only_without_mfa(mfa_env, monkeypatch):
+    """F1/CI：密码成功后仅在无 MFA 行时清计数；MFA 用户留给第二步。
+
+    该路径只做显式 UserMfa 查询，不访问 User 的任何懒加载关系
+    （``User.organization`` 等为 lazy="raise"，访问会 MissingGreenlet）。
+    """
+    db, user = mfa_env
+    from app.services.auth_service import auth_service
+
+    monkeypatch.setattr(auth_service, "verify_password", lambda plain, hashed: True)
+    clear_mock = AsyncMock()
+    monkeypatch.setattr(auth_service, "_clear_login_failures", clear_mock)
+
+    # 无 MFA：密码即完整认证 → 清除失败计数。
+    assert await auth_service.authenticate_user(db, user.username, "pw") is user
+    assert clear_mock.await_count == 1
+
+    # 启用 MFA 后：密码成功不得清零（否则错误 TOTP 无法累计到锁定）。
+    secret, _uri = await mfa_service.enroll(db, user)
+    await mfa_service.activate(db, user, code_at(secret, time.time()))
+    await db.commit()
+    clear_mock.reset_mock()
+    assert await auth_service.authenticate_user(db, user.username, "pw") is user
+    assert clear_mock.await_count == 0
 
 
 @pytest.mark.asyncio

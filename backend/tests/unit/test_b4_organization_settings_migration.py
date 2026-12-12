@@ -39,6 +39,14 @@ ORG_SETTINGS_COLUMNS = {
     "budget_warning_thresholds",
     "budget_alert_enabled",
     "budget_alert_recipients",
+    # 批次六十八 080：组织 SMTP（密码仅密文）。
+    "smtp_host",
+    "smtp_port",
+    "smtp_username",
+    "smtp_password_encrypted",
+    "smtp_from_email",
+    "smtp_from_name",
+    "smtp_use_tls",
     "created_at",
     "updated_at",
 }

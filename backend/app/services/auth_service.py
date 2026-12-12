@@ -323,10 +323,20 @@ class AuthService:
                 logger.warning(f"Login failed: User {username} is inactive")
                 return None
 
-            # 安全加固：密码正确但**不在此处**清除失败计数（批次六十八）。
-            # 启用 MFA 的账号必须等第二步验证成功才算完整登录；否则「密码正确
-            # + 连续错误 TOTP」会不断清零计数，账号锁定永远达不到阈值。
-            # 清除计数由登录端点在完整认证成功后统一执行。
+            # 安全加固（批次六十八 F1）：密码正确但**不一定**是完整登录。
+            # 启用 MFA 的账号必须等第二步验证成功；否则「密码正确 + 连续错误
+            # TOTP」会不断清零计数，账号锁定永远达不到阈值。
+            # 用显式查询判断（绝不访问 User 的懒加载关系，避免 async
+            # MissingGreenlet）；只有无 MFA/功能关闭时才在此清除计数。
+            from app.services.mfa_service import mfa_service
+
+            mfa_row = (
+                await mfa_service.get_enabled_row(db, user.id)
+                if mfa_service.feature_enabled()
+                else None
+            )
+            if mfa_row is None:
+                await self._clear_login_failures(username)
             # 管理端「24 小时活跃用户」的真值来源：此前该字段从未写入，指标恒 0。
             # 由登录端点的会话提交一并持久化；失败不阻塞登录。
             user.last_login_at = utcnow()

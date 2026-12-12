@@ -16,6 +16,7 @@
     "chat.rerankStatus.",
     "common.weekdays.",
     "evalRuns.trend.metrics.",
+    "invitations.statuses.",
     "knowledgeSources.itemStatus.",
     "knowledgeSources.runStatusValues.",
     "knowledgeSources.statusValues.",

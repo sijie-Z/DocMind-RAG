@@ -250,10 +250,9 @@ def downgrade() -> None:
         for column in reversed(SMTP_COLUMNS):
             if column.name in existing:
                 op.drop_column(SETTINGS, column.name)
-    for item in reversed(INDEXES):
-        table, name = item[0], item[1]
-        if table in tables and name in _index_names(table):
-            op.drop_index(name, table_name=table)
+    # 不显式 drop_index：MySQL 会以 1553 拒绝删除仍被外键依赖的索引
+    # （如 notification_outbox.organization_id 的 FK）。drop_table 会随表
+    # 级联清理索引与外键，且本迁移新增索引全部位于这些表上。
     for table in ("notification_outbox", "org_invitations", "password_reset_tokens", "user_mfa"):
         if table in _tables():
             op.drop_table(table)
