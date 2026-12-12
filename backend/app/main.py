@@ -45,6 +45,7 @@ from app.bootstrap import (
 from app.bootstrap import (
     _check_knowledge_base as _bootstrap_check_knowledge_base,
 )
+from app.bootstrap import workflow_triggers_loop as workflow_triggers_loop  # noqa: F401
 from app.core.config import settings
 from app.core.database import close_db, init_db
 from app.core.elasticsearch import init_elasticsearch
@@ -81,6 +82,7 @@ async def lifespan(app: Any) -> AsyncIterator[None]:
         resolve_backend_port=resolve_backend_port,
         metrics_snapshot_task=metrics_snapshot_task,
         scheduled_tasks_loop=scheduled_tasks_loop,
+        workflow_triggers_loop=workflow_triggers_loop,
     )
     async with build_lifespan(deps)(app):
         yield

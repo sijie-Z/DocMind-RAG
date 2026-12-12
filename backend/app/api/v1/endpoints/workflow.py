@@ -911,6 +911,12 @@ async def update_workflow(
         raise ConflictError("版本号冲突，请重试") from exc
     await db.refresh(workflow)
 
+    # 批次七十二：工作流停用 → 触发器联动停用（避免停用后仍按 cron 触发）。
+    if workflow.is_active is False:
+        from app.services.workflow_trigger_service import disable_triggers_for_workflow
+
+        await disable_triggers_for_workflow(db, workflow.id, reason="workflow_disabled")
+
     return {
         "success": True,
         "data": {
@@ -1162,6 +1168,11 @@ async def delete_workflow(
 
     workflow.is_active = False
     await db.commit()
+
+    # 批次七十二：软删工作流 → 其触发器立即停用（删除联动；行保留供审计）。
+    from app.services.workflow_trigger_service import disable_triggers_for_workflow
+
+    await disable_triggers_for_workflow(db, workflow.id, reason="workflow_deleted")
 
     return {"success": True, "message": "删除成功"}
 
