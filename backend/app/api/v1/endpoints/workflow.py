@@ -404,7 +404,14 @@ def _make_subworkflow_runner(
             if child is None:
                 raise PermissionError("子流程不存在或当前用户无权执行")
 
-            execution_version = await resolve_execution_version(db, child)
+            # 版本语义：latest = 已发布版本（无发布回退当前草稿）；数字 = 固定版本号。
+            if isinstance(version, str) and version.strip().isdigit():
+                requested_number = int(version.strip())
+                execution_version = await get_version_by_number(db, child.id, requested_number)
+                if execution_version is None:
+                    raise ValueError(f"子流程固定版本 v{requested_number} 不存在")
+            else:
+                execution_version = await resolve_execution_version(db, child)
             child_flow = (
                 execution_version.flow_data if execution_version is not None else child.flow_data
             )
