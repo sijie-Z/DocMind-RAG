@@ -74,3 +74,6 @@ e7e4e3bb5259431c0f4c9675059305ec07d0d310:.github/workflows/ci-fast.yml:generic-a
 # CI checkout 会抓取全部远端分支，全历史扫描因此在 batch64a/batch67 PR 中也会命中
 # 该历史提交；登记精确 commit:path:rule:line 指纹，不重写历史。
 2de08ec0a9c9e3eb6d14d4f09433a9bd97ec7fc7:backend/tests/api/test_prompt_versioning.py:generic-api-key:251
+# 批次六十八·RFC 6238 公开测试向量（TOTP Base32 secret 为公开标准值，非凭据；
+# 后续提交已改为由低熵 ASCII 在运行时派生，仅历史提交指纹留存）。
+f72a16c8d68e0477b79f3995307c6de887391dce:backend/tests/unit/test_batch68_totp_mfa.py:generic-api-key:35

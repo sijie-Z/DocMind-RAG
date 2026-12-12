@@ -975,6 +975,7 @@ import ApiNode from './nodes/ApiNode.vue'
 import TransformNode from './nodes/TransformNode.vue'
 import { parseApiDate } from '@/utils/format'
 import {
+  NAlert,
   NButton,
   NCard,
   NCollapse,
