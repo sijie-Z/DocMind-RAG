@@ -128,7 +128,7 @@ async def test_dataset_case_crud_secret_scan_and_cross_org(env):
                 case_id=case["id"],
                 user_id=7,
                 is_admin=True,
-                expected_output="AKIAIOSFODNN7EXAMPLE",
+                expected_output="api_key=test-aws-key-not-real",
             )
 
     async with factory() as db:
@@ -250,7 +250,7 @@ async def test_import_export_formats_and_export_secret_guard(env):
                 dataset_id=dataset["id"],
                 case_key="leak",
                 input_text="token sk-test-not-a-real-key",
-                expected_output="AKIAIOSFODNN7EXAMPLE",
+                expected_output="api_key=test-aws-key-not-real",
                 source="custom",
                 created_at=utcnow(),
             )
@@ -267,7 +267,7 @@ async def test_import_export_formats_and_export_secret_guard(env):
             fmt="json",
         )
     assert "sk-test-not-a-real-key" not in exported
-    assert "AKIAIOSFODNN7EXAMPLE" not in exported
+    assert "test-aws-key-not-real" not in exported
     assert "[SECRET_REDACTED]" in exported
     async with factory() as db:
         _name, csv_export = await service.export_dataset(

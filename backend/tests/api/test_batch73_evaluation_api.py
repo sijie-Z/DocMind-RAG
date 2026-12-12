@@ -245,7 +245,7 @@ async def test_dataset_crud_import_export_and_secret_reject(factory, monkeypatch
                 "content": json.dumps(
                     [
                         {"case_key": "i1", "input": "imported"},
-                        {"case_key": "bad", "input": "AKIAIOSFODNN7EXAMPLE"},
+                        {"case_key": "bad", "input": "api_key=test-aws-key-not-real"},
                     ]
                 ),
             },

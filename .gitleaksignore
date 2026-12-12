@@ -84,7 +84,8 @@ e7e4e3bb5259431c0f4c9675059305ec07d0d310:.github/workflows/ci-fast.yml:generic-a
 f72a16c8d68e0477b79f3995307c6de887391dce:backend/tests/unit/test_batch68_totp_mfa.py:generic-api-key:35
 
 # 批次七十三·AWS 形态测试夹具（AKIA+16 大写字母的高熵假值，非真实凭据；
-# review fix 已改为低熵 AKIAAAAAAAAAAAAAAAAA，仅历史提交指纹留存）
+# 后续 review fix 已改为不匹配 AKIA 的 api_key=test-aws-key-not-real，
+# 以下仅历史提交 e7fe783b 的精确指纹留存）
 e7fe783bc50c1c0d1f22353e61da193f6d37fa50:backend/tests/api/test_batch73_eval_service.py:aws-access-token:125
 e7fe783bc50c1c0d1f22353e61da193f6d37fa50:backend/tests/api/test_batch73_eval_service.py:aws-access-token:233
 e7fe783bc50c1c0d1f22353e61da193f6d37fa50:backend/tests/api/test_batch73_eval_service.py:aws-access-token:250
