@@ -428,6 +428,62 @@ class TestKnowledgeSearch:
                 app.dependency_overrides.pop(get_db, None)
                 app.dependency_overrides.pop(get_current_user, None)
 
+    def test_search_response_reports_actual_rerank_provider(self, client: TestClient):
+        """批次六十九：检索响应必须暴露真实 rerank provider/降级（不依赖 debug）。"""
+        from app.main import app
+
+        mock_user = _make_mock_user(is_superuser=True)
+
+        override_func, mock_db = _override_get_db()
+
+        async def _override_user():
+            return mock_user
+
+        app.dependency_overrides[get_db] = override_func
+        app.dependency_overrides[get_current_user] = _override_user
+
+        async def _fake_search(**kwargs):
+            kwargs["rerank_status_sink"].update(
+                {
+                    "rerank_provider": "zhipu",
+                    "rerank_degraded": False,
+                    "rerank_status": "ok",
+                    "rerank_model": "rerank-v1",
+                }
+            )
+            return (
+                [
+                    {
+                        "id": "chunk-1",
+                        "text": "content",
+                        "content": "content",
+                        "text_provenance": "parser_original",
+                        "score": 0.9,
+                        "source": {"filename": "a.pdf"},
+                        "metadata": {},
+                    }
+                ],
+                None,
+            )
+
+        with patch("app.api.v1.endpoints.knowledge.knowledge_service") as mock_ks:
+            mock_ks.search_knowledge_with_meta = AsyncMock(side_effect=_fake_search)
+            try:
+                r = client.post(
+                    "/api/v1/knowledge/search",
+                    json={"query": "content", "organization_id": 1},
+                    headers={"Authorization": "Bearer test_token"},
+                )
+                assert r.status_code == 200
+                data = r.json()
+                assert data["rerank_provider"] == "zhipu"
+                assert data["rerank_degraded"] is False
+                assert data["rerank_status"] == "ok"
+                assert data["rerank_model"] == "rerank-v1"
+            finally:
+                app.dependency_overrides.pop(get_db, None)
+                app.dependency_overrides.pop(get_current_user, None)
+
     def test_search_missing_query(self, client: TestClient):
         """缺少查询参数应返回 422。"""
         from app.main import app

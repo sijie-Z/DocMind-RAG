@@ -495,35 +495,8 @@
             </div>
           </div>
 
-          <!-- LLM 节点配置 -->
-          <template v-if="selectedNode.type?.startsWith('llm_') || selectedNode.type === 'llm'">
-            <!-- 通用 llm 节点：provider 下拉选择 -->
-            <div v-if="selectedNode.type === 'llm'" class="mb-4">
-              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">选择供应商</label>
-              <n-select
-                v-model:value="nodeData.provider"
-                :options="llmProviderOptions"
-                placeholder="选择 LLM 供应商..."
-                class="mt-1"
-              />
-            </div>
-
-            <!-- Skill 选择器 -->
-            <div class="mb-4">
-              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">关联 Skill</label>
-              <n-select
-                v-model:value="nodeData.skillName"
-                :options="skills.map(s => ({ label: s.name, value: s.name }))"
-                placeholder="选择 Skill（可选）..."
-                class="mt-1"
-                clearable
-                filterable
-              />
-              <div class="text-xs text-gray-400 mt-1">Skill 指南将注入到 LLM 的 system prompt</div>
-            </div>
-
-            <n-divider />
-
+          <!-- LLM 节点配置（引擎只读取 systemPrompt / temperature / maxTokens） -->
+          <template v-if="selectedNode.type?.startsWith('llm_')">
             <div>
               <label class="text-sm font-medium text-gray-600 dark:text-gray-300">系统提示词</label>
               <n-input
@@ -545,52 +518,16 @@
                 <n-input-number v-model:value="nodeData.maxTokens" :min="100" :max="8000" :step="100" class="mt-1 w-full" />
               </div>
             </div>
-
-            <!-- 参数引用系统 -->
-            <n-divider />
-            <div class="mb-3">
-              <div class="flex items-center justify-between mb-2">
-                <label class="text-sm font-medium text-gray-700 dark:text-gray-300">输入参数</label>
-                <n-button size="tiny" quaternary @click="addLlmInputParam">
-                  <template #icon><n-icon><AddOutline /></n-icon></template>
-                </n-button>
-              </div>
-              <div v-if="!nodeData.inputParams || nodeData.inputParams.length === 0" class="text-gray-400 text-xs text-center py-2 border border-dashed rounded">
-                点击 + 添加输入参数
-              </div>
-              <div v-for="(param, idx) in (nodeData.inputParams || [])" :key="idx" class="flex items-center gap-2 mb-2">
-                <n-input v-model:value="param.name" placeholder="参数名" size="small" style="width:80px" />
-                <n-select v-model:value="param.type" size="small" style="width:70px" :options="[{label:'输入',value:'input'},{label:'引用',value:'reference'}]" />
-                <n-input v-if="param.type === 'input'" v-model:value="param.value" placeholder="值" size="small" style="flex:1" />
-                <n-select v-else v-model:value="param.referenceNode" size="small" style="flex:1" :options="getReferenceableParams().map(p => ({label:p.label, value:p.value}))" placeholder="选择引用" />
-                <n-button size="tiny" text type="error" @click="removeLlmInputParam(idx)"><template #icon><n-icon><CloseOutline /></n-icon></template></n-button>
-              </div>
+            <div class="text-xs text-gray-400 mt-2">
+              批次六十九：工作流引擎只读取系统提示词/温度/最大Token；Skill 注入、参数绑定与供应商下拉不会被引擎消费，已从编辑器移除。
             </div>
-            <div class="mb-2">
-              <div class="text-xs text-gray-400">
-                💡 Prompt 中可使用 <code v-text="'{{paramName}}'"></code> 引用输入参数
-              </div>
-            </div>
-
-            <!-- LLM 输出参数 -->
-            <n-divider />
-            <div class="mb-3">
-              <div class="flex items-center justify-between mb-2">
-                <label class="text-sm font-medium text-gray-700 dark:text-gray-300">输出参数</label>
-                <n-button size="tiny" quaternary @click="addLlmOutputParam">
-                  <template #icon><n-icon><AddOutline /></n-icon></template>
-                </n-button>
-              </div>
-              <div v-if="!nodeData.outputParams || nodeData.outputParams.length === 0" class="text-gray-400 text-xs text-center py-2 border border-dashed rounded">
-                点击 + 添加输出参数，如 output / tokens
-              </div>
-              <div v-for="(param, idx) in (nodeData.outputParams || [])" :key="idx" class="flex items-center gap-2 mb-2">
-                <n-input v-model:value="param.name" placeholder="变量名" size="small" style="width:100px" />
-                <n-input :value="'string'" disabled size="small" style="width:70px" />
-                <n-input v-model:value="param.description" placeholder="描述（可选）" size="small" style="flex:1" />
-                <n-button size="tiny" text type="error" @click="removeLlmOutputParam(idx)"><template #icon><n-icon><CloseOutline /></n-icon></template></n-button>
-              </div>
-            </div>
+          </template>
+          <!-- 旧版通用 llm 节点：后端没有 executor，运行会报 Unknown node type -->
+          <template v-else-if="selectedNode.type === 'llm'">
+            <n-alert type="warning" title="通用 LLM 节点不可用">
+              后端没有通用 <code>llm</code> executor（运行会失败）。请改用
+              <code>llm_openai</code> / <code>llm_deepseek</code> / <code>llm_qwen</code> 节点。
+            </n-alert>
           </template>
 
           <!-- 输入节点配置 -->
@@ -659,8 +596,12 @@
             </div>
           </template>
 
-          <!-- TTS 节点配置 -->
+          <!-- TTS 节点配置（后端 executor 尚未接入，固定返回 not_supported） -->
           <template v-if="selectedNode.type === 'tool_tts'">
+            <n-alert type="warning" title="TTS 节点尚未接入后端">
+              当前后端 TTS executor 固定返回 <code>not_supported</code>，节点面板已隐藏；
+              已有节点仅供查看历史配置。
+            </n-alert>
             <div class="mb-3">
               <div class="flex items-center justify-between mb-2">
                 <label class="text-sm font-medium text-gray-700 dark:text-gray-300">输入参数</label>
@@ -739,24 +680,25 @@
             </div>
           </template>
 
-          <!-- 条件分支配置 -->
-          <template v-if="selectedNode.type === 'condition' || selectedNode.type === 'router'">
-            <div>
-              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">条件表达式</label>
-              <n-input
-                v-model:value="nodeData.condition"
-                placeholder="如: contains(text, '翻译')"
-                class="mt-1"
-              />
-              <div class="text-xs text-gray-400 mt-1">
-                支持函数: contains(), starts_with(), ends_with()
-              </div>
-            </div>
-            <div class="p-2 bg-cyan-50 dark:bg-cyan-900/20 rounded text-xs">
+          <!-- 条件分支配置：引擎按输入文本关键词路由，condition 字段不参与判定 -->
+          <template v-if="selectedNode.type === 'condition'">
+            <n-alert type="info" title="条件节点按输入文本关键词路由">
+              新节点默认 <code>condition=auto</code>，引擎匹配 <code>translate</code> /
+              <code>summarize</code> / <code>code</code> / <code>analyze</code>，其余走
+              <code>default</code> 分支；表达式本身不会被求值（字段已移除，避免误导）。
+            </n-alert>
+            <div class="p-2 bg-cyan-50 dark:bg-cyan-900/20 rounded text-xs mt-3">
               <div class="font-medium mb-1">连接多条边时：</div>
               <div>• 使用边的 label 标记分支名</div>
-              <div>• 如 "翻译"、"代码"、"总结"</div>
+              <div>• 分支名必须用引擎关键词：translate / summarize / code / analyze / default</div>
             </div>
+          </template>
+          <!-- 路由节点：引擎读 routes 配置，但编辑器不提供 routes 编辑（隐藏于节点面板） -->
+          <template v-else-if="selectedNode.type === 'router'">
+            <n-alert type="warning" title="路由节点暂不支持可视化编辑">
+              引擎按节点配置中的 <code>routes</code>（keywords + target）路由；当前编辑器不提供
+              routes 编辑，建议改用条件节点。已有路由节点仍按保存的 routes 运行。
+            </n-alert>
           </template>
 
           <!-- API调用节点配置 -->
@@ -779,7 +721,8 @@
           <template v-if="selectedNode?.type === 'code'">
             <div>
               <label class="text-sm font-medium text-gray-600 dark:text-gray-300">语言</label>
-              <n-select v-model:value="nodeData.language" :options="codeLanguages" class="mt-1" />
+              <n-select v-model:value="nodeData.language" :options="codeLanguages" disabled class="mt-1" />
+              <div class="text-xs text-gray-400 mt-1">引擎仅支持 Python；其他语言选项已移除。</div>
             </div>
             <div>
               <label class="text-sm font-medium text-gray-600 dark:text-gray-300">代码</label>
@@ -1032,6 +975,7 @@ import ApiNode from './nodes/ApiNode.vue'
 import TransformNode from './nodes/TransformNode.vue'
 import { parseApiDate } from '@/utils/format'
 import {
+  NAlert,
   NButton,
   NCard,
   NCollapse,
@@ -1090,9 +1034,6 @@ const {
   httpMethods,
   codeLanguages,
   transformTypes,
-  skills,
-  skillsLoaded,
-  loadSkills,
   saving,
   saveStatus,
   saveStatusText,
@@ -1133,7 +1074,6 @@ const {
   vueFlowRef,
   engineType,
   engineTypeOptions,
-  llmProviderOptions,
   autoSaveTimer,
   nodes,
   edges,
@@ -1162,14 +1102,10 @@ const {
   onConnect,
   updateEdgeLabel,
   selectedEdge,
-  addLlmInputParam,
-  removeLlmInputParam,
   addInputParam,
   removeInputParam,
   addOutputParam,
   removeOutputParam,
-  addLlmOutputParam,
-  removeLlmOutputParam,
   addTtsInputParam,
   removeTtsInputParam,
   addTtsOutputParam,

@@ -211,6 +211,11 @@ export interface KnowledgeSearchResponse {
   document_ids?: string[] | null
   document_scope?: SearchScopeItem[] | null
   debug?: Record<string, unknown> | null
+  /** 批次六十九：本次检索实际生效的重排 provider（local/zhipu/llm/degraded/none）。 */
+  rerank_provider?: string
+  rerank_degraded?: boolean
+  rerank_status?: string | null
+  rerank_model?: string | null
 }
 
 export interface SearchStats {

@@ -188,11 +188,27 @@ def test_product_definition_image_capability_matches_code():
     """产品定义须承认图片 OCR 能力，同时写清不做图像理解/生成。"""
     _assert_absent(
         "docs/product-definition.md",
-        ["不处理图片", "911 个后端测试", "111 个前端测试", "89 个测试文件", "guest 账号自动初始化"],
+        [
+            "不处理图片",
+            "911 个后端测试",
+            "111 个前端测试",
+            "89 个测试文件",
+            "guest 账号自动初始化",
+            "2223",
+            "861",
+            "冻结快照 2026-10-15",
+        ],
     )
     _assert_present(
         "docs/product-definition.md",
-        ["OCR", "冻结快照", "2223", "861", "ENABLE_DEMO_ACCOUNT", "ENABLE_ENSURE_DEMO_ENDPOINT"],
+        [
+            "OCR",
+            "590 个测试文件",
+            "324 个测试文件",
+            "合计 914 个测试文件",
+            "ENABLE_DEMO_ACCOUNT",
+            "ENABLE_ENSURE_DEMO_ENDPOINT",
+        ],
     )
     parser = _read("backend/app/services/document_parser.py")
     # 引号风格随 ruff format 归一（#216），断言按 AST 语义容忍单双引号。
@@ -203,7 +219,7 @@ def test_product_definition_image_capability_matches_code():
 
 
 def test_architecture_numbers_match_code():
-    """架构页数字与代码一致：32 个内置工具（默认注入 10 个）、37 个路由模块，且不得虚报 Celery。"""
+    """架构页数字与代码一致：33 个内置工具（默认注入 10 个）、42 个路由模块，且不得虚报 Celery。"""
     _assert_absent(
         "docs/architecture.html",
         [
@@ -285,12 +301,13 @@ def test_index_page_stats_are_current():
         [
             "1022",
             "v1.2 ·",
+            "3084",
+            "冻结快照",
             'stat-num">17<',
             'stat-num">23<',
             'stat-num">24<',
             'stat-num">25<',
             'stat-num">26<',
-            'stat-num">28<',
             'stat-num">34<',
             'stat-num">35<',
             'stat-num">38<',
@@ -301,7 +318,7 @@ def test_index_page_stats_are_current():
     )
     _assert_present(
         "docs/index.html",
-        ["v1.25", "3084", "冻结快照", 'stat-num">29<', 'stat-num">33<', 'stat-num">42<'],
+        ["v1.25", "914", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">42<'],
     )
 
 
@@ -323,7 +340,10 @@ def test_readme_module_counts_match_code():
     views = [
         p
         for p in (_REPO_ROOT / "frontend" / "src" / "views").iterdir()
-        if (p.is_dir() and p.name != "__tests__") or (p.is_file() and p.suffix == ".vue")
+        if p.is_dir()
+        and p.name != "__tests__"
+        and any(p.rglob("*.vue"))  # 只有测试/辅助文件（如 search/）的目录不是页面模块
+        or (p.is_file() and p.suffix == ".vue")
     ]
     route_source = _read("frontend/src/router/index.ts")
     route_records = re.findall(r"^\s*path: '", route_source, re.MULTILINE)
@@ -342,7 +362,7 @@ def test_readme_module_counts_match_code():
         "routers": 42,
         "services": 72,
         "models": 40,
-        "views": 29,
+        "views": 28,
         "route_records": 54,
         "route_names": 49,
     }, f"代码侧计数已漂移: {counts}；请同步 README 与本测试"
@@ -479,6 +499,7 @@ def test_readme_module_counts_match_code():
             "70 个服务",
             "39 个模型文件",
             "28 个页面模块，53 条路由记录 / 48 条具名路由",
+            "29 个页面模块，54 条路由记录 / 49 条具名路由",
             "53 条路由记录（48 条具名路由",
         ],
     )
@@ -490,7 +511,7 @@ def test_readme_module_counts_match_code():
             "42 个文件",
             "72 个服务",
             "40 个模型文件",
-            "29 个页面模块，54 条路由记录 / 49 条具名路由",
+            "28 个页面模块，54 条路由记录 / 49 条具名路由",
             "54 条路由记录（49 条具名路由",
         ],
     )
@@ -608,6 +629,7 @@ def test_readme_module_counts_match_code():
             "70 services",
             "39 model files",
             "28 page modules, 53 route records / 48 named routes",
+            "29 page modules, 54 route records / 49 named routes",
             "53 route records (48 named routes",
         ],
     )
@@ -619,7 +641,7 @@ def test_readme_module_counts_match_code():
             "42 files",
             "72 services",
             "40 model files",
-            "29 page modules, 54 route records / 49 named routes",
+            "28 page modules, 54 route records / 49 named routes",
             "54 route records (49 named routes",
         ],
     )
@@ -645,3 +667,78 @@ def test_readme_pending_hardening_is_not_stale():
     _assert_absent("README.md", ["后续加固：Agent 记忆接口按用户隔离"])
     # 已完成的加固收口应与 README_EN 口径一致。
     _assert_present("README.md", ["加固收口（已完成）"])
+
+
+# ── 批次六十九：分块口径不得回退为「语义分块」 ──────────────────────
+# 实现是确定性字符 n-gram 哈希边界检测（semantic_chunker.py），不是神经语义
+# 模型。文档/演示如写裸「语义分块」或 "semantic chunking" 而不带词法哈希 /
+# 非神经限定语，就是把实现说得比真实能力更强 —— 静态门禁直接红。
+_SEMANTIC_CHUNK_CLAIM_FILES = (
+    "README.md",
+    "README_EN.md",
+    "docs/USER_GUIDE.md",
+    "docs/USER_GUIDE_EN.md",
+    "docs/product-definition.md",
+    "backend/app/api/v1/endpoints/demo.py",
+)
+_SEMANTIC_CHUNK_CLAIM_RE = re.compile(r"语义分块|semantic\s+chunk(?:ing|er)?", re.IGNORECASE)
+_SEMANTIC_CHUNK_QUALIFIER_RE = re.compile(
+    r"词法哈希|非神经|not\s+neural|lexical[- ]hash|not\s+a\s+neural"
+    r"|deterministic\s+character\s+n-gram",
+    re.IGNORECASE,
+)
+# 文件名/代码路径不是能力声明，扫描时先剥掉（否则 `semantic_chunker.py` 误报）。
+_SEMANTIC_CHUNKER_FILENAME_RE = re.compile(r"semantic_chunker\.py", re.IGNORECASE)
+
+
+def _bare_semantic_chunking_lines(text: str) -> list[int]:
+    """返回含未限定语义分块声明的行号（1-based）。"""
+    violations: list[int] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = _SEMANTIC_CHUNKER_FILENAME_RE.sub("", line)
+        if _SEMANTIC_CHUNK_CLAIM_RE.search(stripped) and not _SEMANTIC_CHUNK_QUALIFIER_RE.search(
+            line
+        ):
+            violations.append(lineno)
+    return violations
+
+
+def test_user_guides_do_not_advertise_dead_workflow_nodes():
+    """批次六十九评审：USER_GUIDE 中英不得再把 TTS/router/通用 LLM 当可用节点。"""
+    _assert_absent(
+        "docs/USER_GUIDE.md",
+        [
+            "知识库检索（`tool_search`）、语音合成（`tool_tts`）",
+            "条件分支（`condition`）、智能路由（`router`）",
+        ],
+    )
+    _assert_absent(
+        "docs/USER_GUIDE_EN.md",
+        [
+            "knowledge retrieval (`tool_search`), TTS (`tool_tts`)",
+            "condition, smart router",
+        ],
+    )
+    _assert_present("docs/USER_GUIDE.md", ["隐藏三类不可用节点", "condition=auto"])
+    _assert_present("docs/USER_GUIDE_EN.md", ["hides three unusable nodes", "condition=auto"])
+
+
+def test_semantic_chunking_claims_are_qualified():
+    """变异守护：把文档回退为裸「语义分块」必须红。"""
+    problems: list[str] = []
+    for rel in _SEMANTIC_CHUNK_CLAIM_FILES:
+        path = _REPO_ROOT / rel
+        assert path.is_file(), f"扫描目标缺失: {rel}"
+        for lineno in _bare_semantic_chunking_lines(path.read_text(encoding="utf-8")):
+            problems.append(f"{rel}:{lineno}")
+    assert not problems, (
+        "以下位置把分块写成裸「语义分块/semantic chunking」："
+        f"{problems}；必须明确为词法哈希边界分块 / 非神经语义（实现见 "
+        "backend/app/services/semantic_chunker.py）"
+    )
+
+    # 判别力自检：当前标准写法通过，裸声明/英文裸声明/无限定语全部红。
+    assert _bare_semantic_chunking_lines("分块边界检测是词法哈希边界分块（非神经语义模型）") == []
+    assert _bare_semantic_chunking_lines("`semantic_chunker.py` 是文件名，不是声明") == []
+    assert _bare_semantic_chunking_lines("系统支持语义分块、混合检索") == [1]
+    assert _bare_semantic_chunking_lines("The system supports semantic chunking.") == [1]

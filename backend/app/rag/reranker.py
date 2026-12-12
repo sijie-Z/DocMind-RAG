@@ -4,11 +4,21 @@ Primary: local cross-encoder (BAAI/bge-reranker-base, free, no API cost)
 Fallback 1: Zhipu rerank API (paid, requires RERANK_API_KEY)
 Fallback 2: LLM-based reranking (paid, uses DeepSeek/configured chat model)
 
+**部署真实性（批次六十九）**：local 交叉编码器依赖 ``torch`` +
+``sentence-transformers``，它们**不在**默认 ``requirements.txt`` / Docker 镜像里。
+``RERANK_USE_LOCAL=True`` 只表示「本地可用时优先」——进程启动/健康检查用
+:func:`rerank_runtime_status` 检测依赖是否真的可导入；缺失时按已配置的
+zhipu/LLM 后备执行，并把真实 provider 与降级状态暴露到 ``/health``、
+``/readyz``、检索响应与日志。绝不把「装了没装不知道」伪装成 local。
+
 issue #190/#185/#189 契约（本模块的对外承诺）：
 - ``rerank(query, hits)`` 返回 ``(hits, info)``。``info`` 结构：
   ``{status: ok|degraded|disabled|empty, path: local|zhipu|llm|noop,
-  reason: str|None, attempts: [{path, ok, reason}], scores_attached: bool,
-  model: str|None}``。``degraded`` 表示所有配置路径都失败、按原始顺序返回——
+  provider: local|zhipu|llm|degraded|none, reason: str|None,
+  attempts: [{path, ok, reason}], scores_attached: bool,
+  model: str|None}``。``provider`` 是本次**实际生效**的 provider（与
+  ``path`` 的区别：全链失败时 path=noop、provider=degraded；未运行/关闭时
+  provider=none）。``degraded`` 表示所有配置路径都失败、按原始顺序返回——
   不再静默（修复前全链失败零信号）。
 - 打分路径（local/zhipu）在命中上写 ``rerank_score``（绝对分，不归一化）；
   LLM 路径在模型按契约返回 ``[{"index","score"}]`` 时同样落 ``rerank_score``
@@ -20,6 +30,7 @@ issue #190/#185/#189 契约（本模块的对外承诺）：
 """
 
 import asyncio
+import importlib.util
 import json
 import logging
 import math
@@ -32,6 +43,12 @@ from app.core.llm_failfast import LLMUnreachableError, create_chat_completion
 from app.core.llm_usage import record_response_usage
 
 logger = logging.getLogger(__name__)
+
+# 本地交叉编码器真实依赖。**不放进默认 requirements / Docker 镜像**（约 2GB）；
+# 需要 local 的部署显式安装 backend/requirements-rerank.txt。缺失时不是错误，
+# 而是必须显式暴露的降级状态。
+_LOCAL_RERANK_DEPS = ("torch", "sentence_transformers")
+_local_deps_warned = False
 
 # 送审片段上限（字符）。issue #190：本地 CE 此前截 512、zhipu 截 1000——
 # 统一到同一口径，避免同一候选在不同后备路径看到不同正文长度。
@@ -70,6 +87,93 @@ def _resolve_local_model() -> str:
 def _resolve_llm_model() -> str:
     """LLM 兜底走 chat completions，模型必须是对话模型（不是 /rerank 的模型名）。"""
     return settings.LOCAL_LLM_MODEL if settings.ENABLE_LOCAL_LLM else settings.DEEPSEEK_MODEL
+
+
+# ── 部署检测（启动 / 健康检查 / 每次 rerank 共用） ──────────────
+
+
+def local_rerank_missing_deps() -> list[str]:
+    """返回缺失的本地交叉编码器依赖（不导入重型模块，只查 spec）。"""
+    return [name for name in _LOCAL_RERANK_DEPS if importlib.util.find_spec(name) is None]
+
+
+def local_rerank_available() -> bool:
+    return not local_rerank_missing_deps()
+
+
+def _warn_missing_local_deps_once(missing: list[str]) -> None:
+    global _local_deps_warned
+    if _local_deps_warned:
+        return
+    _local_deps_warned = True
+    logger.warning(
+        "Local reranker dependencies missing (%s); RERANK_USE_LOCAL=True will not use "
+        "local. Install backend/requirements-rerank.txt or set RERANK_USE_LOCAL=false. "
+        "Configured fallback providers will be used and reported explicitly.",
+        ", ".join(missing),
+    )
+
+
+def _configured_fallback_provider() -> tuple[str | None, str | None]:
+    """未启用/不可用 local 时，按配置顺序判定后备 provider。"""
+    api_key = _resolve_api_key()
+    api_url = _resolve_api_url()
+    if api_key and api_url:
+        return "zhipu", None
+    if getattr(settings, "DEEPSEEK_API_KEY", None) or getattr(settings, "ENABLE_LOCAL_LLM", False):
+        return "llm", None
+    return None, "no_fallback_provider_configured"
+
+
+def rerank_runtime_status() -> dict:
+    """当前部署的 reranker 配置/依赖真相（不加载模型、不发网络请求）。
+
+    返回字段稳定供 ``/health``、``/readyz``、启动日志与测试使用：
+    ``enabled, use_local, local_available, local_missing_deps, local_model,
+    provider, rerank_provider, degraded, rerank_degraded, reason, model``。
+    ``provider`` 是「若现在检索会优先走哪条路」；实际单次请求的 provider
+    以 ``rerank()`` 返回的 ``info["provider"]`` 为准（后备路径仍可能失败）。
+    """
+    enabled = bool(getattr(settings, "RAG_ENABLE_RERANKER", True))
+    use_local = bool(getattr(settings, "RERANK_USE_LOCAL", True))
+    missing = local_rerank_missing_deps()
+    local_available = not missing
+
+    reason: str | None = None
+    if not enabled:
+        provider = "none"
+        reason = "RAG_ENABLE_RERANKER=False"
+    elif use_local and local_available:
+        provider = "local"
+    else:
+        if use_local:
+            reason = f"local_deps_missing: {','.join(missing)}"
+        else:
+            reason = "local_disabled_by_config"
+        fallback, fallback_reason = _configured_fallback_provider()
+        provider = fallback or "degraded"
+        if fallback is None:
+            reason = f"{reason}; {fallback_reason}"
+
+    degraded = provider == "degraded"
+    model = {
+        "local": _resolve_local_model(),
+        "zhipu": _resolve_api_model(),
+        "llm": _resolve_llm_model(),
+    }.get(provider)
+    return {
+        "enabled": enabled,
+        "use_local": use_local,
+        "local_available": local_available,
+        "local_missing_deps": missing,
+        "local_model": _resolve_local_model(),
+        "provider": provider,
+        "rerank_provider": provider,
+        "degraded": degraded,
+        "rerank_degraded": degraded,
+        "reason": reason,
+        "model": model,
+    }
 
 
 # ── 命中形态兼容 ─────────────────────────────────────────────────
@@ -132,13 +236,16 @@ def _get_cross_encoder(model_name: str | None = None):
 
 
 async def _rerank_local(
-    query: str, candidates: list[dict], top_n: int
+    query: str, candidates: list[dict], top_n: int, model=None
 ) -> tuple[list[dict] | None, str | None]:
     """Rerank using local cross-encoder model. Returns (ordered, reason).
 
+    ``model`` 显式注入仅用于测试/评测（确定性 fake 交叉编码器）；生产路径
+    为 None，走 :func:`_get_cross_encoder` 的进程级缓存。
     reason 为 None 表示成功；否则是机器可读的失败原因（写入 rerank info）。
     """
-    model = _get_cross_encoder(_resolve_local_model())
+    if model is None:
+        model = _get_cross_encoder(_resolve_local_model())
     if model is None:
         return None, "local_model_unavailable"
 
@@ -390,9 +497,16 @@ def _record_rerank_metric(path: str, outcome: str) -> None:
 
 
 def _rerank_info(status: str, path: str, reason: str | None = None) -> dict:
+    provider = {
+        "ok": path,
+        "degraded": "degraded",
+        "disabled": "none",
+        "empty": "none",
+    }.get(status, "none")
     return {
         "status": status,
         "path": path,
+        "provider": provider,
         "reason": reason,
         "attempts": [],
         "scores_attached": False,
@@ -401,16 +515,25 @@ def _rerank_info(status: str, path: str, reason: str | None = None) -> dict:
 
 
 async def rerank(
-    query: str, hits: list[dict], rerank_client=None, llm_client=None
+    query: str,
+    hits: list[dict],
+    rerank_client=None,
+    llm_client=None,
+    local_model=None,
 ) -> tuple[list[dict], dict]:
     """Rerank hits using local cross-encoder (free), with API/LLM fallbacks.
 
     Strategy priority:
-      1. Local cross-encoder (if RERANK_USE_LOCAL = True, default)
-      2. Zhipu rerank API (if RERANK_API_KEY is set)
+      1. Local cross-encoder (only when RERANK_USE_LOCAL=True **and** the
+         torch/sentence-transformers dependencies are importable; missing deps
+         fall through with an explicit ``local_deps_missing`` reason)
+      2. Zhipu rerank API (if RERANK_API_KEY/RERANK_API_URL are set)
       3. LLM-based reranking (if an LLM client is provided — llm_client 优先，
          回退 rerank_client；most expensive)
-      4. Degraded no-op (original order) — 显式 status="degraded" + reason/attempts
+      4. Degraded no-op (original order) — 显式 status="degraded" +
+         provider="degraded" + reason/attempts
+
+    ``local_model`` 显式注入确定性交叉编码器（测试/评测）；生产路径为 None。
 
     Returns ``(hits, info)``；info 契约见模块 docstring（issue #189）。
     """
@@ -434,9 +557,18 @@ async def rerank(
     try:
         ordered: list[dict] | None = None
 
-        # Strategy 1: local cross-encoder (free)
+        # Strategy 1: local cross-encoder (free) — only when actually importable,
+        # or when a deterministic model is explicitly injected (eval/tests).
         if getattr(settings, "RERANK_USE_LOCAL", True):
-            ordered, reason = await _rerank_local(query, candidates, top_n)
+            if local_model is not None:
+                ordered, reason = await _rerank_local(query, candidates, top_n, local_model)
+            else:
+                missing = local_rerank_missing_deps()
+                if missing:
+                    _warn_missing_local_deps_once(missing)
+                    reason = f"local_deps_missing: {','.join(missing)}"
+                else:
+                    ordered, reason = await _rerank_local(query, candidates, top_n)
         else:
             reason = "disabled_by_config"
         attempts.append({"path": "local", "ok": ordered is not None, "reason": reason})
@@ -457,7 +589,12 @@ async def rerank(
 
         # Strategy 4: degraded no-op —— 全链失败绝不静默（#189）。
         if ordered is None:
-            info.update(status="degraded", path="noop", reason="all_rerank_paths_failed")
+            info.update(
+                status="degraded",
+                path="noop",
+                provider="degraded",
+                reason="all_rerank_paths_failed",
+            )
             _record_rerank_metric("noop", "degraded")
             logger.warning(
                 "Reranker degraded to original order (all paths failed): %s",
@@ -466,24 +603,38 @@ async def rerank(
             return hits, info
 
         path = next(a["path"] for a in attempts if a["ok"])
+        model = {
+            "local": (
+                _resolve_local_model()
+                if local_model is None
+                else f"{_resolve_local_model()} (injected)"
+            ),
+            "zhipu": _resolve_api_model(),
+            "llm": _resolve_llm_model(),
+        }.get(path)
         info.update(
             status="ok",
             path=path,
+            provider=path,
             reason=None,
             scores_attached=any("rerank_score" in h for h in ordered[:top_n]),
-            model={
-                "local": _resolve_local_model(),
-                "zhipu": _resolve_api_model(),
-                "llm": _resolve_llm_model(),
-            }.get(path),
+            model=model,
         )
         _record_rerank_metric(path, "ok")
+        # 部署真实性：日志如实记录本次实际 provider（degraded 分支上方另有 warning）。
+        logger.info(
+            "RAG rerank provider=%s status=ok model=%s scores_attached=%s",
+            path,
+            model,
+            info["scores_attached"],
+        )
         return ordered + hits[top_n:], info
 
     except Exception as e:
         info.update(
             status="degraded",
             path="noop",
+            provider="degraded",
             reason=f"reranker_exception: {e}",
             attempts=attempts,
         )

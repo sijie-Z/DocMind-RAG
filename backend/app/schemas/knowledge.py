@@ -172,6 +172,16 @@ class KnowledgeSearchResponse(BaseModel):
         None, description="所选文档的索引状态（仅在空结果且限定文档时返回）"
     )
     debug: dict[str, Any] | None = Field(None, description="检索诊断（仅 debug=true 时返回）")
+    # 批次六十九：真实重排部署状态（不依赖 debug）。provider 词汇：
+    # local / zhipu / llm / degraded / none；cache_hit 时 provider=none 且
+    # status=cache_hit（本次未运行重排器）。不得用「默认 local」冒充实际路径。
+    rerank_provider: str = Field(
+        "none",
+        description="本次检索实际生效的重排 provider：local/zhipu/llm/degraded/none",
+    )
+    rerank_degraded: bool = Field(False, description="重排全链失败并回退原始顺序时为 true")
+    rerank_status: str | None = Field(None, description="ok/degraded/disabled/empty/cache_hit")
+    rerank_model: str | None = Field(None, description="实际重排模型名（degraded/none 时为 null）")
 
 
 class SearchSuggestionResponse(BaseModel):

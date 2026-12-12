@@ -175,8 +175,9 @@ npm run dev
 Embedding 默认走本机 Ollama（`EMBEDDING_API_URL=http://localhost:11434/v1`），
 无需单独的 Embedding Key（复用 `DEEPSEEK_API_KEY`）；使用云端 Embedding 时
 URL / 模型 / 维度三键必须配套修改（例如百炼 `text-embedding-v3` 为 1024 维）。
-Rerank 默认使用本地 BGE，无需 API Key。Chat API Key 需自行填入 `.env` /
-`.env.docker`（模板不含真实密钥）。
+Rerank 默认优先本地 BGE（需可选依赖 `backend/requirements-rerank.txt`；缺失时自动
+fallback 到云端/LLM，并在 `/health`、`/readyz` 与检索响应暴露真实 provider）。
+Chat API Key 需自行填入 `.env` / `.env.docker`（模板不含真实密钥）。
 
 ---
 

@@ -211,15 +211,16 @@
 └──────────────────────────────────────────┘
    │
    ▼
-┌─ 语义分块 ───────────────────────────────┐
+┌─ 词法哈希边界分块（非神经）──────────────┐
 │  1. 正则切分句子                          │
 │  2. 滑动窗口（buffer_size=1）组合上下文    │
-│  3. Embedding 每个窗口                    │
+│  3. 确定性字符 n-gram 哈希向量化每个窗口   │
 │  4. 计算相邻窗口余弦距离                   │
 │  5. 取第 90 百分位作为切分阈值            │
 │  6. 丢弃 <100 字符碎片                    │
 │  7. 合并 <1200 字符相邻块                 │
-│  产出：语义完整的文本块                    │
+│  产出：按哈希距离切分的文本块；最终 chunk  │
+│  向量仍由正式 embedding 模型生成           │
 └──────────────────────────────────────────┘
    │
    ▼
@@ -246,7 +247,7 @@
 
 | 机制 | 作用 | 代码位置 |
 |---|---|---|
-| 语义分块 | 分块边界落在语义转折处，不切断完整意思 | `semantic_chunker.py` |
+| 词法哈希边界分块 | 用确定性字符 n-gram 哈希向量找边界（非神经语义模型）；最终 chunk 向量由正式 embedding 生成 | `semantic_chunker.py` |
 | Contextual Retrieval | 块携带文档级上下文，避免"断章取义" | `document_parser.py:_create_contextual_chunks()` |
 | 查询复杂度自适应 | 简单问题不走向量检索，省钱省时间 | `query_processor.py:QueryComplexityClassifier` |
 | HyDE + Multi-Query | 查询改写解决"问法和文档写法不一致" | `query_processor.py` |
@@ -389,7 +390,7 @@ Agent = 想得透（推理层）
 │  ┌─────────────┐  ┌──────────────┐  ┌──────────────────┐  │
 │  │ RAG 管道     │  │ Agent 引擎   │  │ 文档处理流水线    │  │
 │  │             │  │              │  │                  │  │
-│  │ 语义分块     │  │ Planner      │  │ 解析（PDF/Docx）  │  │
+│  │ 词法哈希分块 │  │ Planner      │  │ 解析（PDF/Docx）  │  │
 │  │ 双路检索     │  │ Executor     │  │ 分块 + Embedding  │  │
 │  │ RRF / MMR   │  │ Reflector    │  │ Contextual       │  │
 │  │ Rerank      │  │ Tool Registry│  │ Retrieval 增强    │  │
@@ -414,7 +415,7 @@ Agent = 想得透（推理层）
 | 维度 | 状态 |
 |---|---|
 | **代码完整性** | 核心流程全部实现，仅 1 处 TODO（工作流的 TTS 节点） |
-| **测试覆盖** | 冻结快照 2026-10-15：后端 2223 passed / 51 skipped，前端 861 passed；CI 实时数为准。全量套件（含 MySQL + Redis）在 Python 3.12 上运行 |
+| **测试覆盖** | 代码派生（2026-12-12）：后端 590 个测试文件、前端 324 个测试文件（合计 914 个测试文件，由 `docs/facts.json` 在 CI 校验）。通过/跳过/失败数以 CI 为唯一真源，不再记录易失的 passed 快照。全量套件（含 MySQL + Redis）在 Python 3.12 上运行 |
 | **Guest 体验** | guest 账号仅在部署方开启 `ENABLE_DEMO_ACCOUNT` 时创建（初始密码随机生成，见启动日志 / `DEMO_PASSWORD`；开发端点 `/auth/ensure-demo` 另由 `ENABLE_ENSURE_DEMO_ENDPOINT` 控制）；Demo 数据可一键生成 |
 | **并发能力** | Kafka 异步处理文档上传，支持多用户 |
 | **多租户** | RBAC + Organization 隔离 |

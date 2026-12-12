@@ -83,7 +83,7 @@
 | S11 | 开源 merged PR | 14 个 merged，覆盖 11 个项目 | `curl -H "User-Agent: DocMind-career-research/1.0" "https://api.github.com/search/issues?q=is%3Apr+author%3Asijie-Z+is%3Amerged+-user%3Asijie-Z&per_page=100"` → `total_count=14`（保存于 `_scratch/career-gh/opensource_merged.json`） | 当前态 | 统计口径排除了本人仓库 |
 | S12 | 2 个有实质 review 的 OSS PR | pnpm #12284（12 reviews，zkochan 多轮 + approve）；storybook #35055（7 reviews，2× CHANGES_REQUESTED → APPROVED） | `GET /repos/pnpm/pnpm/pulls/12284/reviews`、`GET /repos/storybookjs/storybook/pulls/35055/reviews`（保存于 `_scratch/career-gh/reviews_*.json`） | 当前态 | 不写 redis #15323、click #3556、element-plus |
 | S13 | MiqroForge 241 PR / 188 merged | 241 / 188（2026.06–09） | `_scratch/audit/REDTEAM_FINDINGS.md` §2；本次核查 `GET /repos/sijie-Z/MiqroForge-Desktop` → 404，`search/repositories?q=MiqroForge+user:sijie-Z` → 0 条 | 待确认（未核实） | 性质与公开范围待本人确认；未确认前不投 |
-| S14 | 工具面现状（内部口径，不上简历） | 31 个注册工具 / 默认 10 个（2026-11-05，`docs/facts.json`）；PR #534 合入前（2026-10-24 审计）为 39 / 36：39 工具 schema 19,001 chars，默认 36 个约 17,592 chars ≈ 5,026 tok/步；合入后默认 schema 实测 1,464 tokens | `docs/facts.json`；`backend/scripts/check_doc_facts.py --print-derived`；历史测量见 `_scratch/audit/STRATEGY.md` §4.2 / `REDTEAM_FINDINGS.md` B3 | 内部参考 | 只在面试 Q9 讲技术债，不作简历亮点 |
+| S14 | 工具面现状（内部口径，不上简历） | 33 个注册工具 / 默认 10 个（2026-12-12，`docs/facts.json`）；PR #534 合入前（2026-10-24 审计）为 39 / 36：39 工具 schema 19,001 chars，默认 36 个约 17,592 chars ≈ 5,026 tok/步；合入后默认 schema 实测 1,464 tokens | `docs/facts.json`；`backend/scripts/check_doc_facts.py --print-derived`；历史测量见 `_scratch/audit/STRATEGY.md` §4.2 / `REDTEAM_FINDINGS.md` B3 | 内部参考 | 只在面试 Q9 讲技术债，不作简历亮点 |
 | S15 | 多租户 / 缓存现状（内部口径） | 23 个 RBAC 权限点；检索缓存键 = org + topk + mode + q（不含 user_id） | `backend/app/models/rbac.py:24-92`；`backend/app/rag/cache.py:330-338` | 内部参考 | 外部 ACL 缺失，见 #511 |
 
 ---
@@ -157,10 +157,10 @@ curl -sS -H "User-Agent: DocMind-career-research/1.0" \
 | 3 次回归 | 无 3 次回归记录 | 有记录后 |
 | 密钥轮换 | 未轮换；公开历史密钥与当前 `.env` 一致；#507 open | 轮换 + gitleaks + 记录完成（issue #507） |
 | 0.4s p50 / P99 0.9s | PR #501 closed；无新 benchmark | 同 harness 复测后 |
-| 2223 passed / 51 skipped | README 2026-10-15 冻结快照，早于本轮合并 | 用当前 CI / 复跑数字替换 |
+| ~~2223 passed / 51 skipped~~ | README 旧冻结快照；批次六十九已删除易失快照，改由代码派生测试文件数（后端 590 个测试文件、前端 324 个测试文件，`docs/facts.json` 校验） | 已修复；通过数以 CI 为准 |
 | "CI 全绿" / "8 项全部完成" | 代码合并 ≠ 能力可用；以具体 issue / PR 状态为准 | 每项有验收证据后 |
 | 精通 / 企业级 / 高并发 / 丰富 / 深度 | 无证据形容词 | 永不 |
-| "39 个工具"作为简历亮点 | 39/36 为 PR #534 合入前的历史口径；当前 31 注册 / 10 默认，默认 schema 实测 1,464 tokens（PR #534） | 不再写 39；如需写工具数，按 31/10 口径 |
+| "39 个工具"作为简历亮点 | 39/36 为 PR #534 合入前的历史口径；当前 33 注册 / 10 默认，默认 schema 实测 1,464 tokens（PR #534） | 不再写 39；如需写工具数，按 33/10 口径 |
 | redis #15323 / click #3556 / element-plus | 自关 / AI spam / 全关 | 永不 |
 
 ---
@@ -169,7 +169,7 @@ curl -sS -H "User-Agent: DocMind-career-research/1.0" \
 
 - `docs/career/README.md`（2026-06-21 旧稿）：含 "33/39 工具"、"69%→93.1%（+24pp）"、"规划质量比执行架构重要 24 倍"、"5 轮实验" 等口径；与当前证据不一致（+24pp 是 004 vs 001 的另一个对比，且 001/004 模型不同；+16pp 才是 5 题人工 Plan 对照；"24 倍"无来源）。**不要提交该文件；建议移入归档或由本人确认后再改。**
 - `backend/eval_first_report.json`：git-tracked 的 10 场景 0 passed / 0.0（2026-06-15），面试官 clone 即见；issue #514 跟踪归档 / 说明（删除需用户批准）。
-- README 的 "2223 passed / 51 skipped" 是 2026-10-15 冻结快照，早于本轮合并，不能当作当前测试数。
+- README 的 "2223 passed / 51 skipped" 冻结快照已由批次六十九删除；现在只写代码派生的测试文件数（`docs/facts.json` 校验），通过数以 CI 为准。
 - 旧稿 / README 的 "8 项 harness 全部完成" 不要写；写"代码已合并 + 具体 issue / PR 修复"。
 - 开源风险点：redis #15323（自关）、click #3556（AI spam 关闭）、element-plus 系列（全关）不得作为贡献案例；只讲 pnpm #12284 与 storybook #35055。
 
