@@ -8,6 +8,7 @@ import logging
 from typing import Any
 
 from app.agent.registry import ToolResult, register_tool
+from app.agent.untrusted_content import wrap_untrusted
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +144,8 @@ async def web_search(
         output = [f"Web search results for: {query}"]
         for i, r in enumerate(results, 1):
             output.append(f"[{i}] {r['title']}\n    {r['snippet'][:200]}\n    {r['url']}")
-        return "\n\n".join(output)
+        # 批次七十：网页内容是不可信数据，输出即带 spotlight 边界。
+        return wrap_untrusted("\n\n".join(output), "web", id="web_search")
     except ImportError:
         return ToolResult.fail(
             code="invalid_configuration",
@@ -225,7 +227,12 @@ async def _fetch_webpage_impl(
         if len(text) > 5000:
             text = text[:5000] + "\n...[truncated]"
 
-        return f"Content from {result.final_url}:\n\n{text}"
+        # 批次七十：抓取到的网页正文是不可信数据，明确数据边界。
+        return wrap_untrusted(
+            f"Content from {result.final_url}:\n\n{text}",
+            "web",
+            id=result.final_url,
+        )
     except ImportError:
         return ToolResult.fail(
             code="invalid_configuration",

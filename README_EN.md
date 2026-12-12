@@ -671,7 +671,7 @@ make eval-ci                                    # evaluation gate (same as CI)
 cd ../frontend && npm run test                  # frontend tests
 ```
 
-Test accounting (code-derived, 2026-12-12): backend **595 test files**, frontend **326 test files**, **921 test files** in total (checked against `docs/facts.json` in CI). Pass/skip/failure counts live in CI only; this page no longer keeps a frozen passed snapshot — see `docs/METRICS.md`.
+Test accounting (code-derived, 2026-12-12): backend **599 test files**, frontend **326 test files**, **925 test files** in total (checked against `docs/facts.json` in CI). Pass/skip/failure counts live in CI only; this page no longer keeps a frozen passed snapshot — see `docs/METRICS.md`.
 
 ---
 

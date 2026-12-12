@@ -2026,6 +2026,8 @@ export default {
         approvalModeAlways: 'Approval mode always: calling tool {tool} (risk {risk}) requires manual confirmation',
         terminalForced: 'Terminal tools require approval (TERMINAL_REQUIRE_APPROVAL=true)',
         hookAsk: 'A security hook requires human approval for this tool call',
+        untrustedInfluence:
+          'Tool call is influenced by untrusted content ({tool}, signal: {signal}) and requires human approval',
       },      riskMedium: 'Medium risk',
       riskLow: 'Low risk',
     },

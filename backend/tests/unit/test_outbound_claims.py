@@ -203,9 +203,9 @@ def test_product_definition_image_capability_matches_code():
         "docs/product-definition.md",
         [
             "OCR",
-            "595 个测试文件",
+            "599 个测试文件",
             "326 个测试文件",
-            "合计 921 个测试文件",
+            "合计 925 个测试文件",
             "ENABLE_DEMO_ACCOUNT",
             "ENABLE_ENSURE_DEMO_ENDPOINT",
         ],
@@ -318,7 +318,7 @@ def test_index_page_stats_are_current():
     )
     _assert_present(
         "docs/index.html",
-        ["v1.25", "921", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">42<'],
+        ["v1.25", "925", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">42<'],
     )
 
 

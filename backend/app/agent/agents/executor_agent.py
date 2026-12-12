@@ -32,6 +32,7 @@ import time
 from collections.abc import AsyncGenerator
 from typing import Any
 
+from app.agent import untrusted_content as untrusted
 from app.agent.config import AgentConfig
 from app.agent.events import AgentEvent
 from app.agent.exec_context import ExecutionContext
@@ -59,6 +60,8 @@ class ExecutorAgent:
         organization_id: int | None = None,
         user_id: int = 0,
         execution_mode: str = "dag",
+        *,
+        untrusted_tracker: untrusted.UntrustedInfluenceTracker | None = None,
     ):
         # A2 P0（fail-closed）：执行器直接调用工具，必须有组织上下文。
         if organization_id is None:
@@ -69,6 +72,11 @@ class ExecutorAgent:
         self._execution_mode = execution_mode  # "dag" or "serial"
         self._seen_fingerprints: set[int] = set()
         self._consecutive_low_gain: int = 0
+        # 批次七十（A17 残留旁路）：本执行器不走 PER Executor 的审批门，但
+        # 工具调用必须使用同一套不可信影响判定。Orchestrator 可注入已登记
+        # 上下文文档的 tracker；未注入时自建（工具输出会登记为来源），后续
+        # 受影响的写/执行/外发调用直接拒绝（本路径没有 HITL 通道）。
+        self.untrusted_tracker = untrusted_tracker or untrusted.UntrustedInfluenceTracker()
 
     async def run(
         self,
@@ -440,9 +448,13 @@ class ExecutorAgent:
                 error_message=tr.error.message,
             )
 
+        from app.agent.registry import canonicalize_tool_call
         from app.agent.registry import tool_registry as registry
 
-        entry = registry.get(step.tool_hint)
+        # 评审 F6：旧名（如 fetch_webpage）先规范化，保证风险/来源/执行与主
+        # Executor 同源；别名默认参数（action=fetch 等）一并合并。
+        canonical_name, _alias_defaults = canonicalize_tool_call(step.tool_hint, {})
+        entry = registry.get(canonical_name)
         if not entry:
             tr = ToolResult.fail(code="not_found", message=f"未知工具 '{step.tool_hint}'")
             return tr, ToolCallRecord(
@@ -457,24 +469,67 @@ class ExecutorAgent:
         if arg_error:
             tr = ToolResult.fail(code="validation_error", message=arg_error)
             return tr, ToolCallRecord(
-                tool_name=step.tool_hint,
+                tool_name=canonical_name,
                 args_summary="",
                 success=False,
                 error_code="validation_error",
                 error_message=arg_error,
             )
+        canonical_name, arguments = canonicalize_tool_call(step.tool_hint, arguments)
+        # 旧 fetch_webpage 的语义是“步骤描述即 URL”；规范化到 web_search 后
+        # 保持该语义，避免别名调用退化成缺 url 的 fetch。
+        if (
+            canonical_name == "web_search"
+            and str(arguments.get("action") or "").lower() == "fetch"
+            and not arguments.get("url")
+        ):
+            arguments["url"] = step.description
+
+        # 批次七十（A17 残留旁路）：与主 Executor 同源的不可信影响护栏。
+        # 本路径没有审批通道，受影响的 execute_python/execute_sql/MCP 写/
+        # workspace 写删改/web fetch/send/webhook 直接结构化拒绝，绝不派发。
+        influence = untrusted.evaluate_influence(self.untrusted_tracker, canonical_name, arguments)
+        if influence.required:
+            message = (
+                f"工具 {canonical_name} 的调用受不可信内容影响"
+                f"（signal={influence.signal or 'unknown'}）；"
+                "该执行路径没有审批通道，已拒绝执行（approval_denied）"
+            )
+            untrusted.record_untrusted_influence(
+                tool_name=canonical_name,
+                decision="deny",
+                decision_info=influence,
+            )
+            tr = ToolResult.fail(code="approval_denied", message=message)
+            return tr, ToolCallRecord(
+                tool_name=canonical_name,
+                args_summary=str({k: str(v)[:50] for k, v in arguments.items()})[:200],
+                success=False,
+                error_code="approval_denied",
+                error_message=message,
+            )
 
         start = time.perf_counter()
         result = await registry.execute_detailed(
-            step.tool_hint,
+            canonical_name,
             arguments,
             organization_id=self._organization_id,
             user_id=self._user_id,
         )
         elapsed = (time.perf_counter() - start) * 1000
+        # 外部工具输出登记为不可信来源：后续高风险调用可做参数溯源。
+        if result.success:
+            source = untrusted.source_for_tool(canonical_name)
+            if source:
+                try:
+                    self.untrusted_tracker.register_untrusted(source, str(result))
+                except Exception:  # pragma: no cover - 登记失败不阻塞工具结果
+                    logger.warning(
+                        "ExecutorAgent: failed to register untrusted tool output", exc_info=True
+                    )
 
         record = ToolCallRecord(
-            tool_name=step.tool_hint,
+            tool_name=canonical_name,
             args_summary=str({k: str(v)[:50] for k, v in arguments.items()})[:200],
             success=result.success,
             error_code=result.error.code if result.error else None,

@@ -63,14 +63,23 @@ describe('ApprovalCard · 理由按 reason_code 本地化', () => {
     w.unmount()
   })
 
-  it('terminal_forced / hook_ask / approval_mode_always 映射齐全（en）', () => {
+  it('terminal_forced / hook_ask / untrusted_influence / approval_mode_always 映射齐全（en）', () => {
     for (const [code, expected] of [
       ['terminal_forced', 'Terminal tools require approval (TERMINAL_REQUIRE_APPROVAL=true)'],
       ['hook_ask', 'A security hook requires human approval for this tool call'],
+      [
+        'untrusted_influence',
+        'Tool call is influenced by untrusted content (web_search, signal: argument) and requires human approval',
+      ],
       ['approval_mode_always', 'Approval mode always: calling tool web_search (risk low) requires manual confirmation'],
     ] as Array<[string, string]>) {
       const w = mountCard(
-        { ...BASE, reason: '中文兜底', reasonCode: code, reasonParams: { tool: 'web_search', risk: 'low' } } satisfies CardProps,
+        {
+          ...BASE,
+          reason: '中文兜底',
+          reasonCode: code,
+          reasonParams: { tool: 'web_search', risk: 'low', signal: 'argument' },
+        } satisfies CardProps,
         'en',
       )
       expect(w.find('.approval-reason').text()).toBe(expected)

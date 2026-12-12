@@ -2021,6 +2021,8 @@ export default {
         approvalModeAlways: 'Mode d\'approbation always : l\'appel de l\'outil {tool} (risque {risk}) requiert une confirmation manuelle',
         terminalForced: 'Les outils terminal requièrent une approbation (TERMINAL_REQUIRE_APPROVAL=true)',
         hookAsk: 'Un hook de sécurité requiert une approbation humaine pour cet appel d\'outil',
+        untrustedInfluence:
+          'L\'appel d\'outil est influencé par du contenu non fiable ({tool}, signal : {signal}) ; une approbation humaine est requise',
       },      riskMedium: 'Risque moyen',
       riskLow: 'Risque faible',
     },
