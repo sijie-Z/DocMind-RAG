@@ -236,7 +236,7 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 42 个模块）
 │   │   │   └── endpoints/           # 端点实现（42 个文件）
-│   │   ├── services/                # 业务服务层（77 个服务）
+│   │   ├── services/                # 业务服务层（79 个服务）
 │   │   ├── models/                  # ORM 模型（44 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）
@@ -602,7 +602,7 @@ make eval-ci                                    # 评测门禁（CI 同口径）
 cd ../frontend && npm run test                  # 前端测试
 ```
 
-测试口径（代码派生，2026-12-12）：后端 **599 个测试文件**、前端 **326 个测试文件**，合计 **925 个测试文件**（由 `docs/facts.json` 在 CI 自动校验）。通过/跳过/失败数以 CI 为唯一真源，本页不再记录易失的 passed 快照；口径见 `docs/METRICS.md`。
+测试口径（代码派生，2026-12-12）：后端 **607 个测试文件**、前端 **328 个测试文件**，合计 **935 个测试文件**（由 `docs/facts.json` 在 CI 自动校验）。通过/跳过/失败数以 CI 为唯一真源，本页不再记录易失的 passed 快照；口径见 `docs/METRICS.md`。
 
 ---
 

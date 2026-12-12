@@ -196,6 +196,23 @@ class AISettings(BaseSettings):
     WORKFLOW_HARD_MAX_COST_USD: float = Field(default=10.0, ge=0)
     WORKFLOW_MAX_NODE_TOKENS: int = Field(default=8_192, ge=1)
 
+    # 批次七十一：工作流图执行深度（并行 / 子流程 / HITL）的服务端硬上限。
+    # 与预算门禁同风格：作者配置只能在区间内收紧，超过上限一律钳制/拒绝。
+    WORKFLOW_MAX_NODES: int = Field(default=200, ge=1)
+    WORKFLOW_MAX_DEPTH: int = Field(default=100, ge=1)
+    WORKFLOW_MAX_PARALLEL: int = Field(default=8, ge=1)
+    WORKFLOW_MAX_DURATION_SECONDS: int = Field(default=900, ge=1)
+    WORKFLOW_MAX_SUBWORKFLOW_DEPTH: int = Field(default=5, ge=0)
+    WORKFLOW_MAX_LOOP_ITERATIONS: int = Field(default=100, ge=1)
+    WORKFLOW_MAX_STEPS: int = Field(default=5_000, ge=1)
+    WORKFLOW_DEFAULT_APPROVAL_TIMEOUT_SECONDS: int = Field(default=86_400, ge=1)
+    WORKFLOW_HARD_APPROVAL_TIMEOUT_SECONDS: int = Field(default=604_800, ge=1)
+    # 恢复租约：一次恢复运行持有 lease token；租约内重复 resume 返回 409，
+    # 超过该窗口视为 worker 已崩溃，允许新的恢复接管。
+    WORKFLOW_RESUME_LEASE_SECONDS: int = Field(default=120, ge=1)
+    # 长节点执行期间的心跳间隔：刷新 checkpoint.saved_at，避免租约过期被误接管。
+    WORKFLOW_RESUME_HEARTBEAT_SECONDS: int = Field(default=30, ge=1)
+
     # Local LLM (Ollama / LocalAI)
     ENABLE_LOCAL_LLM: bool = False
     LOCAL_LLM_URL: str = "http://localhost:11434/v1"

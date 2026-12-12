@@ -5,13 +5,15 @@ Agent 工作流引擎
 """
 
 import asyncio
+import copy
 import hashlib
 import logging
 import math
 import re
+import secrets
 import traceback
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from typing import Any, TypedDict
 
@@ -22,7 +24,15 @@ from langgraph.graph import END, StateGraph
 from app.agent.tools.docker_sandbox import _docker_available, run_in_docker
 from app.core.config import settings
 from app.exceptions import QuotaExceededError
-from app.schemas.workflow import NodeResult, WorkflowConfig, WorkflowNode
+from app.schemas.workflow import NodeResult, WorkflowConfig, WorkflowEdge, WorkflowNode
+from app.services.workflow_graph import (
+    CONDITION_SOURCE_TYPES,
+    GraphAnalysis,
+    WorkflowGraphValidationError,
+    validate_workflow_graph,
+)
+
+logger = logging.getLogger(__name__)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +52,32 @@ class WorkflowToolNotAllowedError(ValueError):
 
 class WorkflowBudgetExceededError(ValueError):
     """工作流单次运行的 token/成本预算已耗尽（fail-closed，中断后续节点）。"""
+
+
+class WorkflowDurationExceededError(WorkflowBudgetExceededError):
+    """工作流超过服务端/作者配置的总时长上限（fail-closed，中断运行）。"""
+
+
+class WorkflowCancelledError(Exception):
+    """执行被用户取消（终态 cancelled，不按失败重试）。"""
+
+
+class _FailFastAbort(Exception):
+    """并行分支 fail-fast 策略命中：立即中止整次运行。
+
+    与普通节点失败（收编为 node failed 后继续）不同，这是**控制流**异常，
+    不写入 NodeResult，由调度器统一收口为 workflow_complete(success=False)。
+    """
+
+
+class _WorkflowPauseSignal(Exception):
+    """审批节点就绪：调度器暂停并持久化 checkpoint（不是错误）。"""
+
+    def __init__(self, node: WorkflowNode, reason: str, expires_at: str | None):
+        self.node = node
+        self.reason = reason
+        self.expires_at = expires_at
+        super().__init__(reason)
 
 
 class ExecutionStatus(str, Enum):
@@ -139,6 +175,11 @@ def resolve_conditional_target(
         # Router 未命中关键词时的 "default" 哨兵不等于任何显式分支标签
         if route and str(route) != "default":
             values.append(str(route))
+    elif source_node_type == "loop":
+        # 循环节点用独立键，避免与条件节点的 condition_result 互相污染。
+        decision = context.get("loop_result")
+        if decision:
+            values.append(str(decision))
     else:
         condition = context.get("condition_result")
         if condition:
@@ -197,6 +238,93 @@ def _to_jsonable(value: Any) -> Any:
     return str(value)
 
 
+def _utcnow_aware() -> datetime:
+    """时区感知 UTC 时间（deadline / 审批超时比较专用；DB 列仍存 naive UTC）。"""
+    return datetime.now(UTC)
+
+
+def _parse_datetime(value: Any) -> datetime | None:
+    """宽容解析 checkpoint 里的 ISO 时间串，统一返回时区感知 UTC。
+
+    本地墙钟（无时区）按 UTC 解释：checkpoint 由服务端写入，历史数据也是
+    UTC 语义；绝不再把 naive 值当本地时间参与比较（批次七十一评审 +8h 缺口）。
+    """
+    parsed: datetime | None = None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _restore_message(value: Any) -> Any:
+    """把 checkpoint 中 JSON 化的对话消息还原为 LangChain 消息对象。
+
+    LLM 执行器对历史消息直接读 ``.content``；如果恢复后仍是 dict，
+    崩溃恢复路径会在 LLM 节点处 AttributeError。只还原已知三种角色，
+    未知结构原样保留（不丢数据）。
+    """
+    if not isinstance(value, dict):
+        return value
+    role = str(value.get("type") or value.get("role") or "").lower()
+    content = value.get("content")
+    if not isinstance(content, str):
+        return value
+    if role in {"human", "user"}:
+        return HumanMessage(content=content)
+    if role in {"ai", "assistant"}:
+        return AIMessage(content=content)
+    if role == "system":
+        return SystemMessage(content=content)
+    return value
+
+
+def _restore_state(raw: Any) -> WorkflowState:
+    """从 checkpoint 的 JSON state 恢复可执行状态。"""
+    base: WorkflowState = {
+        "input": {},
+        "messages": [],
+        "current_node": None,
+        "node_outputs": {},
+        "context": {},
+        "errors": [],
+        "memory": {},
+        "iteration_count": 0,
+        "tool_results": [],
+    }
+    if not isinstance(raw, dict):
+        return base
+    for key, value in raw.items():
+        if key == "messages" and isinstance(value, list):
+            base["messages"] = [_restore_message(item) for item in value]
+        elif key in base:
+            base[key] = value  # type: ignore[literal-required]
+    return base
+
+
+def _merge_state_updates(state: WorkflowState, updates: dict[str, Any]) -> None:
+    """把节点返回的 state_updates 合并进共享状态（与原 LangGraph reducer 同口径）。"""
+    for key, value in updates.items():
+        if key == "messages":
+            state["messages"] = list(state.get("messages", [])) + list(value or [])
+        elif key in {"node_outputs", "context", "memory"}:
+            merged = dict(state.get(key) or {})
+            if isinstance(value, dict):
+                merged.update(value)
+            state[key] = merged  # type: ignore[literal-required]
+        elif key == "errors":
+            state["errors"] = list(state.get("errors", [])) + list(value or [])
+        else:
+            state[key] = value  # type: ignore[literal-required]
+
+
 # 节点输入观测：只保留结构形状与长度。键名同样可能携带用户 query 或密钥
 # （例如 {"SENTINEL-E2E-QUERY-...": "..."}），因此只允许一小组已知结构键以
 # 原文出现；其余键一律哈希为 key_sha256:<8>，绝不以原文进入 SSE / 落库 JSON。
@@ -253,13 +381,28 @@ _OBS_NODE_TYPES = frozenset(
         "api_call",
         "transform",
         "router",
+        "loop",
+        "approval",
+        "subworkflow",
     }
 )
 
 # 纯编排节点：无外部副作用、不消耗预算，故不纳入 allowlist 约束。
 # 其余所有注册执行器（LLM、工具、memory、code、api_call，以及未来新增者）
 # 默认都受 allowlist 保护——白名单按"默认拒绝"派生，不再维护第二份枚举。
-_PURE_ORCHESTRATION_NODE_TYPES = frozenset({"input", "output", "condition", "transform", "router"})
+# subworkflow：子执行有自己的 allowlist/预算/权限校验；父节点本身只做编排。
+_PURE_ORCHESTRATION_NODE_TYPES = frozenset(
+    {
+        "input",
+        "output",
+        "condition",
+        "transform",
+        "router",
+        "loop",
+        "approval",
+        "subworkflow",
+    }
+)
 
 
 def _project_key(key: Any) -> str:
@@ -1211,6 +1354,71 @@ class RouterNodeExecutor(NodeExecutor):
         }
 
 
+def _clamp_loop_iterations(value: Any) -> int:
+    """循环次数上限只能收紧到服务端硬上限，非法值回落到默认（批次七十一）。"""
+    try:
+        iterations = int(value)
+    except (TypeError, ValueError, OverflowError):
+        iterations = 10
+    hard = max(1, int(getattr(settings, "WORKFLOW_MAX_LOOP_ITERATIONS", 100)))
+    return max(1, min(iterations, hard))
+
+
+class LoopNodeExecutor(NodeExecutor):
+    """循环节点执行器（纯编排）。
+
+    每经过一次循环体递增计数；未达 ``maxIterations`` 时输出 ``loop_result=
+    continue``，达到后输出 ``exit``。调度器按 label/target 选择对应的环内/
+    环外出口；循环计数保存在 context 中，恢复/重启后继续累加。
+    """
+
+    async def execute(self, state: WorkflowState) -> dict[str, Any]:
+        limit = _clamp_loop_iterations(
+            self.node.data.get("maxIterations", self.node.data.get("max_iterations", 10))
+        )
+        context = state.get("context", {}) or {}
+        counter_key = f"loop_iteration:{self.node.id}"
+        try:
+            previous = int(context.get(counter_key, 0))
+        except (TypeError, ValueError):
+            previous = 0
+        iteration = previous + 1
+        decision = "continue" if iteration < limit else "exit"
+        return {
+            "context": {counter_key: iteration, "loop_result": decision},
+            "node_outputs": {
+                self.node.id: {"iteration": iteration, "limit": limit, "decision": decision}
+            },
+        }
+
+
+class ApprovalNodeExecutor(NodeExecutor):
+    """人工审批节点执行器（批次七十一）。
+
+    正常运行中调度器在**执行前**拦截该节点并暂停（checkpoint + resume_token），
+    因此本执行器只在被显式直接调用时返回等待状态；真正的通过/拒绝由恢复
+    端点写入 decision。
+    """
+
+    async def execute(self, state: WorkflowState) -> dict[str, Any]:
+        reason = self.node.data.get("reason") or self.node.data.get("title") or "需要人工审批"
+        return {
+            "node_outputs": {self.node.id: {"status": "awaiting_approval", "reason": reason}},
+            "context": {"approval_reason": reason},
+        }
+
+
+class SubworkflowNodeExecutor(NodeExecutor):
+    """子流程节点（纯编排）。
+
+    真正的子流程加载、权限校验、子执行记录与嵌套运行由引擎
+    ``_run_subworkflow`` 完成（需要 DB/权限上下文，由 API 以 runner 注入）。
+    """
+
+    async def execute(self, state: WorkflowState) -> dict[str, Any]:
+        raise ValueError("子流程节点只能由工作流引擎调度，不能直接执行")
+
+
 # 节点类型 → 执行器：allowlist 保护范围与执行器注册表的唯一来源。
 # 新增有副作用的 executor 时只需在此登记，默认即受 allowlist 约束。
 _EXECUTOR_REGISTRY = {
@@ -1227,6 +1435,9 @@ _EXECUTOR_REGISTRY = {
     "api_call": APICallNodeExecutor,
     "transform": TransformNodeExecutor,
     "router": RouterNodeExecutor,
+    "loop": LoopNodeExecutor,
+    "approval": ApprovalNodeExecutor,
+    "subworkflow": SubworkflowNodeExecutor,
 }
 
 # 受 allowlist / 预算约束的节点 = 所有已注册执行器 - 纯编排节点。
@@ -1245,6 +1456,23 @@ class WorkflowEngine:
         user_id: int | None = None,
         session_id: str | None = None,
         quota_check: Callable[[], Any] | None = None,
+        *,
+        workflow_id: int | None = None,
+        execution_id: int | None = None,
+        resume_checkpoint: dict[str, Any] | None = None,
+        completed_node_outputs: dict[str, Any] | None = None,
+        approval_decision: str | None = None,
+        approval_comment: str | None = None,
+        subworkflow_runner: Callable[..., Any] | None = None,
+        subworkflow_depth: int = 0,
+        workflow_chain: list[int] | None = None,
+        checkpoint_callback: Callable[[dict[str, Any]], Any] | None = None,
+        node_run_callback: Callable[[dict[str, Any]], Any] | None = None,
+        cancel_check: Callable[[], Any] | None = None,
+        failure_strategy: str | None = None,
+        max_concurrency: int | None = None,
+        timeout_seconds: int | None = None,
+        deadline: datetime | None = None,
     ):
         self.config = workflow_config
         self.llm_config = llm_config or {}
@@ -1294,6 +1522,131 @@ class WorkflowEngine:
         # 有 token 但模型无价格表（Qwen/未定价模型）：成本未知，不阻断运行；
         # 只用于观测，不参与 fail-closed 判定（F1）。
         self._cost_unpriced = False
+
+        # ── 批次七十一：图执行深度 ─────────────────────────────────────
+        self.workflow_id = workflow_id
+        self.execution_id = execution_id
+        self.resume_checkpoint = resume_checkpoint
+        # 已完成节点结果复用（幂等副作用守卫）：node_id -> state_updates
+        self._completed_node_outputs: dict[str, Any] = {
+            str(key): value for key, value in (completed_node_outputs or {}).items()
+        }
+        self.approval_decision = approval_decision
+        self.approval_comment = approval_comment
+        self.subworkflow_runner = subworkflow_runner
+        self.subworkflow_depth = int(subworkflow_depth)
+        self.workflow_chain = list(workflow_chain or [])
+        self.checkpoint_callback = checkpoint_callback
+        self.node_run_callback = node_run_callback
+        self.heartbeat_callback: Callable[[], Any] | None = None
+        self.cancel_check = cancel_check
+        strategy = failure_strategy or getattr(workflow_config, "failure_strategy", "continue")
+        self.failure_strategy = "fail_fast" if str(strategy).lower() == "fail_fast" else "continue"
+        # 并发上限：作者 max_concurrency 只能收紧服务端上限。
+        hard_parallel = max(1, int(getattr(settings, "WORKFLOW_MAX_PARALLEL", 8)))
+        requested = max_concurrency or getattr(workflow_config, "max_concurrency", None)
+        try:
+            requested_value = int(requested) if requested is not None else hard_parallel
+        except (TypeError, ValueError):
+            requested_value = hard_parallel
+        self.max_concurrency = max(1, min(requested_value, hard_parallel))
+
+        # 总时长：作者 timeout_seconds 只能收紧服务端默认；恢复执行沿用原始
+        # checkpoint 的 deadline（跨重启不重置时长预算）。
+        hard_duration = max(1, int(getattr(settings, "WORKFLOW_MAX_DURATION_SECONDS", 900)))
+        configured = timeout_seconds or getattr(workflow_config, "timeout_seconds", None)
+        try:
+            duration = int(configured) if configured is not None else hard_duration
+        except (TypeError, ValueError):
+            duration = hard_duration
+        self.timeout_seconds = max(1, min(duration, hard_duration))
+        checkpoint_started = (
+            _parse_datetime(self.resume_checkpoint.get("started_at"))
+            if self.resume_checkpoint
+            else None
+        )
+        if self.resume_checkpoint:
+            budget_seconds = self.resume_checkpoint.get("timeout_seconds")
+            try:
+                if budget_seconds is not None:
+                    self.timeout_seconds = min(self.timeout_seconds, int(budget_seconds))
+            except (TypeError, ValueError):
+                pass
+        if deadline is not None:
+            self.deadline = (
+                deadline if deadline.tzinfo is not None else deadline.replace(tzinfo=UTC)
+            )
+        elif checkpoint_started is not None:
+            # 恢复执行沿用原始开始时间（跨重启不重置时长预算）。
+            self.deadline = checkpoint_started + timedelta(seconds=self.timeout_seconds)
+        else:
+            # 首跑同样必须武装 deadline；此前仅在 resume 时计算，首跑超时形同虚设。
+            self.deadline = _utcnow_aware() + timedelta(seconds=self.timeout_seconds)
+
+        self.paused = False
+        self.pause_info: dict[str, Any] | None = None
+        self.resume_token: str | None = None
+        self.cancelled = False
+        self._analysis: GraphAnalysis | None = None
+        self._node_status: dict[str, str] = {}
+        self._edge_status: dict[str, str] = {}
+        self._attempts: dict[str, int] = {}
+        self._loop_state: dict[str, Any] = {}
+        self._cycle_by_node: dict[str, set[str]] = {}
+        self._worker_abort: Exception | None = None
+        self._last_state: WorkflowState | None = None
+        self._started_at: datetime | None = None
+        self._step_count = 0
+        self.last_checkpoint: dict[str, Any] | None = None
+        self._pending_approval_run_payload: dict[str, Any] | None = None
+
+    # ── 批次七十一：回调/预算/图静态视图 ─────────────────────────────
+
+    def set_checkpoint_callback(self, callback: Callable[[dict[str, Any]], Any] | None) -> None:
+        self.checkpoint_callback = callback
+
+    def set_node_run_callback(self, callback: Callable[[dict[str, Any]], Any] | None) -> None:
+        self.node_run_callback = callback
+
+    def set_heartbeat_callback(self, callback: Callable[[], Any] | None) -> None:
+        """长节点执行期间的恢复租约心跳（刷新 checkpoint.saved_at）。"""
+        self.heartbeat_callback = callback
+
+    def set_subworkflow_runner(self, runner: Callable[..., Any] | None) -> None:
+        self.subworkflow_runner = runner
+
+    def set_cancel_check(self, check: Callable[[], Any] | None) -> None:
+        self.cancel_check = check
+
+    def remaining_budget(self) -> tuple[int | None, float | None]:
+        """当前运行剩余预算（供子流程合并计算；已耗尽返回 0）。"""
+        remaining_tokens = None
+        if self.max_tokens is not None:
+            remaining_tokens = max(0, int(self.max_tokens) - int(self._tokens_used))
+        remaining_cost = None
+        if self.max_cost_usd is not None:
+            remaining_cost = max(0.0, float(self.max_cost_usd) - float(self._cost_used))
+        return remaining_tokens, remaining_cost
+
+    def _absorb_child_usage(self, tokens_used: Any, cost_used: Any) -> None:
+        """子流程真实用量并入父运行累计值（预算合并计算，不是各算各的）。"""
+        try:
+            tokens = int(tokens_used)
+        except (TypeError, ValueError, OverflowError):
+            tokens = 0
+        try:
+            cost = float(cost_used)
+        except (TypeError, ValueError, OverflowError):
+            cost = 0.0
+        if not math.isfinite(cost):
+            cost = 0.0
+        self._tokens_used += max(0, tokens)
+        self._cost_used += max(0.0, cost)
+
+    def _get_analysis(self) -> GraphAnalysis:
+        if self._analysis is None:
+            self._analysis = validate_workflow_graph(self.config)
+        return self._analysis
 
     def _check_tool_allowed(self, node: WorkflowNode) -> None:
         """节点调用外部工具前校验 allowlist（None=不限制，[]=拒绝全部）。
@@ -1444,136 +1797,412 @@ class WorkflowEngine:
             executor.session_id = self.session_id
         return executor
 
+    async def _notify_node_run(
+        self,
+        *,
+        node: WorkflowNode,
+        attempt: int,
+        status: str,
+        state_updates: dict[str, Any] | None,
+        error: str | None,
+        started_at: datetime,
+        completed_at: datetime,
+        duration: int,
+    ) -> None:
+        """把单次节点运行（含 attempt）交给持久化回调；回调失败不影响执行。"""
+        if self.node_run_callback is None:
+            return
+        payload = {
+            "execution_id": self.execution_id,
+            "workflow_id": self.workflow_id,
+            "node_id": node.id,
+            "node_type": node.type,
+            "attempt": attempt,
+            "status": status,
+            "output_json": _to_jsonable(state_updates) if state_updates is not None else None,
+            "state_updates_json": _to_jsonable(state_updates),
+            "error_message": error,
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "duration_ms": duration,
+        }
+        try:
+            await self.node_run_callback(payload)
+        except Exception:  # noqa: BLE001 — 观测旁路，绝不改变工作流结果
+            logger.warning("工作流节点运行持久化失败（不影响执行）", exc_info=True)
+
+    async def _heartbeat_loop(self) -> None:
+        interval = max(1, int(getattr(settings, "WORKFLOW_RESUME_HEARTBEAT_SECONDS", 30)))
+        while True:
+            await asyncio.sleep(interval)
+            if self.heartbeat_callback is None:
+                return
+            try:
+                await self.heartbeat_callback()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — 心跳旁路，不影响节点执行
+                logger.warning("工作流恢复租约心跳失败（不影响执行）", exc_info=True)
+
+    async def _execute_with_heartbeat(
+        self, node: WorkflowNode, state: WorkflowState, executor: NodeExecutor | None
+    ) -> dict[str, Any]:
+        heartbeat_task: asyncio.Task | None = None
+        if self.heartbeat_callback is not None:
+            heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        try:
+            if node.type == "subworkflow":
+                return await self._run_subworkflow(node, state)
+            assert executor is not None
+            return await executor.execute_with_retry(state)
+        finally:
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                await asyncio.gather(heartbeat_task, return_exceptions=True)
+
+    async def _execute_node(
+        self, node: WorkflowNode, state: WorkflowState, *, attempt: int = 1
+    ) -> dict[str, Any]:
+        """执行单个节点（LangGraph 兼容路径与新调度器共用）。
+
+        未知节点类型在记录 node_start 之前抛出（与旧 node_func 一致）——由
+        execute() 收口为 workflow_error；普通节点失败收编为 ``errors`` 并
+        继续（continue 策略），权限/预算/取消类错误 fail-closed 上抛。
+        """
+        executor = None if node.type == "subworkflow" else self.get_executor(node)
+
+        started_at = datetime.now()
+        self.node_results[node.id] = NodeResult(
+            node_id=node.id,
+            node_type=node.type,
+            status="running",
+            started_at=started_at,
+            input=_node_input_summary(node, state),
+            attempt=attempt,
+        )
+        await self.emit_event(
+            "node_start",
+            {
+                "node_id": node.id,
+                "node_type": node.type,
+                "attempt": attempt,
+                "timestamp": started_at.isoformat(),
+            },
+        )
+
+        try:
+            # 权限/预算守卫必须发生在工具调用之前；二者都是确定性
+            # ValueError，execute_with_retry 不重试。
+            self._check_tool_allowed(node)
+            if node.type.startswith("llm_"):
+                # M-11：逐节点复查组织配额（入口检查后配额可能已被
+                # 其它请求消耗）；拒绝时整次运行 fail-closed。
+                await self._check_org_quota_before_node()
+            if node.type.startswith("llm_") or node.type in _WORKFLOW_TOOL_NODE_TYPES:
+                self._check_budget()
+
+            result = await self._execute_with_heartbeat(node, state, executor)
+            completed_at = datetime.now()
+            duration = int((completed_at - started_at).total_seconds() * 1000)
+
+            # 更新状态
+            state_updates = {"current_node": node.id}
+            if "messages" in result:
+                state_updates["messages"] = result["messages"]
+            if "node_outputs" in result:
+                state_updates["node_outputs"] = {
+                    **state.get("node_outputs", {}),
+                    **result["node_outputs"],
+                }
+            if "context" in result:
+                state_updates["context"] = {**state.get("context", {}), **result["context"]}
+            if "memory" in result:
+                state_updates["memory"] = result["memory"]
+            if "errors" in result:
+                state_updates["errors"] = result.get("errors", [])
+
+            # 记录完成
+            # #281：output 先规整为可 JSON 化形态再落 NodeResult —— 落库
+            # （NodeResult.model_dump(mode="json")）、非流式响应与流式事件
+            # 三处同形态，不再依赖 pydantic 对 Any 字段里 LangChain 消息的
+            # 隐式序列化。
+            jsonable_output = _to_jsonable(result)
+            node_result = self.node_results[node.id]
+            node_result.status = "completed"
+            node_result.output = jsonable_output
+            node_result.completed_at = completed_at
+            node_result.duration = duration
+            if node.type.startswith("llm_"):
+                (
+                    node_result.tokens_in,
+                    node_result.tokens_out,
+                    node_result.model,
+                    node_result.cost_usd,
+                ) = _llm_call_metadata(result)
+                # 只有 LLM 节点在本引擎里产出 usage；input/tool 节点
+                # 的 None 是"本来就没有"，不能据此判定预算不可核验。
+                self._consume_budget(node_result)
+                # 最后一个 LLM 节点就可能把预算耗尽；不等下一个节点
+                # 再发现，直接让本次运行失败。
+                self._check_budget(before_call=False)
+
+            await self.emit_event(
+                "node_complete",
+                {
+                    # 新字段（input/tokens/cost/model）随 NodeResult.model_dump
+                    # 自动进入 SSE，避免两处 schema 漂移；status/error 只在终态
+                    # 回放出现（既有实时事件消费者依赖无 status 的旧形态），
+                    # output/duration/timestamp 保留既有键与形态。
+                    **{
+                        k: v
+                        for k, v in node_result.model_dump(mode="json").items()
+                        if k not in {"output", "status", "error"}
+                    },
+                    "output": jsonable_output,
+                    "duration": duration,
+                    "timestamp": completed_at.isoformat(),
+                },
+            )
+            await self._notify_node_run(
+                node=node,
+                attempt=attempt,
+                status="completed",
+                state_updates=state_updates,
+                error=None,
+                started_at=started_at,
+                completed_at=completed_at,
+                duration=duration,
+            )
+            return state_updates
+
+        except Exception as e:
+            completed_at = datetime.now()
+            duration = int((completed_at - started_at).total_seconds() * 1000)
+
+            self.node_results[node.id].status = "failed"
+            self.node_results[node.id].error = str(e)
+            self.node_results[node.id].completed_at = completed_at
+            self.node_results[node.id].duration = duration
+
+            await self.emit_event(
+                "node_error",
+                {
+                    "node_id": node.id,
+                    "error": str(e),
+                    "traceback": traceback.format_exc(),
+                    "timestamp": completed_at.isoformat(),
+                },
+            )
+            await self._notify_node_run(
+                node=node,
+                attempt=attempt,
+                status="failed",
+                state_updates={"errors": [str(e)]},
+                error=str(e),
+                started_at=started_at,
+                completed_at=completed_at,
+                duration=duration,
+            )
+
+            # 权限/预算违规/取消必须 fail-closed：抛出而不是返回 errors
+            # 让图继续跑下游工具节点（#301 的"节点失败但整体成功"
+            # 语义只适用于普通节点失败）。
+            if isinstance(
+                e,
+                (
+                    WorkflowToolNotAllowedError,
+                    WorkflowBudgetExceededError,
+                    WorkflowCancelledError,
+                ),
+            ):
+                raise
+
+            return {"errors": [str(e)]}
+
+    # ── 子流程（批次七十一）─────────────────────────────────────────
+
+    @staticmethod
+    def _mapping_path(state: WorkflowState, path: str) -> Any:
+        """解析 ``input.text`` / ``context.key`` / ``node_outputs.node.key`` 路径。"""
+        parts = [part for part in str(path).strip().split(".") if part]
+        if not parts:
+            return None
+        current: Any
+        if parts[0] in {"input", "context", "node_outputs", "memory"}:
+            current = state.get(parts[0])  # type: ignore[literal-required]
+            parts = parts[1:]
+        else:
+            current = state.get("context", {})
+        for part in parts:
+            if isinstance(current, dict):
+                if part not in current:
+                    return None
+                current = current[part]
+            elif isinstance(current, (list, tuple)) and part.isdigit():
+                index = int(part)
+                if index >= len(current):
+                    return None
+                current = current[index]
+            else:
+                return None
+        return current
+
+    def _resolve_mapping(self, state: WorkflowState, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        import re as _re
+
+        whole = _re.fullmatch(r"\{\{\s*([^{}]+?)\s*\}\}", value)
+        if whole:
+            return self._mapping_path(state, whole.group(1))
+
+        def _replace(match: Any) -> str:
+            resolved = self._mapping_path(state, match.group(1))
+            return "" if resolved is None else str(resolved)
+
+        return _re.sub(r"\{\{\s*([^{}]+?)\s*\}\}", _replace, value)
+
+    def _subworkflow_input(self, node: WorkflowNode, state: WorkflowState) -> dict[str, Any]:
+        raw = node.data.get("inputMapping", node.data.get("input_mapping")) or {}
+        if not isinstance(raw, dict):
+            raise ValueError("子流程 inputMapping 必须是对象")
+        mapped: dict[str, Any] = {}
+        for key, expression in raw.items():
+            mapped[str(key)] = self._resolve_mapping(state, expression)
+        return mapped
+
+    def _subworkflow_output(
+        self, node: WorkflowNode, result: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """按 outputMapping 把子流程结果映射回父上下文与节点输出。"""
+        child_context = result.get("context") if isinstance(result.get("context"), dict) else {}
+        child_output = result.get("output")
+        node_output: dict[str, Any] = {
+            "child_execution_id": result.get("execution_id"),
+            "success": result.get("success") is not False,
+            "output": child_output,
+        }
+        context_updates: dict[str, Any] = {"subworkflow_output": child_output}
+        raw = node.data.get("outputMapping", node.data.get("output_mapping")) or {}
+        if isinstance(raw, dict):
+            for parent_key, child_path in raw.items():
+                path = str(child_path)
+                value: Any = None
+                if path.startswith("output."):
+                    value = child_output
+                    for part in [p for p in path.split(".")[1:] if p]:
+                        if isinstance(value, dict):
+                            value = value.get(part)
+                        else:
+                            value = None
+                            break
+                elif path == "output":
+                    value = child_output
+                else:
+                    value = self._mapping_path(
+                        {
+                            "input": {},
+                            "context": child_context,
+                            "node_outputs": result.get("node_outputs") or {},
+                            "memory": {},
+                        },
+                        path,
+                    )
+                context_updates[str(parent_key)] = value
+                node_output[str(parent_key)] = value
+        return node_output, context_updates
+
+    async def _run_subworkflow(self, node: WorkflowNode, state: WorkflowState) -> dict[str, Any]:
+        """调度子流程：深度/环检测 → runner（权限/加载/子执行记录）→ 结果映射。"""
+        raw_id = node.data.get("workflowId", node.data.get("workflow_id"))
+        try:
+            workflow_id = int(raw_id)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"子流程节点 {node.id} 缺少合法的 workflowId") from exc
+        if workflow_id <= 0:
+            raise ValueError(f"子流程节点 {node.id} 的 workflowId 必须为正整数")
+        version = node.data.get("version", "latest")
+        if version is None or version == "":
+            version = "latest"
+        elif isinstance(version, bool):
+            raise ValueError(f"子流程节点 {node.id} 的 version 仅支持 latest 或版本号")
+        elif isinstance(version, int):
+            if version <= 0:
+                raise ValueError(f"子流程节点 {node.id} 的 version 必须为正整数")
+            version = str(version)
+        elif isinstance(version, str):
+            version = version.strip()
+            if version != "latest":
+                if not version.isdigit() or int(version) <= 0:
+                    raise ValueError(
+                        f"子流程节点 {node.id} 的 version 仅支持 latest 或正整数版本号"
+                    )
+                version = str(int(version))
+        else:
+            raise ValueError(f"子流程节点 {node.id} 的 version 仅支持 latest 或正整数版本号")
+
+        hard_depth = max(0, int(getattr(settings, "WORKFLOW_MAX_SUBWORKFLOW_DEPTH", 5)))
+        if self.subworkflow_depth >= hard_depth:
+            raise ValueError(f"子流程嵌套深度超过上限 {hard_depth}（节点 {node.id}）")
+        chain = list(self.workflow_chain)
+        if self.workflow_id is not None and self.workflow_id not in chain:
+            chain.insert(0, self.workflow_id)
+        if workflow_id in chain:
+            raise ValueError(
+                f"子流程出现环：工作流 {workflow_id} 已在调用链 {chain} 中（节点 {node.id}）"
+            )
+        if self.subworkflow_runner is None:
+            raise ValueError("子流程执行器未接线，已拒绝执行")
+
+        child_input = self._subworkflow_input(node, state)
+        remaining_tokens, remaining_cost = self.remaining_budget()
+        try:
+            result = await self.subworkflow_runner(
+                workflow_id,
+                version,
+                child_input,
+                state=state,
+                depth=self.subworkflow_depth + 1,
+                chain=[*chain, workflow_id],
+                remaining_tokens=remaining_tokens,
+                remaining_cost=remaining_cost,
+                deadline=self.deadline,
+                parent_execution_id=self.execution_id,
+                cancel_check=self.cancel_check,
+            )
+        except PermissionError as exc:
+            raise ValueError(f"子流程权限校验失败: {exc}") from exc
+        except (ValueError, NotImplementedError):
+            raise
+        except WorkflowCancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — 子流程失败确定性上抛，不盲目重试副作用
+            raise ValueError(f"子流程执行失败: {exc}") from exc
+
+        if not isinstance(result, dict):
+            raise ValueError("子流程执行器返回了非法结果")
+        # 预算合并计算：子流程真实用量计入父运行（不能各算各的）。
+        self._absorb_child_usage(result.get("tokens_used"), result.get("cost_used"))
+        if self.max_tokens is not None or self.max_cost_usd is not None:
+            self._check_budget(before_call=False)
+        if result.get("success") is False:
+            detail = result.get("error") or "子流程执行失败"
+            raise ValueError(f"{detail}（child_execution_id={result.get('execution_id')}）")
+        node_output, context_updates = self._subworkflow_output(node, result)
+        return {
+            "node_outputs": {node.id: node_output},
+            "context": context_updates,
+        }
+
     def build_graph(self) -> StateGraph:
-        """构建 LangGraph 状态图"""
+        """构建 LangGraph 状态图（兼容路径；新执行器走 execute() 调度器）。"""
         workflow = StateGraph(WorkflowState)
 
         # 添加节点
         for node_id, node in self.nodes.items():
 
             async def node_func(state: WorkflowState, _node=node) -> dict[str, Any]:
-                executor = self.get_executor(_node)
-
-                # 记录开始
-                started_at = datetime.now()
-                self.node_results[_node.id] = NodeResult(
-                    node_id=_node.id,
-                    node_type=_node.type,
-                    status="running",
-                    started_at=started_at,
-                    input=_node_input_summary(_node, state),
-                )
-                await self.emit_event(
-                    "node_start",
-                    {
-                        "node_id": _node.id,
-                        "node_type": _node.type,
-                        "timestamp": started_at.isoformat(),
-                    },
-                )
-
-                try:
-                    # 权限/预算守卫必须发生在工具调用之前；二者都是确定性
-                    # ValueError，execute_with_retry 不重试。
-                    self._check_tool_allowed(_node)
-                    if _node.type.startswith("llm_"):
-                        # M-11：逐节点复查组织配额（入口检查后配额可能已被
-                        # 其它请求消耗）；拒绝时整次运行 fail-closed。
-                        await self._check_org_quota_before_node()
-                    if _node.type.startswith("llm_") or _node.type in _WORKFLOW_TOOL_NODE_TYPES:
-                        self._check_budget()
-
-                    result = await executor.execute_with_retry(state)
-                    completed_at = datetime.now()
-                    duration = int((completed_at - started_at).total_seconds() * 1000)
-
-                    # 更新状态
-                    state_updates = {"current_node": _node.id}
-                    if "messages" in result:
-                        state_updates["messages"] = result["messages"]
-                    if "node_outputs" in result:
-                        state_updates["node_outputs"] = {
-                            **state.get("node_outputs", {}),
-                            **result["node_outputs"],
-                        }
-                    if "context" in result:
-                        state_updates["context"] = {**state.get("context", {}), **result["context"]}
-                    if "memory" in result:
-                        state_updates["memory"] = result["memory"]
-                    if "errors" in result:
-                        state_updates["errors"] = result.get("errors", [])
-
-                    # 记录完成
-                    # #281：output 先规整为可 JSON 化形态再落 NodeResult —— 落库
-                    # （NodeResult.model_dump(mode="json")）、非流式响应与流式事件
-                    # 三处同形态，不再依赖 pydantic 对 Any 字段里 LangChain 消息的
-                    # 隐式序列化。
-                    jsonable_output = _to_jsonable(result)
-                    node_result = self.node_results[_node.id]
-                    node_result.status = "completed"
-                    node_result.output = jsonable_output
-                    node_result.completed_at = completed_at
-                    node_result.duration = duration
-                    if _node.type.startswith("llm_"):
-                        (
-                            node_result.tokens_in,
-                            node_result.tokens_out,
-                            node_result.model,
-                            node_result.cost_usd,
-                        ) = _llm_call_metadata(result)
-                        # 只有 LLM 节点在本引擎里产出 usage；input/tool 节点
-                        # 的 None 是"本来就没有"，不能据此判定预算不可核验。
-                        self._consume_budget(node_result)
-                        # 最后一个 LLM 节点就可能把预算耗尽；不等下一个节点
-                        # 再发现，直接让本次运行失败。
-                        self._check_budget(before_call=False)
-
-                    await self.emit_event(
-                        "node_complete",
-                        {
-                            # 新字段（input/tokens/cost/model）随 NodeResult.model_dump
-                            # 自动进入 SSE，避免两处 schema 漂移；status/error 只在终态
-                            # 回放出现（既有实时事件消费者依赖无 status 的旧形态），
-                            # output/duration/timestamp 保留既有键与形态。
-                            **{
-                                k: v
-                                for k, v in node_result.model_dump(mode="json").items()
-                                if k not in {"output", "status", "error"}
-                            },
-                            "output": jsonable_output,
-                            "duration": duration,
-                            "timestamp": completed_at.isoformat(),
-                        },
-                    )
-
-                    return state_updates
-
-                except Exception as e:
-                    completed_at = datetime.now()
-                    duration = int((completed_at - started_at).total_seconds() * 1000)
-
-                    self.node_results[_node.id].status = "failed"
-                    self.node_results[_node.id].error = str(e)
-                    self.node_results[_node.id].completed_at = completed_at
-                    self.node_results[_node.id].duration = duration
-
-                    await self.emit_event(
-                        "node_error",
-                        {
-                            "node_id": _node.id,
-                            "error": str(e),
-                            "traceback": traceback.format_exc(),
-                            "timestamp": completed_at.isoformat(),
-                        },
-                    )
-
-                    # 权限/预算违规必须 fail-closed：抛出而不是返回 errors
-                    # 让图继续跑下游工具节点（#301 的"节点失败但整体成功"
-                    # 语义只适用于普通节点失败）。
-                    if isinstance(e, (WorkflowToolNotAllowedError, WorkflowBudgetExceededError)):
-                        raise
-
-                    return {"errors": [str(e)]}
+                return await self._execute_node(_node, state)
 
             workflow.add_node(node_id, node_func)
 
@@ -1623,10 +2252,11 @@ class WorkflowEngine:
 
         return workflow
 
-    async def execute(self, input_data: dict[str, Any] = None) -> dict[str, Any]:
-        """执行工作流"""
-        # 初始化状态
-        initial_state: WorkflowState = {
+    # ── 批次七十一：图调度器（并行 / join / 循环 / 子流程 / 暂停恢复）──────
+
+    @staticmethod
+    def _initial_state(input_data: dict[str, Any] | None) -> WorkflowState:
+        return {
             "input": input_data or {},
             "messages": [],
             "current_node": None,
@@ -1638,65 +2268,599 @@ class WorkflowEngine:
             "tool_results": [],
         }
 
-        # 构建图
-        graph = self.build_graph()
+    def _prepare_runtime(self, state: WorkflowState) -> WorkflowState:
+        """初始化/恢复调度状态；返回实际使用的 state。"""
+        analysis = self._analysis
+        assert analysis is not None
+        self._node_status = {node_id: "pending" for node_id in analysis.nodes}
+        self._edge_status = {edge.id: "pending" for edge in self.edges}
+        self._attempts = {}
+        self._loop_state = {}
+        # 环成员表：loop 节点首次进入时不能等待环内回边（body->loop 尚未执行），
+        # 但 continue 重置后必须等待回边再次触发，避免空转。
+        self._cycle_by_node = {}
+        for cycle in analysis.cycles:
+            members = set(cycle)
+            for node_id in cycle:
+                self._cycle_by_node[node_id] = members
+        self._started_at = _utcnow_aware()
+        self._step_count = 0
+        checkpoint = self.resume_checkpoint
+        if checkpoint:
+            state = _restore_state(checkpoint.get("state"))
+            node_status = checkpoint.get("node_status")
+            if isinstance(node_status, dict):
+                for node_id, status in node_status.items():
+                    if node_id in self._node_status and status in {
+                        "pending",
+                        "completed",
+                        "failed",
+                        "skipped",
+                        "paused",
+                    }:
+                        self._node_status[node_id] = status
+            edge_status = checkpoint.get("edge_status")
+            if isinstance(edge_status, dict):
+                for edge_id, status in edge_status.items():
+                    if edge_id in self._edge_status and status in {
+                        "pending",
+                        "fired",
+                        "skipped",
+                    }:
+                        self._edge_status[edge_id] = status
+            attempts = checkpoint.get("attempts")
+            if isinstance(attempts, dict):
+                self._attempts = {
+                    str(key): int(value)
+                    for key, value in attempts.items()
+                    if str(key) in self._node_status and isinstance(value, int)
+                }
+            # 恢复已完成节点的运行视图（node_results 是执行历史的一部分，
+            # 恢复后不需要重新执行，但结果必须继续可见）。
+            restored_results = checkpoint.get("node_results")
+            if isinstance(restored_results, list):
+                for item in restored_results:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        restored = NodeResult.model_validate(item)
+                    except Exception:  # noqa: BLE001 — 历史格式不阻断恢复
+                        continue
+                    self.node_results[restored.node_id] = restored
+            for node_id, value in list(self._node_status.items()):
+                if value == "running":
+                    # 崩溃时正在执行的节点没有可信完成记录：重置为待执行。
+                    self._node_status[node_id] = "pending"
+                elif value == "paused":
+                    self._node_status[node_id] = "pending"
+            try:
+                self._tokens_used = max(0, int(checkpoint.get("tokens_used") or 0))
+                self._cost_used = max(0.0, float(checkpoint.get("cost_used") or 0.0))
+            except (TypeError, ValueError):
+                pass
+            started = _parse_datetime(checkpoint.get("started_at"))
+            if started is not None:
+                self._started_at = started
 
-        # 编译并执行
-        app = graph.compile()
+        # 幂等副作用守卫：DB 中已完成节点（即使 checkpoint 略滞后）直接复用，
+        # 绝不重复执行；state_updates 是节点实际返回的增量，回放结果一致。
+        replays: list[str] = []
+        for node_id, updates in self._completed_node_outputs.items():
+            if node_id not in self._node_status or not isinstance(updates, dict):
+                continue
+            if self._node_status[node_id] not in {"completed", "pending"}:
+                continue
+            if self._node_status[node_id] == "completed":
+                # checkpoint state 已经包含该节点增量；DB 记录再 merge 一次会
+                # 重复 messages/context（LLM 会看到两条相同历史）。completed
+                # 节点只在 checkpoint 落后（状态仍 pending）时才回放。
+                continue
+            normalized = dict(updates)
+            if isinstance(normalized.get("messages"), list):
+                normalized["messages"] = [_restore_message(item) for item in normalized["messages"]]
+            _merge_state_updates(state, normalized)
+            replays.append(node_id)
+            self._node_status[node_id] = "completed"
+        for node_id in replays:
+            self._resolve_outgoing(self.nodes[node_id], "completed", state)
 
-        await self.emit_event(
-            "workflow_start",
+        # 审批恢复：approve 时合成审批节点完成结果并继续；无决策（崩溃恢复）
+        # 则节点保持 pending，调度器会再次暂停并发放新令牌。
+        pending_approval = checkpoint.get("pending_approval") if checkpoint else None
+        if isinstance(pending_approval, dict):
+            approval_id = pending_approval.get("node_id")
+            if (
+                approval_id in self._node_status
+                and self._node_status.get(approval_id) == "pending"
+                and self.approval_decision == "approved"
+            ):
+                self._approve_pending_node(approval_id, state)
+        return state
+
+    def _approve_pending_node(self, node_id: str, state: WorkflowState) -> None:
+        """把审批通过写成审批节点的完成结果（可重复调用但只记录一次）。"""
+        node = self.nodes.get(node_id)
+        if node is None:
+            return
+        now = _utcnow_aware()
+        attempt = self._attempts.get(node_id, 0) + 1
+        self._attempts[node_id] = attempt
+        output = {
+            "decision": "approved",
+            "comment": self.approval_comment or "",
+            "approved_at": now.isoformat(),
+        }
+        self.node_results[node_id] = NodeResult(
+            node_id=node_id,
+            node_type=node.type,
+            status="completed",
+            started_at=now,
+            completed_at=now,
+            duration=0,
+            output={"node_outputs": {node_id: output}},
+            attempt=attempt,
+        )
+        updates = {
+            "node_outputs": {node_id: output},
+            "context": {
+                "approval_decision": "approved",
+                "approval_comment": self.approval_comment or "",
+            },
+        }
+        _merge_state_updates(state, updates)
+        self._node_status[node_id] = "completed"
+        self._resolve_outgoing(node, "completed", state)
+        if self.node_run_callback is not None:
+            # 回调是异步的；在调度器首个循环里 await（保持 _prepare_runtime 同步）。
+            self._pending_approval_run_payload = {
+                "execution_id": self.execution_id,
+                "workflow_id": self.workflow_id,
+                "node_id": node_id,
+                "node_type": node.type,
+                "attempt": attempt,
+                "status": "completed",
+                "output_json": _to_jsonable(updates),
+                "state_updates_json": _to_jsonable(updates),
+                "error_message": None,
+                "started_at": now,
+                "completed_at": now,
+                "duration_ms": 0,
+            }
+
+    def _check_step_limit(self) -> None:
+        self._step_count += 1
+        hard_steps = max(1, int(getattr(settings, "WORKFLOW_MAX_STEPS", 5000)))
+        if self._step_count > hard_steps:
+            raise RuntimeError(f"工作流执行步数超过上限 {hard_steps}（疑似死循环）")
+
+    def _check_deadline(self) -> None:
+        if self.deadline is not None and _utcnow_aware() > self.deadline:
+            raise WorkflowDurationExceededError(
+                f"工作流执行超过总时长上限 {self.timeout_seconds} 秒，已中止"
+            )
+
+    async def _check_cancel(self) -> None:
+        if self.cancel_check is None:
+            return
+        try:
+            await self.cancel_check()
+        except WorkflowCancelledError:
+            self.cancelled = True
+            raise
+        except Exception:  # noqa: BLE001 — 取消检查旁路，DB 抖动不打断执行
+            logger.warning("工作流取消检查失败（按未取消继续）", exc_info=True)
+
+    def _propagate_skips(self) -> None:
+        """条件/失败分支未选中的边向下游传播 skip，避免 join 永等已死分支。"""
+        analysis = self._analysis
+        assert analysis is not None
+        changed = True
+        while changed:
+            changed = False
+            for node_id in analysis.nodes:
+                if self._node_status.get(node_id) != "pending":
+                    continue
+                incoming = analysis.incoming.get(node_id, [])
+                if not incoming:
+                    continue
+                if all(self._edge_status.get(edge.id) == "skipped" for edge in incoming):
+                    self._node_status[node_id] = "skipped"
+                    for edge in analysis.outgoing.get(node_id, []):
+                        self._edge_status[edge.id] = "skipped"
+                    changed = True
+
+    def _is_ready(self, node_id: str) -> bool:
+        analysis = self._analysis
+        assert analysis is not None
+        if self._node_status.get(node_id) != "pending":
+            return False
+        incoming = analysis.incoming.get(node_id, [])
+        if not incoming:
+            return node_id == analysis.entry_id
+        # loop 节点首次进入：环内回边（body->loop）尚未执行，不能当作 join 等待；
+        # 一旦已有执行历史（continue 重置），必须等环内回边再次触发。
+        if self.nodes[node_id].type == "loop" and self._attempts.get(node_id, 0) == 0:
+            members = self._cycle_by_node.get(node_id, set())
+            outside = [edge for edge in incoming if edge.source not in members]
+            if outside:
+                fired = [edge for edge in outside if self._edge_status.get(edge.id) == "fired"]
+                return bool(fired) and all(
+                    self._edge_status.get(edge.id) in {"fired", "skipped"} for edge in outside
+                )
+        fired = [edge for edge in incoming if self._edge_status.get(edge.id) == "fired"]
+        if not fired:
+            return False
+        # join 语义：所有入边都已 resolved（fired 或 skipped），即每个直接前驱
+        # 都已终态；未被选中的条件分支通过 skip 传播变为 skipped，不会死等。
+        return all(self._edge_status.get(edge.id) in {"fired", "skipped"} for edge in incoming)
+
+    def _select_condition_edge(self, node: WorkflowNode, state: WorkflowState) -> WorkflowEdge:
+        analysis = self._analysis
+        assert analysis is not None
+        targets = [
             {
-                "workflow_id": self.config.id if hasattr(self.config, "id") else None,
+                "target": edge.target,
+                "label": edge.label,
+                "sourceHandle": edge.sourceHandle,
+                "id": edge.id,
+            }
+            for edge in analysis.outgoing.get(node.id, [])
+        ]
+        selected_target = resolve_conditional_target(targets, state, node.type)
+        for edge in analysis.outgoing.get(node.id, []):
+            if edge.target == selected_target:
+                return edge
+        raise ValueError(f"条件节点 {node.id} 的路由目标不存在: {selected_target}")
+
+    def _cycle_members(self, loop_node: WorkflowNode, entry_target: str) -> set[str]:
+        """从 continue 目标出发、且能回到 loop 节点的节点集合（环内节点）。"""
+        analysis = self._analysis
+        assert analysis is not None
+
+        def reachable(start: str, edges_by_key, key: str) -> set[str]:
+            seen: set[str] = set()
+            stack = [start]
+            while stack:
+                current = stack.pop()
+                if current in seen:
+                    continue
+                seen.add(current)
+                for edge in edges_by_key.get(current, []):
+                    nxt = edge.target if key == "out" else edge.source
+                    if nxt not in seen:
+                        stack.append(nxt)
+            return seen
+
+        forward = reachable(entry_target, analysis.outgoing, "out")
+        backward = reachable(loop_node.id, analysis.incoming, "in")
+        return (forward & backward) | {loop_node.id}
+
+    def _resolve_outgoing(self, node: WorkflowNode, status: str, state: WorkflowState) -> None:
+        """节点终态后解析出边：条件选一、普通 fan-out、失败走 error 边。"""
+        analysis = self._analysis
+        assert analysis is not None
+        outgoing = analysis.outgoing.get(node.id, [])
+        if not outgoing:
+            return
+
+        if status == "completed":
+            if node.type in CONDITION_SOURCE_TYPES:
+                selected = self._select_condition_edge(node, state)
+                decision = ""
+                if node.type == "loop":
+                    decision = str((state.get("context") or {}).get("loop_result") or "")
+                    # continue：未选中的出口保持 pending（后续轮次可能退出，
+                    # 提前 skip 会永久跳过环外下游）；exit：未选中分支确定死亡，
+                    # 标记 skipped 让环内未执行节点经 skip 传播收口，避免死锁。
+                    for edge in outgoing:
+                        if edge is selected:
+                            self._edge_status[edge.id] = "fired"
+                        else:
+                            self._edge_status[edge.id] = (
+                                "pending" if decision == "continue" else "skipped"
+                            )
+                else:
+                    for edge in outgoing:
+                        self._edge_status[edge.id] = "fired" if edge is selected else "skipped"
+                if node.type == "loop":
+                    if decision == "continue":
+                        # 重新激活环内节点：保留外部入口边，只清环内边/状态。
+                        members = self._cycle_members(node, selected.target)
+                        for member in members:
+                            self._node_status[member] = "pending"
+                            self._completed_node_outputs.pop(member, None)
+                        for edge in self.edges:
+                            if edge.source in members and edge.target in members:
+                                self._edge_status[edge.id] = "pending"
+                        self._edge_status[selected.id] = "fired"
+                return
+            for edge in outgoing:
+                edge_type = analysis.edge_types.get(edge.id, "normal")
+                self._edge_status[edge.id] = "skipped" if edge_type == "error" else "fired"
+            return
+
+        # failed：有 error 边时只走错误分支；否则兼容旧语义（继续普通下游，
+        # 让整次运行在最终汇总里如实失败）。
+        error_edges = [edge for edge in outgoing if analysis.edge_types.get(edge.id) == "error"]
+        use_error_edges = bool(error_edges) and self.failure_strategy == "continue"
+        for edge in outgoing:
+            edge_type = analysis.edge_types.get(edge.id, "normal")
+            if use_error_edges:
+                self._edge_status[edge.id] = "fired" if edge_type == "error" else "skipped"
+            else:
+                self._edge_status[edge.id] = "skipped" if edge_type == "error" else "fired"
+
+    def _build_checkpoint(
+        self,
+        *,
+        status: str,
+        state: WorkflowState,
+        pending_approval: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return _to_jsonable(
+            {
+                "version": 1,
+                "status": status,
+                "workflow_id": self.workflow_id,
+                "execution_id": self.execution_id,
+                "started_at": self._started_at.isoformat() if self._started_at else None,
+                "timeout_seconds": self.timeout_seconds,
+                "workflow_chain": self.workflow_chain,
+                "state": state,
+                "node_results": [
+                    result.model_dump(mode="json") for result in self.node_results.values()
+                ],
+                "node_status": dict(self._node_status),
+                "edge_status": dict(self._edge_status),
+                "attempts": dict(self._attempts),
+                "pending_approval": pending_approval,
+                "tokens_used": self._tokens_used,
+                "cost_used": self._cost_used,
+                "saved_at": _utcnow_aware().isoformat(),
+                "paused_at": _utcnow_aware().isoformat() if status == "paused" else None,
+            }
+        )
+
+    async def _emit_checkpoint(self, state: WorkflowState, status: str) -> None:
+        if self.checkpoint_callback is None:
+            return
+        checkpoint = self._build_checkpoint(status=status, state=state)
+        try:
+            await self.checkpoint_callback(checkpoint)
+        except Exception:  # noqa: BLE001 — checkpoint 旁路，不得改变执行结果
+            logger.warning("工作流 checkpoint 持久化失败（不影响执行）", exc_info=True)
+
+    async def _run_scheduler(self, state: WorkflowState) -> WorkflowState:
+        analysis = self._analysis
+        assert analysis is not None
+        state = self._prepare_runtime(state)
+        self._last_state = state
+        if self._pending_approval_run_payload is not None and self.node_run_callback is not None:
+            payload, self._pending_approval_run_payload = (
+                self._pending_approval_run_payload,
+                None,
+            )
+            try:
+                await self.node_run_callback(payload)
+            except Exception:  # noqa: BLE001 — 观测旁路
+                logger.warning("审批节点运行记录失败（不影响执行）", exc_info=True)
+        order = list(self.nodes)
+        while True:
+            await self._check_cancel()
+            self._check_deadline()
+            self._check_step_limit()
+            self._propagate_skips()
+            self._last_state = state
+
+            ready = [node_id for node_id in order if self._is_ready(node_id)]
+            if not ready:
+                pending = [
+                    node_id for node_id, status in self._node_status.items() if status == "pending"
+                ]
+                if pending:
+                    raise RuntimeError(
+                        "工作流调度死锁：存在无法就绪的节点 " + ", ".join(sorted(pending)[:10])
+                    )
+                return state
+
+            approval_ready = [
+                node_id for node_id in ready if self.nodes[node_id].type == "approval"
+            ]
+            if approval_ready:
+                node_id = approval_ready[0]
+                node = self.nodes[node_id]
+                reason = (
+                    node.data.get("reason")
+                    or node.data.get("title")
+                    or node.data.get("description")
+                    or "需要人工审批"
+                )
+                expires_at = self._approval_expires_at(node)
+                raise _WorkflowPauseSignal(node, str(reason), expires_at)
+
+            semaphore = asyncio.Semaphore(self.max_concurrency)
+
+            async def run_node(node_id: str, _semaphore=semaphore):
+                async with _semaphore:
+                    node = self.nodes[node_id]
+                    attempt = self._attempts.get(node_id, 0) + 1
+                    self._attempts[node_id] = attempt
+                    self._node_status[node_id] = "running"
+                    snapshot = copy.deepcopy(state)
+                    updates = await self._execute_node(node, snapshot, attempt=attempt)
+                    return node_id, updates
+
+            tasks = [asyncio.create_task(run_node(node_id)) for node_id in ready]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            failures: list[str] = []
+            for node_id, result in zip(ready, results, strict=True):
+                if isinstance(result, BaseException):
+                    self._node_status[node_id] = "failed"
+                    raise result
+                _node_id, updates = result
+                _merge_state_updates(state, updates)
+                if updates.get("errors"):
+                    self._node_status[node_id] = "failed"
+                    failures.append(f"节点 {node_id} 执行失败: {updates['errors'][-1]}")
+                    self._resolve_outgoing(self.nodes[node_id], "failed", state)
+                else:
+                    self._node_status[node_id] = "completed"
+                    self._resolve_outgoing(self.nodes[node_id], "completed", state)
+                await self._emit_checkpoint(state, "running")
+            if failures and self.failure_strategy == "fail_fast":
+                raise _FailFastAbort("；".join(failures))
+
+    def _approval_expires_at(self, node: WorkflowNode) -> str | None:
+        raw = node.data.get(
+            "timeoutSeconds",
+            node.data.get(
+                "timeout_seconds",
+                getattr(settings, "WORKFLOW_DEFAULT_APPROVAL_TIMEOUT_SECONDS", 86400),
+            ),
+        )
+        try:
+            seconds = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            seconds = int(getattr(settings, "WORKFLOW_DEFAULT_APPROVAL_TIMEOUT_SECONDS", 86400))
+        hard = max(1, int(getattr(settings, "WORKFLOW_HARD_APPROVAL_TIMEOUT_SECONDS", 604800)))
+        seconds = max(1, min(seconds, hard))
+        return (_utcnow_aware() + timedelta(seconds=seconds)).isoformat()
+
+    def _finalize_payload(self, state: WorkflowState, status: str) -> dict[str, Any]:
+        final_output = (state.get("context") or {}).get("final_output", "")
+        failed_nodes = [r for r in self.node_results.values() if r.status == "failed"]
+        success = status == "completed" and not failed_nodes
+        error_summary = None
+        if failed_nodes:
+            error_summary = "；".join(f"节点 {r.node_id} 执行失败: {r.error}" for r in failed_nodes)
+        payload: dict[str, Any] = {
+            "success": success,
+            "status": "completed" if success else "failed",
+            "output": final_output,
+            "node_outputs": state.get("node_outputs", {}),
+            "context": state.get("context", {}),
+            "memory": state.get("memory", {}),
+        }
+        if not success:
+            payload["error"] = error_summary or "工作流执行失败"
+        return _to_jsonable(payload)
+
+    async def execute(self, input_data: dict[str, Any] = None) -> dict[str, Any]:
+        """执行工作流（批次七十一：并行/join/子流程/HITL 暂停恢复调度器）。"""
+        initial_state = self._initial_state(input_data)
+        resuming = bool(self.resume_checkpoint)
+        await self.emit_event(
+            "workflow_resume" if resuming else "workflow_start",
+            {
+                "workflow_id": getattr(self.config, "id", None)
+                if hasattr(self.config, "id")
+                else self.workflow_id,
+                "execution_id": self.execution_id,
                 "timestamp": datetime.now().isoformat(),
                 "input": input_data,
             },
         )
 
         try:
-            result = await app.ainvoke(initial_state)
+            self._analysis = validate_workflow_graph(self.config)
+            state = await self._run_scheduler(initial_state)
 
-            final_output = result.get("context", {}).get("final_output", "")
-
-            # issue #301（批 A #5）：节点级失败必须上浮到本次执行的总体结果。
-            # 此前 execute() 无条件 success=True——node_func 虽然把失败节点记进
-            # node_results 并发 node_error 事件，但总体结果、端点写入的执行记录
-            # （status=completed、error_message=null）与执行历史全说"成功"。
-            failed_nodes = [r for r in self.node_results.values() if r.status == "failed"]
-            success = not failed_nodes
-            error_summary = None
-            if failed_nodes:
-                error_summary = "；".join(
-                    f"节点 {r.node_id} 执行失败: {r.error}" for r in failed_nodes
-                )
-
+            payload = self._finalize_payload(state, "completed")
             await self.emit_event(
                 "workflow_complete",
                 {
-                    "output": final_output,
+                    "output": payload.get("output"),
                     "node_count": len(self.node_results),
                     "success_count": sum(
                         1 for r in self.node_results.values() if r.status == "completed"
                     ),
-                    "success": success,
-                    "failed_count": len(failed_nodes),
+                    "success": payload.get("success"),
+                    "failed_count": sum(
+                        1 for r in self.node_results.values() if r.status == "failed"
+                    ),
+                    "status": payload.get("status"),
                     "timestamp": datetime.now().isoformat(),
                 },
             )
+            return payload
 
-            # #281：返回值会被端点原样 JSON 化（workflow_result 事件载荷 +
-            # workflow_executions.output_data JSON 列 + 非流式响应），与事件出口
-            # 同口径规整，堵住同族缺口。
-            payload: dict[str, Any] = {
-                "success": success,
-                "output": final_output,
-                "node_outputs": result.get("node_outputs", {}),
-                "context": result.get("context", {}),
-                "memory": result.get("memory", {}),
+        except _WorkflowPauseSignal as pause:
+            self.paused = True
+            self.resume_token = secrets.token_urlsafe(24)
+            pause_info = {
+                "node_id": pause.node.id,
+                "node_type": pause.node.type,
+                "reason": pause.reason,
+                "expires_at": pause.expires_at,
+                "resume_token": self.resume_token,
+                "execution_id": self.execution_id,
+                "workflow_id": self.workflow_id,
             }
-            if not success:
-                payload["error"] = error_summary
-            return _to_jsonable(payload)
+            self.pause_info = pause_info
+            state = await self._snapshot_for_pause(initial_state)
+            checkpoint = self._build_checkpoint(
+                status="paused", state=state, pending_approval=pause_info
+            )
+            self.last_checkpoint = checkpoint
+            if self.checkpoint_callback is not None:
+                try:
+                    await self.checkpoint_callback(checkpoint)
+                except Exception:  # noqa: BLE001
+                    logger.warning("暂停 checkpoint 持久化失败", exc_info=True)
+            await self.emit_event(
+                "workflow_paused",
+                {**pause_info, "timestamp": datetime.now().isoformat()},
+            )
+            payload = self._finalize_payload(state, "paused")
+            payload["success"] = True
+            payload.pop("error", None)
+            payload["status"] = "paused"
+            payload["paused"] = True
+            payload["pause"] = pause_info
+            payload["resume_token"] = self.resume_token
+            return payload
+
+        except _FailFastAbort as abort:
+            state = getattr(self, "_last_state", initial_state)
+            payload = self._finalize_payload(state, "failed")
+            payload["error"] = str(abort)
+            await self.emit_event(
+                "workflow_complete",
+                {
+                    "output": payload.get("output"),
+                    "success": False,
+                    "status": "failed",
+                    "error": str(abort),
+                    "timestamp": datetime.now().isoformat(),
+                },
+            )
+            return payload
+
+        except WorkflowCancelledError as cancel:
+            self.cancelled = True
+            await self.emit_event(
+                "workflow_cancelled",
+                {"error": str(cancel) or "工作流已取消", "timestamp": datetime.now().isoformat()},
+            )
+            return {
+                "success": False,
+                "status": "cancelled",
+                "cancelled": True,
+                "error": str(cancel) or "工作流已取消",
+                "node_outputs": {},
+                "context": {},
+            }
+
+        except (WorkflowGraphValidationError, WorkflowDurationExceededError) as e:
+            await self.emit_event(
+                "workflow_error",
+                {
+                    "error": str(e),
+                    "traceback": traceback.format_exc(),
+                    "timestamp": datetime.now().isoformat(),
+                },
+            )
+            return {"success": False, "status": "failed", "error": str(e), "node_outputs": {}}
 
         except Exception as e:
             await self.emit_event(
@@ -1707,8 +2871,11 @@ class WorkflowEngine:
                     "timestamp": datetime.now().isoformat(),
                 },
             )
+            return {"success": False, "status": "failed", "error": str(e), "node_outputs": {}}
 
-            return {"success": False, "error": str(e), "node_outputs": {}}
+    async def _snapshot_for_pause(self, initial_state: WorkflowState) -> WorkflowState:
+        """暂停时返回当前共享状态（调度器在每个超步前记录 _last_state）。"""
+        return self._last_state if self._last_state is not None else initial_state
 
     def get_node_results(self) -> list[NodeResult]:
         """获取所有节点执行结果"""

@@ -40,8 +40,11 @@ def _alembic_config() -> Config:
 
 def test_migration_079_is_single_head_after_078():
     script = ScriptDirectory.from_config(_alembic_config())
-    # 批次六十八新增 080 后仍必须单 head；079 保持在链上且只指向 078。
-    assert script.get_heads() == ["080_batch68_identity"]
+    # 后续迁移可持续演进：只钉单 head + 079 在祖先链上，不锁死当前 head 编号。
+    heads = script.get_heads()
+    assert len(heads) == 1
+    chain = [rev.revision for rev in script.iterate_revisions(heads[0], "base")]
+    assert "079_citation_integrity" in chain
     revision = script.get_revision("079_citation_integrity")
     assert revision.down_revision == PREVIOUS_REV
     assert len("079_citation_integrity") <= 32

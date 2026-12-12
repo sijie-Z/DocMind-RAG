@@ -621,6 +621,8 @@ Agent 工作台（`/agent`）是「可干预 Agent」的主界面：左侧计划
 
 API 前缀 `/api/v1/workflows`：工作流 CRUD、执行、调试、节点定义。工作流按组织隔离，归属校验在服务端强制执行。
 
+**图执行语义（批次七十一）**：保存/发布只做结构性检查（允许编辑器中间态）；执行前严格校验「恰好一个入口、至少一个终点、无不可达节点、环只能经过 `loop` 节点」，也可先调用 `POST /api/v1/workflows/{id}/validate` 预检。普通节点多条出边 = 并行 fan-out（服务端并发上限内执行），多入边节点等待所有仍活跃的分支（join）；条件/路由/循环节点用 `condition` 边（至多一条 `default`）选一条分支；`error` 边在源节点失败且策略为 `continue` 时激活。`loop` 节点按 `maxIterations` 有界循环；`subworkflow` 节点按 `workflowId` + `latest`/版本号调用子工作流（输入/输出映射、深度与环检测、子执行关联父执行、权限校验、预算合并）。`approval` 节点暂停执行并持久化检查点：`GET /api/v1/workflows/executions/paused` 列出待审批，`POST /api/v1/workflows/executions/{id}/resume`（approve/reject + 一次性 `resume_token`）、`/reject`、`/cancel` 收口；进程重启后从检查点恢复，已完成节点按 `workflow_node_runs` 的 `(execution,node,attempt)` 唯一记录复用，不重复副作用。
+
 **代码执行节点**（安全边界）：
 
 - 默认关闭：`ENABLE_WORKFLOW_CODE_NODES=false`。执行时若未开启，会得到明确错误：`代码执行节点未启用，请设置 ENABLE_WORKFLOW_CODE_NODES=true`（`backend/app/services/workflow_engine.py`）。

@@ -102,6 +102,8 @@ class WorkflowExecution(Base):
     __tablename__ = "workflow_executions"
     __table_args__ = (
         Index("ix_workflow_executions_workflow_created", "workflow_id", "created_at", "id"),
+        Index("ix_workflow_executions_status_created", "status", "created_at", "id"),
+        Index("ix_workflow_executions_resume_token", "resume_token"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
@@ -120,7 +122,11 @@ class WorkflowExecution(Base):
         Integer, comment="执行发起人（软引用 users.id）"
     )
     status: Mapped[str] = mapped_column(
-        String(20), default="pending", comment="执行状态: pending, running, completed, failed"
+        String(20),
+        default="pending",
+        comment=(
+            "执行状态: pending, running, paused, completed, failed, cancelled, rejected, timed_out"
+        ),
     )
     input_data: Mapped[Any | None] = mapped_column(JSON, comment="输入数据")
     output_data: Mapped[Any | None] = mapped_column(JSON, comment="输出结果")
@@ -129,8 +135,64 @@ class WorkflowExecution(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime, comment="开始时间")
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, comment="完成时间")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    # 批次七十一：HITL / 检查点 / 崩溃恢复。checkpoint_json 保存调度快照
+    # （当前状态、节点结果、边状态、待审批节点），resume_token 是一次性
+    # 恢复令牌；checkpoint_version 预留快照格式演进。全部可空：历史行零回填。
+    checkpoint_json: Mapped[Any | None] = mapped_column(JSON, comment="调度检查点快照")
+    resume_token: Mapped[str | None] = mapped_column(
+        String(128), comment="暂停恢复令牌（一次性；恢复后清空）"
+    )
+    checkpoint_version: Mapped[int | None] = mapped_column(
+        Integer, default=0, comment="检查点格式版本"
+    )
+    parent_execution_id: Mapped[int | None] = mapped_column(
+        Integer, comment="父执行 id（子流程执行关联；软引用）"
+    )
 
     workflow: Mapped[Optional["Workflow"]] = relationship("Workflow", back_populates="executions")
+
+
+class WorkflowNodeRun(Base):
+    """单次节点运行记录（批次七十一）。
+
+    ``(execution_id, node_id, attempt)`` 唯一：恢复/重试时重复插入被数据库
+    拒绝，配合「已完成节点结果复用」构成副作用幂等防线（side-effect guard）。
+    ``state_updates_json`` 保存节点返回的增量，恢复时可精确回放，不重跑节点。
+    """
+
+    __tablename__ = "workflow_node_runs"
+    __table_args__ = (
+        UniqueConstraint(
+            "execution_id",
+            "node_id",
+            "attempt",
+            name="uq_workflow_node_runs_execution_node_attempt",
+        ),
+        Index("ix_workflow_node_runs_execution_status", "execution_id", "status"),
+        Index("ix_workflow_node_runs_execution_node", "execution_id", "node_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    execution_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("workflow_executions.id"), comment="所属执行"
+    )
+    workflow_id: Mapped[int | None] = mapped_column(Integer, comment="工作流 id（冗余键，软引用）")
+    node_id: Mapped[str] = mapped_column(String(100), comment="节点 id")
+    node_type: Mapped[str] = mapped_column(String(50), comment="节点类型")
+    attempt: Mapped[int] = mapped_column(Integer, default=1, comment="尝试序号（从 1 开始）")
+    status: Mapped[str] = mapped_column(
+        String(20), default="running", comment="running, completed, failed"
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), comment="副作用幂等键（预留）")
+    output_json: Mapped[Any | None] = mapped_column(JSON, comment="节点输出快照")
+    state_updates_json: Mapped[Any | None] = mapped_column(
+        JSON, comment="节点返回的 state 增量（恢复回放用）"
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, comment="错误信息")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, comment="开始时间")
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, comment="完成时间")
+    duration_ms: Mapped[int | None] = mapped_column(Integer, comment="耗时（毫秒）")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 class NodeDefinition(Base):

@@ -15,7 +15,11 @@ class WorkflowNode(BaseModel):
     id: str = Field(..., description="节点唯一ID")
     type: str = Field(
         ...,
-        description="节点类型: llm_openai, llm_deepseek, llm_qwen, input, output, condition, tool_tts, tool_search",
+        description=(
+            "节点类型: llm_openai, llm_deepseek, llm_qwen, input, output, condition, "
+            "router, loop, approval, subworkflow, tool_tts, tool_search, memory, code, "
+            "api_call, transform"
+        ),
     )
     position: dict[str, float] = Field(
         default_factory=lambda: {"x": 0, "y": 0}, description="节点位置"
@@ -23,6 +27,15 @@ class WorkflowNode(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict, description="节点配置数据")
 
     model_config = ConfigDict(extra="allow")
+
+
+# 边类型（批次七十一）：
+# - normal：普通顺序边；普通节点多于一条 normal 出边 = 并行 fan-out；
+# - condition：条件/路由/循环节点的分支边（多出边 + 至多一条 default）；
+# - parallel：显式并行边（语义同 normal，但声明意图更清楚）；
+# - error：源节点失败且策略为 continue 时激活的错误分支。
+# 未显式声明时按源节点类型推导：condition/router/loop 源 => condition，其余 => normal。
+WORKFLOW_EDGE_TYPES = frozenset({"normal", "condition", "parallel", "error"})
 
 
 class WorkflowEdge(BaseModel):
@@ -34,12 +47,30 @@ class WorkflowEdge(BaseModel):
     sourceHandle: str | None = Field(None, description="源节点输出端口")
     targetHandle: str | None = Field(None, description="目标节点输入端口")
     label: str | None = Field(None, description="边标签（条件分支时使用）")
+    edgeType: str | None = Field(
+        None,
+        description="显式边类型: normal / condition / parallel / error；缺省按源节点推导",
+    )
+
+    @field_validator("edgeType")
+    @classmethod
+    def _validate_edge_type(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if normalized not in WORKFLOW_EDGE_TYPES:
+            raise ValueError(
+                f"不支持的边类型 {value!r}，允许: {', '.join(sorted(WORKFLOW_EDGE_TYPES))}"
+            )
+        return normalized
 
 
 class WorkflowConfig(BaseModel):
     """完整工作流配置
 
     工具白名单与运行预算均为可选：缺省时引擎沿用旧行为，存量 flow_data 无需迁移。
+    批次七十一新增的 failure_strategy / max_concurrency / timeout_seconds 同样可选：
+    缺省继续（continue）并采用服务端上限，存量工作流行为不变。
     """
 
     nodes: list[WorkflowNode] = Field(default_factory=list, description="节点列表")
@@ -50,6 +81,15 @@ class WorkflowConfig(BaseModel):
     )
     max_cost_usd: float | None = Field(None, ge=0, description="单次运行最大美元成本；None 不限")
     max_tokens: int | None = Field(None, ge=0, description="单次运行最大 token 数；None 不限")
+    # 并行分支失败策略：continue（记录失败并继续其它分支，默认，兼容旧行为）/
+    # fail_fast（任一分支失败立即中止整次运行）。
+    failure_strategy: str = Field("continue", description="失败策略: continue / fail_fast")
+    max_concurrency: int | None = Field(
+        None, ge=1, description="并行分支并发上限；None 用服务端上限，只能收紧"
+    )
+    timeout_seconds: int | None = Field(
+        None, ge=1, description="单次运行总时长上限（秒）；None 用服务端默认，只能收紧"
+    )
 
     @field_validator("allowed_tools")
     @classmethod
@@ -59,6 +99,14 @@ class WorkflowConfig(BaseModel):
         # 去重且不接受空白项：避免 "" 造成语义歧义或凭据被塞进 allowlist
         cleaned = [tool.strip() for tool in value if isinstance(tool, str) and tool.strip()]
         return list(dict.fromkeys(cleaned))
+
+    @field_validator("failure_strategy")
+    @classmethod
+    def _validate_failure_strategy(cls, value: str) -> str:
+        normalized = (value or "continue").strip().lower()
+        if normalized not in {"continue", "fail_fast"}:
+            raise ValueError("failure_strategy 仅支持 continue / fail_fast")
+        return normalized
 
 
 # --- API 请求/响应 ---
@@ -133,6 +181,35 @@ class NodeResult(BaseModel):
     tokens_out: int | None = None
     cost_usd: float | None = None
     model: str | None = None
+    # 批次七十一：同一节点在循环/恢复场景下的执行次数（从 1 开始）。
+    attempt: int = Field(1, ge=1, description="节点尝试序号（循环/恢复时递增）")
+
+
+class ExecutionResumeRequest(BaseModel):
+    """恢复暂停的执行（审批通过 / 拒绝）。
+
+    ``resume_token`` 是暂停时生成的一次性令牌：与执行记录上的令牌比对，
+    防止过期页面/并发请求误恢复；缺失或不匹配一律拒绝。
+    """
+
+    decision: str = Field("approve", description="approve（继续）/ reject（拒绝）")
+    comment: str | None = Field(None, max_length=2000, description="审批意见")
+    resume_token: str = Field(..., min_length=1, max_length=128, description="暂停令牌")
+
+    @field_validator("decision")
+    @classmethod
+    def _validate_decision(cls, value: str) -> str:
+        normalized = (value or "approve").strip().lower()
+        if normalized not in {"approve", "reject"}:
+            raise ValueError("decision 仅支持 approve / reject")
+        return normalized
+
+
+class ExecutionRejectRequest(BaseModel):
+    """拒绝暂停的审批执行（等价于 resume decision=reject 的便捷入口）。"""
+
+    reason: str | None = Field(None, max_length=2000, description="拒绝原因")
+    resume_token: str = Field(..., min_length=1, max_length=128, description="暂停令牌")
 
 
 class ExecutionResponse(BaseModel):

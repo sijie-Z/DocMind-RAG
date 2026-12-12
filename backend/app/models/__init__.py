@@ -90,7 +90,13 @@ from app.models.webhook import (
     WebhookRule,
     WebhookSessionMode,
 )
-from app.models.workflow import NodeDefinition, Workflow, WorkflowExecution, WorkflowVersion
+from app.models.workflow import (
+    NodeDefinition,
+    Workflow,
+    WorkflowExecution,
+    WorkflowNodeRun,
+    WorkflowVersion,
+)
 from app.models.workspace import (
     WORKSPACE_FILE_STATUSES,
     WorkspaceFile,
@@ -189,6 +195,7 @@ __all__ = [
     "UserSettings",
     "Workflow",
     "WorkflowExecution",
+    "WorkflowNodeRun",
     "WorkflowVersion",
     "NodeDefinition",
     "ScheduledTask",
