@@ -210,6 +210,8 @@ class AISettings(BaseSettings):
     # 恢复租约：一次恢复运行持有 lease token；租约内重复 resume 返回 409，
     # 超过该窗口视为 worker 已崩溃，允许新的恢复接管。
     WORKFLOW_RESUME_LEASE_SECONDS: int = Field(default=120, ge=1)
+    # 长节点执行期间的心跳间隔：刷新 checkpoint.saved_at，避免租约过期被误接管。
+    WORKFLOW_RESUME_HEARTBEAT_SECONDS: int = Field(default=30, ge=1)
 
     # Local LLM (Ollama / LocalAI)
     ENABLE_LOCAL_LLM: bool = False

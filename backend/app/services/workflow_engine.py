@@ -1538,6 +1538,7 @@ class WorkflowEngine:
         self.workflow_chain = list(workflow_chain or [])
         self.checkpoint_callback = checkpoint_callback
         self.node_run_callback = node_run_callback
+        self.heartbeat_callback: Callable[[], Any] | None = None
         self.cancel_check = cancel_check
         strategy = failure_strategy or getattr(workflow_config, "failure_strategy", "continue")
         self.failure_strategy = "fail_fast" if str(strategy).lower() == "fail_fast" else "continue"
@@ -1606,6 +1607,10 @@ class WorkflowEngine:
 
     def set_node_run_callback(self, callback: Callable[[dict[str, Any]], Any] | None) -> None:
         self.node_run_callback = callback
+
+    def set_heartbeat_callback(self, callback: Callable[[], Any] | None) -> None:
+        """长节点执行期间的恢复租约心跳（刷新 checkpoint.saved_at）。"""
+        self.heartbeat_callback = callback
 
     def set_subworkflow_runner(self, runner: Callable[..., Any] | None) -> None:
         self.subworkflow_runner = runner
@@ -1826,6 +1831,35 @@ class WorkflowEngine:
         except Exception:  # noqa: BLE001 — 观测旁路，绝不改变工作流结果
             logger.warning("工作流节点运行持久化失败（不影响执行）", exc_info=True)
 
+    async def _heartbeat_loop(self) -> None:
+        interval = max(1, int(getattr(settings, "WORKFLOW_RESUME_HEARTBEAT_SECONDS", 30)))
+        while True:
+            await asyncio.sleep(interval)
+            if self.heartbeat_callback is None:
+                return
+            try:
+                await self.heartbeat_callback()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — 心跳旁路，不影响节点执行
+                logger.warning("工作流恢复租约心跳失败（不影响执行）", exc_info=True)
+
+    async def _execute_with_heartbeat(
+        self, node: WorkflowNode, state: WorkflowState, executor: NodeExecutor | None
+    ) -> dict[str, Any]:
+        heartbeat_task: asyncio.Task | None = None
+        if self.heartbeat_callback is not None:
+            heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+        try:
+            if node.type == "subworkflow":
+                return await self._run_subworkflow(node, state)
+            assert executor is not None
+            return await executor.execute_with_retry(state)
+        finally:
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                await asyncio.gather(heartbeat_task, return_exceptions=True)
+
     async def _execute_node(
         self, node: WorkflowNode, state: WorkflowState, *, attempt: int = 1
     ) -> dict[str, Any]:
@@ -1867,10 +1901,7 @@ class WorkflowEngine:
             if node.type.startswith("llm_") or node.type in _WORKFLOW_TOOL_NODE_TYPES:
                 self._check_budget()
 
-            if node.type == "subworkflow":
-                result = await self._run_subworkflow(node, state)
-            else:
-                result = await executor.execute_with_retry(state)
+            result = await self._execute_with_heartbeat(node, state, executor)
             completed_at = datetime.now()
             duration = int((completed_at - started_at).total_seconds() * 1000)
 
@@ -2093,10 +2124,22 @@ class WorkflowEngine:
         version = node.data.get("version", "latest")
         if version is None or version == "":
             version = "latest"
-        if isinstance(version, str):
+        elif isinstance(version, bool):
+            raise ValueError(f"子流程节点 {node.id} 的 version 仅支持 latest 或版本号")
+        elif isinstance(version, int):
+            if version <= 0:
+                raise ValueError(f"子流程节点 {node.id} 的 version 必须为正整数")
+            version = str(version)
+        elif isinstance(version, str):
             version = version.strip()
-            if version != "latest" and not version.isdigit():
-                raise ValueError(f"子流程节点 {node.id} 的 version 仅支持 latest 或版本号")
+            if version != "latest":
+                if not version.isdigit() or int(version) <= 0:
+                    raise ValueError(
+                        f"子流程节点 {node.id} 的 version 仅支持 latest 或正整数版本号"
+                    )
+                version = str(int(version))
+        else:
+            raise ValueError(f"子流程节点 {node.id} 的 version 仅支持 latest 或正整数版本号")
 
         hard_depth = max(0, int(getattr(settings, "WORKFLOW_MAX_SUBWORKFLOW_DEPTH", 5)))
         if self.subworkflow_depth >= hard_depth:

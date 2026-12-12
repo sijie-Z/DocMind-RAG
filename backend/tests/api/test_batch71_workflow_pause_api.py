@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from unittest.mock import MagicMock
 
@@ -256,6 +257,115 @@ async def test_resume_rejects_wrong_token(audit_calls):
 
 
 @pytest.mark.asyncio
+async def test_initial_run_holds_lease_and_heartbeats_during_long_node(monkeypatch, audit_calls):
+    """首跑即持 lease；长节点心跳持续刷新 saved_at，窗口内 resume 必须 409。"""
+    from app.core.config import settings
+    from app.main import app
+    from app.models.workflow import WorkflowExecution
+    from app.services.workflow_engine import NodeExecutor, WorkflowEngine
+
+    monkeypatch.setattr(settings, "WORKFLOW_RESUME_HEARTBEAT_SECONDS", 1)
+    monkeypatch.setattr(settings, "WORKFLOW_RESUME_LEASE_SECONDS", 2)
+    original_get_executor = WorkflowEngine.get_executor
+
+    class _SlowNode(NodeExecutor):
+        async def execute(self, state):
+            await asyncio.sleep(3.5)
+            return {
+                "node_outputs": {self.node.id: {"ok": True}},
+                "context": {"slow_done": True},
+            }
+
+    def fake_get_executor(self, node_obj):
+        if node_obj.id == "slow":
+            return _SlowNode(node_obj, {})
+        return original_get_executor(self, node_obj)
+
+    monkeypatch.setattr(WorkflowEngine, "get_executor", fake_get_executor)
+
+    flow = {
+        "nodes": [
+            {
+                "id": "in1",
+                "type": "input",
+                "data": {"prompt": "{{input}}"},
+                "position": {"x": 0, "y": 0},
+            },
+            {"id": "slow", "type": "transform", "data": {}, "position": {"x": 1, "y": 0}},
+            {"id": "out1", "type": "output", "data": {}, "position": {"x": 2, "y": 0}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "in1", "target": "slow"},
+            {"id": "e2", "source": "slow", "target": "out1"},
+        ],
+    }
+    db_engine, factory, workflow_id, _ = await _seed(flow)
+    from app.core.database import get_db
+    from app.core.security import get_current_user
+
+    async def _override_db():
+        async with factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_current_user] = _make_user
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            execute_task = asyncio.create_task(
+                client.post(
+                    f"/api/v1/workflows/{workflow_id}/execute",
+                    params={"stream": "false"},
+                    json={"text": "slow"},
+                )
+            )
+            await asyncio.sleep(2.6)
+
+            async with factory() as session:
+                row = (
+                    (
+                        await session.execute(
+                            select(WorkflowExecution)
+                            .where(WorkflowExecution.workflow_id == workflow_id)
+                            .order_by(WorkflowExecution.id.desc())
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+            assert row is not None and row.status == "running"
+            assert (row.resume_token or "").startswith("lease:"), "首跑未持有 lease"
+
+            blocked = await client.post(
+                f"/api/v1/workflows/executions/{row.id}/resume",
+                json={"decision": "approve", "resume_token": "lease-probe"},
+            )
+            assert blocked.status_code == 409, blocked.text
+
+            executed = await execute_task
+            assert executed.status_code == 200, executed.text
+            assert executed.json()["data"]["status"] == "completed"
+
+        async with factory() as session:
+            row = (
+                (
+                    await session.execute(
+                        select(WorkflowExecution)
+                        .where(WorkflowExecution.workflow_id == workflow_id)
+                        .order_by(WorkflowExecution.id.desc())
+                    )
+                )
+                .scalars()
+                .first()
+            )
+        assert row.status == "completed"
+        assert row.resume_token is None
+    finally:
+        app.dependency_overrides.clear()
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_resume_lease_blocks_duplicate_engine_until_stale(audit_calls):
     """同一执行被恢复引擎持有 lease 时重复 resume 409；租约过期后允许接管。"""
     db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
@@ -283,6 +393,22 @@ async def test_resume_lease_blocks_duplicate_engine_until_stale(audit_calls):
         assert blocked.status_code == 409, blocked.text
         execution = await _execution_row(factory, paused["execution_id"])
         assert execution.status == "running"
+
+        # 未租约但 saved_at 新鲜的 running 行同样不得被并发 resume 接管。
+        async with factory() as session:
+            row = await session.get(WorkflowExecution, paused["execution_id"])
+            checkpoint = dict(row.checkpoint_json)
+            checkpoint["saved_at"] = datetime.now(UTC).isoformat()
+            row.resume_token = None
+            row.checkpoint_json = checkpoint
+            await session.commit()
+        unleased = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/executions/{paused['execution_id']}/resume",
+            json={"decision": "approve", "resume_token": paused["resume_token"]},
+        )
+        assert unleased.status_code == 409, unleased.text
 
         # 租约过期（模拟 worker 崩溃）→ 新恢复请求接管并完成。
         async with factory() as session:

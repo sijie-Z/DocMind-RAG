@@ -71,7 +71,7 @@ def _linear(prefix: str) -> dict:
     }
 
 
-def _parent_flow(child_id: int, version: str = "latest") -> dict:
+def _parent_flow(child_id: int, version: str | int = "latest") -> dict:
     return {
         "nodes": [
             {
@@ -325,6 +325,73 @@ async def test_subworkflow_fixed_version_is_bound_to_child_execution():
                 .one()
             )
         assert child_execution.workflow_version_id == v2_id, "固定版本未绑定到子执行"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_subworkflow_integer_version_pins_exact_version_not_latest():
+    """节点配置 {"version": 2}（JSON 数字）也必须精确绑定 v2，不得回落 latest/v1。"""
+    from app.models.workflow import Workflow, WorkflowExecution, WorkflowVersion
+
+    engine, factory = await _engine_and_factory()
+    try:
+        async with factory() as session:
+            child = Workflow(
+                name="int-version-child",
+                flow_data=_linear("v1"),
+                created_by=1,
+                organization_id=1,
+            )
+            session.add(child)
+            await session.flush()
+            v1 = WorkflowVersion(
+                workflow_id=child.id,
+                organization_id=1,
+                version_number=1,
+                flow_data=_linear("v1"),
+                name="v1",
+                created_by=1,
+            )
+            v2 = WorkflowVersion(
+                workflow_id=child.id,
+                organization_id=1,
+                version_number=2,
+                flow_data=_linear("v2"),
+                name="v2",
+                created_by=1,
+            )
+            session.add_all([v1, v2])
+            parent = Workflow(
+                name="parent-int-version",
+                flow_data=_parent_flow(child.id, version=2),
+                created_by=1,
+                organization_id=1,
+            )
+            session.add(parent)
+            await session.commit()
+            parent_id, child_id, v2_id = parent.id, child.id, v2.id
+
+        response = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/{parent_id}/execute",
+            params={"stream": "false"},
+            json={"text": "hello"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["output"]["success"] is True
+        async with factory() as session:
+            child_execution = (
+                (
+                    await session.execute(
+                        select(WorkflowExecution).where(WorkflowExecution.workflow_id == child_id)
+                    )
+                )
+                .scalars()
+                .one()
+            )
+        assert child_execution.workflow_version_id == v2_id, "整数版本回落到了 latest/v1"
     finally:
         await engine.dispose()
 

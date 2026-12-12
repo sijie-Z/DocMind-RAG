@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
 
 import pytest
@@ -208,6 +209,29 @@ async def test_initial_run_enforces_total_duration_timeout():
     assert engine.tracker.calls == ["start", "slow"], "超时后仍执行了 after"
     results = {item.node_id: item for item in engine.get_node_results()}
     assert results["slow"].status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_refreshes_during_long_node(monkeypatch):
+    """长节点执行期间必须周期性心跳，否则租约会被误判过期。"""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "WORKFLOW_RESUME_HEARTBEAT_SECONDS", 1)
+    config_obj = config(
+        [node("start"), node("slow"), node("out", "output")],
+        [edge("e1", "start", "slow"), edge("e2", "slow", "out")],
+    )
+    engine = StubEngine(config_obj, {"slow": (2.4, False)})
+    beats: list[float] = []
+
+    async def heartbeat() -> None:
+        beats.append(time.monotonic())
+
+    engine.set_heartbeat_callback(heartbeat)
+    result = await engine.execute({})
+
+    assert result["success"] is True
+    assert len(beats) >= 2, f"长节点期间心跳次数不足: {beats}"
 
 
 @pytest.mark.asyncio

@@ -352,7 +352,32 @@ def _execution_db_callbacks(
         async with write_lock:
             await record_node_run_on_session(db, merged)
 
-    return checkpoint_callback, node_run_callback, write_lock
+    async def heartbeat_callback() -> None:
+        """长节点执行期间的租约心跳：只刷新 running + lease 行的 saved_at。"""
+        async with write_lock:
+            row = await db.get(WorkflowExecution, execution_id)
+            if row is None or row.status != "running":
+                return
+            if not (row.resume_token or "").startswith("lease:"):
+                return
+            checkpoint = dict(row.checkpoint_json) if isinstance(row.checkpoint_json, dict) else {}
+            checkpoint["saved_at"] = datetime.now(UTC).isoformat()
+            row.checkpoint_json = checkpoint
+            await db.commit()
+
+    return checkpoint_callback, node_run_callback, heartbeat_callback, write_lock
+
+
+def _initial_run_lease_values(workflow_id: int) -> dict[str, Any]:
+    """首跑也持有恢复租约：未租约的 running 行不允许被 resume 并发接管。"""
+    return {
+        "resume_token": f"lease:{secrets.token_urlsafe(16)}",
+        "checkpoint_json": {
+            "status": "running",
+            "workflow_id": workflow_id,
+            "saved_at": datetime.now(UTC).isoformat(),
+        },
+    }
 
 
 def _checkpoint_saved_at(checkpoint: Any) -> datetime | None:
@@ -444,9 +469,18 @@ def _make_subworkflow_runner(
             if child is None:
                 raise PermissionError("子流程不存在或当前用户无权执行")
 
-            # 版本语义：latest = 已发布版本（无发布回退当前草稿）；数字 = 固定版本号。
-            if isinstance(version, str) and version.strip().isdigit():
+            # 版本语义：latest = 已发布版本（无发布回退当前草稿）；整数/数字串 =
+            # 固定版本号（精确绑定，不回落 latest）。
+            requested_number: int | None = None
+            if isinstance(version, bool):
+                requested_number = None
+            elif isinstance(version, int):
+                requested_number = version
+            elif isinstance(version, str) and version.strip().isdigit():
                 requested_number = int(version.strip())
+            if requested_number is not None:
+                if requested_number <= 0:
+                    raise ValueError("子流程固定版本号必须为正整数")
                 execution_version = await get_version_by_number(db, child.id, requested_number)
                 if execution_version is None:
                     raise ValueError(f"子流程固定版本 v{requested_number} 不存在")
@@ -1310,12 +1344,14 @@ async def execute_workflow(
                     session_id=_workspace_session_from_input(input_data),
                     quota_check=_workflow_quota_check(effective_org_id, current_user.id),
                 )
-                checkpoint_cb, node_run_cb, write_lock = _execution_db_callbacks(
+                checkpoint_cb, node_run_cb, heartbeat_cb, write_lock = _execution_db_callbacks(
                     db, execution_id=stream_execution_id, workflow_id=workflow_id
                 )
                 if hasattr(engine, "set_checkpoint_callback"):
                     engine.set_checkpoint_callback(checkpoint_cb)
                     engine.set_node_run_callback(node_run_cb)
+                if hasattr(engine, "set_heartbeat_callback"):
+                    engine.set_heartbeat_callback(heartbeat_cb)
                 if hasattr(engine, "set_subworkflow_runner"):
                     engine.set_subworkflow_runner(
                         _make_subworkflow_runner(
@@ -1342,9 +1378,12 @@ async def execute_workflow(
                 # 发送开始事件
                 yield f"event: workflow_start\ndata: {json.dumps({'execution_id': stream_execution_id, 'workflow_name': workflow.name}, ensure_ascii=False)}\n\n"
 
-                # 更新执行状态
+                # 更新执行状态：首跑即持有恢复租约（心跳会持续刷新 saved_at）。
+                lease_values = _initial_run_lease_values(workflow_id)
                 execution.status = "running"
                 execution.started_at = utcnow()
+                execution.resume_token = lease_values["resume_token"]
+                execution.checkpoint_json = lease_values["checkpoint_json"]
                 await db.commit()
 
                 # 在后台执行工作流
@@ -1579,12 +1618,14 @@ async def execute_workflow(
         if hasattr(engine, "workflow_id"):
             engine.workflow_id = workflow_id
             engine.execution_id = execution.id
-        checkpoint_cb, node_run_cb, write_lock = _execution_db_callbacks(
+        checkpoint_cb, node_run_cb, heartbeat_cb, write_lock = _execution_db_callbacks(
             db, execution_id=execution.id, workflow_id=workflow_id
         )
         if hasattr(engine, "set_checkpoint_callback"):
             engine.set_checkpoint_callback(checkpoint_cb)
             engine.set_node_run_callback(node_run_cb)
+        if hasattr(engine, "set_heartbeat_callback"):
+            engine.set_heartbeat_callback(heartbeat_cb)
         if hasattr(engine, "set_subworkflow_runner"):
             engine.set_subworkflow_runner(
                 _make_subworkflow_runner(
@@ -1597,8 +1638,11 @@ async def execute_workflow(
         if hasattr(engine, "set_cancel_check"):
             engine.set_cancel_check(_make_cancel_check(db, execution.id, write_lock))
 
+        lease_values = _initial_run_lease_values(workflow_id)
         execution.status = "running"
         execution.started_at = utcnow()
+        execution.resume_token = lease_values["resume_token"]
+        execution.checkpoint_json = lease_values["checkpoint_json"]
         await db.commit()
 
         result = await engine.execute(input_data)
@@ -1859,9 +1903,11 @@ async def _resume_or_reject(
     except Exception as exc:  # noqa: BLE001
         raise ValidationError(detail=f"工作流配置非法: {exc}") from exc
 
-    # 恢复租约：正在被另一个恢复请求执行的 running 行持有 lease token；
-    # 租约窗口内重复 resume 一律 409，超过窗口视为 worker 崩溃可接管。
-    if execution.status == "running" and (execution.resume_token or "").startswith("lease:"):
+    # 恢复租约：running 行必须持有未过期的 lease（saved_at 由节点完成/长节点
+    # 心跳刷新）；窗口内重复 resume 一律 409，超过窗口视为 worker 崩溃可接管。
+    # 未租约的 running 行（历史/异常状态）同样按 saved_at 年龄判定，不能直接
+    # 再起一个引擎。
+    if execution.status == "running":
         saved_at = _checkpoint_saved_at(execution.checkpoint_json)
         lease_seconds = max(1, int(getattr(settings, "WORKFLOW_RESUME_LEASE_SECONDS", 120)))
         age = (datetime.now(UTC) - saved_at).total_seconds() if saved_at is not None else None
@@ -1913,11 +1959,12 @@ async def _resume_or_reject(
         approval_comment=comment or "",
         quota_check=_workflow_quota_check(execution.organization_id, current_user.id),
     )
-    checkpoint_cb, node_run_cb, write_lock = _execution_db_callbacks(
+    checkpoint_cb, node_run_cb, heartbeat_cb, write_lock = _execution_db_callbacks(
         db, execution_id=execution.id, workflow_id=execution.workflow_id
     )
     engine.set_checkpoint_callback(checkpoint_cb)
     engine.set_node_run_callback(node_run_cb)
+    engine.set_heartbeat_callback(heartbeat_cb)
     engine.set_subworkflow_runner(
         _make_subworkflow_runner(
             db,
