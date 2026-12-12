@@ -81,7 +81,7 @@ async def test_dataset_case_crud_secret_scan_and_cross_org(env):
                 user_id=7,
                 is_admin=True,
                 case_key="secret",
-                input_text="key sk-abcdefghijklmnopqrstuvwxyz012345",
+                input_text="key sk-test-not-a-real-key",
                 expected_output=None,
                 context=None,
                 metadata=None,
@@ -89,7 +89,7 @@ async def test_dataset_case_crud_secret_scan_and_cross_org(env):
                 source="custom",
             )
         assert exc_info.value.error_code == service.ERROR_CASE_SECRET
-        assert "sk-abc" not in str(exc_info.value)
+        assert "sk-test-not-a-real-key" not in str(exc_info.value)
 
     case = await _case(factory, dataset["id"], key="k1", input_text="hello", expected="hi")
     assert case["case_key"] == "k1"
@@ -122,7 +122,7 @@ async def test_dataset_case_crud_secret_scan_and_cross_org(env):
                 case_id=case["id"],
                 user_id=7,
                 is_admin=True,
-                expected_output="AKIAABCDEFGHIJKLMNOP",
+                expected_output="AKIAIOSFODNN7EXAMPLE",
             )
 
     async with factory() as db:
@@ -177,7 +177,7 @@ async def test_import_export_formats_and_export_secret_guard(env):
         {"case_key": "a", "input": "q-a", "expected_output": "e-a", "tags": ["x"]},
         {"case_key": "a", "input": "dup", "expected_output": None},
         {"input": "auto-key", "context": {"doc": 1}},
-        {"input": "bad-secret", "expected_output": "sk-abcdefghijklmnopqrstuvwxyz"},
+        {"input": "bad-secret", "expected_output": "sk-test-not-a-real-key"},
     ]
     async with factory() as db:
         stats = await service.import_cases(
@@ -229,8 +229,8 @@ async def test_import_export_formats_and_export_secret_guard(env):
             EvalDatasetCase(
                 dataset_id=dataset["id"],
                 case_key="leak",
-                input_text="token sk-abcdefghijklmnopqrstuvwxyz012345",
-                expected_output="AKIAABCDEFGHIJKLMNOP",
+                input_text="token sk-test-not-a-real-key",
+                expected_output="AKIAIOSFODNN7EXAMPLE",
                 source="custom",
                 created_at=utcnow(),
             )
@@ -246,8 +246,8 @@ async def test_import_export_formats_and_export_secret_guard(env):
             is_admin=True,
             fmt="json",
         )
-    assert "sk-abcdefghijklmnopqrstuvwxyz" not in exported
-    assert "AKIAABCDEFGHIJKLMNOP" not in exported
+    assert "sk-test-not-a-real-key" not in exported
+    assert "AKIAIOSFODNN7EXAMPLE" not in exported
     assert "[SECRET_REDACTED]" in exported
     async with factory() as db:
         _name, csv_export = await service.export_dataset(
@@ -258,7 +258,7 @@ async def test_import_export_formats_and_export_secret_guard(env):
             is_admin=True,
             fmt="csv",
         )
-    assert "sk-abcdefghijklmnopqrstuvwxyz" not in csv_export
+    assert "sk-test-not-a-real-key" not in csv_export
 
 
 async def test_annotation_queue_claim_complete_skip_and_duplicate_guard(env):
@@ -394,8 +394,8 @@ async def test_sampling_rate_redaction_caps_retention_and_promotion(env):
 
     secret_payload = {
         "input": "contact me at alice@example.com or 13800138000",
-        "api_key": "sk-abcdefghijklmnopqrstuvwxyz012345",
-        "nested": {"password": "hunter2", "note": "Bearer abcdefghijklmnopqrstuvwxyz012345"},
+        "api_key": "sk-test-not-a-real-key",
+        "nested": {"password": "hunter2", "note": "Bearer test-not-a-real-token"},
     }
     async with factory() as db:
         skipped = await service.capture_sample(
@@ -423,7 +423,8 @@ async def test_sampling_rate_redaction_caps_retention_and_promotion(env):
     assert "alice@example.com" not in stored
     assert "13800138000" not in stored
     assert "hunter2" not in stored
-    assert "abcdefghijklmnopqrstuvwxyz012345" not in stored
+    assert "sk-test-not-a-real-key" not in stored
+    assert "test-not-a-real-token" not in stored
     assert "[SECRET_REDACTED]" in stored
     assert sample["redaction_count"] >= 3
 

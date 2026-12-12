@@ -230,12 +230,12 @@ async def test_dataset_crud_import_export_and_secret_reject(factory, monkeypatch
             f"/api/v1/evaluation/datasets/{dataset['id']}/cases",
             json={
                 "case_key": "leak",
-                "input": "token sk-abcdefghijklmnopqrstuvwxyz012345",
+                "input": "token sk-test-not-a-real-key",
             },
         )
         assert secret.status_code == 400
         assert secret.json()["error_code"] == "EVAL_CASE_SECRET_DETECTED"
-        assert "sk-abc" not in secret.text
+        assert "sk-test-not-a-real-key" not in secret.text
 
         imported = await ac.post(
             f"/api/v1/evaluation/datasets/{dataset['id']}/import",
@@ -245,7 +245,7 @@ async def test_dataset_crud_import_export_and_secret_reject(factory, monkeypatch
                 "content": json.dumps(
                     [
                         {"case_key": "i1", "input": "imported"},
-                        {"case_key": "bad", "input": "AKIAABCDEFGHIJKLMNOP"},
+                        {"case_key": "bad", "input": "AKIAIOSFODNN7EXAMPLE"},
                     ]
                 ),
             },
@@ -260,7 +260,7 @@ async def test_dataset_crud_import_export_and_secret_reject(factory, monkeypatch
         assert exported.status_code == 200
         assert "attachment" in exported.headers["content-disposition"]
         assert exported.text.lstrip("﻿").startswith("case_key,input")
-        assert "sk-abcdefghijklmnopqrstuvwxyz" not in exported.text
+        assert "sk-test-not-a-real-key" not in exported.text
 
     # 成员不能建组织数据集，但可以建个人数据集；也不能写别人的组织数据集。
     async with _Ctx(_user(MEMBER), factory) as ac:
@@ -417,7 +417,7 @@ async def test_sampling_settings_redaction_cap_and_promote(factory, monkeypatch)
                 "source_ref": "run-1",
                 "payload": {
                     "input": "email alice@example.com phone 13800138000",
-                    "api_key": "sk-abcdefghijklmnopqrstuvwxyz012345",
+                    "api_key": "sk-test-not-a-real-key",
                 },
             },
         )
@@ -427,7 +427,7 @@ async def test_sampling_settings_redaction_cap_and_promote(factory, monkeypatch)
         stored = json.dumps(body["sample"]["payload"], ensure_ascii=False)
         assert "alice@example.com" not in stored
         assert "13800138000" not in stored
-        assert "sk-abcdefghijklmnopqrstuvwxyz" not in stored
+        assert "sk-test-not-a-real-key" not in stored
         assert body["sample"]["redaction_count"] >= 2
 
         second = await ac.post(
