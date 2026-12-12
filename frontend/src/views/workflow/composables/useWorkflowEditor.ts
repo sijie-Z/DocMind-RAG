@@ -622,6 +622,7 @@ const onNodeClick = (event: { node: WorkflowNode }) => {
 export const normalizeGraphEdge = (edge: unknown): WorkflowEdge => {
   const raw = (edge ?? {}) as Record<string, unknown>
   const handle = (value: unknown) => (typeof value === "string" ? value : undefined)
+  const rawEdgeType = handle(raw.edgeType)
   return {
     id: String(raw.id ?? ""),
     source: String(raw.source ?? ""),
@@ -629,6 +630,10 @@ export const normalizeGraphEdge = (edge: unknown): WorkflowEdge => {
     sourceHandle: handle(raw.sourceHandle),
     targetHandle: handle(raw.targetHandle),
     label: handle(raw.label),
+    // 批次七十一：保留显式执行边类型，否则属性面板会误显示为「自动」。
+    ...(rawEdgeType && ['normal', 'condition', 'parallel', 'error'].includes(rawEdgeType)
+      ? { edgeType: rawEdgeType as WorkflowEdge['edgeType'] }
+      : {}),
   }
 }
 

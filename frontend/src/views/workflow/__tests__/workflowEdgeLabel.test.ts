@@ -26,6 +26,17 @@ describe('工作流 · 边标签归一化', () => {
     expect(edge.label).toBeUndefined()
   })
 
+  it('保留显式执行边类型 edgeType（批次七十一）', () => {
+    const edge = normalizeGraphEdge({
+      id: 'e4', source: 'a', target: 'b', edgeType: 'parallel',
+    })
+    expect(edge.edgeType).toBe('parallel')
+    const invalid = normalizeGraphEdge({
+      id: 'e5', source: 'a', target: 'b', edgeType: 'not-a-type',
+    })
+    expect(invalid.edgeType).toBeUndefined()
+  })
+
   it('onEdgeClick 归一化后的边进入 store 并可更新 label（store 契约）', () => {
     setActivePinia(createPinia())
     const store = useWorkflowStore()
