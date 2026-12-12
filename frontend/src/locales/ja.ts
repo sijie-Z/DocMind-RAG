@@ -1697,6 +1697,8 @@ export default {
     fileContent: 'ファイル内容',
     legacyTextWarning: 'この結果の一部またはすべての出典にパーサー原文がありません。表示テキストにはシステム生成の背景要約が含まれる可能性があり、原文の証拠として扱えません。',
     manualOverrideWarning: 'この検索テキストは手動修正されています。原文の証拠はパーサー原文を基準とします。',
+    rerankProvider: 'リランク',
+    rerankDegraded: 'リランク縮退',
     askAIQuestion: 'ファイル「{filename}」について：{query}',
     askAIQuestionGeneric: 'ファイル「{filename}」の主な内容を要約してください',
     // bad-case → 評価ケース（検索結果が期待外れのとき、query と期待ドキュメントを保存）

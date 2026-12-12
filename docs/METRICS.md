@@ -2,13 +2,13 @@
 
 > **规则**：任何对外数字必须能链到本表的一行；每行必须带 **值 · 口径 · 命令 · 日期 · 备注**。没有这五样的数字不写。
 >
-> **更新顺序**：先跑命令 → 改本表 → 改引用文档 → `cd backend && python scripts/check_doc_facts.py`（逐项校验八项 facts 与 `docs/facts.json` 同值）。
+> **更新顺序**：先跑命令 → 改本表 → 改引用文档 → `cd backend && python scripts/check_doc_facts.py`（逐项校验全部 facts 与 `docs/facts.json` 同值）。
 >
 > **口径纪律**：`live`（真实嵌入 / 真实 ES / 真实模型）与 `fake`（确定性伪嵌入）不可混写；含嵌套 / 不含嵌套必须写明；旧版本（Eval v1：28 条）与新版本（Eval v1.5：80 条）不可混比。
 
 维护：DocMind 维护者（issue #513）。最近复核：2026-11-27。
 
-## 1. 源码派生 facts（机器校验，八项与 docs/facts.json 同值）
+## 1. 源码派生 facts（机器校验，与 docs/facts.json 同值）
 
 | 指标 | 值 | 口径 | 命令 | 日期 | 备注 |
 |---|---|---|---|---|---|
@@ -23,7 +23,7 @@
 
 ## 2. 检索评测（Eval v1.5）
 
-**统一口径**：`mode=fake`（确定性伪嵌入 `hash-bigram-char-v1`，dim=256；只测检索层，不含 rerank / 缓存 / LLM）；日期 2026-10-24；语料 commit `d867a2b3`；语料指纹 `sha256:838fd02f…97d9e`；**来源 PR #525（已合并，squash 552efaad）**。**live 行**（`eval_v1.5_live_embedding`，2026-10-25）为真实嵌入口径，见行内标注与 `docs/evidence/EVAL_LIVE_2026-10-25.md`。
+**统一口径**：`mode=fake`（确定性伪嵌入 `hash-bigram-char-v1`，dim=256；只测检索层，不含 rerank / 缓存 / LLM）；日期 2026-10-24；语料 commit `d867a2b3`；语料指纹 `sha256:838fd02f…97d9e`；**来源 PR #525（已合并，squash 552efaad）**。**live 行**（`eval_v1.5_live_embedding`，2026-10-25）为真实嵌入口径，见行内标注与 `docs/evidence/EVAL_LIVE_2026-10-25.md`。批次六十九起 `make eval-ci` 额外运行 **rerank 门禁**（`run --rerank fake`：确定性 local 适配器覆盖真实 rerank 代码路径，基线 `evals/baselines/ci_rerank_baseline.json`，任一降级即非零退出）；该门禁与上面的检索层行分开计数，不可混写。
 
 | 指标 | 值 | 口径 | 命令 | 日期 | 备注 |
 |---|---|---|---|---|---|
@@ -36,6 +36,7 @@
 | eval_empty_accuracy | 100% | fake；负例空结果准确率，n=20 | `cd backend && make eval-ci` | 2026-10-24 | 来源 PR #525（已合并，squash 552efaad） |
 | eval_errors | 0 | fake；评测执行错误数（cap） | `cd backend && make eval-ci` | 2026-10-24 | 来源 PR #525（已合并，squash 552efaad） |
 | eval_gate_result | 7/7 PASS | fake；容差 0（floor 实测 ≥ 基线、cap 实测 ≤ 基线） | `cd backend && make eval-ci` | 2026-10-24 | 来源 PR #525（已合并，squash 552efaad）；基线在该 PR 内重盖为 v1.5 hybrid |
+| eval_rerank_gate_result | 7/7 PASS；provider=local、status=ok（60 正例）/empty（20 负例）、degraded=false | fake 嵌入 + 确定性 local rerank 适配器 `deterministic-rerank-v1`（覆盖真实 rerank 代码路径，无 torch/网络）；容差 0 | `cd backend && python -m evals run --embedding fake --index docmind_knowledge_eval_ci_v1 --rerank fake --out evals/reports/ci-rerank` + `compare --baseline evals/baselines/ci_rerank_baseline.json` | 2026-12-12 | 批次六十九新增；基线 `evals/baselines/ci_rerank_baseline.json`；任一 provider≠local/降级即红 |
 | eval_v1.5_live_embedding | ClauseHit@1 75.0% / @3 86.7% / @5 88.3%；NearMiss@5 21.7%；MRR 0.8125；EmptyAcc 100%；errors 0 | live embedding（Ollama qwen3-embedding:0.6b，1024 维）+ hybrid 检索 + LLM assist 关闭 + ES 8.11.0；n=80（60 正 + 20 负）；只测检索层；**非 rerank** | 见 `docs/evidence/EVAL_LIVE_2026-10-25.md`（`python -m evals seed --recreate --embedding live ...` + `run --embedding live --retriever hybrid ...`；索引 `docmind_knowledge_eval_live_v1`，`--org-id 9901`） | 2026-10-25 | Wilson 95% CI 77.8–94.2%（@5）；commit 2b0574ab；与 fake / v1 28 条不可混比；live 嵌入 ≠ rerank |
 
 ### 历史口径（保留以防混写；不得当作当前新数字对外引用）
@@ -46,19 +47,19 @@
 | eval_live_qwen3 | ClauseHit@1 80.0% / @3 84.0%；MRR 0.82（n=25 正例） | live（Qwen3 真实嵌入 + 真实 ES；检索层） | `cd backend && make eval`（需真实 ES + embedding 服务） | 2026-10-09 | Wilson @1 65.3–93.6%；与 fake 不可混写；旧文档 88%@3/@5 为另一套 live 口径，已作废 |
 | planning_benchmark_legacy | 30 题；L1 覆盖率 69%→93.1% | 历史 planning 实验（关键词覆盖率；live 模型，模型版本混杂） | 历史 benchmark 记录见 `docs/career/README.md`（非 CI 门禁） | 2026-06-21 | **不是** clause-level eval；与 Eval v1.5 不可混比；原文保留不删 |
 
-## 3. 测试快照
+## 3. 测试文件（静态派生）
 
-**统一口径**：2026-10-15 冻结快照；CI 是实时真源，本表只记录该快照。
+**统一口径**：测试**文件数**由源码静态派生并逐 PR 校验；**通过/跳过/失败数只由 CI 证明**，本表不再记录易失的 passed 快照（批次六十九删除 2026-10-15 冻结数字）。
 
 | 指标 | 值 | 口径 | 命令 | 日期 | 备注 |
 |---|---|---|---|---|---|
-| backend_tests | 2223 passed / 51 skipped（0 failed） | 冻结快照；全量 `pytest tests/`（含 `tests/unit`、`tests/api`、`tests/integration` 等子目录） | `cd backend && python -m pytest tests/ -q` | 2026-10-15 | CI 是实时真源；本行只记冻结快照 |
-| frontend_tests | 861 passed（128 个测试文件） | 冻结快照；`vitest run`（`vue-tsc --noEmit` 0 错误同快照） | `cd frontend && npm run test` | 2026-10-15 | CI 是实时真源；本行只记冻结快照 |
-| tests_total | 3084 passed | 快照合计：后端 2223 + 前端 861（只加 passed，51 skipped 不计入） | `cd backend && python -m pytest tests/ -q` + `cd frontend && npm run test`（两行 passed 相加） | 2026-10-15 | 首页 / 架构页引用 3084 时以本行为准 |
+| backend_test_files | 595 | live：`backend/tests` 递归 `test_*.py` 文件数（静态派生；不是 passed/skipped） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-12 | `docs/facts.json` 同值；通过数以 CI 为唯一真源 |
+| frontend_test_files | 326 | live：`frontend/src` 递归 `*.spec.ts` / `*.test.ts` / `*.spec.tsx` / `*.test.tsx` 文件数（静态派生） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-12 | `docs/facts.json` 同值；通过数以 CI 为唯一真源 |
+| test_files_total | 921 | live：后端 595 + 前端 326（静态测试文件合计） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-12 | 首页 / 架构页引用 921 时以本行为准 |
 
 ## 4. 引用与边界
 
-- 文档引用写法：数字旁标注 `（见 docs/METRICS.md）`；同一文档同一指标只能出现一个数字，漂移由 `backend/scripts/check_doc_facts.py` 校验（多数字先告警，facts 八项不一致则红）。
-- 父目录 `AI_projects/CLAUDE.md` 不在本仓库内，其 `25+ tools` 表述无法在本仓库修订；本仓库对外一律以本表 `registered_tools=32` / `default_tools=10`（2026-11-25）为准。
+- 文档引用写法：数字旁标注 `（见 docs/METRICS.md）`；同一文档同一指标只能出现一个数字，漂移由 `backend/scripts/check_doc_facts.py` 校验（多数字先告警，facts 不一致则红）。
+- 父目录 `AI_projects/CLAUDE.md` 不在本仓库内，其 `25+ tools` 表述无法在本仓库修订；本仓库对外一律以本表 `registered_tools=33` / `default_tools=10`（2026-12-12）为准。
 - `docs/USER_GUIDE*.md` 已同步 Eval v1.5（80 条，PR #617）。
 - 本表不是 CI 实时结果；测试与评测的实时真源是 CI artifact / 报告。

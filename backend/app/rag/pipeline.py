@@ -112,6 +112,35 @@ def _gate_source_provenance(results: list[dict[str, Any]], *, query: str) -> lis
     )
 
 
+def _write_rerank_status(
+    sink: dict | None,
+    info: dict | None = None,
+    *,
+    status: str | None = None,
+) -> None:
+    """把本次检索的真实 rerank provider/降级状态写入调用方 sink（批次六十九）。
+
+    优先使用 ``rerank()`` 的 info；无候选/缓存命中时也写显式状态，绝不沉默。
+    provider 词汇：local / zhipu / llm / degraded / none。
+    """
+    if sink is None:
+        return
+    payload = info or {}
+    resolved_status = status or payload.get("status") or "empty"
+    provider = payload.get("provider")
+    if provider is None:
+        provider = "degraded" if resolved_status == "degraded" else "none"
+    sink.update(
+        {
+            "rerank_provider": str(provider),
+            "rerank_degraded": resolved_status == "degraded",
+            "rerank_status": str(resolved_status),
+            "rerank_model": payload.get("model"),
+            "rerank_reason": payload.get("reason"),
+        }
+    )
+
+
 async def _close_async_stream(stream: Any) -> None:
     """关闭上游 LLM 流（断连/取消时释放连接，不把异常反噬调用方）。
 
@@ -172,12 +201,18 @@ class RAGPipeline:
         search_mode: str | None = None,
         viewer_user_id: int | None = None,
         degradation_sink: dict | None = None,
+        rerank_status_sink: dict | None = None,
         enable_llm_rewrite: bool = True,
     ) -> tuple[list[dict[str, Any]], dict | None]:
         """检索入口：统一记录「每次检索返回条数」指标（含失败=0 次）。
 
         viewer_user_id：面向用户的检索必须传；用于从 DB 解析私有文档的
         ACL 可见集。不传则保持组织级行为（内部任务/对账脚本）。
+
+        rerank_status_sink（批次六十九）：可选可变字典；每次检索（含无候选 /
+        缓存命中 / 降级）都写入真实 ``rerank_provider``（local/zhipu/llm/
+        degraded/none）、``rerank_degraded``、状态、模型与原因。调用方据此在
+        健康检查/检索响应/日志中如实展示，而不是只在 debug=True 时可见。
 
         enable_llm_rewrite（F5）：匿名公开 KB 检索传 False，禁用关键词臂的
         LLM 查询改写——没有真实用户可归因，也不能让匿名流量免费消耗服务端
@@ -233,6 +268,7 @@ class RAGPipeline:
                     search_mode=search_mode,
                     viewer_user_id=viewer_user_id,
                     degradation_sink=degradation_sink,
+                    rerank_status_sink=rerank_status_sink,
                     **impl_kwargs,
                 )
             except Exception:
@@ -277,6 +313,7 @@ class RAGPipeline:
         search_mode: str | None = None,
         viewer_user_id: int | None = None,
         degradation_sink: dict | None = None,
+        rerank_status_sink: dict | None = None,
         enable_llm_rewrite: bool = True,
     ) -> tuple[list[dict[str, Any]], dict | None]:
         """Retrieve relevant documents with caching and retry.
@@ -441,6 +478,7 @@ class RAGPipeline:
                                 knowledge_base_id=knowledge_base_id,
                             ),
                         }
+                    _write_rerank_status(rerank_status_sink, status="cache_hit")
                     return cached, debug_info
                 RAG_CACHE_MISSES.inc()
 
@@ -587,6 +625,7 @@ class RAGPipeline:
                             debug_info["cache_hit"] = True
                             debug_info["cache_type"] = "semantic"
                             debug_info["cache"] = dict(sem_meta or {})
+                        _write_rerank_status(rerank_status_sink, status="cache_hit")
                         return cached_sources, debug_info
                     if debug and debug_info is not None:
                         # 未命中也要可解释：阈值内被条号/实体等价判定拒绝时，
@@ -724,6 +763,8 @@ class RAGPipeline:
                 result, rerank_info = await rerank(
                     query, result, self.rerank_client, llm_client=self.llm_client
                 )
+                # 批次六十九：无论 debug 与否都向调用方暴露真实 provider/降级状态。
+                _write_rerank_status(rerank_status_sink, rerank_info)
                 # issue #185/#190：显式拆分两种分数——
                 # - rank_score：融合阶段的批内 min-max 相对分（只用于排序/序位，榜首恒 ~1.0）；
                 # - relevance_score：重排器的绝对分（local CE logit / zhipu relevance_score /
@@ -812,11 +853,16 @@ class RAGPipeline:
                 debug_info["rerank"] = {
                     "status": "empty",
                     "path": "noop",
+                    "provider": "none",
                     "reason": "no_results",
                     "attempts": [],
                     "scores_attached": False,
                     "model": None,
                 }
+            if not result:
+                _write_rerank_status(
+                    rerank_status_sink, status="empty", info={"reason": "no_results"}
+                )
 
             # ── 故障语义判定（issue #292）────────────────────────────────────
             # 三态：正常空结果 / 服务故障（异常）/ 超时。故障或臂级降级发生时，

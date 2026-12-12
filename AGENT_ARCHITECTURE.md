@@ -181,14 +181,14 @@ Reflector.reflect(plan, results)
 
 > 旧名 `vector_search` / `summarize_document` / `get_current_time` 已合并（hidden 保留注册，经 `TOOL_ALIASES` 路由到规范名，不再进 schema）。
 
-### 工具包工具 (21) — `tools/` 包
+### 工具包工具 (22) — `tools/` 包
 
 > 下表为功能示意，非完整清单（完整注册列表见 `GET /api/v1/agent/tools`）。
 
 | 工具 | 描述 | 标签 | 安全 |
 |------|------|------|------|
 | `web_search` | 实时搜索（DuckDuckGo）；`action=fetch` 网页正文提取（≤5000 字符，SSRF 逐跳校验） | web, external, search | 限流 10次/分钟 |
-| `execute_python` | 沙箱化 Python（RestrictedPython + subprocess, 10s 超时） | code, compute | **默认禁用 / 需审批** |
+| `execute_python` | 沙箱化 Python（AST 白名单 + 子进程；默认 `SANDBOX_MODE=auto` 优先 Docker，10s AST 子进程超时） | code, compute | **默认禁用 / 需审批** |
 | `execute_sql` | 组织数据库只读查询（LIMIT 100, 5s 超时） | code, data | **默认禁用 / 需审批** |
 | `utility` | 计算、格式转换、语言检测、数值统计、当前时间（不执行代码） | utility, compute | 低风险 |
 | `compare_documents` | 2-5 篇文档对比（扩展面） | analysis, documents | — |
@@ -355,7 +355,7 @@ SSE 客户端 (api/agent.ts)
 | 层级 | 措施 |
 |------|------|
 | **工具分级** | `tags: ["code"]` 的工具默认禁用，需显式开启 |
-| **Python 沙箱** | RestrictedPython + subprocess + `__builtins__` 白名单 + 10s 超时 |
+| **Python 沙箱** | AST 白名单校验 + 子进程 + `SAFE_BUILTINS`/`SAFE_MODULES` 白名单（`SANDBOX_MODE=auto` 优先 Docker，不可用时按配置失败关闭；AST 子进程 10s 超时） |
 | **SQL 安全** | 独立只读会话 + `statement_timeout=5s` + 强制 `LIMIT 100` |
 | **网络限流** | `web_search` Redis 计数器：10 次/分钟/用户 |
 | **子代理隔离** | 子代理仅授权 search + analysis 工具，更低迭代预算 |
@@ -373,8 +373,8 @@ AgentConfig(
     enable_memory=True,         # Phase 0
     enable_thinking=True,       # 流式 reasoning tokens
     enable_tools=True,
-    max_iterations=10,
-    max_plan_steps=8,
+    max_iterations=20,
+    max_plan_steps=10,
     max_retries_per_step=3,
     disabled_tools=["execute_python", "execute_sql"],
     tool_tags=["search", "analysis", "management", "web", "utility", "conversation", "prompts", "language"],
@@ -382,6 +382,13 @@ AgentConfig(
 ```
 
 配置通过 Redis 持久化，按 session_id 隔离，跨请求保持。
+
+## 评审、质量门与最终综合（真实行为）
+
+- **对抗式 Reviewer**：默认在 `enable_reflection=True` 且存在计划步骤时调用一次 LLM 评审（`reviewer.py`，使用 `resolve_agent_model("deep")`）。`revise` / `reject` 只作为建议记录并随结果展示，**不阻断**最终回答，也不是独立的安全/合规闸门。
+- **质量门**：`quality_gate.py` 只实现 Layer 1 硬检查（代码规则、零 LLM 成本）。旧版文档声称的「可选 LLM 复核层」**不存在**；检查结果记录为问题清单，不触发重生成或运行失败。
+- **最终综合**：`AGENT_UNIFIED_FINAL_ENABLED` 默认 `False`；统一模式的最终综合（`final_synthesis.py`）默认关闭，关闭时走既有「步骤结果 + Reviewer 建议」的响应路径。显式开启后也不包含 final-only resume / 检查点（属于 stage 3 范围）。
+- **持久化运行时**：`agent/runtime/` 与 `checkpoint.py` 提供 Run 队列、租约、断点恢复与对账；本页其余章节不展开，详见运行时文档与 README。
 
 ## API 端点
 
@@ -440,7 +447,7 @@ backend/app/agent/
   ├── subagent.py        # 子代理委托
   ├── service.py         # AgentService 入口
   ├── core_tools.py      # 核心工具（11 个）
-  └── tools/             # 工具包（21 个）
+  └── tools/             # 工具包（22 个）
       ├── web_search.py
       ├── code_execution.py
       ├── data_analysis.py

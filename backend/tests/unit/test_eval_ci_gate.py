@@ -64,6 +64,7 @@ def _report(**overrides) -> dict:
         "meta": {
             "embedding_mode": "fake",
             "retriever_mode": "hybrid",
+            "rerank_mode": "off",
             "top_k": 5,
             "dataset_id": "docmind_clause_v1_5",
             "dataset_version": 1,
@@ -203,6 +204,7 @@ class TestCompareGate:
         [
             {"meta.embedding_mode": "live"},
             {"meta.retriever_mode": "dense"},
+            {"meta.rerank_mode": "fake"},
             {"meta.top_k": 3},
             {"meta.dataset_id": "other"},
             {"meta.dataset_version": 2},
@@ -412,6 +414,7 @@ class TestCommittedArtifacts:
         baseline = validate_baseline(json.loads(_BASELINE.read_text(encoding="utf-8")))
         proto = baseline["protocol"]
         assert proto["embedding_mode"] == "fake"
+        assert proto["rerank_mode"] == "off"
         assert proto["top_k"] == 5
         assert proto["embedding_impl"].startswith(CI_EMBEDDING_ID)
         gs = load_golden_set(_GOLDEN_V1)

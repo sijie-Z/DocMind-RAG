@@ -1690,6 +1690,8 @@ export default {
     legacyTextWarning: 'Some or all sources of this result have no parser original text; the displayed text may include system-generated background summaries and must not be treated as original-text evidence.',
     manualOverrideWarning: 'This retrieval text was manually corrected; parser original text remains the evidence baseline.',
     searchFailed: 'Search failed',
+    rerankProvider: 'Rerank',
+    rerankDegraded: 'Rerank degraded',
     // bad case -> eval case (save query + expected documents when results are poor)
     captureAsEvalCase: 'Save as eval case',
     captureTitle: 'Save as eval case',

@@ -349,9 +349,10 @@ Cross-encoder 是**两两打分模型**(`query, doc` → score),比 bi-encoder �
 
 ### 8.3 部署约束
 
-- 本地 cross-encoder 用 `sentence-transformers + torch`,有 `@lru_cache` 懒加载
+- 本地 cross-encoder 用 `sentence-transformers + torch`（**可选依赖**：`backend/requirements-rerank.txt` 或 Docker `--build-arg INSTALL_RERANK=true`；约 2GB，默认镜像不装），有 `@lru_cache` 懒加载
 - Executor-bound 推理,不阻塞 event loop
 - 对中文支持好的 base model,bge-reranker-base
+- **部署真实性（批次六十九）**：`RERANK_USE_LOCAL=true` 只在依赖可导入时生效；缺失时按 zhipu/LLM 后备执行。真实 `rerank_provider`（local/zhipu/llm/degraded/none）与 `rerank_degraded` 暴露在 `/health`、`/readyz`、检索响应与日志中；上面的伪代码只是早期示意，真实 `rerank()` 返回 `(hits, info)` 且绝不静默降级。
 
 **面试话术**:
 

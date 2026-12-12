@@ -293,7 +293,13 @@ class AISettings(BaseSettings):
     # Inf 恒「拒答」，且都没有可读信号）。
     RAG_RELEVANCE_GATE_THRESHOLD: float | None = Field(default=None, allow_inf_nan=False)
 
-    # Local cross-encoder reranker (free, no API cost)
+    # Local cross-encoder reranker (free, no API cost).
+    # 批次六十九：True = 「本地依赖可导入时优先」。torch/sentence-transformers
+    # **不在**默认 requirements/Docker 镜像（约 2GB）；缺失时自动落到已配置的
+    # zhipu/LLM 后备，并由 /health、/readyz 与检索响应显式暴露真实
+    # rerank_provider/rerank_degraded——绝不静默假装 local 生效。
+    # 需要 local 的部署：pip install -r backend/requirements-rerank.txt（或
+    # Docker build --build-arg INSTALL_RERANK=true）。
     RERANK_USE_LOCAL: bool = True
     RERANK_LOCAL_MODEL: str = "BAAI/bge-reranker-base"
 

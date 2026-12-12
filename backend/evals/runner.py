@@ -33,6 +33,11 @@ settings 在导入时读环境，这是唯一正确的顺序（沿 #279 执行�
 检索层口径（有意收窄）：直接调用 `HybridRetriever.retrieve`
 （关键词+向量+RRF/MMR+后处理），**不经过** rerank / 语义缓存 / LLM 环节，
 且 `openai_client=None`（无 LLM 改写 / HyDE）——保证可复现。
+
+批次六十九新增 **rerank-enabled gate**（`run --rerank fake`）：在检索结果之后
+调用真实的 `app.rag.reranker.rerank(..., local_model=DeterministicCrossEncoder())`，
+用确定性 local 适配器覆盖 passage 构建、predict、稳定排序、rerank_score 与
+provider 上报；报告 meta 记录 `rerank_mode/provider/status`，任一降级即红。
 """
 
 from __future__ import annotations
@@ -54,6 +59,7 @@ from .deterministic_embedding import (
     CI_EMBEDDING_ID,
     DeterministicEmbeddingClient,
 )
+from .deterministic_reranker import CI_RERANK_IMPL, DeterministicCrossEncoder
 from .golden import GoldenSet, GoldenSetError, load_golden_set
 from .harness import RetrievalObservation, run_eval
 from .report import build_report, render_v15_report, write_json, write_markdown
@@ -88,6 +94,7 @@ CI_METRIC_SPECS: tuple[tuple[str, str, str], ...] = (
 PROTOCOL_KEYS: tuple[str, ...] = (
     "embedding_mode",
     "retriever_mode",
+    "rerank_mode",
     "top_k",
     "dataset_id",
     "dataset_version",
@@ -176,6 +183,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-empty",
         action="store_true",
         help="索引里没有该组织的数据时也继续跑（默认拒绝，防止产出误导性的全 miss 报告）",
+    )
+    sp_run.add_argument(
+        "--rerank",
+        choices=("off", "fake"),
+        default="off",
+        help=(
+            "rerank 门禁：off=既有检索层口径（不经过 rerank）；"
+            "fake=确定性 local 适配器跑真实 rerank 代码路径（无 torch/网络），"
+            "报告记录 rerank_mode/provider/status，任一降级即非零退出码"
+        ),
     )
 
     sp_report = sub.add_parser(
@@ -724,6 +741,49 @@ def _selected_items(golden: GoldenSet, types: list[str] | None) -> list:
     return [item for item in golden.items if item.type in wanted]
 
 
+def rerank_gate_problems(runs) -> list[str]:
+    """rerank 门禁的判别函数：确定性 local 路径必须真实覆盖且不得降级。
+
+    ``runs`` 为空（没跑任何条目）同样失败——空集不能证明 rerank 路径被覆盖。
+    """
+    providers = sorted({r.rerank_provider for r in runs if r.rerank_provider})
+    degraded_items = [r.item.id for r in runs if r.rerank_degraded]
+    problems: list[str] = []
+    if "local" not in providers:
+        problems.append(f"rerank provider 未覆盖 local：providers={providers or None}")
+    if degraded_items:
+        problems.append(f"rerank 发生降级：{degraded_items[:5]}")
+    if not runs:
+        problems.append("没有运行任何条目，无法证明 rerank 路径被覆盖")
+    return problems
+
+
+def wrap_retrieve_with_rerank(base_retrieve):
+    """给任意检索分支（hybrid/dense/graph/lexical）套上真实 rerank 路径。
+
+    批次六十九评审修复：此前 wrapper 只在 ES 分支定义，graph/lexical 分支
+    既没有 ``rerank_impl`` 也不执行门禁断言。该 helper 与分支无关，统一注入
+    确定性 local 适配器；provider/status 逐条写入 ``RetrievalObservation``。
+    """
+    from app.rag.reranker import rerank as _rerank_hits
+
+    adapter = DeterministicCrossEncoder()
+
+    async def rerank_retrieve(query: str, k: int) -> RetrievalObservation:
+        obs = await base_retrieve(query, k)
+        ordered, info = await _rerank_hits(query, list(obs.results or []), local_model=adapter)
+        return RetrievalObservation(
+            results=list(ordered or []),
+            strategy=obs.strategy,
+            degraded=list(obs.degraded),
+            rerank_provider=info.get("provider"),
+            rerank_status=info.get("status"),
+            rerank_degraded=info.get("status") == "degraded",
+        )
+
+    return rerank_retrieve
+
+
 async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
     import shutil
     import tempfile
@@ -732,6 +792,8 @@ async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
     from evals.harness import RetrievalObservation
 
     retriever_mode = getattr(args, "retriever", "hybrid")
+    rerank_mode = getattr(args, "rerank", "off")
+    rerank_impl: str | None = None
     items = _selected_items(golden, getattr(args, "types", None))
     if not items:
         print("[evals] --type 过滤后无可用用例", file=sys.stderr)
@@ -767,6 +829,9 @@ async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
             retrieve = lexical_retrieve_fn(golden)
             index_name = "offline-lexical"
             mode = "fake"
+        if rerank_mode == "fake":
+            retrieve = wrap_retrieve_with_rerank(retrieve)
+            rerank_impl = CI_RERANK_IMPL
         print(
             f"[evals] 跑分中：{len(items)} 条 × top_k={top_k} "
             f"（检索器={retriever_mode}，无 LLM 辅助，嵌入={mode}）"
@@ -829,6 +894,14 @@ async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
                         degraded=list(degraded or []),
                     )
 
+            # 批次六十九：rerank-enabled gate。在检索之后调用**真实** rerank 路径，
+            # 用确定性 local 适配器替代 torch 模型（passage 构建/predict/排序/分数
+            # 全部照常执行）。provider/status 逐条记录到报告，降级即红。
+            # 所有检索分支（hybrid/dense/graph/lexical）共用同一 wrapper。
+            if rerank_mode == "fake":
+                retrieve = wrap_retrieve_with_rerank(retrieve)
+                rerank_impl = CI_RERANK_IMPL
+
             print(
                 f"[evals] 跑分中：{len(items)} 条 × top_k={top_k} "
                 f"（index={settings.ELASTICSEARCH_INDEX_NAME} org={args.org_id} "
@@ -837,6 +910,16 @@ async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
             runs = await run_eval(items, retrieve, top_k)
         finally:
             await _close_clients(embed)
+
+    # 批次六十九评审修复：门禁断言对 hybrid/dense/graph/lexical 全部分支生效。
+    if rerank_mode == "fake":
+        problems = rerank_gate_problems(runs)
+        if problems:
+            print(
+                "[evals] rerank gate FAILED：" + "；".join(problems),
+                file=sys.stderr,
+            )
+            return 1
 
     # 分块数（协议记录：CI 基线的 seed 回读断言正是按这些数校验的）
     corpus_chunks = {
@@ -876,6 +959,8 @@ async def _cmd_run_async(args: argparse.Namespace, golden: GoldenSet) -> int:
         corpus_digest=_corpus_digest(golden),
         git_commit=_git_commit(),
         provenance_mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+        rerank_mode=rerank_mode,
+        rerank_impl=rerank_impl,
     )
     out_dir = Path(args.out)
     json_path = write_json(report, out_dir / "latest.json")
@@ -1001,6 +1086,16 @@ def compare_report(report: dict, baseline: dict) -> list[dict]:
     mismatches = _protocol_mismatches(report, baseline)
     if mismatches:
         raise CompareError("报告与基线协议不一致：" + "；".join(mismatches))
+    # rerank 门禁的纵深防御：即使 runner 内的覆盖断言被绕过，报告声称
+    # rerank_mode=fake 却没有 local provider（或标记降级）时，compare 仍然红。
+    meta = report.get("meta")
+    if isinstance(meta, dict) and meta.get("rerank_mode") == "fake":
+        if meta.get("rerank_provider") != "local" or meta.get("rerank_degraded"):
+            raise CompareError(
+                "rerank_mode=fake 但报告未证明 local 覆盖："
+                f"provider={meta.get('rerank_provider')!r} "
+                f"degraded={meta.get('rerank_degraded')!r}"
+            )
     rows: list[dict] = []
     for name, kind, section in CI_METRIC_SPECS:
         expected = baseline["metrics"][name]["value"]
@@ -1066,6 +1161,8 @@ def stamp_baseline(report: dict) -> dict:
         "protocol": {
             "embedding_mode": meta["embedding_mode"],
             "retriever_mode": meta.get("retriever_mode", "hybrid"),
+            "rerank_mode": meta.get("rerank_mode", "off"),
+            "rerank_impl": meta.get("rerank_impl"),
             "embedding_impl": f"{CI_EMBEDDING_ID} (dim={CI_EMBEDDING_DIM})",
             "dataset_id": meta["dataset_id"],
             "dataset_version": meta["dataset_version"],
@@ -1195,7 +1292,14 @@ def _report_protocol(report: dict) -> dict:
     meta = report.get("meta")
     if not isinstance(meta, dict):
         raise CompareError("报告缺少 meta 对象")
-    for key in ("dataset_id", "dataset_version", "top_k", "retriever_mode", "embedding_mode"):
+    for key in (
+        "dataset_id",
+        "dataset_version",
+        "top_k",
+        "retriever_mode",
+        "embedding_mode",
+        "rerank_mode",
+    ):
         if key not in meta:
             raise CompareError(f"报告 meta 缺少 {key}")
     return meta

@@ -14,7 +14,7 @@
   <h1>DocMind</h1>
   <p><strong>From documents to trustworthy answers — and to deliverable review reports.</strong></p>
   <p>An enterprise RAG × Agent platform: hybrid retrieval, a PER autonomous agent, and a contract-review vertical.<br/>
-  Every answer traces back to parser-original text; every review conclusion carries version, hash and evidence snapshots; uncertainty is reported as unidentified — never silently guessed.</p>
+  Every answer traces back to traceable source text (parser-original by default; compat fallbacks are explicitly marked); every review conclusion carries version, hash and evidence snapshots; uncertainty is reported as unidentified — never silently guessed.</p>
   <p>
     <a href="#quick-start">Quick Start</a> ·
     <a href="#architecture-in-three-minutes">Architecture</a> ·
@@ -32,7 +32,7 @@ DocMind is not a chat box wrapped around an LLM. It treats an enterprise knowled
 
 Three typical uses:
 
-- **Knowledge Q&A with provenance** — upload PDF/Word/Excel/PowerPoint/TXT/Markdown or scanned images (OCR); the system parses, chunks, retrieves with hybrid search (BM25 + vector + RRF) and reranking, then streams an answer. Every citation comes from **parser-original text** with clause/page/character anchors, not from retrieval-augmented text.
+- **Knowledge Q&A with provenance** — upload PDF/Word/Excel/PowerPoint/TXT/Markdown or scanned images (OCR); the system parses, chunks, retrieves with hybrid search (BM25 + vector + RRF) and reranking, then streams an answer. Citations come from **parser-original text** (parser_original) with clause/page/character anchors. `strict` is the default and only serves parser-original evidence; `compat` is an explicit migration switch where legacy documents may fall back to retrieval text **marked `legacy_unverified`**. Documents without originals return 409 `SOURCE_ORIGINAL_UNAVAILABLE` in strict mode, never disguising retrieval text as original.
 - **An agent that plans, executes and self-checks** — a PER (Plan → Execute → Reflect) loop with 33 tools for complex multi-step tasks; every run produces a RunReport (what was done, why, with what result), with replay and experience memory.
 - **Contract review (vertical slice)** — bind “policy/template + contract V1 + V2” into a review case: document identity and content hashes, readiness gates, evidence snapshots, deterministic clause extraction and V1↔V2 alignment, and finally a review report with coverage and disclaimers. This is the most product-oriented part of the repo.
 
@@ -63,7 +63,7 @@ Lifecycle of a RAG request:
 ```
 upload → parse (original O vs retrieval text E stored separately) → chunk → embed → index
 ask → intent/complexity routing → hybrid retrieval → rerank → context compression → streaming LLM answer
-    → citations only expose parser-original text (O); legacy docs return an explicit 409, never fall back to enhanced text
+    → citations only expose parser-original text (O); strict is the default, while compat is an explicit migration switch (legacy text marked legacy_unverified); rebuilt/version-hash changes are marked stale
 ```
 
 Contract review end-to-end:
@@ -78,7 +78,7 @@ register document identity → readiness gate → create case (blocked/ready + r
 
 | Area | What it does | Key facts |
 |------|--------------|-----------|
-| Knowledge base / RAG | multi-format parsing (OCR included), semantic chunking, hybrid retrieval, reranking, query rewriting/HyDE, semantic cache, strict mode, chunk browsing and manual correction, one-click bad case → eval case | scoring happens on enhanced text; **the evidence exit only exposes parser-original text**; unusable documents return `SOURCE_ORIGINAL_UNAVAILABLE`; manual corrections are stored in a separate audited row labeled `manual_override` and never overwrite originals or evidence hashes; eval cases deduplicate by organization-scoped query + golden set, so repeated saves return the existing case |
+| Knowledge base / RAG | multi-format parsing (OCR included), lexical-hash boundary chunking (not neural semantic chunking: boundaries use deterministic character n-gram hash vectors, while final chunk vectors still come from the real embedding model), hybrid retrieval, reranking, query rewriting/HyDE, semantic cache, strict mode, chunk browsing and manual correction, one-click bad case → eval case | scoring happens on enhanced text; **the evidence exit defaults to strict (parser-original only; compat is an explicit switch whose legacy fallback must be marked)**; unusable documents return `SOURCE_ORIGINAL_UNAVAILABLE`; manual corrections are stored in a separate audited row labeled `manual_override` and never overwrite originals or evidence hashes; eval cases deduplicate by organization-scoped query + golden set, so repeated saves return the existing case |
 | Agent | PER loop, DAG-based parallel scheduling, timeout/retry/fallback, adversarial reviewer, RunReport, replay, experience memory | **33 Built-In Tools** (10 tools are injected by default; terminal/Feishu/delegation are gated) |
 | Contract review | document role/family/version/content hash, readiness, review cases, evidence snapshots, deterministic extraction and alignment | text facts and change types only (modified/renumbered/…); no legal conclusions; ambiguous facts are never guessed |
 | Platform | multi-tenant org isolation, RBAC + API-Key scopes, audit logs, Prometheus/Grafana, OpenTelemetry, 25 SSE event types | org isolation spans retrieval/chat/documents/cache/WS; failure semantics are decidable (4xx + error_code) |
@@ -87,7 +87,7 @@ register document identity → readiness gate → create case (blocked/ready + r
 <details>
 <summary><b>33 Built-In Tools</b> (click to expand)</summary>
 
-11 in `core_tools.py` + 21 under `tools/` (33 built-in tools total), with 10 tools are injected by default; see `docs/METRICS.md` for the derivation. Legacy names in `disabled_tools` act at capability granularity (e.g. `calculate` disables only the calculate operation of `utility`); canonical names disable the whole tool.
+11 in `core_tools.py` + 22 under `tools/` (33 built-in tools total), with 10 tools are injected by default; see `docs/METRICS.md` for the derivation. Legacy names in `disabled_tools` act at capability granularity (e.g. `calculate` disables only the calculate operation of `utility`); canonical names disable the whole tool.
 
 **Enterprise identity (SSO / SCIM)**: SSO lives at `/api/v1/auth/sso/*` (OIDC BFF; JIT only for explicitly allow-listed domains). SCIM 2.0 is exposed at the application root: `/scim/v2/ServiceProviderConfig`, `/scim/v2/Users` and `/scim/v2/Groups` (`GET` list/one, `POST`, `PUT`, `PATCH`, `DELETE`; the Users `DELETE` is a **soft deactivation** and never deletes users, documents or sessions). Org admins manage tokens at `/api/v1/organizations/{id}/scim/tokens`; plaintext is shown once. A token is the tenant boundary: cross-org id/userName/displayName/externalId is 404/409 and group members must belong to the token organization; owners, platform superusers and the last active org admin can be neither deactivated nor demoted; after deactivation, login and refresh are rejected by the existing `is_active` checks. Group displayName is capped at 128 characters (the mapping-key limit). The group → role mapping is independent of SSO: org admins manage the SCIM mapping at `/api/v1/organizations/{id}/scim/settings` (gated by `SCIM_ENABLED`; empty object/null clears it). Sync priority is **SCIM settings mapping > SSO `group_role_mapping` > no mapping**: a non-empty SCIM mapping gives each affected user the highest mapped role across their SCIM groups (no match → `user`); when SCIM mapping is unset, the SSO mapping applies; when both are empty, **only membership is synced and roles stay unchanged**. Group renames, membership changes and deletes recompute affected users. Roles are written only through `permission_service.set_org_admin`; `users.role` is a display label and `is_superuser` is never written.
 
@@ -234,7 +234,7 @@ DocMind/
 │   └── docker-compose.yml
 ├── frontend/
 │   └── src/
-│       ├── views/                   # pages (29 page modules, 57 route records / 52 named routes)
+│       ├── views/                   # pages (28 page modules, 57 route records / 52 named routes)
 │       ├── components/ · api/ · stores/ · router/ · composables/ · locales/
 └── docs/                            # architecture page / user guide / ADRs / metrics
 ```
@@ -612,7 +612,7 @@ Swagger docs: `http://localhost:8000/docs` (OpenAPI: `/api/v1/openapi.json`).
 ## Design trade-offs (the five questions interviewers ask)
 
 1. **Why PER instead of single-turn ReAct?** Enterprise tasks need planning, replay and explanations. The planner produces an auditable step DAG, the executor runs independent steps in parallel with retries, and the reflector self-checks before finishing; every run leaves a RunReport and replay snapshots — debuggable, not just a chat transcript.
-2. **Why separate `original_text` from retrieval-augmented text?** Retrieval optimizes recall; citations must be verifiable. Long documents prepend generated summaries for scoring (E), while the evidence exit only exposes parser-original text (O) marked via `text_provenance`; legacy documents return an explicit 409 `SOURCE_ORIGINAL_UNAVAILABLE` instead of disguising enhanced text as original.
+2. **Why separate `original_text` from retrieval-augmented text?** Retrieval optimizes recall; citations must be verifiable. Long documents prepend generated summaries for scoring (E), while the evidence exit prefers parser-original text (O) marked via `text_provenance`. `strict` is the default and only allows parser-original evidence; `compat` is an explicit migration switch where legacy documents may fall back to retrieval text marked `legacy_unverified`. Documents without originals return 409 `SOURCE_ORIGINAL_UNAVAILABLE` in strict mode instead of disguising enhanced text as original. Chunk IDs are deterministic from `document_id + document_version + chunk_index + normalized text`; citations pin `quote_sha256` / `chunk_sha256` / document version, and rebuild changes are marked stale rather than silently re-pointed.
 3. **Why is “cannot review” a state, not an exception?** Missing version identity, legacy text or cross-family versions are business facts; users must see reason codes (`side:reason`) and the flow must stop. Exceptions are reserved for genuine program errors. A `blocked` case cannot select evidence, cannot complete, and will never be exported as “reviewed”.
 4. **Why put the evaluation gate in CI?** Retrieval/generation quality degrades silently. A zero-tolerance gate over 80 golden cases (seven metrics) turns “quality must not silently regress” into a process constraint, not a matter of discipline.
 5. **Why rule-based extraction + human decisions before LLM extraction?** Build a decidable gold set and evidence chain first: rules only output text facts that can be compared field by field (term value/unit, start events, conditions, exceptions); anything unclear is `ambiguous`/`not_found`. Humans decide per item with an audit trail. Once the gold set is stable, model assistance can be added — without letting the model emit unverifiable conclusions.
@@ -671,7 +671,7 @@ make eval-ci                                    # evaluation gate (same as CI)
 cd ../frontend && npm run test                  # frontend tests
 ```
 
-Frozen test baseline (2026-10-15): backend `pytest tests/` **2223 passed / 51 skipped** (0 failed); frontend **861 passed** (128 test files) + `vue-tsc --noEmit` clean. Numbers evolve with CI — CI is the single source of truth; this page keeps only the frozen snapshot (method in `docs/METRICS.md`).
+Test accounting (code-derived, 2026-12-12): backend **595 test files**, frontend **326 test files**, **921 test files** in total (checked against `docs/facts.json` in CI). Pass/skip/failure counts live in CI only; this page no longer keeps a frozen passed snapshot — see `docs/METRICS.md`.
 
 ---
 

@@ -1198,9 +1198,13 @@ async def test_run_worker_stop_after_grace_releases_lease(env, monkeypatch):
             reconcile_seconds=9999,
         )
     )
-    await asyncio.wait_for(started.wait(), timeout=10)
+    # 批次六十九 PR #846：与上一条 graceful-shutdown 用例同一失效模式——CI 3.12
+    # 全量套件（带 coverage）下 worker 调度/首次 DB 连接毛刺可越过 10s；本机
+    # isolated 实测 started p95 < 1s，整套 worker 文件稳定通过。30s 仍是**有界**
+    # 等待（真卡死会在 30s 内失败），不改变 grace/lease 断言语义。
+    await asyncio.wait_for(started.wait(), timeout=30)
     stop_event.set()
-    await asyncio.wait_for(worker_task, timeout=10)
+    await asyncio.wait_for(worker_task, timeout=30)
 
     assert not await store.lease_exists(task_id), "cancelled run must release its lease"
     assert await _status(factory, task_id) == TaskStatus.RUNNING, (

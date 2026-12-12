@@ -295,7 +295,7 @@ ADMIN_PASSWORD='<至少 8 位>' python reset_admin.py     # Windows PowerShell: 
 | 变量 | 默认 | 说明 |
 |------|------|------|
 | `RAG_ENABLE_RERANKER` | `true` | 总开关 |
-| `RERANK_USE_LOCAL` | `true` | 本地 cross-encoder（`BAAI/bge-reranker-base`），无需 API 凭据 |
+| `RERANK_USE_LOCAL` | `true` | 本地 cross-encoder（`BAAI/bge-reranker-base`）；需可选依赖 `backend/requirements-rerank.txt`（torch/sentence-transformers，约 2GB，不在默认镜像）。依赖缺失时自动 fallback，并在 `/health`、`/readyz` 与检索响应暴露真实 `rerank_provider` |
 | `RERANK_MODEL` / `RERANK_API_KEY` / `RERANK_API_URL` | 空 | 云端重排；需同时 `RERANK_USE_LOCAL=false` |
 | `RAG_RERANK_TOP_N` | `20` | 重排候选数 |
 | `RAG_RERANK_TIMEOUT_SECONDS` | `8.0` | 超时后走降级（见 3.2） |
@@ -387,7 +387,7 @@ DocMind 的 Agent 不是「LLM 自由循环」，而是一个有明确阶段的�
 | 超时 | `RetrievalUnavailableError(kind="timeout")`，同样 502；不会伪装成「没有相关文档」 |
 
 - 聊天严格模式收到检索失败时发 SSE `error` 事件；非严格模式注入「检索不可用」提示，让模型诚实回答而不是编造。
-- **Rerank 是 fail-open 的**：本地模型不可用、API 失败、LLM 重排失败都会降级为「保持融合后的原顺序」，不会让整次检索失败；降级结果不会被写入缓存（`backend/app/rag/reranker.py`、`pipeline.py`）。
+- **Rerank 是 fail-open 的**：本地依赖缺失/模型不可用、API 失败、LLM 重排失败都会降级为「保持融合后的原顺序」，不会让整次检索失败；但降级不再静默——`/health`、`/readyz`、检索响应与日志会给出真实 `rerank_provider` / `rerank_degraded`，降级结果也不会被写入缓存（`backend/app/rag/reranker.py`、`pipeline.py`）。
 - **关键词臂失败会中止该次混合检索尝试**（向量臂成功也不够），流水线会按子查询重试（`RAG_RETRIEVAL_MAX_RETRIES` 默认 2，即最多 3 次）。
 - **GraphRAG 是可选第三路检索臂**（`GRAPH_RAG_ENABLED` 默认关闭）：索引成功后按 chunk 批量抽取并写入 MySQL 真源（实体/mention/关系均带可回读的 quote 证据）；检索时查询实体链接 → 1–2 跳 BFS → 真实 chunk 经 viewer/org ACL 过滤后进入 RRF。图谱臂失败/超时降级为空，不影响关键词/向量臂。图谱可在知识库页面查看（含检索路径/证据面板），或通过 `/api/v1/knowledge/graph*` 查询。
 
@@ -471,7 +471,7 @@ ADR-001 曾把「组织 = 知识库」冻结为路线语义（`docs/decisions/AD
 - **不支持** `.doc` / `.xls` / `.ppt` / `.pptx`；上传入口会直接拒绝并给出可操作提示。上传选择器已包含后端支持的 `.gif`（仅识别首帧）。
 - 图片 OCR 依赖 `rapidocr-onnxruntime`（在 `requirements.txt` 中）；**扫描版 PDF** 的 OCR 依赖 `pytesseract` / `pdf2image` 与系统级 Tesseract/Poppler，这两项不在默认依赖里——纯扫描 PDF 没装它们会解析失败。
 - 单文件上限 `MAX_FILE_SIZE=100 MB`；`USER_STORAGE_LIMIT_BYTES=10 GiB` 目前只用于统计展示，上传路径并未强制执行。
-- 分块是**语义分块**（`backend/app/services/semantic_chunker.py`）：按嵌入距离的 90 分位找断点，`chunk_max_chars=1200`；短文本（<500 字符）整体成块；文本足够长且摘要生成成功时，会为每块加一段 50–100 字的文档摘要前缀（contextual retrieval）。
+- 分块边界检测是**词法哈希边界分块**（`backend/app/services/semantic_chunker.py`）：用确定性字符 n-gram 哈希向量计算相邻窗口距离，按 90 分位找断点——**不是神经语义模型**；最终 chunk 向量仍由正式 embedding 模型生成。`chunk_max_chars=1200`；短文本（<500 字符）整体成块；文本足够长且摘要生成成功时，会为每块加一段 50–100 字的文档摘要前缀（contextual retrieval）。
 - 知识库页面会在存在待处理文档时每 5 秒轮询状态；失败行提供「重新解析」，顶部提供「最近失败文档重建」，两者都走 `POST /knowledge/rebuild/{document_id}`。
 
 **上传后发生了什么**：
@@ -612,12 +612,12 @@ Agent 工作台（`/agent`）是「可干预 Agent」的主界面：左侧计划
 | 类别 | 节点 |
 |------|------|
 | LLM | OpenAI GPT、DeepSeek、通义千问 |
-| 工具 | 知识库检索（`tool_search`）、语音合成（`tool_tts`） |
+| 工具 | 知识库检索（`tool_search`） |
 | I/O | 输入（`input`）、输出（`output`） |
-| 逻辑 | 条件分支（`condition`）、智能路由（`router`） |
+| 逻辑 | 条件分支（`condition`） |
 | 数据 | 记忆（`memory`）、代码执行（`code`）、API 调用（`api_call`）、数据转换（`transform`） |
 
-> 后端执行器实际支持的就是上表这些类型（`backend/app/services/workflow_engine.py`）。前端在 API 节点定义加载失败时会展示一个通用 `llm` 兜底节点，但后端没有 `llm` 执行器，运行会报 `Unknown node type: llm`——请使用三个具名 LLM 节点。
+> 批次六十九起，节点面板隐藏三类不可用节点：通用 `llm`（后端无 executor）、智能路由 `router`（引擎读 `routes`，编辑器不提供编辑）、语音合成 `tool_tts`（executor 固定返回 `not_supported`）。条件节点按输入文本关键词路由（translate / summarize / code / analyze / default），新节点默认 `condition=auto`，编辑器不再提供不会被求值的条件表达式字段。已有旧节点仍可打开，但面板会提示不可用原因。
 
 API 前缀 `/api/v1/workflows`：工作流 CRUD、执行、调试、节点定义。工作流按组织隔离，归属校验在服务端强制执行。
 

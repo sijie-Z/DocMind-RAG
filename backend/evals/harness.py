@@ -22,6 +22,10 @@ class RetrievalObservation:
     results: list[dict] = field(default_factory=list)
     strategy: str | None = None
     degraded: list[str] = field(default_factory=list)
+    # 批次六十九：rerank-enabled gate 的逐条 provider 记录（未启用 rerank 时为 None）。
+    rerank_provider: str | None = None
+    rerank_status: str | None = None
+    rerank_degraded: bool = False
 
 
 class RetrieveFn(Protocol):
@@ -37,6 +41,9 @@ class ItemRun:
     results: list[dict]
     elapsed_ms: float = 0.0
     degraded: list[str] = field(default_factory=list)
+    rerank_provider: str | None = None
+    rerank_status: str | None = None
+    rerank_degraded: bool = False
 
 
 async def run_eval(
@@ -64,6 +71,9 @@ async def run_eval(
                 results=obs.results,
                 elapsed_ms=elapsed,
                 degraded=list(obs.degraded),
+                rerank_provider=obs.rerank_provider,
+                rerank_status=obs.rerank_status,
+                rerank_degraded=obs.rerank_degraded,
             )
         )
     return runs

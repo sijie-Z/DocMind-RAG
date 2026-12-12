@@ -77,6 +77,11 @@ class _KwCrossEncoder:
         return _Arr()
 
 
+def _force_local_deps(monkeypatch) -> None:
+    """批次六十九：fake 交叉编码器注入时视为本地依赖可用（CI 无 torch）。"""
+    monkeypatch.setattr(reranker_module, "local_rerank_missing_deps", lambda: [])
+
+
 def _hit(chunk_id: str, text: str, filename: str, score: float = 0.9) -> dict:
     """pipeline 合并后 / _post_process 形状的命中。"""
     return {
@@ -243,6 +248,7 @@ class TestRerankAbsoluteScores:
     async def test_local_predict_scores_attached_to_hits(self, monkeypatch):
         fake = _KwCrossEncoder("苹果")
         monkeypatch.setattr(reranker_module, "_get_cross_encoder", lambda *a, **k: fake)
+        _force_local_deps(monkeypatch)
         hits = [
             _hit("d1_c1", "香蕉正文", "banana.md"),
             _hit("d2_c2", "苹果正文", "apple.md"),
@@ -265,6 +271,7 @@ class TestRerankPassageProvenance:
     async def test_local_passages_carry_filename(self, monkeypatch):
         fake = _KwCrossEncoder("苹果")
         monkeypatch.setattr(reranker_module, "_get_cross_encoder", lambda *a, **k: fake)
+        _force_local_deps(monkeypatch)
 
         await _rerank_local(
             "苹果",
@@ -303,6 +310,7 @@ def _degrade_all_paths(monkeypatch, caplog):
     monkeypatch.setattr(settings, "RERANK_API_URL", None)
     monkeypatch.setattr(settings, "RAG_RERANK_API_URL", None)
     monkeypatch.setattr(reranker_module, "_get_cross_encoder", lambda *a, **k: None)
+    _force_local_deps(monkeypatch)
     caplog.set_level(logging.WARNING, logger="app.rag.reranker")
 
 
@@ -311,6 +319,7 @@ class TestRerankStatus:
     async def test_ok_reports_path_scores_and_model(self, monkeypatch):
         fake = _KwCrossEncoder("苹果")
         monkeypatch.setattr(reranker_module, "_get_cross_encoder", lambda *a, **k: fake)
+        _force_local_deps(monkeypatch)
         monkeypatch.setattr(settings, "RAG_ENABLE_RERANKER", True)
         monkeypatch.setattr(settings, "RERANK_USE_LOCAL", True)
 
@@ -385,6 +394,7 @@ class TestRerankStatus:
         monkeypatch.setattr(prometheus, "RAG_RERANK_TOTAL", _Total())
         fake = _KwCrossEncoder("苹果")
         monkeypatch.setattr(reranker_module, "_get_cross_encoder", lambda *a, **k: fake)
+        _force_local_deps(monkeypatch)
         monkeypatch.setattr(settings, "RAG_ENABLE_RERANKER", True)
         monkeypatch.setattr(settings, "RERANK_USE_LOCAL", True)
 

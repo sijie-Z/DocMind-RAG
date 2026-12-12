@@ -1,0 +1,22 @@
+# Optional local cross-encoder reranker dependencies (batch 69).
+#
+# These packages are deliberately NOT part of requirements.txt / the default
+# Docker image: torch + sentence-transformers pull in roughly 2 GB of wheels
+# and model weights. Install this file only when you want the free local
+# reranker (`RERANK_USE_LOCAL=true` + `RERANK_LOCAL_MODEL`):
+#
+#   pip install -r backend/requirements-rerank.txt
+#
+# Docker:
+#   docker build --build-arg INSTALL_RERANK=true -t docmind-backend backend/
+#
+# Without these packages the service still starts; /health and /readyz report
+# `rerank_provider` = zhipu/llm/degraded (whichever fallback is configured)
+# and `rerank_degraded=true` instead of silently pretending local is active.
+#
+# CPU-only hosts: install the CPU wheel first to avoid the CUDA download:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#
+# Version bounds mirror the Python 3.11/3.12 support window used by CI.
+torch>=2.4,<3
+sentence-transformers>=3.0,<6

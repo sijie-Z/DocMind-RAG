@@ -58,6 +58,7 @@ test-frontend-coverage: ## Run frontend tests with coverage
 # === RAG 评估（#208）===
 # CI 门禁专用评估索引（固定名；seed --recreate 先删后建的就是它）
 EVAL_CI_INDEX := docmind_knowledge_eval_ci_v1
+EVAL_CI_RERANK_BASELINE := evals/baselines/ci_rerank_baseline.json
 
 eval: ## Run RAG retrieval eval (live ES + live embeddings, #208; see backend/docs/eval-gate-phase1.md)
 	cd $(BACKEND_DIR) && python -m evals run $(ARGS)
@@ -65,15 +66,19 @@ eval: ## Run RAG retrieval eval (live ES + live embeddings, #208; see backend/do
 eval-check: ## Validate the golden set only (no ES/network, #208)
 	cd $(BACKEND_DIR) && python -m evals check
 
-eval-ci: ## CI 评估门禁（#208 第⑤步）：确定性重建索引 → 伪嵌入跑分 → 对基线比对（红=非零退出；需 ES 8.11，无需 Ollama）
+eval-ci: ## CI 评估门禁（#208 第⑤步）：确定性重建索引 → 伪嵌入跑分 → 检索门禁 + rerank 门禁（红=非零退出；需 ES 8.11，无需 Ollama/torch）
 	cd $(BACKEND_DIR) && python -m evals seed --recreate --embedding fake --index $(EVAL_CI_INDEX) $(ARGS)
 	cd $(BACKEND_DIR) && python -m evals run --embedding fake --index $(EVAL_CI_INDEX) --out evals/reports/ci
 	cd $(BACKEND_DIR) && python -m evals compare --report evals/reports/ci/latest.json --baseline evals/baselines/ci_baseline.json
+	cd $(BACKEND_DIR) && python -m evals run --embedding fake --index $(EVAL_CI_INDEX) --rerank fake --out evals/reports/ci-rerank
+	cd $(BACKEND_DIR) && python -m evals compare --report evals/reports/ci-rerank/latest.json --baseline $(EVAL_CI_RERANK_BASELINE)
 
-eval-ci-baseline: ## 有意识更新 CI 基线（重跑并重盖 ci_baseline.json；改基线=显式 PR 行为，评审可见）
+eval-ci-baseline: ## 有意识更新 CI 基线（重跑并重盖 ci_baseline.json + ci_rerank_baseline.json；改基线=显式 PR 行为，评审可见）
 	cd $(BACKEND_DIR) && python -m evals seed --recreate --embedding fake --index $(EVAL_CI_INDEX) $(ARGS)
 	cd $(BACKEND_DIR) && python -m evals run --embedding fake --index $(EVAL_CI_INDEX) --out evals/reports/ci
 	cd $(BACKEND_DIR) && python -m evals compare --report evals/reports/ci/latest.json --baseline evals/baselines/ci_baseline.json --update-baseline
+	cd $(BACKEND_DIR) && python -m evals run --embedding fake --index $(EVAL_CI_INDEX) --rerank fake --out evals/reports/ci-rerank
+	cd $(BACKEND_DIR) && python -m evals compare --report evals/reports/ci-rerank/latest.json --baseline $(EVAL_CI_RERANK_BASELINE) --update-baseline
 
 review-eval: ## 核验 golden set（离线、确定性）：三张表 + 基线比对（红=回归或未登记提升）
 	cd $(BACKEND_DIR) && python -m evals.review_golden
