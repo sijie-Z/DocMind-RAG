@@ -1,0 +1,437 @@
+"""工作流触发器调度器（批次七十二）。
+
+扫描 ``workflow_triggers`` 中到点的 schedule 触发器，**原子领取**后执行：
+
+- 领取 = 同一事务内插入 ``workflow_trigger_runs(trigger_id, scheduled_for)``
+  （唯一约束）+ 条件 UPDATE 推进 ``next_run_at``（WHERE enabled AND
+  next_run_at = 读取值）。唯一约束冲突 → 另一个实例已领取，直接跳过：
+  同一 scheduled_for 全集群只执行一次。
+- 工作流停用/删除、固定版本丢失、触发器与工作流组织不一致 → 自动停用
+  （reconcile，每个 tick 执行一次）。
+- 单工作流并发上限：达到上限的到点运行记 ``skipped``（不排队，语义与
+  scheduled_tasks 的重叠跳过一致），时刻表照常推进。
+- 失败重试：同一运行记录内重试（``attempts`` 列），次数用尽后通知创建者；
+  配额拒绝不重试（重试也不会通过）。
+
+已知边界（明确记录，不静默）：单工作流并发上限是 **check-then-insert**
+（先 COUNT running 再插入），不是数据库槽位锁。单进程内 tick 串行，因此
+定时触发路径在本副本内不会越限；但同一瞬间的多个 Webhook 请求或**多副本**
+部署的调度器可能同时越过上限。多副本生产部署应使用外部调度或后续引入
+``(workflow_id, slot)`` 唯一键；同一 ``scheduled_for`` 的原子去重不受此影响。
+
+可测性：``clock`` / ``session_factory`` / ``executor`` / ``notifier`` / ``sleep``
+全部可注入；行为测试直接调 ``tick_once()``，不跑真实循环、不 sleep。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+
+from app.core.config import settings
+from app.core.database import AsyncSessionLocal
+from app.core.time_utils import utcnow
+from app.exceptions import QuotaExceededError
+from app.models.user import User
+from app.models.workflow import Workflow, WorkflowVersion
+from app.models.workflow_trigger import WorkflowTrigger, WorkflowTriggerRun
+from app.services.scheduler.schedule import as_naive_utc
+from app.services.workflow_trigger_service import (
+    TriggerExecutionOutcome,
+    execute_trigger,
+    next_run_after,
+)
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "TriggerClaim",
+    "WorkflowTriggerScheduler",
+    "send_trigger_notification",
+    "workflow_trigger_scheduler",
+]
+
+
+@dataclass(frozen=True)
+class TriggerClaim:
+    """一次成功领取的到点运行（脱离 ORM 会话后仍可用）。"""
+
+    run_id: int
+    trigger_id: int
+    workflow_id: int
+    trigger_name: str
+    scheduled_for: datetime
+    fired_at: datetime
+    input_data: dict
+
+
+async def send_trigger_notification(
+    trigger_id: int, status: str, error: str | None, execution_id: int | None
+) -> None:
+    """向创建者发站内通知；不包含 secret 或 webhook 正文。"""
+    from app.api.v1.endpoints.notifications import create_notification
+
+    async with AsyncSessionLocal() as db:
+        trigger = await db.get(WorkflowTrigger, trigger_id)
+        if trigger is None:
+            return
+        failure = status in {"failed", "quota_exceeded"}
+        title = f"工作流触发器运行{'失败' if failure else status}"
+        parts = [f"触发器 #{trigger.id}（工作流 #{trigger.workflow_id}）状态：{status}。"]
+        if error:
+            parts.append(f"原因：{error[:300]}")
+        if execution_id is not None:
+            parts.append(f"执行记录：{execution_id}")
+        await create_notification(
+            db,
+            user_id=trigger.created_by,
+            title=title,
+            content=" ".join(parts),
+            type="workflow_trigger",
+            target_route="Workflow",
+            target_id=str(execution_id or trigger.id),
+        )
+
+
+class WorkflowTriggerScheduler:
+    """调度引擎；生产用模块级单例 ``workflow_trigger_scheduler``。"""
+
+    def __init__(
+        self,
+        *,
+        clock=None,
+        poll_seconds: int | None = None,
+        executor=None,
+        notifier=None,
+        session_factory=None,
+        sleep=None,
+    ) -> None:
+        self._clock = clock or utcnow
+        self._poll_seconds = poll_seconds
+        self._execute = executor or execute_trigger
+        self._notify = notifier or send_trigger_notification
+        self._session_factory = session_factory
+        self._sleep = sleep or asyncio.sleep
+        self._lock = asyncio.Lock()
+        self._in_flight: dict[int, asyncio.Task] = {}
+
+    def now(self) -> datetime:
+        return as_naive_utc(self._clock())
+
+    def _session(self):
+        factory = self._session_factory or AsyncSessionLocal
+        return factory()
+
+    @property
+    def poll_seconds(self) -> int:
+        if self._poll_seconds is not None:
+            return max(1, int(self._poll_seconds))
+        return max(5, int(settings.WORKFLOW_TRIGGER_POLL_SECONDS))
+
+    @property
+    def in_flight_count(self) -> int:
+        return sum(1 for task in self._in_flight.values() if not task.done())
+
+    # ── 循环 ────────────────────────────────────────────────────────
+
+    async def run_loop(self) -> None:
+        while True:
+            try:
+                await self.tick_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:  # noqa: BLE001 — 单次 tick 失败不终止循环
+                logger.error("工作流触发器调度 tick 异常: %s", exc)
+            try:
+                await self._sleep(self.poll_seconds)
+            except asyncio.CancelledError:
+                break
+
+    async def wait_for_idle(self) -> None:
+        tasks = list(self._in_flight.values())
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def tick_once(self, now: datetime | None = None) -> list[int]:
+        """扫描并领取到点触发器；返回本次发起执行的触发器 id 列表。"""
+        now = as_naive_utc(now) if now is not None else self.now()
+        async with self._lock:
+            await self._reconcile(now)
+            due = await self._load_due(now)
+            fired: list[int] = []
+            for row in due:
+                claim = await self._claim(row, now)
+                if claim is None:
+                    continue
+                task = asyncio.create_task(self._execute_and_finalize(claim))
+                self._in_flight[claim.trigger_id] = task
+                task.add_done_callback(
+                    lambda t, tid=claim.trigger_id: (
+                        self._in_flight.pop(tid, None) if self._in_flight.get(tid) is t else None
+                    )
+                )
+                fired.append(claim.trigger_id)
+            return fired
+
+    # ── 扫描 / 自动停用 ────────────────────────────────────────────
+
+    async def _reconcile(self, now: datetime) -> list[int]:
+        """自动停用失效触发器（工作流停用/删除、组织漂移、固定版本丢失）。
+
+        同时清理「僵尸运行」：进程崩溃/重启后遗留的 running 运行记录超过
+        时间预算（+60s 宽限）即收口为 failed——否则并发上限会被永久占满。
+        """
+        disabled: list[int] = []
+        # 一次运行允许 (重试次数+1) 次尝试，每次最多运行预算；僵尸判定必须
+        # 覆盖整条重试链，否则会把仍在进行的重试误杀并提前释放并发槽。
+        attempts_budget = max(0, int(settings.WORKFLOW_TRIGGER_MAX_RETRIES)) + 1
+        stale_cutoff = now - timedelta(
+            seconds=max(1, int(settings.WORKFLOW_TRIGGER_MAX_RUNTIME_SECONDS)) * attempts_budget
+            + 60
+        )
+        async with self._session() as db:
+            stale_result = await db.execute(
+                update(WorkflowTriggerRun)
+                .where(
+                    WorkflowTriggerRun.status == "running",
+                    WorkflowTriggerRun.created_at < stale_cutoff,
+                )
+                .values(
+                    status="failed",
+                    error="执行中断（超过运行预算，进程可能重启）",
+                    finished_at=now,
+                )
+            )
+            rows = (
+                await db.execute(
+                    select(WorkflowTrigger, Workflow)
+                    .outerjoin(Workflow, Workflow.id == WorkflowTrigger.workflow_id)
+                    .where(WorkflowTrigger.enabled.is_(True))
+                )
+            ).all()
+            version_cache: dict[int, set[int]] = {}
+            for trigger, workflow in rows:
+                reason: str | None = None
+                if workflow is None or not workflow.is_active:
+                    reason = "workflow_inactive"
+                elif workflow.organization_id != trigger.organization_id:
+                    reason = "organization_mismatch"
+                elif trigger.workflow_version_id is not None:
+                    if trigger.workflow_id not in version_cache:
+                        version_ids = (
+                            await db.execute(
+                                select(WorkflowVersion.id).where(
+                                    WorkflowVersion.workflow_id == trigger.workflow_id
+                                )
+                            )
+                        ).scalars()
+                        version_cache[trigger.workflow_id] = set(version_ids)
+                    if trigger.workflow_version_id not in version_cache[trigger.workflow_id]:
+                        reason = "version_missing"
+                if reason is None:
+                    continue
+                trigger.enabled = False
+                trigger.next_run_at = None
+                trigger.last_status = "auto_disabled"
+                disabled.append(trigger.id)
+            if disabled or (stale_result.rowcount or 0) > 0:
+                await db.commit()
+                if disabled:
+                    logger.warning(
+                        "工作流触发器自动停用 %s 个（工作流停用/版本丢失/组织漂移）",
+                        len(disabled),
+                    )
+        for trigger_id in disabled:
+            try:
+                await self._notify(trigger_id, "auto_disabled", None, None)
+            except Exception as exc:  # noqa: BLE001 — 通知失败不影响停用结果
+                logger.warning("触发器 %s 自动停用通知失败: %s", trigger_id, exc)
+        return disabled
+
+    async def _load_due(self, now: datetime) -> list:
+        async with self._session() as db:
+            result = await db.execute(
+                select(
+                    WorkflowTrigger.id,
+                    WorkflowTrigger.workflow_id,
+                    WorkflowTrigger.cron,
+                    WorkflowTrigger.timezone,
+                    WorkflowTrigger.next_run_at,
+                    WorkflowTrigger.input_mapping_json,
+                )
+                .join(Workflow, Workflow.id == WorkflowTrigger.workflow_id)
+                .join(User, User.id == WorkflowTrigger.created_by)
+                .where(
+                    WorkflowTrigger.enabled.is_(True),
+                    WorkflowTrigger.trigger_type == "schedule",
+                    WorkflowTrigger.next_run_at.isnot(None),
+                    WorkflowTrigger.next_run_at <= now,
+                    Workflow.is_active.is_(True),
+                    User.is_active.is_(True),
+                )
+                .order_by(WorkflowTrigger.next_run_at, WorkflowTrigger.id)
+            )
+            return list(result.all())
+
+    # ── 原子领取 ────────────────────────────────────────────────────
+
+    async def _claim(self, row, now: datetime) -> TriggerClaim | None:
+        cron = row.cron or ""
+        next_run = next_run_after(cron, row.timezone or "UTC", now)
+        if next_run is None:
+            # cron 存量数据损坏：停用而不是每个 tick 空转。
+            async with self._session() as db:
+                trigger = await db.get(WorkflowTrigger, row.id)
+                if trigger is not None:
+                    trigger.enabled = False
+                    trigger.next_run_at = None
+                    trigger.last_status = "auto_disabled"
+                    await db.commit()
+            return None
+
+        scheduled_for = as_naive_utc(row.next_run_at)
+        limit = max(1, int(settings.WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_WORKFLOW))
+        async with self._session() as db:
+            running = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(WorkflowTriggerRun)
+                    .join(WorkflowTrigger, WorkflowTrigger.id == WorkflowTriggerRun.trigger_id)
+                    .where(
+                        WorkflowTrigger.workflow_id == row.workflow_id,
+                        WorkflowTriggerRun.status == "running",
+                    )
+                )
+            ).scalar_one()
+            skipped = running >= limit
+            run = WorkflowTriggerRun(
+                trigger_id=row.id,
+                status="skipped" if skipped else "running",
+                scheduled_for=scheduled_for,
+                started_at=None if skipped else now,
+                finished_at=now if skipped else None,
+                error=(f"工作流并发上限 {limit} 已达，本次跳过" if skipped else None),
+            )
+            db.add(run)
+            try:
+                await db.flush()
+            except IntegrityError:
+                # 另一实例已为同一 scheduled_for 建立运行记录：去重生效。
+                await db.rollback()
+                return None
+            run_id = run.id
+
+            values = {
+                "next_run_at": next_run,
+                "last_status": "skipped" if skipped else "running",
+            }
+            if not skipped:
+                values["last_run_at"] = now
+            result = await db.execute(
+                update(WorkflowTrigger)
+                .where(
+                    WorkflowTrigger.id == row.id,
+                    WorkflowTrigger.enabled.is_(True),
+                    WorkflowTrigger.next_run_at == scheduled_for,
+                )
+                .values(**values)
+            )
+            if result.rowcount is None or result.rowcount <= 0:
+                await db.rollback()
+                return None
+            await db.commit()
+            if skipped:
+                logger.warning("工作流触发器 %s 到点但工作流并发上限已达，本次跳过", row.id)
+                return None
+            return TriggerClaim(
+                run_id=run_id,
+                trigger_id=row.id,
+                workflow_id=row.workflow_id,
+                trigger_name=f"#{row.id}",
+                scheduled_for=scheduled_for,
+                fired_at=now,
+                input_data=dict(row.input_mapping_json or {}),
+            )
+
+    # ── 执行 + 重试 + 收尾 ─────────────────────────────────────────
+
+    async def _execute_and_finalize(self, claim: TriggerClaim) -> None:
+        retries = max(0, int(settings.WORKFLOW_TRIGGER_MAX_RETRIES))
+        attempts = 0
+        outcome: TriggerExecutionOutcome | None = None
+        while attempts <= retries:
+            attempts += 1
+            try:
+                outcome = await self._execute(
+                    claim.trigger_id,
+                    input_data=claim.input_data,
+                    is_test=False,
+                    session_factory=self._session_factory,
+                )
+            except QuotaExceededError as exc:
+                # 配额拒绝不重试：重试不会改变配额。不记录异常 detail 里的用量数据。
+                outcome = TriggerExecutionOutcome("quota_exceeded", None, error=exc.message)
+                break
+            except asyncio.CancelledError:
+                outcome = TriggerExecutionOutcome("failed", None, error="执行被取消")
+                break
+            except Exception as exc:  # noqa: BLE001 — 执行器异常按失败收口
+                outcome = TriggerExecutionOutcome(
+                    "failed", None, error=f"{type(exc).__name__}: {exc}"
+                )
+            if outcome.status in {"success", "paused", "cancelled"}:
+                # 取消是终态（与引擎语义一致），绝不重试。
+                break
+            if attempts > retries:
+                break
+            logger.warning(
+                "工作流触发器 %s 第 %s 次尝试失败，准备重试: %s",
+                claim.trigger_id,
+                attempts,
+                outcome.error,
+            )
+
+        assert outcome is not None
+        error_text = outcome.error[:2000] if outcome.error else None
+        finished_at = None if outcome.status == "paused" else self.now()
+        try:
+            async with self._session() as db:
+                run = await db.get(WorkflowTriggerRun, claim.run_id)
+                if run is not None:
+                    run.status = outcome.status
+                    run.execution_id = outcome.execution_id
+                    run.attempts = attempts
+                    run.error = error_text
+                    run.finished_at = finished_at
+                trigger = await db.get(WorkflowTrigger, claim.trigger_id)
+                if trigger is not None:
+                    trigger.last_run_at = claim.fired_at
+                    trigger.last_status = outcome.status
+                await db.commit()
+        except Exception:  # noqa: BLE001 — 结果落库失败不能吞掉日志
+            logger.exception("工作流触发器 %s 运行结果落库失败", claim.trigger_id)
+
+        if outcome.status in {"failed", "quota_exceeded"}:
+            try:
+                await self._notify(
+                    claim.trigger_id, outcome.status, outcome.error, outcome.execution_id
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("触发器 %s 失败通知发送失败: %s", claim.trigger_id, exc)
+
+        logger.info(
+            "工作流触发器 %s 运行结束: status=%s attempts=%s execution=%s",
+            claim.trigger_id,
+            outcome.status,
+            attempts,
+            outcome.execution_id,
+        )
+
+
+# 生产单例（lifespan 门控启动）
+workflow_trigger_scheduler = WorkflowTriggerScheduler()

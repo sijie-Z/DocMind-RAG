@@ -41,6 +41,7 @@
     "slashCmd.cmdDesc.",
     "slashCmd.desc.",
     "slashCmd.tpl.",
-    "workflow.history.status."
+    "workflow.history.status.",
+    "workflow.triggers.status."
   ]
 }

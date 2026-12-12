@@ -234,10 +234,10 @@ DocMind/
 │   │   │   └── tools/               #   扩展工具（22 个；合计 33 个内置工具）
 │   │   ├── rag/                     # 检索管线：retriever / reranker / pipeline / cache
 │   │   ├── api/v1/
-│   │   │   ├── router.py            # 主路由（注册 42 个模块）
-│   │   │   └── endpoints/           # 端点实现（42 个文件）
-│   │   ├── services/                # 业务服务层（79 个服务）
-│   │   ├── models/                  # ORM 模型（44 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   │   ├── router.py            # 主路由（注册 44 个模块）
+│   │   │   └── endpoints/           # 端点实现（44 个文件）
+│   │   ├── services/                # 业务服务层（81 个服务）
+│   │   ├── models/                  # ORM 模型（45 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）
 │   ├── alembic/                     # 数据库迁移
@@ -252,7 +252,7 @@ DocMind/
 
 ### 🌐 API 层 (`backend/app/api/v1/`)
 
-42 个端点模块，统一 `/api/v1` 前缀：
+44 个端点模块，统一 `/api/v1` 前缀：
 | 模块 | 路由前缀 | 说明 |
 |------|----------|------|
 | 认证 | `/auth` | 注册、登录、刷新 Token、密码重置、登出 |
@@ -283,6 +283,8 @@ DocMind/
 | Token 用量 | `/token-usage` | 使用追踪 + 报告 |
 | 操作手册 | `/manuals` | 系统手册管理 |
 | 工作流 | `/workflows` | 工作流 CRUD、执行、调试、节点定义 |
+| 工作流触发器 | `/workflows/{id}/triggers` | cron 定时 / 签名 Webhook 触发器 CRUD、启停、轮换、测试触发、运行历史 |
+| 工作流 Webhook 入站 | `/workflow-hooks` | 公开 Webhook 入口（token 定位 + HMAC 验签 + 防重放） |
 | 定时任务 | `/scheduled-tasks` | 定时任务 CRUD、暂停/恢复与手动触发 |
 | LLM 配置（已弃用） | `/llm-config` | 工作流全局配置入口已移除；端点标 deprecated，待统一 Provider 层落地后删除 |
 | 技能库 | `/curated-skills` | 技能发现与管理 |
@@ -602,7 +604,7 @@ make eval-ci                                    # 评测门禁（CI 同口径）
 cd ../frontend && npm run test                  # 前端测试
 ```
 
-测试口径（代码派生，2026-12-12）：后端 **607 个测试文件**、前端 **328 个测试文件**，合计 **935 个测试文件**（由 `docs/facts.json` 在 CI 自动校验）。通过/跳过/失败数以 CI 为唯一真源，本页不再记录易失的 passed 快照；口径见 `docs/METRICS.md`。
+测试口径（代码派生，2026-12-12）：后端 **614 个测试文件**、前端 **329 个测试文件**，合计 **943 个测试文件**（由 `docs/facts.json` 在 CI 自动校验）。通过/跳过/失败数以 CI 为唯一真源，本页不再记录易失的 passed 快照；口径见 `docs/METRICS.md`。
 
 ---
 

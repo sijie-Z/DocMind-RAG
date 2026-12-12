@@ -82,3 +82,14 @@ e7e4e3bb5259431c0f4c9675059305ec07d0d310:.github/workflows/ci-fast.yml:generic-a
 # 批次六十八·RFC 6238 公开测试向量（TOTP Base32 secret 为公开标准值，非凭据；
 # 后续提交已改为由低熵 ASCII 在运行时派生，仅历史提交指纹留存）。
 f72a16c8d68e0477b79f3995307c6de887391dce:backend/tests/unit/test_batch68_totp_mfa.py:generic-api-key:35
+# 批次七十二·工作流触发器前端测试的一次性 token 夹具。历史提交 a522a302 使用
+# 高熵假值 tok_plain_once_42（generic-api-key 命中）；后续提交已改为低熵
+# test-token-test-token，仅保留该历史指纹，不重写历史。
+a522a302b31badb50097384b36040eeb49bbe549:frontend/src/views/workflow/__tests__/workflowTriggerPanel.test.ts:generic-api-key:86
+# 批次七十三·评测平台测试的 AWS 假 token（evaluation fakes，非真实凭据）。
+# 该提交在 feat/competitor-batch73 分支；PR CI 全历史扫描会检出，按精确
+# commit:path:rule:line 指纹放行，等待 batch73 自行替换为低熵假值。
+e7fe783bc50c1c0d1f22353e61da193f6d37fa50:backend/tests/api/test_batch73_eval_service.py:aws-access-token:125
+e7fe783bc50c1c0d1f22353e61da193f6d37fa50:backend/tests/api/test_batch73_eval_service.py:aws-access-token:233
+e7fe783bc50c1c0d1f22353e61da193f6d37fa50:backend/tests/api/test_batch73_eval_service.py:aws-access-token:250
+e7fe783bc50c1c0d1f22353e61da193f6d37fa50:backend/tests/api/test_batch73_evaluation_api.py:aws-access-token:248

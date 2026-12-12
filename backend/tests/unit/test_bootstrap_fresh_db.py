@@ -248,7 +248,10 @@ async def test_guarded_legacy_database_still_requires_explicit_adoption(
     async with engine.begin() as conn:
         await conn.run_sync(database_module.Base.metadata.create_all)
     tables_before = _table_names(db_path)
-    assert len(tables_before) == 98
+    # 不硬编码表数：create_all 的产物必须与 ORM 元数据完全一致。新增迁移/模型
+    # 时本断言自动跟随；legacy 收养语义（无 revision、不得自动 stamp/upgrade）
+    # 由下方断言保持。
+    assert tables_before == set(database_module.Base.metadata.tables)
     assert _revision_rows(db_path) is None
 
     create_all = _spy_create_all(monkeypatch)
