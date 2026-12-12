@@ -193,6 +193,9 @@ def test_product_definition_image_capability_matches_code():
             "911 个后端测试",
             "111 个前端测试",
             "89 个测试文件",
+            "607 个测试文件",
+            "328 个测试文件",
+            "935 个测试文件",
             "guest 账号自动初始化",
             "2223",
             "861",
@@ -203,9 +206,9 @@ def test_product_definition_image_capability_matches_code():
         "docs/product-definition.md",
         [
             "OCR",
-            "607 个测试文件",
-            "328 个测试文件",
-            "合计 935 个测试文件",
+            "614 个测试文件",
+            "329 个测试文件",
+            "合计 943 个测试文件",
             "ENABLE_DEMO_ACCOUNT",
             "ENABLE_ENSURE_DEMO_ENDPOINT",
         ],
@@ -219,7 +222,7 @@ def test_product_definition_image_capability_matches_code():
 
 
 def test_architecture_numbers_match_code():
-    """架构页数字与代码一致：33 个内置工具（默认注入 10 个）、42 个路由模块，且不得虚报 Celery。"""
+    """架构页数字与代码一致：33 个内置工具（默认注入 10 个）、44 个路由模块，且不得虚报 Celery。"""
     _assert_absent(
         "docs/architecture.html",
         [
@@ -256,6 +259,8 @@ def test_architecture_numbers_match_code():
             "40 个路由模块",
             "41 API 模块",
             "41 个路由模块",
+            "42 API 模块",
+            "42 个路由模块",
             "39 个内置工具",
             "FastAPI · 19 模块",
             "Celery",
@@ -267,8 +272,8 @@ def test_architecture_numbers_match_code():
             "33 个内置工具",
             "默认注入 10 个工具",
             "基础工具（11 个）",
-            "42 API 模块",
-            "42 个路由模块",
+            "44 API 模块",
+            "44 个路由模块",
         ],
     )
     # 静态注册数 = 非隐藏 @register_tool 数（issue #509：hidden=True 的合并旧名
@@ -318,7 +323,7 @@ def test_index_page_stats_are_current():
     )
     _assert_present(
         "docs/index.html",
-        ["v1.25", "941", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">44<'],
+        ["v1.25", "943", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">44<'],
     )
 
 
