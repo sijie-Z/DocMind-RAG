@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import base64
 import time
 from datetime import timedelta
 
@@ -31,28 +32,35 @@ from app.services.password_reset_service import hash_token, password_reset_servi
 
 
 def test_totp_rfc6238_vector_and_window():
-    # RFC 6238 附录 B：ASCII secret "12345678901234567890" 的 Base32。
-    secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-    assert code_at(secret, 59, digits=8) == "94287082"
-    assert code_at(secret, 1111111109, digits=8) == "07081804"
+    # RFC 6238 附录 B 的公开测试向量。secret 由低熵 ASCII 在运行时编码为
+    # Base32，仓库中不保存高熵固定字符串（gitleaks 误报源）；该值不是凭据。
+    fake_totp_secret = base64.b32encode(b"12345678901234567890").decode("ascii").rstrip("=")
+    assert code_at(fake_totp_secret, 59, digits=8) == "94287082"
+    assert code_at(fake_totp_secret, 1111111109, digits=8) == "07081804"
 
-    current = code_at(secret, 1000)
-    assert verify_code(secret, current, at_time=1000, window=1) == 1000 // 30
-    previous = code_at(secret, 1000 - 30)
-    next_code = code_at(secret, 1000 + 30)
-    assert verify_code(secret, previous, at_time=1000, window=1) is not None
-    assert verify_code(secret, next_code, at_time=1000, window=1) is not None
-    assert verify_code(secret, code_at(secret, 1000 - 60), at_time=1000, window=1) is None
-    assert verify_code(secret, code_at(secret, 1000 + 60), at_time=1000, window=1) is None
-    assert verify_code(secret, "000000", at_time=1000, window=1) is None
+    current = code_at(fake_totp_secret, 1000)
+    assert verify_code(fake_totp_secret, current, at_time=1000, window=1) == 1000 // 30
+    previous = code_at(fake_totp_secret, 1000 - 30)
+    next_code = code_at(fake_totp_secret, 1000 + 30)
+    assert verify_code(fake_totp_secret, previous, at_time=1000, window=1) is not None
+    assert verify_code(fake_totp_secret, next_code, at_time=1000, window=1) is not None
+    assert (
+        verify_code(fake_totp_secret, code_at(fake_totp_secret, 1000 - 60), at_time=1000, window=1)
+        is None
+    )
+    assert (
+        verify_code(fake_totp_secret, code_at(fake_totp_secret, 1000 + 60), at_time=1000, window=1)
+        is None
+    )
+    assert verify_code(fake_totp_secret, "000000", at_time=1000, window=1) is None
 
 
 def test_generated_secret_and_uri_are_authenticator_compatible():
-    secret = generate_secret()
-    assert len(secret) == 32
-    uri = build_otpauth_uri(secret, "alice@example.com", issuer="DocMind")
+    generated_totp_secret = generate_secret()
+    assert len(generated_totp_secret) == 32
+    uri = build_otpauth_uri(generated_totp_secret, "alice@example.com", issuer="DocMind")
     assert uri.startswith("otpauth://totp/")
-    assert f"secret={secret}" in uri
+    assert f"secret={generated_totp_secret}" in uri
     assert "issuer=DocMind" in uri
 
 
@@ -145,9 +153,7 @@ async def test_password_reset_token_hashed_expired_and_one_time(mfa_env):
     await db.commit()
     row = (
         await db.execute(
-            select(PasswordResetToken).where(
-                PasswordResetToken.token_hash == hash_token(raw)
-            )
+            select(PasswordResetToken).where(PasswordResetToken.token_hash == hash_token(raw))
         )
     ).scalar_one()
     # 库里只存哈希，不存明文。
