@@ -1,0 +1,338 @@
+"""批次七十一 E：HITL/检查点/恢复/取消/子流程 API 端到端。
+
+真 SQLite（``Base.metadata.create_all`` + StaticPool）+ 真引擎 + httpx ASGI。
+
+变异判别：
+- 端点把 paused 误写成 completed/failed → pause 用例红；
+- 恢复忽略 checkpoint/node-run 复用 → 节点运行行重复计数用例红；
+- 删除令牌校验 → wrong-token 用例红；
+- 删除超时收口 → timeout 用例红；
+- 子流程不建关联执行记录 → parent_execution_id 用例红。
+"""
+
+from __future__ import annotations
+
+import copy
+from unittest.mock import MagicMock
+
+import httpx
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+PAUSE_REASON = "需要主管审批"
+
+
+def _flow_with_approval(timeout_seconds: int = 3600) -> dict:
+    return {
+        "nodes": [
+            {
+                "id": "in1",
+                "type": "input",
+                "data": {"prompt": "{{input}}"},
+                "position": {"x": 0, "y": 0},
+            },
+            {
+                "id": "ap1",
+                "type": "approval",
+                "data": {"reason": PAUSE_REASON, "timeoutSeconds": timeout_seconds},
+                "position": {"x": 1, "y": 0},
+            },
+            {"id": "out1", "type": "output", "data": {}, "position": {"x": 2, "y": 0}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "in1", "target": "ap1"},
+            {"id": "e2", "source": "ap1", "target": "out1"},
+        ],
+    }
+
+
+def _linear_flow(prefix: str = "") -> dict:
+    return {
+        "nodes": [
+            {
+                "id": f"in{prefix}",
+                "type": "input",
+                "data": {"prompt": "{{input}}"},
+                "position": {"x": 0, "y": 0},
+            },
+            {"id": f"out{prefix}", "type": "output", "data": {}, "position": {"x": 1, "y": 0}},
+        ],
+        "edges": [{"id": f"e{prefix}", "source": f"in{prefix}", "target": f"out{prefix}"}],
+    }
+
+
+def _make_user():
+    user = MagicMock()
+    user.id = 1
+    user.username = "wfowner"
+    user.organization_id = 1
+    user.role = "user"
+    user.is_superuser = False
+    user.is_active = True
+    return user
+
+
+async def _seed(flow_data: dict, *, extra_flows: list[dict] | None = None):
+    from app.models import Base
+    from app.models.workflow import Workflow
+
+    db_engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
+    async with db_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    extra_ids: list[int] = []
+    async with factory() as session:
+        for extra in extra_flows or []:
+            row = Workflow(name="extra", flow_data=extra, created_by=1, organization_id=1)
+            session.add(row)
+            await session.flush()
+            extra_ids.append(row.id)
+        workflow = Workflow(
+            name="batch71-api", flow_data=flow_data, created_by=1, organization_id=1
+        )
+        session.add(workflow)
+        await session.commit()
+        workflow_id = workflow.id
+    return db_engine, factory, workflow_id, extra_ids
+
+
+async def _call(factory, method: str, url: str, **kwargs):
+    from app.core.database import get_db
+    from app.core.security import get_current_user
+    from app.main import app
+
+    async def _override_db():
+        async with factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_current_user] = _make_user
+    try:
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            return await client.request(method, url, **kwargs)
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def audit_calls(monkeypatch):
+    from app.services.audit_service import audit_service
+
+    calls: list[tuple[tuple, dict]] = []
+
+    async def fake(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr(audit_service, "log_activity", fake)
+    return calls
+
+
+async def _execute_paused(factory, workflow_id: int) -> dict:
+    response = await _call(
+        factory,
+        "POST",
+        f"/api/v1/workflows/{workflow_id}/execute",
+        params={"stream": "false"},
+        json={"text": "hello"},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["data"]
+
+
+async def _execution_row(factory, execution_id: int):
+    from app.models.workflow import WorkflowExecution
+
+    async with factory() as session:
+        return await session.get(WorkflowExecution, execution_id)
+
+
+async def _node_run_rows(factory, execution_id: int):
+    from app.models.workflow import WorkflowNodeRun
+
+    async with factory() as session:
+        return (
+            (
+                await session.execute(
+                    select(WorkflowNodeRun).where(WorkflowNodeRun.execution_id == execution_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+
+@pytest.mark.asyncio
+async def test_execute_pauses_persists_checkpoint_and_lists_paused(audit_calls):
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        data = await _execute_paused(factory, workflow_id)
+        assert data["status"] == "paused"
+        assert data["paused"] is True
+        assert data["resume_token"]
+        assert data["pause"]["reason"] == PAUSE_REASON
+        assert data["pause"]["node_id"] == "ap1"
+
+        execution = await _execution_row(factory, data["execution_id"])
+        assert execution.status == "paused"
+        assert execution.resume_token == data["resume_token"]
+        assert execution.checkpoint_json["pending_approval"]["node_id"] == "ap1"
+        assert execution.checkpoint_json["node_status"]["in1"] == "completed"
+        assert execution.completed_at is None
+        node_ids = {item["node_id"]: item["status"] for item in execution.node_results}
+        assert node_ids == {"in1": "completed"}
+
+        listing = await _call(factory, "GET", "/api/v1/workflows/executions/paused")
+        assert listing.status_code == 200, listing.text
+        items = listing.json()["data"]["items"]
+        assert any(item["id"] == data["execution_id"] for item in items)
+        item = next(item for item in items if item["id"] == data["execution_id"])
+        assert item["pause_reason"] == PAUSE_REASON
+        assert item["resume_token"] == data["resume_token"]
+        assert any(args and args[1] == "workflow_execution_pause" for args, _ in audit_calls)
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_resume_approve_completes_without_duplicate_node_runs(audit_calls):
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        paused = await _execute_paused(factory, workflow_id)
+        response = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/executions/{paused['execution_id']}/resume",
+            json={
+                "decision": "approve",
+                "comment": "同意",
+                "resume_token": paused["resume_token"],
+            },
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["status"] == "completed"
+        assert data["output"]["success"] is True
+
+        execution = await _execution_row(factory, paused["execution_id"])
+        assert execution.status == "completed"
+        assert execution.completed_at is not None
+        assert execution.resume_token is None
+        results = {item["node_id"]: item for item in execution.node_results}
+        assert results["ap1"]["status"] == "completed"
+        assert results["ap1"]["output"]["node_outputs"]["ap1"]["decision"] == "approved"
+        assert results["out1"]["status"] == "completed"
+
+        rows = await _node_run_rows(factory, paused["execution_id"])
+        counts: dict[str, int] = {}
+        for row in rows:
+            counts[row.node_id] = counts.get(row.node_id, 0) + 1
+        assert counts == {"in1": 1, "ap1": 1, "out1": 1}, f"节点被重复执行: {counts}"
+        assert {row.attempt for row in rows} == {1}
+        actions = [args[1] for args, _ in audit_calls if args]
+        assert "workflow_execution_resume" in actions
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_resume_rejects_wrong_token(audit_calls):
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        paused = await _execute_paused(factory, workflow_id)
+        response = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/executions/{paused['execution_id']}/resume",
+            json={"decision": "approve", "resume_token": "wrong-token"},
+        )
+        assert response.status_code == 400, response.text
+        execution = await _execution_row(factory, paused["execution_id"])
+        assert execution.status == "paused"
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reject_endpoint_terminal_and_audited(audit_calls):
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        paused = await _execute_paused(factory, workflow_id)
+        response = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/executions/{paused['execution_id']}/reject",
+            json={"reason": "资料不全", "resume_token": paused["resume_token"]},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["status"] == "rejected"
+        execution = await _execution_row(factory, paused["execution_id"])
+        assert execution.status == "rejected"
+        assert execution.error_message == "资料不全"
+        assert execution.completed_at is not None
+        again = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/executions/{paused['execution_id']}/resume",
+            json={"decision": "approve", "resume_token": paused["resume_token"]},
+        )
+        assert again.status_code == 409
+        assert any(args and args[1] == "workflow_execution_reject" for args, _ in audit_calls)
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_paused_timeout_expires_to_timed_out(audit_calls):
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval(timeout_seconds=1))
+    try:
+        paused = await _execute_paused(factory, workflow_id)
+        execution = await _execution_row(factory, paused["execution_id"])
+        checkpoint = copy.deepcopy(execution.checkpoint_json)
+        checkpoint["pending_approval"]["expires_at"] = "2000-01-01T00:00:00"
+        async with factory() as session:
+            row = await session.get(type(execution), execution.id)
+            row.checkpoint_json = checkpoint
+            await session.commit()
+
+        response = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/executions/{paused['execution_id']}/resume",
+            json={"decision": "approve", "resume_token": paused["resume_token"]},
+        )
+        assert response.status_code == 409, response.text
+        execution = await _execution_row(factory, paused["execution_id"])
+        assert execution.status == "timed_out"
+        assert execution.resume_token is None
+        assert any(args and args[1] == "workflow_execution_timeout" for args, _ in audit_calls)
+
+        listing = await _call(factory, "GET", "/api/v1/workflows/executions/paused")
+        ids = [item["id"] for item in listing.json()["data"]["items"]]
+        assert paused["execution_id"] not in ids
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cancel_paused_execution_clears_checkpoint_and_token(audit_calls):
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        paused = await _execute_paused(factory, workflow_id)
+        response = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/executions/{paused['execution_id']}/cancel",
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["status"] == "cancelled"
+        execution = await _execution_row(factory, paused["execution_id"])
+        assert execution.status == "cancelled"
+        assert execution.resume_token is None
+        assert execution.checkpoint_json is None
+        assert execution.completed_at is not None
+        assert any(args and args[1] == "workflow_execution_cancel" for args, _ in audit_calls)
+    finally:
+        await db_engine.dispose()

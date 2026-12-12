@@ -3,6 +3,7 @@ Agent 工作流 API 端点
 """
 
 import asyncio
+import hmac
 import inspect
 import json
 import logging
@@ -11,7 +12,7 @@ from typing import Any
 import anyio
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import and_, desc, func, select
+from sqlalchemy import and_, desc, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,13 +36,29 @@ from app.models.rbac import PermissionType
 from app.models.user import User
 from app.models.workflow import NodeDefinition, Workflow, WorkflowExecution, WorkflowVersion
 from app.schemas.workflow import (
+    ExecutionRejectRequest,
+    ExecutionResumeRequest,
+    WorkflowConfig,
     WorkflowCreate,
     WorkflowUpdate,
     WorkflowVersionAction,
 )
+from app.services.audit_service import audit_service
 from app.services.organization_settings_service import organization_settings_service
 from app.services.permission_service import permission_service
-from app.services.workflow_engine import WorkflowEngine
+from app.services.workflow_engine import WorkflowCancelledError, WorkflowEngine
+from app.services.workflow_graph import (
+    WorkflowGraphValidationError,
+    preflight_workflow_graph,
+    validate_workflow_graph,
+)
+from app.services.workflow_run_service import (
+    checkpoint_pause_info,
+    expire_overdue_paused,
+    is_jsonable,
+    load_completed_node_outputs,
+    record_node_run_on_session,
+)
 from app.services.workflow_version_service import (
     create_version,
     diff_flow_data,
@@ -247,6 +264,257 @@ def _workflow_quota_check(organization_id: int | None, user_id: int | None):
     return _check
 
 
+def _preflight_or_raise(config: WorkflowConfig | None) -> None:
+    """保存/发布前的结构性校验；空画布草稿允许（编辑器中间态）。"""
+    if config is None:
+        return
+    try:
+        preflight_workflow_graph(config)
+    except WorkflowGraphValidationError as exc:
+        raise ValidationError(detail=str(exc)) from exc
+
+
+def _preflight_raw_flow(raw: Any) -> None:
+    if not raw:
+        return
+    try:
+        config = WorkflowConfig(**raw)
+    except Exception as exc:  # noqa: BLE001 — 快照配置非法是确定性失败
+        raise ValidationError(detail=f"工作流配置非法: {exc}") from exc
+    _preflight_or_raise(config)
+
+
+async def _get_visible_execution(
+    db: AsyncSession, execution_id: int, current_user: User
+) -> tuple[WorkflowExecution, Workflow | None]:
+    """执行记录可见性（与 get_execution 同口径；跨组织/他人工作流一律 404）。"""
+    result = await db.execute(select(WorkflowExecution).where(WorkflowExecution.id == execution_id))
+    execution = result.scalar_one_or_none()
+    if not execution:
+        raise NotFoundError(detail="执行记录不存在")
+    if current_user.is_superuser:
+        workflow = (
+            await db.execute(select(Workflow).where(Workflow.id == execution.workflow_id))
+        ).scalar_one_or_none()
+        return execution, workflow
+
+    org_id = await require_organization(current_user, db)
+    workflow_stmt = select(Workflow).where(Workflow.id == execution.workflow_id)
+    workflow_stmt = await _apply_workflow_scope(db, workflow_stmt, current_user, org_id)
+    workflow = (await db.execute(workflow_stmt)).scalar_one_or_none()
+    if not workflow:
+        raise NotFoundError(detail="执行记录不存在")
+    if not await is_org_admin(db, current_user, org_id) and workflow.created_by != current_user.id:
+        raise NotFoundError(detail="执行记录不存在")
+    return execution, workflow
+
+
+def _execution_db_callbacks(
+    db: AsyncSession,
+    *,
+    execution_id: int,
+    workflow_id: int,
+    lock: asyncio.Lock | None = None,
+) -> tuple[Any, Any, asyncio.Lock]:
+    """节点运行/checkpoint 回调（复用请求会话 + 串行化）。
+
+    流式请求的会话在执行期间没有其它写者；并行分支的回调通过同一把锁串行，
+    避免并发使用 AsyncSession。SQLite（StaticPool）下尤其不能另开 session：
+    独立连接会与请求会话抢同一底层连接，导致主事务状态被回滚。
+    回调失败由引擎吞掉，不影响执行结果（如序列化毒化场景）。
+    """
+    write_lock = lock or asyncio.Lock()
+
+    async def checkpoint_callback(checkpoint: dict[str, Any]) -> None:
+        if not is_jsonable(checkpoint):
+            # 毒化回归场景：跳过观测落库，绝不让坏载荷把请求会话打成
+            # PendingRollback（真正的失败收口仍由事件泵负责）。
+            raise ValueError("checkpoint 不可 JSON 化，已跳过持久化")
+        async with write_lock:
+            try:
+                await db.execute(
+                    update(WorkflowExecution)
+                    .where(WorkflowExecution.id == execution_id)
+                    .values(checkpoint_json=checkpoint, checkpoint_version=1)
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def node_run_callback(payload: dict[str, Any]) -> None:
+        merged = dict(payload)
+        merged["execution_id"] = execution_id
+        merged["workflow_id"] = workflow_id
+        async with write_lock:
+            await record_node_run_on_session(db, merged)
+
+    return checkpoint_callback, node_run_callback, write_lock
+
+
+def _make_cancel_check(db: AsyncSession, execution_id: int, lock: asyncio.Lock):
+    """每个超步前查询执行状态；用户取消后引擎 fail-closed 中止。"""
+
+    async def _check() -> None:
+        async with lock:
+            status = await db.scalar(
+                select(WorkflowExecution.status).where(WorkflowExecution.id == execution_id)
+            )
+        if status == "cancelled":
+            raise WorkflowCancelledError("工作流执行已取消")
+
+    return _check
+
+
+def _make_subworkflow_runner(
+    db: AsyncSession,
+    *,
+    current_user: User,
+    effective_org_id: int | None,
+    lock: asyncio.Lock,
+):
+    """子流程 runner：权限 → 加载版本 → 子执行记录 → 嵌套引擎 → 结果/用量。
+
+    子执行独立落 ``workflow_executions``（``parent_execution_id`` 关联父执行），
+    与父执行共用 deadline / 取消信号；预算余量在创建子引擎时收紧，子流程
+    真实用量返回给父引擎并入累计值（合并预算，不是各算各的）。
+    """
+
+    async def runner(
+        workflow_id: int,
+        version: Any,
+        child_input: dict[str, Any],
+        *,
+        depth: int,
+        chain: list[int],
+        remaining_tokens: int | None,
+        remaining_cost: float | None,
+        deadline: Any,
+        parent_execution_id: int | None,
+        cancel_check: Any,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        async with lock:
+            stmt = select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active)
+            if not current_user.is_superuser:
+                if effective_org_id is None:
+                    raise PermissionError("调用者缺少组织上下文")
+                stmt = await _apply_workflow_scope(db, stmt, current_user, effective_org_id)
+            child = (await db.execute(stmt)).scalar_one_or_none()
+            if child is None:
+                raise PermissionError("子流程不存在或当前用户无权执行")
+
+            execution_version = await resolve_execution_version(db, child)
+            child_flow = (
+                execution_version.flow_data if execution_version is not None else child.flow_data
+            )
+            if not child_flow:
+                raise ValueError("子流程配置为空")
+            try:
+                child_config = WorkflowConfig(**child_flow)
+            except Exception as exc:  # noqa: BLE001 — 配置非法是确定性失败
+                raise ValueError(f"子流程配置非法: {exc}") from exc
+            try:
+                validate_workflow_graph(child_config)
+            except WorkflowGraphValidationError as exc:
+                raise ValueError(f"子流程图校验失败: {exc}") from exc
+
+            child_execution = WorkflowExecution(
+                workflow_id=child.id,
+                workflow_version_id=(
+                    execution_version.id if execution_version is not None else None
+                ),
+                organization_id=effective_org_id,
+                executed_by=current_user.id,
+                status="running",
+                input_data=child_input,
+                parent_execution_id=parent_execution_id,
+                started_at=utcnow(),
+            )
+            db.add(child_execution)
+            await db.commit()
+            await db.refresh(child_execution)
+
+            child_engine = WorkflowEngine(
+                child_config,
+                organization_id=effective_org_id,
+                user_id=current_user.id,
+                workflow_id=child.id,
+                execution_id=child_execution.id,
+                subworkflow_depth=depth,
+                workflow_chain=list(chain),
+                deadline=deadline,
+            )
+            if remaining_tokens is not None:
+                child_engine.max_tokens = (
+                    min(child_engine.max_tokens, remaining_tokens)
+                    if child_engine.max_tokens is not None
+                    else remaining_tokens
+                )
+            if remaining_cost is not None:
+                child_engine.max_cost_usd = (
+                    min(child_engine.max_cost_usd, remaining_cost)
+                    if child_engine.max_cost_usd is not None
+                    else remaining_cost
+                )
+            # 嵌套子流程沿用同一 runner（深度/环检测在引擎侧继续生效）。
+            child_engine.set_subworkflow_runner(runner)
+            if cancel_check is not None:
+                child_engine.set_cancel_check(cancel_check)
+
+        # 子执行期间释放锁：嵌套子流程需要再次进入 runner；DB 写入由
+        # parent 的 node-run/checkpoint 回调各自持锁串行化。
+        try:
+            result = await child_engine.execute(child_input)
+        except Exception as exc:  # noqa: BLE001 — 子执行失败如实落库后传播
+            async with lock:
+                child_execution.status = "failed"
+                child_execution.error_message = str(exc)
+                child_execution.completed_at = utcnow()
+                await db.commit()
+            raise ValueError(f"子流程执行失败: {exc}") from exc
+
+        async with lock:
+            child_status = result.get("status")
+            if child_status == "paused":
+                child_execution.status = "failed"
+                child_execution.error_message = "子流程在审批节点暂停；嵌套审批暂不支持"
+                child_execution.completed_at = utcnow()
+                child_execution.output_data = result
+                await db.commit()
+                return {
+                    "success": False,
+                    "execution_id": child_execution.id,
+                    "error": child_execution.error_message,
+                    "tokens_used": child_engine._tokens_used,
+                    "cost_used": child_engine._cost_used,
+                }
+
+            child_ok = result.get("success") is not False and child_status != "cancelled"
+            child_execution.status = "completed" if child_ok else "failed"
+            if not child_ok:
+                child_execution.error_message = result.get("error") or "子流程执行失败"
+            child_execution.completed_at = utcnow()
+            child_execution.output_data = result
+            child_execution.node_results = [
+                node_result.model_dump(mode="json")
+                for node_result in child_engine.get_node_results()
+            ]
+            await db.commit()
+            return {
+                "success": child_ok,
+                "execution_id": child_execution.id,
+                "output": result.get("output"),
+                "context": result.get("context"),
+                "node_outputs": result.get("node_outputs"),
+                "error": result.get("error"),
+                "tokens_used": child_engine._tokens_used,
+                "cost_used": child_engine._cost_used,
+            }
+
+    return runner
+
+
 async def _record_workflow_token_usage(
     *,
     engine: WorkflowEngine | None,
@@ -373,6 +641,7 @@ async def create_workflow(
 ):
     """创建工作流"""
     # 租户边界：创建必须落在调用者的组织（无组织的超管按既有约定回源真实组织）。
+    _preflight_or_raise(workflow_in.flow_data)
     org_id = await require_organization(current_user, db)
     workflow = Workflow(
         name=workflow_in.name,
@@ -535,6 +804,7 @@ async def update_workflow(
     if "flow_data" in update_data and update_data["flow_data"]:
         if hasattr(update_data["flow_data"], "model_dump"):
             update_data["flow_data"] = update_data["flow_data"].model_dump()
+        _preflight_raw_flow(update_data["flow_data"])
 
     for key, value in update_data.items():
         setattr(workflow, key, value)
@@ -647,6 +917,44 @@ async def get_workflow_version(
     return {"success": True, "data": _serialize_version(version, workflow, include_flow=True)}
 
 
+@router.post("/{workflow_id}/validate", response_model=dict[str, Any])
+async def validate_workflow_config(
+    workflow_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """执行前的严格图校验（不运行工作流）。
+
+    保存只做结构性 preflight（编辑器允许中间态），真正可执行性在这里
+    提前暴露：入口/终点/不可达/环/深度/边类型/条件默认边等。
+    """
+    workflow, _org_id = await _get_visible_workflow(db, workflow_id, current_user)
+    raw = workflow.flow_data
+    if not raw:
+        return {"success": True, "data": {"valid": False, "issues": ["工作流配置为空"]}}
+    try:
+        config = WorkflowConfig(**raw)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "success": True,
+            "data": {"valid": False, "issues": [f"工作流配置非法: {exc}"]},
+        }
+    try:
+        analysis = validate_workflow_graph(config)
+    except WorkflowGraphValidationError as exc:
+        return {"success": True, "data": {"valid": False, "issues": exc.issues}}
+    return {
+        "success": True,
+        "data": {
+            "valid": True,
+            "issues": [],
+            "entry_id": analysis.entry_id,
+            "end_ids": list(analysis.end_ids),
+            "depth": analysis.depth,
+        },
+    }
+
+
 @router.post("/{workflow_id}/publish", response_model=dict[str, Any])
 async def publish_workflow_version(
     workflow_id: int,
@@ -668,6 +976,8 @@ async def publish_workflow_version(
     if version is None:
         raise NotFoundError(detail="版本不存在")
 
+    # 发布前结构性校验（允许编辑器中间态/孤立节点；执行入口仍严格校验）。
+    _preflight_raw_flow(version.flow_data)
     await publish_version(db, workflow, version)
     try:
         await db.commit()
@@ -909,6 +1219,23 @@ async def execute_workflow(
                     session_id=_workspace_session_from_input(input_data),
                     quota_check=_workflow_quota_check(effective_org_id, current_user.id),
                 )
+                checkpoint_cb, node_run_cb, write_lock = _execution_db_callbacks(
+                    db, execution_id=execution.id, workflow_id=workflow_id
+                )
+                if hasattr(engine, "set_checkpoint_callback"):
+                    engine.set_checkpoint_callback(checkpoint_cb)
+                    engine.set_node_run_callback(node_run_cb)
+                if hasattr(engine, "set_subworkflow_runner"):
+                    engine.set_subworkflow_runner(
+                        _make_subworkflow_runner(
+                            db,
+                            current_user=current_user,
+                            effective_org_id=effective_org_id,
+                            lock=write_lock,
+                        )
+                    )
+                if hasattr(engine, "set_cancel_check"):
+                    engine.set_cancel_check(_make_cancel_check(db, execution.id, write_lock))
 
                 # 收集所有事件
                 events_queue = asyncio.Queue()
@@ -917,6 +1244,9 @@ async def execute_workflow(
                     await events_queue.put({"event": event_type, "data": data})
 
                 engine.set_event_callback(callback)
+                if hasattr(engine, "workflow_id"):
+                    engine.workflow_id = workflow_id
+                    engine.execution_id = execution.id
 
                 # 发送开始事件
                 yield f"event: workflow_start\ndata: {json.dumps({'execution_id': execution.id, 'workflow_name': workflow.name}, ensure_ascii=False)}\n\n"
@@ -947,6 +1277,68 @@ async def execute_workflow(
                         event_data = event["data"]
 
                         if event_type == "workflow_result":
+                            result_status = event_data.get("status")
+                            if result_status == "paused":
+                                # HITL：执行暂停不是终态——持久化 checkpoint 与
+                                # 一次性恢复令牌，等待 resume/reject/超时收口。
+                                execution.status = "paused"
+                                execution.checkpoint_json = getattr(engine, "last_checkpoint", None)
+                                execution.resume_token = event_data.get("resume_token")
+                                execution.checkpoint_version = 1
+                                execution.output_data = event_data
+                                execution.node_results = [
+                                    r.model_dump(mode="json") for r in engine.get_node_results()
+                                ]
+                                await db.commit()
+                                await record_usage_once()
+                                await audit_service.log_activity(
+                                    current_user.id,
+                                    "workflow_execution_pause",
+                                    target_type="workflow_execution",
+                                    target_id=str(execution.id),
+                                    detail=(
+                                        f"node={(event_data.get('pause') or {}).get('node_id')}"
+                                    ),
+                                    request=request,
+                                )
+                                yield (
+                                    "event: done\ndata: "
+                                    + json.dumps(
+                                        {
+                                            "success": True,
+                                            "status": "paused",
+                                            "execution_id": execution.id,
+                                            "resume_token": execution.resume_token,
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                    + "\n\n"
+                                )
+                                break
+                            if result_status == "cancelled":
+                                execution.status = "cancelled"
+                                execution.error_message = event_data.get("error")
+                                execution.completed_at = utcnow()
+                                execution.output_data = event_data
+                                execution.resume_token = None
+                                execution.node_results = [
+                                    r.model_dump(mode="json") for r in engine.get_node_results()
+                                ]
+                                await db.commit()
+                                await record_usage_once()
+                                yield (
+                                    "event: done\ndata: "
+                                    + json.dumps(
+                                        {
+                                            "success": False,
+                                            "status": "cancelled",
+                                            "execution_id": execution.id,
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                    + "\n\n"
+                                )
+                                break
                             # 执行完成（issue #301 批 A #5：按引擎总体结果如实
                             # 落终态——节点失败时记录 failed + error_message，
                             # 此前无条件 completed）
@@ -999,14 +1391,23 @@ async def execute_workflow(
                         # HumanMessage → json.dumps 抛 TypeError）只发 error 事件便
                         # break，执行记录永卡 running、node_results 不落库（评审 #280
                         # §7）。现在统一收尾：落 failed + error 后补 done。
+                        # 批次七十一：引擎会经同一 db 会话写节点运行/checkpoint；
+                        # 收尾前必须先停掉后台执行，避免并发使用会话把事务关闭。
+                        if run_task is not None and not run_task.done():
+                            run_task.cancel()
+                            await asyncio.gather(run_task, return_exceptions=True)
                         await mark_execution_failed(str(e))
                         await record_usage_once()
                         yield f"event: error\ndata: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
                         yield f"event: done\ndata: {json.dumps({'success': False, 'execution_id': execution.id}, ensure_ascii=False)}\n\n"
                         break
 
-                # 等待执行任务完成
-                await run_task
+                # 等待执行任务完成（事件泵错误路径会主动取消后台任务，
+                # 此时 CancelledError 是预期收尾，不得再冒出生成器）。
+                try:
+                    await run_task
+                except asyncio.CancelledError:
+                    pass
 
             except Exception as e:
                 # #281：开流前/开流中的装配类异常同样按"落 failed + error 后补 done"
@@ -1051,24 +1452,84 @@ async def execute_workflow(
             session_id=_workspace_session_from_input(input_data),
             quota_check=_workflow_quota_check(effective_org_id, current_user.id),
         )
+        if hasattr(engine, "workflow_id"):
+            engine.workflow_id = workflow_id
+            engine.execution_id = execution.id
+        checkpoint_cb, node_run_cb, write_lock = _execution_db_callbacks(
+            db, execution_id=execution.id, workflow_id=workflow_id
+        )
+        if hasattr(engine, "set_checkpoint_callback"):
+            engine.set_checkpoint_callback(checkpoint_cb)
+            engine.set_node_run_callback(node_run_cb)
+        if hasattr(engine, "set_subworkflow_runner"):
+            engine.set_subworkflow_runner(
+                _make_subworkflow_runner(
+                    db,
+                    current_user=current_user,
+                    effective_org_id=effective_org_id,
+                    lock=write_lock,
+                )
+            )
+        if hasattr(engine, "set_cancel_check"):
+            engine.set_cancel_check(_make_cancel_check(db, execution.id, write_lock))
 
         execution.status = "running"
         execution.started_at = utcnow()
         await db.commit()
 
         result = await engine.execute(input_data)
+        result_status = result.get("status")
+
+        if result_status == "paused":
+            execution.status = "paused"
+            execution.checkpoint_json = getattr(engine, "last_checkpoint", None)
+            execution.resume_token = result.get("resume_token")
+            execution.checkpoint_version = 1
+            execution.output_data = result
+            execution.node_results = [r.model_dump(mode="json") for r in engine.get_node_results()]
+            await db.commit()
+            await audit_service.log_activity(
+                current_user.id,
+                "workflow_execution_pause",
+                target_type="workflow_execution",
+                target_id=str(execution.id),
+                detail=f"node={(result.get('pause') or {}).get('node_id')}",
+                request=request,
+            )
+            return {
+                "success": True,
+                "data": {
+                    "execution_id": execution.id,
+                    "workflow_version_id": execution.workflow_version_id,
+                    "version_number": (
+                        execution_version.version_number if execution_version is not None else None
+                    ),
+                    "status": "paused",
+                    "paused": True,
+                    "pause": result.get("pause"),
+                    "resume_token": execution.resume_token,
+                    "output": result,
+                    "node_results": execution.node_results,
+                },
+            }
 
         # issue #301（批 A #5）：按引擎总体结果如实落执行记录——节点失败时
         # status=failed + error_message（此前无条件 completed、error_message=null，
-        # 响应也恒为 success=true）。
-        result_ok = result.get("success") is not False
-        if result_ok:
+        # 响应也恒为 success=true）。取消是独立终态，不混同失败。
+        if result_status == "cancelled":
+            execution.status = "cancelled"
+            execution.error_message = result.get("error")
+            result_ok = False
+        elif result.get("success") is not False:
             execution.status = "completed"
+            result_ok = True
         else:
             execution.status = "failed"
             execution.error_message = result.get("error") or "工作流节点执行失败"
+            result_ok = False
         execution.completed_at = utcnow()
         execution.output_data = result
+        execution.resume_token = None
         # mode="json"：node_results 含 datetime（started_at/completed_at），python
         # 模式的 datetime 对象写不进 JSON 列（StatementError: Object of type
         # datetime is not JSON serializable）
@@ -1105,6 +1566,338 @@ async def execute_workflow(
             user_id=current_user.id,
             request=request,
         )
+
+
+@router.get("/executions/paused", response_model=dict[str, Any])
+async def list_paused_executions(
+    workflow_id: int | None = None,
+    limit: int = Query(50, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """暂停中的执行列表（HITL 待审批）：含暂停原因、超时时间与恢复令牌。
+
+    过期的暂停在执行列表读取时收口为 ``timed_out``（终态），不再出现。
+    """
+    stmt = (
+        select(WorkflowExecution, Workflow.name)
+        .join(Workflow, Workflow.id == WorkflowExecution.workflow_id)
+        .where(WorkflowExecution.status == "paused")
+    )
+    if workflow_id is not None:
+        stmt = stmt.where(WorkflowExecution.workflow_id == workflow_id)
+    if not current_user.is_superuser:
+        org_id = await require_organization(current_user, db)
+        visible = await _apply_workflow_scope(db, select(Workflow.id), current_user, org_id)
+        visible = visible.where(Workflow.is_active.is_(True))
+        stmt = stmt.where(WorkflowExecution.workflow_id.in_(visible))
+    rows = (await db.execute(stmt.order_by(desc(WorkflowExecution.created_at)).limit(limit))).all()
+
+    items: list[dict[str, Any]] = []
+    for execution, workflow_name in rows:
+        if await expire_overdue_paused(db, execution):
+            await audit_service.log_activity(
+                current_user.id,
+                "workflow_execution_timeout",
+                target_type="workflow_execution",
+                target_id=str(execution.id),
+                detail="approval_timeout",
+                db=db,
+            )
+            continue
+        pause = checkpoint_pause_info(execution) or {}
+        items.append(
+            {
+                "id": execution.id,
+                "workflow_id": execution.workflow_id,
+                "workflow_name": workflow_name,
+                "status": execution.status,
+                "approval_node_id": pause.get("node_id"),
+                "pause_reason": pause.get("reason"),
+                "expires_at": pause.get("expires_at"),
+                "resume_token": execution.resume_token,
+                "started_at": execution.started_at.isoformat() if execution.started_at else None,
+                "created_at": execution.created_at.isoformat() if execution.created_at else None,
+            }
+        )
+    return {"success": True, "data": {"items": items, "total": len(items)}}
+
+
+async def _resume_or_reject(
+    db: AsyncSession,
+    execution: WorkflowExecution,
+    workflow: Workflow | None,
+    *,
+    current_user: User,
+    request: Request,
+    decision: str,
+    comment: str | None,
+    resume_token: str,
+) -> dict[str, Any]:
+    """恢复/拒绝暂停执行的核心逻辑（resume 与 reject 端点共用）。"""
+    if execution.status not in {"paused", "running"}:
+        raise ConflictError("执行不处于可恢复状态")
+    if not isinstance(execution.checkpoint_json, dict):
+        raise ConflictError("执行缺少检查点，无法恢复")
+
+    if await expire_overdue_paused(db, execution):
+        await audit_service.log_activity(
+            current_user.id,
+            "workflow_execution_timeout",
+            target_type="workflow_execution",
+            target_id=str(execution.id),
+            detail="approval_timeout",
+            request=request,
+        )
+        raise ConflictError("审批已超时，执行已终止")
+
+    # 暂停执行必须持有一致的一次性令牌；崩溃恢复（running + 无令牌）不强制。
+    if execution.status == "paused":
+        stored = execution.resume_token or ""
+        if not stored or not resume_token or not hmac.compare_digest(stored, resume_token):
+            raise ValidationError(detail="恢复令牌无效或已过期")
+
+    if decision == "reject":
+        reject_stmt = (
+            update(WorkflowExecution)
+            .where(
+                WorkflowExecution.id == execution.id,
+                WorkflowExecution.status.in_(("paused", "running")),
+            )
+            .values(
+                status="rejected",
+                error_message=comment or "审批被拒绝",
+                completed_at=utcnow(),
+                resume_token=None,
+            )
+        )
+        if execution.status == "paused":
+            reject_stmt = reject_stmt.where(WorkflowExecution.resume_token == resume_token)
+        result = await db.execute(reject_stmt)
+        if result.rowcount != 1:
+            await db.rollback()
+            raise ConflictError("执行已被处理或令牌失效")
+        await db.commit()
+        await audit_service.log_activity(
+            current_user.id,
+            "workflow_execution_reject",
+            target_type="workflow_execution",
+            target_id=str(execution.id),
+            detail=(comment or "审批被拒绝")[:500],
+            request=request,
+        )
+        return {
+            "success": True,
+            "data": {
+                "execution_id": execution.id,
+                "workflow_id": execution.workflow_id,
+                "status": "rejected",
+                "error_message": comment or "审批被拒绝",
+            },
+        }
+
+    if workflow is None:
+        raise NotFoundError(detail="工作流不存在")
+
+    bound_version = await get_version_by_id(
+        db, execution.workflow_id, execution.workflow_version_id
+    )
+    flow_data = bound_version.flow_data if bound_version is not None else workflow.flow_data
+    if not flow_data:
+        raise ValidationError(detail="工作流配置为空，无法恢复")
+    try:
+        config = WorkflowConfig(**flow_data)
+        validate_workflow_graph(config)
+    except WorkflowGraphValidationError as exc:
+        raise ValidationError(detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise ValidationError(detail=f"工作流配置非法: {exc}") from exc
+
+    claim = update(WorkflowExecution).where(
+        WorkflowExecution.id == execution.id,
+        WorkflowExecution.status.in_(("paused", "running")),
+    )
+    if execution.status == "paused":
+        claim = claim.where(WorkflowExecution.resume_token == resume_token)
+    claimed = await db.execute(
+        claim.values(status="running", resume_token=None, error_message=None)
+    )
+    if claimed.rowcount != 1:
+        await db.rollback()
+        raise ConflictError("执行已被处理或令牌失效")
+    await db.commit()
+
+    execution = await db.get(WorkflowExecution, execution.id)
+    if execution is None:  # pragma: no cover — 并发删除的防御
+        raise NotFoundError(detail="执行记录不存在")
+
+    completed_outputs = await load_completed_node_outputs(db, execution.id)
+    engine = WorkflowEngine(
+        config,
+        organization_id=execution.organization_id,
+        user_id=current_user.id,
+        session_id=_workspace_session_from_input(execution.input_data),
+        workflow_id=execution.workflow_id,
+        execution_id=execution.id,
+        resume_checkpoint=execution.checkpoint_json,
+        completed_node_outputs=completed_outputs,
+        approval_decision="approved" if decision == "approve" else "rejected",
+        approval_comment=comment or "",
+    )
+    checkpoint_cb, node_run_cb, write_lock = _execution_db_callbacks(
+        db, execution_id=execution.id, workflow_id=execution.workflow_id
+    )
+    engine.set_checkpoint_callback(checkpoint_cb)
+    engine.set_node_run_callback(node_run_cb)
+    engine.set_subworkflow_runner(
+        _make_subworkflow_runner(
+            db,
+            current_user=current_user,
+            effective_org_id=execution.organization_id,
+            lock=write_lock,
+        )
+    )
+    engine.set_cancel_check(_make_cancel_check(db, execution.id, write_lock))
+
+    result = await engine.execute(execution.input_data or {})
+    result_status = result.get("status")
+
+    if result_status == "paused":
+        execution.status = "paused"
+        execution.checkpoint_json = engine.last_checkpoint
+        execution.resume_token = result.get("resume_token")
+        execution.checkpoint_version = 1
+        execution.output_data = result
+    elif result_status == "cancelled":
+        execution.status = "cancelled"
+        execution.error_message = result.get("error")
+        execution.completed_at = utcnow()
+        execution.output_data = result
+    elif result.get("success") is not False:
+        execution.status = "completed"
+        execution.completed_at = utcnow()
+        execution.output_data = result
+    else:
+        execution.status = "failed"
+        execution.error_message = result.get("error") or "工作流节点执行失败"
+        execution.completed_at = utcnow()
+        execution.output_data = result
+    execution.node_results = [r.model_dump(mode="json") for r in engine.get_node_results()]
+    await db.commit()
+
+    await audit_service.log_activity(
+        current_user.id,
+        "workflow_execution_resume",
+        target_type="workflow_execution",
+        target_id=str(execution.id),
+        detail=f"decision={decision};status={execution.status}",
+        request=request,
+    )
+    return {
+        "success": True,
+        "data": {
+            "execution_id": execution.id,
+            "workflow_id": execution.workflow_id,
+            "status": execution.status,
+            "paused": execution.status == "paused",
+            "pause": result.get("pause"),
+            "resume_token": execution.resume_token,
+            "output": result,
+            "node_results": execution.node_results,
+        },
+    }
+
+
+@router.post("/executions/{execution_id}/resume", response_model=dict[str, Any])
+async def resume_execution(
+    execution_id: int,
+    body: ExecutionResumeRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """恢复暂停执行：approve 继续（已完成节点不重跑）/ reject 拒绝（终态）。"""
+    execution, workflow = await _get_visible_execution(db, execution_id, current_user)
+    return await _resume_or_reject(
+        db,
+        execution,
+        workflow,
+        current_user=current_user,
+        request=request,
+        decision=body.decision,
+        comment=body.comment,
+        resume_token=body.resume_token,
+    )
+
+
+@router.post("/executions/{execution_id}/reject", response_model=dict[str, Any])
+async def reject_execution(
+    execution_id: int,
+    body: ExecutionRejectRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """拒绝暂停执行（resume decision=reject 的便捷入口）。"""
+    execution, workflow = await _get_visible_execution(db, execution_id, current_user)
+    return await _resume_or_reject(
+        db,
+        execution,
+        workflow,
+        current_user=current_user,
+        request=request,
+        decision="reject",
+        comment=body.reason,
+        resume_token=body.resume_token,
+    )
+
+
+@router.post("/executions/{execution_id}/cancel", response_model=dict[str, Any])
+async def cancel_execution(
+    execution_id: int,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """取消执行（pending/running/paused → cancelled），清理暂停令牌与检查点。
+
+    运行中的引擎在每个超步前复查执行状态；本端点的状态迁移先落库，跨进程
+    worker 在下一次检查时 fail-closed 停止。终态执行不可再取消。
+    """
+    execution, _workflow = await _get_visible_execution(db, execution_id, current_user)
+    if execution.status in {"completed", "failed", "cancelled", "rejected", "timed_out"}:
+        raise ConflictError("执行已处于终态，不能取消")
+    result = await db.execute(
+        update(WorkflowExecution)
+        .where(
+            WorkflowExecution.id == execution.id,
+            WorkflowExecution.status.in_(("pending", "running", "paused")),
+        )
+        .values(
+            status="cancelled",
+            error_message="用户取消",
+            completed_at=utcnow(),
+            resume_token=None,
+            checkpoint_json=None,
+            checkpoint_version=None,
+        )
+    )
+    if result.rowcount != 1:
+        await db.rollback()
+        raise ConflictError("执行已被处理，无法取消")
+    await db.commit()
+    await audit_service.log_activity(
+        current_user.id,
+        "workflow_execution_cancel",
+        target_type="workflow_execution",
+        target_id=str(execution.id),
+        detail="user_cancel",
+        request=request,
+    )
+    return {
+        "success": True,
+        "data": {"execution_id": execution.id, "status": "cancelled"},
+    }
 
 
 @router.get("/executions/{execution_id}", response_model=dict[str, Any])
@@ -1159,6 +1952,10 @@ async def get_execution(
             "started_at": execution.started_at.isoformat() if execution.started_at else None,
             "completed_at": execution.completed_at.isoformat() if execution.completed_at else None,
             "created_at": execution.created_at.isoformat(),
+            # 批次七十一：HITL 暂停信息（原因/待审批节点/超时）。
+            "pause": checkpoint_pause_info(execution),
+            "resume_token": execution.resume_token if execution.status == "paused" else None,
+            "parent_execution_id": execution.parent_execution_id,
         },
     }
 
@@ -1317,6 +2114,54 @@ async def get_node_definitions(
                 db.add(node)
         await db.commit()
 
+        result = await db.execute(select(NodeDefinition).where(NodeDefinition.is_active))
+        definitions = result.scalars().all()
+
+    # 批次七十一：存量库的节点定义表已存在时，补齐新增执行语义节点定义
+    # （幂等：只插入缺失 node_type，不改动既有行）。
+    existing_types = {d.node_type for d in definitions}
+    batch71_nodes = [
+        NodeDefinition(
+            node_type="approval",
+            name="人工审批",
+            category="logic",
+            description="暂停执行等待人工通过/拒绝（HITL，检查点可恢复）",
+            default_config={"reason": "", "timeoutSeconds": 86400},
+            input_schema={},
+            output_schema={"decision": "string", "comment": "string"},
+            icon="CheckmarkCircleOutline",
+        ),
+        NodeDefinition(
+            node_type="loop",
+            name="循环",
+            category="logic",
+            description="经过 loop 节点的有界循环（continue/exit 分支）",
+            default_config={"maxIterations": 3},
+            input_schema={},
+            output_schema={"iteration": "number", "decision": "string"},
+            icon="SyncOutline",
+        ),
+        NodeDefinition(
+            node_type="subworkflow",
+            name="子流程",
+            category="data",
+            description="调用另一个工作流并按输入/输出映射回传",
+            default_config={
+                "workflowId": "",
+                "version": "latest",
+                "inputMapping": {},
+                "outputMapping": {},
+            },
+            input_schema={"inputMapping": "object"},
+            output_schema={"child_execution_id": "number", "output": "any"},
+            icon="GitBranchOutline",
+        ),
+    ]
+    missing = [node for node in batch71_nodes if node.node_type not in existing_types]
+    if missing:
+        for node in missing:
+            db.add(node)
+        await db.commit()
         result = await db.execute(select(NodeDefinition).where(NodeDefinition.is_active))
         definitions = result.scalars().all()
 
