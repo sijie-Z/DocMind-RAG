@@ -932,7 +932,7 @@ async def get_organization_smtp(
     await _ensure_org_admin(db, current_user, organization_id)
     await _ensure_membership(db, current_user, organization_id)
     await _org_or_404(db, organization_id)
-    config = await email_service.resolve_smtp_config(db, organization_id)
+    config = await email_service.resolve_smtp_config(db, organization_id, validate_host=False)
     return {"success": True, "data": _smtp_view(organization_id, config)}
 
 
@@ -982,7 +982,7 @@ async def update_organization_smtp(
         request=request,
         db=db,
     )
-    config = await email_service.resolve_smtp_config(db, organization_id)
+    config = await email_service.resolve_smtp_config(db, organization_id, validate_host=False)
     return {
         "success": True,
         "message": "SMTP 配置已保存",

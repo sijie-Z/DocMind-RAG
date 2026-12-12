@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import time
 from datetime import timedelta
@@ -144,6 +145,47 @@ async def test_recovery_codes_hashed_and_single_use(mfa_env):
     await db.commit()
     assert await mfa_service.consume_recovery_code(db, user.id, codes[2]) is False
     assert await mfa_service.consume_recovery_code(db, user.id, regenerated[0]) is True
+
+
+@pytest.mark.asyncio
+async def test_recovery_code_concurrent_double_use_is_atomic(tmp_path, monkeypatch):
+    """R6：两个并发请求使用同一恢复码，最多一个成功（条件 UPDATE CAS）。"""
+    monkeypatch.setattr(settings, "MFA_ENABLED", True)
+    monkeypatch.setattr(settings, "MFA_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'mfa-concurrent.db'}",
+        connect_args={"check_same_thread": False, "timeout": 10},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as db:
+        user = User(id=1, username="alice", email="alice@example.com", hashed_password="h")
+        db.add(user)
+        await db.flush()
+        org = Organization(id=1, name="org-a", owner_id=user.id)
+        db.add(org)
+        await db.flush()
+        user.organization_id = org.id
+        secret, _uri = await mfa_service.enroll(db, user)
+        codes = await mfa_service.activate(db, user, code_at(secret, time.time()))
+        await db.commit()
+
+    async def consume_once() -> bool:
+        async with factory() as session:
+            consumed = await mfa_service.consume_recovery_code(session, 1, codes[0])
+            # 登录事务语义：消费成功后由调用方提交；并发成功的行必须先提交，
+            # 另一个事务的条件 UPDATE 才能观察到数组变化。
+            await session.commit()
+            return consumed
+
+    results = await asyncio.gather(consume_once(), consume_once(), return_exceptions=True)
+    assert sorted(results) == [False, True], results
+
+    async with factory() as db:
+        status = await mfa_service.status(db, 1)
+    assert status.recovery_codes_remaining == 9
+    await engine.dispose()
 
 
 @pytest.mark.asyncio

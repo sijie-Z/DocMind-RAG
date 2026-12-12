@@ -28,6 +28,9 @@ async def email_env(monkeypatch):
     monkeypatch.setattr(settings, "SMTP_ENCRYPTION_KEY", Fernet.generate_key().decode())
     monkeypatch.setattr(settings, "SMTP_HOST", "")
     monkeypatch.setattr(settings, "SMTP_FROM_EMAIL", "")
+    monkeypatch.setattr(
+        settings, "SMTP_ALLOWED_HOSTS", "smtp.example.com,smtp2.example.com,smtp.test"
+    )
     monkeypatch.setattr(settings, "EMAIL_OUTBOX_MAX_ATTEMPTS", 2)
     monkeypatch.setattr(settings, "EMAIL_OUTBOX_RETRY_BASE_SECONDS", 60)
     engine = create_async_engine(
@@ -230,7 +233,46 @@ async def test_queue_payload_never_contains_credentials(email_env):
         },
     )
     payload = str(row.payload)
-    assert "SECRET-TOKEN-VALUE" in payload  # 链接本身必须可寄出
+    # R2：正文/链接整体加密落库，数据库载荷里不得出现 token 明文。
+    assert "SECRET-TOKEN-VALUE" not in payload
+    assert "encrypted" in row.payload and row.payload["template"] == "org_invitation"
+    decrypted = email_service.decrypt_outbox_payload(row.payload)
+    assert "SECRET-TOKEN-VALUE" in decrypted["text"]  # 投递时仍可完整渲染
+    assert "SECRET-TOKEN-VALUE" in decrypted["html"]
     # 但 SMTP 密码/密文绝不能进入 outbox。
     assert "smtp_password" not in payload and "password_encrypted" not in payload
     assert row.status == "pending" and row.attempts == 0
+    # R4：新行自带 now 重试时间，崩溃后仍可被 process_due_outbox 领取。
+    assert row.next_retry_at is not None
+
+
+@pytest.mark.asyncio
+async def test_pending_outbox_with_null_retry_at_is_still_retried(email_env, monkeypatch):
+    """R4：历史/崩溃残留的 next_retry_at=NULL pending 行也必须被重试。"""
+    db = email_env
+    monkeypatch.setattr(settings, "SMTP_HOST", "smtp.test")
+    monkeypatch.setattr(settings, "SMTP_FROM_EMAIL", "noreply@example.com")
+    monkeypatch.setattr(settings, "SMTP_PORT", 25)
+    row = await email_service.queue_email(
+        db,
+        organization_id=None,
+        recipient="alice@example.com",
+        template="smtp_test",
+        locale="zh",
+        context={"timestamp": "now"},
+    )
+    # 模拟旧版本/崩溃残留：队列行 next_retry_at 为 NULL。
+    row.next_retry_at = None
+    await db.commit()
+
+    sent: list[str] = []
+    monkeypatch.setattr(
+        email_service,
+        "_smtp_send",
+        lambda config, recipient, subject, text, html: sent.append(recipient),
+    )
+    attempted = await email_service.process_due_outbox(db, limit=10)
+    assert attempted == 1
+    await db.refresh(row)
+    assert row.status == "sent"
+    assert sent == ["alice@example.com"]

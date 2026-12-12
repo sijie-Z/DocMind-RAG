@@ -15,8 +15,10 @@ import asyncio
 import base64
 import hashlib
 import html as html_lib
+import json
 import logging
 import smtplib
+import socket
 import ssl
 from dataclasses import dataclass
 from datetime import timedelta
@@ -24,7 +26,7 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from typing import Any
 
-from sqlalchemy import exists, select
+from sqlalchemy import exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -80,6 +82,49 @@ def mask_password(has_password: bool) -> str:
     return "********" if has_password else ""
 
 
+# ── outbox 载荷加密 ────────────────────────────────────────────────────────
+# 邮件正文可能包含一次性重置/邀请 token 的链接；outbox 行落库时整体加密，
+# 库里（以及管理端列表）看不到任何原始 token/正文。投递时内存中解密。
+
+_payload_fernet_cache: dict[str, Any] = {}
+
+
+def _payload_fernet():
+    from cryptography.fernet import Fernet
+
+    base = (getattr(settings, "SMTP_ENCRYPTION_KEY", "") or "").strip()
+    if not base:
+        base = str(getattr(settings, "SECRET_KEY", ""))
+    digest = hashlib.sha256(f"docmind:outbox:{base}".encode()).digest()
+    key = base64.urlsafe_b64encode(digest).decode("ascii")
+    cached = _payload_fernet_cache.get(key)
+    if cached is not None:
+        return cached
+    fernet = Fernet(key.encode("utf-8"))
+    _payload_fernet_cache[key] = fernet
+    return fernet
+
+
+def encrypt_outbox_payload(data: dict[str, Any]) -> str:
+    raw = json.dumps(data, ensure_ascii=False, sort_keys=True)
+    return _payload_fernet().encrypt(raw.encode("utf-8")).decode("ascii")
+
+
+def decrypt_outbox_payload(payload: dict[str, Any] | None) -> dict[str, Any]:
+    """解密 outbox 载荷；损坏/缺字段返回空 dict（投递将按失败处理）。"""
+    if not isinstance(payload, dict):
+        return {}
+    ciphertext = payload.get("encrypted")
+    if not isinstance(ciphertext, str) or not ciphertext:
+        return {}
+    try:
+        raw = _payload_fernet().decrypt(ciphertext.encode("ascii")).decode("utf-8")
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 — 损坏载荷 fail-closed
+        return {}
+
+
 def reset_caches() -> None:
     _fernet_cache.clear()
 
@@ -131,6 +176,51 @@ def _env_config() -> SmtpConfig | None:
     )
 
 
+async def validate_smtp_host(host: str) -> None:
+    """管理员配置的 SMTP 主机 SSRF 防护（批次六十八评审 R5）。
+
+    - 显式 allowlist（`SMTP_ALLOWED_HOSTS`）跳过 DNS 校验；
+    - localhost/云元数据主机名一律拒绝；
+    - 其余主机必须可解析，且解析出的所有 IP 都不得是私网/环回/链路本地/
+      保留/组播/未指定地址（与 SSO 出站校验共用 `is_disallowed_ip`）。
+    """
+    from app.core.outbound_url import is_disallowed_hostname, is_disallowed_ip
+
+    normalized = (host or "").strip().lower().rstrip(".")
+    if not normalized:
+        raise ValidationError("SMTP 主机不能为空")
+    allowlist = {
+        item.strip().lower().rstrip(".")
+        for item in (getattr(settings, "SMTP_ALLOWED_HOSTS", "") or "").split(",")
+        if item.strip()
+    }
+    if normalized in allowlist:
+        return
+    if is_disallowed_hostname(normalized):
+        raise ValidationError("SMTP 主机不允许使用本机或云元数据地址")
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, normalized, None, 0, socket.SOCK_STREAM)
+    except (socket.gaierror, OSError) as exc:
+        raise ValidationError("SMTP 主机无法解析") from exc
+    addresses = {info[4][0] for info in infos if info[4]}
+    if not addresses or any(is_disallowed_ip(address) for address in addresses):
+        raise ValidationError("SMTP 主机指向私网或保留地址")
+
+
+async def get_smtp_settings_row(
+    db: AsyncSession, organization_id: int | None
+) -> OrganizationSettings | None:
+    if organization_id is None:
+        return None
+    return (
+        await db.execute(
+            select(OrganizationSettings).where(
+                OrganizationSettings.organization_id == int(organization_id)
+            )
+        )
+    ).scalar_one_or_none()
+
+
 async def get_settings_row(
     db: AsyncSession, organization_id: int | None
 ) -> OrganizationSettings | None:
@@ -145,13 +235,21 @@ async def get_settings_row(
     ).scalar_one_or_none()
 
 
-async def resolve_smtp_config(db: AsyncSession, organization_id: int | None) -> SmtpConfig | None:
-    """组织配置优先；字段不全（host/from 任一空）视为未配置并回退 env。"""
+async def resolve_smtp_config(
+    db: AsyncSession, organization_id: int | None, *, validate_host: bool = True
+) -> SmtpConfig | None:
+    """组织配置优先；字段不全（host/from 任一空）视为未配置并回退 env。
+
+    ``validate_host=True`` 时对**组织级**主机重新做 DNS/IP SSRF 校验；
+    平台 env 主机属于部署方配置，不在管理员可写面，故不重复校验。
+    """
     row = await get_settings_row(db, organization_id)
     if row is not None:
         host = (row.smtp_host or "").strip()
         from_email = (row.smtp_from_email or "").strip()
         if host and from_email:
+            if validate_host:
+                await validate_smtp_host(host)
             password = ""
             if row.smtp_password_encrypted:
                 password = decrypt_password(row.smtp_password_encrypted)
@@ -204,6 +302,7 @@ async def save_smtp_config(
     use_tls: bool,
 ) -> OrganizationSettings:
     """保存组织 SMTP 配置；``password=None`` 表示保留原密文。"""
+    await validate_smtp_host(host)
     row = await get_settings_row(db, organization_id)
     if row is None:
         row = OrganizationSettings(organization_id=int(organization_id))
@@ -550,14 +649,28 @@ def _smtp_error_code(exc: BaseException) -> str:
 
 
 async def _attempt_delivery(db: AsyncSession, row: NotificationOutbox) -> bool:
-    payload = row.payload if isinstance(row.payload, dict) else {}
+    payload = decrypt_outbox_payload(row.payload if isinstance(row.payload, dict) else None)
+    if not payload:
+        row.attempts = int(row.attempts or 0) + 1
+        row.last_error = "payload_undecryptable"
+        row.status = "failed"
+        row.next_retry_at = None
+        await db.commit()
+        logger.warning("email_payload_undecryptable outbox_id=%s", row.id)
+        return False
     subject = str(payload.get("subject") or "")
     text = str(payload.get("text") or "")
     body_html = str(payload.get("html") or "")
-    config = await resolve_smtp_config(db, row.organization_id)
+    try:
+        config = await resolve_smtp_config(db, row.organization_id)
+    except ValidationError:
+        config = None
+        code = "smtp_host_rejected"
+    else:
+        code = "smtp_not_configured" if config is None else ""
+    exc: BaseException | None = None
     if config is None:
-        code = "smtp_not_configured"
-        exc: BaseException | None = None
+        pass
     else:
         try:
             await asyncio.to_thread(_smtp_send, config, row.recipient, subject, text, body_html)
@@ -603,21 +716,34 @@ async def queue_email(
     context: dict[str, Any],
     commit: bool = True,
 ) -> NotificationOutbox:
-    """落库一封邮件（不投递）。``commit=False`` 由调用方统一提交。"""
+    """落库一封邮件（不投递）。``commit=False`` 由调用方统一提交。
+
+    载荷整体 Fernet 加密：正文里的重置/邀请 token 不以明文落库。行创建时
+    ``next_retry_at=now``，即使进程在立即投递前崩溃，后台重试也能领取该行
+    （此前 NULL 会让 pending 行永远不被重试）。
+    """
     subject, text, body_html = render_template(template, locale, context)
     row = NotificationOutbox(
         channel="email",
         organization_id=organization_id,
         recipient=recipient.strip()[:320],
         payload={
-            "subject": subject,
-            "text": text,
-            "html": body_html,
+            "encrypted": encrypt_outbox_payload(
+                {
+                    "subject": subject,
+                    "text": text,
+                    "html": body_html,
+                    "template": template,
+                    "locale": normalize_locale(locale),
+                }
+            ),
+            # 非敏感元数据保留明文，供管理端列表筛选/展示。
             "template": template,
             "locale": normalize_locale(locale),
         },
         status="pending",
         attempts=0,
+        next_retry_at=utcnow(),
     )
     db.add(row)
     if commit:
@@ -684,15 +810,19 @@ async def process_due_outbox(
     stmt = select(NotificationOutbox).where(
         NotificationOutbox.channel == "email",
         NotificationOutbox.status == "pending",
-        NotificationOutbox.next_retry_at.is_not(None),
-        NotificationOutbox.next_retry_at <= now,
+        # 历史/崩溃残留的 NULL next_retry_at 也必须可被重试（否则永久卡住）；
+        # 新行创建时已写 now，正常情况下走 <= now 分支。
+        or_(
+            NotificationOutbox.next_retry_at.is_(None),
+            NotificationOutbox.next_retry_at <= now,
+        ),
     )
     if organization_id is not None:
         stmt = stmt.where(NotificationOutbox.organization_id == int(organization_id))
     rows = (
         (
             await db.execute(
-                stmt.order_by(NotificationOutbox.next_retry_at).limit(max(1, min(batch, 100)))
+                stmt.order_by(NotificationOutbox.next_retry_at.asc()).limit(max(1, min(batch, 100)))
             )
         )
         .scalars()

@@ -227,9 +227,12 @@ async def _enforce_mfa_challenge(
     任何分支都**不**记录 secret/恢复码原文。
     """
     if not mfa_service.feature_enabled():
+        # 密码是唯一因子 → 完整认证成功，清除失败计数。
+        await auth_service.clear_login_failures(user.username)
         return
     row = await mfa_service.get_enabled_row(db, user.id)
     if row is None:
+        await auth_service.clear_login_failures(user.username)
         return
     if not totp_code and not recovery_code:
         raise MFARequiredError(detail={"mfa_required": True})

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import statistics
@@ -61,6 +62,9 @@ async def batch68_api(monkeypatch):
     monkeypatch.setattr(settings, "SMTP_FROM_EMAIL", "noreply@test.local")
     monkeypatch.setattr(settings, "SMTP_FROM_NAME", "DocMind Test")
     monkeypatch.setattr(settings, "SMTP_USE_TLS", False)
+    monkeypatch.setattr(
+        settings, "SMTP_ALLOWED_HOSTS", "smtp.example.com,smtp.test,smtp2.example.com"
+    )
     monkeypatch.setattr(settings, "FRONTEND_URL", "https://app.test")
     monkeypatch.setattr(settings, "PASSWORD_RESET_EMAIL_PER_HOUR", 3)
     identity_rate_limit.reset_caches()
@@ -225,8 +229,57 @@ async def _latest_payload(factory, template: str) -> dict:
         )
     for item in row:
         if isinstance(item.payload, dict) and item.payload.get("template") == template:
+            decrypted = email_service.decrypt_outbox_payload(item.payload)
+            if decrypted:
+                return decrypted
+    raise AssertionError(f"未找到模板 {template} 的 outbox 行")
+
+
+async def _raw_outbox_payload(factory, template: str) -> dict:
+    """数据库中的原始 outbox payload（用于断言敏感 token 不以明文落库）。"""
+    async with factory() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(NotificationOutbox).order_by(NotificationOutbox.id.desc()).limit(20)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    for item in rows:
+        if isinstance(item.payload, dict) and item.payload.get("template") == template:
             return item.payload
     raise AssertionError(f"未找到模板 {template} 的 outbox 行")
+
+
+def _wrong_totp_code(secret: str) -> str:
+    """挑一个不在当前 ±1 窗口内的 6 位码（避免随机碰撞导致用例偶发失败）。"""
+    valid = {code_at(secret, time.time() + offset) for offset in (-30, 0, 30)}
+    for candidate in ("000000", "111111", "222222", "123123"):
+        if candidate not in valid:
+            return candidate
+    raise AssertionError("无法构造无效 TOTP 码")
+
+
+class _FakeRedis:
+    """最小异步 Redis 替身：登录失败计数/锁定的确定性测试。"""
+
+    def __init__(self) -> None:
+        self.values: dict[str, int] = {}
+
+    async def get(self, key: str):
+        return self.values.get(key)
+
+    async def incr(self, key: str) -> int:
+        self.values[key] = self.values.get(key, 0) + 1
+        return self.values[key]
+
+    async def expire(self, key: str, seconds: int) -> bool:
+        return True
+
+    async def delete(self, key: str) -> int:
+        return 1 if self.values.pop(key, None) is not None else 0
 
 
 @pytest.mark.asyncio
@@ -297,6 +350,79 @@ async def test_mfa_disable_requires_password_and_totp(batch68_api):
 
 
 @pytest.mark.asyncio
+async def test_mfa_full_success_clears_failure_counter(batch68_api, monkeypatch):
+    """失败计数只在「密码 + MFA」完整成功后清除（F1）。"""
+    client, state, factory = batch68_api.client, batch68_api.state, batch68_api.factory
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr("app.core.redis.redis_client", fake_redis)
+    alice = await _user(factory, 10)
+    secret, _codes = await _enable_mfa(client, state, alice)
+    wrong_code = _wrong_totp_code(secret)
+
+    for _ in range(4):
+        response = await client.post(
+            "/api/v1/auth/login/json",
+            json={
+                "username": "alice",
+                "password": "Password123",
+                "totp_code": wrong_code,
+            },
+        )
+        assert response.status_code == 401
+    assert fake_redis.values.get("login:fail:alice") == 4
+
+    response = await client.post(
+        "/api/v1/auth/login/json",
+        json={
+            "username": "alice",
+            "password": "Password123",
+            "totp_code": code_at(secret, time.time() + 30),
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert "login:fail:alice" not in fake_redis.values
+
+
+@pytest.mark.asyncio
+async def test_mfa_wrong_totp_reaches_lockout_after_five_failures(batch68_api, monkeypatch):
+    """密码正确 + 连续 5 次错误 TOTP → 账号锁定（不再被密码成功清零）。"""
+    client, state, factory = batch68_api.client, batch68_api.state, batch68_api.factory
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr("app.core.redis.redis_client", fake_redis)
+    alice = await _user(factory, 10)
+    secret, _codes = await _enable_mfa(client, state, alice)
+    wrong_code = _wrong_totp_code(secret)
+
+    for attempt in range(5):
+        response = await client.post(
+            "/api/v1/auth/login/json",
+            json={
+                "username": "alice",
+                "password": "Password123",
+                "totp_code": wrong_code,
+            },
+        )
+        assert response.status_code == 401
+        if attempt < 4:
+            assert response.json()["error_code"] != "ACCOUNT_LOCKED"
+    assert fake_redis.values.get("login:fail:alice") == 5
+    # 第 5 次失败即达到阈值（_record_login_failure 当次抛锁定）。
+    assert response.json()["error_code"] == "ACCOUNT_LOCKED"
+
+    # 后续即使密码正确也先被锁定检查拦下。
+    response = await client.post(
+        "/api/v1/auth/login/json",
+        json={
+            "username": "alice",
+            "password": "Password123",
+            "totp_code": _wrong_totp_code(secret),
+        },
+    )
+    assert response.status_code == 401
+    assert response.json()["error_code"] == "ACCOUNT_LOCKED"
+
+
+@pytest.mark.asyncio
 async def test_mfa_recovery_code_single_use_and_regenerate(batch68_api):
     client, state, factory = batch68_api.client, batch68_api.state, batch68_api.factory
     alice = await _user(factory, 10)
@@ -351,6 +477,10 @@ async def test_password_reset_constant_response_one_time_and_session_revoked(bat
     match = TOKEN_RE.search(payload["text"])
     assert match is not None, payload["text"]
     token = match.group(1)
+    # R2：outbox 落库载荷整体加密，数据库里不得出现重置 token 明文。
+    raw_payload = await _raw_outbox_payload(factory, "password_reset")
+    assert token not in json.dumps(raw_payload, ensure_ascii=False)
+    assert "encrypted" in raw_payload
 
     # 无 session_id 的旧 refresh token（历史/注册签发）也必须随密码重置失效。
     old_refresh = jwt.encode(
@@ -445,6 +575,10 @@ async def test_invitations_resend_cross_org_accept_and_revoke(batch68_api):
     match = TOKEN_RE.search(payload["text"])
     assert match is not None
     token = match.group(1)
+    # R2：邀请 token 同样不得以明文落库。
+    raw_payload = await _raw_outbox_payload(factory, "org_invitation")
+    assert token not in json.dumps(raw_payload, ensure_ascii=False)
+    assert "encrypted" in raw_payload
 
     # 跨组织/非本人邮箱接受 → 同一句泛化错误（不泄露邀请存在性）。
     outsider = await _user(factory, 30)
@@ -654,6 +788,41 @@ async def test_forgot_password_timing_bounded(batch68_api, monkeypatch):
     assert abs(median_existing - median_missing) <= 0.15, (
         f"exists={median_existing:.3f}s missing={median_missing:.3f}s"
     )
+
+
+@pytest.mark.asyncio
+async def test_smtp_host_ssrf_rejected(batch68_api, monkeypatch):
+    """R5：管理员配置的 SMTP 主机不得指向本机/私网/云元数据地址。"""
+    client, state, factory = batch68_api.client, batch68_api.state, batch68_api.factory
+    admin = await _user(factory, 11)
+    state.user = admin
+
+    def _put(host: str):
+        return client.put(
+            "/api/v1/organizations/1/smtp",
+            json={
+                "host": host,
+                "port": 587,
+                "username": "mailer",
+                "password": "secret",
+                "from_email": "noreply@example.com",
+                "from_name": "DocMind",
+                "use_tls": True,
+            },
+        )
+
+    for host in ("127.0.0.1", "localhost", "metadata.google.internal", "169.254.169.254"):
+        response = await _put(host)
+        assert response.status_code == 400, (host, response.text)
+
+    # 域名解析到私网 IP 同样拒绝（DNS 校验，不只是字面量 IP）。
+    def _private_getaddrinfo(*_args, **_kwargs):
+        return [(2, 1, 6, "", ("10.0.0.7", 0))]
+
+    monkeypatch.setattr(email_service.socket, "getaddrinfo", _private_getaddrinfo)
+    response = await _put("internal.example.com")
+    assert response.status_code == 400
+    assert "私网" in response.json()["message"] or "保留" in response.json()["message"]
 
 
 @pytest.mark.asyncio

@@ -63,6 +63,9 @@ class IdentitySettings(BaseSettings):
     SMTP_TIMEOUT_SECONDS: int = 10
     # 组织 SMTP 密码的 Fernet 加密密钥；留空则从 SECRET_KEY 域分离派生。
     SMTP_ENCRYPTION_KEY: str = ""
+    # 管理员可配置的 SMTP 主机必须通过 DNS/IP 校验（拒绝私网/环回/链路本地/
+    # 云元数据）；逗号分隔的 allowlist 仅用于明确可信的内部中继。
+    SMTP_ALLOWED_HOSTS: str = ""
 
     # ── 通知 outbox ─────────────────────────────────────────────────────
     EMAIL_OUTBOX_MAX_ATTEMPTS: int = 5

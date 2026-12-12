@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -220,8 +220,6 @@ class MfaService:
         if mark_used:
             # 原子重放门：并发请求里只有第一个能把 last_used_step 从旧值推进到
             # matched；其余 rowcount=0 → 拒绝（避免「读-改-写」竞态下同码多用）。
-            from sqlalchemy import or_, update
-
             result = await db.execute(
                 update(UserMfa)
                 .where(
@@ -242,26 +240,51 @@ class MfaService:
         return True
 
     async def consume_recovery_code(self, db: AsyncSession, user_id: int, code: str) -> bool:
-        """消费一个恢复码（一次性）；成功即从数组移除。"""
-        row = await self.get_enabled_row(db, user_id)
-        if row is None:
-            return False
-        hashes = row.recovery_hashes if isinstance(row.recovery_hashes, list) else []
+        """原子消费一个恢复码（一次性）；并发双击同码最多一次成功。
+
+        做法：``SELECT ... FOR UPDATE``（MySQL 行锁）+ 以**旧哈希数组**为条件的
+        UPDATE（compare-and-set）。并发事务中只有一个能把数组从旧值改成新值；
+        另一个 rowcount=0 后重新读取并重试（若同码已被消费则返回 False，
+        不同码则按最新数组继续消费自己的码）。
+        """
         candidate = _hash_recovery_code(code)
-        matched_index = None
-        for index, stored in enumerate(hashes):
-            if isinstance(stored, str) and hmac.compare_digest(stored, candidate):
-                matched_index = index
-                break
-        if matched_index is None:
-            return False
-        remaining = list(hashes)
-        remaining.pop(matched_index)
-        row.recovery_hashes = remaining
-        row.updated_at = utcnow()
-        await db.flush()
-        logger.info("mfa_recovery_code_used user_id=%s remaining=%s", user_id, len(remaining))
-        return True
+        for _ in range(3):
+            result = await db.execute(
+                select(UserMfa)
+                .where(UserMfa.user_id == int(user_id))
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            row = result.scalar_one_or_none()
+            if not isinstance(row, UserMfa) or row.enabled_at is None:
+                return False
+            hashes = row.recovery_hashes if isinstance(row.recovery_hashes, list) else []
+            matched_index = None
+            for index, stored in enumerate(hashes):
+                if isinstance(stored, str) and hmac.compare_digest(stored, candidate):
+                    matched_index = index
+                    break
+            if matched_index is None:
+                return False
+            remaining = list(hashes)
+            remaining.pop(matched_index)
+            update_result = await db.execute(
+                update(UserMfa)
+                .where(
+                    UserMfa.user_id == int(user_id),
+                    UserMfa.recovery_hashes == hashes,
+                )
+                .values(recovery_hashes=remaining, updated_at=utcnow())
+            )
+            if update_result.rowcount == 1:
+                logger.info(
+                    "mfa_recovery_code_used user_id=%s remaining=%s", user_id, len(remaining)
+                )
+                return True
+            # 另一个事务先改了数组：丢弃本会话快照后按最新值重试。
+            db.expire(row)
+        logger.warning("mfa_recovery_code_contention user_id=%s", user_id)
+        return False
 
     async def disable(self, db: AsyncSession, user_id: int) -> None:
         row = await self.get_row(db, user_id)

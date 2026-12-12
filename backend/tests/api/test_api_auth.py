@@ -224,6 +224,8 @@ class TestLoginEndpoint:
 
         with patch("app.api.v1.endpoints.auth.auth_service") as mock_auth_service:
             mock_auth_service.authenticate_user = AsyncMock(return_value=mock_user)
+            # 批次六十八：失败计数改由端点在完整认证后清除（mock 需 async）。
+            mock_auth_service.clear_login_failures = AsyncMock()
             mock_auth_service.create_access_token.return_value = "access_token_123"
             mock_auth_service.create_refresh_token.return_value = "refresh_token_123"
 
@@ -279,6 +281,8 @@ class TestLoginJsonEndpoint:
 
         with patch("app.api.v1.endpoints.auth.auth_service") as mock_auth_service:
             mock_auth_service.authenticate_user = AsyncMock(return_value=mock_user)
+            # 批次六十八：失败计数改由端点在完整认证后清除（mock 需 async）。
+            mock_auth_service.clear_login_failures = AsyncMock()
             mock_auth_service.create_access_token.return_value = "access_token_123"
             mock_auth_service.create_refresh_token.return_value = "refresh_token_123"
 
