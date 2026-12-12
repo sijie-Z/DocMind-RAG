@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **通用评测平台：数据集 / 人工标注队列 / 在线采样 / A-B 实验（竞品批次七十三）**：
+  迁移 083（`eval_datasets` 组织/个人作用域，`(organization_id, owner_key, name)`
+  唯一；`eval_dataset_cases` 的 `(dataset_id, case_key)` 唯一；`eval_annotations`
+  以 `(dataset_id, case_id)` 唯一，认领用条件 UPDATE `annotator_id IS NULL`
+  保证并发只有一人成功；`eval_online_samples` 只存脱敏 payload、按
+  `(organization_id, payload_hash)` 去重；`eval_sampling_settings` 存组织级
+  开关/比例/条件/每日上限/保留期；`eval_experiments` / `eval_experiment_runs`
+  以 `(experiment_id, case_id, variant)` 唯一保证幂等续跑）。数据集支持组织/
+  个人作用域、CSV/JSON 导入导出、从内置 golden、检索 badcase、在线样本加入、
+  用例数/字段/秘密扫描（疑似凭据拒绝保存，导出兜底脱敏）。标注队列支持分页
+  认领、完成/跳过、标签/1–5 分/备注与统计；组织管理员看全组织，成员看未认领
+  与自己认领项，跨组织/他人已认领项一律 404。在线采样按比例（确定性哈希）与
+  条件（来源/长度）采集真实 run，递归脱敏 PII/密钥，强制每日上限与保留期
+  （过期标记 discarded），可推进到数据集并自动建标注项。A/B 实验选择数据集与
+  两个配置（retriever/rerank/prompt/model），逐用例记录完成/失败/预算终止、
+  指标/成本/延迟，单条失败隔离不中断整批；入口复用组织月度预算闸门（超限 429
+  且不产生半截运行），对比只给描述统计并显式 `significance.evaluated=false`，
+  不做统计显著性承诺。API `/api/v1/evaluation/*` 读写分离（`knowledge:read` /
+  `knowledge:write` + `SEARCH_KNOWLEDGE_BASE`），跨组织 404，审计仅元数据；
+  前端 `/evaluation` 四语、no-purple、空/错态与数据集/标注/采样/实验四区。
 - **工作流原生触发器：定时与签名 Webhook（竞品批次七十二）**：迁移 082
   （`workflow_triggers`：组织/工作流/固定版本或 latest、`schedule|webhook`
   类型、5 字段 cron + IANA 时区、Webhook token/secret 的 SHA-256 与 Fernet
