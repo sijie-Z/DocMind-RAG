@@ -1879,6 +1879,15 @@ async def _resume_or_reject(
             await db.rollback()
             raise ConflictError("执行已被处理或令牌失效")
         await db.commit()
+        # 批次七十二：触发器运行与 HITL 终态联动（rejected → failed）。
+        from app.services.workflow_trigger_service import sync_trigger_run_status
+
+        await sync_trigger_run_status(
+            db,
+            execution.id,
+            "rejected",
+            error=comment or "审批被拒绝",
+        )
         await audit_service.log_activity(
             current_user.id,
             "workflow_execution_reject",
@@ -2036,6 +2045,16 @@ async def _resume_or_reject(
     # 与 cancel 并发时先提交者获胜；条件更新失败则保留真实终态。
     await _conditional_execution_update(db, execution.id, ("running", "paused"), values)
     await db.refresh(execution)
+    # 批次七十二：恢复后的终态（completed/failed/paused/cancelled）同步回
+    # 触发器运行记录与 trigger.last_status，避免永远停在 paused。
+    from app.services.workflow_trigger_service import sync_trigger_run_status
+
+    await sync_trigger_run_status(
+        db,
+        execution.id,
+        execution.status,
+        error=values.get("error_message"),
+    )
 
     await audit_service.log_activity(
         current_user.id,
@@ -2138,6 +2157,10 @@ async def cancel_execution(
         await db.rollback()
         raise ConflictError("执行已被处理，无法取消")
     await db.commit()
+    # 批次七十二：取消触发器发起的执行时同步运行记录（cancelled）。
+    from app.services.workflow_trigger_service import sync_trigger_run_status
+
+    await sync_trigger_run_status(db, execution.id, "cancelled", error="用户取消")
     await audit_service.log_activity(
         current_user.id,
         "workflow_execution_cancel",

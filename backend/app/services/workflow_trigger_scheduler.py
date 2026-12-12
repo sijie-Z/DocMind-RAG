@@ -13,6 +13,12 @@
 - 失败重试：同一运行记录内重试（``attempts`` 列），次数用尽后通知创建者；
   配额拒绝不重试（重试也不会通过）。
 
+已知边界（明确记录，不静默）：单工作流并发上限是 **check-then-insert**
+（先 COUNT running 再插入），不是数据库槽位锁。单进程内 tick 串行，因此
+定时触发路径在本副本内不会越限；但同一瞬间的多个 Webhook 请求或**多副本**
+部署的调度器可能同时越过上限。多副本生产部署应使用外部调度或后续引入
+``(workflow_id, slot)`` 唯一键；同一 ``scheduled_for`` 的原子去重不受此影响。
+
 可测性：``clock`` / ``session_factory`` / ``executor`` / ``notifier`` / ``sleep``
 全部可注入；行为测试直接调 ``tick_once()``，不跑真实循环、不 sleep。
 """

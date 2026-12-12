@@ -28,8 +28,11 @@ from app.services.workflow_trigger_scheduler import (
 )
 from app.services.workflow_trigger_service import (
     TriggerExecutionOutcome,
+    build_signature,
+    encrypt_secret,
     redact_sensitive_text,
     validate_schedule,
+    verify_webhook_signature,
 )
 
 NOW = datetime(2026, 3, 2, 10, 0, 0)  # naive UTC
@@ -483,6 +486,29 @@ def test_redact_sensitive_text_masks_input_values():
         == "boom [redacted] else"
     )
     assert redact_sensitive_text("abc", {"text": "abc"}) == "abc"
+
+
+def test_webhook_signature_window_exact_boundary():
+    """±300s 窗口闭区间：恰好 300 通过、301 拒绝（不依赖真实时钟）。"""
+    from types import SimpleNamespace
+
+    from app.exceptions import AuthenticationError
+
+    secret = "whs_test-secret"
+    trigger = SimpleNamespace(id=7, secret_encrypted=encrypt_secret(secret))
+    body = b'{"payload":{"message":"hi"}}'
+    now = datetime(2026, 3, 2, 10, 0, 0, tzinfo=UTC)
+
+    def headers(ts: int) -> dict[str, str]:
+        return {
+            "X-DocMind-Timestamp": str(ts),
+            "X-DocMind-Signature": build_signature(secret, str(ts), body),
+        }
+
+    inside = verify_webhook_signature(trigger, body, headers(int(now.timestamp()) - 300), now=now)
+    assert len(inside) == 64
+    with pytest.raises(AuthenticationError):
+        verify_webhook_signature(trigger, body, headers(int(now.timestamp()) - 301), now=now)
 
 
 def test_cron_timezone_boundaries_and_dst_policy():

@@ -33,7 +33,7 @@ from app.core.time_utils import utcnow
 from app.exceptions import AuthenticationError, PayloadTooLargeError, ValidationError
 from app.models.user import User
 from app.models.workflow import Workflow, WorkflowExecution
-from app.models.workflow_trigger import WorkflowTrigger
+from app.models.workflow_trigger import WorkflowTrigger, WorkflowTriggerRun
 from app.schemas.workflow import WorkflowConfig
 from app.services.scheduler.cron import CronError, load_timezone, next_fire, parse_cron
 from app.services.workflow_run_service import (
@@ -113,6 +113,11 @@ def issue_webhook_credentials() -> dict[str, str]:
     }
 
 
+def _utcnow() -> datetime:
+    """可注入时钟锚点（测试冻结时间，避免窗口边界 ±1s 抖动）。"""
+    return datetime.now(UTC)
+
+
 def build_signature(secret: str, timestamp: str, body: bytes) -> str:
     """``sha256=<hex(HMAC-SHA256(secret, timestamp + "." + body))>``。"""
     mac = hmac.new(secret.encode("utf-8"), f"{timestamp}.".encode() + body, hashlib.sha256)
@@ -145,7 +150,7 @@ def verify_webhook_signature(
     except (TypeError, ValueError) as exc:
         raise AuthenticationError("签名无效") from exc
 
-    current = int((now or datetime.now(UTC)).timestamp())
+    current = int((now or _utcnow()).timestamp())
     tolerance = max(1, int(settings.WORKFLOW_HOOK_TIMESTAMP_TOLERANCE_SECONDS))
     if abs(current - timestamp) > tolerance:
         raise AuthenticationError("签名无效")
@@ -168,10 +173,12 @@ def verify_webhook_signature(
     if matched_hex is None:
         raise AuthenticationError("签名无效")
 
-    # 防重放指纹只取决于 (trigger, timestamp, HMAC, body)，与客户端签名格式无关：
-    # 同一请求换一种头格式重放也会命中同一把唯一键。
+    # 防重放指纹必须是**规范形**，与客户端签名方案/编码无关：只绑定
+    # (trigger, timestamp, 原始 body)。否则同一请求换一种等价签名方案
+    # （``timestamp.body`` ↔ ``timestampbody``、裸 hex ↔ sha256=）即可绕过
+    # 唯一键重放。
     return hashlib.sha256(
-        f"{trigger.id}:{timestamp}:{matched_hex}.".encode() + raw_body
+        f"workflow-hook:{trigger.id}:{timestamp}:".encode() + raw_body
     ).hexdigest()
 
 
@@ -547,6 +554,30 @@ async def execute_trigger(
     if hasattr(engine, "set_heartbeat_callback"):
         engine.set_heartbeat_callback(heartbeat_cb)
 
+    # 子流程 runner 与手动执行同一套权限/版本/预算/取消语义（批次七十二复审）。
+    # runner 清空时需要自己的长生命周期会话；父级 node-run/checkpoint 回调
+    # 仍用独立短会话，避免共享 AsyncSession 并发。
+    from app.api.v1.endpoints.workflow import _make_subworkflow_runner
+
+    subworkflow_db = factory()
+    try:
+        subworkflow_user = await subworkflow_db.get(User, user_id)
+        engine.set_subworkflow_runner(
+            _make_subworkflow_runner(
+                subworkflow_db,
+                current_user=subworkflow_user,
+                effective_org_id=org_id,
+                lock=asyncio.Lock(),
+            )
+        )
+    except Exception:  # noqa: BLE001 — 接线失败按执行失败收口，避免运行无 runner 的引擎
+        await subworkflow_db.close()
+        error_text = "子流程执行器接线失败"
+        await _finalize_execution(
+            factory, execution_id, status="failed", error=error_text, resume_token=None
+        )
+        return TriggerExecutionOutcome("failed", execution_id, error=error_text)
+
     timeout = max(1, int(settings.WORKFLOW_TRIGGER_MAX_RUNTIME_SECONDS))
     try:
         result = await asyncio.wait_for(engine.execute(dict(input_data or {})), timeout=timeout)
@@ -577,7 +608,10 @@ async def execute_trigger(
         )
         return TriggerExecutionOutcome("failed", execution_id, error=error_text)
     finally:
-        await _record_usage(engine, factory, org_id=org_id, user_id=user_id)
+        try:
+            await _record_usage(engine, factory, org_id=org_id, user_id=user_id)
+        finally:
+            await subworkflow_db.close()
 
     try:
         node_results_payload = [r.model_dump(mode="json") for r in engine.get_node_results()]
@@ -628,6 +662,53 @@ async def execute_trigger(
         resume_token=None,
     )
     return TriggerExecutionOutcome("success" if success else "failed", execution_id, error=error)
+
+
+_EXECUTION_TO_TRIGGER_STATUS = {
+    "completed": "success",
+    "failed": "failed",
+    "rejected": "failed",
+    "timed_out": "failed",
+    "cancelled": "cancelled",
+    "paused": "paused",
+}
+
+
+async def sync_trigger_run_status(
+    db: AsyncSession,
+    execution_id: int,
+    execution_status: str,
+    *,
+    error: str | None = None,
+) -> int | None:
+    """把 HITL resume/reject/cancel 的执行终态同步回触发器运行记录。
+
+    触发器执行进入 paused 后，人工操作只更新 ``workflow_executions``；没有
+    这个反向联动，``workflow_trigger_runs`` 会永远停在 paused、并发槽也
+    按 paused 显示。返回同步的 trigger_run id（无关联返回 None）。
+    """
+    run = (
+        await db.execute(
+            select(WorkflowTriggerRun)
+            .where(WorkflowTriggerRun.execution_id == execution_id)
+            .order_by(WorkflowTriggerRun.id.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if run is None:
+        return None
+    run_status = _EXECUTION_TO_TRIGGER_STATUS.get(execution_status)
+    if run_status is None:
+        return None
+    run.status = run_status
+    run.finished_at = None if run_status == "paused" else utcnow()
+    if error:
+        run.error = error[:2000]
+    trigger = await db.get(WorkflowTrigger, run.trigger_id)
+    if trigger is not None:
+        trigger.last_status = run_status
+    await db.commit()
+    return run.id
 
 
 async def disable_triggers_for_workflow(

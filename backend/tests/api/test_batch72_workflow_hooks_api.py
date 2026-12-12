@@ -43,6 +43,12 @@ def _sign(secret: str, timestamp: str, body: bytes) -> str:
     return "sha256=" + mac.hexdigest()
 
 
+def _sign_plain(secret: str, timestamp: str, body: bytes) -> str:
+    """等价签名方案：timestamp + body（无 "."），用于重放绕过回归。"""
+    mac = hmac.new(secret.encode("utf-8"), timestamp.encode() + body, hashlib.sha256)
+    return "sha256=" + mac.hexdigest()
+
+
 def _headers(secret: str, body: bytes, *, timestamp: int | None = None) -> dict[str, str]:
     ts = str(int(time.time()) if timestamp is None else timestamp)
     return {
@@ -232,10 +238,15 @@ async def test_valid_signature_maps_input_and_executes():
 
 
 @pytest.mark.asyncio
-async def test_bad_missing_expired_signature_all_401_uniform():
+async def test_bad_missing_expired_signature_all_401_uniform(monkeypatch):
     from app.services import identity_rate_limit
+    from app.services import workflow_trigger_service as trigger_svc
 
     identity_rate_limit.reset_caches()
+    # 冻结服务端时钟：±301s 边界不再受真实秒数推进影响（flaky 回归）。
+    frozen = datetime(2026, 3, 2, 10, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(trigger_svc, "_utcnow", lambda: frozen)
+    frozen_ts = int(frozen.timestamp())
     engine, factory = await _setup()
     try:
         data = await _create_webhook_trigger(factory)
@@ -245,12 +256,12 @@ async def test_bad_missing_expired_signature_all_401_uniform():
 
         cases = [
             {},  # 缺签名头
-            {**_headers("whs_wrong", raw)},  # 错误 secret
-            {**_headers(secret, raw, timestamp=int(time.time()) - 301)},  # 过期
-            {**_headers(secret, raw, timestamp=int(time.time()) + 301)},  # 未来
+            {**_headers("whs_wrong", raw, timestamp=frozen_ts)},  # 错误 secret
+            {**_headers(secret, raw, timestamp=frozen_ts - 301)},  # 过期
+            {**_headers(secret, raw, timestamp=frozen_ts + 301)},  # 未来
             {
                 "X-DocMind-Signature": "sha256=deadbeef",
-                "X-DocMind-Timestamp": str(int(time.time())),
+                "X-DocMind-Timestamp": str(frozen_ts),
             },
         ]
         for headers in cases:
@@ -291,6 +302,70 @@ async def test_replay_rejected_and_only_one_run():
         async with factory() as s:
             runs = (await s.execute(select(WorkflowTriggerRun))).scalars().all()
             assert len(runs) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_replay_rejected_even_with_alternate_signature_scheme():
+    """同一 timestamp+body 换等价签名方案/编码重放也必须 401（规范重放键）。"""
+    from app.services import identity_rate_limit
+
+    identity_rate_limit.reset_caches()
+    engine, factory = await _setup()
+    try:
+        data = await _create_webhook_trigger(factory)
+        token, secret = data["webhook"]["token"], data["webhook"]["secret"]
+        body = {"payload": {"message": "scheme-replay"}}
+        ts = int(time.time())
+        raw = json.dumps(body, separators=(",", ":")).encode()
+
+        first = await _call(
+            factory,
+            None,
+            "POST",
+            f"/api/v1/workflow-hooks/{token}",
+            content=raw,
+            headers=_headers(secret, raw, timestamp=ts),
+        )
+        assert first.status_code == 200, first.text
+
+        # 方案 B：timestampbody（无 "."），同一时间戳与 body。
+        plain_headers = {
+            "X-DocMind-Signature": _sign_plain(secret, str(ts), raw),
+            "X-DocMind-Timestamp": str(ts),
+            "Content-Type": "application/json",
+        }
+        second = await _call(
+            factory,
+            None,
+            "POST",
+            f"/api/v1/workflow-hooks/{token}",
+            content=raw,
+            headers=plain_headers,
+        )
+        assert second.status_code == 401, second.text
+        assert second.json()["message"] == "签名无效"
+
+        # 方案 C：裸 hex（无 sha256= 前缀）同样命中规范重放键。
+        bare_headers = {
+            "X-DocMind-Signature": _sign_plain(secret, str(ts), raw).removeprefix("sha256="),
+            "X-DocMind-Timestamp": str(ts),
+            "Content-Type": "application/json",
+        }
+        third = await _call(
+            factory,
+            None,
+            "POST",
+            f"/api/v1/workflow-hooks/{token}",
+            content=raw,
+            headers=bare_headers,
+        )
+        assert third.status_code == 401, third.text
+
+        async with factory() as s:
+            runs = (await s.execute(select(WorkflowTriggerRun))).scalars().all()
+            assert len(runs) == 1, "重放变体不得新增运行记录"
     finally:
         await engine.dispose()
 
