@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import app.models  # noqa: F401
 from app.core.database import Base, get_db
 from app.core.security import get_current_user
-from app.models.eval_platform import EvalExperiment, EvalExperimentRun
+from app.models.eval_platform import EvalAnnotation, EvalExperiment, EvalExperimentRun
 from app.models.organization import Organization
 from app.models.organization_settings import OrganizationSettings
 from app.models.rbac import PermissionType, Role, user_organization_role_association
@@ -276,12 +276,27 @@ async def test_dataset_crud_import_export_and_secret_reject(factory, monkeypatch
             json={"case_key": "nope", "input": "x"},
         )
         assert add_case.status_code == 403
+        source_import = await ac.post(
+            f"/api/v1/evaluation/datasets/{dataset['id']}/import-source",
+            json={"source": "golden", "limit": 1},
+        )
+        assert source_import.status_code == 403
 
 
 async def test_dataset_visibility_rbac_api_key_and_cross_org(factory, monkeypatch):
     _grant_read_write(monkeypatch)
     async with _Ctx(_user(MEMBER), factory) as ac:
         personal = await _create_dataset(ac, name="private", scope="personal")
+        await _create_case(ac, personal["id"], key="private-1", input_text="private q")
+        queued = await ac.post(f"/api/v1/evaluation/datasets/{personal['id']}/queue")
+        assert queued.status_code == 200
+        assert queued.json()["data"]["created"] == 1
+    async with factory() as db:
+        private_annotation_id = (
+            await db.execute(
+                select(EvalAnnotation.id).where(EvalAnnotation.dataset_id == personal["id"])
+            )
+        ).scalar_one()
     async with _Ctx(_user(MEMBER2), factory) as ac:
         hidden = await ac.get(f"/api/v1/evaluation/datasets/{personal['id']}")
         assert hidden.status_code == 404
@@ -289,6 +304,17 @@ async def test_dataset_visibility_rbac_api_key_and_cross_org(factory, monkeypatc
         assert personal["id"] not in {item["id"] for item in listed.json()["data"]["items"]}
         other_member = await ac.get("/api/v1/evaluation/datasets", params={"scope": "personal"})
         assert other_member.json()["data"]["total"] == 0
+        private_claim = await ac.post(
+            "/api/v1/evaluation/annotations/claim",
+            json={"dataset_id": personal["id"], "limit": 10},
+        )
+        assert private_claim.status_code == 200
+        assert private_claim.json()["data"]["claimed"] == 0
+        private_complete = await ac.post(
+            f"/api/v1/evaluation/annotations/{private_annotation_id}/complete",
+            json={"label": "hijack", "score": 5},
+        )
+        assert private_complete.status_code == 404
     async with _Ctx(_user(ADMIN), factory) as ac:
         visible = await ac.get(f"/api/v1/evaluation/datasets/{personal['id']}")
         assert visible.status_code == 200
@@ -502,6 +528,15 @@ async def test_experiment_run_comparison_budget_and_live_gate(factory, monkeypat
     async with _Ctx(_user(ADMIN), factory) as ac:
         visible = await ac.get(f"/api/v1/evaluation/experiments/{experiment['id']}")
         assert visible.status_code == 200
+        case_list = await ac.get(f"/api/v1/evaluation/datasets/{dataset['id']}/cases")
+        case_id = case_list.json()["data"]["items"][0]["id"]
+        blocked_delete = await ac.delete(
+            f"/api/v1/evaluation/datasets/{dataset['id']}/cases/{case_id}"
+        )
+        assert blocked_delete.status_code == 409, blocked_delete.text
+        assert blocked_delete.json()["error_code"] == "EVAL_CASE_IN_USE"
+        after_delete = await ac.get(f"/api/v1/evaluation/experiments/{experiment['id']}")
+        assert len(after_delete.json()["data"]["runs"]) == 4
 
     # 预算闸门：quota=0 -> 429，且不产生半截运行。
     async with factory() as db:

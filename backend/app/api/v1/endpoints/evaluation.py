@@ -632,13 +632,14 @@ async def claim_annotations(
     current_user: User = Depends(get_current_user),
 ):
     try:
-        org_id, _admin = await _context(current_user, db)
+        org_id, admin = await _context(current_user, db)
         items = await eval_service.claim_annotations(
             db,
             organization_id=org_id,
             user_id=current_user.id,
             dataset_id=payload.dataset_id,
             limit=payload.limit,
+            is_admin=admin,
         )
         await audit_service.log_activity(
             user_id=current_user.id,

@@ -15,13 +15,19 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.time_utils import utcnow
 from app.exceptions import (
+    AuthorizationError,
     ConflictError,
     NotFoundError,
     QuotaExceededError,
     ValidationError,
 )
 from app.models import Base
-from app.models.eval_platform import EvalAnnotation, EvalDatasetCase, EvalOnlineSample
+from app.models.eval_platform import (
+    EvalAnnotation,
+    EvalDatasetCase,
+    EvalExperimentRun,
+    EvalOnlineSample,
+)
 from app.models.organization_settings import OrganizationSettings
 from app.services import eval_platform_service as service
 
@@ -167,6 +173,20 @@ async def test_dataset_case_crud_secret_scan_and_cross_org(env):
     async with factory() as db:
         listing = await service.list_datasets(db, organization_id=1, user_id=8, is_admin=True)
     assert personal["id"] in {item["id"] for item in listing["items"]}
+
+    # 从 golden/badcase/online 导入同样要求创建者或组织管理员，不能只凭读权限。
+    async with factory() as db:
+        with pytest.raises(AuthorizationError):
+            await service.add_cases_from_source(
+                db,
+                organization_id=1,
+                dataset_id=dataset["id"],
+                user_id=8,
+                is_admin=False,
+                source="golden",
+                source_ids=None,
+                limit=1,
+            )
 
 
 async def test_import_export_formats_and_export_secret_guard(env):
@@ -392,9 +412,28 @@ async def test_sampling_rate_redaction_caps_retention_and_promotion(env):
         defaults = await service.get_sampling_settings(db, organization_id=1)
     assert defaults["enabled"] is False
 
+    # 采样关闭时仍执行保留期：旧 pending 样本在下一次入口即标记 discarded。
+    async with factory() as db:
+        db.add(
+            EvalOnlineSample(
+                organization_id=1,
+                source="run",
+                sample_rate=1.0,
+                payload_hash="old-disabled",
+                payload_json={"input": "old disabled"},
+                redaction_count=0,
+                status="pending",
+                captured_at=utcnow() - timedelta(days=60),
+                created_at=utcnow() - timedelta(days=60),
+            )
+        )
+        await db.commit()
+
     secret_payload = {
         "input": "contact me at alice@example.com or 13800138000",
         "api_key": "sk-test-not-a-real-key",
+        "contact_number": 13800138000,
+        "identity": 110101199001011234,
         "nested": {"password": "hunter2", "note": "Bearer test-not-a-real-token"},
     }
     async with factory() as db:
@@ -407,6 +446,14 @@ async def test_sampling_rate_redaction_caps_retention_and_promotion(env):
             force=False,
         )
     assert skipped["status"] == "skipped" and skipped["reason"] == "disabled"
+    assert skipped["expired"] >= 1
+    async with factory() as db:
+        old_disabled = (
+            await db.execute(
+                select(EvalOnlineSample).where(EvalOnlineSample.payload_hash == "old-disabled")
+            )
+        ).scalar_one()
+    assert old_disabled.status == "discarded"
 
     async with factory() as db:
         forced = await service.capture_sample(
@@ -425,8 +472,9 @@ async def test_sampling_rate_redaction_caps_retention_and_promotion(env):
     assert "hunter2" not in stored
     assert "sk-test-not-a-real-key" not in stored
     assert "test-not-a-real-token" not in stored
+    assert "110101199001011234" not in stored
     assert "[SECRET_REDACTED]" in stored
-    assert sample["redaction_count"] >= 3
+    assert sample["redaction_count"] >= 5
 
     # 去重：同 payload 再采一次返回 duplicate，不新增行。
     async with factory() as db:
@@ -491,7 +539,7 @@ async def test_sampling_rate_redaction_caps_retention_and_promotion(env):
     assert source_filtered["status"] == "skipped"
     assert source_filtered["reason"] == "source_filtered"
 
-    # 比例 0：不再选中。
+    # 比例 0：不再选中，但保留期仍要执行。
     async with factory() as db:
         await service.update_sampling_settings(
             db,
@@ -500,20 +548,13 @@ async def test_sampling_rate_redaction_caps_retention_and_promotion(env):
             changes={"sample_rate": 0.0, "max_per_day": 100, "source": "any"},
         )
     async with factory() as db:
-        not_selected = await service.capture_sample(
-            db, organization_id=1, source="run", payload={"input": "never"}
-        )
-    assert not_selected["status"] == "skipped" and not_selected["reason"] == "not_selected"
-
-    # 保留期：旧样本在下次采样时标记 discarded。
-    async with factory() as db:
         db.add(
             EvalOnlineSample(
                 organization_id=1,
                 source="run",
                 sample_rate=1.0,
-                payload_hash="old-hash",
-                payload_json={"input": "old"},
+                payload_hash="old-rate0",
+                payload_json={"input": "old rate0"},
                 redaction_count=0,
                 status="pending",
                 captured_at=utcnow() - timedelta(days=60),
@@ -522,18 +563,18 @@ async def test_sampling_rate_redaction_caps_retention_and_promotion(env):
         )
         await db.commit()
     async with factory() as db:
-        await service.update_sampling_settings(
-            db, organization_id=1, user_id=7, changes={"sample_rate": 1.0}
+        not_selected = await service.capture_sample(
+            db, organization_id=1, source="run", payload={"input": "never"}
         )
-        await service.capture_sample(
-            db, organization_id=1, source="run", payload={"input": "fresh"}
-        )
+    assert not_selected["status"] == "skipped" and not_selected["reason"] == "not_selected"
+    assert not_selected["expired"] >= 1
     async with factory() as db:
         old = (
             await db.execute(
-                select(EvalOnlineSample).where(EvalOnlineSample.payload_hash == "old-hash")
+                select(EvalOnlineSample).where(EvalOnlineSample.payload_hash == "old-rate0")
             )
         ).scalar_one()
+        discarded_id = old.id
     assert old.status == "discarded"
 
     # 推进到数据集 + 自动建标注队列项。
@@ -546,12 +587,17 @@ async def test_sampling_rate_redaction_caps_retention_and_promotion(env):
             db,
             organization_id=1,
             dataset_id=dataset["id"],
-            sample_ids=sample_ids,
+            sample_ids=[*sample_ids, discarded_id],
             user_id=7,
             is_admin=True,
         )
     assert promoted["promoted"] == len(sample_ids)
     assert promoted["annotations_created"] == len(sample_ids)
+    assert promoted["skipped"] >= 1
+    async with factory() as db:
+        discarded = await db.get(EvalOnlineSample, discarded_id)
+    assert discarded.status == "discarded"
+    assert discarded.dataset_case_id is None
     async with factory() as db:
         cases = await service.list_cases(
             db,
@@ -561,6 +607,7 @@ async def test_sampling_rate_redaction_caps_retention_and_promotion(env):
             is_admin=True,
         )
     assert {item["source"] for item in cases["items"]} == {"online"}
+    assert f"online:{discarded_id}" not in {item["case_key"] for item in cases["items"]}
 
 
 async def test_experiment_metrics_cost_failure_isolation_and_budget(env):
@@ -639,6 +686,40 @@ async def test_experiment_metrics_cost_failure_isolation_and_budget(env):
         )
     assert compared["no_statistical_claims"] is True
     assert compared["comparison"]["delta_a_minus_b"]["exact_match_rate"] == 0.0
+
+    # 删除被实验引用的用例必须 409，不能留下孤儿运行行。
+    async with factory() as db:
+        case_list = await service.list_cases(
+            db,
+            organization_id=1,
+            dataset_id=dataset["id"],
+            user_id=7,
+            is_admin=True,
+        )
+        target_case_id = case_list["items"][0]["id"]
+        with pytest.raises(ConflictError) as exc_info:
+            await service.delete_case(
+                db,
+                organization_id=1,
+                dataset_id=dataset["id"],
+                case_id=target_case_id,
+                user_id=7,
+                is_admin=True,
+            )
+        assert exc_info.value.error_code == service.ERROR_CASE_IN_USE
+    async with factory() as db:
+        orphan_check = (
+            (
+                await db.execute(
+                    select(EvalExperimentRun).where(
+                        EvalExperimentRun.experiment_id == experiment["id"]
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(orphan_check) == 6
 
     # 失败隔离：live 调用器只让 input-1 抛错，其余完成；实验不得整体失败。
     async with factory() as db:
@@ -724,3 +805,64 @@ async def test_experiment_metrics_cost_failure_isolation_and_budget(env):
                 user_id=9,
                 is_admin=False,
             )
+
+
+async def test_experiment_retriever_and_rerank_change_context(env):
+    """retriever/rerank 不是 UI 装饰：none 清空上下文，keyword+rerank 重排。"""
+    factory = env
+    dataset = await _dataset(factory, name="retrieval-wiring")
+    async with factory() as db:
+        await service.create_case(
+            db,
+            organization_id=1,
+            dataset_id=dataset["id"],
+            user_id=7,
+            is_admin=True,
+            case_key="ctx",
+            input_text="alpha beta",
+            expected_output=None,
+            context=["gamma unrelated", "alpha", "alpha beta"],
+            metadata=None,
+            tags=None,
+            source="custom",
+        )
+    async with factory() as db:
+        experiment = await service.create_experiment(
+            db,
+            organization_id=1,
+            user_id=7,
+            is_admin=True,
+            name="retrieval-exp",
+            dataset_id=dataset["id"],
+            config_a={
+                "retriever": "none",
+                "rerank": False,
+                "prompt": "CTX:{context}",
+                "model": "m",
+                "mode": "simulated",
+            },
+            config_b={
+                "retriever": "keyword",
+                "rerank": True,
+                "prompt": "CTX:{context}",
+                "model": "m",
+                "mode": "simulated",
+            },
+        )
+    async with factory() as db:
+        result = await service.run_experiment(
+            db,
+            organization_id=1,
+            experiment_id=experiment["id"],
+            user_id=7,
+            is_admin=True,
+        )
+    by_variant = {row["variant"]: row for row in result["runs"]}
+    assert by_variant["a"]["metrics"]["retriever"] == "none"
+    assert by_variant["a"]["metrics"]["context_items"] == 0
+    assert by_variant["a"]["metrics"]["context_order"] == []
+    assert by_variant["b"]["metrics"]["retriever"] == "keyword"
+    assert by_variant["b"]["metrics"]["rerank"] is True
+    assert by_variant["b"]["metrics"]["context_items"] == 2
+    assert by_variant["b"]["metrics"]["context_order"] == [2, 1]
+    assert by_variant["b"]["tokens_in"] > by_variant["a"]["tokens_in"]

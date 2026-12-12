@@ -95,6 +95,7 @@ ERROR_DATASET_NAME_EXISTS = "EVAL_DATASET_NAME_EXISTS"
 ERROR_DATASET_IN_USE = "EVAL_DATASET_IN_USE"
 ERROR_CASE_NOT_FOUND = "EVAL_CASE_NOT_FOUND"
 ERROR_CASE_KEY_EXISTS = "EVAL_CASE_KEY_EXISTS"
+ERROR_CASE_IN_USE = "EVAL_CASE_IN_USE"
 ERROR_CASE_LIMIT = "EVAL_CASE_LIMIT_EXCEEDED"
 ERROR_CASE_SECRET = "EVAL_CASE_SECRET_DETECTED"
 ERROR_IMPORT_INVALID = "EVAL_IMPORT_INVALID"
@@ -864,6 +865,18 @@ async def delete_case(
     if not is_admin and dataset.created_by != user_id:
         raise AuthorizationError("只有创建者或组织管理员可以删除用例")
     row = await get_case_row(db, dataset_id=dataset.id, case_id=case_id)
+    run_count = int(
+        (
+            await db.execute(
+                select(func.count(EvalExperimentRun.id)).where(EvalExperimentRun.case_id == row.id)
+            )
+        ).scalar_one()
+        or 0
+    )
+    if run_count:
+        # 运行行是实验历史的一部分：物理删除用例会留下孤儿运行。显式 409，
+        # 不做级联删除（不能静默销毁实验历史）。
+        raise ConflictError("用例仍被实验引用，不能删除", error_code=ERROR_CASE_IN_USE)
     await db.execute(
         delete(EvalAnnotation).where(
             EvalAnnotation.dataset_id == dataset.id, EvalAnnotation.case_id == row.id
@@ -1270,6 +1283,8 @@ async def add_cases_from_source(
         user_id=user_id,
         is_admin=is_admin,
     )
+    if not is_admin and dataset.created_by != user_id:
+        raise AuthorizationError("只有创建者或组织管理员可以从来源导入用例")
     if source == "golden":
         cases = _golden_cases(source_ids, limit)
     elif source == "badcase":
@@ -1486,12 +1501,20 @@ async def claim_annotations(
     user_id: int,
     dataset_id: int | None,
     limit: int,
+    is_admin: bool = False,
 ) -> list[dict[str, Any]]:
     limit = max(1, min(int(limit), MAX_CLAIM_LIMIT))
     conditions = [
         EvalAnnotation.organization_id == organization_id,
         EvalAnnotation.status == "pending",
         EvalAnnotation.annotator_id.is_(None),
+        # 认领也必须受数据集可见性约束：个人数据集只有创建者/管理员可认领，
+        # 不能只按组织过滤（否则成员可认领别人的私有数据）。
+        EvalAnnotation.dataset_id.in_(
+            select(EvalDataset.id).where(
+                _dataset_visible_clause(organization_id, user_id, is_admin)
+            )
+        ),
     ]
     if dataset_id is not None:
         conditions.append(EvalAnnotation.dataset_id == dataset_id)
@@ -1856,6 +1879,16 @@ def _redact_payload(value: Any) -> tuple[Any, int]:
     if isinstance(value, str):
         masked = mask_observability_text(value, max_len=MAX_SAMPLE_TEXT_CHARS)
         return masked, 0 if masked == value else 1
+    if isinstance(value, bool):
+        return value, 0
+    if isinstance(value, (int, float)):
+        # 数字型手机号/身份证号同样属于 PII：转文本走同一模式匹配；只有命中
+        # 才替换为占位符，普通数值（分数、年份、金额）保持原类型。
+        text = str(value)
+        masked = mask_observability_text(text, max_len=MAX_SAMPLE_TEXT_CHARS)
+        if masked != text:
+            return masked, 1
+        return value, 0
     return value, 0
 
 
@@ -1941,14 +1974,31 @@ async def capture_sample(
         )
     ).scalar_one_or_none()
     effective = _settings_to_dict(settings)
+    # 保留期是数据生命周期策略，与采样开关/比例无关：即使采样关闭或比例为 0，
+    # 每次入口也要把过期样本标记 discarded，避免旧数据无限期留存。
+    expired = await _expire_samples(
+        db,
+        organization_id=organization_id,
+        retention_days=int(effective["retention_days"]),
+    )
     if not effective["enabled"] and not force:
-        return {"status": "skipped", "reason": "disabled", "sample": None}
+        return {"status": "skipped", "reason": "disabled", "sample": None, "expired": expired}
     condition = effective["condition"]
     if effective["source"] != "any" and source != effective["source"] and not force:
-        return {"status": "skipped", "reason": "source_filtered", "sample": None}
+        return {
+            "status": "skipped",
+            "reason": "source_filtered",
+            "sample": None,
+            "expired": expired,
+        }
     chars = _payload_char_count(payload)
     if not _condition_matches(condition, source, chars) and not force:
-        return {"status": "skipped", "reason": "condition_not_matched", "sample": None}
+        return {
+            "status": "skipped",
+            "reason": "condition_not_matched",
+            "sample": None,
+            "expired": expired,
+        }
     payload_hash = _payload_hash(source, payload)
     existing = (
         await db.execute(
@@ -1959,7 +2009,12 @@ async def capture_sample(
         )
     ).scalar_one_or_none()
     if existing is not None:
-        return {"status": "duplicate", "reason": None, "sample": _sample_to_dict(existing)}
+        return {
+            "status": "duplicate",
+            "reason": None,
+            "sample": _sample_to_dict(existing),
+            "expired": expired,
+        }
     now = _now()
     day_count = int(
         (
@@ -1974,11 +2029,21 @@ async def capture_sample(
         or 0
     )
     if day_count >= int(effective["max_per_day"]):
-        return {"status": "skipped", "reason": "daily_cap_reached", "sample": None}
+        return {
+            "status": "skipped",
+            "reason": "daily_cap_reached",
+            "sample": None,
+            "expired": expired,
+        }
     if not force and not _selected_by_rate(
         organization_id, payload_hash, float(effective["sample_rate"])
     ):
-        return {"status": "skipped", "reason": "not_selected", "sample": None}
+        return {
+            "status": "skipped",
+            "reason": "not_selected",
+            "sample": None,
+            "expired": expired,
+        }
     redacted, redaction_count = _redact_payload(payload)
     row = EvalOnlineSample(
         organization_id=organization_id,
@@ -2010,14 +2075,10 @@ async def capture_sample(
                 "status": "duplicate",
                 "reason": None,
                 "sample": _sample_to_dict(duplicate),
+                "expired": expired,
             }
         raise ConflictError("采样写入冲突，请重试", error_code="EVAL_SAMPLE_CONFLICT") from exc
     await db.refresh(row)
-    expired = await _expire_samples(
-        db,
-        organization_id=organization_id,
-        retention_days=int(effective["retention_days"]),
-    )
     return {
         "status": "captured",
         "reason": None,
@@ -2087,6 +2148,7 @@ async def promote_samples(
             await db.execute(
                 select(EvalOnlineSample).where(
                     EvalOnlineSample.organization_id == organization_id,
+                    EvalOnlineSample.status == "pending",
                     EvalOnlineSample.id.in_(sample_ids),
                 )
             )
@@ -2097,10 +2159,8 @@ async def promote_samples(
     await _ensure_case_capacity(db, dataset.id, len(samples))
     created_cases = 0
     created_annotations = 0
-    skipped = 0
     for sample in samples:
         if sample.dataset_case_id is not None:
-            skipped += 1
             continue
         case = await _add_case_row(
             db,
@@ -2133,7 +2193,9 @@ async def promote_samples(
         "dataset_id": dataset.id,
         "promoted": created_cases,
         "annotations_created": created_annotations,
-        "skipped": skipped,
+        # 丢弃/已推进/不存在/非 pending 的样本都计入 skipped，调用方能看到
+        # “请求了 N 条、实际推进 M 条”的差额。
+        "skipped": max(0, len(set(sample_ids)) - created_cases),
     }
 
 
@@ -2368,10 +2430,75 @@ def _completion_parts(completion: Any) -> tuple[str, int, int]:
     return str(content), tokens_in, tokens_out
 
 
-def _render_prompt(config: dict[str, Any], case: EvalDatasetCase) -> str:
+_CONTEXT_TOKEN_RE = re.compile(r"[0-9A-Za-z_\u4e00-\u9fff]+")
+
+
+def _context_text(item: Any) -> str:
+    if isinstance(item, str):
+        return item
+    try:
+        return json.dumps(item, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return str(item)
+
+
+def _context_items(context: Any) -> list[Any]:
+    if context is None:
+        return []
+    if isinstance(context, list):
+        return list(context)
+    if isinstance(context, dict):
+        for key in ("items", "docs", "documents", "chunks"):
+            nested = context.get(key)
+            if isinstance(nested, list):
+                return list(nested)
+    return [context]
+
+
+def _overlap_score(text: str, query: str) -> int:
+    tokens = {token.casefold() for token in _CONTEXT_TOKEN_RE.findall(text)}
+    needle = {token.casefold() for token in _CONTEXT_TOKEN_RE.findall(query)}
+    return len(tokens & needle)
+
+
+def _retrieve_context(config: dict[str, Any], case: EvalDatasetCase) -> list[tuple[int, Any]]:
+    """确定性模拟 retriever/rerank：把配置真实作用到被测 prompt 的上下文。
+
+    - ``none``：不注入上下文；
+    - ``keyword``：只保留与输入有词面重叠的 context 条目；
+    - ``vector``：保留全部条目（模拟稠密检索的召回集合）；
+    - ``hybrid``：关键词命中条目优先、其余随后（确定性融合）；
+    - ``rerank=true``：按与输入的重叠度降序、同分保持原顺序。
+    这是可复现的轻量替身，不代表真实向量库/重排模型的质量；但它保证 A/B 的
+    retriever/rerank 配置确实改变输入，而不是只在 UI 里展示。
+    """
+    retriever = str(config.get("retriever") or "vector")
+    if retriever == "none":
+        return []
+    items = _context_items(case.context_json)
+    if not items:
+        return []
+    scored = [
+        (index, item, _overlap_score(_context_text(item), case.input_text))
+        for index, item in enumerate(items)
+    ]
+    if retriever == "keyword":
+        scored = [entry for entry in scored if entry[2] > 0]
+    elif retriever == "hybrid" and not config.get("rerank"):
+        hits = [entry for entry in scored if entry[2] > 0]
+        misses = [entry for entry in scored if entry[2] <= 0]
+        scored = hits + misses
+    if config.get("rerank"):
+        scored.sort(key=lambda entry: (-entry[2], entry[0]))
+    return [(index, item) for index, item, _score in scored]
+
+
+def _render_prompt(
+    config: dict[str, Any], case: EvalDatasetCase, retrieved: list[tuple[int, Any]]
+) -> str:
     template = config.get("prompt") or "请根据以下输入作答：\n{input}"
-    context = case.context_json
-    context_text = json.dumps(context, ensure_ascii=False) if context is not None else ""
+    context = [item for _index, item in retrieved]
+    context_text = json.dumps(context, ensure_ascii=False) if context else ""
     return (
         template.replace("{input}", case.input_text)
         .replace("{expected_output}", case.expected_output or "")
@@ -2407,7 +2534,8 @@ async def _execute_variant(
     case: EvalDatasetCase,
     llm_completer: Callable[[list[dict[str, str]], str], Awaitable[Any]] | None,
 ) -> dict[str, Any]:
-    prompt = _render_prompt(config, case)
+    retrieved = _retrieve_context(config, case)
+    prompt = _render_prompt(config, case, retrieved)
     started = time.monotonic()
     if config.get("mode") == "live":
         if llm_completer is None:
@@ -2430,13 +2558,22 @@ async def _execute_variant(
         tokens_in = max(1, len(prompt) // 4)
         tokens_out = max(1, len(output) // 4)
     latency_ms = int((time.monotonic() - started) * 1000)
+    metrics = _case_metrics(case, output)
+    metrics.update(
+        {
+            "retriever": str(config.get("retriever") or "vector"),
+            "rerank": bool(config.get("rerank")),
+            "context_items": len(retrieved),
+            "context_order": [index for index, _item in retrieved],
+        }
+    )
     return {
         "output": output,
         "latency_ms": latency_ms,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
         "cost_usd": _estimate_cost(config, tokens_in, tokens_out),
-        "metrics": _case_metrics(case, output),
+        "metrics": metrics,
     }
 
 

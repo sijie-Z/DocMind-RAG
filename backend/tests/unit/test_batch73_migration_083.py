@@ -431,3 +431,9 @@ def test_eval_platform_models_match_migration_083():
                 if isinstance(constraint, sa.UniqueConstraint)
             }
             assert UNIQUE_CONSTRAINTS[table_name] in unique_names
+
+    # 运行行对用例的 FK 在 ORM/迁移两条路径都存在（MySQL 会据此拒绝删除被引用
+    # 的用例；SQLite 测试默认不强制 FK，因此服务层另有 409 守卫）。
+    case_fk = next(iter(EvalExperimentRun.__table__.c.case_id.foreign_keys), None)
+    assert case_fk is not None
+    assert case_fk.target_fullname == "eval_dataset_cases.id"
