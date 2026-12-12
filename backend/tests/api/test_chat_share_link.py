@@ -226,6 +226,14 @@ async def test_public_sources_are_allowlisted(share_env):
                 "filename": filename,
                 "documentId": document_id,
                 "chunkId": chunk_id,
+                "documentVersion": 2,
+                "pageNumber": 12,
+                "clauseNo": [9],
+                "startPos": 100,
+                "endPos": 140,
+                "quote": "证据引用原文",
+                "quoteSha256": "a" * 64,
+                "chunkSha256": "b" * 64,
                 "text": text,
                 "snippet": snippet,
             }
@@ -244,9 +252,30 @@ async def test_public_sources_are_allowlisted(share_env):
         resp = await anon.get(f"{BASE}/shares/{token}")
         assert resp.status_code == 200, resp.text
         sources = resp.json()["data"]["messages"][1]["sources"]
-        assert sources == [{"score": 0.875, "rank": 1, "relevanceScore": 0.5}]
+        # 批次 66：分享快照与 chat 同一引用 DTO（定位/范围/quote/hash/stale）；
+        # 原始文件名、完整正文/片段仍被白名单剔除。
+        assert sources == [
+            {
+                "score": 0.875,
+                "rank": 1,
+                "relevanceScore": 0.5,
+                "documentId": document_id,
+                "documentVersion": 2,
+                "chunkId": chunk_id,
+                "pageNumber": 12,
+                "clauseNo": [9],
+                "startPos": 100,
+                "endPos": 140,
+                "quote": "证据引用原文",
+                "quoteSha256": "a" * 64,
+                "chunkSha256": "b" * 64,
+                "stale": True,
+                "stale_reasons": ["chunk_missing"],
+            }
+        ]
         serialized = json.dumps(resp.json())
-        for secret in private_names:
+        # documentId/chunkId 是引用定位字段；文件名/正文/片段仍不得泄露。
+        for secret in (filename, text, snippet):
             assert secret not in serialized
 
 

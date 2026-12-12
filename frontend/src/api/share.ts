@@ -5,7 +5,25 @@ export interface SharedMessage {
   content: string
   messageType: 'user' | 'assistant'
   createdAt?: string
-  sources?: Array<{ filename?: string; content?: string; score?: number }>
+  sources?: Array<{
+    filename?: string
+    content?: string
+    score?: number
+    rank?: number
+    documentId?: string | number | null
+    documentVersion?: number | null
+    chunkId?: string | null
+    pageNumber?: number | null
+    clauseNo?: number[]
+    startPos?: number | null
+    endPos?: number | null
+    quote?: string
+    quoteSha256?: string | null
+    chunkSha256?: string | null
+    stale?: boolean
+    verified?: boolean
+    textProvenance?: 'parser_original' | 'legacy_unverified'
+  }>
 }
 
 export interface ShareSnapshot {

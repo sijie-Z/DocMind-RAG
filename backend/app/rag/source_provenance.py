@@ -29,10 +29,19 @@ def is_manual_override_result(item: dict[str, Any]) -> bool:
 
 
 def normalize_mode(mode: str | None) -> str:
-    """Return a validated provenance mode; unset defaults to rolling compatibility."""
+    """Return a validated provenance mode; unset defaults to strict.
+
+    Batch 66 flips the default: ``compat`` is a migration-only opt-in that must
+    be chosen explicitly, and every legacy source it returns remains marked
+    ``legacy_unverified`` (never evidence).
+    """
     if mode is None:
-        return COMPAT
+        return STRICT
     normalized = str(mode).strip().lower()
+    if not normalized:
+        # 空串同样不是显式 compat；按默认 strict 处理，避免环境变量空值
+        # 悄悄退回兼容模式。
+        return STRICT
     if normalized not in (COMPAT, STRICT):
         raise ValueError(f"未知 RAG_SOURCE_PROVENANCE_MODE: {mode!r}")
     return normalized

@@ -513,6 +513,11 @@ export default {
     rerankScore: 'Rerank score: {score}',
     // issue #197: source page number (PDF)
     sourcePage: 'Page {page}',
+    // Batch 66: citation integrity (page/clause/char range/quote/stale)
+    sourceStale: 'Source updated',
+    sourceClause: 'Clause {clause}',
+    sourceRange: 'Chars {start}-{end}',
+    sourceLegacyWarningShort: 'legacy_unverified: not original-text evidence',
     rerankResultTitle: 'Rerank result',
     rerankPath: 'Path: {path}',
     rerankStatus: {
@@ -1651,6 +1656,10 @@ export default {
     chunkLabel: 'Chunk',
     sectionLabel: 'Section',
     clauseLabel: 'Clause {no}',
+    charRange: 'Chars {start}-{end}',
+    charRangeLabel: 'Character range',
+    quoteLabel: 'Quote',
+    staleBadge: 'Source updated',
     hitKeyword: 'Keyword',
     hitVector: 'Vector',
     indexEmpty: 'Index is empty',

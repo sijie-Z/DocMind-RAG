@@ -63,7 +63,8 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 ```
 上传 → 解析(原文 O 与检索文本 E 分离落库) → 分块 → 嵌入 → ES 索引
 提问 → 意图/复杂度分类 → 混合检索 → 重排 → 上下文压缩 → LLM 流式生成
-     → 引用只展示 parser 原文(O)；legacy 文档显式 409，绝不回退增强文本
+     → 引用只展示 parser 原文(O)；strict 为默认模式，legacy 显式 409/标记
+     → 每条引用含页码/条款/字符区间/quote/hash；重建后版本或哈希变化标 stale
 ```
 
 合同核验的端到端路径：
@@ -235,7 +236,7 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 42 个模块）
 │   │   │   └── endpoints/           # 端点实现（42 个文件）
-│   │   ├── services/                # 业务服务层（71 个服务）
+│   │   ├── services/                # 业务服务层（72 个服务）
 │   │   ├── models/                  # ORM 模型（40 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）
@@ -270,7 +271,7 @@ DocMind/
 | Agent 工件 | `/artifacts` | 工件列举/详情/内容流（内容寻址 sha256、版本链、组织+用户隔离）；创建/查询/撤销只读分享链接（绑定具体版本、owner-only，token 只存摘要）；HTML/SVG 内容响应带 CSP sandbox，仅允许在无同源沙箱中渲染 |
 | 公开工件 | `/public` | 工件只读分享的公开面（凭 token 免登录）：元数据与正文；字段白名单不含内部标识；撤销/过期/开关关闭一律 404，带限流与安全响应头 |
 | 公开知识库（管理） | `/kb-publications` | 组织管理员发布/轮换/撤销知识库只读链接与显式文档白名单（token 只存摘要、一次性展示；组织删除保护）；使用情况按 UTC 日聚合、仅保留 90 天、无个人数据（批次四十六） |
-| 公开知识库（公开检索） | `/public` | 知识库公开面 `/kb/{token}`（与公开工件共用前缀）：匿名凭 token 的只读检索，只查显式白名单文档，返回 title/snippet/score，不含内部标识；撤销/过期/开关关闭一律 404，带限流；成功元数据读取计一次访问（iframe/嵌入同口径） |
+| 公开知识库（公开检索） | `/public` | 知识库公开面 `/kb/{token}`（与公开工件共用前缀）：匿名凭 token 的只读检索，只查显式白名单文档，返回 title/snippet/score + 统一引用 DTO（document_id/version/chunk/page/条款/字符范围/quote/hash/stale）；不含文件路径、组织、上传者或知识库 id；撤销/过期/开关关闭一律 404，带限流；成功元数据读取计一次访问（iframe/嵌入同口径） |
 | 组织管理 | `/organizations` | 组织 CRUD、成员管理、角色分配；组织级审批收件箱（列表/计数/详情/决定，审批监督者/管理员，跨组织 404，批次五十六）；公开知识库访问/聊天聚合分析 `GET /{org_id}/publications/{publication_id}/analytics`（组织管理员 + `VIEW_ORGANIZATION`，跨组织 404，days clamp 1–90）；组织级 Agent Run Trace/成本 `GET /{org_id}/agent-runs[/{task_id}/trace][/export]`（分页 ≤50，CSV ≤10k 行，跨组织 404，不含 query/回答/prompt） |
 | 组织设置 | `/organizations` | 组织级设置读写与审计（与组织管理共用前缀） |
 | 组织技能 | `/org-skills` | 评审门控的组织技能库：手工创作/克隆版本/提议 / 审核 / 启用 / 回滚 / 归档；技能包导入导出（只落 pending）、有效目录优先级、脚本试运行（Docker 沙箱，默认关闭） |
@@ -542,7 +543,7 @@ Swagger 文档：`http://localhost:8000/docs`（OpenAPI：`/api/v1/openapi.json`
 ## 设计取舍（面试最常问的五个问题）
 
 1. **为什么是 PER，而不是单轮 ReAct？** 企业任务需要「先规划、可回放、能解释」。Planner 产出可审阅的步骤 DAG，Executor 依赖感知并行执行，Reflector 在结束前自检；每次运行都有 RunReport 与回放快照——出问题能复盘，而不是只剩一段聊天记录。
-2. **为什么把 `original_text` 和检索增强文本分开？** 检索要的是召回率，引用要的是可核验。长文档会拼接摘要增强文本（E）参与评分，但证据出口只放解析原文（O），并用 `text_provenance` 标记来源；legacy 文档显式 409 `SOURCE_ORIGINAL_UNAVAILABLE`，绝不把增强文本伪装成原文。
+2. **为什么把 `original_text` 和检索增强文本分开？** 检索要的是召回率，引用要的是可核验。长文档会拼接摘要增强文本（E）参与评分，但证据出口只放解析原文（O），并用 `text_provenance` 标记来源；默认 `strict` 下 legacy 文档显式 409 `SOURCE_ORIGINAL_UNAVAILABLE`，`compat` 仅作显式迁移开关且仍标 `legacy_unverified`，绝不把增强文本伪装成原文。chunk id 由 `document_id + document_version + chunk_index + 规范化文本` 确定性生成；引用固化 `quote_sha256` / `chunk_sha256` / 文档版本，重建后内容或版本变化显示「原文已更新」（stale），不静默指向新文本。
 3. **为什么「不能核验」是一个状态，而不是一个异常？** 合同核验里「文档缺版本身份/是 legacy/跨版本族」都是业务事实，必须让用户看到原因码（`side:reason`）并阻止流程继续；异常只留给真正的程序错误。`blocked` 案件不能选择证据、不能完成，更不会被导出成「已核验」。
 4. **为什么评测门禁要进 CI？** 检索/生成质量的退化是静默的。把 80 条 golden set 的七项指标做成零容差门禁，任何下跌直接红；基线更新必须走显式 PR——把「质量不可静默回退」变成流程约束，而不是人的自觉。
 5. **为什么合同核验先做规则 + 人工，而不是 LLM 抽取？** 先建立可判定的 gold 与证据链：规则只输出「期限值/单位、起算事件、条件、例外」这类可逐字段比对的文本事实，无法确定就标 `ambiguous`/`not_found`；人工逐项决策并留痕。等 golden 稳定后，再考虑用模型增强，而不是让模型直接产出不可复核的结论。

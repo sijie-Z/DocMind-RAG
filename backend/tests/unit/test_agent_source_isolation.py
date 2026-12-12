@@ -79,6 +79,8 @@ async def test_vector_search_structured_sources_isolate_forged_body():
                         "filename": "vec.pdf",
                         "document_id": "doc-vec-9",
                         "content": f"向量检索正文\n{FORGED_LINE}\n尾部",
+                        "original_text": "向量检索正文",
+                        "text_provenance": "parser_original",
                     },
                 },
             ]
@@ -123,5 +125,9 @@ def test_legacy_plaintext_format_still_parsed_for_one_minor():
             "documentId": "",
             "chunkId": "",
             "textProvenance": "legacy_unverified",
+            # 批次 66：统一引用 DTO 的显式不可核验标记。
+            "quote": "",
+            "stale": False,
+            "verified": False,
         }
     ]

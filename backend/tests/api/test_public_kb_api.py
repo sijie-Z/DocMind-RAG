@@ -32,6 +32,7 @@ from app.models.document import Document, DocumentStatus, DocumentType
 from app.models.knowledge_base import KnowledgeBase
 from app.models.organization import Organization
 from app.models.public_kb import DocumentPublication, KbPublication
+from app.rag.source_provenance import SourceProvenanceUnavailableError
 from app.services import public_kb_service
 
 ORG = 1
@@ -146,6 +147,8 @@ def fake_pipeline(monkeypatch):
                 "document_id": "doc-a",
                 "chunk_id": "chunk-a",
                 "snippet": "<script>alert(1)</script><p>制度 <b>A</b> 正文</p>",
+                "original_text": "制度 A 正文",
+                "text_provenance": "parser_original",
                 "score": 0.93,
                 "file_path": "1/secret.txt",
                 "organization_id": ORG,
@@ -277,7 +280,30 @@ async def test_create_status_public_search_revoke_roundtrip(factory, fake_pipeli
         results = search.json()["data"]["results"]
         # pipeline 返回 3 条，只有白名单 doc-a 可进入公开响应。
         assert len(results) == 1
-        assert set(results[0]) == {"rank", "title", "snippet", "score"}
+        # 批次 66：公开检索与 chat/search/share 同一引用 DTO。
+        assert set(results[0]) == {
+            "rank",
+            "title",
+            "snippet",
+            "score",
+            "document_id",
+            "document_version",
+            "chunk_id",
+            "page",
+            "clause_no",
+            "start_pos",
+            "end_pos",
+            "quote",
+            "quote_sha256",
+            "chunk_sha256",
+            "stale",
+            "verified",
+            "text_provenance",
+        }
+        assert results[0]["document_id"] == "doc-a"
+        assert results[0]["chunk_id"] == "chunk-a"
+        assert results[0]["verified"] is True
+        assert results[0]["quote"] == "制度 A 正文"
         assert results[0]["rank"] == 1
         assert results[0]["title"] == "制度 A"
         assert "alert(1)" not in results[0]["snippet"]
@@ -293,6 +319,23 @@ async def test_create_status_public_search_revoke_roundtrip(factory, fake_pipeli
         assert after.status_code == missing.status_code == 404
         assert after.json()["message"] == missing.json()["message"]
         assert after.json()["error_code"] == missing.json()["error_code"]
+
+
+async def test_public_search_provenance_refusal_is_structured_409(factory, monkeypatch):
+    """批次 66：公开检索 legacy 全命中 → 409 needs_rebuild，不是 500/空结果。"""
+    async with _Ctx(_user(), factory) as ac:
+        created = await _create_ok(ac)
+
+        async def _raise(*_args, **_kwargs):
+            raise SourceProvenanceUnavailableError(["doc-a"], unverified_count=2)
+
+        monkeypatch.setattr(public_kb_service, "public_search", _raise)
+        resp = await ac.post(f"/api/v1/public/kb/{created['token']}/search", json={"query": "制度"})
+        assert resp.status_code == 409, resp.text
+        body = resp.json()
+        assert body["error_code"] == "SOURCE_ORIGINAL_UNAVAILABLE"
+        assert body["detail"]["status"] == "needs_rebuild"
+        assert body["detail"]["document_ids"] == ["doc-a"]
 
 
 async def test_token_plaintext_never_persisted_and_rotate_invalidates(factory):
@@ -323,9 +366,10 @@ async def test_public_response_has_no_internal_ids_or_paths(factory, fake_pipeli
         token = created["token"]
         search = await ac.post(f"/api/v1/public/kb/{token}/search", json={"query": "制度"})
         body = search.text
+        # 批次 66：引用定位字段（document_id/chunk_id）是证据 DTO 的一部分；
+        # 文件路径/组织/上传者/知识库等内部字段仍不得暴露。
+        assert "doc-a" in body and "chunk-a" in body
         for forbidden in (
-            "doc-a",
-            "chunk-a",
             "secret.txt",
             "uploaded_by",
             "organization_id",
@@ -470,7 +514,17 @@ async def test_candidates_and_list_publications_filter(factory):
 
 async def test_query_top_k_bounds_and_snippet_bound(factory, monkeypatch):
     long_snippet = "x" * 500
-    pipeline = _FakePipeline(hits=[{"document_id": "doc-a", "snippet": long_snippet, "score": 0.5}])
+    pipeline = _FakePipeline(
+        hits=[
+            {
+                "document_id": "doc-a",
+                "snippet": long_snippet,
+                "original_text": long_snippet,
+                "text_provenance": "parser_original",
+                "score": 0.5,
+            }
+        ]
+    )
     monkeypatch.setattr(public_kb_service, "get_rag_pipeline", lambda: pipeline)
 
     async with _Ctx(_user(), factory) as ac:

@@ -243,6 +243,7 @@ def _hit(doc_id: str) -> dict:
         "chunk_id": f"chunk-{doc_id}",
         "prompt_text": "制度 A 正文",
         "original_text": "制度 A 正文",
+        "text_provenance": "parser_original",
         "snippet": "制度 A 片段",
         "score": 0.9,
     }

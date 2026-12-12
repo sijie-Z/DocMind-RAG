@@ -339,7 +339,20 @@ def _llm_pipeline(content: str) -> SimpleNamespace:
     return SimpleNamespace(openai_client=client)
 
 
-_ES_HIT = {"hits": {"hits": [{"_source": {"content": "全文内容", "filename": "f.md"}}]}}
+_ES_HIT = {
+    "hits": {
+        "hits": [
+            {
+                "_source": {
+                    "content": "全文内容",
+                    "original_text": "全文内容",
+                    "text_provenance": "parser_original",
+                    "filename": "f.md",
+                }
+            }
+        ]
+    }
+}
 
 
 class TestExtractInsightsHonesty:

@@ -220,6 +220,11 @@ def test_mapping_is_additive_and_retrieval_fields_are_unchanged():
         "text_provenance",
         "is_chunk_enabled",
         "retrieval_text_provenance",
+        # 批次 66：引用可核验身份
+        "document_version",
+        "chunk_sha256",
+        "start_pos",
+        "end_pos",
     }
     assert props["content"] == {
         "type": "text",
@@ -296,9 +301,13 @@ async def test_existing_index_mapping_is_additive_idempotent_and_read_back():
     added = await script.add_source_provenance_mapping(client, "knowledge-test")
 
     assert added == [
+        "chunk_sha256",
+        "document_version",
+        "end_pos",
         "is_chunk_enabled",
         "original_text",
         "retrieval_text_provenance",
+        "start_pos",
         "text_provenance",
     ]
     assert len(client.indices.put_calls) == 1
@@ -430,7 +439,10 @@ def test_018_migration_single_head_nullable_data_and_constraints_roundtrip(tmp_p
     # (document_id, chunk_index)；018 的结构契约其余部分必须逐字不变。
     after = _constraints(db_path)
     assert set(after["indexes"]) - set(constraints["indexes"]) == {
-        "ix_document_chunks_document_chunk_index"
+        "ix_document_chunks_document_chunk_index",
+        # 批次 66（迁移 079）：稳定 chunk 身份索引
+        "ix_document_chunks_document_version",
+        "ix_document_chunks_chunk_sha256",
     }
     assert after["foreign_keys"] == constraints["foreign_keys"]
     assert {
@@ -449,7 +461,10 @@ def test_018_migration_single_head_nullable_data_and_constraints_roundtrip(tmp_p
     assert _legacy_chunk_snapshot(db_path) == before
     after = _constraints(db_path)
     assert set(after["indexes"]) - set(constraints["indexes"]) == {
-        "ix_document_chunks_document_chunk_index"
+        "ix_document_chunks_document_chunk_index",
+        # 批次 66（迁移 079）：稳定 chunk 身份索引
+        "ix_document_chunks_document_version",
+        "ix_document_chunks_chunk_sha256",
     }
     assert after["foreign_keys"] == constraints["foreign_keys"]
     assert {
@@ -572,7 +587,10 @@ def test_s2_legacy_compat_and_strict_differ_only_in_evidence_not_score(monkeypat
     assert strict["retrieval_text"] == ENHANCED
 
 
-def test_s2_strict_gate_filters_or_raises_never_returns_fake_empty():
+def test_s2_strict_gate_filters_or_raises_never_returns_fake_empty(monkeypatch):
+    # 批次 66 起默认 strict；本用例要验证 legacy 在 compat 下原样保留，
+    # 因此显式构造 compat 语境（默认 strict 另有专门用例钉住）。
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", COMPAT)
     clean = _s2_result()
     legacy = _s2_result(original=False)
 
@@ -608,7 +626,9 @@ def test_s2_chat_sources_use_original_and_mark_legacy(monkeypatch):
     assert "银河公司" in legacy_source["content"]
 
     monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", STRICT)
-    assert build_sources_list([legacy], query=S2_QUERY)[0]["content"] == ""
+    # 批次 66：strict 不再为 legacy 生成一张内容为空的来源卡——它根本不是证据，
+    # 直接不进入来源列表（无可靠引用时由 chat 层显式拒答）。
+    assert build_sources_list([legacy], query=S2_QUERY) == []
 
 
 @pytest.mark.asyncio

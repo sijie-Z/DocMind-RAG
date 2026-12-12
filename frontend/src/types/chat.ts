@@ -82,6 +82,18 @@ export interface KnowledgeSource {
   freshFactor?: number
   /** issue #197：PDF 来源页码（后端 build_sources_list 真返回）；非 PDF 为 null */
   pageNumber?: number | null
+  /** 批次 66：统一引用 DTO（页码/条款/字符范围/quote/hash/stale）。 */
+  documentVersion?: number | null
+  clauseNo?: number[]
+  startPos?: number | null
+  endPos?: number | null
+  quote?: string
+  quoteSha256?: string | null
+  chunkSha256?: string | null
+  /** 当前 chunk hash/版本与引用固化值不一致时为 true；UI 显示「原文已更新」。 */
+  stale?: boolean
+  /** quote 来自 parser 原文且可在当前 chunk 中定位。 */
+  verified?: boolean
   /**
    * PR4：来源片段溯源。parser_original 才表示 content 来自解析器原文；
    * legacy_unverified/缺失一律按不可信展示（来源卡弹层提示）。

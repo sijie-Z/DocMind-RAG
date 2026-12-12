@@ -22,6 +22,13 @@ from app.models.organization_settings import OrganizationSettings
 from app.services import chat_service
 
 
+@pytest.fixture(autouse=True)
+def _compat_provenance(monkeypatch):
+    """本文件用空命中验证组织设置消费；批次 66 默认 strict 的零命中拒答
+    由专门用例覆盖，这里显式走 compat。"""
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
+
+
 class FakeRag:
     def __init__(self):
         self.openai_client = object()
