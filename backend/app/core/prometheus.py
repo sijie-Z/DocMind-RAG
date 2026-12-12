@@ -278,6 +278,12 @@ def _build_metrics() -> dict[str, Any]:
         "agent_memory_recalls_total", "Memory recall attempts", ["result"]
     )
     m["AGENT_FEEDBACK_TOTAL"] = Counter("agent_feedback_total", "User feedback", ["feedback_type"])
+    # 批次七十：不可信内容影响审计面——只含工具名/来源/信号/决策，绝不含正文。
+    m["AGENT_UNTRUSTED_INFLUENCE"] = Counter(
+        "agent_untrusted_influence_total",
+        "High-risk tool calls gated by untrusted-content influence",
+        ["tool", "source", "signal", "decision"],
+    )
     # User Commands（issue #475）：命令执行审计面——按命令名与结果
     # （success / 具体错误码）计数；失败可查（issue #475 任务 5）。
     m["AGENT_COMMAND_EXECUTIONS"] = Counter(
@@ -449,6 +455,7 @@ AGENT_TOOL_LATENCY = _LazyMetric("AGENT_TOOL_LATENCY")
 AGENT_REFLECTION_DECISIONS = _LazyMetric("AGENT_REFLECTION_DECISIONS")
 AGENT_MEMORY_RECALLS = _LazyMetric("AGENT_MEMORY_RECALLS")
 AGENT_FEEDBACK_TOTAL = _LazyMetric("AGENT_FEEDBACK_TOTAL")
+AGENT_UNTRUSTED_INFLUENCE = _LazyMetric("AGENT_UNTRUSTED_INFLUENCE")
 AGENT_COMMAND_EXECUTIONS = _LazyMetric("AGENT_COMMAND_EXECUTIONS")
 RPC_REQUESTS_TOTAL = _LazyMetric("RPC_REQUESTS_TOTAL")
 RPC_REQUEST_DURATION = _LazyMetric("RPC_REQUEST_DURATION")

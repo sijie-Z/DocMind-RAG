@@ -124,7 +124,11 @@ async def _call_mcp_tool(server_name: str, tool_name: str, arguments: dict) -> s
                     else:
                         parts.append(str(item))
 
-                return "\n".join(parts) if parts else "(empty result)"
+                # 批次七十：远程 MCP 内容是外部数据，返回即带 spotlight 边界。
+                from app.agent.untrusted_content import wrap_untrusted
+
+                body = "\n".join(parts) if parts else "(empty result)"
+                return wrap_untrusted(body, "mcp", id=f"{server_name}/{tool_name}")
 
     except Exception as e:
         logger.error(f"MCP call failed: server={server_name}, tool={tool_name}: {e}")

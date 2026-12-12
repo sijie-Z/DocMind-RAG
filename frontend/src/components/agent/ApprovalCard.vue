@@ -78,6 +78,7 @@ const REASON_KEYS: Record<string, string> = {
   approval_mode_always: 'agent.approval.reasons.approvalModeAlways',
   terminal_forced: 'agent.approval.reasons.terminalForced',
   hook_ask: 'agent.approval.reasons.hookAsk',
+  untrusted_influence: 'agent.approval.reasons.untrustedInfluence',
 }
 
 const reasonText = computed(() => {

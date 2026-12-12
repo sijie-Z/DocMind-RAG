@@ -2004,6 +2004,8 @@ export default {
         approvalModeAlways: '承認モード always：ツール {tool}（リスク {risk}）の呼び出しには手動確認が必要です',
         terminalForced: 'ターミナルツールは承認が必要です（TERMINAL_REQUIRE_APPROVAL=true）',
         hookAsk: 'セキュリティフックがこのツール呼び出しの人による承認を要求しています',
+        untrustedInfluence:
+          'ツール呼び出しが信頼できないコンテンツの影響を受けています（{tool}、シグナル: {signal}）。実行前に人の承認が必要です',
       },      riskMedium: '中リスク',
       riskLow: '低リスク',
     },

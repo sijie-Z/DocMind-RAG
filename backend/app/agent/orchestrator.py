@@ -160,11 +160,23 @@ class Orchestrator:
         step_results: list[dict[str, Any]] = []
 
         from app.agent.agents.executor_agent import ExecutorAgent
+        from app.agent.untrusted_content import UntrustedInfluenceTracker
+
+        # 批次七十（A17 残留旁路）：把本轮用户请求与预检索文档交给
+        # ExecutorAgent 的同一套不可信影响判定——该路径没有 HITL 通道，
+        # 受影响的高风险/外发调用会被结构化拒绝而不是静默执行。
+        untrusted_tracker = UntrustedInfluenceTracker()
+        untrusted_tracker.register_trusted(query)
+        for doc in context_docs or []:
+            text = doc.get("prompt_text") or doc.get("text") or doc.get("snippet") or ""
+            if text:
+                untrusted_tracker.register_untrusted("document", text)
 
         exec_agent = ExecutorAgent(
             config=self._config,
             organization_id=self._organization_id,
             user_id=self._user_id,
+            untrusted_tracker=untrusted_tracker,
         )
 
         # ExecutorAgent polls the bus for its execute message, runs steps

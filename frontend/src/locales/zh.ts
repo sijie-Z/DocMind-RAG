@@ -2023,6 +2023,8 @@ export default {
         approvalModeAlways: '审批模式 always：调用工具 {tool}（风险 {risk}）需人工确认后执行',
         terminalForced: '终端工具强制审批（TERMINAL_REQUIRE_APPROVAL=true）',
         hookAsk: '安全钩子要求对本次工具调用进行人工审批',
+        untrustedInfluence:
+          '工具调用受不可信内容影响（{tool}，信号：{signal}），执行前需人工审批',
       },      riskMedium: '中风险',
       riskLow: '低风险',
     },

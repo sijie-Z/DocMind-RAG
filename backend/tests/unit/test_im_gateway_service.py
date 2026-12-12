@@ -219,7 +219,10 @@ async def test_mapped_event_runs_agent_and_replies_once(db):
     call = agent.calls[0]
     assert call["organization_id"] == 1
     assert call["user_id"] == 42
-    assert call["query"] == "请总结一下合同"
+    # 批次七十：IM 正文是不可信外部输入，进入 Agent 前带 spotlight 边界与策略。
+    assert '<untrusted source="im"' in call["query"]
+    assert "请总结一下合同" in call["query"]
+    assert "不可信消息" in call["query"]
     assert call["session_id"] == im_service.deterministic_session_id(
         "chan-1", "tenant-1", "chat-1", IMSessionMode.PER_USER, 42
     )
@@ -652,5 +655,6 @@ async def test_external_identity_never_pollutes_query(db):
         session_factory=db.factory, agent_service=agent, sender=FakeSender()
     )
     assert len(agent.calls) == 1
-    assert agent.calls[0]["query"] == "正常问题"
+    assert '<untrusted source="im"' in agent.calls[0]["query"]
+    assert "正常问题" in agent.calls[0]["query"]
     assert injected not in agent.calls[0]["query"]
