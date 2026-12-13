@@ -51,6 +51,23 @@ DECISION_INDEXES: tuple[tuple[str, list[str]], ...] = (
     ),
     ("ix_agent_task_approval_decisions_task", ["task_id"]),
 )
+AGENT_TASK_APPROVAL_COLUMNS: tuple[tuple[str, sa.types.TypeEngine, str], ...] = (
+    (
+        "approval_sort_epoch",
+        sa.Float(),
+        "pending 排序键（requested_at epoch；缺失回退任务创建时间）",
+    ),
+    ("approval_expires_epoch", sa.Float(), "pending 过期时间 epoch（NULL=无限等待）"),
+    ("approval_args_hash", sa.String(64), "pending 动作参数指纹（收件箱去重键）"),
+)
+AGENT_TASK_APPROVAL_INDEXES: tuple[tuple[str, list[str]], ...] = (
+    ("ix_agent_tasks_org_approval_sort", ["organization_id", "approval_sort_epoch", "id"]),
+    (
+        "ix_agent_tasks_org_status_approval_sort",
+        ["organization_id", "status", "approval_sort_epoch", "approval_expires_epoch"],
+    ),
+)
+
 EVAL_INDEXES: tuple[tuple[str, str, list[str]], ...] = (
     (
         "ix_eval_online_samples_org_captured_id",
@@ -331,6 +348,92 @@ def _backfill_decisions() -> int:
     return len(values)
 
 
+def _columns(table: str) -> set[str]:
+    try:
+        return {column["name"] for column in sa.inspect(op.get_bind()).get_columns(table)}
+    except Exception:  # pragma: no cover - 方言不支持 introspection
+        return set()
+
+
+def _ensure_agent_task_approval_columns() -> None:
+    """agent_tasks 的 pending 排序/过期/去重键（幂等 add + index）。"""
+    existing = _columns(AGENT_TASKS)
+    for name, column_type, comment in AGENT_TASK_APPROVAL_COLUMNS:
+        if name not in existing:
+            op.add_column(
+                AGENT_TASKS,
+                sa.Column(name, column_type, nullable=True, comment=comment),
+            )
+    _ensure_indexes(AGENT_TASKS, AGENT_TASK_APPROVAL_INDEXES)
+
+
+def _backfill_approval_columns() -> int:
+    """从快照回填 pending 键；无 pending / 缺 args_hash 的行保持 NULL。
+
+    写路径（checkpoint）在后续 checkpoint 中持续维护这三列；这里覆盖迁移
+    前的存量行。重复 upgrade 会重新同步（修正半应用/带外写入）。
+    """
+    bind = op.get_bind()
+    agent_tasks = sa.table(
+        AGENT_TASKS,
+        sa.column("id", sa.String),
+        sa.column("created_at", sa.DateTime),
+        sa.column("context_snapshot", sa.JSON),
+        sa.column("approval_sort_epoch", sa.Float),
+        sa.column("approval_expires_epoch", sa.Float),
+        sa.column("approval_args_hash", sa.String),
+    )
+    rows = bind.execute(
+        sa.select(
+            agent_tasks.c.id,
+            agent_tasks.c.created_at,
+            agent_tasks.c.context_snapshot,
+        )
+    ).all()
+    decisions = sa.table(
+        DECISIONS,
+        sa.column("task_id", sa.String),
+        sa.column("args_hash", sa.String),
+    )
+    decided = {
+        (str(task_id), str(args_hash))
+        for task_id, args_hash in bind.execute(
+            sa.select(decisions.c.task_id, decisions.c.args_hash)
+        ).all()
+    }
+    updated = 0
+    for task_id, created_at, snapshot in rows:
+        envelope = _parse_fragment(snapshot)
+        run_state = envelope.get("run") if isinstance(envelope, dict) else None
+        pending = run_state.get("pending_approval") if isinstance(run_state, dict) else None
+        args_hash = str(pending.get("args_hash") or "").strip() if isinstance(pending, dict) else ""
+        if not args_hash or (str(task_id), args_hash[:64]) in decided:
+            # 无 pending 或同一动作已有决定：列保持 NULL（列路径不再做
+            # 每行 NOT EXISTS 去重，必须在这里保证「已决不重复列 pending」）。
+            values = {
+                "approval_sort_epoch": None,
+                "approval_expires_epoch": None,
+                "approval_args_hash": None,
+            }
+        else:
+            requested = _epoch_value(pending.get("requested_at"))
+            task_created = _as_datetime(created_at)
+            if requested is not None:
+                sort_epoch = requested
+            elif task_created is not None:
+                sort_epoch = task_created.replace(tzinfo=UTC).timestamp()
+            else:
+                sort_epoch = 0.0
+            values = {
+                "approval_sort_epoch": sort_epoch,
+                "approval_expires_epoch": _epoch_value(pending.get("expires_at")),
+                "approval_args_hash": args_hash[:64],
+            }
+        bind.execute(sa.update(agent_tasks).where(agent_tasks.c.id == task_id).values(**values))
+        updated += 1
+    return updated
+
+
 def upgrade() -> None:
     tables = _tables()
     _create_decisions_table(tables)
@@ -339,14 +442,26 @@ def upgrade() -> None:
     for name, table, columns in EVAL_INDEXES:
         if table in tables and name not in _index_names(table):
             op.create_index(name, table, columns)
+    # 先回填决策账本，pending 列回填才能按 (task_id,args_hash) 去重
+    # （列路径不再执行每行 NOT EXISTS）。
     _backfill_decisions()
+    _ensure_agent_task_approval_columns()
+    _backfill_approval_columns()
 
 
 def downgrade() -> None:
     tables = _tables()
-    for _name, table, _columns in EVAL_INDEXES:
+    for _name, table, _index_cols in EVAL_INDEXES:
         if table in tables and _name in _index_names(table):
             op.drop_index(_name, table_name=table)
+    if AGENT_TASKS in tables:
+        for name, _index_cols in AGENT_TASK_APPROVAL_INDEXES:
+            if name in _index_names(AGENT_TASKS):
+                op.drop_index(name, table_name=AGENT_TASKS)
+        existing_columns = _columns(AGENT_TASKS)
+        for name, _type, _comment in reversed(AGENT_TASK_APPROVAL_COLUMNS):
+            if name in existing_columns:
+                op.drop_column(AGENT_TASKS, name)
     if LEASES in tables:
         op.drop_table(LEASES)
     if DECISIONS in tables:

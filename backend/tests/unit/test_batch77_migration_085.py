@@ -7,6 +7,7 @@ downgrade 只回收本迁移对象、保留存量行；ORM create_all 与 alembi
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -62,6 +63,17 @@ EVAL_INDEXES = {
 }
 
 
+AGENT_TASK_APPROVAL_COLUMNS = {
+    "approval_sort_epoch",
+    "approval_expires_epoch",
+    "approval_args_hash",
+}
+AGENT_TASK_APPROVAL_INDEXES = {
+    "ix_agent_tasks_org_approval_sort",
+    "ix_agent_tasks_org_status_approval_sort",
+}
+
+
 def _cfg() -> Config:
     cfg = Config(str(BACKEND_ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(BACKEND_ROOT / "alembic"))
@@ -84,7 +96,18 @@ def _index_names(db_path: Path, table: str) -> set[str]:
         return {row[1] for row in conn.execute(f"PRAGMA index_list({table})").fetchall()}
 
 
+def _insert_task(conn, task_id: str, *, org, snapshot) -> None:
+    conn.execute(
+        "INSERT INTO agent_tasks "
+        "(id, user_id, organization_id, session_id, status, query, context_snapshot, "
+        "completed_steps, progress, retry_count, created_at) "
+        "VALUES (?, 7, ?, 'sess-77', 'COMPLETED', 'q', ?, 0, 0.0, 0, '2026-01-01 00:00:00')",
+        (task_id, org, json.dumps(snapshot, ensure_ascii=False)),
+    )
+
+
 def _seed_legacy(db_path: Path) -> None:
+    """在 084 schema 上写原始行（ORM 模型已含 085 新列，不能用于旧 schema）。"""
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute(
             "INSERT INTO users "
@@ -100,80 +123,101 @@ def _seed_legacy(db_path: Path) -> None:
             "VALUES (1, 'Org85', '#000000', 0, 0, 0, 7, "
             "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
         )
+        _insert_task(
+            conn,
+            "task77",
+            org=1,
+            snapshot={
+                "run": {
+                    "approval_decisions": [
+                        {
+                            "tool_name": "execute_sql",
+                            "args_hash": "a" * 16,
+                            "decision": "approve",
+                            "requested_at": 1000.0,
+                            "decided_at": "2026-01-01T00:00:00Z",
+                            "decided_by": 7,
+                            "risk_level": "high",
+                            "reason_code": "high_risk_tool",
+                            "args_summary": ["query=[REDACTED]"],
+                            "args_redacted": True,
+                        },
+                        {
+                            "tool_name": "execute_sql",
+                            "args_hash": "a" * 16,
+                            "decision": "deny",
+                            "requested_at": 1000.0,
+                            "decided_at": "2026-01-02T00:00:00Z",
+                            "decided_by": 7,
+                        },
+                        {
+                            "tool_name": "call_api",
+                            "args_hash": "b" * 16,
+                            "decision": "approve",
+                            "decided_at": "2026-01-03T00:00:00Z",
+                            "decided_by": 7,
+                        },
+                        {"tool_name": "broken"},
+                    ]
+                }
+            },
+        )
+        _insert_task(
+            conn,
+            "task-pending",
+            org=1,
+            snapshot={
+                "run": {
+                    "pending_approval": {
+                        "tool_name": "execute_sql",
+                        "args_hash": "e" * 16,
+                        "requested_at": 5000.0,
+                        "expires_at": 9000.0,
+                    }
+                }
+            },
+        )
+        _insert_task(
+            conn,
+            "task-pending-decided",
+            org=1,
+            snapshot={
+                "run": {
+                    "pending_approval": {
+                        "tool_name": "execute_sql",
+                        "args_hash": "d" * 16,
+                        "requested_at": 6000.0,
+                    },
+                    "approval_decisions": [
+                        {
+                            "tool_name": "execute_sql",
+                            "args_hash": "d" * 16,
+                            "decision": "approve",
+                            "requested_at": 4000.0,
+                            "decided_at": "2026-01-04T00:00:00Z",
+                            "decided_by": 7,
+                        }
+                    ],
+                }
+            },
+        )
+        _insert_task(
+            conn,
+            "task-null-org",
+            org=None,
+            snapshot={
+                "run": {
+                    "approval_decisions": [
+                        {
+                            "tool_name": "execute_sql",
+                            "args_hash": "c" * 16,
+                            "decision": "approve",
+                        }
+                    ]
+                }
+            },
+        )
         conn.commit()
-    # AgentTask 行通过 ORM 写入（109 张表的列默认值/枚举由模型负责）。
-    from app.models.agent_task import AgentTask, TaskStatus
-
-    engine = sa.create_engine(f"sqlite:///{db_path.as_posix()}")
-    try:
-        with sa.orm.Session(engine) as session:
-            session.add_all(
-                [
-                    AgentTask(
-                        id="task77",
-                        user_id=7,
-                        organization_id=1,
-                        session_id="sess-77",
-                        status=TaskStatus.COMPLETED,
-                        query="q",
-                        context_snapshot={
-                            "run": {
-                                "approval_decisions": [
-                                    {
-                                        "tool_name": "execute_sql",
-                                        "args_hash": "a" * 16,
-                                        "decision": "approve",
-                                        "requested_at": 1000.0,
-                                        "decided_at": "2026-01-01T00:00:00Z",
-                                        "decided_by": 7,
-                                        "risk_level": "high",
-                                        "reason_code": "high_risk_tool",
-                                        "args_summary": ["query=[REDACTED]"],
-                                        "args_redacted": True,
-                                    },
-                                    {
-                                        "tool_name": "execute_sql",
-                                        "args_hash": "a" * 16,
-                                        "decision": "deny",
-                                        "requested_at": 1000.0,
-                                        "decided_at": "2026-01-02T00:00:00Z",
-                                        "decided_by": 7,
-                                    },
-                                    {
-                                        "tool_name": "call_api",
-                                        "args_hash": "b" * 16,
-                                        "decision": "approve",
-                                        "decided_at": "2026-01-03T00:00:00Z",
-                                        "decided_by": 7,
-                                    },
-                                    {"tool_name": "broken"},
-                                ]
-                            }
-                        },
-                    ),
-                    AgentTask(
-                        id="task-null-org",
-                        user_id=7,
-                        organization_id=None,
-                        status=TaskStatus.COMPLETED,
-                        query="q",
-                        context_snapshot={
-                            "run": {
-                                "approval_decisions": [
-                                    {
-                                        "tool_name": "execute_sql",
-                                        "args_hash": "c" * 16,
-                                        "decision": "approve",
-                                    }
-                                ]
-                            }
-                        },
-                    ),
-                ]
-            )
-            session.commit()
-    finally:
-        engine.dispose()
 
 
 def _decision_rows(db_path: Path):
@@ -192,10 +236,30 @@ def _assert_upgraded(db_path: Path) -> None:
     assert _index_names(db_path, DECISIONS) >= DECISION_INDEXES
     for table, index in EVAL_INDEXES:
         assert index in _index_names(db_path, table)
+    task_columns = _columns(db_path, "agent_tasks")
+    assert set(task_columns) >= AGENT_TASK_APPROVAL_COLUMNS
+    assert _index_names(db_path, "agent_tasks") >= AGENT_TASK_APPROVAL_INDEXES
+    with sqlite3.connect(str(db_path)) as conn:
+        pending_columns = conn.execute(
+            "SELECT approval_sort_epoch, approval_expires_epoch, approval_args_hash "
+            "FROM agent_tasks WHERE id='task-pending'"
+        ).fetchone()
+        deduped_columns = conn.execute(
+            "SELECT approval_sort_epoch, approval_expires_epoch, approval_args_hash "
+            "FROM agent_tasks WHERE id='task-pending-decided'"
+        ).fetchone()
+        cleared_columns = conn.execute(
+            "SELECT approval_sort_epoch, approval_expires_epoch, approval_args_hash "
+            "FROM agent_tasks WHERE id='task77'"
+        ).fetchone()
+    assert pending_columns == (5000.0, 9000.0, "e" * 16)
+    assert deduped_columns == (None, None, None), "同指纹已决的 pending 列必须清空（列路径去重）"
+    assert cleared_columns == (None, None, None), "无 pending 的任务三列必须为 NULL"
     rows = _decision_rows(db_path)
-    assert len(rows) == 2, f"回填应为 2 条（重复动作保留最新、畸形/无组织跳过），实际 {rows}"
+    assert len(rows) == 3, f"回填应为 3 条（重复动作保留最新、畸形/无组织跳过），实际 {rows}"
     assert rows[0][1:4] == ("a" * 16, "deny", 1000.0), "重复动作必须保留最新决定"
     assert rows[1][1:4] == ("b" * 16, "approve", 1767398400.0), "缺 requested_at 时用 decided_at"
+    assert rows[2][1:4] == ("d" * 16, "approve", 4000.0)
     with sqlite3.connect(str(db_path)) as conn:
         try:
             conn.execute(
@@ -225,7 +289,7 @@ def _assert_downgraded(db_path: Path) -> None:
     for table, index in EVAL_INDEXES:
         assert index not in _index_names(db_path, table)
     with sqlite3.connect(str(db_path)) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM agent_tasks").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM agent_tasks").fetchone()[0] == 4
 
 
 def test_migration_085_single_head_and_round_trip(tmp_path, monkeypatch):
@@ -293,6 +357,11 @@ def test_approval_decision_model_matches_migration_085():
     assert "uq_agent_task_approval_decisions_task_hash" in unique_names
     assert table.c.sort_epoch.nullable is False
     assert table.c.organization_id.nullable is False
+
+    from app.models.agent_task import AgentTask
+
+    assert set(AgentTask.__table__.columns.keys()) >= AGENT_TASK_APPROVAL_COLUMNS
+    assert {index.name for index in AgentTask.__table__.indexes} >= AGENT_TASK_APPROVAL_INDEXES
 
     lease = WorkflowSchedulerLease.__table__
     assert set(lease.columns.keys()) == set(LEASE_COLUMNS)

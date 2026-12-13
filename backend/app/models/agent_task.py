@@ -241,6 +241,22 @@ class AgentTask(Base):
             "created_at",
             "id",
         ),
+        # 批次七十七：审批收件箱的 pending 排序/过期/去重键（由 checkpoint
+        # 写入路径维护，迁移 085 从 JSON 快照回填）。列可空：无 pending 的
+        # 任务保持 NULL，历史行在迁移前也保持 NULL（读路径按可见性回落 JSON）。
+        Index(
+            "ix_agent_tasks_org_approval_sort",
+            "organization_id",
+            "approval_sort_epoch",
+            "id",
+        ),
+        Index(
+            "ix_agent_tasks_org_status_approval_sort",
+            "organization_id",
+            "status",
+            "approval_sort_epoch",
+            "approval_expires_epoch",
+        ),
     )
 
     # ── Identity ──
@@ -290,6 +306,19 @@ class AgentTask(Base):
     context_snapshot: Mapped[Any | None] = mapped_column(
         JSON,
         comment="ExecutionContext.to_dict() at last checkpoint",
+    )
+    # 批次七十七：审批收件箱的规范化 pending 键（checkpoint 写入时维护）。
+    # 仅在快照含 ``run.pending_approval.args_hash`` 时非空；决定落库后清空。
+    approval_sort_epoch: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+        comment="pending 排序键（requested_at epoch；缺失回退任务创建时间）",
+    )
+    approval_expires_epoch: Mapped[float | None] = mapped_column(
+        Float, nullable=True, comment="pending 过期时间 epoch（NULL=无限等待）"
+    )
+    approval_args_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, comment="pending 动作参数指纹（收件箱去重键）"
     )
 
     # ── Progress ──

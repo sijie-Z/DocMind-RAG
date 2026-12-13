@@ -269,6 +269,57 @@ async def test_pending_dedupe_uses_ledger_index():
         await engine.dispose()
 
 
+async def test_pending_list_uses_maintained_columns():
+    """列路径：排序/过期/去重不再对 JSON 表达式做 per-row 过滤。"""
+    engine, factory = await _factory()
+    try:
+        await _base_rows(factory)
+        now = time.time()
+        async with factory() as s:
+            s.add(
+                AgentTask(
+                    id="pending-col",
+                    user_id=1,
+                    organization_id=ORG,
+                    status=TaskStatus.WAITING_APPROVAL,
+                    query="q",
+                    context_snapshot={
+                        "run": {
+                            "pending_approval": {
+                                "tool_name": "execute_sql",
+                                "args_hash": "e" * 16,
+                                "requested_at": now - 5,
+                                "expires_at": now + 3600,
+                            }
+                        }
+                    },
+                    approval_sort_epoch=now - 5,
+                    approval_expires_epoch=now + 3600,
+                    approval_args_hash="e" * 16,
+                    created_at=datetime.now(UTC),
+                )
+            )
+            await s.commit()
+
+        async with factory() as db:
+            statements, detach = _capture(engine)
+            try:
+                data = await _fetch(db, status_filter="pending")
+                all_data = await _fetch(db, status_filter="all")
+            finally:
+                detach()
+        assert data["total"] == 1 and data["approvals"][0]["task_id"] == "pending-col"
+        assert all_data["total"] == 1
+        joined = "\n".join(statements).lower()
+        assert "approval_sort_epoch" in joined
+        assert "order by agent_tasks.approval_sort_epoch" in joined
+        assert "$.run.pending_approval.requested_at" not in joined
+        assert "$.run.pending_approval.expires_at" not in joined
+        assert "not (exists" not in joined
+    finally:
+        await engine.dispose()
+
+
 async def test_record_decision_upserts_latest_and_writes_projection():
     engine, factory = await _factory()
     try:
