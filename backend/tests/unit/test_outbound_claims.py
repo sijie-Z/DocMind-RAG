@@ -333,6 +333,7 @@ def test_index_page_stats_are_current():
             'stat-num">24<',
             'stat-num">25<',
             'stat-num">26<',
+            'stat-num">28<',
             'stat-num">34<',
             'stat-num">35<',
             'stat-num">38<',
@@ -347,7 +348,7 @@ def test_index_page_stats_are_current():
             "v1.25",
             str(_TOTAL_TEST_FILES),
             "静态派生",
-            'stat-num">28<',
+            'stat-num">29<',
             'stat-num">33<',
             'stat-num">45<',
         ],
@@ -394,9 +395,9 @@ def test_readme_module_counts_match_code():
         "routers": 45,
         "services": 84,
         "models": 47,
-        "views": 28,
-        "route_records": 58,
-        "route_names": 53,
+        "views": 29,
+        "route_records": 59,
+        "route_names": 54,
     }, f"代码侧计数已漂移: {counts}；请同步 README 与本测试"
 
     def _api_table_data_rows(rel: str, start: str) -> int:
@@ -540,6 +541,8 @@ def test_readme_module_counts_match_code():
             "44 个文件",
             "81 个服务",
             "45 个模型文件",
+            "28 个页面模块，58 条路由记录 / 53 条具名路由",
+            "58 条路由记录（53 条具名路由",
             "28 个页面模块，57 条路由记录 / 52 条具名路由",
             "57 条路由记录（52 条具名路由",
             "44 endpoint modules",
@@ -562,8 +565,8 @@ def test_readme_module_counts_match_code():
             "45 个文件",
             "84 个服务",
             "47 个模型文件",
-            "28 个页面模块，58 条路由记录 / 53 条具名路由",
-            "58 条路由记录（53 条具名路由",
+            "29 个页面模块，59 条路由记录 / 54 条具名路由",
+            "59 条路由记录（54 条具名路由",
         ],
     )
     _assert_absent(
@@ -684,6 +687,8 @@ def test_readme_module_counts_match_code():
             "42 files",
             "79 services",
             "44 model files",
+            "28 page modules, 58 route records / 53 named routes",
+            "58 route records (53 named routes",
             "28 page modules, 53 route records / 48 named routes",
             "29 page modules, 54 route records / 49 named routes",
             "53 route records (48 named routes",
@@ -697,8 +702,8 @@ def test_readme_module_counts_match_code():
             "45 files",
             "84 services",
             "47 model files",
-            "28 page modules, 58 route records / 53 named routes",
-            "58 route records (53 named routes",
+            "29 page modules, 59 route records / 54 named routes",
+            "59 route records (54 named routes",
         ],
     )
 
