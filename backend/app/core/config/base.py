@@ -98,6 +98,10 @@ class BaseAppSettings(BaseSettings):
     WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_WORKFLOW: int = Field(default=1, ge=1, le=50)
     # 单次触发执行的墙钟上限（秒）；超时按失败收口（时间预算）。
     WORKFLOW_TRIGGER_MAX_RUNTIME_SECONDS: int = Field(default=900, ge=1, le=86_400)
+    # 单次调度扫描/对账的触发器上限（批次七十五）：避免触发器总量增长后
+    # 每个 tick 全表扫描造成无界内存/CPU 占用；无效触发器在对账中停用后
+    # 自然退出扫描集合，积压会在后续 tick 逐步消化。
+    WORKFLOW_TRIGGER_SCAN_BATCH: int = Field(default=200, ge=1, le=5_000)
     # Webhook HMAC 时间戳容差（秒）：|now - timestamp| 超过即 401（5 分钟窗口）。
     WORKFLOW_HOOK_TIMESTAMP_TOLERANCE_SECONDS: int = Field(default=300, ge=1, le=3600)
     # Webhook 每触发器每分钟限流（另有未知 token 的按 IP 桶）。

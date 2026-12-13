@@ -287,6 +287,50 @@ def _preflight_raw_flow(raw: Any) -> None:
     _preflight_or_raise(config)
 
 
+async def _trigger_execution_creators(db: AsyncSession, execution_ids: list[int]) -> dict[int, int]:
+    """执行 id → 触发器创建者 id（仅触发器发起的执行）。
+
+    批次七十五 H-04：触发器执行以工作流所有者身份运行（最小权限），且执行
+    记录只对触发器创建者/组织管理员可见。工作流作者不再因为「工作流是我写的」
+    就能读取管理员为它配置的自动化运行输出。
+    """
+    if not execution_ids:
+        return {}
+    from app.models.workflow_trigger import WorkflowTrigger, WorkflowTriggerRun
+
+    rows = (
+        await db.execute(
+            select(WorkflowTriggerRun.execution_id, WorkflowTrigger.created_by)
+            .join(WorkflowTrigger, WorkflowTrigger.id == WorkflowTriggerRun.trigger_id)
+            .where(WorkflowTriggerRun.execution_id.in_(execution_ids))
+            .order_by(WorkflowTriggerRun.id)
+        )
+    ).all()
+    return {
+        int(execution_id): int(created_by)
+        for execution_id, created_by in rows
+        if execution_id is not None and created_by is not None
+    }
+
+
+async def _assert_trigger_execution_visible(
+    db: AsyncSession,
+    execution_id: int,
+    current_user: User,
+    org_id: int | None,
+) -> None:
+    """触发器执行的额外可见性：创建者 / 组织管理员 / 平台超管。"""
+    if current_user.is_superuser:
+        return
+    creators = await _trigger_execution_creators(db, [execution_id])
+    creator_id = creators.get(int(execution_id))
+    if creator_id is None or creator_id == current_user.id:
+        return
+    if org_id is not None and await is_org_admin(db, current_user, org_id):
+        return
+    raise NotFoundError(detail="执行记录不存在")
+
+
 async def _get_visible_execution(
     db: AsyncSession, execution_id: int, current_user: User
 ) -> tuple[WorkflowExecution, Workflow | None]:
@@ -309,6 +353,8 @@ async def _get_visible_execution(
         raise NotFoundError(detail="执行记录不存在")
     if not await is_org_admin(db, current_user, org_id) and workflow.created_by != current_user.id:
         raise NotFoundError(detail="执行记录不存在")
+    # H-04：触发器发起的执行额外限制为触发器创建者/组织管理员可见。
+    await _assert_trigger_execution_visible(db, execution.id, current_user, org_id)
     return execution, workflow
 
 
@@ -812,6 +858,18 @@ async def list_executions(
             stmt.order_by(desc(WorkflowExecution.created_at)).offset(skip).limit(limit)
         )
     ).all()
+
+    # H-04：触发器发起、但调用者既非触发器创建者、也非组织管理员时，
+    # 列表里不展示（与执行详情同一可见性口径）。total 是 SQL 计数，
+    # 可能包含被隐藏的行——仅用于分页提示，不承载内容。
+    if not current_user.is_superuser:
+        creators = await _trigger_execution_creators(db, [e.id for e, _ in rows])
+        admin = await is_org_admin(db, current_user, org_id)
+        rows = [
+            (e, version_number)
+            for e, version_number in rows
+            if creators.get(e.id) in (None, current_user.id) or admin
+        ]
 
     return {
         "success": True,
@@ -1787,15 +1845,31 @@ async def list_paused_executions(
     )
     if workflow_id is not None:
         stmt = stmt.where(WorkflowExecution.workflow_id == workflow_id)
+    paused_admin = False
     if not current_user.is_superuser:
         org_id = await require_organization(current_user, db)
         visible = await _apply_workflow_scope(db, select(Workflow.id), current_user, org_id)
         visible = visible.where(Workflow.is_active.is_(True))
         stmt = stmt.where(WorkflowExecution.workflow_id.in_(visible))
+        paused_admin = await is_org_admin(db, current_user, org_id)
     rows = (await db.execute(stmt.order_by(desc(WorkflowExecution.created_at)).limit(limit))).all()
+
+    # H-04：触发器发起的暂停执行（含 resume_token 能力）只对触发器创建者/
+    # 组织管理员可见；工作流作者不能读取管理员触发器的待审批运行。
+    trigger_creators = await _trigger_execution_creators(
+        db, [execution.id for execution, _name in rows]
+    )
 
     items: list[dict[str, Any]] = []
     for execution, workflow_name in rows:
+        creator_id = trigger_creators.get(execution.id)
+        if (
+            not current_user.is_superuser
+            and creator_id is not None
+            and creator_id != current_user.id
+            and not paused_admin
+        ):
+            continue
         if await expire_overdue_paused(db, execution):
             await audit_service.log_activity(
                 current_user.id,
@@ -2205,6 +2279,8 @@ async def get_execution(
             and workflow.created_by != current_user.id
         ):
             raise NotFoundError(detail="执行记录不存在")
+        # H-04：触发器发起的执行只对触发器创建者/组织管理员可见。
+        await _assert_trigger_execution_visible(db, execution.id, current_user, org_id)
 
     # 批次五十一：执行绑定版本号；历史执行（version_id NULL）如实返回 None，
     # 前端显示「未知版本」，绝不按当前草稿猜测。

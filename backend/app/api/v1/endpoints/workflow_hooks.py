@@ -209,6 +209,7 @@ async def receive_workflow_hook(
             input_data=input_data,
             is_test=False,
             session_factory=factory,
+            trigger_run_id=run_id,
         )
     except QuotaExceededError as exc:
         # 运行记录如实收口为 quota_exceeded；429 交给统一错误信封。

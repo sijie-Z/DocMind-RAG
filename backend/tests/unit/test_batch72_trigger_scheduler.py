@@ -65,13 +65,22 @@ class _RecordingExecutor:
         self.calls: list[dict] = []
         self.gate = asyncio.Event()
 
-    async def __call__(self, trigger_id, *, input_data, is_test=False, session_factory=None):
+    async def __call__(
+        self,
+        trigger_id,
+        *,
+        input_data,
+        is_test=False,
+        session_factory=None,
+        trigger_run_id=None,
+    ):
         self.calls.append(
             {
                 "trigger_id": trigger_id,
                 "input_data": input_data,
                 "is_test": is_test,
                 "session_factory": session_factory,
+                "trigger_run_id": trigger_run_id,
             }
         )
         await self.gate.wait()

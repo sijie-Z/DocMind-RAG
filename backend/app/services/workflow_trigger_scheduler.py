@@ -37,6 +37,7 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.time_utils import utcnow
 from app.exceptions import QuotaExceededError
+from app.models.organization import user_organization
 from app.models.user import User
 from app.models.workflow import Workflow, WorkflowVersion
 from app.models.workflow_trigger import WorkflowTrigger, WorkflowTriggerRun
@@ -209,18 +210,41 @@ class WorkflowTriggerScheduler:
             )
             rows = (
                 await db.execute(
-                    select(WorkflowTrigger, Workflow)
+                    select(WorkflowTrigger, Workflow, User)
                     .outerjoin(Workflow, Workflow.id == WorkflowTrigger.workflow_id)
+                    .outerjoin(User, User.id == WorkflowTrigger.created_by)
                     .where(WorkflowTrigger.enabled.is_(True))
+                    .order_by(WorkflowTrigger.id)
+                    # 批次七十五：单次对账扫描有界；失效触发器被停用后
+                    # 自然退出后续扫描，积压逐步消化。
+                    .limit(max(1, int(settings.WORKFLOW_TRIGGER_SCAN_BATCH)))
                 )
             ).all()
+            # 批次七十五 M-12：创建者离组后自动停用（不能以离组用户身份
+            # 继续消费组织资源）。成员关系一次性批量查询，避免逐行 N+1。
+            user_ids = {int(t.created_by) for t, _w, _u in rows if t.created_by is not None}
+            memberships: set[tuple[int, int]] = set()
+            if user_ids:
+                membership_rows = await db.execute(
+                    select(user_organization.c.user_id, user_organization.c.organization_id).where(
+                        user_organization.c.user_id.in_(user_ids)
+                    )
+                )
+                memberships = {(int(uid), int(oid)) for uid, oid in membership_rows.all()}
             version_cache: dict[int, set[int]] = {}
-            for trigger, workflow in rows:
+            for trigger, workflow, trigger_user in rows:
                 reason: str | None = None
                 if workflow is None or not workflow.is_active:
                     reason = "workflow_inactive"
                 elif workflow.organization_id != trigger.organization_id:
                     reason = "organization_mismatch"
+                elif trigger_user is None or not trigger_user.is_active:
+                    reason = "creator_inactive"
+                elif (
+                    trigger_user.organization_id != trigger.organization_id
+                    and (int(trigger.created_by), int(trigger.organization_id)) not in memberships
+                ):
+                    reason = "creator_left_organization"
                 elif trigger.workflow_version_id is not None:
                     if trigger.workflow_id not in version_cache:
                         version_ids = (
@@ -275,6 +299,8 @@ class WorkflowTriggerScheduler:
                     User.is_active.is_(True),
                 )
                 .order_by(WorkflowTrigger.next_run_at, WorkflowTrigger.id)
+                # 批次七十五：到点触发器单次领取有界，避免积压时无界扫描。
+                .limit(max(1, int(settings.WORKFLOW_TRIGGER_SCAN_BATCH)))
             )
             return list(result.all())
 
@@ -372,6 +398,7 @@ class WorkflowTriggerScheduler:
                     input_data=claim.input_data,
                     is_test=False,
                     session_factory=self._session_factory,
+                    trigger_run_id=claim.run_id,
                 )
             except QuotaExceededError as exc:
                 # 配额拒绝不重试：重试不会改变配额。不记录异常 detail 里的用量数据。
