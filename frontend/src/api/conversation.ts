@@ -27,8 +27,25 @@ export const getConversations = async (params?: {
   return request.get('/chat/conversations', { params, ...config })
 }
 
-export const getConversation = async (id: string): Promise<AxiosResponse<{ data: Conversation & { messages: ChatMessage[] } }>> => {
-  return request.get(`/chat/conversations/${id}`)
+export interface ConversationMessagesParams {
+  /** keyset：只取 seq < before_seq 的更早消息。 */
+  before_seq?: number
+  limit?: number
+}
+
+export const getConversation = async (
+  id: string,
+  params?: ConversationMessagesParams
+): Promise<
+  AxiosResponse<{
+    data: Conversation & {
+      messages: ChatMessage[]
+      has_more?: boolean
+      next_before_seq?: number | null
+    }
+  }>
+> => {
+  return request.get(`/chat/conversations/${id}`, params ? { params } : undefined)
 }
 
 export const createConversation = async (data: {

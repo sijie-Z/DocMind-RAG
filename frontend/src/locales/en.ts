@@ -421,6 +421,7 @@ export default {
     stopGenerating: 'Stop generating',
     // E7 state visibility: history loading / thinking / stopped
     loadingHistory: 'Loading conversation history...',
+    loadOlder: 'Load earlier messages',
     thinkingLabel: 'Thinking process',
     generationStopped: 'Stopped',
     stoppedHint: 'You can continue asking questions or regenerate the answer',

@@ -152,6 +152,23 @@ describe('chat 页 · loadConversation 映射与无权提示（B34/B36/C7）', (
     expect(msgs[1].feedback).toBe(1)
   })
 
+  it('keyset 分页元数据落位：has_more / next_before_seq（F3）', async () => {
+    vi.mocked(getConversationMessages).mockResolvedValue({
+      data: {
+        ...DETAIL_RESPONSE,
+        data: { ...DETAIL_RESPONSE.data, has_more: true, next_before_seq: 401 },
+      },
+    } as never)
+
+    const wrapper = await mountChat()
+    const vm = wrapper.findComponent(ChatPage).vm as unknown as {
+      hasMoreHistory: boolean
+      nextBeforeSeq: number | null
+    }
+    expect(vm.hasMoreHistory).toBe(true)
+    expect(vm.nextBeforeSeq).toBe(401)
+  })
+
   it('无权会话（200 + success:false）如实提示并中止，不静默进空态（C7）', async () => {
     vi.mocked(getConversationMessages).mockResolvedValue({
       data: { success: false, message: '无权访问' },

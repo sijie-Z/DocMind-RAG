@@ -513,6 +513,7 @@ export default {
     stopGenerating: '生成を停止',
     // E7 三状態の可視性：履歴読み込み / thinking / 停止済み
     loadingHistory: '履歴を読み込み中...',
+    loadOlder: '以前のメッセージを読み込む',
     thinkingLabel: '思考プロセス',
     generationStopped: '停止しました',
     stoppedHint: '続けて質問するか、回答を再生成できます',

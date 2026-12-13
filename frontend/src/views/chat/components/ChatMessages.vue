@@ -51,6 +51,19 @@
         <span>{{ t('chat.loadingHistory') }}</span>
       </div>
 
+      <!-- 批次七十七：历史 keyset 分页——只加载最近一页，向上按需加载更早。 -->
+      <div v-if="hasMoreHistory" class="flex justify-center" data-testid="chat-load-older-wrap">
+        <n-button
+          text
+          size="small"
+          :loading="isLoadingOlder"
+          data-testid="chat-load-older"
+          @click="$emit('loadOlder')"
+        >
+          {{ t('chat.loadOlder') }}
+        </n-button>
+      </div>
+
       <!-- Message list -->
       <DynamicScroller
         :items="messages"
@@ -390,6 +403,8 @@ const props = defineProps<{
   isLoading: boolean
   /** E7：历史加载态（与生成态 isLoading 分离，二者互斥出现） */
   isLoadingHistory?: boolean
+  hasMoreHistory?: boolean
+  isLoadingOlder?: boolean
   showBackToBottom: boolean
   userAvatar?: string
   suggestions: { title: string; desc: string }[]
@@ -453,6 +468,7 @@ const emit = defineEmits<{
   copy: [text: string]
   regenerate: [msg: ChatMessage]
   openSource: [source: KnowledgeSource]
+  loadOlder: []
 }>()
 
 /** 正文引用 [n] → 按原始 rank 找来源（终态 sources 可能只保留被引用项）。 */
