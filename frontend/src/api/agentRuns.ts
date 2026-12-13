@@ -125,6 +125,69 @@ export interface AgentRunErrorSummary {
   message: string | null
 }
 
+/** 批次七十四：子代理执行行（trace 不返回 task 原文/结果摘要）。 */
+export interface AgentSubagentItem {
+  id: number
+  parent_run_id: string
+  child_task_id: string
+  child_run_id: string
+  role: string | null
+  status: string
+  context_mode: string
+  depth: number
+  depends_on: string[]
+  model: string | null
+  tokens_in: number | null
+  tokens_out: number | null
+  total_tokens: number | null
+  cost_usd: number | null
+  latency_ms: number | null
+  error_type: string | null
+  error_message: string | null
+  started_at: string | null
+  finished_at: string | null
+  created_at: string | null
+  children?: AgentSubagentItem[]
+}
+
+export interface AgentSubagentUsageBucket {
+  role?: string
+  model?: string
+  runs: number
+  tokens: number
+  cost_usd: number
+}
+
+export interface AgentSubagentUsage {
+  total_tokens: number
+  cost_usd: number
+  runs: number
+  statuses: Record<string, number>
+  by_role: AgentSubagentUsageBucket[]
+  by_model: AgentSubagentUsageBucket[]
+}
+
+export type AgentTeamContextMode = 'isolated' | 'summary' | 'shared'
+
+export interface AgentTeamRole {
+  name: string
+  instructions: string
+  allowed_tools: string[]
+  model: string | null
+  context_mode: AgentTeamContextMode
+}
+
+export interface AgentTeamTemplate {
+  id: number
+  organization_id: number
+  name: string
+  description: string | null
+  roles: AgentTeamRole[]
+  created_by: number | null
+  created_at: string | null
+  updated_at: string | null
+}
+
 export interface AgentRunTraceData {
   run: AgentRunItem
   timeline: AgentRunTimeline | null
@@ -135,6 +198,9 @@ export interface AgentRunTraceData {
   llm_calls_truncated: boolean
   spans: AgentRunSpan[] | null
   error_summary: AgentRunErrorSummary | null
+  subagents?: AgentSubagentItem[]
+  subagent_flat?: AgentSubagentItem[]
+  subagent_usage?: AgentSubagentUsage | null
 }
 
 const silentError = { 'X-Silent-Error': '1' } as const
@@ -156,6 +222,66 @@ export const getAgentRunTrace = async (
   return request.get(`/organizations/${orgId}/agent-runs/${encodeURIComponent(taskId)}/trace`, {
     headers: silentError
   })
+}
+
+/** 批次七十四：父 run 的子代理树（角色/状态/上下文模式/成本）。 */
+export const listAgentSubagents = async (
+  orgId: number,
+  taskId: string
+): Promise<AxiosResponse<ApiResponse<{
+  subagents: AgentSubagentItem[]
+  flat: AgentSubagentItem[]
+  usage: AgentSubagentUsage
+}>>> => {
+  return request.get(
+    `/organizations/${orgId}/agent-runs/${encodeURIComponent(taskId)}/subagents`,
+    { headers: silentError }
+  )
+}
+
+export const listAgentTeamTemplates = async (
+  orgId: number
+): Promise<AxiosResponse<ApiResponse<{ templates: AgentTeamTemplate[] }>>> => {
+  return request.get(`/organizations/${orgId}/agent-team-templates`, {
+    headers: silentError
+  })
+}
+
+export interface AgentTeamTemplatePayload {
+  name: string
+  description?: string | null
+  roles: AgentTeamRole[]
+}
+
+export const createAgentTeamTemplate = async (
+  orgId: number,
+  payload: AgentTeamTemplatePayload
+): Promise<AxiosResponse<ApiResponse<{ template: AgentTeamTemplate }>>> => {
+  return request.post(`/organizations/${orgId}/agent-team-templates`, payload, {
+    headers: silentError
+  })
+}
+
+export const updateAgentTeamTemplate = async (
+  orgId: number,
+  templateId: number,
+  payload: Partial<AgentTeamTemplatePayload>
+): Promise<AxiosResponse<ApiResponse<{ template: AgentTeamTemplate }>>> => {
+  return request.put(
+    `/organizations/${orgId}/agent-team-templates/${templateId}`,
+    payload,
+    { headers: silentError }
+  )
+}
+
+export const deleteAgentTeamTemplate = async (
+  orgId: number,
+  templateId: number
+): Promise<AxiosResponse<ApiResponse<{ deleted: boolean }>>> => {
+  return request.delete(
+    `/organizations/${orgId}/agent-team-templates/${templateId}`,
+    { headers: silentError }
+  )
 }
 
 export const exportAgentRunsCsv = async (
