@@ -199,6 +199,8 @@ def test_product_definition_image_capability_matches_code():
             "614 个测试文件",
             "329 个测试文件",
             "943 个测试文件",
+            "617 个测试文件",
+            "合计 947 个测试文件",
             "guest 账号自动初始化",
             "2223",
             "861",
@@ -209,9 +211,9 @@ def test_product_definition_image_capability_matches_code():
         "docs/product-definition.md",
         [
             "OCR",
-            "617 个测试文件",
+            "618 个测试文件",
             "330 个测试文件",
-            "合计 947 个测试文件",
+            "合计 948 个测试文件",
             "ENABLE_DEMO_ACCOUNT",
             "ENABLE_ENSURE_DEMO_ENDPOINT",
         ],
@@ -312,6 +314,7 @@ def test_index_page_stats_are_current():
             "1022",
             "v1.2 ·",
             "3084",
+            "947",
             "冻结快照",
             'stat-num">17<',
             'stat-num">23<',
@@ -328,7 +331,7 @@ def test_index_page_stats_are_current():
     )
     _assert_present(
         "docs/index.html",
-        ["v1.25", "947", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">45<'],
+        ["v1.25", "948", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">45<'],
     )
 
 
