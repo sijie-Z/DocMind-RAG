@@ -9,13 +9,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 import zlib
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 import app.services.document_parser as document_parser
+from app.core.config import settings
+from app.exceptions import PayloadTooLargeError
 from app.services.document_parser import (
     DocumentParser,
     DocumentResourceLimitError,
@@ -290,9 +295,26 @@ def test_predictor_columns_bomb_rejected_before_allocation(monkeypatch):
     assert exc.value.limit_type == "pdf_predictor_dimensions"
 
 
-def test_ccitt_columns_bomb_rejected_before_allocation(monkeypatch):
+def test_ccitt_streams_rejected_by_default(monkeypatch):
+    """CCITT 默认整类 413：Rows/Columns 再小也可能造成分钟级 CPU。"""
     from pdfminer.psparser import LIT
 
+    monkeypatch.setattr(settings, "DOCUMENT_PDF_ALLOW_CCITT", False)
+    stream = _pdf_stream(
+        b"\x00" * 16,
+        LIT("CCITTFaxDecode"),
+        parms={"K": -1, "Columns": 1728, "Rows": 1},
+    )
+    with pytest.raises(DocumentResourceLimitError) as exc:
+        stream.get_data()
+    assert exc.value.limit_type == "pdf_ccitt_unsupported"
+
+
+def test_ccitt_columns_bomb_rejected_when_opt_in(monkeypatch):
+    """显式信任 CCITT 时仍须做 Columns/Rows 尺寸校验。"""
+    from pdfminer.psparser import LIT
+
+    monkeypatch.setattr(settings, "DOCUMENT_PDF_ALLOW_CCITT", True)
     monkeypatch.setattr(document_parser, "_PDF_MAX_CCITT_COLUMNS", 10_000)
     stream = _pdf_stream(
         b"\x00" * 16,
@@ -304,9 +326,10 @@ def test_ccitt_columns_bomb_rejected_before_allocation(monkeypatch):
     assert exc.value.limit_type == "pdf_ccitt_dimensions"
 
 
-def test_ccitt_missing_rows_rejected(monkeypatch):
+def test_ccitt_missing_rows_rejected_when_opt_in(monkeypatch):
     from pdfminer.psparser import LIT
 
+    monkeypatch.setattr(settings, "DOCUMENT_PDF_ALLOW_CCITT", True)
     stream = _pdf_stream(
         b"\x00" * 16,
         LIT("CCITTFaxDecode"),
@@ -315,6 +338,182 @@ def test_ccitt_missing_rows_rejected(monkeypatch):
     with pytest.raises(DocumentResourceLimitError) as exc:
         stream.get_data()
     assert exc.value.limit_type == "pdf_ccitt_dimensions"
+
+
+def test_385_byte_ccitt_pdf_rejected_quickly(tmp_path):
+    """385B 级 CCITT PDF 必须在预扫描阶段快速 413（不发起到 pdfminer）。"""
+    payload = b"\x00" * 385
+    path = tmp_path / "tiny-ccitt.pdf"
+    path.write_bytes(
+        b"%PDF-1.4\n1 0 obj\n<< /Length "
+        + str(len(payload)).encode()
+        + b" /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 1728 /Rows "
+        + b"1 >> >>stream\n"
+        + payload
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    started = time.perf_counter()
+    with pytest.raises(DocumentResourceLimitError) as exc:
+        _preflight_pdf_streams(str(path))
+    assert time.perf_counter() - started < 2.0
+    assert exc.value.limit_type == "pdf_ccitt_unsupported"
+
+
+def test_wrapped_decode_limit_is_unwrapped_to_413(monkeypatch, tmp_path):
+    """pdfminer 包装的 DocumentResourceLimitError 必须原样上抛（不是 500）。"""
+    path = tmp_path / "wrapped.pdf"
+    path.write_bytes(b"%PDF-1.4\n1 0 obj\n<< /Length 1 >>\nstream\nx\nendstream\nendobj\n")
+    limit = DocumentResourceLimitError(
+        "stream too large", limit_type="pdf_decompressed_stream_bytes", limit=1
+    )
+    wrapped = RuntimeError("pdfminer wrapper")
+    wrapped.__cause__ = limit
+
+    class _FakePdf:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        @property
+        def pages(self):
+            raise wrapped
+
+    monkeypatch.setattr(document_parser.pdfplumber, "open", lambda _p: _FakePdf())
+
+    with pytest.raises(DocumentResourceLimitError) as exc:
+        asyncio.run(DocumentParser()._parse_pdf(str(path), "auto"))
+    assert exc.value.limit_type == "pdf_decompressed_stream_bytes"
+
+
+def _repo_evidence_pdf() -> Path:
+    path = Path(__file__).resolve().parents[3] / "docs" / "evidence" / "QUALITY-1page.pdf"
+    if not path.exists():
+        pytest.skip("仓库内缺少 docs/evidence/QUALITY-1page.pdf")
+    return path
+
+
+@pytest.mark.asyncio
+async def test_parse_pdf_isolated_success():
+    """真实 PDF 在子进程中解析成功（spawn 隔离路径可用）。"""
+    result = await document_parser.parse_pdf_isolated(
+        str(_repo_evidence_pdf()), "auto", timeout_seconds=90
+    )
+    assert result["content"]
+    assert result["content_length"] > 0
+
+
+@pytest.mark.asyncio
+async def test_parse_pdf_isolated_timeout_kills_child():
+    """硬超时后子进程被 terminate/kill，不留下孤儿进程。"""
+    import multiprocessing
+
+    before = {proc.pid for proc in multiprocessing.active_children()}
+    pdf = str(_repo_evidence_pdf())
+    started = time.perf_counter()
+    with pytest.raises(TimeoutError):
+        await document_parser.parse_pdf_isolated(pdf, "auto", timeout_seconds=0.05)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 5.0
+    await asyncio.sleep(0.2)
+    after = {proc.pid for proc in multiprocessing.active_children()}
+    assert after <= before, after - before
+
+
+@pytest.mark.asyncio
+async def test_parse_upload_timeout_releases_semaphore_without_orphans(monkeypatch):
+    """隔离超时映射 413，且信号量释放、无孤儿进程（worker 不再后台跑）。"""
+    import io
+    import multiprocessing
+
+    import app.api.v1.endpoints.chat as chat_api
+
+    monkeypatch.setattr(settings, "DOCUMENT_PDF_ISOLATION_ENABLED", True)
+    monkeypatch.setattr(settings, "DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS", 0.05)
+
+    async def _org(_user, _db):
+        return 1
+
+    async def _quota(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chat_api, "require_organization", _org)
+    monkeypatch.setattr(chat_api.organization_settings_service, "ensure_monthly_quota", _quota)
+
+    content = b"%PDF-1.4\n1 0 obj\n<< /Length 1 >>\nstream\nx\nendstream\nendobj\n"
+    upload = SimpleNamespace(
+        filename="slow.pdf",
+        file=io.BytesIO(content),
+        read=AsyncMock(return_value=content),
+        seek=AsyncMock(),
+    )
+    user = SimpleNamespace(id=7, organization_id=1, is_superuser=False)
+    semaphore = chat_api._PARSE_UPLOAD_SEMAPHORE
+    before_value = semaphore._value
+    before_children = {proc.pid for proc in multiprocessing.active_children()}
+
+    with pytest.raises(PayloadTooLargeError) as exc:
+        await chat_api.chat_parse_upload(file=upload, current_user=user, db=SimpleNamespace())
+    assert exc.value.status_code == 413
+    assert exc.value.error_code == "DOCUMENT_PARSE_TIMEOUT"
+    assert semaphore._value == before_value
+    await asyncio.sleep(0.2)
+    after_children = {proc.pid for proc in multiprocessing.active_children()}
+    assert after_children <= before_children
+
+
+@pytest.mark.asyncio
+async def test_parse_upload_maps_wrapped_decode_limit_to_413(monkeypatch):
+    """端到端：pdfminer 包装的资源上限必须映射 413 而非 500。"""
+    import io
+
+    import app.api.v1.endpoints.chat as chat_api
+
+    limit = DocumentResourceLimitError(
+        "stream too large", limit_type="pdf_decompressed_stream_bytes", limit=1
+    )
+    wrapped = RuntimeError("pdfminer wrapper")
+    wrapped.__cause__ = limit
+
+    class _FakePdf:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        @property
+        def pages(self):
+            raise wrapped
+
+    monkeypatch.setattr(document_parser.pdfplumber, "open", lambda _p: _FakePdf())
+    # 单测默认关闭隔离（conftest），这里显式确保走进程内路径。
+    monkeypatch.setattr(settings, "DOCUMENT_PDF_ISOLATION_ENABLED", False)
+
+    async def _org(_user, _db):
+        return 1
+
+    async def _quota(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chat_api, "require_organization", _org)
+    monkeypatch.setattr(chat_api.organization_settings_service, "ensure_monthly_quota", _quota)
+
+    content = b"%PDF-1.4\n1 0 obj\n<< /Length 1 >>\nstream\nx\nendstream\nendobj\n"
+    upload = SimpleNamespace(
+        filename="wrapped.pdf",
+        file=io.BytesIO(content),
+        read=AsyncMock(return_value=content),
+        seek=AsyncMock(),
+    )
+    user = SimpleNamespace(id=7, organization_id=1, is_superuser=False)
+
+    with pytest.raises(PayloadTooLargeError) as exc:
+        await chat_api.chat_parse_upload(file=upload, current_user=user, db=SimpleNamespace())
+    assert exc.value.status_code == 413
+    assert exc.value.error_code == "DOCUMENT_RESOURCE_LIMIT"
+    assert exc.value.detail["limit_type"] == "pdf_decompressed_stream_bytes"
 
 
 def test_actual_decode_total_budget_across_streams(monkeypatch):

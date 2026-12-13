@@ -120,6 +120,22 @@ _PDF_INFLATE_FILTERS = frozenset({"FlateDecode", "Fl", "LZWDecode", "LZW"})
 _PDF_OTHER_DECODE_FILTERS = frozenset(
     {"ASCII85Decode", "A85", "ASCIIHexDecode", "AHx", "RunLengthDecode", "RL"}
 )
+_PDF_CCITT_FILTERS = frozenset({"CCITTFaxDecode", "CCF"})
+
+
+def _pdf_ccitt_allowed() -> bool:
+    """CCITT 仅在显式信任开关下才允许解码（默认 fail-closed）。
+
+    实测 385 字节 CCITT 流可让 pdfminer 的位流解析跑满 120s/3.5MB 输出；
+    单纯校验 Columns/Rows 只能约束输出，不能约束解析时间。默认整类拒绝，
+    扫描件 OCR 走 pypdfium2 渲染路径（同样在隔离子进程内）。
+    """
+    return bool(getattr(settings, "DOCUMENT_PDF_ALLOW_CCITT", False))
+
+
+def _pdf_isolation_enabled() -> bool:
+    return bool(getattr(settings, "DOCUMENT_PDF_ISOLATION_ENABLED", True))
+
 
 # 单次文档解析的解码预算（contextvar：线程池解析互不串扰）。预扫描与
 # pdfminer 实际解码共用同一预算；实际解码侧是权威防线（防止预扫描被语法
@@ -495,6 +511,17 @@ def _scan_pdf_streams(data) -> None:
                 end = found
         if end <= start:
             continue
+        # CCITT 默认整类拒绝：解析时间无法用 Rows/Columns 可靠限界。
+        if (
+            filters
+            and any(name in _PDF_CCITT_FILTERS for name in filters)
+            and not _pdf_ccitt_allowed()
+        ):
+            raise _limit_error(
+                "PDF 含 CCITT 压缩流，默认拒绝（无法证明有界）",
+                limit_type="pdf_ccitt_unsupported",
+                limit=0,
+            )
         if filters:
             if not any(
                 name in _PDF_INFLATE_FILTERS or name in _PDF_OTHER_DECODE_FILTERS
@@ -752,7 +779,18 @@ def _pdf_bounded_tiff_predictor(
 
 
 def _pdf_bounded_ccittfaxdecode(data: bytes, params: dict[str, object]) -> bytes:
-    """CCITT 先校验 Columns/Rows 预算再调用 pdfminer（其行缓冲按 Columns 分配）。"""
+    """CCITT 默认 fail-closed（批次七十五复审）。
+
+    pdfminer 的 CCITT 位流解析可被极小输入放大成分钟级 CPU，Rows/Columns
+    只能约束输出尺寸、不能约束解析时间；默认整类 413。显式开启
+    ``DOCUMENT_PDF_ALLOW_CCITT`` 时才做尺寸校验并解码。
+    """
+    if not _pdf_ccitt_allowed():
+        raise _limit_error(
+            "PDF 含 CCITT 压缩流，默认拒绝（无法证明有界）",
+            limit_type="pdf_ccitt_unsupported",
+            limit=0,
+        )
     try:
         from pdfminer.pdftypes import int_value
 
@@ -845,6 +883,124 @@ def _install_pdfminer_bounded_decoders() -> None:
 
 
 _install_pdfminer_bounded_decoders()
+
+
+def _pdf_unwrap_resource_limit(exc: BaseException) -> DocumentResourceLimitError | None:
+    """沿异常链找回被 pdfplumber/pdfminer 包装的 DocumentResourceLimitError。
+
+    pdfminer 的解析循环可能把底层异常统一包成 PdfminerException/PDFException；
+    若其中有我们的资源上限，必须原样上抛，调用方才能映射 413 而不是 500。
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    for _ in range(12):
+        if current is None:
+            return None
+        if isinstance(current, DocumentResourceLimitError):
+            return current
+        if id(current) in seen:
+            return None
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def _pdf_parse_subprocess_entry(file_path: str, profile: str, conn) -> None:
+    """子进程入口：在独立进程中执行 PDF 解析（含 pypdfium2 渲染/OCR）。"""
+    try:
+        try:
+            import resource
+
+            memory_mb = max(64, int(getattr(settings, "DOCUMENT_PDF_SUBPROCESS_MEMORY_MB", 512)))
+            limit_bytes = memory_mb * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
+        except Exception:  # noqa: BLE001 — Windows/无 resource 模块时跳过
+            pass
+        result = asyncio.run(DocumentParser()._parse_pdf(file_path, profile))
+        conn.send(("ok", result))
+    except DocumentResourceLimitError as exc:
+        try:
+            conn.send(("limit", str(exc), exc.limit_type, exc.limit))
+        except Exception:  # noqa: BLE001
+            pass
+    except BaseException as exc:  # noqa: BLE001 — 子进程必须把失败如实带回
+        try:
+            conn.send(("error", type(exc).__name__, str(exc)[:2000]))
+        except Exception:  # noqa: BLE001
+            pass
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def parse_pdf_isolated(
+    file_path: str,
+    profile: str = "auto",
+    *,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    """在 spawn 子进程中解析 PDF，硬超时后 terminate/kill。
+
+    ``asyncio.wait_for(to_thread(...))`` 只能取消等待，工作线程仍会继续跑；
+    这里用独立进程，超时后 terminate→join→kill，确保没有孤儿 CPU 占用，
+    调用方的信号量也随协程退出正常释放。
+    """
+    import multiprocessing
+
+    normalized_profile = normalize_parse_profile(profile)
+    timeout = float(
+        timeout_seconds
+        if timeout_seconds is not None
+        else getattr(settings, "DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS", 60)
+    )
+    timeout = max(0.05, timeout)
+    ctx = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+    process = ctx.Process(
+        target=_pdf_parse_subprocess_entry,
+        args=(file_path, normalized_profile, child_conn),
+        daemon=True,
+    )
+    process.start()
+    child_conn.close()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    try:
+        while True:
+            if parent_conn.poll():
+                try:
+                    # 结果可能较大；recv 放线程避免阻塞事件循环。
+                    message = await asyncio.wait_for(asyncio.to_thread(parent_conn.recv), timeout=5)
+                except (TimeoutError, EOFError, OSError):
+                    raise RuntimeError("PDF 解析子进程通信失败") from None
+                kind = message[0]
+                if kind == "ok":
+                    return message[1]
+                if kind == "limit":
+                    _, text, limit_type, limit = message
+                    raise DocumentResourceLimitError(text, limit_type=limit_type, limit=limit)
+                _, error_type, error_text = message
+                raise RuntimeError(f"PDF 解析失败（{error_type}）: {error_text}")
+            if not process.is_alive():
+                raise RuntimeError("PDF 解析子进程异常退出")
+            if loop.time() >= deadline:
+                raise TimeoutError(f"PDF 解析超过 {timeout:.1f}s 上限，子进程已终止")
+            await asyncio.sleep(0.02)
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(2)
+            if process.is_alive():
+                process.kill()
+                process.join(2)
+        else:
+            process.join(0.2)
+        try:
+            parent_conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _enforce_extracted_chars(text: str, *, parser: str) -> str:
@@ -1139,8 +1295,13 @@ class DocumentParser:
             # 固定策略，OCR 位图永远走 OCR），避免给所有 handler 加无用形参。
             parse_method = self.supported_extensions[extension]
             with self._parse_usage_context(organization_id, user_id):
-                if extension == ".pdf" and profile != "auto":
-                    result = await self._parse_pdf(current_file_path, profile)
+                if extension == ".pdf":
+                    if _pdf_isolation_enabled():
+                        result = await parse_pdf_isolated(current_file_path, profile)
+                    elif profile != "auto":
+                        result = await self._parse_pdf(current_file_path, profile)
+                    else:
+                        result = await parse_method(current_file_path)
                 else:
                     result = await parse_method(current_file_path)
 
@@ -1240,8 +1401,13 @@ class DocumentParser:
 
         parse_method = self.supported_extensions[extension]
         with self._parse_usage_context(org_id, user_id):
-            if extension == ".pdf" and profile != "auto":
-                result = await self._parse_pdf(str(path), profile)
+            if extension == ".pdf":
+                if _pdf_isolation_enabled():
+                    result = await parse_pdf_isolated(str(path), profile)
+                elif profile != "auto":
+                    result = await self._parse_pdf(str(path), profile)
+                else:
+                    result = await parse_method(str(path))
             else:
                 result = await parse_method(str(path))
         result["file_name"] = path.name
@@ -1433,7 +1599,15 @@ class DocumentParser:
             # H-04：pdfplumber 的逐页 extract_text/extract_tables 是同步 CPU/IO
             # 工作。放进线程池后，超大/畸形 PDF 只占一个 worker 线程，不会阻塞
             # 共享事件循环（worker 心跳与全体租户 API 不受影响）。
-            page_payloads = await asyncio.to_thread(self._collect_pdf_pages, file_path, profile)
+            try:
+                page_payloads = await asyncio.to_thread(self._collect_pdf_pages, file_path, profile)
+            except DocumentResourceLimitError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — 解包 pdfminer 包装后原样上抛
+                limit = _pdf_unwrap_resource_limit(exc)
+                if limit is not None:
+                    raise limit from None
+                raise
 
             for page_num, payload in enumerate(page_payloads, 1):
                 page_text: str = payload["text"]
@@ -1503,6 +1677,11 @@ class DocumentParser:
             # 普通解析失败（否则调用方无法区分“文件太大”与“文件损坏”）。
             raise
         except Exception as e:
+            # pdfminer/pdfplumber 可能把资源上限包装成自己的异常类型：
+            # 沿异常链找回后必须原样上抛（否则 413 变 500）。
+            limit = _pdf_unwrap_resource_limit(e)
+            if limit is not None:
+                raise limit from None
             logger.error(f"PDF 解析失败: {str(e)}")
             raise Exception(f"PDF 解析失败: {str(e)}")
 

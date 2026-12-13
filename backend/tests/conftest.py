@@ -50,6 +50,9 @@ _TEST_ENV = {
     # backend/logs/llm_calls.jsonl 写成大文件。需要验证 JSONL 的用例自行
     # monkeypatch settings 打开并指向 tmp_path（见 test_llm_call_jsonl.py）。
     "LLM_CALL_LOG_ENABLED": "false",
+    # 批次七十五复审：PDF 子进程隔离在单测里默认关闭，保留既有
+    # pdfplumber/pypdfium2 monkeypatch 测试缝；隔离路径由专门用例显式开启。
+    "DOCUMENT_PDF_ISOLATION_ENABLED": "false",
 }
 if os.path.isdir(_TIKTOKEN_CACHE):
     _TEST_ENV["TIKTOKEN_CACHE_DIR"] = _TIKTOKEN_CACHE
