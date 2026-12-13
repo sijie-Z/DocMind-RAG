@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -90,23 +91,36 @@ def _prompt_fragments(prompt: Any) -> list[str]:
     return fragments
 
 
+_UNTRUSTED_BLOCK_RE = re.compile(
+    r"<\s*untrusted\b[^>]*>(.*?)</\s*untrusted\s*>", re.IGNORECASE | re.DOTALL
+)
+
+
 def _redact_prompt_fragments(text: str, prompt: Any) -> str:
     """把错误文本中出现的本次提示词正文片段替换为占位符。
 
     部分 SDK/provider 的报错会回显输入（如 pydantic 校验错误带 `input_value=`）。
     仅靠截断不能保证"不写正文"；这里对已知片段做精确替换（长片段优先），
     并覆盖 JSON/repr 转义形态（换行被转成 ``\\n`` 的多行文档正文）。
+    批次七十六：外部文本会包进 ``<untrusted>`` 边界；provider 回显的往往是
+    边界内的正文而不是整段提示词，因此同时收集边界内正文作为脱敏片段。
     拿不到提示词时（None）不做处理、也不臆造。
     """
     variants: set[str] = set()
     for fragment in _prompt_fragments(prompt):
-        variants.add(fragment)
-        for ensure_ascii in (False, True):
-            try:
-                # json.dumps 的转义形态 ≈ repr / provider 回显里的形态
-                variants.add(json.dumps(fragment, ensure_ascii=ensure_ascii)[1:-1])
-            except (TypeError, ValueError):  # pragma: no cover - 字符串必然可序列化
-                continue
+        candidates = [fragment]
+        candidates.extend(_UNTRUSTED_BLOCK_RE.findall(fragment))
+        for candidate in candidates:
+            for variant_text in {candidate, candidate.strip()}:
+                if len(variant_text) < 8:
+                    continue
+                variants.add(variant_text)
+                for ensure_ascii in (False, True):
+                    try:
+                        # json.dumps 的转义形态 ≈ repr / provider 回显里的形态
+                        variants.add(json.dumps(variant_text, ensure_ascii=ensure_ascii)[1:-1])
+                    except (TypeError, ValueError):  # pragma: no cover - 字符串必然可序列化
+                        continue
     for variant in sorted(variants, key=len, reverse=True):
         if variant and variant in text:
             text = text.replace(variant, "[redacted]")
