@@ -83,8 +83,9 @@ const WEBHOOK_TRIGGER: WorkflowTrigger = {
   has_webhook_secret: true,
 }
 
-const TOKEN = 'tok_plain_once_42'
-const SECRET = 'sec_plain_once_99'
+// 低熵假值（gitleaks generic-api-key 不命中；仅用于断言一次展示逻辑）。
+const TOKEN = 'test-token-test-token'
+const SECRET = 'test-secret-test-secret'
 
 const resp = (payload: unknown) => ({ data: { success: true, data: payload } }) as never
 

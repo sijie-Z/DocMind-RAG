@@ -234,7 +234,7 @@ DocMind/
 │   └── docker-compose.yml
 ├── frontend/
 │   └── src/
-│       ├── views/                   # pages (29 page modules, 58 route records / 53 named routes)
+│       ├── views/                   # pages (28 page modules, 58 route records / 53 named routes)
 │       ├── components/ · api/ · stores/ · router/ · composables/ · locales/
 └── docs/                            # architecture page / user guide / ADRs / metrics
 ```

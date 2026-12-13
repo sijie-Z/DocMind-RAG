@@ -7,6 +7,7 @@ replaced. The database is disposable and in-memory.
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -68,6 +69,18 @@ def _knowledge_ids(response: httpx.Response) -> set[str]:
     payload = response.json()["data"]
     assert payload["total"] == len(payload["data"])
     return {item["id"] for item in payload["data"]}
+
+
+def _body_text_without_request_id(response: httpx.Response) -> str:
+    """响应正文（去掉随机 request_id）用于「不含某数字」断言。
+
+    request_id 是 UUID，十六进制字符可能偶然拼出 ``b999`` 之类的数字串；
+    断言租户数字隔离时只能检查 message/detail/data 等业务字段。
+    """
+    body = response.json()
+    if isinstance(body, dict):
+        body = {key: value for key, value in body.items() if key != "request_id"}
+    return json.dumps(body, ensure_ascii=False, sort_keys=True)
 
 
 async def _settings_operations(env, organization_id: int, headers: dict[str, str]):
@@ -504,12 +517,12 @@ async def test_org_bound_key_is_stable_across_primary_org_changes(monkeypatch):
         assert response.status_code == 200, response.text
         assert response.json()["data"]["total"] == 1
         assert {item["id"] for item in response.json()["data"]["data"]} == {101}
-        assert "999" not in response.text
+        assert "999" not in _body_text_without_request_id(response)
         # 批次六十四：monitoring/storage-analysis 未声明 API-key scope → 默认拒绝。
         # 该端点的 JWT 组织视图仍由上方的 old_jwt_headers 断言（200 + 999）。
         response = await env.client.get("/api/v1/monitoring/storage-analysis", headers=key_headers)
         _assert_api_key_denied(response, scope_hint="未声明 scope")
-        assert "999" not in response.text
+        assert "999" not in _body_text_without_request_id(response)
 
         response = await env.client.get("/api/v1/documents/doc-b", headers=key_headers)
         assert response.status_code == 403, response.text

@@ -100,7 +100,7 @@ backend/
   alembic/versions/           # 迁移（当前 head 079_citation_integrity）
   tests/{unit,api,integration,behavior}
 frontend/src/
-  views/                      # 29 个页面模块（58 条路由记录/53 具名）
+  views/                      # 28 个页面模块（58 条路由记录/53 具名）
   components/                 # 含 organization/SsoSettingsPanel（SSO + SCIM 令牌 + 组→角色映射）
   api/ stores/ locales/ utils/
 ```
