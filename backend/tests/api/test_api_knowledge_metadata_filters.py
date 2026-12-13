@@ -138,6 +138,9 @@ def test_kb_id_filters_and_document_ids_are_forwarded_exactly(client: TestClient
     # 批次六十九：每次检索都传 rerank 状态 sink（可变字典，由 pipeline 填充）；
     # 它不属于检索入参契约，断言类型后从精确契约里剔除。
     assert isinstance(kwargs.pop("rerank_status_sink"), dict)
+    # 批次 79：服务层必须收到请求 DB 会话，才能回读存储原文做独立引用核验；
+    # 删除端点的 db=db 透传 → 核验被跳过（wiring 用例另测 RED）。
+    assert kwargs.pop("db") is not None
     assert kwargs == {
         "query": "合同",
         "organization_id": 1,

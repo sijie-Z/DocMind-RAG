@@ -28,7 +28,13 @@ from app.api.v1.endpoints import public_kb as pb_endpoints
 from app.core.config import settings
 from app.core.database import Base, get_db
 from app.core.security import get_current_user
-from app.models.document import Document, DocumentStatus, DocumentType, DocumentVisibility
+from app.models.document import (
+    Document,
+    DocumentChunk,
+    DocumentStatus,
+    DocumentType,
+    DocumentVisibility,
+)
 from app.models.knowledge_base import KnowledgeBase
 from app.models.organization import Organization, user_organization
 from app.models.public_kb import (
@@ -44,6 +50,7 @@ from app.models.rbac import (
     user_organization_role_association,
 )
 from app.models.user import User
+from app.rag.citation_integrity import chunk_text_sha256
 from app.services import openai_compat_service as compat_service
 from app.services import public_kb_analytics_service, public_kb_service
 from app.services.share_link_service import share_token_digest
@@ -179,6 +186,20 @@ async def factory(tmp_path):
         db.add(KnowledgeBase(id=KB, organization_id=ORG, name="Main KB"))
         db.add(KnowledgeBase(id="kb-b", organization_id=OTHER_ORG, name="Org B KB"))
         db.add(_doc("doc-a"))
+        # 批次 79：strict 引用核验会回读 document_chunks 的 parser 原文；
+        # 合成命中也必须提供真实存储源，否则会被正确拒答（不得放宽核验）。
+        db.add(
+            DocumentChunk(
+                id="chunk-doc-a",
+                document_id="doc-a",
+                document_version=1,
+                chunk_sha256=chunk_text_sha256("制度 A 正文"),
+                chunk_index=0,
+                chunk_text="制度 A 正文",
+                original_text="制度 A 正文",
+                chunk_length=len("制度 A 正文"),
+            )
+        )
         db.add_all(
             [
                 KbPublication(
