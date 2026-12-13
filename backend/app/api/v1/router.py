@@ -57,6 +57,8 @@ from app.api.v1.endpoints import (
     users,
     webhooks,
     workflow,
+    workflow_hooks,
+    workflow_triggers,
     workspaces,
 )
 from app.rpc.http import router as rpc_http_router
@@ -125,6 +127,15 @@ ROUTER_SPECS: dict[str, tuple[APIRouter, str, list[str], str]] = {
     "token_usage": (token_usage.router, "/token-usage", ["Token用量"], "agent"),
     "manuals": (manuals.router, "/manuals", ["操作手册"], "rag"),
     "workflow": (workflow.router, "/workflows", ["Agent工作流"], "agent"),
+    # 批次七十二：工作流原生触发器（CRUD/启用/轮换/测试触发/运行历史）。
+    "workflow_triggers": (
+        workflow_triggers.router,
+        "/workflows",
+        ["工作流触发器"],
+        "agent",
+    ),
+    # 批次七十二：签名 Webhook 公开入口（token 定位 + HMAC 验签，无 JWT）。
+    "workflow_hooks": (workflow_hooks.router, "/workflow-hooks", ["工作流触发器"], "agent"),
     "llm_config": (llm_config.router, "/llm-config", ["智能Agent"], "agent"),
     "curated_skills": (curated_skills.router, "/curated-skills", ["智能Agent"], "agent"),
     "memory": (memory.router, "/memory", ["Agent记忆"], "rag"),

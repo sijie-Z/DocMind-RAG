@@ -324,6 +324,18 @@ async def scheduled_tasks_loop():
     await scheduler_engine.run_loop()
 
 
+async def workflow_triggers_loop():
+    """工作流原生触发器调度循环（批次七十二；与 ENABLE_SCHEDULER 同门控）。
+
+    循环体 = services/workflow_trigger_scheduler.WorkflowTriggerScheduler.run_loop。
+    领取靠数据库唯一约束 + 条件 UPDATE，多实例同时运行也不会重复执行同一
+    scheduled_for。
+    """
+    from app.services.workflow_trigger_scheduler import workflow_trigger_scheduler
+
+    await workflow_trigger_scheduler.run_loop()
+
+
 async def connector_sync_loop():
     """URL/网站连接器同步循环（CONNECTOR_ENABLED 门控，见 lifespan）。
 
@@ -442,6 +454,8 @@ class LifespanDeps:
     resolve_backend_port: Callable[[], int]
     metrics_snapshot_task: Callable[[], Any]
     scheduled_tasks_loop: Callable[[], Any]
+    # 批次七十二：工作流原生触发器调度循环（与 ENABLE_SCHEDULER 同门控）。
+    workflow_triggers_loop: Callable[[], Any] = workflow_triggers_loop
     # 批次二十：URL/网站连接器同步循环（CONNECTOR_ENABLED 门控）。
     connector_sync_loop: Callable[[], Any] = connector_sync_loop
     # issue #477：持久终端生命周期（有默认值，app/main.py 兼容壳无需改动）。
@@ -707,10 +721,12 @@ def build_lifespan(deps: LifespanDeps):
             # 单实例语义：多 worker 部署会各跑一份调度（已知边界，需外部调度器）。
             scheduler_task: asyncio.Task | None = None
             # issue #479 裁定：进程内调度器只在 web 入口启动（worker 会与 web 重复执行定时任务）。
+            workflow_trigger_task: asyncio.Task | None = None
             if get_active_entrypoint() == "web" and settings.ENABLE_SCHEDULER:
                 scheduler_task = asyncio.create_task(deps.scheduled_tasks_loop())
+                workflow_trigger_task = asyncio.create_task(deps.workflow_triggers_loop())
             else:
-                logger.info("ENABLE_SCHEDULER=false，定时任务调度器不启动")
+                logger.info("ENABLE_SCHEDULER=false，定时任务/触发器调度器不启动")
 
             # 批次二十：URL/网站连接器同步循环（CONNECTOR_ENABLED 门控）。
             # web 与 worker 入口都启动；到期领取用 FOR UPDATE SKIP LOCKED 互斥，
@@ -872,6 +888,9 @@ def build_lifespan(deps: LifespanDeps):
             if scheduler_task:
                 scheduler_task.cancel()
                 logger.info("定时任务调度器已取消")
+            if workflow_trigger_task:
+                workflow_trigger_task.cancel()
+                logger.info("工作流触发器调度器已取消")
         except Exception as e:
             logger.warning(f"取消定时任务调度器失败: {e}")
 

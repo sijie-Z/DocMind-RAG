@@ -623,6 +623,8 @@ API 前缀 `/api/v1/workflows`：工作流 CRUD、执行、调试、节点定义
 
 **图执行语义（批次七十一）**：保存/发布只做结构性检查（允许编辑器中间态）；执行前严格校验「恰好一个入口、至少一个终点、无不可达节点、环只能经过 `loop` 节点」，也可先调用 `POST /api/v1/workflows/{id}/validate` 预检。普通节点多条出边 = 并行 fan-out（服务端并发上限内执行），多入边节点等待所有仍活跃的分支（join）；条件/路由/循环节点用 `condition` 边（至多一条 `default`）选一条分支；`error` 边在源节点失败且策略为 `continue` 时激活。`loop` 节点按 `maxIterations` 有界循环；`subworkflow` 节点按 `workflowId` + `latest`/版本号调用子工作流（输入/输出映射、深度与环检测、子执行关联父执行、权限校验、预算合并）。`approval` 节点暂停执行并持久化检查点：`GET /api/v1/workflows/executions/paused` 列出待审批，`POST /api/v1/workflows/executions/{id}/resume`（approve/reject + 一次性 `resume_token`）、`/reject`、`/cancel` 收口；进程重启后从检查点恢复，已完成节点按 `workflow_node_runs` 的 `(execution,node,attempt)` 唯一记录复用，不重复副作用。
 
+**原生触发器（批次七十二）**：工作流页卡片新增触发器入口。定时触发器使用 5 字段 cron + IANA 时区；调度器与 `ENABLE_SCHEDULER` 同门控，条件 UPDATE + 唯一约束原子领取，保证同一 `scheduled_for` 只执行一次；单工作流并发上限默认 1（超限记 `skipped`），失败有界重试并发送站内告警，组织月度配额与单次执行时间预算生效，工作流停用/删除或固定版本丢失时自动停用触发器。触发器创建时默认钉死当刻的 published→current 版本快照（避免作者事后改草稿影响已配置的自动化）；显式传 `workflow_version_id: null` 才表示运行时解析 latest。Webhook 触发器在创建/轮换时一次性展示 URL/token/secret（库内只存 SHA-256 与 Fernet 密文，列表/详情永不再返回明文）：`POST /api/v1/workflow-hooks/{token}` 对原始 body 校验 `X-DocMind-Signature: sha256=HMAC(secret, timestamp + "." + body)` 与 `X-DocMind-Timestamp`（5 分钟窗口），按 token/IP 限流并限制正文大小；签名缺失/错误/过期统一 401，未知/停用/跨组织统一 404，重放由 `(trigger, replay_key)` 唯一约束拒绝；审计与运行记录不含 secret 或正文。管理 API `/api/v1/workflows/{id}/triggers` 支持 CRUD、启停、凭据轮换、测试触发（明确标记 test）与运行历史；组织管理员写、组织成员只读、跨组织 404；API Key 读需 `workflow:read`、写需 `workflow:write`。
+
 **代码执行节点**（安全边界）：
 
 - 默认关闭：`ENABLE_WORKFLOW_CODE_NODES=false`。执行时若未开启，会得到明确错误：`代码执行节点未启用，请设置 ENABLE_WORKFLOW_CODE_NODES=true`（`backend/app/services/workflow_engine.py`）。
@@ -705,7 +707,7 @@ API 前缀 `/api/v1/workflows`：工作流 CRUD、执行、调试、节点定义
 
 ### 5.2 端点模块清单
 
-当前共 **42 个端点模块**（`docs/facts.json` 的 `endpoint_modules`，由 `backend/app/api/v1/router.py` 的 `ROUTER_SPECS` 路由表派生）：
+当前共 **44 个端点模块**（`docs/facts.json` 的 `endpoint_modules`，由 `backend/app/api/v1/router.py` 的 `ROUTER_SPECS` 路由表派生）：
 
 | 模块 | 前缀 | 说明 |
 |------|------|------|

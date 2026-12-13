@@ -159,6 +159,9 @@
                 <n-button size="small" :aria-label="t('workflow.history.button')" :title="t('workflow.history.button')" data-testid="workflow-history" :data-workflow-id="item.id" @click="openHistory(item.id)">
                   <template #icon><n-icon><TimeOutline /></n-icon></template>
                 </n-button>
+                <n-button size="small" :aria-label="t('workflow.triggers.button')" :title="t('workflow.triggers.button')" data-testid="workflow-triggers" :data-workflow-id="item.id" @click="openTriggers(item)">
+                  <template #icon><n-icon><FlashOutline /></n-icon></template>
+                </n-button>
                 <n-button size="small" @click="duplicateWorkflow(item)">
                   <template #icon><n-icon><CopyOutline /></n-icon></template>
                 </n-button>
@@ -274,6 +277,17 @@
       </n-drawer-content>
     </n-drawer>
 
+    <n-drawer v-model:show="showTriggers" :width="640" placement="right">
+      <n-drawer-content :title="t('workflow.triggers.title')" closable>
+        <WorkflowTriggerPanel
+          v-if="showTriggers && triggerTarget"
+          :workflow-id="triggerTarget?.id"
+          :workflow-name="triggerTarget.name"
+          @changed="loadWorkflows"
+        />
+      </n-drawer-content>
+    </n-drawer>
+
     <!-- 批次七十一：拒绝审批（原因进入执行记录与审计） -->
     <n-modal
       v-model:show="showRejectModal"
@@ -338,10 +352,11 @@ import {
   AddOutline, CreateOutline, TrashOutline, GitBranchOutline, SearchOutline,
   TimeOutline, GitNetworkOutline, CheckmarkCircleOutline, EllipsisVertical, CopyOutline, ServerOutline,
   HardwareChipOutline, ChatbubbleEllipsesOutline, VolumeHighOutline, EnterOutline, ExitOutline,
-  CompassOutline, AppsOutline
+  CompassOutline, AppsOutline, FlashOutline
 } from '@vicons/ionicons5'
 import { getWorkflows, getWorkflow, deleteWorkflow as deleteWorkflowApi, createWorkflow, getExecutions, getExecution, getPausedExecutions, resumeWorkflowExecution, rejectWorkflowExecution, type WorkflowConfig, type ExecutionSummary, type NodeResultItem, type PausedExecution } from '@/api/workflow'
 import { apiUnwrap } from '@/utils/apiUnwrap'
+import WorkflowTriggerPanel from './components/WorkflowTriggerPanel.vue'
 import dayjs from 'dayjs'
 
 interface WorkflowItem {
@@ -375,6 +390,15 @@ const selectedExecution = ref<{
 } | null>(null)
 
 const historyTotal = ref(0)
+
+// 批次七十二：工作流原生触发器（计划 / Webhook）
+const showTriggers = ref(false)
+const triggerTarget = ref<WorkflowItem | null>(null)
+
+const openTriggers = (item: WorkflowItem) => {
+  triggerTarget.value = item
+  showTriggers.value = true
+}
 
 // ── 批次七十一：待审批执行（HITL）────────────────────────────────────
 const pausedExecutions = ref<PausedExecution[]>([])

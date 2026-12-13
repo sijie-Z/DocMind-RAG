@@ -89,6 +89,22 @@ class BaseAppSettings(BaseSettings):
     # 创建定时任务未显式给 timezone 时的默认 IANA 时区名（只影响 cron 解释）。
     SCHEDULER_DEFAULT_TIMEZONE: str = "UTC"
 
+    # ── 工作流原生触发器（批次七十二）──────────────────────────────────
+    # 调度循环与 ENABLE_SCHEDULER 同门控（web 入口启动；worker 不重复执行）。
+    WORKFLOW_TRIGGER_POLL_SECONDS: int = Field(default=30, ge=5, le=3600)
+    # 单次调度失败后的重试次数（同一运行记录内；0 = 不重试）。
+    WORKFLOW_TRIGGER_MAX_RETRIES: int = Field(default=2, ge=0, le=10)
+    # 单工作流并发运行上限（定时/webhook 共用）；超限的到点运行记为 skipped。
+    WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_WORKFLOW: int = Field(default=1, ge=1, le=50)
+    # 单次触发执行的墙钟上限（秒）；超时按失败收口（时间预算）。
+    WORKFLOW_TRIGGER_MAX_RUNTIME_SECONDS: int = Field(default=900, ge=1, le=86_400)
+    # Webhook HMAC 时间戳容差（秒）：|now - timestamp| 超过即 401（5 分钟窗口）。
+    WORKFLOW_HOOK_TIMESTAMP_TOLERANCE_SECONDS: int = Field(default=300, ge=1, le=3600)
+    # Webhook 每触发器每分钟限流（另有未知 token 的按 IP 桶）。
+    WORKFLOW_HOOK_RATE_LIMIT_PER_MINUTE: int = Field(default=60, ge=1, le=1_000_000)
+    # Webhook 正文大小上限（字节）；超限 413，不读剩余 stream。
+    WORKFLOW_HOOK_MAX_BODY_BYTES: int = Field(default=262_144, ge=1024, le=16_777_216)
+
     # 批次五十二：文档入库 Kafka 消费者的**分区级**并行度（性能审计 #5）。
     # 单个 `file-processing` 分区仍严格保序（处理与按条提交均为顺序执行）；
     # 不同分区可并发消费文档，因此提高本值只影响吞吐，不破坏同分区顺序。

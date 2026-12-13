@@ -32,7 +32,14 @@ DEFAULT_SCOPES: tuple[str, ...] = ("chat:read", "chat:write", "knowledge:read", 
 # 批次六十四 / H-01：凭证铸造与认证配置管理端点的专用 scope。刻意**不在**
 # 默认签发集合里；只有显式请求（JWT 会话创建 key）才可签发。
 CREDENTIALS_MANAGE_SCOPE = "credentials:manage"
-VALID_SCOPES: frozenset[str] = frozenset(DEFAULT_SCOPES) | {CREDENTIALS_MANAGE_SCOPE}
+# 批次七十二：工作流触发器读写 scope（显式签发，不进入默认集合）。
+WORKFLOW_READ_SCOPE = "workflow:read"
+WORKFLOW_WRITE_SCOPE = "workflow:write"
+VALID_SCOPES: frozenset[str] = frozenset(DEFAULT_SCOPES) | {
+    CREDENTIALS_MANAGE_SCOPE,
+    WORKFLOW_READ_SCOPE,
+    WORKFLOW_WRITE_SCOPE,
+}
 
 
 def valid_scopes() -> frozenset[str]:

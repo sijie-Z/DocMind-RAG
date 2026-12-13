@@ -223,10 +223,10 @@ DocMind/
 │   │   │   └── tools/               #   extended tools (22; 33 built-in tools total)
 │   │   ├── rag/                     # retriever / reranker / pipeline / cache
 │   │   ├── api/v1/
-│   │   │   ├── router.py            # main router (42 modules registered)
-│   │   │   └── endpoints/           # Endpoint implementations (42 files)
-│   │   ├── services/                # business services (79 services)
-│   │   ├── models/                  # ORM models (44 model files)│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   │   ├── router.py            # main router (44 modules registered)
+│   │   │   └── endpoints/           # Endpoint implementations (44 files)
+│   │   ├── services/                # business services (81 services)
+│   │   ├── models/                  # ORM models (45 model files)│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
 │   ├── tests/                       # backend tests (unit + API + integration)
 │   ├── alembic/                     # migrations
@@ -241,7 +241,7 @@ DocMind/
 
 ### 🌐 API Layer (`backend/app/api/v1/`)
 
-42 endpoint modules under `/api/v1`:
+44 endpoint modules under `/api/v1`:
 | Module | Prefix | Description |
 |--------|--------|-------------|
 | Auth | `/auth` | Register, login, refresh token, password reset, logout |
@@ -272,6 +272,8 @@ DocMind/
 | Token Usage | `/token-usage` | Usage tracking + reports |
 | Manuals | `/manuals` | System user guide management |
 | Workflows | `/workflows` | Workflow CRUD, execution, debugging, node definitions |
+| Workflow triggers | `/workflows/{id}/triggers` | cron/webhook trigger CRUD, enable/disable, rotation, test-fire, run history |
+| Workflow webhook ingress | `/workflow-hooks` | Public webhook entry (token lookup + HMAC verification + replay rejection) |
 | Scheduled Tasks | `/scheduled-tasks` | Scheduled task CRUD, pause/resume, and manual trigger |
 | LLM Config (deprecated) | `/llm-config` | Global config entry removed from the workflow editor; endpoints marked deprecated pending the unified Provider layer |
 | Skills | `/curated-skills` | Skill discovery & management |
@@ -671,7 +673,7 @@ make eval-ci                                    # evaluation gate (same as CI)
 cd ../frontend && npm run test                  # frontend tests
 ```
 
-Test accounting (code-derived, 2026-12-12): backend **607 test files**, frontend **328 test files**, **935 test files** in total (checked against `docs/facts.json` in CI). Pass/skip/failure counts live in CI only; this page no longer keeps a frozen passed snapshot — see `docs/METRICS.md`.
+Test accounting (code-derived, 2026-12-12): backend **614 test files**, frontend **329 test files**, **943 test files** in total (checked against `docs/facts.json` in CI). Pass/skip/failure counts live in CI only; this page no longer keeps a frozen passed snapshot — see `docs/METRICS.md`.
 
 ---
 

@@ -88,7 +88,7 @@ npm run check:no-purple
 
 ```
 backend/
-  app/api/v1/endpoints/       # 路由（42 个路由模块 / 42 个端点文件，统一 /api/v1）
+  app/api/v1/endpoints/       # 路由（44 个路由模块 / 44 个端点文件，统一 /api/v1）
   app/services/               # 业务服务（71 个）
   app/models/                 # SQLAlchemy 模型（40 个文件）
   app/agent/                  # PER Agent、工具、子 Agent、HITL

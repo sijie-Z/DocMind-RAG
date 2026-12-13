@@ -53,12 +53,15 @@ async def test_lifespan_skips_scheduler_when_disabled(monkeypatch, _lifespan_inf
     from app import main as main_mod
 
     started, fake = _fake_loop_recorder()
+    trigger_started, trigger_fake = _fake_loop_recorder()
     monkeypatch.setattr(main_mod, "scheduled_tasks_loop", fake)
+    monkeypatch.setattr(main_mod, "workflow_triggers_loop", trigger_fake)
     monkeypatch.setattr(main_mod.settings, "ENABLE_SCHEDULER", False)
 
     async with main_mod.lifespan(main_mod.app):
         await asyncio.sleep(0)
         assert started == [], "ENABLE_SCHEDULER=false 时不应启动定时任务调度器"
+        assert trigger_started == [], "ENABLE_SCHEDULER=false 时不应启动工作流触发器调度器"
 
 
 @pytest.mark.asyncio
@@ -66,15 +69,18 @@ async def test_lifespan_starts_scheduler_when_enabled(monkeypatch, _lifespan_inf
     from app import main as main_mod
 
     started, fake = _fake_loop_recorder()
+    trigger_started, trigger_fake = _fake_loop_recorder()
     monkeypatch.setattr(main_mod, "scheduled_tasks_loop", fake)
+    monkeypatch.setattr(main_mod, "workflow_triggers_loop", trigger_fake)
     monkeypatch.setattr(main_mod.settings, "ENABLE_SCHEDULER", True)
 
     async with main_mod.lifespan(main_mod.app):
         for _ in range(100):
-            if started:
+            if started and trigger_started:
                 break
             await asyncio.sleep(0.01)
         assert started == [True], "ENABLE_SCHEDULER=true 时应启动定时任务调度器"
+        assert trigger_started == [True], "ENABLE_SCHEDULER=true 时应启动工作流触发器调度器"
 
 
 def test_enable_scheduler_default_is_true():
@@ -104,3 +110,32 @@ def test_scheduled_tasks_loop_delegates_to_engine(monkeypatch):
     monkeypatch.setattr(engine_mod.SchedulerEngine, "run_loop", fake_run_loop)
     asyncio.run(main_mod.scheduled_tasks_loop())
     assert called == [True]
+
+
+def test_workflow_triggers_loop_delegates_to_engine(monkeypatch):
+    """main.workflow_triggers_loop 必须委托给触发器调度器单例（批次七十二）。"""
+    from app import main as main_mod
+    from app.services import workflow_trigger_scheduler as scheduler_mod
+
+    called = []
+
+    async def fake_run_loop(self):
+        called.append(True)
+
+    monkeypatch.setattr(scheduler_mod.WorkflowTriggerScheduler, "run_loop", fake_run_loop)
+    asyncio.run(main_mod.workflow_triggers_loop())
+    assert called == [True]
+
+
+def test_workflow_trigger_settings_defaults():
+    """批次七十二配置锚点：轮询/重试/并发/时间预算/Webhook 窗口。"""
+    from app.core.config.base import BaseAppSettings
+
+    fields = BaseAppSettings.model_fields
+    assert fields["WORKFLOW_TRIGGER_POLL_SECONDS"].default == 30
+    assert fields["WORKFLOW_TRIGGER_MAX_RETRIES"].default == 2
+    assert fields["WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_WORKFLOW"].default == 1
+    assert fields["WORKFLOW_TRIGGER_MAX_RUNTIME_SECONDS"].default == 900
+    assert fields["WORKFLOW_HOOK_TIMESTAMP_TOLERANCE_SECONDS"].default == 300
+    assert fields["WORKFLOW_HOOK_RATE_LIMIT_PER_MINUTE"].default == 60
+    assert fields["WORKFLOW_HOOK_MAX_BODY_BYTES"].default == 262_144

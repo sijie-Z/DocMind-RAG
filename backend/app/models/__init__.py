@@ -97,6 +97,12 @@ from app.models.workflow import (
     WorkflowNodeRun,
     WorkflowVersion,
 )
+from app.models.workflow_trigger import (
+    TRIGGER_RUN_STATUSES,
+    TRIGGER_TYPES,
+    WorkflowTrigger,
+    WorkflowTriggerRun,
+)
 from app.models.workspace import (
     WORKSPACE_FILE_STATUSES,
     WorkspaceFile,
@@ -197,6 +203,8 @@ __all__ = [
     "WorkflowExecution",
     "WorkflowNodeRun",
     "WorkflowVersion",
+    "WorkflowTrigger",
+    "WorkflowTriggerRun",
     "NodeDefinition",
     "ScheduledTask",
     "ScheduleType",

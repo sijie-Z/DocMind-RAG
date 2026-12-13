@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **工作流原生触发器：定时与签名 Webhook（竞品批次七十二）**：迁移 082
+  （`workflow_triggers`：组织/工作流/固定版本或 latest、`schedule|webhook`
+  类型、5 字段 cron + IANA 时区、Webhook token/secret 的 SHA-256 与 Fernet
+  密文（库内无明文）、输入映射、启用状态、`next_run_at` 与最近运行状态；
+  `workflow_trigger_runs`：`(trigger_id, scheduled_for)` 唯一 = 同一调度时刻
+  只执行一次，`(trigger_id, replay_key)` 唯一拒绝签名重放，重试次数/测试
+  标记/错误摘要）。进程内调度器与 `ENABLE_SCHEDULER` 同门控：条件 UPDATE +
+  唯一约束原子领取、单工作流并发上限（超限记 skipped）、失败有界重试与
+  站内告警、组织月配额闸门（拒绝不重试）、执行时间预算与僵尸运行回收、
+  工作流停用/删除或固定版本丢失时自动停用触发器。公开
+  `POST /api/v1/workflow-hooks/{token}` 对原始 body 做 HMAC-SHA256
+  （timestamp + body，5 分钟窗口、按 token/IP 限流、正文硬上限、防重放），
+  未知/停用/跨组织统一 404、签名错误统一 401，输入映射为工作流 input，
+  审计/运行记录不含 secret 或正文。管理 API 提供触发器 CRUD、启停、凭据
+  轮换（token+secret 仅创建/轮换返回一次）、测试触发（明确标记 test）与
+  运行历史；RBAC 组织管理员写/成员只读/跨组织 404，API Key 声明
+  `workflow:read` / `workflow:write`。前端工作流页新增触发器面板（cron/时区、
+  Webhook URL+secret 一次性展示、运行历史、四语、空错态）。
 - **Prompt Playground：提示词/模型对比实验（竞品批次六十三）**：迁移 077
   （`prompt_experiments`：组织/名称/说明/固化用例快照 `dataset_json` +
   `dataset_hash` + 状态机 draft/running/completed/archived + 运行租约
