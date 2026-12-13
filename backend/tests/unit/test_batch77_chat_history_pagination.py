@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
-from sqlalchemy import insert
+from sqlalchemy import event, insert
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -134,12 +134,26 @@ async def _call(factory, url: str, **params):
 
 async def test_history_is_keyset_paginated_newest_first_page():
     engine, factory = await _factory()
+    statements: list[str] = []
+
+    def _before(conn, cursor, statement, parameters, context, executemany):  # noqa: ANN001
+        statements.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _before)
     try:
         await _seed(factory, message_count=600)
         first = await _call(factory, f"/api/v1/chat/conversations/{CONVERSATION}")
         assert first.status_code == 200, first.text
         data = first.json()["data"]
         assert len(data["messages"]) == 200, "默认页必须有界（最近 200 条）"
+        page_queries = [
+            sql
+            for sql in statements
+            if "from chat_messages" in sql.lower() and "order by" in sql.lower()
+        ]
+        assert page_queries and all("limit" in sql.lower() for sql in page_queries), (
+            "历史消息必须由 SQL LIMIT 收敛，不得全量加载后再切片"
+        )
         assert [msg["id"] for msg in data["messages"]] == [
             f"msg-{index:04d}" for index in range(401, 601)
         ], "消息必须按 seq 升序展示最近一页"
@@ -170,6 +184,7 @@ async def test_history_is_keyset_paginated_newest_first_page():
         assert last_data["has_more"] is False
         assert last_data["next_before_seq"] is None
     finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _before)
         await engine.dispose()
 
 
