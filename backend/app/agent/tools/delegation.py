@@ -22,6 +22,7 @@ import time
 from typing import Any
 
 from app.agent.registry import ToolResult, register_tool
+from app.agent.untrusted_content import contains_untrusted_payload
 
 logger = logging.getLogger(__name__)
 
@@ -107,9 +108,14 @@ async def delegate_subtask(
     tool_whitelist: list[str] | None = None
     session_id: str | None = None
     workspace_access = "none"
+    # 批次七十六：父轮次受不可信内容影响时，委派不得把不可信指令洗成子任务。
+    parent_untrusted = False
     if run_context is not None:
         extra = getattr(run_context, "extra", None)
         if isinstance(extra, dict):
+            raw_influence = extra.get("untrusted_influence")
+            if isinstance(raw_influence, dict) and raw_influence.get("required"):
+                parent_untrusted = True
             raw_whitelist = extra.get("tool_whitelist")
             if isinstance(raw_whitelist, list) and all(
                 isinstance(name, str) for name in raw_whitelist
@@ -123,6 +129,12 @@ async def delegate_subtask(
         raw_session = getattr(run_context, "session_id", None)
         if isinstance(raw_session, str) and raw_session and not raw_session.startswith("session:"):
             session_id = raw_session
+    # 防御性兜底：模型可能把已包裹的不可信载荷直接抄进 task/context。
+    if not parent_untrusted and (
+        contains_untrusted_payload(context)
+        or any(contains_untrusted_payload(item) for item in tasks)
+    ):
+        parent_untrusted = True
     if not user_id and not internal_system_task:
         return ToolResult.fail(
             code="auth_required",
@@ -156,6 +168,7 @@ async def delegate_subtask(
         tool_whitelist=tool_whitelist,
         session_id=session_id,
         workspace_access=workspace_access,
+        parent_untrusted=parent_untrusted,
     )
     elapsed = time.perf_counter() - start
 

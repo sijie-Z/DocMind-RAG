@@ -19,6 +19,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
+from app.agent import untrusted_content as untrusted
 from app.agent.config import AgentConfig
 from app.agent.final_synthesis import FINAL_SYSTEM_PROMPT, FinalInputPacket
 from app.agent.planner import Plan
@@ -121,6 +122,8 @@ class Reviewer:
             goal=plan.goal,
             results_summary=results_summary,
         )
+        # 批次七十六：质检器看到的步骤结果同样是不可信数据。
+        prompt += f"\n\n{untrusted.CANONICAL_POLICY_BLOCK}"
 
         messages = [
             {"role": "system", "content": prompt},
@@ -333,9 +336,15 @@ class Reviewer:
             if base_system
             else FINAL_REVIEWER_SYSTEM_PROMPT
         )
+        # 批次七十六：最终质检的草稿/证据都是不可信数据，策略不可缺。
+        system += f"\n\n{untrusted.CANONICAL_POLICY_BLOCK}"
         messages = [{"role": "system", "content": system}, *history]
         if synthesis_messages and synthesis_messages[-1].get("role") == "user":
-            current = str(synthesis_messages[-1].get("content", ""))
+            # 批次七十六：合成输入中的证据同样可能夹带注入，按数据边界交给
+            # 质检器；原始用户请求在下方以可信段单列。
+            current = untrusted.wrap_untrusted(
+                str(synthesis_messages[-1].get("content", "")), "step"
+            )
         else:
             evidence_payload = {
                 "query": packet.query,
@@ -346,15 +355,21 @@ class Reviewer:
                 "legacy": packet.legacy,
                 "degraded": packet.degraded,
             }
+            evidence_json = json.dumps(evidence_payload, ensure_ascii=False, default=str)
             current = (
                 "## 原始用户请求\n"
                 f"{packet.query}\n\n"
                 "## 当前步骤与最终 attempt 证据（历史消息不属于证据）\n"
-                f"{json.dumps(evidence_payload, ensure_ascii=False, default=str)}"
+                # 批次七十六：证据（步骤结果/上下文）属于不可信数据。
+                f"{untrusted.wrap_untrusted(evidence_json, 'step')}"
             )
         if packet.query not in current:
             current = f"## 原始用户请求\n{packet.query}\n\n{current}"
-        current += f"\n\n## 待审查最终草稿（不得修改）\n{draft}"
+        current += (
+            "\n\n## 待审查最终草稿（不得修改）\n"
+            # 草稿由不可信证据合成，同样按数据边界处理。
+            f"{untrusted.wrap_untrusted(draft, 'step')}"
+        )
         messages.append({"role": "user", "content": current})
         return messages
 
@@ -372,11 +387,19 @@ class Reviewer:
                 if isinstance(result_data, dict):
                     result_text = result_data.get("result", "")
                     if result_text:
-                        lines.append(f"  结果: {str(result_text)[:500]}")
+                        # 批次七十六：步骤结果来自文档/网页/工具，按不可信数据包裹。
+                        lines.append(
+                            "  结果: " + untrusted.wrap_untrusted(str(result_text)[:500], "step")
+                        )
                 else:
-                    lines.append(f"  结果: {str(result_data)[:500]}")
+                    lines.append(
+                        "  结果: " + untrusted.wrap_untrusted(str(result_data)[:500], "step")
+                    )
 
             elif step.status == "failed":
-                lines.append(f"  ❌ 执行失败: {getattr(step, 'error_context', '未知错误')}")
+                error_text = getattr(step, "error_context", "未知错误")
+                lines.append(
+                    "  ❌ 执行失败: " + untrusted.wrap_untrusted(str(error_text)[:500], "tool")
+                )
 
         return "\n".join(lines)

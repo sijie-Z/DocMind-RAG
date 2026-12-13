@@ -14,6 +14,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
+from app.agent import untrusted_content as untrusted
 from app.agent.config import AgentConfig
 from app.agent.events import AgentEvent
 from app.agent.loop import PERAgentLoop
@@ -21,6 +22,33 @@ from app.agent.loop import PERAgentLoop
 logger = logging.getLogger(__name__)
 
 SUBAGENT_ALLOWED_TAGS = ["search", "analysis"]
+
+
+def _delegation_system_prompt(
+    task: str,
+    parent_context: str,
+    *,
+    parent_untrusted: bool,
+) -> str:
+    """构造子代理系统提示：父上下文永远处于 spotlight 边界内。
+
+    批次七十六（A17 残留）：子代理此前把 ``task`` 与 ``parent_context`` 原样
+    拼进 system prompt，且子循环把 ``task`` 登记为可信——父轮次读到的不可信
+    文档可借此把指令“洗”成子代理的系统指令。现在：
+    - ``parent_context`` 一律包进 ``<untrusted source="parent_context">``；
+    - 父轮次受不可信影响时（``parent_untrusted``），``task`` 同样降级为
+      不可信数据，并由循环登记到子代理的不可信跟踪器。
+    """
+    task_text = untrusted.wrap_untrusted(task, "parent_context") if parent_untrusted else task
+    if parent_context:
+        context_text = untrusted.wrap_untrusted(parent_context, "parent_context")
+    else:
+        context_text = "(无父代理上下文)"
+    return (
+        f"你是 DocMind 子任务代理。你的任务是：{task_text}\n\n"
+        f"## 父代理上下文\n{context_text}\n\n"
+        "请使用工具完成任务，然后给出简洁的结论。不要做多余的分析。"
+    )
 
 
 async def _record_subagent_usage(
@@ -85,6 +113,7 @@ async def delegate_task(
     tool_whitelist: list[str] | None = None,
     session_id: str | None = None,
     workspace_access: str = "rw",
+    parent_untrusted: bool = False,
 ) -> AsyncGenerator[AgentEvent, None]:
     """Delegate a subtask to a child PER agent.
 
@@ -103,6 +132,9 @@ async def delegate_task(
         tool_whitelist: 父运行的组织工具白名单（批次十四 C4）。子代理除
             ``SUBAGENT_ALLOWED_TAGS`` 外再叠加该名单（registry 交集过滤），
             结果永不比父代理更宽；None = 父未限制。
+        parent_untrusted: 父轮次的委派调用是否受不可信内容影响。为 True 时
+            子任务 query 与 system prompt 中的 task 都降级为不可信数据，并
+            把父上下文登记进子代理的不可信来源跟踪器（批次七十六）。
     """
     # A2 P0（fail-closed）：子代理继承父代理的组织边界；缺失即拒绝派发。
     if organization_id is None:
@@ -129,10 +161,8 @@ async def delegate_task(
         enable_reflection=False,
         enable_memory=False,
         enable_thinking=False,
-        system_prompt_override=(
-            f"你是 DocMind 子任务代理。你的任务是：{task}\n\n"
-            f"## 父代理上下文\n{parent_context}\n\n"
-            "请使用工具完成任务，然后给出简洁的结论。不要做多余的分析。"
+        system_prompt_override=_delegation_system_prompt(
+            task, parent_context, parent_untrusted=parent_untrusted
         ),
     )
 
@@ -149,12 +179,17 @@ async def delegate_task(
     child = PERAgentLoop(**child_kwargs)
 
     try:
+        child_task = untrusted.wrap_untrusted(task, "parent_context") if parent_untrusted else task
+        # 仅父轮次受影响时下传继承来源；默认路径不改变既有 fake/子类签名。
+        run_kwargs: dict[str, Any] = {}
+        if parent_untrusted and parent_context:
+            run_kwargs["inherited_untrusted"] = [("parent_context", parent_context)]
         if session_id is not None:
-            async for event in child.run(task, session_id=session_id):
+            async for event in child.run(child_task, session_id=session_id, **run_kwargs):
                 yield event
         else:
             # 兼容既有 fake/子类签名：无会话上下文时不额外传参（旧行为）。
-            async for event in child.run(task):
+            async for event in child.run(child_task, **run_kwargs):
                 yield event
     finally:
         # 子代理 token 归因：子循环收尾后写一行（每个 model 一条），
@@ -174,6 +209,7 @@ async def run_parallel_subtasks(
     tool_whitelist: list[str] | None = None,
     session_id: str | None = None,
     workspace_access: str = "rw",
+    parent_untrusted: bool = False,
 ) -> list[str]:
     """Execute multiple subtasks in parallel and collect results.
 
@@ -182,6 +218,8 @@ async def run_parallel_subtasks(
     错误要能传播进结果、并发要有上限、单任务要有墙钟上限）。
 
     `per_task_timeout`：单个子任务墙钟上限（秒）；None 表示不设。
+    `parent_untrusted`：父轮次委派调用受不可信内容影响时置 True，所有子任务
+    都按不可信数据下派（批次七十六）。
     """
     # A2 P0（fail-closed）：并行子任务同样必须带组织上下文。
     if organization_id is None:
@@ -210,6 +248,9 @@ async def run_parallel_subtasks(
             delegate_kwargs["session_id"] = session_id
         if workspace_access != "rw":
             delegate_kwargs["workspace_access"] = workspace_access
+        # 批次七十六：仅在父轮次受影响时下传，保持旧 fake/子类签名兼容。
+        if parent_untrusted:
+            delegate_kwargs["parent_untrusted"] = True
         async for event in delegate_task(**delegate_kwargs):  # type: ignore[arg-type]
             if event.type == "chunk":
                 parts.append(event.content)

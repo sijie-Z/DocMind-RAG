@@ -26,6 +26,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
+from app.agent import untrusted_content as untrusted
 from app.agent.config import AgentConfig
 from app.agent.events import AgentEvent
 from app.agent.planner import Plan
@@ -173,6 +174,8 @@ class Reflector:
             plan_summary=plan_summary,
             results_summary=results_summary,
         )
+        # 批次七十六：评估器同样受指令层级约束——执行结果中的注入文本只是数据。
+        system_prompt += f"\n\n{untrusted.CANONICAL_POLICY_BLOCK}"
 
         messages = [
             {"role": "system", "content": system_prompt},
@@ -367,9 +370,13 @@ class Reflector:
             if isinstance(data, dict):
                 desc = data.get("description", step_id)
                 result = data.get("result", "(无结果)")
-                lines.append(f"- [{step_id}] {desc}: {str(result)[:300]}")
+                # 批次七十六：步骤结果可能来自文档/网页/工具，属于不可信数据；
+                # 反射提示词里不得以系统指令形态出现。来源类型统一 step。
+                lines.append(
+                    f"- [{step_id}] {desc}: {untrusted.wrap_untrusted(str(result)[:300], 'step')}"
+                )
             else:
-                lines.append(f"- [{step_id}]: {str(data)[:300]}")
+                lines.append(f"- [{step_id}]: {untrusted.wrap_untrusted(str(data)[:300], 'step')}")
         return "\n".join(lines) if lines else "(无执行结果)"
 
     def _extract_json(self, text: str) -> dict[str, Any] | None:
