@@ -3,6 +3,8 @@
   "prefixes": [
     "agent.terminal.status.",
     "agentReplay.",
+    "agentRuns.templates.contextModes.",
+    "agentRuns.templates.errors.",
     "agentTasks.",
     "answerQualityEval.metrics.",
     "answerQualityEval.mode.",

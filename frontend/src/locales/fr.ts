@@ -2334,7 +2334,8 @@ export default {
       cancelled: 'Annulée',
       rejected: 'Rejetée',
       abandoned: 'Abandonnée',
-      paused: 'En pause'
+      paused: 'En pause',
+      skipped: 'Ignoré'
     },
     pagination: {
       prev: 'Précédent',
@@ -2389,7 +2390,15 @@ export default {
       latency: 'Latence',
       requestId: 'ID de requête',
       toolCalls: 'Appels d’outil',
-      error: 'Erreur'
+      error: 'Erreur',
+      subagentsTitle: 'Sous-agents',
+      subagentSummary: '{runs} sous-tâches · {tokens} tokens · {cost}',
+      subagentsEmpty: 'Aucune sous-tâche multi-agent pour cette exécution',
+      subagentTask: 'Sous-tâche',
+      subagentRole: 'Rôle',
+      subagentContext: 'Contexte',
+      subagentDefaultRole: 'par défaut',
+      status: 'Statut',
     },
     detail: {
       status: 'Statut',
@@ -2400,7 +2409,49 @@ export default {
       cost: 'Coût',
       model: 'Modèle principal',
       steps: 'Étapes'
-    }
+    },
+    templates: {
+      title: 'Modèles d’équipe',
+      hint: 'Enregistrez des définitions de rôles réutilisables (nom / instructions / liste d’outils autorisés / modèle / mode de contexte). Les outils restent limités par les droits du run parent à l’exécution.',
+      expand: 'Gérer les modèles',
+      collapse: 'Réduire',
+      loading: 'Chargement des modèles d’équipe…',
+      loadFailed: 'Échec du chargement des modèles d’équipe',
+      empty: 'Aucun modèle d’équipe pour le moment',
+      roleCount: '{count} rôles',
+      edit: 'Modifier',
+      delete: 'Supprimer',
+      deleteConfirm: 'Supprimer le modèle d’équipe « {name} » ?',
+      createTitle: 'Nouveau modèle d’équipe',
+      editTitle: 'Modifier le modèle d’équipe',
+      name: 'Nom du modèle',
+      description: 'Description',
+      role: 'Rôle {index}',
+      removeRole: 'Retirer le rôle',
+      roleName: 'Nom du rôle',
+      roleModel: 'Modèle (optionnel)',
+      modelPlaceholder: 'Vide = modèle par défaut',
+      allowedTools: 'Outils autorisés (séparés par des virgules)',
+      allowedToolsPlaceholder: 'Vide = sous-ensemble sûr recherche/analyse',
+      contextMode: 'Mode de contexte',
+      contextModes: {
+        isolated: 'Isolé (tâche seule)',
+        summary: 'Résumé',
+        shared: 'Partagé (lecture seule)'
+      },
+      instructions: 'Instructions du rôle',
+      addRole: 'Ajouter un rôle',
+      save: 'Enregistrer',
+      saving: 'Enregistrement…',
+      reset: 'Réinitialiser',
+      errors: {
+        invalid: 'Indiquez un nom de modèle et au moins un rôle nommé',
+        conflict: 'Un modèle portant ce nom existe déjà dans l’organisation',
+        forbidden: 'Un droit d’administrateur de l’organisation est requis',
+        failed: 'Échec de l’enregistrement, veuillez réessayer'
+      }
+    },
+
   },
   hitl: {
     cancelled: 'Annulé',

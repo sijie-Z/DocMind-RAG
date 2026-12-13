@@ -185,6 +185,33 @@ class PublicKbChatBudgetError(AppError):
     message = "该公开知识库今日聊天额度已用尽"
 
 
+class SubagentBudgetExceededError(QuotaExceededError):
+    """429 — 父 run 的多 Agent 共享子任务预算已用尽（批次七十四）。
+
+    ``detail`` 携带 ``used`` / ``budget``：调用方需要知道共享池的消耗，而不是
+    只看到一句"超限"。与组织月度配额分开：这是单个父 run 的子任务预算。
+    """
+
+    error_code = "SUBAGENT_BUDGET_EXCEEDED"
+    message = "子任务共享 token 预算已用尽"
+
+
+class SubagentFailedError(AppError):
+    """409 — failure_policy=fail 且至少一个子任务失败（批次七十四）。"""
+
+    status_code = 409
+    error_code = "SUBAGENT_FAILED"
+    message = "子任务失败，父运行按策略终止"
+
+
+class SubagentCancelledError(AppError):
+    """409 — 父 run 已取消，子任务取消传播完成（批次七十四）。"""
+
+    status_code = 409
+    error_code = "SUBAGENT_CANCELLED"
+    message = "父运行已取消，子任务已取消"
+
+
 # ---- 5xx Server Errors ----
 
 

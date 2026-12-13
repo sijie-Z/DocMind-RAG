@@ -33,6 +33,7 @@ from app.models.eval_platform import (
 from app.models.eval_rubric import EvalRubric, EvalRubricRun, EvalRubricVersion
 from app.models.knowledge_base import KnowledgeBase
 from app.models.knowledge_job import KnowledgeProcessingJob
+from app.models.multi_agent import AgentSubagentRun, AgentTeamTemplate
 from app.models.org_skill import OrgSkill, OrgSkillVersion
 from app.models.organization import Organization, user_organization
 from app.models.organization_settings import OrganizationSettings
@@ -444,6 +445,11 @@ class OrganizationService:
         # 组织删除必须先转移/撤销，白名单行随发布头一并视为挂载数据。
         ("公开知识库发布", KbPublication),
         ("公开知识库文档", DocumentPublication),
+        # 批次七十四：多 Agent 子任务运行与团队模板都以 organization_id 外键
+        # 引用 organizations（RESTRICT）；未纳入检查会裸删到 MySQL 1451。二者
+        # 是审计/复用资产，组织删除前必须先转移或显式清理。
+        ("子任务运行", AgentSubagentRun),
+        ("团队模板", AgentTeamTemplate),
     )
 
     async def _assert_org_has_no_attached_data(self, db: AsyncSession, org_ids: list[int]) -> None:
