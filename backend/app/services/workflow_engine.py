@@ -1538,6 +1538,9 @@ class WorkflowEngine:
         self.workflow_chain = list(workflow_chain or [])
         self.checkpoint_callback = checkpoint_callback
         self.node_run_callback = node_run_callback
+        # 批次七十七：运行中 checkpoint 按节点数间隔持久化；暂停/终态总是
+        # 立即保存完整快照。此前每个节点都重写累计 state（O(N²) 字节）。
+        self._nodes_since_checkpoint = 0
         self.heartbeat_callback: Callable[[], Any] | None = None
         self.cancel_check = cancel_check
         strategy = failure_strategy or getattr(workflow_config, "failure_strategy", "continue")
@@ -1905,17 +1908,16 @@ class WorkflowEngine:
             completed_at = datetime.now()
             duration = int((completed_at - started_at).total_seconds() * 1000)
 
-            # 更新状态
+            # 更新状态（批次七十七：只保存**本节点增量**，不再把累计的
+            # node_outputs/context 复制进每一行 node_run/checkpoint——
+            # 200 节点工作流此前会写 O(N²) 字节）。
             state_updates = {"current_node": node.id}
             if "messages" in result:
                 state_updates["messages"] = result["messages"]
             if "node_outputs" in result:
-                state_updates["node_outputs"] = {
-                    **state.get("node_outputs", {}),
-                    **result["node_outputs"],
-                }
+                state_updates["node_outputs"] = result["node_outputs"]
             if "context" in result:
-                state_updates["context"] = {**state.get("context", {}), **result["context"]}
+                state_updates["context"] = result["context"]
             if "memory" in result:
                 state_updates["memory"] = result["memory"]
             if "errors" in result:
@@ -2706,7 +2708,13 @@ class WorkflowEngine:
                 else:
                     self._node_status[node_id] = "completed"
                     self._resolve_outgoing(self.nodes[node_id], "completed", state)
-                await self._emit_checkpoint(state, "running")
+                # 批次七十七：运行中 checkpoint 不再逐节点全量重写；每完成
+                # N 个节点持久化一次（暂停/终态仍由 execute() 立即落完整快照）。
+                self._nodes_since_checkpoint += 1
+                interval = max(1, int(getattr(settings, "WORKFLOW_CHECKPOINT_INTERVAL_NODES", 10)))
+                if self._nodes_since_checkpoint >= interval:
+                    await self._emit_checkpoint(state, "running")
+                    self._nodes_since_checkpoint = 0
             if failures and self.failure_strategy == "fail_fast":
                 raise _FailFastAbort("；".join(failures))
 
