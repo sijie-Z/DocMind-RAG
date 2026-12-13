@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
 import hashlib
 import io
@@ -36,6 +37,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.observability_masking import mask_observability_text
+from app.core.config import settings
 from app.core.time_utils import utcnow
 from app.exceptions import (
     AuthorizationError,
@@ -89,6 +91,9 @@ MAX_SAMPLES_PER_PROMOTE = 200
 MAX_EXPERIMENT_CASES = 50
 MAX_EXPERIMENT_CONCURRENCY = 2
 MAX_EXPERIMENT_CALL_SECONDS = 30.0
+# 批次七十七：单次 A/B 运行的墙钟预算（可由 settings 覆盖）。超时后未执行的
+# (case, variant) 如实落 budget_exceeded，不伪装完成。
+EXPERIMENT_TIME_BUDGET_ERROR = "EVAL_EXPERIMENT_TIME_BUDGET"
 
 ERROR_DATASET_NOT_FOUND = "EVAL_DATASET_NOT_FOUND"
 ERROR_DATASET_NAME_EXISTS = "EVAL_DATASET_NAME_EXISTS"
@@ -172,6 +177,20 @@ def _dataset_to_dict(row: EvalDataset, case_count: int = 0) -> dict[str, Any]:
     }
 
 
+def _preview(value: Any, limit: int = 500) -> str | None:
+    """列表投影的短预览：绝不返回完整正文（payload/expected/context）。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            text = str(value)
+    return text[:limit]
+
+
 def _case_to_dict(row: EvalDatasetCase) -> dict[str, Any]:
     return {
         "id": row.id,
@@ -184,6 +203,33 @@ def _case_to_dict(row: EvalDatasetCase) -> dict[str, Any]:
         "tags": row.tags or [],
         "source": row.source,
         "created_at": _iso(row.created_at),
+    }
+
+
+def _case_to_list_dict(row: EvalDatasetCase) -> dict[str, Any]:
+    """批次七十七：列表瘦身投影（omit context/expected 正文）。
+
+    表格只需要预览；完整正文通过详情/编辑接口按 id 获取。这样 200 条/页
+    不再携带多 MB context/expected。
+    """
+    data = _case_to_dict(row)
+    expected = data.pop("expected_output", None)
+    data.pop("context", None)
+    data["expected_output_preview"] = _preview(expected)
+    data["has_expected_output"] = expected is not None
+    data["has_context"] = row.context_json is not None
+    return data
+
+
+def _case_to_summary_dict(row: EvalDatasetCase) -> dict[str, Any]:
+    """标注队列内嵌用例的摘要（只保留表格需要的最小字段）。"""
+    return {
+        "id": row.id,
+        "dataset_id": row.dataset_id,
+        "case_key": row.case_key,
+        "input": _preview(row.input_text, 500),
+        "tags": row.tags or [],
+        "source": row.source,
     }
 
 
@@ -206,7 +252,7 @@ def _annotation_to_dict(row: EvalAnnotation, case: EvalDatasetCase | None = None
         "updated_at": _iso(row.updated_at),
     }
     if case is not None:
-        data["case"] = _case_to_dict(case)
+        data["case"] = _case_to_summary_dict(case)
     return data
 
 
@@ -226,6 +272,15 @@ def _sample_to_dict(row: EvalOnlineSample) -> dict[str, Any]:
         "captured_at": _iso(row.captured_at),
         "created_at": _iso(row.created_at),
     }
+
+
+def _sample_to_list_dict(row: EvalOnlineSample) -> dict[str, Any]:
+    """批次七十七：样本列表 omit 完整 payload（单行上限 50KB、100 行≈5MB）。"""
+    data = _sample_to_dict(row)
+    data.pop("payload", None)
+    data["payload_preview"] = _preview(row.payload_json)
+    data["has_payload"] = row.payload_json is not None
+    return data
 
 
 def _experiment_to_dict(row: EvalExperiment, run_count: int = 0) -> dict[str, Any]:
@@ -630,7 +685,17 @@ async def list_cases(
     q: str | None = None,
     page: int = 1,
     page_size: int = 50,
+    after_id: int | None = None,
+    view: str = "full",
 ) -> dict[str, Any]:
+    """用例列表：页码/keyset 双模式；``view=lean`` 启用瘦身投影。
+
+    默认 ``full`` 保持既有 API 契约（context/expected_output 原样返回）；
+    UI 显式请求 ``lean`` 才省略正文，避免旧客户端/测试被静默破坏。
+
+    ``after_id``（上一页最后一条 id）走 ``(dataset_id, id)`` 索引，不再
+    使用 OFFSET；页码模式保留（调用方 UI 已有分页控件）。
+    """
     await get_dataset(
         db,
         organization_id=organization_id,
@@ -646,6 +711,35 @@ async def list_cases(
         conditions.append(
             or_(EvalDatasetCase.input_text.ilike(needle), EvalDatasetCase.case_key.ilike(needle))
         )
+    if view not in ("full", "lean"):
+        raise ValidationError("view 必须是 full/lean", field="view")
+    page_size = max(1, min(int(page_size), 200))
+    to_item = _case_to_list_dict if view == "lean" else _case_to_dict
+    if after_id is not None:
+        conditions.append(EvalDatasetCase.id > int(after_id))
+        rows = (
+            (
+                await db.execute(
+                    select(EvalDatasetCase)
+                    .where(*conditions)
+                    .order_by(EvalDatasetCase.id)
+                    .limit(page_size + 1)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        has_more = len(rows) > page_size
+        rows = rows[:page_size]
+        return {
+            "items": [to_item(row) for row in rows],
+            "page": page,
+            "page_size": page_size,
+            "total": None,
+            "view": view,
+            "has_more": has_more,
+            "next_after_id": (int(rows[-1].id) if has_more and rows else None),
+        }
     total = int(
         (await db.execute(select(func.count(EvalDatasetCase.id)).where(*conditions))).scalar_one()
         or 0
@@ -664,10 +758,13 @@ async def list_cases(
         .all()
     )
     return {
-        "items": [_case_to_dict(row) for row in rows],
+        "items": [to_item(row) for row in rows],
         "page": page,
         "page_size": page_size,
         "total": total,
+        "view": view,
+        "has_more": page * page_size < total,
+        "next_after_id": (int(rows[-1].id) if rows and page * page_size < total else None),
     }
 
 
@@ -1348,7 +1445,11 @@ async def list_annotations(
     mine: bool = False,
     page: int = 1,
     page_size: int = 20,
+    after_id: int | None = None,
+    view: str = "full",
 ) -> dict[str, Any]:
+    if view not in ("full", "lean"):
+        raise ValidationError("view 必须是 full/lean", field="view")
     conditions = [_annotation_visible_clause(organization_id, user_id, is_admin)]
     if dataset_id is not None:
         conditions.append(EvalAnnotation.dataset_id == dataset_id)
@@ -1356,23 +1457,45 @@ async def list_annotations(
         conditions.append(EvalAnnotation.status == status)
     if mine:
         conditions.append(EvalAnnotation.annotator_id == user_id)
-    total = int(
-        (await db.execute(select(func.count(EvalAnnotation.id)).where(*conditions))).scalar_one()
-        or 0
-    )
-    rows = (
-        (
-            await db.execute(
-                select(EvalAnnotation)
-                .where(*conditions)
-                .order_by(EvalAnnotation.id)
-                .offset((page - 1) * page_size)
-                .limit(page_size)
+    page_size = max(1, min(int(page_size), 100))
+    if after_id is not None:
+        keyset_conditions = [*conditions, EvalAnnotation.id > int(after_id)]
+        rows = (
+            (
+                await db.execute(
+                    select(EvalAnnotation)
+                    .where(*keyset_conditions)
+                    .order_by(EvalAnnotation.id)
+                    .limit(page_size + 1)
+                )
             )
+            .scalars()
+            .all()
         )
-        .scalars()
-        .all()
-    )
+        has_more = len(rows) > page_size
+        rows = rows[:page_size]
+        total: int | None = None
+    else:
+        total = int(
+            (
+                await db.execute(select(func.count(EvalAnnotation.id)).where(*conditions))
+            ).scalar_one()
+            or 0
+        )
+        rows = (
+            (
+                await db.execute(
+                    select(EvalAnnotation)
+                    .where(*conditions)
+                    .order_by(EvalAnnotation.id)
+                    .offset((page - 1) * page_size)
+                    .limit(page_size)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        has_more = page * page_size < total
     cases: dict[int, EvalDatasetCase] = {}
     if rows:
         case_ids = [row.case_id for row in rows]
@@ -1382,11 +1505,29 @@ async def list_annotations(
             .all()
         )
         cases = {case.id: case for case in case_rows}
+    if view == "lean":
+        case_mapper = lambda case: (  # noqa: E731
+            _case_to_summary_dict(case) if case is not None else None
+        )
+    else:
+        case_mapper = lambda case: (  # noqa: E731
+            _case_to_dict(case) if case is not None else None
+        )
+    items = []
+    for row in rows:
+        item = _annotation_to_dict(row)
+        embedded = case_mapper(cases.get(row.case_id))
+        if embedded is not None:
+            item["case"] = embedded
+        items.append(item)
     return {
-        "items": [_annotation_to_dict(row, cases.get(row.case_id)) for row in rows],
+        "items": items,
         "page": page,
         "page_size": page_size,
         "total": total,
+        "view": view,
+        "has_more": has_more,
+        "next_after_id": (int(rows[-1].id) if after_id is not None and has_more and rows else None),
     }
 
 
@@ -2092,6 +2233,31 @@ async def capture_sample(
     }
 
 
+def _encode_sample_cursor(row: EvalOnlineSample) -> str:
+    captured = row.captured_at
+    payload = {
+        "v": 1,
+        "c": captured.isoformat() if hasattr(captured, "isoformat") else str(captured or ""),
+        "i": int(row.id),
+    }
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_sample_cursor(value: str | None) -> tuple[datetime | None, int] | None:
+    if not value:
+        return None
+    try:
+        padded = value + "=" * (-len(value) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        raw_captured = str(payload.get("c") or "")
+        captured = datetime.fromisoformat(raw_captured) if raw_captured else None
+        sample_id = int(payload["i"])
+    except Exception as exc:  # noqa: BLE001 — 损坏游标按参数错误处理
+        raise ValidationError("无效的样本分页游标", field="cursor") from exc
+    return captured, sample_id
+
+
 async def list_samples(
     db: AsyncSession,
     *,
@@ -2099,10 +2265,56 @@ async def list_samples(
     status: str | None = None,
     page: int = 1,
     page_size: int = 20,
+    cursor: str | None = None,
+    view: str = "full",
 ) -> dict[str, Any]:
+    """在线样本列表：页码/keyset；``view=lean`` 省略完整 payload。
+
+    排序键 ``(captured_at desc, id desc)`` 与迁移 085 的
+    ``(organization_id, captured_at, id)`` 索引一致；游标页不再 OFFSET。
+    """
+    if view not in ("full", "lean"):
+        raise ValidationError("view 必须是 full/lean", field="view")
+    to_item = _sample_to_list_dict if view == "lean" else _sample_to_dict
     conditions = [EvalOnlineSample.organization_id == organization_id]
     if status in SAMPLE_STATUSES:
         conditions.append(EvalOnlineSample.status == status)
+    page_size = max(1, min(int(page_size), 100))
+    decoded = _decode_sample_cursor(cursor)
+    if decoded is not None:
+        captured, sample_id = decoded
+        if captured is not None:
+            conditions.append(
+                or_(
+                    EvalOnlineSample.captured_at < captured,
+                    (EvalOnlineSample.captured_at == captured) & (EvalOnlineSample.id < sample_id),
+                )
+            )
+        else:
+            conditions.append(EvalOnlineSample.id < sample_id)
+        rows = (
+            (
+                await db.execute(
+                    select(EvalOnlineSample)
+                    .where(*conditions)
+                    .order_by(EvalOnlineSample.captured_at.desc(), EvalOnlineSample.id.desc())
+                    .limit(page_size + 1)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        has_more = len(rows) > page_size
+        rows = rows[:page_size]
+        return {
+            "items": [to_item(row) for row in rows],
+            "page": page,
+            "page_size": page_size,
+            "total": None,
+            "view": view,
+            "has_more": has_more,
+            "next_cursor": (_encode_sample_cursor(rows[-1]) if has_more and rows else None),
+        }
     total = int(
         (await db.execute(select(func.count(EvalOnlineSample.id)).where(*conditions))).scalar_one()
         or 0
@@ -2120,11 +2332,15 @@ async def list_samples(
         .scalars()
         .all()
     )
+    has_more = page * page_size < total
     return {
-        "items": [_sample_to_dict(row) for row in rows],
+        "items": [to_item(row) for row in rows],
         "page": page,
         "page_size": page_size,
         "total": total,
+        "view": view,
+        "has_more": has_more,
+        "next_cursor": (_encode_sample_cursor(rows[-1]) if has_more and rows else None),
     }
 
 
@@ -2722,6 +2938,8 @@ async def run_experiment(
     existing = {(row.case_id, row.variant): row for row in existing_rows}
     stop_event = asyncio.Event()
     budget_error: str | None = None
+    run_started = time.monotonic()
+    run_budget_seconds = float(getattr(settings, "EVAL_EXPERIMENT_MAX_RUN_SECONDS", 120.0))
     semaphore = asyncio.Semaphore(MAX_EXPERIMENT_CONCURRENCY)
 
     async def _run_case_variant(case: EvalDatasetCase, variant: str) -> dict[str, Any]:
@@ -2797,6 +3015,11 @@ async def run_experiment(
 
     try:
         for case in cases:
+            # 批次七十七：墙钟预算——超时后停止发起新调用；剩余
+            # (case, variant) 仍以 budget_exceeded 落行（诚实终态）。
+            if budget_error is None and time.monotonic() - run_started >= run_budget_seconds:
+                budget_error = EXPERIMENT_TIME_BUDGET_ERROR
+                stop_event.set()
             # 预算终止后仍继续遍历：未执行的 (case, variant) 会以
             # budget_exceeded 落行，而不是从记录里消失（诚实终态）。
             await asyncio.gather(

@@ -94,6 +94,8 @@ class EvalDatasetCase(Base):
         UniqueConstraint("dataset_id", "case_key", name="uq_eval_dataset_cases_dataset_key"),
         Index("ix_eval_dataset_cases_dataset_created", "dataset_id", "created_at"),
         Index("ix_eval_dataset_cases_dataset_source", "dataset_id", "source"),
+        # 批次七十七：keyset 分页（按 id）与默认排序的无 filesort 索引。
+        Index("ix_eval_dataset_cases_dataset_id_id", "dataset_id", "id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -177,6 +179,14 @@ class EvalOnlineSample(Base):
             "organization_id",
             "status",
             "captured_at",
+        ),
+        # 批次七十七：无状态过滤的样本列表/保留清理按 (org, captured_at, id)
+        # 排序；仅状态路径能命中上面的 (org,status,captured_at)。
+        Index(
+            "ix_eval_online_samples_org_captured_id",
+            "organization_id",
+            "captured_at",
+            "id",
         ),
     )
 

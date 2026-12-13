@@ -1,5 +1,5 @@
 from app.core.database import Base
-from app.models.agent_task import AgentTask, TaskStatus
+from app.models.agent_task import AgentTask, AgentTaskApprovalDecision, TaskStatus
 from app.models.agent_tool_call import AgentToolCall, AgentToolResult, ToolCallStatus
 from app.models.answer_quality_eval import AnswerQualityEvalRun
 from app.models.api_key import ApiKey
@@ -124,6 +124,7 @@ from app.models.workflow import (
 from app.models.workflow_trigger import (
     TRIGGER_RUN_STATUSES,
     TRIGGER_TYPES,
+    WorkflowSchedulerLease,
     WorkflowTrigger,
     WorkflowTriggerRun,
 )

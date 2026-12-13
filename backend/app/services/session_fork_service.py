@@ -887,33 +887,34 @@ async def fork_session(
             )
 
         if checkpoint_task is not None:
-            db.add(
-                AgentTask(
-                    id=cloned_task_id,
+            cloned_task = AgentTask(
+                id=cloned_task_id,
+                user_id=user_id,
+                organization_id=child_org,
+                session_id=child_id,
+                # issue #499 契约：克隆任务是 PENDING（可直接 load_for_resume 续跑）。
+                status=TaskStatus.PENDING,
+                query=checkpoint_task.query,
+                plan_id=checkpoint_task.plan_id,
+                current_step_id=checkpoint_task.current_step_id,
+                context_snapshot=_clone_snapshot(
+                    checkpoint_task,
+                    checkpoint_snapshot,
+                    cloned_task_id=cloned_task_id,
+                    child_id=child_id,
+                    source_id=source.id,
+                    fork_point_message_id=fork_point_id,
                     user_id=user_id,
-                    organization_id=child_org,
-                    session_id=child_id,
-                    # issue #499 契约：克隆任务是 PENDING（可直接 load_for_resume 续跑）。
-                    status=TaskStatus.PENDING,
-                    query=checkpoint_task.query,
-                    plan_id=checkpoint_task.plan_id,
-                    current_step_id=checkpoint_task.current_step_id,
-                    context_snapshot=_clone_snapshot(
-                        checkpoint_task,
-                        checkpoint_snapshot,
-                        cloned_task_id=cloned_task_id,
-                        child_id=child_id,
-                        source_id=source.id,
-                        fork_point_message_id=fork_point_id,
-                        user_id=user_id,
-                    ),
-                    completed_steps=checkpoint_task.completed_steps or 0,
-                    total_steps=checkpoint_task.total_steps,
-                    progress=checkpoint_task.progress or 0.0,
-                    retry_count=0,
-                    expires_at=datetime.utcnow() + timedelta(days=checkpoint.TASK_EXPIRES_DAYS),
-                )
+                ),
+                completed_steps=checkpoint_task.completed_steps or 0,
+                total_steps=checkpoint_task.total_steps,
+                progress=checkpoint_task.progress or 0.0,
+                retry_count=0,
+                expires_at=datetime.utcnow() + timedelta(days=checkpoint.TASK_EXPIRES_DAYS),
             )
+            # 批次七十七：克隆快照的 pending 键同步（否则收件箱读列路径漏掉克隆）。
+            checkpoint.sync_approval_columns(cloned_task, cloned_task.context_snapshot)
+            db.add(cloned_task)
         await db.commit()
     except IntegrityError:
         # 并发双建的最终防线：唯一约束 (user_id, idempotency_key) 让后到者失败。

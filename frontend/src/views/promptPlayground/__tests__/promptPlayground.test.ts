@@ -43,6 +43,7 @@ const apiMocks = vi.hoisted(() => ({
   listExperiments: vi.fn(),
   createExperiment: vi.fn(),
   getExperiment: vi.fn(),
+  getExperimentProgress: vi.fn(),
   listRuns: vi.fn(),
   compare: vi.fn(),
   exportCsv: vi.fn(),
@@ -315,6 +316,18 @@ beforeEach(() => {
   })
   apiMocks.getExperiment.mockResolvedValue({
     data: { success: true, data: EXPERIMENT_DETAIL }
+  })
+  apiMocks.getExperimentProgress.mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        id: 'exp-1',
+        status: 'completed',
+        variant_count: 2,
+        run_counts: { total: 6, running: 0, completed: 5, failed: 1 },
+        updated_at: '2026-12-01T10:05:00Z'
+      }
+    }
   })
   apiMocks.compare.mockResolvedValue({ data: { success: true, data: COMPARE } })
   apiMocks.listRuns.mockResolvedValue({

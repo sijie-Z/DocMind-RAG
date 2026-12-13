@@ -940,6 +940,10 @@ async def unbind_conversation_docs(
 )
 async def get_conversation(
     conversation_id: str,
+    before_seq: int | None = Query(
+        None, ge=1, description="keyset：只取 seq < before_seq 的更早消息"
+    ),
+    limit: int = Query(200, ge=1, le=500, description="本页消息上限（默认 200）"),
     # issue #496：按 id 读取会话同样需要 chat:read。
     current_user: User = Depends(require_scope("chat:read")),
     db: AsyncSession = Depends(get_db),
@@ -947,6 +951,8 @@ async def get_conversation(
     # T4：按 id 读取与列表同一 org 口径。此处先按 id + user 取行，再区分
     # 「不存在」（保留既有软失败形状）与「跨组织」（显式 404，不得静默返回
     # 其他组织会话的内容）。
+    # 批次七十七 P1：历史消息改为 keyset 分页（默认最近 200 条），不再无界
+    # 全量加载；附件 ACL 每次请求只扫描一次，所有消息的 file_ids 合并查询。
     scope = await resolve_session_access_scope(current_user, db)
     try:
         stmt = select(ChatSession).where(
@@ -959,12 +965,22 @@ async def get_conversation(
         if not session_matches_scope(session, scope):
             raise NotFoundError("会话不存在或无权访问")
 
-        msg_stmt = (
-            select(ChatMessage)
-            .where(ChatMessage.session_id == conversation_id)
-            .order_by(ChatMessage.seq.asc(), ChatMessage.created_at.asc())
+        msg_stmt = select(ChatMessage).where(ChatMessage.session_id == conversation_id)
+        if before_seq is not None:
+            msg_stmt = msg_stmt.where(ChatMessage.seq < int(before_seq))
+        # 先按 seq 倒序取最近一页（+1 判 has_more），返回前再按升序展示。
+        msg_stmt = msg_stmt.order_by(ChatMessage.seq.desc(), ChatMessage.created_at.desc()).limit(
+            int(limit) + 1
         )
-        messages = (await db.execute(msg_stmt)).scalars().all()
+        fetched = list((await db.execute(msg_stmt)).scalars().all())
+        has_more = len(fetched) > int(limit)
+        messages = fetched[: int(limit)]
+        next_before_seq = (
+            int(messages[-1].seq)
+            if has_more and messages and messages[-1].seq is not None
+            else None
+        )
+        messages.sort(key=lambda item: (int(item.seq or 0), str(item.created_at or "")))
 
         # 安全（T3）：历史附件回填只允许回读调用者**有效组织**内的文档。
         # effective org 经 require_organization 解析（非超管与列表端点同口径；
@@ -981,8 +997,56 @@ async def get_conversation(
                 log_safe(conversation_id),
             )
 
-        formatted_messages = []
+        # 先解析所有消息元数据并收集 file_ids，再一次性做 ACL/文档查询。
+        parsed_messages: list[tuple[ChatMessage, Any]] = []
+        all_file_ids: set[str] = set()
         for msg in messages:
+            meta: Any = None
+            if msg.meta_data:
+                try:
+                    meta = json.loads(msg.meta_data)
+                except Exception:
+                    # 单条消息的脏元数据（非 JSON、file_ids 形状异常等）不得拖垮
+                    # 整段历史 —— 保留逐消息隔离，但必须带堆栈留痕。
+                    logger.exception(
+                        "解析历史消息元数据失败（message=%s, conversation=%s），"
+                        "该条消息的附件/来源降级为空",
+                        log_safe(msg.id),
+                        log_safe(conversation_id),
+                    )
+            parsed_messages.append((msg, meta))
+            if (
+                isinstance(meta, dict)
+                and msg.message_type == MessageType.USER
+                and "file_ids" in meta
+            ):
+                for fid in meta.get("file_ids") or []:
+                    if fid:
+                        all_file_ids.add(str(fid))
+
+        blocked: set[str] = set()
+        doc_map: dict[str, Document] = {}
+        if all_file_ids and effective_org_id is not None:
+            # issue #511：同组织内的私有文档文件名同样属于元数据，客户端自填
+            # file_ids 不得借此回读他人私有文档。ACL 扫描每次请求只做一次。
+            from app.services.document_acl import get_blocked_document_ids
+
+            blocked = {
+                str(doc_id)
+                for doc_id in await get_blocked_document_ids(db, effective_org_id, current_user.id)
+            }
+            visible_ids = [fid for fid in all_file_ids if fid not in blocked]
+            if visible_ids:
+                docs_result = await db.execute(
+                    select(Document).where(
+                        Document.id.in_(visible_ids),
+                        Document.organization_id == effective_org_id,
+                    )
+                )
+                doc_map = {str(doc.id): doc for doc in docs_result.scalars().all()}
+
+        formatted_messages = []
+        for msg, meta in parsed_messages:
             msg_dict = {
                 "id": msg.id,
                 "content": msg.content,
@@ -992,63 +1056,25 @@ async def get_conversation(
                 "feedback": msg.feedback,
                 "feedbackNote": msg.feedback_note,
             }
-            if msg.meta_data:
-                try:
-                    meta = json.loads(msg.meta_data)
-                    if msg.message_type == MessageType.USER and "file_ids" in meta:
-                        files_info = []
-                        file_ids_list = [fid for fid in meta["file_ids"] if fid]
-                        if file_ids_list and effective_org_id is not None:
-                            # T3：`session` 是 ChatSession ORM 对象，不是 AsyncSession
-                            # —— 此处必须用 `db`（此前 await session.execute 必抛
-                            # AttributeError，被下方逐消息 except 吞掉，附件回填恒失败）。
-                            # 同时按有效组织过滤：meta.file_ids 是客户端自填值，缺此
-                            # 条件可回读他人组织文档的文件名（跨租户泄露面）。
-                            # issue #511：同组织内的私有文档文件名同样属于元数据，
-                            # 客户端自填 file_ids 不得借此回读他人私有文档。
-                            from app.services.document_acl import get_blocked_document_ids
-
-                            blocked = await get_blocked_document_ids(
-                                db, effective_org_id, current_user.id
+            if isinstance(meta, dict):
+                if msg.message_type == MessageType.USER and "file_ids" in meta:
+                    files_info = []
+                    for fid in meta.get("file_ids") or []:
+                        doc = doc_map.get(str(fid))
+                        if doc:
+                            files_info.append(
+                                {
+                                    "id": str(doc.id),
+                                    "name": doc.filename,
+                                    "status": "done",
+                                }
                             )
-                            visible_ids = [fid for fid in file_ids_list if fid not in blocked]
-                            if visible_ids:
-                                docs_result = await db.execute(
-                                    select(Document).where(
-                                        Document.id.in_(visible_ids),
-                                        Document.organization_id == effective_org_id,
-                                    )
-                                )
-                                doc_map = {str(doc.id): doc for doc in docs_result.scalars().all()}
-                            else:
-                                doc_map = {}
-                            for fid in meta["file_ids"]:
-                                doc = doc_map.get(str(fid))
-                                if doc:
-                                    files_info.append(
-                                        {
-                                            "id": str(doc.id),
-                                            "name": doc.filename,
-                                            "status": "done",
-                                        }
-                                    )
-                        msg_dict["files"] = files_info
-                    elif msg.message_type == MessageType.ASSISTANT:
-                        if "sources" in meta:
-                            msg_dict["sources"] = meta["sources"]
-                        if "is_cached" in meta:
-                            msg_dict["isCached"] = meta["is_cached"]
-                except Exception:
-                    # 单条消息的脏元数据（非 JSON、file_ids 形状异常等）不得拖垮
-                    # 整段历史 —— 保留逐消息隔离。但必须带堆栈留痕：T3 的
-                    # `session.execute` 编程错误正是被此前仅 warning 的宽 except
-                    # 静默吞掉的；logger.exception 让同类回归在日志里可见。
-                    logger.exception(
-                        "解析历史消息元数据失败（message=%s, conversation=%s），"
-                        "该条消息的附件/来源降级为空",
-                        log_safe(msg.id),
-                        log_safe(conversation_id),
-                    )
+                    msg_dict["files"] = files_info
+                elif msg.message_type == MessageType.ASSISTANT:
+                    if "sources" in meta:
+                        msg_dict["sources"] = meta["sources"]
+                    if "is_cached" in meta:
+                        msg_dict["isCached"] = meta["is_cached"]
             formatted_messages.append(msg_dict)
 
         # 批次 66：历史引用按当前 chunk hash/版本标注 stale；旧记录显式
@@ -1065,6 +1091,11 @@ async def get_conversation(
                 "id": session.id,
                 "title": session.title,
                 "messages": formatted_messages,
+                # 批次七十七：keyset 分页元数据。has_more=true 时用
+                # next_before_seq 作为下一次请求的 before_seq 拉取更早消息。
+                "has_more": has_more,
+                "next_before_seq": next_before_seq,
+                "page_size": int(limit),
                 # 文档绑定真值存于 ChatSession.settings（chat_service.bind_docs_to_session
                 # 写 bound_document_ids、get_or_create_session 读回；B35）。此前会话响应
                 # 不含 settings —— 前端 isBoundMode 恒 false，「仅文档模式」标签与解绑

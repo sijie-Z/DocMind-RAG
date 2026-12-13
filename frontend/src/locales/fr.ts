@@ -514,6 +514,7 @@ export default {
     stopGenerating: 'Arrêter la génération',
     // E7 visibilité des états : chargement d'historique / raisonnement / arrêté
     loadingHistory: 'Chargement de l\'historique...',
+    loadOlder: 'Charger les messages plus anciens',
     thinkingLabel: 'Raisonnement',
     generationStopped: 'Arrêté',
     stoppedHint: 'Vous pouvez continuer à poser des questions ou régénérer la réponse',

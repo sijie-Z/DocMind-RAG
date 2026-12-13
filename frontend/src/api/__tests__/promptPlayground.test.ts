@@ -48,6 +48,11 @@ describe('promptPlayground api client', () => {
 
     await promptPlaygroundApi.compare('exp-1')
     expect(mocks.get).toHaveBeenCalledWith('/prompt-playground/experiments/exp-1/compare')
+
+    await promptPlaygroundApi.getExperimentProgress('exp-1')
+    expect(mocks.get).toHaveBeenCalledWith('/prompt-playground/experiments/exp-1/progress', {
+      headers: { 'X-Silent-Error': '1' }
+    })
   })
 
   it('create/run/reset/archive/score/autoScore/promote use the exact backend contract', async () => {

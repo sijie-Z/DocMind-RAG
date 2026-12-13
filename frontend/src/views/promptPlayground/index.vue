@@ -1058,7 +1058,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
@@ -1091,6 +1091,7 @@ import {
   type PromptPlaygroundExperimentStatus,
   type PromptPlaygroundExperimentSummary,
   type PromptPlaygroundList,
+  type PromptPlaygroundProgress,
   type PromptPlaygroundPromoteResult,
   type PromptPlaygroundRun,
   type PromptPlaygroundRunListParams,
@@ -1375,9 +1376,10 @@ function stopPolling(): void {
 
 function startPolling(): void {
   if (pollTimer !== null) return
+  // 批次七十七：轮询只打轻量 progress 端点，5s 一次；隐藏标签页不轮询。
   pollTimer = setInterval(() => {
     void refreshWhileRunning()
-  }, 3000)
+  }, 5000)
 }
 
 function syncPollingFromStatus(): void {
@@ -1391,20 +1393,38 @@ function syncPollingFromStatus(): void {
 async function refreshWhileRunning(): Promise<void> {
   const id = experimentId.value
   if (!id || pollInFlight) return
+  if (typeof document !== 'undefined' && document.hidden) return
   pollInFlight = true
   try {
-    const res = await promptPlaygroundApi.getExperiment(id)
+    const res = await promptPlaygroundApi.getExperimentProgress(id)
     // 路由已切走（列表/另一个实验）：丢弃迟到响应，且不得重启轮询。
     if (experimentId.value !== id) return
-    const data = apiUnwrap<PromptPlaygroundExperimentDetail>(res)
-    if (data) detail.value = data
+    const progress = apiUnwrap<PromptPlaygroundProgress>(res)
+    if (!progress) return
+    if (detail.value?.id === id) {
+      detail.value = {
+        ...detail.value,
+        status: progress.status as PromptPlaygroundExperimentStatus,
+        run_counts: progress.run_counts
+      }
+    }
     detailError.value = false
-    syncPollingFromStatus()
-    await Promise.all([loadCompare(true), loadRuns(true)])
+    if (progress.status !== 'running') {
+      // 终态：停止轻量轮询，一次性刷新完整 detail/compare/runs。
+      stopPolling()
+      await Promise.all([loadDetail(true), loadCompare(true), loadRuns(true)])
+    }
   } catch {
     // 轮询失败保留最后一次已知进度，不打断页面。
   } finally {
     pollInFlight = false
+  }
+}
+
+function onPlaygroundVisibilityChange(): void {
+  if (typeof document === 'undefined') return
+  if (!document.hidden && detail.value?.status === 'running') {
+    void refreshWhileRunning()
   }
 }
 
@@ -2022,7 +2042,17 @@ watch(
   { immediate: true }
 )
 
-onBeforeUnmount(stopPolling)
+onMounted(() => {
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onPlaygroundVisibilityChange)
+  }
+})
+onBeforeUnmount(() => {
+  stopPolling()
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onPlaygroundVisibilityChange)
+  }
+})
 
 defineExpose({
   experiments,

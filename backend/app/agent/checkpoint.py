@@ -29,7 +29,7 @@ import math
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -424,6 +424,51 @@ def parse_snapshot(raw: Any) -> dict[str, Any] | None:
     if plan is not None and not isinstance(plan, dict):
         return None
     return raw
+
+
+def approval_column_values(envelope: Any, task_created_at: datetime | None) -> dict[str, Any]:
+    """批次七十七：从快照推导收件箱 pending 键（无 pending → 全 NULL）。
+
+    这些列让审批收件箱的排序/过期/去重走普通索引，而不是每次请求对
+    10k 行快照做 JSON 提取。真源仍是 ``run.pending_approval``；本函数在
+    每次快照落库时同步，迁移 085 负责存量回填。
+    """
+    run_state = envelope.get("run") if isinstance(envelope, dict) else None
+    pending = run_state.get("pending_approval") if isinstance(run_state, dict) else None
+    args_hash = str(pending.get("args_hash") or "").strip() if isinstance(pending, dict) else ""
+    if not args_hash:
+        return {
+            "approval_sort_epoch": None,
+            "approval_expires_epoch": None,
+            "approval_args_hash": None,
+        }
+
+    requested = pending.get("requested_at")
+    sort_epoch: float | None = None
+    if isinstance(requested, (int, float)) and not isinstance(requested, bool):
+        sort_epoch = float(requested)
+    if sort_epoch is None and task_created_at is not None:
+        created = task_created_at
+        if created.tzinfo is not None:
+            created = created.astimezone(UTC).replace(tzinfo=None)
+        sort_epoch = created.replace(tzinfo=UTC).timestamp()
+    expires = pending.get("expires_at")
+    expires_epoch = (
+        float(expires)
+        if isinstance(expires, (int, float)) and not isinstance(expires, bool)
+        else None
+    )
+    return {
+        "approval_sort_epoch": int(sort_epoch) if sort_epoch is not None else 0,
+        "approval_expires_epoch": (int(expires_epoch) if expires_epoch is not None else None),
+        "approval_args_hash": args_hash[:64],
+    }
+
+
+def sync_approval_columns(task: AgentTask, envelope: Any) -> None:
+    """把 pending 键同步到 ORM 对象（调用方与 context_snapshot 同事务提交）。"""
+    for key, value in approval_column_values(envelope, task.created_at).items():
+        setattr(task, key, value)
 
 
 def is_final_snapshot(raw: Any) -> bool:
@@ -890,6 +935,7 @@ async def save_checkpoint(
             if task is None:
                 logger.warning("checkpoint save skipped: task %s 不存在", log_safe(task_id))
                 return False
+            sync_approval_columns(task, envelope)
             task.context_snapshot = envelope
             if plan is not None:
                 task.plan_id = plan.id
@@ -1435,6 +1481,7 @@ async def apply_approval_decision(
                 values: dict[str, Any] = {
                     "status": TaskStatus.RUNNING,
                     "context_snapshot": envelope,
+                    **approval_column_values(envelope, task.created_at),
                 }
                 if not queue_resume:
                     values["retry_count"] = AgentTask.retry_count + 1
@@ -1456,10 +1503,10 @@ async def apply_approval_decision(
                     .values(**values)
                     .execution_options(synchronize_session=False)
                 )
-                await db.commit()
                 if result.rowcount != 1:
                     # 输了竞争（取消先落 / 另一应答先落 / 外部状态变化）——
                     # 绝不覆盖赢家，按当前真实状态回 409。
+                    await db.rollback()
                     db.expire_all()
                     fresh = await _load_task_row(db, task_id)
                     if fresh is None:
@@ -1473,11 +1520,21 @@ async def apply_approval_decision(
                         f"任务当前状态为 {fresh.status.value}，没有待审批的请求",
                         detail={"task_id": task_id, "state": fresh.status.value},
                     )
+                # 批次七十七：CAS 赢家与快照在同一事务写入规范化读模型
+                # （唯一 (task_id,args_hash)）。CAS 输家已回滚，不会留下
+                # 「决定没赢但账本多一行」的脏投影。
+                from app.services.approval_inbox_service import (
+                    record_approval_decision,
+                )
+
+                await record_approval_decision(db, task=task, record=record)
+                await db.commit()
 
                 # 会话对象与 CAS 结果对齐（update 使用了 synchronize_session=False）。
                 # 仍走状态机：对象当前态是 CAS 前读到的 WAITING_APPROVAL，
                 # RUNNING 是合法边；仅内存同步，不再触发第二次 UPDATE。
                 task.transition(TaskStatus.RUNNING)
+                sync_approval_columns(task, envelope)
                 task.context_snapshot = envelope
                 if not queue_resume:
                     task.retry_count = int(task.retry_count or 0) + 1
@@ -1820,6 +1877,7 @@ async def apply_plan_approval_decision(
                 values: dict[str, Any] = {
                     "status": TaskStatus.RUNNING,
                     "context_snapshot": envelope,
+                    **approval_column_values(envelope, task.created_at),
                 }
                 if not queue_resume:
                     values["retry_count"] = AgentTask.retry_count + 1
@@ -1827,6 +1885,7 @@ async def apply_plan_approval_decision(
                 if result.rowcount != 1:
                     await _conflict()
                 task.transition(TaskStatus.RUNNING)
+                sync_approval_columns(task, envelope)
                 task.context_snapshot = envelope
                 if not queue_resume:
                     task.retry_count = int(task.retry_count or 0) + 1
@@ -1858,6 +1917,7 @@ async def apply_plan_approval_decision(
                     {
                         "status": TaskStatus.REJECTED,
                         "context_snapshot": envelope,
+                        **approval_column_values(envelope, task.created_at),
                         "last_error": error_text,
                         "last_error_type": "plan_rejected",
                         "completed_at": datetime.utcnow(),
@@ -1866,6 +1926,7 @@ async def apply_plan_approval_decision(
                 if result.rowcount != 1:
                     await _conflict()
                 task.transition(TaskStatus.REJECTED)
+                sync_approval_columns(task, envelope)
                 task.context_snapshot = envelope
                 task.last_error = error_text
                 task.last_error_type = "plan_rejected"
@@ -1896,13 +1957,18 @@ async def apply_plan_approval_decision(
                 "at": now_iso,
             }
             envelope["updated_by"] = "plan_reject_replan"
-            values = {"status": TaskStatus.RUNNING, "context_snapshot": envelope}
+            values = {
+                "status": TaskStatus.RUNNING,
+                "context_snapshot": envelope,
+                **approval_column_values(envelope, task.created_at),
+            }
             if not queue_resume:
                 values["retry_count"] = AgentTask.retry_count + 1
             result = await _cas(values)
             if result.rowcount != 1:
                 await _conflict()
             task.transition(TaskStatus.RUNNING)
+            sync_approval_columns(task, envelope)
             task.context_snapshot = envelope
             if not queue_resume:
                 task.retry_count = int(task.retry_count or 0) + 1

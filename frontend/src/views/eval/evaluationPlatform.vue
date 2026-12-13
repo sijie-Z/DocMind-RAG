@@ -682,7 +682,7 @@
                     />
                   </td>
                   <td class="max-w-md py-2 pr-3 font-mono text-xs text-slate-700 dark:text-slate-300">
-                    {{ samplePreview(row.payload) }}
+                    {{ samplePreview(row.payload_preview ?? row.payload) }}
                   </td>
                   <td class="py-2 pr-3 text-slate-600 dark:text-slate-300">
                     {{ t(`evaluationPlatform.sampling.sourceOptions.${row.source}`) }}
@@ -1163,7 +1163,7 @@
                     </td>
                     <td class="max-w-xs truncate py-1.5 pr-3 text-slate-800 dark:text-slate-200">{{ row.input }}</td>
                     <td class="max-w-[12rem] truncate py-1.5 pr-3 text-slate-500 dark:text-slate-400">
-                      {{ row.expected_output ?? t('evaluationPlatform.common.none') }}
+                      {{ row.expected_output_preview ?? row.expected_output ?? t('evaluationPlatform.common.none') }}
                     </td>
                     <td class="py-1.5 pr-3 text-slate-600 dark:text-slate-300">
                       {{ t(`evaluationPlatform.datasets.caseSource.${row.source}`) }}

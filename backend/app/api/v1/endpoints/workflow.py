@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import secrets
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -550,8 +551,23 @@ def _make_cancel_check(db: AsyncSession, execution_id: int, lock: asyncio.Lock):
     return _check
 
 
+@asynccontextmanager
+async def _db_scope(db_or_factory: Any):
+    """请求会话直接用；sessionmaker 每次开一个短会话。
+
+    批次七十七 P1：触发器执行把 ``AsyncSessionLocal``（sessionmaker）传给
+    子流程 runner——子流程真正运行前不 checkout 连接，校验/创建子执行/
+    终态落库各自使用短会话。手工执行/流式请求仍复用请求会话（既有语义）。
+    """
+    if isinstance(db_or_factory, AsyncSession):
+        yield db_or_factory
+        return
+    async with db_or_factory() as session:
+        yield session
+
+
 def _make_subworkflow_runner(
-    db: AsyncSession,
+    db: AsyncSession | Any,
     *,
     current_user: User,
     effective_org_id: int | None,
@@ -562,6 +578,9 @@ def _make_subworkflow_runner(
     子执行独立落 ``workflow_executions``（``parent_execution_id`` 关联父执行），
     与父执行共用 deadline / 取消信号；预算余量在创建子引擎时收紧，子流程
     真实用量返回给父引擎并入累计值（合并预算，不是各算各的）。
+
+    ``db`` 可以是 ``AsyncSession``（请求作用域），也可以是返回会话的
+    sessionmaker（触发器执行）：后者在子流程执行期间不持有池化连接。
     """
 
     async def runner(
@@ -579,68 +598,77 @@ def _make_subworkflow_runner(
         **_kwargs: Any,
     ) -> dict[str, Any]:
         async with lock:
-            stmt = select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active)
-            if not current_user.is_superuser:
-                if effective_org_id is None:
-                    raise PermissionError("调用者缺少组织上下文")
-                stmt = await _apply_workflow_scope(db, stmt, current_user, effective_org_id)
-            child = (await db.execute(stmt)).scalar_one_or_none()
-            if child is None:
-                raise PermissionError("子流程不存在或当前用户无权执行")
+            async with _db_scope(db) as session:
+                stmt = select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active)
+                if not current_user.is_superuser:
+                    if effective_org_id is None:
+                        raise PermissionError("调用者缺少组织上下文")
+                    stmt = await _apply_workflow_scope(
+                        session, stmt, current_user, effective_org_id
+                    )
+                child = (await session.execute(stmt)).scalar_one_or_none()
+                if child is None:
+                    raise PermissionError("子流程不存在或当前用户无权执行")
 
-            # 版本语义：latest = 已发布版本（无发布回退当前草稿）；整数/数字串 =
-            # 固定版本号（精确绑定，不回落 latest）。
-            requested_number: int | None = None
-            if isinstance(version, bool):
-                requested_number = None
-            elif isinstance(version, int):
-                requested_number = version
-            elif isinstance(version, str) and version.strip().isdigit():
-                requested_number = int(version.strip())
-            if requested_number is not None:
-                if requested_number <= 0:
-                    raise ValueError("子流程固定版本号必须为正整数")
-                execution_version = await get_version_by_number(db, child.id, requested_number)
-                if execution_version is None:
-                    raise ValueError(f"子流程固定版本 v{requested_number} 不存在")
-            else:
-                execution_version = await resolve_execution_version(db, child)
-            child_flow = (
-                execution_version.flow_data if execution_version is not None else child.flow_data
-            )
-            if not child_flow:
-                raise ValueError("子流程配置为空")
-            try:
-                child_config = WorkflowConfig(**child_flow)
-            except Exception as exc:  # noqa: BLE001 — 配置非法是确定性失败
-                raise ValueError(f"子流程配置非法: {exc}") from exc
-            try:
-                validate_workflow_graph(child_config)
-            except WorkflowGraphValidationError as exc:
-                raise ValueError(f"子流程图校验失败: {exc}") from exc
+                # 版本语义：latest = 已发布版本（无发布回退当前草稿）；整数/数字串 =
+                # 固定版本号（精确绑定，不回落 latest）。
+                requested_number: int | None = None
+                if isinstance(version, bool):
+                    requested_number = None
+                elif isinstance(version, int):
+                    requested_number = version
+                elif isinstance(version, str) and version.strip().isdigit():
+                    requested_number = int(version.strip())
+                if requested_number is not None:
+                    if requested_number <= 0:
+                        raise ValueError("子流程固定版本号必须为正整数")
+                    execution_version = await get_version_by_number(
+                        session, child.id, requested_number
+                    )
+                    if execution_version is None:
+                        raise ValueError(f"子流程固定版本 v{requested_number} 不存在")
+                else:
+                    execution_version = await resolve_execution_version(session, child)
+                child_flow = (
+                    execution_version.flow_data
+                    if execution_version is not None
+                    else child.flow_data
+                )
+                if not child_flow:
+                    raise ValueError("子流程配置为空")
+                try:
+                    child_config = WorkflowConfig(**child_flow)
+                except Exception as exc:  # noqa: BLE001 — 配置非法是确定性失败
+                    raise ValueError(f"子流程配置非法: {exc}") from exc
+                try:
+                    validate_workflow_graph(child_config)
+                except WorkflowGraphValidationError as exc:
+                    raise ValueError(f"子流程图校验失败: {exc}") from exc
 
-            child_execution = WorkflowExecution(
-                workflow_id=child.id,
-                workflow_version_id=(
-                    execution_version.id if execution_version is not None else None
-                ),
-                organization_id=effective_org_id,
-                executed_by=current_user.id,
-                status="running",
-                input_data=child_input,
-                parent_execution_id=parent_execution_id,
-                started_at=utcnow(),
-            )
-            db.add(child_execution)
-            await db.commit()
-            await db.refresh(child_execution)
+                child_execution = WorkflowExecution(
+                    workflow_id=child.id,
+                    workflow_version_id=(
+                        execution_version.id if execution_version is not None else None
+                    ),
+                    organization_id=effective_org_id,
+                    executed_by=current_user.id,
+                    status="running",
+                    input_data=child_input,
+                    parent_execution_id=parent_execution_id,
+                    started_at=utcnow(),
+                )
+                session.add(child_execution)
+                await session.commit()
+                await session.refresh(child_execution)
+                child_execution_id = int(child_execution.id)
+                child_workflow_id = int(child.id)
 
             child_engine = WorkflowEngine(
                 child_config,
                 organization_id=effective_org_id,
                 user_id=current_user.id,
-                workflow_id=child.id,
-                execution_id=child_execution.id,
+                workflow_id=child_workflow_id,
+                execution_id=child_execution_id,
                 subworkflow_depth=depth,
                 workflow_chain=list(chain),
                 deadline=deadline,
@@ -663,62 +691,83 @@ def _make_subworkflow_runner(
             if cancel_check is not None:
                 child_engine.set_cancel_check(cancel_check)
 
-        # 子执行期间释放锁：嵌套子流程需要再次进入 runner；DB 写入由
+        # 子执行期间释放锁与会话：嵌套子流程需要再次进入 runner；DB 写入由
         # parent 的 node-run/checkpoint 回调各自持锁串行化。
         try:
             result = await child_engine.execute(child_input)
         except Exception as exc:  # noqa: BLE001 — 子执行失败如实落库后传播
             async with lock:
-                child_execution.status = "failed"
-                child_execution.error_message = str(exc)
-                child_execution.completed_at = utcnow()
-                await db.commit()
+                async with _db_scope(db) as session:
+                    await session.execute(
+                        update(WorkflowExecution)
+                        .where(WorkflowExecution.id == child_execution_id)
+                        .values(
+                            status="failed",
+                            error_message=str(exc),
+                            completed_at=utcnow(),
+                        )
+                    )
+                    await session.commit()
             raise ValueError(f"子流程执行失败: {exc}") from exc
 
         async with lock:
-            await _record_workflow_token_usage(
-                engine=child_engine,
-                db=db,
-                organization_id=effective_org_id,
-                user_id=current_user.id,
-                request=None,
-            )
-            child_status = result.get("status")
-            if child_status == "paused":
-                child_execution.status = "failed"
-                child_execution.error_message = "子流程在审批节点暂停；嵌套审批暂不支持"
-                child_execution.completed_at = utcnow()
-                child_execution.output_data = result
-                await db.commit()
+            async with _db_scope(db) as session:
+                await _record_workflow_token_usage(
+                    engine=child_engine,
+                    db=session,
+                    organization_id=effective_org_id,
+                    user_id=current_user.id,
+                    request=None,
+                )
+                child_status = result.get("status")
+                if child_status == "paused":
+                    await session.execute(
+                        update(WorkflowExecution)
+                        .where(WorkflowExecution.id == child_execution_id)
+                        .values(
+                            status="failed",
+                            error_message="子流程在审批节点暂停；嵌套审批暂不支持",
+                            completed_at=utcnow(),
+                            output_data=result,
+                        )
+                    )
+                    await session.commit()
+                    return {
+                        "success": False,
+                        "execution_id": child_execution_id,
+                        "error": "子流程在审批节点暂停；嵌套审批暂不支持",
+                        "tokens_used": child_engine._tokens_used,
+                        "cost_used": child_engine._cost_used,
+                    }
+
+                child_ok = result.get("success") is not False and child_status != "cancelled"
+                values: dict[str, Any] = {
+                    "status": "completed" if child_ok else "failed",
+                    "completed_at": utcnow(),
+                    "output_data": result,
+                    "node_results": [
+                        node_result.model_dump(mode="json")
+                        for node_result in child_engine.get_node_results()
+                    ],
+                }
+                if not child_ok:
+                    values["error_message"] = result.get("error") or "子流程执行失败"
+                await session.execute(
+                    update(WorkflowExecution)
+                    .where(WorkflowExecution.id == child_execution_id)
+                    .values(**values)
+                )
+                await session.commit()
                 return {
-                    "success": False,
-                    "execution_id": child_execution.id,
-                    "error": child_execution.error_message,
+                    "success": child_ok,
+                    "execution_id": child_execution_id,
+                    "output": result.get("output"),
+                    "context": result.get("context"),
+                    "node_outputs": result.get("node_outputs"),
+                    "error": result.get("error"),
                     "tokens_used": child_engine._tokens_used,
                     "cost_used": child_engine._cost_used,
                 }
-
-            child_ok = result.get("success") is not False and child_status != "cancelled"
-            child_execution.status = "completed" if child_ok else "failed"
-            if not child_ok:
-                child_execution.error_message = result.get("error") or "子流程执行失败"
-            child_execution.completed_at = utcnow()
-            child_execution.output_data = result
-            child_execution.node_results = [
-                node_result.model_dump(mode="json")
-                for node_result in child_engine.get_node_results()
-            ]
-            await db.commit()
-            return {
-                "success": child_ok,
-                "execution_id": child_execution.id,
-                "output": result.get("output"),
-                "context": result.get("context"),
-                "node_outputs": result.get("node_outputs"),
-                "error": result.get("error"),
-                "tokens_used": child_engine._tokens_used,
-                "cost_used": child_engine._cost_used,
-            }
 
     return runner
 
@@ -2351,10 +2400,17 @@ async def cancel_execution(
 @router.get("/executions/{execution_id}", response_model=dict[str, Any])
 async def get_execution(
     execution_id: int,
+    node_results_offset: int = Query(0, ge=0),
+    node_results_limit: int = Query(50, ge=1, le=200),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取执行记录详情"""
+    """获取执行记录详情（批次七十七：node_results 有界分页）。
+
+    大执行（数百节点/子流程）不再一次性返回整份 node_results；调用方按
+    ``node_results_offset``/``node_results_limit`` 翻页，响应携带总数与
+    ``has_more``。``output_data`` 仍为执行终态输出（不是逐节点累积）。
+    """
     result = await db.execute(select(WorkflowExecution).where(WorkflowExecution.id == execution_id))
     execution = result.scalar_one_or_none()
 
@@ -2386,6 +2442,11 @@ async def get_execution(
     bound_version = await get_version_by_id(
         db, execution.workflow_id, execution.workflow_version_id
     )
+    all_node_results = execution.node_results if isinstance(execution.node_results, list) else []
+    node_results_total = len(all_node_results)
+    node_results_page = all_node_results[
+        node_results_offset : node_results_offset + node_results_limit
+    ]
 
     return {
         "success": True,
@@ -2397,7 +2458,13 @@ async def get_execution(
             "status": execution.status,
             "input_data": execution.input_data,
             "output_data": execution.output_data,
-            "node_results": execution.node_results,
+            "node_results": node_results_page,
+            "node_results_total": node_results_total,
+            "node_results_offset": node_results_offset,
+            "node_results_limit": node_results_limit,
+            "node_results_has_more": (
+                node_results_offset + len(node_results_page) < node_results_total
+            ),
             "error_message": execution.error_message,
             "started_at": execution.started_at.isoformat() if execution.started_at else None,
             "completed_at": execution.completed_at.isoformat() if execution.completed_at else None,

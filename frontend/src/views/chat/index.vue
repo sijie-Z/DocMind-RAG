@@ -97,6 +97,8 @@
         :messages="messages"
         :isLoading="isLoading"
         :isLoadingHistory="isLoadingHistory"
+        :hasMoreHistory="hasMoreHistory"
+        :isLoadingOlder="isLoadingOlder"
         :showBackToBottom="showBackToBottom"
         :userAvatar="userStore.userInfo?.avatar"
         :suggestions="suggestions"
@@ -107,6 +109,7 @@
         @copy="copyText"
         @regenerate="handleRegenerate"
         @openSource="handleOpenSource"
+        @loadOlder="loadOlderMessages"
       />
 
       <!-- Retrieval Debug Panel -->
@@ -345,6 +348,10 @@ const {
 // （中止 SSE + 冲刷 E3 节流帧 + 落「已停止」标记）；useChatConnection 的旧停止
 // 只发 WS stop，SSE 模式下无法中止传输。
 const isLoadingHistory = ref(false)
+// 批次七十七：历史 keyset 分页（默认最近 200 条）；向上加载更早消息。
+const hasMoreHistory = ref(false)
+const nextBeforeSeq = ref<number | null>(null)
+const isLoadingOlder = ref(false)
 
 const debugEnabled = ref(false)
 const debugData = ref<import('@/types/chat').RetrievalDebugData | null>(null)
@@ -556,6 +563,9 @@ const resetConversationView = (reconnect = false) => {
   advanceConversationGeneration()
   resetSendState()
   messages.value = []
+  hasMoreHistory.value = false
+  nextBeforeSeq.value = null
+  isLoadingOlder.value = false
   isLoadingHistory.value = false
   msgLoadError.value = false
   chatStore.setCurrentConversation(null)
@@ -572,6 +582,9 @@ const resetConversationForIdentity = () => {
   resetSendState()
   resetDownloadState()
   messages.value = []
+  hasMoreHistory.value = false
+  nextBeforeSeq.value = null
+  isLoadingOlder.value = false
   conversations.value = []
   attachedFiles.value = []
   isLoadingHistory.value = false
@@ -611,6 +624,56 @@ const handleSelectConversation = async (conv: Conversation) => {
   if (window.innerWidth < 1024) sidebarOpen.value = false
 }
 
+const mapApiMessage = (
+  m: Record<string, unknown>,
+  conversationId: string
+): ChatMessage => ({
+  id: m.id as string,
+  content: m.content as string,
+  messageType: (m.messageType ?? m.message_type) as 'user' | 'assistant',
+  conversationId,
+  // 真键 camelCase（chat.py:353-359）：createdAt/feedback/feedbackNote——
+  // 旧映射读 m.created_at（时间丢，B36）且丢失 feedback（重载后点赞高亮必丢，B34）
+  createdAt: m.createdAt as string,
+  feedback: (m.feedback ?? undefined) as number | undefined,
+  feedbackNote: (m.feedbackNote ?? undefined) as string | undefined,
+  sources: m.sources as ChatMessage['sources'],
+  files: m.files as ChatMessage['files']
+})
+
+/** 向上加载更早一页（keyset before_seq）；保持当前滚动位置不跳动。 */
+const loadOlderMessages = async () => {
+  const currentId = chatStore.currentConversation?.id
+  const id = currentId == null ? null : String(currentId)
+  const beforeSeq = nextBeforeSeq.value
+  if (!id || !hasMoreHistory.value || beforeSeq === null || isLoadingOlder.value) return
+  const container = chatContainer.value
+  const previousHeight = container?.scrollHeight ?? 0
+  isLoadingOlder.value = true
+  try {
+    const res = await getConversationMessages(id, { before_seq: beforeSeq, limit: 200 })
+    if (String(chatStore.currentConversation?.id) !== id) return
+    const rawData = res.data as unknown as Record<string, unknown>
+    const data = (rawData?.data as Record<string, unknown>) || rawData
+    const older = ((data.messages as Record<string, unknown>[]) || []).map((m) =>
+      mapApiMessage(m, id)
+    )
+    const existing = new Set(messages.value.map((m) => m.id))
+    messages.value = [...older.filter((m) => !existing.has(m.id)), ...messages.value]
+    hasMoreHistory.value = Boolean(data.has_more)
+    nextBeforeSeq.value =
+      typeof data.next_before_seq === 'number' ? data.next_before_seq : null
+    await nextTick()
+    if (container) container.scrollTop += container.scrollHeight - previousHeight
+  } catch {
+    if (String(chatStore.currentConversation?.id) === id) {
+      message.error(t('chat.historyFailed'))
+    }
+  } finally {
+    isLoadingOlder.value = false
+  }
+}
+
 const loadConversation = async (id: string, ownerGeneration?: string) => {
   const generation = ownerGeneration ?? advanceConversationGeneration()
   const ownsResponse = () => ownsConversationOwner(generation, id)
@@ -634,22 +697,17 @@ const loadConversation = async (id: string, ownerGeneration?: string) => {
       }
       const data = (rawData?.data as Record<string, unknown>) || rawData
       const msgs = (data.messages as Record<string, unknown>[]) || []
+      hasMoreHistory.value = Boolean(data.has_more)
+      nextBeforeSeq.value =
+        typeof data.next_before_seq === 'number' ? data.next_before_seq : null
       chatStore.setCurrentConversation({
         id: data.id as string, title: data.title as string, userId: userStore.userInfo?.id || 0,
         createdAt: data.created_at as string, updatedAt: (data.updated_at as string) || (data.created_at as string),
         settings: data.settings as Record<string, unknown> | undefined
       })
-      messages.value = msgs.map((m: Record<string, unknown>) => ({
-        id: m.id as string, content: m.content as string,
-        messageType: (m.messageType ?? m.message_type) as 'user' | 'assistant',
-        conversationId: data.id as string,
-        // 真键 camelCase（chat.py:353-359）：createdAt/feedback/feedbackNote——
-        // 旧映射读 m.created_at（时间丢，B36）且丢失 feedback（重载后点赞高亮必丢，B34）
-        createdAt: m.createdAt as string,
-        feedback: (m.feedback ?? undefined) as number | undefined,
-        feedbackNote: (m.feedbackNote ?? undefined) as string | undefined,
-        sources: m.sources as ChatMessage['sources'], files: m.files as ChatMessage['files']
-      }))
+      messages.value = msgs.map((m: Record<string, unknown>) =>
+        mapApiMessage(m, data.id as string)
+      )
     }
   } catch {
     if (!ownsResponse()) return
@@ -739,6 +797,8 @@ const clearChat = async () => {
     const res = await clearConversationMessages(String(currentConversationId.value))
     if (res.data?.success) {
       messages.value = []
+      hasMoreHistory.value = false
+      nextBeforeSeq.value = null
       message.success(t('chat.chatCleared'))
     } else {
       // E2：success:false（如无权限）此前静默无任何反馈——如实提示服务端 message
