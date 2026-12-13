@@ -256,6 +256,7 @@ DocMind/
 | Rubric Eval | `/eval` | Answer-level rubric specs (weighted yes/no with NEUTRAL/STRICT/LENIENT remapping), immutable versions and read-only diff, judge/fake runs with judge-vs-human-gold calibration (agreement + confusion matrix); scores **answers**, distinct from retrieval recall@k under `/knowledge/eval` |
 | Answer Quality Eval | `/eval/answer-quality` | Immutable run snapshots and trends from fixed-dimension judge scoring; distinct from rubric (user specs) and retrieval recall@k |
 | Evaluation Platform | `/evaluation` | Reusable datasets (org/personal scope, CSV/JSON import-export, add from golden/badcase/online samples, secret scanning), human annotation queue (paginated claim, no duplicate claims, complete/skip), online sampling (rate/conditions/daily cap/retention, PII/secret redaction), A/B experiments (two configs, metrics/cost/latency, failure isolation, budget 429, descriptive statistics only — no significance claims; batch 73) |
+| Multi-agent orchestration | `/organizations/{org}/agent-team-templates`, `/organizations/{org}/agent-runs/{task_id}/subagents` | Role definitions (name/instructions/allowed_tools/model/context_mode; tool allowlists only narrow), dependency DAG (acyclic, depth ≤4, fanout ≤8, parallel ready nodes, dependency waiting), durable child tasks (migration 084; completed rows reused on recovery without duplicate side effects, running rows re-run after a crash), isolated/summary/shared (read-only) context, per-child trace/tokens/cost/latency aggregated into the parent run, shared token budget 429, parent-cancel propagation, child failure continue/fail policy, team template CRUD (batch 74) |
 | Contract Review | `/reviews` | Review cases / items / evidence snapshots + deterministic extraction and V1/V2 alignment + per-item decisions and report export (parser-original quotes + version hashes); org template library (immutable versions + read-only diff); inbound counterparty redline fact ledger (DOCX revisions/comments parsed, explicit unparsed rows, append-only, optimistic-locking disposition) |
 | Session Workspace | `/workspaces` | Virtual-relative-path file list/write/upload/authenticated download/rename/delete plus session/org usage; path confinement, quotas and TTL; cross-tenant/user/session 404 (batch 58) |
 | Agent Artifacts | `/artifacts` | Artifact list / detail / content (content-addressed sha256, version chain, org+user isolation); create/read/revoke read-only share links bound to a specific version (owner-only, token stored as digest); HTML/SVG responses carry a CSP sandbox |
@@ -674,7 +675,7 @@ make eval-ci                                    # evaluation gate (same as CI)
 cd ../frontend && npm run test                  # frontend tests
 ```
 
-Test accounting (code-derived, 2026-12-12): backend **617 test files**, frontend **330 test files**, **947 test files** in total (checked against `docs/facts.json` in CI). Pass/skip/failure counts live in CI only; this page no longer keeps a frozen passed snapshot — see `docs/METRICS.md`.
+Test accounting (code-derived, 2026-12-12): backend **623 test files**, frontend **330 test files**, **953 test files** in total (checked against `docs/facts.json` in CI). Pass/skip/failure counts live in CI only; this page no longer keeps a frozen passed snapshot — see `docs/METRICS.md`.
 
 ---
 

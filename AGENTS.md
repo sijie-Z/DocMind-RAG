@@ -17,7 +17,7 @@ DocMind 是企业级文档问答 + 合同核验 + PER Agent 平台：
 
 - 分支：`develop` 为集成分支；`main` 只在发版时更新
 - 基线：`origin/develop` = `0c246544`（批次二十七合并）
-- 迁移 head：`067_agent_run_usage`（Alembic 单 head；新增迁移必须 `down_revision` 指向它）
+- 迁移 head：`084_multi_agent_orchestration`（Alembic 单 head；新增迁移必须 `down_revision` 指向它）
 - 最近合并（均有独立正确性 + 变异评审 + CI 全绿 + post-merge CI 读回）：
   - #786 Sitemap 网站连接器 → `5fec6018`
   - #787 连接器同步运行历史 → `dc5fe4ce`
@@ -97,7 +97,7 @@ backend/
   app/rag/                    # 检索、缓存、评测、索引
   app/scim/                   # SCIM 2.0 协议层（批次 25/26/37）
   app/mcp_server/             # MCP Server（dm_ API key）
-  alembic/versions/           # 迁移（当前 head 079_citation_integrity）
+  alembic/versions/           # 迁移（当前 head 084_multi_agent_orchestration）
   tests/{unit,api,integration,behavior}
 frontend/src/
   views/                      # 28 个页面模块（58 条路由记录/53 具名）
@@ -122,8 +122,10 @@ frontend/src/
 - 入站 MCP Server（批次十六/三十一/四十一/四十三）：`/api/v1/mcp/server` 六个只读工具（search/get/list×2/metadata/ask），另有只读资源 `docmind://documents/{id}`（`resources/list` 仅本组织 viewer 可见、≤100、`updated_at` 倒序、无正文/路径；`resources/read` 复用有界读取并追加 `[truncated]`，跨组织/无权/不存在统一 `Document not found`，非法 URI 固定 `Unsupported resource URI`（-32602）、列表/读取故障固定 -32603 安全文案，审计 `mcp_resource_read` 不含正文/密钥）；`ask_knowledge_base` 在 key 绑定组织 + viewer ACL 内单轮问答，复用 OpenAI 兼容链路的检索/掩码/配额/用量与审计：`query` 去空白后 1..2000 字符、`top_k` 默认 8（与 `MCP_SERVER_MAX_TOP_K`、组织 `retrieval_top_k` 取最小）、`max_answer_chars` 默认 4000（服务端上限截断 + `truncated`）；组织月度 token 配额在检索/LLM 前强制；无检索结果不调用 LLM（`no_context=true`）；引用按文档去重且最多 10 条（`cite_id`/`document_id`/`title`/`score`）；成功及失败但有 token 的调用记 `source=mcp`/`feature=mcp_ask`，审计 `mcp_ask_knowledge_base`（不含查询词/正文/密钥）。
 - LLM 自动故障切换（批次四十七）：`app/core/llm_failfast.create_chat_completion` 在主模型 401/403/429/5xx/连接不可达/建流前超时时，按 `LLM_FAILOVER_CHAIN`（JSON 数组，默认空）顺序切换备用 provider；默认 `LLM_FAILOVER_ENABLED=false` 且行为与修前一致。备用 provider 用各自的 `AsyncOpenAI`（懒构造缓存）与 `model`/`timeout_seconds`；每 provider 熔断 `LLM_FAILOVER_COOLDOWN_SECONDS`（默认 60，按 name+base_url 隔离，成功清除）；全链失败抛 `LLMFailoverExhaustedError`（只含类别，不链接原始异常）；实际 provider/model 经 `get_last_llm_attribution()` contextvar + 结构化 `llm_failover` 日志暴露。
 - Agent Run Trace 与成本控制台（批次五十）：迁移 067 给 `agent_tasks` 增加可空 `total_tokens` / `cost_usd` / `primary_model` / `usage_by_model` 与组织维度复合索引（历史行不回填）。run 终态/人工暂停的统一收尾从 `token_usage_records` 按 `task_id` **重算**聚合写回（resume 多段幂等，不是二次累加）。API：`GET /organizations/{org_id}/agent-runs`（分页默认 20、上限 50 收敛；时间/状态/主模型/错误类型/task_id/会话过滤）、`.../{task_id}/trace`（run 元数据 + 脱敏步骤时间线 + 按模型 token/成本 + `llm_call_log` 调用级元数据/span 层级，缺失时优雅降级 + 错误摘要）、`.../export` 与 `.../{task_id}/trace/export`（CSV ≤10k 行、表头固定、公式注入中和、审计 `agent_trace_export`）。权限：组织管理员 + `VIEW_ORGANIZATION`，跨组织统一 404；响应不含 query/回答/prompt/密钥。前端 `/agent/runs`（管理菜单）提供筛选/分页表格/CSV 导出/详情抽屉（成本分解 + ReplayTimeline + 调用明细），四语、无紫色。
+- 多 Agent 编排深度（批次七十四）：迁移 084 新增 `agent_subagent_runs`（`(parent_run_id, child_task_id)` 唯一；completed 恢复复用、不重复副作用）与`agent_team_templates`（组织级角色模板）。角色支持 name/instructions/allowed_tools/model/context_mode；工具白名单只取子代理安全 universe 与父组织白名单的交集（永不提权），delegation 工具递归防护不变。DAG 校验无环、深度 ≤4、扇出 ≤8、就绪节点并行；上下文 isolated（默认）/summary/shared（只读）；子任务独立 trace/tokens/cost/latency 归到父 run，共享预算入口 429 `SUBAGENT_BUDGET_EXCEEDED`；父取消传播、子失败 continue/fail 策略（fail 写父`last_error_type=subagent_failed`）。API：`/organizations/{org}/agent-team-templates` CRUD、`/organizations/{org}/agent-runs/{task_id}/subagents` 启动/列表/恢复；trace 返回子代理树（不含 task 原文/结果摘要）。前端 `/agent/runs` 增加子代理树与团队模板管理，四语，无紫色。旧 `delegate_subtask(tasks=[str])` 行为逐字保持。
 
 ## 8. 已知边界 / 残余风险
+- 多 Agent 编排（批次七十四）：子任务完成边界以 `agent_subagent_runs.status=completed` 为准；崩溃时处于 running 的子任务在恢复时重跑（at-least-once，可能重复一次副作用），completed 行永不重跑。DAG 深度/扇出上限是静态校验，不做运行中动态扩缩；shared 上下文只是只读提示 + 子代理无法写回父状态的结构边界，不是内容级沙箱；子任务 token 记账归到父 run（`token_usage_records.task_id=parent_run_id`，`request_id/feature` 带 child_run_id），父 run 收尾聚合因此包含子任务；取消传播依赖 cancel_check 轮询（≤0.25s 粒度），非强杀正在执行的子进程；恢复接口会重跑 failed/cancelled/skipped 的非完成行（显式重试语义）。
 
 - LLM 自动故障切换（批次四十七）：只对 401/403/429/5xx/连接不可达/建流前超时切换，400/422 等调用方错误不切换；流式仅在**建流前**失败时切换，已开始输出后的中断不迁移（不做跨 provider 对话中途迁移）；熔断是进程内状态（按 provider name+base_url），多 worker 各持一份；实际 provider/model 目前只经 contextvar + 结构化日志归因，既有 usage/审计结构没有 provider 字段（跨任务不传播）；备用链密钥只来自环境变量，`LLM_FAILOVER_CHAIN` 已纳入 `mask_secrets` 整体打码，日志/异常只出现 provider 名与类别。
 - Agent Runtime（批次四十八）：queue 模式 HITL 审批/计划审批暂停后由现有 inline 端点恢复，队列不重新领取；硬崩溃下工具副作用 at-least-once；租约围栏为写前检查而非分布式事务；最终提交结果未知（paused_for_final_commit）保持 RUNNING，绝不伪造成 FAILED；config/事件流 TTL 保留（默认 24h）且写入有大小上限；入队先写 config/owner 再落 DB 行，所有权 TTL 过期由有界清扫如实置 FAILED（`runtime_ownership_expired`），清扫跳过活跃租约与 fork 克隆，worker 心跳续 owner/config TTL；RUNNING+ready 快照收敛 COMPLETED；非法 `AGENT_RUNTIME_MODE` / `AGENT_RUNTIME_OVER_LIMIT_POLICY` 回退 inline/wait；前端尚未自动 `Last-Event-ID` 重连（续读面向 SDK/手动）。

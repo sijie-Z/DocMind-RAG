@@ -267,6 +267,7 @@ DocMind/
 | Rubric 评测 | `/eval` | 回答级 rubric 评分表（加权 yes/no + NEUTRAL/STRICT/LENIENT 重映射）、不可变版本与只读 diff、judge/fake 运行与 judge 人工金标校准（一致率 + 混淆矩阵）；评的是**答案**，与 `/knowledge/eval` 的检索 recall@k 不同口径 |
 | 答案质量评测 | `/eval/answer-quality` | 固定维度连续分评委运行的不可变历史快照与趋势；与 rubric（用户评分表）和检索 recall@k 是三套判定对象 |
 | 通用评测平台 | `/evaluation` | 可复用数据集（组织/个人作用域、CSV/JSON 导入导出、从 golden/badcase/在线样本加入、秘密扫描）、人工标注队列（分页认领、并发不重复、完成/跳过）、在线采样（比例/条件/每日上限/保留期、PII/密钥脱敏）、A/B 实验（双配置、指标/成本/延迟、失败隔离、预算 429、描述统计不做显著性承诺，批次七十三） |
+| 多 Agent 编排 | `/organizations/{org}/agent-team-templates`、`/organizations/{org}/agent-runs/{task_id}/subagents` | 角色定义（name/instructions/allowed_tools/model/context_mode，工具白名单只减不增）、依赖 DAG（无环、深度 ≤4、扇出 ≤8、就绪节点并行、依赖等待）、持久子任务（迁移 084；completed 恢复复用、不重复副作用；running 崩溃重跑）、isolated/summary/shared（只读）上下文、子代理独立 trace/tokens/cost/latency 与父 run 聚合、共享 token 预算 429、父取消传播/子失败 continue·fail 策略、团队模板 CRUD（批次七十四） |
 | 合同核验 | `/reviews` | 核验案件/核验项/证据快照 + 确定性抽取与 V1/V2 对齐 + 逐项决策与核验单导出（原文证据 + 版本哈希）；组织级模板库（不可变版本 + 只读 diff）；对方红线事实台账（DOCX 修订/批注解析、显式 unparsed、append-only、乐观锁 disposition） |
 | 会话工作区 | `/workspaces` | 会话内虚拟相对路径文件列表/写入/上传/认证下载/重命名/删除 + 会话/组织用量；路径 confine、配额、TTL；跨租户/用户/会话 404（批次五十八） |
 | Agent 工件 | `/artifacts` | 工件列举/详情/内容流（内容寻址 sha256、版本链、组织+用户隔离）；创建/查询/撤销只读分享链接（绑定具体版本、owner-only，token 只存摘要）；HTML/SVG 内容响应带 CSP sandbox，仅允许在无同源沙箱中渲染 |
@@ -605,7 +606,7 @@ make eval-ci                                    # 评测门禁（CI 同口径）
 cd ../frontend && npm run test                  # 前端测试
 ```
 
-测试口径（代码派生，2026-12-12）：后端 **617 个测试文件**、前端 **330 个测试文件**，合计 **947 个测试文件**（由 `docs/facts.json` 在 CI 自动校验）。通过/跳过/失败数以 CI 为唯一真源，本页不再记录易失的 passed 快照；口径见 `docs/METRICS.md`。
+测试口径（代码派生，2026-12-12）：后端 **623 个测试文件**、前端 **330 个测试文件**，合计 **953 个测试文件**（由 `docs/facts.json` 在 CI 自动校验）。通过/跳过/失败数以 CI 为唯一真源，本页不再记录易失的 passed 快照；口径见 `docs/METRICS.md`。
 
 ---
 
