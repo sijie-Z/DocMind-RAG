@@ -236,8 +236,8 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 45 个模块）
 │   │   │   └── endpoints/           # 端点实现（45 个文件）
-│   │   ├── services/                # 业务服务层（82 个服务）
-│   │   ├── models/                  # ORM 模型（46 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   ├── services/                # 业务服务层（83 个服务）
+│   │   ├── models/                  # ORM 模型（47 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）
 │   ├── alembic/                     # 数据库迁移
@@ -267,14 +267,13 @@ DocMind/
 | Rubric 评测 | `/eval` | 回答级 rubric 评分表（加权 yes/no + NEUTRAL/STRICT/LENIENT 重映射）、不可变版本与只读 diff、judge/fake 运行与 judge 人工金标校准（一致率 + 混淆矩阵）；评的是**答案**，与 `/knowledge/eval` 的检索 recall@k 不同口径 |
 | 答案质量评测 | `/eval/answer-quality` | 固定维度连续分评委运行的不可变历史快照与趋势；与 rubric（用户评分表）和检索 recall@k 是三套判定对象 |
 | 通用评测平台 | `/evaluation` | 可复用数据集（组织/个人作用域、CSV/JSON 导入导出、从 golden/badcase/在线样本加入、秘密扫描）、人工标注队列（分页认领、并发不重复、完成/跳过）、在线采样（比例/条件/每日上限/保留期、PII/密钥脱敏）、A/B 实验（双配置、指标/成本/延迟、失败隔离、预算 429、描述统计不做显著性承诺，批次七十三） |
-| 多 Agent 编排 | `/organizations/{org}/agent-team-templates`、`/organizations/{org}/agent-runs/{task_id}/subagents` | 角色定义（name/instructions/allowed_tools/model/context_mode，工具白名单只减不增）、依赖 DAG（无环、深度 ≤4、扇出 ≤8、就绪节点并行、依赖等待）、持久子任务（迁移 084；completed 恢复复用、不重复副作用；running 崩溃重跑）、isolated/summary/shared（只读）上下文、子代理独立 trace/tokens/cost/latency 与父 run 聚合、共享 token 预算 429、父取消传播/子失败 continue·fail 策略、团队模板 CRUD（批次七十四） |
 | 合同核验 | `/reviews` | 核验案件/核验项/证据快照 + 确定性抽取与 V1/V2 对齐 + 逐项决策与核验单导出（原文证据 + 版本哈希）；组织级模板库（不可变版本 + 只读 diff）；对方红线事实台账（DOCX 修订/批注解析、显式 unparsed、append-only、乐观锁 disposition） |
 | 会话工作区 | `/workspaces` | 会话内虚拟相对路径文件列表/写入/上传/认证下载/重命名/删除 + 会话/组织用量；路径 confine、配额、TTL；跨租户/用户/会话 404（批次五十八） |
 | Agent 工件 | `/artifacts` | 工件列举/详情/内容流（内容寻址 sha256、版本链、组织+用户隔离）；创建/查询/撤销只读分享链接（绑定具体版本、owner-only，token 只存摘要）；HTML/SVG 内容响应带 CSP sandbox，仅允许在无同源沙箱中渲染 |
 | 公开工件 | `/public` | 工件只读分享的公开面（凭 token 免登录）：元数据与正文；字段白名单不含内部标识；撤销/过期/开关关闭一律 404，带限流与安全响应头 |
 | 公开知识库（管理） | `/kb-publications` | 组织管理员发布/轮换/撤销知识库只读链接与显式文档白名单（token 只存摘要、一次性展示；组织删除保护）；使用情况按 UTC 日聚合、仅保留 90 天、无个人数据（批次四十六） |
 | 公开知识库（公开检索） | `/public` | 知识库公开面 `/kb/{token}`（与公开工件共用前缀）：匿名凭 token 的只读检索，只查显式白名单文档，返回 title/snippet/score + 统一引用 DTO（document_id/version/chunk/page/条款/字符范围/quote/hash/stale）；不含文件路径、组织、上传者或知识库 id；撤销/过期/开关关闭一律 404，带限流；成功元数据读取计一次访问（iframe/嵌入同口径） |
-| 组织管理 | `/organizations` | 组织 CRUD、成员管理、角色分配；组织级审批收件箱（列表/计数/详情/决定，审批监督者/管理员，跨组织 404，批次五十六）；公开知识库访问/聊天聚合分析 `GET /{org_id}/publications/{publication_id}/analytics`（组织管理员 + `VIEW_ORGANIZATION`，跨组织 404，days clamp 1–90）；组织级 Agent Run Trace/成本 `GET /{org_id}/agent-runs[/{task_id}/trace][/export]`（分页 ≤50，CSV ≤10k 行，跨组织 404，不含 query/回答/prompt） |
+| 组织管理 | `/organizations` | 组织 CRUD、成员管理、角色分配；组织级审批收件箱（列表/计数/详情/决定，审批监督者/管理员，跨组织 404，批次五十六）；公开知识库访问/聊天聚合分析 `GET /{org_id}/publications/{publication_id}/analytics`（组织管理员 + `VIEW_ORGANIZATION`，跨组织 404，days clamp 1–90）；组织级 Agent Run Trace/成本 `GET /{org_id}/agent-runs[/{task_id}/trace][/export]`（分页 ≤50，CSV ≤10k 行，跨组织 404，不含 query/回答/prompt）；多 Agent 编排（批次七十四）：团队模板 CRUD、子代理 DAG 启动/列表/恢复，角色工具白名单只减不增、持久子任务（迁移 084）、隔离/摘要/只读共享上下文、子任务 trace/tokens/cost 汇总到父 run、共享预算 429、取消/失败传播 |
 | 组织设置 | `/organizations` | 组织级设置读写与审计（与组织管理共用前缀） |
 | 组织技能 | `/org-skills` | 评审门控的组织技能库：手工创作/克隆版本/提议 / 审核 / 启用 / 回滚 / 归档；技能包导入导出（只落 pending）、有效目录优先级、脚本试运行（Docker 沙箱，默认关闭） |
 | 个人技能草稿 | `/skill-drafts` | 作者私有草稿：创建/编辑/提交组织评审；跨用户/跨组织 404；API Key 403（批次六十） |
