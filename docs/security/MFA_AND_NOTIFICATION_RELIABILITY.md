@@ -1,0 +1,91 @@
+# MFA 强制与通知可靠性（批次七十八）
+
+本文件是组织级 MFA 强制、管理员 MFA 重置、邮件 outbox 自动排空与通知偏好
+的**语义契约**（代码真源见文中路径）。面向部署者与安全评审。
+
+## 1. 组织级 MFA 强制（`organization_settings.require_mfa`）
+
+- 组织管理员通过 `PUT /api/v1/organizations/{id}/settings` 写入
+  `require_mfa`；所有变更经 `update_organization_settings` 审计。
+- 开启后，**未启用 MFA** 的成员仍可用密码登录，但只得到**受限会话**：
+  access/refresh token 带 `mfa_enrollment_required`，`user_info` 同步标记。
+  受限会话只能访问：
+  - `GET /api/v1/auth/mfa/status`
+  - `POST /api/v1/auth/mfa/enroll`
+  - `POST /api/v1/auth/mfa/verify`
+  - `GET /api/v1/auth/me`、`GET /api/v1/users/me`
+  - `POST /api/v1/auth/logout`
+
+  其它业务 API 返回 403 `MFA_ENROLLMENT_REQUIRED`。前端登录/SSO 成功后跳转
+  `/mfa-setup` 强制绑定页。
+- 完成绑定后，限制由请求门禁按 **DB 实时状态**解除（同一受限 token 立即
+  可用），无需重新登录；未完成前刷新 token 仍保持受限。
+- **关闭开关只解除强制，不删除任何用户 MFA**；已启用 MFA 的成员继续走
+  TOTP/恢复码 challenge。
+- 全局 `MFA_ENABLED=false` 是平台 kill switch：关闭时组织强制也不生效
+  （运维必须明确知晓此优先级）。
+
+### SSO 语义
+
+企业 SSO（OIDC BFF）与密码登录共用同一 `_enforce_mfa_challenge`：
+
+- 已启用 MFA 的 SSO 用户必须在 `POST /auth/sso/exchange` 携带
+  `totp_code`/`recovery_code`，否则 401 `MFA_REQUIRED` 且一次性 code
+  不被消费；
+- 组织 `require_mfa` 且用户未绑定 MFA 时，SSO 兑换同样只签发受限会话。
+
+### API Key 语义（明确策略）
+
+`dm_` API Key 是**机器凭据**，不参与交互式 TOTP challenge（既有语义，本期
+不改变）。因此：
+
+- 组织开启 `require_mfa` **不会**吊销或阻止已存在的 API Key；
+- 若组织要求「人机访问都必须多因子」，管理员应同时停用/轮换该组织的
+  API Key（`/api/v1/api-keys` 管理面），或限制其在 MFA 完成前不可创建
+  （后续批次可在创建端点加策略）；
+- API Key 请求不会得到受限会话，也不受 `mfa_enrollment_required` 限制。
+
+## 2. 管理员 MFA 重置（丢失设备）
+
+`POST /api/v1/users/{user_id}/mfa/reset`（JWT 会话；需要
+`credentials:manage` scope）：
+
+- **组织管理员**只能重置本组织成员（主组织 + 可见组织并集都必须落在管理
+  组织内）；跨组织/无组织目标 403。
+- **平台超管**目标只能由平台超管重置；组织管理员重置平台超管 403。
+- 可选 step-up：`MFA_ADMIN_RESET_STEP_UP_REQUIRED=true` 时必须提供管理员
+  当前密码或管理员自己的 TOTP；提供错误凭据一律 400。默认关闭以兼容
+  SSO-only 管理员。
+- 重置删除 `user_mfa` 行（secret/恢复码清除），撤销目标用户全部登录会话，
+  并写审计 `mfa_admin_reset`（不含任何 secret/恢复码）。
+- 目标下次登录重新 enroll；组织 `require_mfa` 时进入受限会话引导绑定。
+- 用户自助恢复码流程保持；无恢复码时使用本管理员重置流程。
+
+## 3. 邮件 outbox 自动排空
+
+- lifespan 在 **web/worker** 入口启动后台循环（`EMAIL_OUTBOX_DRAIN_ENABLED`
+  默认 true；`EMAIL_OUTBOX_DRAIN_INTERVAL_SECONDS` 默认 15s）。
+- 领取：到期 pending 行 `SELECT ... FOR UPDATE SKIP LOCKED`（MySQL）+ 条件
+  UPDATE + `claimed_until` 租约；SQLite 下条件 UPDATE 的 rowcount 同样保证
+  只有一个副本领到同一行。投递失败按 `EMAIL_OUTBOX_RETRY_BASE_SECONDS`
+  指数退避，达到 `EMAIL_OUTBOX_MAX_ATTEMPTS` 后 `failed`。
+- **没有 SMTP 配置时保持 pending**：不累加 `attempts`、不标 failed、不打
+  warning；按 `EMAIL_OUTBOX_NO_CONFIG_RETRY_SECONDS`（默认 300s）重查，
+  配置补好后自动投递。`email_outbox_no_config_total` 计数用于观测。
+- 进程崩溃后租约到期可重领（at-least-once；SMTP 不提供跨副本 exactly-once）。
+- 指标：`email_outbox_claimed_total`、`email_outbox_sent_total`、
+  `email_outbox_failed_total`、`email_outbox_no_config_total`、
+  `email_outbox_drain_errors_total`。
+- SMTP 主机 SSRF 校验（allowlist / 私网拒绝）沿用批次六十八实现。
+
+## 4. 通知偏好（最小）
+
+- 组织级：`organization_settings.email_notify_approval` /
+  `email_notify_budget`（NULL/True=允许；组织设置更新审计）。
+- 用户级：`user_settings.email_notify_approval` / `email_notify_budget`
+  （NULL/True=接收；`PUT /user/settings` 变更写审计
+  `update_notification_preferences`）。
+- 生效值 = 组织允许 **AND** 用户允许；默认全部开启。
+- 关闭只停止对应邮件；**站内通知保留**。预算告警还受既有
+  `budget_alert_enabled` 总开关约束。
+- 四语（zh/en/ja/fr）界面文案见前端 locales。
