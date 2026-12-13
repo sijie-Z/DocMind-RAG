@@ -394,12 +394,42 @@ def _repo_evidence_pdf() -> Path:
     return path
 
 
+def _join_new_children(before: set[int]) -> set[int]:
+    """Join/terminate any child spawned by a test so pytest cannot hang on it."""
+    import multiprocessing
+
+    remaining: set[int] = set()
+    for process in multiprocessing.active_children():
+        if process.pid in before:
+            continue
+        process.join(5)
+        if process.is_alive():
+            process.terminate()
+            process.join(2)
+        if process.is_alive():
+            process.kill()
+            process.join(2)
+        if process.is_alive():
+            remaining.add(process.pid)
+    return remaining
+
+
 @pytest.mark.asyncio
 async def test_parse_pdf_isolated_success():
     """真实 PDF 在子进程中解析成功（spawn 隔离路径可用）。"""
-    result = await document_parser.parse_pdf_isolated(
-        str(_repo_evidence_pdf()), "auto", timeout_seconds=90
-    )
+    import multiprocessing
+
+    before = {proc.pid for proc in multiprocessing.active_children()}
+    try:
+        try:
+            result = await document_parser.parse_pdf_isolated(
+                str(_repo_evidence_pdf()), "auto", timeout_seconds=90
+            )
+        except document_parser.DocumentParseFailedError as exc:
+            pytest.fail(f"isolated PDF parse failed: reason={exc.reason}; error={exc}")
+    finally:
+        leftover = _join_new_children(before)
+    assert not leftover, f"子进程未退出: {leftover}"
     assert result["content"]
     assert result["content_length"] > 0
 
@@ -412,11 +442,14 @@ async def test_parse_pdf_isolated_timeout_kills_child():
     before = {proc.pid for proc in multiprocessing.active_children()}
     pdf = str(_repo_evidence_pdf())
     started = time.perf_counter()
-    with pytest.raises(TimeoutError):
-        await document_parser.parse_pdf_isolated(pdf, "auto", timeout_seconds=0.05)
+    try:
+        with pytest.raises(TimeoutError):
+            await document_parser.parse_pdf_isolated(pdf, "auto", timeout_seconds=0.05)
+    finally:
+        leftover = _join_new_children(before)
     elapsed = time.perf_counter() - started
     assert elapsed < 5.0
-    await asyncio.sleep(0.2)
+    assert not leftover, f"子进程未退出: {leftover}"
     after = {proc.pid for proc in multiprocessing.active_children()}
     assert after <= before, after - before
 
@@ -453,12 +486,15 @@ async def test_parse_upload_timeout_releases_semaphore_without_orphans(monkeypat
     before_value = semaphore._value
     before_children = {proc.pid for proc in multiprocessing.active_children()}
 
-    with pytest.raises(PayloadTooLargeError) as exc:
-        await chat_api.chat_parse_upload(file=upload, current_user=user, db=SimpleNamespace())
+    try:
+        with pytest.raises(PayloadTooLargeError) as exc:
+            await chat_api.chat_parse_upload(file=upload, current_user=user, db=SimpleNamespace())
+    finally:
+        leftover = _join_new_children(before_children)
     assert exc.value.status_code == 413
     assert exc.value.error_code == "DOCUMENT_PARSE_TIMEOUT"
     assert semaphore._value == before_value
-    await asyncio.sleep(0.2)
+    assert not leftover, f"子进程未退出: {leftover}"
     after_children = {proc.pid for proc in multiprocessing.active_children()}
     assert after_children <= before_children
 
@@ -775,3 +811,8 @@ def _summary_response_client():
 def test_pdf_isolation_timeout_aligned_with_endpoint():
     """隔离超时不得短于 /chat/parse-upload 的 300s 端点上限。"""
     assert settings.DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS >= 300
+
+
+def test_pdf_subprocess_memory_default_supports_lib_imports():
+    """Linux RLIMIT_AS 统计共享库映射；默认预算必须足够导入解析依赖。"""
+    assert settings.DOCUMENT_PDF_SUBPROCESS_MEMORY_MB >= 2_048
