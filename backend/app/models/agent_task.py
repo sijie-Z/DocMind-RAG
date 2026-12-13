@@ -16,6 +16,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     Enum,
     Float,
@@ -24,6 +25,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import Mapped, mapped_column
@@ -129,6 +131,74 @@ _TRANSITIONS: dict[TaskStatus, set[TaskStatus]] = {
 def can_transition(from_: TaskStatus, to: TaskStatus) -> bool:
     """Validate state transition."""
     return to in _TRANSITIONS.get(from_, set())
+
+
+class AgentTaskApprovalDecision(Base):
+    """审批决定账本的规范化投影（批次七十七）。
+
+    真源仍是任务快照里的 ``run.approval_decisions``（append-only，恢复/回放
+    依赖）。本表是**可重建的读模型**：审批收件箱的列表/计数/排序直接查索引，
+    不再对每个请求做两次 ``JSON_TABLE``/``json_each`` 展开。
+
+    - ``(task_id, args_hash)`` 唯一：同一动作重复记账只保留最新决定；
+    - ``sort_epoch`` 是审批请求时间（缺失时退决定时间/任务创建时间）的 epoch
+      秒，与收件箱游标键 `(sort_epoch, task_id, args_hash)` 完全一致；
+    - ``organization_id``/``user_id``/``session_id`` 冗余自任务，用于单表
+      组织/本人作用域过滤；运行状态仍 join ``agent_tasks`` 取当前值。
+    """
+
+    __tablename__ = "agent_task_approval_decisions"
+    __table_args__ = (
+        UniqueConstraint("task_id", "args_hash", name="uq_agent_task_approval_decisions_task_hash"),
+        Index(
+            "ix_agent_task_approval_decisions_org_sort",
+            "organization_id",
+            "sort_epoch",
+            "task_id",
+            "args_hash",
+        ),
+        Index(
+            "ix_agent_task_approval_decisions_org_user_sort",
+            "organization_id",
+            "user_id",
+            "sort_epoch",
+            "task_id",
+            "args_hash",
+        ),
+        Index(
+            "ix_agent_task_approval_decisions_org_decision_sort",
+            "organization_id",
+            "decision",
+            "sort_epoch",
+            "task_id",
+            "args_hash",
+        ),
+        Index("ix_agent_task_approval_decisions_task", "task_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    organization_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("organizations.id"), nullable=False
+    )
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    session_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    task_id: Mapped[str] = mapped_column(String(36), ForeignKey("agent_tasks.id"), nullable=False)
+    args_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    tool_name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    requested_at_epoch: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sort_epoch: Mapped[float] = mapped_column(Float, nullable=False)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    decided_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    risk_level: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    args_summary: Mapped[Any | None] = mapped_column(JSON, nullable=True)
+    args_redacted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    expires_at_epoch: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
 
 
 class AgentTask(Base):

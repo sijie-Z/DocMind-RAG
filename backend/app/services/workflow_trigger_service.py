@@ -595,23 +595,22 @@ async def execute_trigger(
         engine.set_heartbeat_callback(heartbeat_cb)
 
     # 子流程 runner 与手动执行同一套权限/版本/预算/取消语义（批次七十二复审）。
-    # runner 清空时需要自己的长生命周期会话；父级 node-run/checkpoint 回调
-    # 仍用独立短会话，避免共享 AsyncSession 并发。
+    # 批次七十七 P1：只在加载执行主体时开一个短会话，随后立即释放；runner 使用
+    # ``factory`` 按需开短会话——工作流运行期间不再长期占用池化连接。
     from app.api.v1.endpoints.workflow import _make_subworkflow_runner
 
-    subworkflow_db = factory()
     try:
-        subworkflow_user = await subworkflow_db.get(User, user_id)
+        async with factory() as user_db:
+            subworkflow_user = await user_db.get(User, user_id)
         engine.set_subworkflow_runner(
             _make_subworkflow_runner(
-                subworkflow_db,
+                factory,
                 current_user=subworkflow_user,
                 effective_org_id=org_id,
                 lock=asyncio.Lock(),
             )
         )
     except Exception:  # noqa: BLE001 — 接线失败按执行失败收口，避免运行无 runner 的引擎
-        await subworkflow_db.close()
         error_text = "子流程执行器接线失败"
         await _finalize_execution(
             factory, execution_id, status="failed", error=error_text, resume_token=None
@@ -648,10 +647,7 @@ async def execute_trigger(
         )
         return TriggerExecutionOutcome("failed", execution_id, error=error_text)
     finally:
-        try:
-            await _record_usage(engine, factory, org_id=org_id, user_id=user_id)
-        finally:
-            await subworkflow_db.close()
+        await _record_usage(engine, factory, org_id=org_id, user_id=user_id)
 
     try:
         node_results_payload = [r.model_dump(mode="json") for r in engine.get_node_results()]

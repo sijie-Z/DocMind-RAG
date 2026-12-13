@@ -133,6 +133,29 @@ class WorkflowTrigger(Base):
         )
 
 
+class WorkflowSchedulerLease(Base):
+    """调度器 leader 租约（批次七十七）。
+
+    单行表（``name`` 主键）：多副本部署下，同一时刻只有一个副本持有租约并
+    执行扫描/领取；租约到期（进程崩溃/重启）后其它副本以条件 UPDATE 接管。
+    该租约只用于减少重复扫描/对账，**不是**执行去重防线——``(trigger_id,
+    scheduled_for)`` 唯一约束仍是「同一时刻只执行一次」的最终保证。
+    """
+
+    __tablename__ = "workflow_scheduler_leases"
+
+    name: Mapped[str] = mapped_column(
+        String(64), primary_key=True, comment="租约名（固定行，如 workflow_trigger_scheduler）"
+    )
+    owner: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="持有者实例 id")
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="租约到期时刻（UTC naive）；NULL=可接管"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
 class WorkflowTriggerRun(Base):
     """触发器的一次运行记录。
 

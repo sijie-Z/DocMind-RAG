@@ -102,6 +102,20 @@ class BaseAppSettings(BaseSettings):
     # 每个 tick 全表扫描造成无界内存/CPU 占用；无效触发器在对账中停用后
     # 自然退出扫描集合，积压会在后续 tick 逐步消化。
     WORKFLOW_TRIGGER_SCAN_BATCH: int = Field(default=200, ge=1, le=5_000)
+    # 批次七十七 P1：调度器扇出上限。此前进程内只按「单工作流」限并发，
+    # 组织级/全局没有上限——5,000 个到点触发器会同时创建 5,000 个任务。
+    # 达到上限时本 tick 不再领取，到点行保留 next_run_at 由后续 tick 消化。
+    WORKFLOW_TRIGGER_MAX_GLOBAL_CONCURRENCY: int = Field(default=20, ge=1, le=1_000)
+    WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_ORGANIZATION: int = Field(default=5, ge=1, le=100)
+    # 调度器 leader 租约：多副本部署下同一时刻只有一个副本扫描/领取；
+    # 租约到期（进程崩溃）后其它副本自动接管。原子领取仍是最终去重防线。
+    WORKFLOW_TRIGGER_LEADER_LEASE_SECONDS: int = Field(default=60, ge=5, le=3_600)
+    # 批次七十七 P1：运行中 checkpoint 间隔（每完成 N 个节点持久化一次完整
+    # state；暂停/终态总是立即持久化）。此前每个节点都把累计 state 全量重写。
+    WORKFLOW_CHECKPOINT_INTERVAL_NODES: int = Field(default=10, ge=1, le=1_000)
+    # 批次七十七 P2：通用评测平台的 A/B 运行墙钟预算。单次请求最多运行
+    # 该时长，超时后未执行的行如实落 budget_exceeded（不伪装完成）。
+    EVAL_EXPERIMENT_MAX_RUN_SECONDS: float = Field(default=120.0, ge=1.0, le=3_600.0)
 
     # ── 文档解析隔离（批次七十五复审）──────────────────────────────────
     # PDF 解析（含 pypdfium2 渲染/OCR）在独立子进程中执行，超时强制终止，
