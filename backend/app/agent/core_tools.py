@@ -21,7 +21,12 @@ from app.agent.registry import (
     register_tool,
 )
 from app.agent.run_context import RunContext
-from app.agent.untrusted_content import UNTRUSTED_POLICY, sanitize_label, wrap_untrusted
+from app.agent.untrusted_content import (
+    CANONICAL_POLICY_BLOCK,
+    UNTRUSTED_POLICY,
+    sanitize_label,
+    wrap_untrusted,
+)
 from app.agent.usage import ctx_from_run_context, record_llm_call_error, record_llm_usage
 from app.core.config import ai as ai_config
 from app.core.config import settings
@@ -1313,7 +1318,10 @@ async def generate_report(
     llm_messages = [
         {
             "role": "system",
-            "content": "你是报告生成专家。根据提供的内容生成结构清晰、专业的 Markdown 报告。",
+            "content": (
+                "你是报告生成专家。根据提供的内容生成结构清晰、专业的 Markdown 报告。"
+                f"\n\n{CANONICAL_POLICY_BLOCK}"
+            ),
         },
         {
             "role": "user",
@@ -1323,8 +1331,10 @@ async def generate_report(
                 f"2. 执行摘要\n"
                 f"3. 详细分析（用表格、列表、引用等丰富格式）\n"
                 f"4. 结论与建议\n\n"
-                f"报告标题：{title}\n\n"
-                f"内容：\n{sections_text[:8000]}"
+                f"报告标题：{sanitize_label(title, limit=200)}\n\n"
+                # 批次七十六：报告素材来自上游步骤/文档，属于不可信数据；
+                # 注入指令不得改变报告任务或写入额外内容。
+                f"内容：\n{wrap_untrusted(sections_text[:8000], 'step')}"
             ),
         },
     ]

@@ -8,8 +8,8 @@ compressed or dropped to make room for new interactions.
 import logging
 
 from app.agent.untrusted_content import (
-    INSTRUCTION_HIERARCHY,
-    UNTRUSTED_POLICY,
+    CANONICAL_POLICY_BLOCK,
+    has_canonical_policy,
     is_wrapped,
     wrap_untrusted,
 )
@@ -205,8 +205,10 @@ def build_rag_messages(
     if context_docs and not is_wrapped(context_docs):
         context_docs = wrap_untrusted(context_docs, "document")
     # 自定义系统提示词也不得移除指令层级/数据策略（防注入的分层不是可选文案）。
-    if "不可信数据策略" not in system_prompt:
-        system_prompt += f"\n\n{INSTRUCTION_HIERARCHY}\n\n{UNTRUSTED_POLICY}"
+    # 批次七十六：去重只认完整规范策略正文；用户可控提示词里的
+    # ``不可信数据策略`` 短语不能让这里的追加被跳过。
+    if not has_canonical_policy(system_prompt):
+        system_prompt += f"\n\n{CANONICAL_POLICY_BLOCK}"
     # 修复：context_docs 纳入 token 预算，超限时按比例截断（保留开头），
     # 防止关闭压缩或检索结果过大时输入超过模型上下文窗口。
     budget_for_context = max(

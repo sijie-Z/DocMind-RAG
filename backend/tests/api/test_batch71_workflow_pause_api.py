@@ -545,3 +545,53 @@ async def test_cancel_paused_execution_clears_checkpoint_and_token(audit_calls):
         assert any(args and args[1] == "workflow_execution_cancel" for args, _ in audit_calls)
     finally:
         await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stale_running_manual_execution_resume_defaults_to_creator(audit_calls):
+    """手工执行（无触发器标记）过期 lease 接管不得 500：以创建者身份续跑。
+
+    回归 batch75 H-04：claim commit 后 ORM 属性可能过期；actor 解析必须只用
+    标量快照，并在主体不可解析时回退审批人/创建者而不是抛错。
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.workflow import WorkflowExecution
+
+    db_engine, factory, workflow_id, _ = await _seed(_linear_flow())
+    try:
+        async with factory() as session:
+            session.add(
+                WorkflowExecution(
+                    workflow_id=workflow_id,
+                    organization_id=1,
+                    executed_by=1,
+                    status="running",
+                    resume_token="lease:stale",
+                    checkpoint_json={
+                        "saved_at": (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+                    },
+                    input_data={"text": "hello"},
+                )
+            )
+            await session.commit()
+            execution_id = (
+                await session.execute(
+                    select(WorkflowExecution.id).order_by(WorkflowExecution.id.desc())
+                )
+            ).scalar_one()
+
+        response = await _call(
+            factory,
+            "POST",
+            f"/api/v1/workflows/executions/{execution_id}/resume",
+            json={"decision": "approve", "resume_token": "lease:stale"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["status"] == "completed"
+
+        row = await _execution_row(factory, execution_id)
+        assert row is not None and row.status == "completed"
+        assert row.resume_token is None
+    finally:
+        await db_engine.dispose()

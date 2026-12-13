@@ -155,6 +155,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **注入防御旁路修复（批次七十六，A17 P1）**：执行器 `system_prompt_override`
+  不再以 `不可信数据策略` 短语作为去重条件——规范层级/策略改由独立 system
+  消息追加，override 无法删除或触发跳过；委派子代理的父上下文一律包进
+  `<untrusted source="parent_context">`，父轮次受不可信影响时子任务 query
+  同步降级并在子循环登记继承来源，子代理高风险工具调用无审批通道即拒绝
+  （`delegate_subtask` 本身也纳入不可信影响审批面）；reflector/reviewer、
+  执行错误上下文、翻译与报告生成内部提示词中的外部文本改走 spotlight，
+  RAG 上下文窗口的策略去重改为只认完整规范正文；调用级 JSONL 错误脱敏同时
+  覆盖 `<untrusted>` 边界内正文（provider 回显正文也不会落盘）。新增
+  MCP/连接器/委派红队用例；变异验证：恢复短语去重、跳过父上下文包裹、把
+  委派任务当可信、移除 reviewer 包裹均会精确变红。
 - **提示词版本对齐与生命周期治理（批次六十五，P1-4）**：模板更新改为按
   「新内容」写版本行（v{N}→v{N+1}），配合行锁 + `WHERE version = expected`
   条件 UPDATE 守卫并发（过期写者 409，不产生重复/错位版本）；回滚只移动

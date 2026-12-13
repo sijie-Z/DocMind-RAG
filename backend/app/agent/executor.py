@@ -648,6 +648,29 @@ class Executor:
         except Exception:  # pragma: no cover - 登记失败不阻塞工具结果
             logger.warning("failed to register untrusted tool output", exc_info=True)
 
+    def _untrusted_influence_metadata(self, func_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """下传给工具的不可信影响元数据（只含判定/来源类型，不含正文）。
+
+        批次七十六：委派工具据此判断父轮次是否受不可信内容影响，进而把子任务
+        标记为不可信、把父上下文放进 ``<untrusted source="parent_context">``。
+        """
+        try:
+            decision = untrusted.evaluate_influence(self.untrusted_tracker, func_name, args)
+            return {
+                "required": decision.required,
+                "signal": decision.signal,
+                "sources": sorted(self.untrusted_tracker.sources),
+                "has_untrusted": self.untrusted_tracker.has_untrusted,
+            }
+        except Exception as e:  # pragma: no cover - 判定器故障不得反噬工具调用
+            logger.warning("untrusted influence metadata failed: %s", type(e).__name__)
+            return {
+                "required": False,
+                "signal": "metadata_error",
+                "sources": [],
+                "has_untrusted": False,
+            }
+
     def _register_tool_output_untrusted(self, func_name: str, result: str) -> str:
         """登记外部工具输出，并返回带 spotlight 边界的副本（供上下文使用）。"""
         self._track_tool_output_untrusted(func_name, result)
@@ -2131,12 +2154,13 @@ class Executor:
                 previous_results=previous_results or "(无前置结果)",
             )
 
-        # 批次七十评审 F1：自定义系统提示（子代理等）同样不得移除指令层级与
-        # 不可信数据策略；默认模板已包含，避免重复追加。
-        if "不可信数据策略" not in system_prompt:
-            system_prompt += (
-                f"\n\n{untrusted.INSTRUCTION_HIERARCHY}\n\n{untrusted.UNTRUSTED_POLICY}"
-            )
+        # 批次七十六（A17 残留）：自定义系统提示（子代理等）不得移除指令层级与
+        # 不可信数据策略。此前用 ``"不可信数据策略" not in system_prompt`` 去重，
+        # 用户可控 override 只要包含这个短语就能让策略整段消失。现在：
+        # - 默认模板自带规范策略（唯一一份）；
+        # - override 分支把规范策略放进**独立的 system 消息**，与 override 内容
+        #   解耦——override 无论包含什么短语都无法删除/伪造该消息。
+        append_canonical_policy_message = bool(self.config.system_prompt_override)
 
         # 技能索引进执行器提示词（issue #200）：SKILL.md 此前从不进任何提示词，
         # 执行器里承诺的 load_skill_reference 工具也不存在——模型无从知道技能存在。
@@ -2148,7 +2172,11 @@ class Executor:
                 system_prompt += f"\n\n{skills_index}"
 
         if error_context:
-            system_prompt += f"\n\n⚠️ 上次执行失败，请调整策略：{error_context}"
+            # 批次七十六：错误文本可能夹带工具/外部内容（异常消息、远端响应），
+            # 不得以“系统指令”原样进入提示词；统一放进 spotlight 边界。
+            system_prompt += "\n\n⚠️ 上次执行失败，请调整策略：\n" + untrusted.wrap_untrusted(
+                str(error_context)[:4000], "tool"
+            )
 
         # HITL"改指令续跑"：审批应答附加的人工指导（与用户请求同级注入——
         # 指令来自人类本人，非不可信数据；截断防提示词膨胀）。
@@ -2168,6 +2196,9 @@ class Executor:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
         ]
+        if append_canonical_policy_message:
+            # 独立 system 消息：override 无法删除、也无法用短语触发去重跳过。
+            messages.append({"role": "system", "content": untrusted.CANONICAL_POLICY_BLOCK})
         if history:
             for msg in history[-4:]:
                 role = msg.get("role", "user")
@@ -2924,6 +2955,10 @@ class Executor:
                         # 批次五十八：工作区访问策略随运行上下文下传；子代理继承
                         # 父策略（delegation 读取本字段），只读/禁用不可被提权。
                         "workspace_access": self.workspace_access,
+                        # 批次七十六：父轮次不可信影响判定随调用下传；委派工具
+                        # 据此阻止 provenance laundering（子任务/父上下文降级为
+                        # untrusted，子代理高风险调用必须审批/拒绝）。
+                        "untrusted_influence": self._untrusted_influence_metadata(func.name, args),
                         # 批次七十四：DAG 子任务持久化/恢复需要父 run task id；
                         # cancel_check 用于父取消向子任务传播（可调用对象不序列化）。
                         "task_id": self.tool_ledger_task_id,
@@ -3241,7 +3276,7 @@ class Executor:
                 "role": "system",
                 "content": (
                     f"{synthesis_persona}\n\n根据工具返回的结果，用自然语言回答用户的问题。\n\n"
-                    f"当前步骤: {step_description}\n\n{untrusted.INSTRUCTION_HIERARCHY}"
+                    f"当前步骤: {step_description}\n\n{untrusted.CANONICAL_POLICY_BLOCK}"
                 ),
             },
             # 安全加固：工具返回内容视为不可信数据（可能含注入指令），
