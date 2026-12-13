@@ -35,6 +35,8 @@ export interface UserInfo {
   avatar_url?: string // Backend field
   bio?: string
   preferences?: string | Record<string, unknown> // JSON string or object
+  // 批次七十八：组织强制 MFA 且尚未绑定（受限会话；仅 MFA 绑定端点可用）。
+  mfa_enrollment_required?: boolean
 }
 
 export interface LoginForm {

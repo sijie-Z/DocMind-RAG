@@ -422,6 +422,24 @@ def _build_metrics() -> dict[str, Any]:
         "LLM surfaces intentionally outside organization budget policy",
         ["surface"],
     )
+    # 邮件 outbox 自动排空（批次七十八）：领取/投递结果与「无 SMTP 配置」都
+    # 必须有计数——无配置时保持 pending 且不累加 attempts，靠该计数观测。
+    m["EMAIL_OUTBOX_CLAIMED_TOTAL"] = Counter(
+        "email_outbox_claimed_total", "Email outbox rows claimed for delivery"
+    )
+    m["EMAIL_OUTBOX_SENT_TOTAL"] = Counter(
+        "email_outbox_sent_total", "Email outbox rows delivered successfully"
+    )
+    m["EMAIL_OUTBOX_FAILED_TOTAL"] = Counter(
+        "email_outbox_failed_total", "Email outbox rows that failed delivery attempts"
+    )
+    m["EMAIL_OUTBOX_NO_CONFIG_TOTAL"] = Counter(
+        "email_outbox_no_config_total",
+        "Email outbox rows kept pending because no SMTP configuration exists",
+    )
+    m["EMAIL_OUTBOX_DRAIN_ERRORS_TOTAL"] = Counter(
+        "email_outbox_drain_errors_total", "Email outbox drain loop iterations that failed"
+    )
     return m
 
 
@@ -501,6 +519,11 @@ BUDGET_ALERT_NOTIFY_FAILURES = _LazyMetric("BUDGET_ALERT_NOTIFY_FAILURES")
 BUDGET_ALERT_COMMIT_FAILURES = _LazyMetric("BUDGET_ALERT_COMMIT_FAILURES")
 BUDGET_NO_ORG_CONTEXT_TOTAL = _LazyMetric("BUDGET_NO_ORG_CONTEXT_TOTAL")
 BUDGET_UNGATED_SURFACE_TOTAL = _LazyMetric("BUDGET_UNGATED_SURFACE_TOTAL")
+EMAIL_OUTBOX_CLAIMED_TOTAL = _LazyMetric("EMAIL_OUTBOX_CLAIMED_TOTAL")
+EMAIL_OUTBOX_SENT_TOTAL = _LazyMetric("EMAIL_OUTBOX_SENT_TOTAL")
+EMAIL_OUTBOX_FAILED_TOTAL = _LazyMetric("EMAIL_OUTBOX_FAILED_TOTAL")
+EMAIL_OUTBOX_NO_CONFIG_TOTAL = _LazyMetric("EMAIL_OUTBOX_NO_CONFIG_TOTAL")
+EMAIL_OUTBOX_DRAIN_ERRORS_TOTAL = _LazyMetric("EMAIL_OUTBOX_DRAIN_ERRORS_TOTAL")
 
 
 # issue #301：启用但构建失败时的自曝输出（注释行 + 一个 gauge 样本）。

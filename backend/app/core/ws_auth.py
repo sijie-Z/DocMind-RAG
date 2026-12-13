@@ -42,6 +42,9 @@ WS_REASON_TOKEN_REVOKED = "Token revoked"
 # A2 P0：被移出组织的成员（令牌组织已无成员关系）在 WS 握手层即拒绝，
 # 与 HTTP 侧 auth_service.get_current_user 的 403 同语义（close code 4001）。
 WS_REASON_ORG_MEMBERSHIP = "Organization membership invalid"
+# 批次七十八 F2：组织强制 MFA 且用户尚未绑定时，WS 与 HTTP 同口径拒绝，
+# 防止通过 WS 聊天/通知绕过受限会话。
+WS_REASON_MFA_ENROLLMENT_REQUIRED = "MFA enrollment required"
 
 # 用户已删除 / 已禁用 / 令牌无效 共用这一组 code+reason（不可区分）
 WS_REASON_USER_INVALID = WS_REASON_INVALID_TOKEN
@@ -203,6 +206,15 @@ async def _authenticate_ws(websocket: WebSocket, db: AsyncSession) -> WsUserStat
             )
             await close_ws(websocket, WS_CLOSE_AUTH_FAILED, WS_REASON_ORG_MEMBERSHIP)
             return None
+
+    # 批次七十八 F2：组织强制 MFA 的受限会话不得经 WS 聊天/通知绕过 HTTP
+    # 门禁。按 DB 实时策略判定（组织关闭强制或用户完成绑定后自动放行）。
+    from app.services.mfa_service import mfa_service
+
+    if await mfa_service.is_enrollment_required(db, user):
+        logger.warning("WebSocket 认证失败：用户 %s 需要完成 MFA 绑定", user_id)
+        await close_ws(websocket, WS_CLOSE_AUTH_FAILED, WS_REASON_MFA_ENROLLMENT_REQUIRED)
+        return None
 
     return user
 

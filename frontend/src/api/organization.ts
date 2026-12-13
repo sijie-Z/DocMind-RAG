@@ -151,6 +151,10 @@ export interface OrganizationSettingsUpdatePayload {
   budget_alert_recipients?: number[] | null
   tool_whitelist?: string[] | null
   skill_scripts_enabled?: boolean | null
+  // 批次七十八：组织 MFA 强制与审批/预算邮件开关。
+  require_mfa?: boolean | null
+  email_notify_approval?: boolean | null
+  email_notify_budget?: boolean | null
 }
 
 export interface OrganizationBudgetAlertItem {

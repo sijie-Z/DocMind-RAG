@@ -126,6 +126,10 @@ async def test_get_defaults_for_member(api):
         "budget_alert_recipients",
         "tool_whitelist",
         "skill_scripts_enabled",
+        # 批次七十八：组织 MFA 强制与审批/预算邮件开关。
+        "require_mfa",
+        "email_notify_approval",
+        "email_notify_budget",
     }
     for entry in body["settings"].values():
         assert entry["source"] == "default"
@@ -139,6 +143,9 @@ async def test_get_defaults_for_member(api):
     assert body["settings"]["budget_alert_recipients"]["value"] is None
     assert body["settings"]["tool_whitelist"]["value"] is None
     assert body["settings"]["skill_scripts_enabled"]["value"] is False
+    assert body["settings"]["require_mfa"]["value"] is False
+    assert body["settings"]["email_notify_approval"]["value"] is True
+    assert body["settings"]["email_notify_budget"]["value"] is True
     assert body["usage"]["month_tokens"] == 0
     assert body["usage"]["month_cost_usd"] == 0
     assert body["usage"]["monthly_cost_quota_usd"] is None

@@ -22,6 +22,12 @@ class OrganizationSettingsUpdate(BaseModel):
     tool_whitelist: list[str] | None = None
     # 批次六十 D：技能脚本开关；NULL/False=关闭（默认），显式 True 才允许。
     skill_scripts_enabled: bool | None = None
+    # 批次七十八：组织级 MFA 强制与审批/预算邮件开关。
+    # require_mfa=True 后未绑定 MFA 的成员登录只得到受限会话（仅 MFA 绑定
+    # 端点可用），完成绑定后放行；关闭只解除强制，不删除用户 MFA。
+    require_mfa: bool | None = None
+    email_notify_approval: bool | None = None
+    email_notify_budget: bool | None = None
 
     @field_validator("default_provider", "default_model")
     @classmethod

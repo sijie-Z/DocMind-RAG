@@ -11,7 +11,7 @@ from typing import Any
 
 import bcrypt
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,7 +20,11 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.redis import RedisTools
 from app.core.time_utils import utcnow
-from app.exceptions import AccountLockedError, ServiceUnavailableError
+from app.exceptions import (
+    AccountLockedError,
+    MFAEnrollmentRequiredError,
+    ServiceUnavailableError,
+)
 from app.models.organization import user_organization
 from app.models.user import User
 from app.models.user_audit import UserLoginSession
@@ -41,6 +45,30 @@ _DUMMY_HASH = bcrypt.hashpw(b"dummy-password-for-timing", bcrypt.gensalt()).deco
 # 区分只发生在服务端日志里（logger.warning 的措辞），绝不进响应体。
 # 上面的 _DUMMY_HASH 是同一原则在登录侧（时序）的实现。
 _AUTH_FAILED_DETAIL = "认证失败"
+
+
+# 批次七十八：组织强制 MFA 的受限会话只能访问这些端点（完成绑定/登出/读身份）。
+# 受限会话由登录成功但组织 require_mfa 且用户尚未绑定 MFA 时签发；完成绑定后
+# 门禁按 DB 实时状态自动解除，无需重新登录。
+_MFA_ENROLLMENT_ALLOWED_PATHS = frozenset(
+    {
+        "/api/v1/auth/mfa/status",
+        "/api/v1/auth/mfa/enroll",
+        "/api/v1/auth/mfa/verify",
+        "/api/v1/auth/me",
+        "/api/v1/auth/logout",
+        "/api/v1/users/me",
+    }
+)
+
+
+def _mfa_enrollment_path_allowed(request: Request | None) -> bool:
+    if request is None:
+        # 直接调用（非 FastAPI 依赖注入）无法判定路径：放行，生产路径永远有
+        # Request 注入，受限门禁仍生效。
+        return True
+    path = request.url.path.rstrip("/")
+    return path in _MFA_ENROLLMENT_ALLOWED_PATHS
 
 
 def token_predates_password_change(payload: dict[str, Any], user: User) -> bool:
@@ -157,6 +185,7 @@ class AuthService:
 
     async def get_current_user(
         self,
+        request: Request = None,
         credentials: HTTPAuthorizationCredentials = Depends(security),
         db: AsyncSession = Depends(get_db),
     ) -> User:
@@ -299,6 +328,24 @@ class AuthService:
                     detail="您已不在该组织中，请重新登录",
                 )
         user.token_organization_id = token_org_id
+
+        # 批次七十八：组织强制 MFA 的受限会话。token 带 claim 时只放行 MFA
+        # 绑定/登出/读身份端点；限制按 **DB 实时策略** 重算（F4/F5）：
+        # - 用户完成绑定 → 解除；
+        # - 组织关闭 require_mfa → 解除（即使 token 仍带旧 claim）；
+        # - 多组织用户任一成员组织强制 → 继续限制。
+        if bool(payload.get("mfa_enrollment_required")):
+            from app.services.mfa_service import mfa_service
+
+            if await mfa_service.is_enrollment_required(
+                db, user
+            ) and not _mfa_enrollment_path_allowed(request):
+                raise MFAEnrollmentRequiredError(
+                    detail={
+                        "mfa_enrollment_required": True,
+                        "organization_id": user.organization_id,
+                    }
+                )
 
         return user
 

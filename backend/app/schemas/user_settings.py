@@ -14,6 +14,9 @@ class UserSettingsBase(BaseModel):
     language: str = "zh"
     theme: str = "light"
     preferences: dict[str, Any] | None = None
+    # 批次七十八：邮件通知偏好（NULL/True=接收；只影响邮件，站内通知保留）。
+    email_notify_approval: bool | None = None
+    email_notify_budget: bool | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -24,6 +27,8 @@ class UserSettingsUpdate(BaseModel):
     language: str | None = None
     theme: str | None = None
     preferences: dict[str, Any] | None = None
+    email_notify_approval: bool | None = None
+    email_notify_budget: bool | None = None
 
     model_config = ConfigDict(from_attributes=True)
 

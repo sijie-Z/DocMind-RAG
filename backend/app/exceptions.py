@@ -95,11 +95,18 @@ class MFARequiredError(AuthenticationError):
     message = "请输入两步验证码"
 
 
-class MFAEnrollmentRequiredError(AuthenticationError):
-    """401 — 全局强制 MFA 且用户尚未绑定（预留的全局策略错误形状）。"""
+class MFAEnrollmentRequiredError(AppError):
+    """403 — 组织强制 MFA 且当前受限会话尚未完成绑定（批次七十八）。
 
+    与 ``MFARequiredError``（已有 MFA、缺第二因子）区分：本错误表示账号
+    只持有受限会话——可以访问 MFA 绑定/状态端点，不能访问任何业务 API。
+    客户端据此跳转到强制绑定引导页。``detail`` 固定包含
+    ``mfa_enrollment_required=True``。
+    """
+
+    status_code = 403
     error_code = "MFA_ENROLLMENT_REQUIRED"
-    message = "当前环境要求绑定两步验证，请先完成绑定"
+    message = "当前组织要求绑定两步验证，请先完成绑定"
 
 
 class AuthorizationError(AppError):
