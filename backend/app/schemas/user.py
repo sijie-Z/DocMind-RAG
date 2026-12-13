@@ -31,6 +31,8 @@ class UserInfoResponse(BaseModel):
     # 安全加固：api_key 不进入公共响应 schema（避免明文入 Redis 缓存/列表接口）
     department: str | None = None
     position: str | None = None
+    # 批次七十八：组织强制 MFA 且尚未绑定（受限会话）。前端据此跳转强制绑定页。
+    mfa_enrollment_required: bool = False
 
     model_config = ConfigDict(from_attributes=True)
 

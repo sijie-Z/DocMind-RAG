@@ -104,6 +104,11 @@ const errorMessageKey = (code: string): string => {
 
 const applySuccess = async () => {
   status.value = 'success'
+  // 批次七十八：组织强制 MFA 且尚未绑定 → 强制绑定引导页（受限会话）。
+  if (userStore.userInfo?.mfa_enrollment_required) {
+    await router.replace({ name: 'MfaSetup' })
+    return
+  }
   const target = resolvePostAuthTarget(
     typeof route.query.return_to === 'string' ? route.query.return_to : undefined
   )

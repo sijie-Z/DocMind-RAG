@@ -285,6 +285,9 @@ export interface UserSettings {
   language: string
   theme: string
   preferences?: Record<string, unknown>
+  // 批次七十八：邮件通知偏好（null/undefined = 默认接收；只影响邮件）。
+  email_notify_approval?: boolean | null
+  email_notify_budget?: boolean | null
   created_at?: string
   updated_at?: string
 }
@@ -297,6 +300,9 @@ export const updateUserSettings = async (data: {
   language?: string
   theme?: string
   preferences?: Record<string, unknown>
+  // 批次七十八：邮件通知偏好（false=关闭；true/省略=接收）。
+  email_notify_approval?: boolean
+  email_notify_budget?: boolean
 }): Promise<AxiosResponse<ApiResponse<UserSettings>>> => {
   return request.put('/user/settings', data)
 }

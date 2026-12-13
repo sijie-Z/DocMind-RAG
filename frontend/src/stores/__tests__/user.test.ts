@@ -257,7 +257,7 @@ describe('useUserStore · fetchSettings 并发单飞', () => {
     const store = useUserStore()
     const result = await store.completeSsoLogin('one-time-code')
 
-    expect(result).toEqual({ success: true })
+    expect(result).toEqual({ success: true, mfaEnrollmentRequired: false })
     expect(exchangeSsoCode).toHaveBeenCalledWith('one-time-code')
     expect(setToken).toHaveBeenCalledWith('sso-token', 3600)
     expect(setRefreshToken).toHaveBeenCalledWith('sso-refresh')

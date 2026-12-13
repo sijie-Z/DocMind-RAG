@@ -111,6 +111,16 @@ export const routes: RouteRecordRaw[] = [
       requiresAuth: true
     }
   },
+  // 批次七十八：组织强制 MFA 的强制绑定页（受限会话专用；独立于 Layout）。
+  {
+    path: '/mfa-setup',
+    name: 'MfaSetup',
+    component: () => import('@/views/mfa-setup/index.vue'),
+    meta: {
+      title: 'router.mfaSetup',
+      requiresAuth: true
+    }
+  },
   // 企业 SSO 回调：匿名可达（此时尚未登录），由页面用一次性 code 换 token。
   {
     path: '/auth/sso/callback',
@@ -740,6 +750,15 @@ router.beforeEach(async (to, from, next) => {
         sessionValidated = false
         lastValidatedAt = 0
         next({ name: 'Login', query: { redirect: to.fullPath } })
+        return
+      }
+      // 批次七十八：组织强制 MFA 的受限会话只能进入强制绑定页。
+      if (to.name !== 'MfaSetup' && userStore.userInfo?.mfa_enrollment_required) {
+        next({ name: 'MfaSetup' })
+        return
+      }
+      if (to.name === 'MfaSetup' && !userStore.userInfo?.mfa_enrollment_required) {
+        next({ name: 'Dashboard' })
         return
       }
       if (requiresPlatformAdmin && !userStore.isSuperuser) {

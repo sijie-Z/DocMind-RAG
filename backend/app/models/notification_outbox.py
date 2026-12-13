@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -24,6 +24,15 @@ class NotificationOutbox(Base):
     """待发送/已发送邮件记录。"""
 
     __tablename__ = "notification_outbox"
+    __table_args__ = (
+        # 后台排空按 (status, 到期时间, 租约) 领取；复合索引避免全表扫描。
+        Index(
+            "ix_notification_outbox_due",
+            "status",
+            "next_retry_at",
+            "claimed_until",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     channel: Mapped[str] = mapped_column(
@@ -45,6 +54,11 @@ class NotificationOutbox(Base):
     )
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    # 批次七十八：领取租约。领取成功写入 now + lease；到期前其它副本不会再次
+    # 领取同一行。投递完成/失败即释放（NULL）；进程崩溃后租约到期自动可重领。
+    claimed_until: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="领取租约到期时间；NULL=未领取/已释放"
+    )
     last_error: Mapped[str | None] = mapped_column(
         String(500), nullable=True, comment="脱敏后的最近一次失败原因"
     )

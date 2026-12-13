@@ -11,6 +11,7 @@ import logging
 import re
 import statistics
 import time
+import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -561,23 +562,35 @@ async def test_forgot_password_smtp_unconfigured_and_rate_limit(batch68_api, mon
     client = batch68_api.client
     monkeypatch.setattr(settings, "SMTP_HOST", "")
     monkeypatch.setattr(settings, "SMTP_FROM_EMAIL", "")
-    response = await client.post(
-        "/api/v1/auth/forgot-password", json={"email": "alice@example.com"}
-    )
+
+    # 固定窗口键包含 `now // 3600`。若请求恰好跨整点，计数会落到新窗口，
+    # 使「第 4 次必 429」偶发失效（CI 曾出现 200 != 429）。冻结限流时钟到
+    # 窗口中部，并用每次运行唯一的邮箱作为 key，避免跨测试/跨 worker 的
+    # Redis/内存桶残留。IP 维度与本用例无关，设为高上限隔离。
+    class _FrozenClock:
+        @staticmethod
+        def time() -> float:
+            return 1_800_001_234.0  # 非整点边界（1_800_000_000 为整点）
+
+    monkeypatch.setattr(identity_rate_limit, "time", _FrozenClock)
+    monkeypatch.setattr(settings, "PASSWORD_RESET_IP_PER_HOUR", 1000)
+
+    smtp_missing_email = f"smtp-missing-{uuid.uuid4().hex}@example.com"
+    response = await client.post("/api/v1/auth/forgot-password", json={"email": smtp_missing_email})
     assert response.status_code == 503
     assert response.json()["error_code"] == "SMTP_NOT_CONFIGURED"
 
     monkeypatch.setattr(settings, "SMTP_HOST", "smtp.test")
     monkeypatch.setattr(settings, "SMTP_FROM_EMAIL", "noreply@test.local")
+    # 503 阶段消费的邮箱桶与限流阶段无关：换唯一邮箱从 0 开始计数。
+    rate_limit_email = f"rate-limit-{uuid.uuid4().hex}@example.com"
     identity_rate_limit.reset_caches()
     for _ in range(3):
         response = await client.post(
-            "/api/v1/auth/forgot-password", json={"email": "alice@example.com"}
+            "/api/v1/auth/forgot-password", json={"email": rate_limit_email}
         )
         assert response.status_code == 200
-    response = await client.post(
-        "/api/v1/auth/forgot-password", json={"email": "alice@example.com"}
-    )
+    response = await client.post("/api/v1/auth/forgot-password", json={"email": rate_limit_email})
     assert response.status_code == 429
 
 

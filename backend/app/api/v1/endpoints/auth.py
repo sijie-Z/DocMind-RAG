@@ -124,12 +124,22 @@ async def ensure_demo():
     return {"success": True, "message": "演示账号已就绪"}
 
 
-async def _issue_login_tokens(db: AsyncSession, user: User, request: Request) -> dict[str, Any]:
+async def _issue_login_tokens(
+    db: AsyncSession,
+    user: User,
+    request: Request,
+    *,
+    enrollment_required: bool = False,
+) -> dict[str, Any]:
     """签发登录令牌 + 登录会话 + user_info（密码登录与 SSO 共用）。
 
     事务由调用方管理：本函数只 flush，不 commit；调用方在审计/一次性 code
     落库后统一提交。登录会话创建失败与既有行为一致：非致命、回滚后继续签发
     token（refresh token 将不带 session_id）。
+
+    批次七十八：``enrollment_required=True`` 时 access/refresh token 都带
+    ``mfa_enrollment_required`` claim，``get_current_user`` 据此只放行 MFA
+    绑定端点；完成绑定后该限制按 DB 实时状态自动解除（见 auth_service）。
     """
     session_id = None
     login_session = None
@@ -164,6 +174,8 @@ async def _issue_login_tokens(db: AsyncSession, user: User, request: Request) ->
         # access token 绑定登录会话：会话被「下线设备」/改密撤销后，
         # get_current_user 立即拒绝，不再等 access token 自然过期。
         token_data["session_id"] = session_id
+    if enrollment_required:
+        token_data["mfa_enrollment_required"] = True
     access_token = auth_service.create_access_token(data=token_data)
     if login_session is not None and session_id is not None:
         login_session.token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
@@ -171,6 +183,8 @@ async def _issue_login_tokens(db: AsyncSession, user: User, request: Request) ->
     refresh_data: dict[str, Any] = {"sub": user.username, "user_id": user.id}
     if session_id is not None:
         refresh_data["session_id"] = session_id
+    if enrollment_required:
+        refresh_data["mfa_enrollment_required"] = True
     refresh_token = auth_service.create_refresh_token(data=refresh_data)
 
     user_info = {
@@ -183,6 +197,8 @@ async def _issue_login_tokens(db: AsyncSession, user: User, request: Request) ->
         # W0-1：平台管理员只认显式 is_superuser（users.role 不再参与鉴权）
         "is_superuser": bool(getattr(user, "is_superuser", False)),
         "is_org_admin": await is_org_admin(db, user, user.organization_id),
+        # 批次七十八：组织强制 MFA 时的受限会话标记（前端跳转强制绑定页）。
+        "mfa_enrollment_required": bool(enrollment_required),
         # 前端按 RBAC 显隐入口：登录即下发权限集（见 GET /users/me 同字段）
         "permissions": sorted(
             await permission_service.get_user_permissions(db, user, user.organization_id)
@@ -220,25 +236,31 @@ async def _enforce_mfa_challenge(
     *,
     totp_code: str | None,
     recovery_code: str | None,
-) -> None:
-    """密码正确后的第二步验证（批次六十八）。
+) -> bool:
+    """密码正确后的第二步验证（批次六十八；批次七十八补组织强制）。
 
-    - 未启用 MFA（或全局功能关闭）→ 直接放行；
-    - 已启用但未提供任何验证码 → ``MFA_REQUIRED`` 挑战（401，客户端据此
-      展示输入框；不签发任何 token）；
+    返回 ``enrollment_required``：为 True 时本次登录只能拿到**受限会话**
+    （仅 MFA 绑定端点可用），调用方据此给 token 加 claim。
+
+    - 全局功能关闭 → 放行（平台 kill switch 优先）；
+    - 已启用 MFA 但未提供任何验证码 → ``MFA_REQUIRED`` 挑战（401，客户端
+      据此展示输入框；不签发任何 token）；
     - 验证码错误 → 记一次登录失败（沿用账号锁定）+ 统一认证失败；
     - TOTP 重放（步进 <= last_used_step）→ 拒绝；
-    - 恢复码一次性消费。
+    - 恢复码一次性消费；
+    - 未启用 MFA 且组织 ``require_mfa`` → 返回 True（受限会话，前端跳强制
+      绑定引导；绑定完成后限制由请求门禁按 DB 实时状态解除）。
 
     任何分支都**不**记录 secret/恢复码原文。
     """
     if not mfa_service.feature_enabled():
         # 密码是唯一因子：auth_service.authenticate_user 已清除失败计数。
-        return
+        return False
     row = await mfa_service.get_enabled_row(db, user.id)
     if row is None:
-        # 同上：无 MFA 的完整密码登录由 authenticate_user 清除计数。
-        return
+        # 组织强制 MFA：该账号尚未绑定 → 受限会话（不是 401 挑战，因为
+        # 用户此时没有可输入的验证码，必须先完成绑定）。
+        return await mfa_service.is_enrollment_required(db, user)
     if not totp_code and not recovery_code:
         raise MFARequiredError(detail={"mfa_required": True})
 
@@ -280,6 +302,7 @@ async def _enforce_mfa_challenge(
     # 密码步已清过一次；MFA 步也成功才算完整登录，再清一次防止上一步的
     # 失败计数残留（例如先输错一次 TOTP 再输对）。
     await auth_service.clear_login_failures(user.username)
+    return False
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -300,7 +323,7 @@ async def login(
         if not user:
             raise AuthenticationError("用户名或密码错误")
 
-        await _enforce_mfa_challenge(
+        enrollment_required = await _enforce_mfa_challenge(
             request,
             db,
             user,
@@ -309,7 +332,7 @@ async def login(
         )
 
         logger.info("Authentication successful. Proceeding to token generation.")
-        data = await _issue_login_tokens(db, user, request)
+        data = await _issue_login_tokens(db, user, request, enrollment_required=enrollment_required)
 
         # 审计登录成功（登录会话已随 token 一起 flush；此处统一提交）
         try:
@@ -353,14 +376,14 @@ async def login_json(
         user = await auth_service.authenticate_user(db, body.username, body.password)
         if not user:
             raise AuthenticationError("用户名或密码错误")
-        await _enforce_mfa_challenge(
+        enrollment_required = await _enforce_mfa_challenge(
             request,
             db,
             user,
             totp_code=body.totp_code,
             recovery_code=body.recovery_code,
         )
-        data = await _issue_login_tokens(db, user, request)
+        data = await _issue_login_tokens(db, user, request, enrollment_required=enrollment_required)
         # 提交登录会话：refresh token 绑定了 session_id，会话行必须在返回前落库——
         # 否则 get_db 关闭时未提交事务被回滚，/auth/refresh 会对刚签发的 token 恒定 401。
         try:
@@ -536,6 +559,11 @@ async def refresh_token(body: RefreshRequest, db: AsyncSession = Depends(get_db)
             raise AuthenticationError("密码已变更，请重新登录")
 
         # 生成新的访问令牌（与登录 token 的 claims 保持一致）
+        # 批次七十八：受限会话（组织强制 MFA 未绑定）刷新时必须保持限制；
+        # 若用户已完成绑定，按 DB 实时状态解除，不再把旧 claim 带进新 token。
+        enrollment_required = bool(payload.get("mfa_enrollment_required"))
+        if enrollment_required:
+            enrollment_required = await mfa_service.is_enrollment_required(db, user)
         access_data: dict[str, Any] = {
             "sub": username,
             "user_id": user_id,
@@ -545,12 +573,16 @@ async def refresh_token(body: RefreshRequest, db: AsyncSession = Depends(get_db)
         if session_id is not None:
             # 轮换后的 access token 继续绑定同一登录会话（H-02）。
             access_data["session_id"] = session_id
+        if enrollment_required:
+            access_data["mfa_enrollment_required"] = True
         new_access_token = auth_service.create_access_token(data=access_data)
         # 安全加固：refresh token 轮换——旧 refresh 立即吊销，签发新 refresh（保留 session_id）
         await auth_service.blacklist_token(body.refresh_token)
         new_refresh_data: dict[str, Any] = {"sub": username, "user_id": user_id}
         if session_id is not None:
             new_refresh_data["session_id"] = session_id
+        if enrollment_required:
+            new_refresh_data["mfa_enrollment_required"] = True
         new_refresh_token = auth_service.create_refresh_token(data=new_refresh_data)
 
         return {
@@ -568,6 +600,7 @@ async def refresh_token(body: RefreshRequest, db: AsyncSession = Depends(get_db)
                     "full_name": user.full_name,
                     "organization_id": user.organization_id,
                     "role": user.role,
+                    "mfa_enrollment_required": bool(enrollment_required),
                 },
             },
         }
@@ -636,6 +669,8 @@ async def get_current_user_info(
         is_active=current_user.is_active,
         created_at=current_user.created_at,
         preferences=current_user.preferences,
+        # 批次七十八：受限会话标记（组织强制 MFA 未绑定）。
+        mfa_enrollment_required=await mfa_service.is_enrollment_required(db, current_user),
     )
     return UserInfoWrapper(data=user_info)
 
@@ -1391,8 +1426,8 @@ async def sso_exchange(
 
     # 与密码登录同口径：启用 MFA 的账号必须提供 TOTP/恢复码。未提供时
     # MFARequiredError(401, mfa_required=true) 先行返回，code 未被消费，
-    # 客户端可带验证码重试同一 code。
-    await _enforce_mfa_challenge(
+    # 客户端可带验证码重试同一 code。组织强制 MFA 时未绑定账号进入受限会话。
+    enrollment_required = await _enforce_mfa_challenge(
         request,
         db,
         user,
@@ -1417,7 +1452,7 @@ async def sso_exchange(
 
     # 与密码登录同口径：成功登录写 last_login_at（管理端活跃用户真值来源）。
     user.last_login_at = utcnow()
-    data = await _issue_login_tokens(db, user, request)
+    data = await _issue_login_tokens(db, user, request, enrollment_required=enrollment_required)
     try:
         await db.commit()
     except Exception as db_err:

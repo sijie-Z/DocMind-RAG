@@ -86,14 +86,20 @@ _optional_bearer = HTTPBearer(auto_error=False)
 
 
 async def optional_current_user(
+    request: Request = None,
     credentials: HTTPAuthorizationCredentials | None = Depends(_optional_bearer),
     db: AsyncSession = Depends(get_db),
 ) -> User | None:
-    """Return the current user if a valid bearer token was provided, else None."""
+    """Return the current user if a valid bearer token was provided, else None.
+
+    批次七十八 F3：必须把 Request 透传给 ``auth_service.get_current_user``，
+    否则组织强制 MFA 的受限会话在可选鉴权端点（如 /files 代理）会被当成
+    完整会话放行。Request 由 FastAPI 注入；直接调用测试可省略。
+    """
     if credentials is None:
         return None
     try:
-        return await auth_service.get_current_user(credentials=credentials, db=db)
+        return await auth_service.get_current_user(request=request, credentials=credentials, db=db)
     except HTTPException:
         return None
 

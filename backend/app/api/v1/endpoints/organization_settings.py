@@ -1093,7 +1093,7 @@ async def retry_notification_outbox(
             NotificationOutbox.organization_id == organization_id,
             NotificationOutbox.status == "failed",
         )
-        .values(status="pending", attempts=0, next_retry_at=utcnow())
+        .values(status="pending", attempts=0, next_retry_at=utcnow(), claimed_until=None)
     )
     await db.commit()
     attempted = await email_service.process_due_outbox(

@@ -283,7 +283,12 @@ export const useUserStore = defineStore('user', () => {
       // 用户设置由登录后的布局挂载统一拉取（fetchSettings 单飞）——登录页
       // 不重复发 GET /user/settings，避免首屏两个同源请求。
 
-      return { success: true, mfaRequired: false }
+      return {
+        success: true,
+        mfaRequired: false,
+        // 批次七十八：组织强制 MFA 时跳转强制绑定引导页。
+        mfaEnrollmentRequired: userInfo.value?.mfa_enrollment_required === true
+      }
     } catch (error: unknown) {
       // 批次六十八：MFA 挑战不是「登录失败」——客户端据此展示验证码输入框
       // 并重新提交（密码 + TOTP/恢复码），不提示用户名/密码错误。
@@ -319,7 +324,10 @@ export const useUserStore = defineStore('user', () => {
         throw new Error((raw?.message as string) || 'SSO response missing access_token')
       }
       await _applyTokenPayload(payload, { sso: true })
-      return { success: true as const }
+      return {
+        success: true as const,
+        mfaEnrollmentRequired: userInfo.value?.mfa_enrollment_required === true
+      }
     } catch (error: unknown) {
       const errorCode = (error as AxiosError<{ error_code?: string }>)?.response?.data?.error_code
       if (errorCode === 'MFA_REQUIRED') {
@@ -506,6 +514,14 @@ export const useUserStore = defineStore('user', () => {
     }
   }
 
+  // 批次七十八：完成组织强制 MFA 绑定后解除本地受限标记（后端同时按 DB
+  // 实时状态放行，下一次请求不再需要该标记）。
+  const clearMfaEnrollmentRequired = () => {
+    if (userInfo.value?.mfa_enrollment_required) {
+      updateUserInfo({ mfa_enrollment_required: false })
+    }
+  }
+
   // --- User Settings Actions ---
 
   // 单飞：布局挂载与其它调用方并发时只发一次 GET /user/settings；
@@ -548,7 +564,13 @@ export const useUserStore = defineStore('user', () => {
     return request
   }
 
-  const updateSettings = async (data: { language?: string; theme?: string; preferences?: Record<string, unknown> }) => {
+  const updateSettings = async (data: {
+    language?: string
+    theme?: string
+    preferences?: Record<string, unknown>
+    email_notify_approval?: boolean
+    email_notify_budget?: boolean
+  }) => {
     try {
       const response = await updateUserSettings(data)
       const resData = response.data as unknown as Record<string, unknown>
@@ -562,6 +584,12 @@ export const useUserStore = defineStore('user', () => {
       if (result.theme) {
         settings.value.theme = result.theme
         localStorage.setItem('theme', result.theme)
+      }
+      if (result.email_notify_approval !== undefined) {
+        settings.value.email_notify_approval = result.email_notify_approval
+      }
+      if (result.email_notify_budget !== undefined) {
+        settings.value.email_notify_budget = result.email_notify_budget
       }
       return { success: true as const }
     } catch {
@@ -595,6 +623,7 @@ export const useUserStore = defineStore('user', () => {
     getUserInfo,
     logout,
     updateUserInfo,
+    clearMfaEnrollmentRequired,
     setCurrentOrganization,
     switchOrganization,
     fetchMyOrganizations,
