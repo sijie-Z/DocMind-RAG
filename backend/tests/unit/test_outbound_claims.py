@@ -18,11 +18,17 @@
 """
 
 import ast
+import json
 import re
 from pathlib import Path
 
 _UNIT_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _UNIT_DIR.parents[2]
+# 测试文件数口径只认 docs/facts.json（CI 派生），避免文档/测试各自维护数字。
+_FACTS = json.loads((_REPO_ROOT / "docs" / "facts.json").read_text(encoding="utf-8"))["facts"]
+_BACKEND_TEST_FILES = int(_FACTS["backend_test_files"])
+_FRONTEND_TEST_FILES = int(_FACTS["frontend_test_files"])
+_TOTAL_TEST_FILES = int(_FACTS["test_files_total"])
 
 _HELP_VIEW = "frontend/src/views/systemHelp/index.vue"
 _LOCALES = [
@@ -215,9 +221,9 @@ def test_product_definition_image_capability_matches_code():
         "docs/product-definition.md",
         [
             "OCR",
-            "631 个测试文件",
-            "330 个测试文件",
-            "合计 961 个测试文件",
+            f"{_BACKEND_TEST_FILES} 个测试文件",
+            f"{_FRONTEND_TEST_FILES} 个测试文件",
+            f"合计 {_TOTAL_TEST_FILES} 个测试文件",
             "ENABLE_DEMO_ACCOUNT",
             "ENABLE_ENSURE_DEMO_ENDPOINT",
         ],
@@ -337,7 +343,14 @@ def test_index_page_stats_are_current():
     )
     _assert_present(
         "docs/index.html",
-        ["v1.25", "961", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">45<'],
+        [
+            "v1.25",
+            str(_TOTAL_TEST_FILES),
+            "静态派生",
+            'stat-num">28<',
+            'stat-num">33<',
+            'stat-num">45<',
+        ],
     )
 
 
