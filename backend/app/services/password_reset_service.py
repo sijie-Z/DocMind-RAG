@@ -101,5 +101,21 @@ class PasswordResetService:
         logger.info("password_reset_sessions_revoked user_id=%s count=%s", user_id, result.rowcount)
         return int(result.rowcount or 0)
 
+    async def invalidate_tokens(self, db: AsyncSession, user_id: int) -> int:
+        """作废该用户全部未使用的重置令牌（批次七十五 M-07）。
+
+        所有改密路径（Profile / 密码修改端点 / 管理员重置）都必须调用：
+        否则攻击者先取得的未使用重置链接会在受害者改密后的 TTL 内继续有效。
+        """
+        result = await db.execute(
+            update(PasswordResetToken)
+            .where(
+                PasswordResetToken.user_id == int(user_id),
+                PasswordResetToken.used_at.is_(None),
+            )
+            .values(used_at=utcnow())
+        )
+        return int(result.rowcount or 0)
+
 
 password_reset_service = PasswordResetService()

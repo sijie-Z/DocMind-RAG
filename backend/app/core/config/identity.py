@@ -34,6 +34,9 @@ class IdentitySettings(BaseSettings):
     # 允许的时钟漂移步数（±1 → 共 3 个窗口）。
     MFA_TOTP_WINDOW_STEPS: int = 1
     MFA_RECOVERY_CODE_COUNT: int = 10
+    # 恢复码逐码加盐哈希（bcrypt）的成本因子。恢复码本身 ≥128 bit，
+    # bcrypt 主要防御数据库泄露后的离线比对（批次七十五 M-05）。
+    MFA_RECOVERY_HASH_ROUNDS: int = 10
     # 登录时验证 TOTP/恢复码的限流（每用户每分钟）。
     MFA_VERIFY_MAX_PER_MINUTE: int = 10
 

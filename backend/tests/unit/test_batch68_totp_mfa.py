@@ -196,8 +196,6 @@ async def test_recovery_code_version_cas_is_deterministic(tmp_path, monkeypatch)
     若把版本条件从 UPDATE 中移除（unconditional mutant），两个事务都会
     rowcount=1 → 本用例红。
     """
-    from app.services.mfa_service import _hash_recovery_code
-
     monkeypatch.setattr(settings, "MFA_ENABLED", True)
     monkeypatch.setattr(settings, "MFA_ENCRYPTION_KEY", Fernet.generate_key().decode())
     engine = create_async_engine(
@@ -226,7 +224,7 @@ async def test_recovery_code_version_cas_is_deterministic(tmp_path, monkeypatch)
         row_b = await mfa_service.load_recovery_row(session_b, 1)
         assert row_a is not None and row_b is not None
         assert row_a.recovery_version == row_b.recovery_version
-        candidate = _hash_recovery_code(codes[0])
+        candidate = codes[0]
         barrier = asyncio.Barrier(2)
 
         async def cas(session, row) -> bool:

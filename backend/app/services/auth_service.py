@@ -23,6 +23,7 @@ from app.core.time_utils import utcnow
 from app.exceptions import AccountLockedError, ServiceUnavailableError
 from app.models.organization import user_organization
 from app.models.user import User
+from app.models.user_audit import UserLoginSession
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,33 @@ _DUMMY_HASH = bcrypt.hashpw(b"dummy-password-for-timing", bcrypt.gensalt()).deco
 # 区分只发生在服务端日志里（logger.warning 的措辞），绝不进响应体。
 # 上面的 _DUMMY_HASH 是同一原则在登录侧（时序）的实现。
 _AUTH_FAILED_DETAIL = "认证失败"
+
+
+def token_predates_password_change(payload: dict[str, Any], user: User) -> bool:
+    """令牌签发时间是否早于用户最近一次密码变更（批次七十五 H-02）。
+
+    access token 是无状态签名，``password_changed_at`` 是唯一一个不依赖
+    Redis/会话行、能对**所有**历史 token 生效的吊销锚点：改密/重置后，
+    任何 ``iat`` 早于变更时刻的 access/refresh token 一律视为旧凭据。
+
+    时间口径与 ``/auth/refresh`` 保持一致：库里是 naive UTC；解析异常时
+    保守返回 False（由调用方决定是否 fail-closed，当前调用方均为「不因此
+    拒绝」，其余校验仍然生效）。
+    """
+    changed_at = getattr(user, "password_changed_at", None)
+    issued_at = payload.get("iat")
+    if changed_at is None or issued_at is None:
+        return False
+    try:
+        changed_ts = (
+            changed_at.timestamp()
+            if changed_at.tzinfo is not None
+            else changed_at.replace(tzinfo=UTC).timestamp()
+        )
+        # 1 秒容差：iat 精度为秒，变更发生在同一秒内时不得误伤新令牌。
+        return float(issued_at) < changed_ts - 1
+    except (TypeError, ValueError, OverflowError, AttributeError):
+        return False
 
 
 def _login_failure_key(username: str | None) -> str:
@@ -203,6 +231,47 @@ class AuthService:
         if not user.is_active:
             logger.warning(f"user_inactive: 用户 {user_id} 已被禁用，拒绝访问")
             raise _auth_failed()
+
+        # 批次七十五 H-02：改密/重置后，签发时间早于 password_changed_at 的
+        # access token 必须立即失效。此前的实现只校验签名/JTI/用户 active，
+        # 24 小时有效期内已泄露的 access token 在改密后仍然可用。
+        if token_predates_password_change(payload, user):
+            logger.warning("access_token_rejected_after_password_change user_id=%s", user_id)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="密码已变更，请重新登录",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        # 批次七十五 H-02：access token 绑定登录会话（新签发 token 带
+        # session_id）。「下线设备」/管理员撤销会话后，对应 access token
+        # 立即失效，不再等 24 小时过期。历史无 session_id 的 token 跳过此步
+        # （它们仍受 password_changed_at 与 JTI 黑名单约束）。
+        session_id = payload.get("session_id")
+        if session_id is not None:
+            try:
+                sid = int(session_id)
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="令牌会话无效",
+                    headers={"WWW-Authenticate": "Bearer"},
+                ) from None
+            sess_result = await db.execute(
+                select(UserLoginSession).where(UserLoginSession.id == sid)
+            )
+            login_session = sess_result.scalar_one_or_none()
+            if (
+                login_session is None
+                or not login_session.is_active
+                or int(login_session.user_id) != int(user.id)
+            ):
+                logger.warning("access_token_session_inactive user_id=%s session=%s", user_id, sid)
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="登录会话已失效，请重新登录",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
 
         # 将JWT中的权限信息添加到用户对象
         user.token_role = payload.get("role")
