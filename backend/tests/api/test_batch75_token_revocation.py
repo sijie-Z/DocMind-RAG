@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+from datetime import timedelta
 
 import bcrypt
 import httpx
@@ -22,8 +24,10 @@ from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401
 from app.core.database import Base, get_db
+from app.core.time_utils import utcnow
 from app.main import app
 from app.models.organization import Organization, user_organization
+from app.models.password_reset import PasswordResetToken
 from app.models.user import User
 from app.services.audit_service import audit_service
 
@@ -185,3 +189,47 @@ async def test_revoked_session_invalidates_access_token(token_api):
     # 被撤销会话的 access token 立即失效（session_id claim 校验）。
     response = await client.get("/api/v1/users/me", headers=headers)
     assert response.status_code == 401, response.text
+
+
+@pytest.mark.asyncio
+async def test_reset_password_revokes_sessions_and_unused_tokens(token_api):
+    """M-07：邮件重置后旧 access/refresh 立即失效，未使用重置令牌一并作废。"""
+    client, factory = token_api["client"], token_api["factory"]
+    tokens = await _login(client)
+
+    from app.services.password_reset_service import password_reset_service
+
+    async with factory() as db:
+        user = (await db.execute(select(User).where(User.id == 10))).scalar_one()
+        raw_token = await password_reset_service.create_token(db, user)
+        # 模拟历史/并发遗留的第二枚未使用令牌。
+        db.add(
+            PasswordResetToken(
+                user_id=10,
+                token_hash=hashlib.sha256(b"stale-reset-token").hexdigest(),
+                expires_at=utcnow() + timedelta(minutes=30),
+            )
+        )
+        await db.commit()
+
+    response = await client.post(
+        "/api/v1/auth/reset-password",
+        json={"token": raw_token, "new_password": "ResetPassword789"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["invalidated_reset_tokens"] >= 1
+
+    # 旧 access token（绑定被撤销会话）与旧 refresh token 都立即失效。
+    response = await client.get("/api/v1/users/me", headers=_bearer(tokens["access_token"]))
+    assert response.status_code == 401, response.text
+    response = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]}
+    )
+    assert response.status_code == 401, response.text
+
+    # 未使用的遗留令牌已被作废。
+    response = await client.post(
+        "/api/v1/auth/reset-password",
+        json={"token": "stale-reset-token", "new_password": "AnotherPassword000"},
+    )
+    assert response.status_code == 400, response.text

@@ -1007,19 +1007,25 @@ async def reset_password(
         raise ValidationError("重置链接无效或已过期")
     await auth_service.update_user_password(db, user.id, body.new_password)
     revoked = await password_reset_service.revoke_sessions(db, user.id)
+    # 批次七十五 M-07：除本次已消费的令牌外，该用户其余未使用重置令牌一并
+    # 作废（并发/历史遗留），避免重置完成后旧链接仍可再次改密。
+    invalidated = await password_reset_service.invalidate_tokens(db, user.id)
     await db.commit()
     await audit_service.log_activity(
         user_id=user.id,
         action="password_reset_completed",
         target_type="auth",
         target_id=str(user.id),
-        detail=f"密码已通过邮件令牌重置，撤销 {revoked} 个登录会话",
+        detail=(
+            f"密码已通过邮件令牌重置，撤销 {revoked} 个登录会话，"
+            f"作废 {invalidated} 个未使用重置令牌"
+        ),
         request=request,
     )
     return {
         "success": True,
         "message": "密码重置成功，请使用新密码登录",
-        "data": {"revoked_sessions": revoked},
+        "data": {"revoked_sessions": revoked, "invalidated_reset_tokens": invalidated},
     }
 
 

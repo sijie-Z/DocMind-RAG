@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from app.core.time_utils import utcnow
 from app.models import Base
 from app.models.chat import ChatSession, ChatSessionStatus
 from app.models.organization import Organization, user_organization
@@ -192,6 +193,45 @@ async def test_member_removal_revokes_org_session_shares():
         async with factory() as db:
             session = (
                 await db.execute(select(ChatSession).where(ChatSession.id == "s1"))
+            ).scalar_one()
+            assert session.share_token_hash is None
+            assert session.share_created_at is None
+            assert session.share_expires_at is None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_scim_deprovision_revokes_session_shares():
+    """SCIM 停用（DELETE/PATCH active=false）与管理员停用同口径。"""
+    engine, factory = await _setup()
+    try:
+        async with factory() as db:
+            db.add(
+                ChatSession(
+                    id="s-scim",
+                    user_id=2,
+                    organization_id=1,
+                    title="scim user session",
+                    status=ChatSessionStatus.ACTIVE,
+                    share_token_hash="share-digest",
+                    share_created_at=utcnow(),
+                )
+            )
+            await db.commit()
+
+        from app.scim import service as scim_service
+
+        async with factory() as db:
+            org = await db.get(Organization, 1)
+            user = await db.get(User, 2)
+            changed = await scim_service.deactivate_user(db, org, user)
+            await db.commit()
+        assert changed is True
+
+        async with factory() as db:
+            session = (
+                await db.execute(select(ChatSession).where(ChatSession.id == "s-scim"))
             ).scalar_one()
             assert session.share_token_hash is None
             assert session.share_created_at is None
