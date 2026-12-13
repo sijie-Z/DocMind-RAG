@@ -23,6 +23,39 @@
         </p>
       </template>
 
+      <template v-else-if="status === 'mfa'">
+        <h1 class="text-xl font-bold text-slate-900 dark:text-white">
+          {{ useRecovery ? t('login.recoveryCode') : t('login.mfaCode') }}
+        </h1>
+        <p class="mt-2 text-sm text-slate-500 dark:text-slate-400">
+          {{ t('login.mfaRequiredHint') }}
+        </p>
+        <n-input
+          v-model:value="mfaCode"
+          class="mt-4"
+          :placeholder="
+            useRecovery ? t('login.recoveryCodePlaceholder') : t('login.mfaCodePlaceholder')
+          "
+          data-testid="sso-mfa-code"
+          @keyup.enter="submitMfa"
+        />
+        <p v-if="mfaError" class="mt-2 text-sm text-red-600 dark:text-red-400" data-testid="sso-mfa-error">
+          {{ mfaError }}
+        </p>
+        <n-button
+          class="mt-4 w-full"
+          type="primary"
+          :loading="submitting"
+          data-testid="sso-mfa-submit"
+          @click="submitMfa"
+        >
+          {{ t('login.login') }}
+        </n-button>
+        <n-button text class="mt-3" data-testid="sso-mfa-toggle" @click="toggleRecovery">
+          {{ useRecovery ? t('login.useTotp') : t('login.useRecoveryCode') }}
+        </n-button>
+      </template>
+
       <template v-else>
         <h1 class="text-xl font-bold text-slate-900 dark:text-white">
           {{ t('sso.callbackFailed') }}
@@ -45,15 +78,20 @@ import { useI18n } from 'vue-i18n'
 import DocMindMark from '@/components/brand/DocMindMark.vue'
 import { useUserStore } from '@/stores/user'
 import { resolvePostAuthTarget } from '@/utils/postAuthRedirect'
-import { NButton, NSpin } from 'naive-ui'
+import { NButton, NInput, NSpin } from 'naive-ui'
 
 const route = useRoute()
 const router = useRouter()
 const { t } = useI18n()
 const userStore = useUserStore()
 
-const status = ref<'loading' | 'success' | 'error'>('loading')
+const status = ref<'loading' | 'success' | 'mfa' | 'error'>('loading')
 const errorText = ref('')
+const exchangeCode = ref('')
+const mfaCode = ref('')
+const useRecovery = ref(false)
+const mfaError = ref('')
+const submitting = ref(false)
 
 const errorMessageKey = (code: string): string => {
   if (code === 'sso_denied') return 'sso.errors.denied'
@@ -64,7 +102,49 @@ const errorMessageKey = (code: string): string => {
   return 'sso.errors.failed'
 }
 
+const applySuccess = async () => {
+  status.value = 'success'
+  const target = resolvePostAuthTarget(
+    typeof route.query.return_to === 'string' ? route.query.return_to : undefined
+  )
+  await router.replace(target)
+}
+
 const goLogin = () => router.replace({ name: 'Login' })
+
+const toggleRecovery = () => {
+  useRecovery.value = !useRecovery.value
+  mfaCode.value = ''
+  mfaError.value = ''
+}
+
+// 批次七十五 H-01：SSO 兑换同样要求 MFA；一次性 code 在第二次请求前保持有效。
+const submitMfa = async () => {
+  if (submitting.value) return
+  if (!mfaCode.value.trim()) {
+    mfaError.value = t('login.mfaCodeRequired')
+    return
+  }
+  submitting.value = true
+  mfaError.value = ''
+  try {
+    const result = await userStore.completeSsoLogin(
+      exchangeCode.value,
+      useRecovery.value
+        ? { recovery_code: mfaCode.value.trim() }
+        : { totp_code: mfaCode.value.trim() }
+    )
+    if (result.success) {
+      await applySuccess()
+      return
+    }
+    mfaError.value = result.mfaRequired
+      ? t('login.mfaRequiredHint')
+      : t('sso.errors.failed')
+  } finally {
+    submitting.value = false
+  }
+}
 
 onMounted(async () => {
   const error = typeof route.query.error === 'string' ? route.query.error : ''
@@ -76,19 +156,20 @@ onMounted(async () => {
     return
   }
 
+  exchangeCode.value = code
   // One-time code exchange happens strictly via POST (token never in URL).
   const result = await userStore.completeSsoLogin(code)
   if (!result.success) {
+    if (result.mfaRequired) {
+      status.value = 'mfa'
+      return
+    }
     status.value = 'error'
     // 不直接展示后端/传输层文本（可能是中文或 "Network Error"）；统一四语错误。
     errorText.value = t('sso.errors.failed')
     return
   }
 
-  status.value = 'success'
-  const target = resolvePostAuthTarget(
-    typeof route.query.return_to === 'string' ? route.query.return_to : undefined
-  )
-  await router.replace(target)
+  await applySuccess()
 })
 </script>

@@ -84,8 +84,15 @@ export function getUserProfile() {
  * token 绝不进 URL；code 只能消费一次。`X-Silent-Error` +
  * `_skipAuthRefresh`：错误由回调页统一呈现，且此时尚未登录，
  * 401 不得触发「刷新→自动登出」链。
+ *
+ * 批次七十五 H-01：启用 MFA 的账号第一次不带验证码调用会得到
+ * MFA_REQUIRED（code 不会被消费），客户端带 totp_code/recovery_code
+ * 重试同一 code 完成第二因子。
  */
-export function exchangeSsoCode(code: string) {
+export function exchangeSsoCode(
+  code: string,
+  mfa?: { totp_code?: string; recovery_code?: string }
+) {
   const config = {
     headers: { 'X-Silent-Error': '1' },
     _skipAuthRefresh: true,
@@ -98,7 +105,7 @@ export function exchangeSsoCode(code: string) {
     expires_in: number
     refresh_token: string
     user_info: UserInfo
-  }>>('/auth/sso/exchange', { code }, config)
+  }>>('/auth/sso/exchange', { code, ...(mfa ?? {}) }, config)
 }
 
 // ── 批次六十八：两步验证（TOTP） ──────────────────────────────────────

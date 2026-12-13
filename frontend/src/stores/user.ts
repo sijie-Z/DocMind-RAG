@@ -304,9 +304,14 @@ export const useUserStore = defineStore('user', () => {
   }
 
   // 企业 SSO 回调：一次性 code 换 token；失败由回调页展示，不在此弹全局 toast。
-  const completeSsoLogin = async (code: string) => {
+  // 批次七十五 H-01：启用 MFA 的账号返回 MFA_REQUIRED（code 未消费），
+  // 回调页据此展示验证码输入框并用同一 code 重试。
+  const completeSsoLogin = async (
+    code: string,
+    mfa?: { totp_code?: string; recovery_code?: string }
+  ) => {
     try {
-      const response = await exchangeSsoCode(code)
+      const response = mfa ? await exchangeSsoCode(code, mfa) : await exchangeSsoCode(code)
       const raw = response.data as unknown as Record<string, unknown>
       const payload = (raw?.data as Record<string, unknown>) ?? raw
       // SSO exchange 必须一次返回完整身份；缺失时不得先落 token（避免半登录态）。
@@ -316,8 +321,17 @@ export const useUserStore = defineStore('user', () => {
       await _applyTokenPayload(payload, { sso: true })
       return { success: true as const }
     } catch (error: unknown) {
+      const errorCode = (error as AxiosError<{ error_code?: string }>)?.response?.data?.error_code
+      if (errorCode === 'MFA_REQUIRED') {
+        return {
+          success: false as const,
+          mfaRequired: true as const,
+          message: _extractErrorMessage(error, '')
+        }
+      }
       return {
         success: false as const,
+        mfaRequired: false as const,
         message: _extractErrorMessage(error, 'SSO login failed')
       }
     }
