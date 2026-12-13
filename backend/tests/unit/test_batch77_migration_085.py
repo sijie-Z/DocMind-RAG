@@ -1,0 +1,301 @@
+"""迁移 085（审批决定账本规范化 + 调度租约 + 评测索引）。
+
+覆盖：单头且紧接 084；规范表/租约表结构、索引、唯一约束；JSON 账本回填
+（含重复动作保留最新、畸形记录跳过、无组织任务跳过）；重复 upgrade 幂等；
+downgrade 只回收本迁移对象、保留存量行；ORM create_all 与 alembic 同形。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+
+import sqlalchemy as sa
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+
+from alembic import command
+
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
+PREV_REV = "084_multi_agent_orchestration"
+NEW_REV = "085_approval_ledger"
+DECISIONS = "agent_task_approval_decisions"
+LEASES = "workflow_scheduler_leases"
+
+DECISION_COLUMNS: dict[str, tuple[str, int]] = {
+    "id": ("INTEGER", 1),
+    "organization_id": ("INTEGER", 1),
+    "user_id": ("INTEGER", 1),
+    "session_id": ("VARCHAR(36)", 0),
+    "task_id": ("VARCHAR(36)", 1),
+    "args_hash": ("VARCHAR(64)", 1),
+    "tool_name": ("VARCHAR(128)", 1),
+    "decision": ("VARCHAR(16)", 1),
+    "requested_at_epoch": ("FLOAT", 0),
+    "sort_epoch": ("FLOAT", 1),
+    "decided_at": ("DATETIME", 0),
+    "decided_by": ("INTEGER", 0),
+    "risk_level": ("VARCHAR(16)", 0),
+    "reason_code": ("VARCHAR(64)", 0),
+    "args_summary": ("JSON", 0),
+    "args_redacted": ("BOOLEAN", 1),
+    "expires_at_epoch": ("FLOAT", 0),
+    "created_at": ("DATETIME", 1),
+    "updated_at": ("DATETIME", 1),
+}
+LEASE_COLUMNS: dict[str, tuple[str, int]] = {
+    "name": ("VARCHAR(64)", 1),
+    "owner": ("VARCHAR(128)", 0),
+    "expires_at": ("DATETIME", 0),
+    "updated_at": ("DATETIME", 1),
+}
+DECISION_INDEXES = {
+    "ix_agent_task_approval_decisions_org_sort",
+    "ix_agent_task_approval_decisions_org_user_sort",
+    "ix_agent_task_approval_decisions_org_decision_sort",
+    "ix_agent_task_approval_decisions_task",
+}
+EVAL_INDEXES = {
+    ("eval_online_samples", "ix_eval_online_samples_org_captured_id"),
+    ("eval_dataset_cases", "ix_eval_dataset_cases_dataset_id_id"),
+}
+
+
+def _cfg() -> Config:
+    cfg = Config(str(BACKEND_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(BACKEND_ROOT / "alembic"))
+    return cfg
+
+
+def _table_names(db_path: Path) -> set[str]:
+    with sqlite3.connect(str(db_path)) as conn:
+        return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _columns(db_path: Path, table: str) -> dict[str, tuple[str, int]]:
+    with sqlite3.connect(str(db_path)) as conn:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {row[1]: (str(row[2]).upper(), int(row[3])) for row in rows}
+
+
+def _index_names(db_path: Path, table: str) -> set[str]:
+    with sqlite3.connect(str(db_path)) as conn:
+        return {row[1] for row in conn.execute(f"PRAGMA index_list({table})").fetchall()}
+
+
+def _seed_legacy(db_path: Path) -> None:
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO users "
+            "(id, username, email, hashed_password, role, is_active, is_superuser, "
+            "created_at, updated_at) "
+            "VALUES (7, 'u7', 'u7@example.com', 'x', 'admin', 1, 0, "
+            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        )
+        conn.execute(
+            "INSERT INTO organizations "
+            "(id, name, color, is_private, level, sort_order, owner_id, "
+            "created_at, updated_at) "
+            "VALUES (1, 'Org85', '#000000', 0, 0, 0, 7, "
+            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        )
+        conn.commit()
+    # AgentTask 行通过 ORM 写入（109 张表的列默认值/枚举由模型负责）。
+    from app.models.agent_task import AgentTask, TaskStatus
+
+    engine = sa.create_engine(f"sqlite:///{db_path.as_posix()}")
+    try:
+        with sa.orm.Session(engine) as session:
+            session.add_all(
+                [
+                    AgentTask(
+                        id="task77",
+                        user_id=7,
+                        organization_id=1,
+                        session_id="sess-77",
+                        status=TaskStatus.COMPLETED,
+                        query="q",
+                        context_snapshot={
+                            "run": {
+                                "approval_decisions": [
+                                    {
+                                        "tool_name": "execute_sql",
+                                        "args_hash": "a" * 16,
+                                        "decision": "approve",
+                                        "requested_at": 1000.0,
+                                        "decided_at": "2026-01-01T00:00:00Z",
+                                        "decided_by": 7,
+                                        "risk_level": "high",
+                                        "reason_code": "high_risk_tool",
+                                        "args_summary": ["query=[REDACTED]"],
+                                        "args_redacted": True,
+                                    },
+                                    {
+                                        "tool_name": "execute_sql",
+                                        "args_hash": "a" * 16,
+                                        "decision": "deny",
+                                        "requested_at": 1000.0,
+                                        "decided_at": "2026-01-02T00:00:00Z",
+                                        "decided_by": 7,
+                                    },
+                                    {
+                                        "tool_name": "call_api",
+                                        "args_hash": "b" * 16,
+                                        "decision": "approve",
+                                        "decided_at": "2026-01-03T00:00:00Z",
+                                        "decided_by": 7,
+                                    },
+                                    {"tool_name": "broken"},
+                                ]
+                            }
+                        },
+                    ),
+                    AgentTask(
+                        id="task-null-org",
+                        user_id=7,
+                        organization_id=None,
+                        status=TaskStatus.COMPLETED,
+                        query="q",
+                        context_snapshot={
+                            "run": {
+                                "approval_decisions": [
+                                    {
+                                        "tool_name": "execute_sql",
+                                        "args_hash": "c" * 16,
+                                        "decision": "approve",
+                                    }
+                                ]
+                            }
+                        },
+                    ),
+                ]
+            )
+            session.commit()
+    finally:
+        engine.dispose()
+
+
+def _decision_rows(db_path: Path):
+    with sqlite3.connect(str(db_path)) as conn:
+        return conn.execute(
+            f"SELECT task_id, args_hash, decision, sort_epoch, tool_name, args_redacted "
+            f"FROM {DECISIONS} ORDER BY args_hash"
+        ).fetchall()
+
+
+def _assert_upgraded(db_path: Path) -> None:
+    tables = _table_names(db_path)
+    assert tables >= {DECISIONS, LEASES}
+    assert _columns(db_path, DECISIONS) == DECISION_COLUMNS
+    assert _columns(db_path, LEASES) == LEASE_COLUMNS
+    assert _index_names(db_path, DECISIONS) >= DECISION_INDEXES
+    for table, index in EVAL_INDEXES:
+        assert index in _index_names(db_path, table)
+    rows = _decision_rows(db_path)
+    assert len(rows) == 2, f"回填应为 2 条（重复动作保留最新、畸形/无组织跳过），实际 {rows}"
+    assert rows[0][1:4] == ("a" * 16, "deny", 1000.0), "重复动作必须保留最新决定"
+    assert rows[1][1:4] == ("b" * 16, "approve", 1767398400.0), "缺 requested_at 时用 decided_at"
+    with sqlite3.connect(str(db_path)) as conn:
+        try:
+            conn.execute(
+                f"INSERT INTO {DECISIONS} "
+                "(organization_id, user_id, task_id, args_hash, tool_name, decision, "
+                "sort_epoch, args_redacted, created_at, updated_at) "
+                "VALUES (1, 7, 'task77', 'd'*16, 'x', 'approve', 1.0, 1, "
+                "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            conn.execute(
+                f"INSERT INTO {DECISIONS} "
+                "(organization_id, user_id, task_id, args_hash, tool_name, decision, "
+                "sort_epoch, args_redacted, created_at, updated_at) "
+                "VALUES (1, 7, 'task77', 'd'*16, 'x', 'approve', 1.0, 1, "
+                "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+        except sqlite3.IntegrityError:
+            pass
+        else:  # pragma: no cover
+            raise AssertionError("uq_agent_task_approval_decisions_task_hash 未生效")
+        conn.rollback()
+
+
+def _assert_downgraded(db_path: Path) -> None:
+    tables = _table_names(db_path)
+    assert not ({DECISIONS, LEASES} & tables)
+    for table, index in EVAL_INDEXES:
+        assert index not in _index_names(db_path, table)
+    with sqlite3.connect(str(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM agent_tasks").fetchone()[0] == 2
+
+
+def test_migration_085_single_head_and_round_trip(tmp_path, monkeypatch):
+    from app.core.config import settings
+
+    db_path = tmp_path / "mig_approval_085.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    cfg = _cfg()
+
+    script = ScriptDirectory.from_config(cfg)
+    heads = script.get_heads()
+    assert len(heads) == 1, f"迁移必须单头，实际 {heads}"
+    chain = [rev.revision for rev in script.iterate_revisions(heads[0], "base")]
+    assert NEW_REV in chain and PREV_REV in chain
+    assert chain.index(PREV_REV) == chain.index(NEW_REV) + 1, "085 必须紧接 084"
+    assert len(NEW_REV) <= 32, "revision id 必须 <= 32（MySQL version_num VARCHAR(32)）"
+
+    command.upgrade(cfg, PREV_REV)
+    _seed_legacy(db_path)
+    assert DECISIONS not in _table_names(db_path)
+
+    command.upgrade(cfg, NEW_REV)
+    _assert_upgraded(db_path)
+
+    # 重复 upgrade 幂等（半应用/重放不重复回填）。
+    command.upgrade(cfg, NEW_REV)
+    _assert_upgraded(db_path)
+
+    command.downgrade(cfg, PREV_REV)
+    _assert_downgraded(db_path)
+    command.downgrade(cfg, PREV_REV)
+
+    command.upgrade(cfg, NEW_REV)
+    _assert_upgraded(db_path)
+
+
+def test_orm_create_all_matches_migration_085(tmp_path):
+    from app.models import Base
+
+    db_path = tmp_path / "orm_parity_085.db"
+    engine = sa.create_engine(f"sqlite:///{db_path.as_posix()}")
+    try:
+        Base.metadata.create_all(engine)
+    finally:
+        engine.dispose()
+    assert _columns(db_path, DECISIONS) == DECISION_COLUMNS
+    assert _columns(db_path, LEASES) == LEASE_COLUMNS
+    assert _index_names(db_path, DECISIONS) >= DECISION_INDEXES
+    for table, index in EVAL_INDEXES:
+        assert index in _index_names(db_path, table)
+
+
+def test_approval_decision_model_matches_migration_085():
+    from app.models.agent_task import AgentTaskApprovalDecision
+    from app.models.workflow_trigger import WorkflowSchedulerLease
+
+    table = AgentTaskApprovalDecision.__table__
+    assert set(table.columns.keys()) == set(DECISION_COLUMNS)
+    assert {index.name for index in table.indexes} >= DECISION_INDEXES
+    unique_names = {
+        constraint.name
+        for constraint in table.constraints
+        if isinstance(constraint, sa.UniqueConstraint)
+    }
+    assert "uq_agent_task_approval_decisions_task_hash" in unique_names
+    assert table.c.sort_epoch.nullable is False
+    assert table.c.organization_id.nullable is False
+
+    lease = WorkflowSchedulerLease.__table__
+    assert set(lease.columns.keys()) == set(LEASE_COLUMNS)
+    assert lease.c.expires_at.nullable is True
+    assert isinstance(lease.c.expires_at.type, sa.DateTime)
+    assert datetime(2026, 1, 1)  # 明确 datetime 类型可用（避免误用字符串列）

@@ -1456,10 +1456,10 @@ async def apply_approval_decision(
                     .values(**values)
                     .execution_options(synchronize_session=False)
                 )
-                await db.commit()
                 if result.rowcount != 1:
                     # 输了竞争（取消先落 / 另一应答先落 / 外部状态变化）——
                     # 绝不覆盖赢家，按当前真实状态回 409。
+                    await db.rollback()
                     db.expire_all()
                     fresh = await _load_task_row(db, task_id)
                     if fresh is None:
@@ -1473,6 +1473,15 @@ async def apply_approval_decision(
                         f"任务当前状态为 {fresh.status.value}，没有待审批的请求",
                         detail={"task_id": task_id, "state": fresh.status.value},
                     )
+                # 批次七十七：CAS 赢家与快照在同一事务写入规范化读模型
+                # （唯一 (task_id,args_hash)）。CAS 输家已回滚，不会留下
+                # 「决定没赢但账本多一行」的脏投影。
+                from app.services.approval_inbox_service import (
+                    record_approval_decision,
+                )
+
+                await record_approval_decision(db, task=task, record=record)
+                await db.commit()
 
                 # 会话对象与 CAS 结果对齐（update 使用了 synchronize_session=False）。
                 # 仍走状态机：对象当前态是 CAS 前读到的 WAITING_APPROVAL，
