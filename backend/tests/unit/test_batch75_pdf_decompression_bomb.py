@@ -706,7 +706,19 @@ async def test_child_crash_maps_to_document_parse_failed():
         await document_parser.parse_pdf_isolated(
             "ignored.pdf", "auto", timeout_seconds=60, entry=_crash_entry
         )
-    assert exc.value.reason == "subprocess_exit"
+    # Linux spawn: poll() 看到 EOF → recv() EOFError；Windows: BrokenPipeError。
+    # 两者都必须归类为子进程退出，断言兼容两平台且 reason 可诊断。
+    assert exc.value.reason in {"subprocess_exit", "subprocess_communication"}, exc.value.reason
+    assert str(exc.value)
+
+
+def test_pipe_failure_reason_is_cross_platform():
+    from app.services.document_parser import _pdf_pipe_failure_reason
+
+    assert _pdf_pipe_failure_reason(EOFError(), False) == "subprocess_exit"
+    assert _pdf_pipe_failure_reason(BrokenPipeError(), False) == "subprocess_exit"
+    assert _pdf_pipe_failure_reason(BrokenPipeError(), True) == "subprocess_communication"
+    assert _pdf_pipe_failure_reason(TimeoutError(), True) == "subprocess_communication"
 
 
 @pytest.mark.asyncio

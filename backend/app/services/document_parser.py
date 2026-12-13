@@ -973,6 +973,21 @@ def _pdf_parse_subprocess_entry(
             pass
 
 
+def _pdf_pipe_failure_reason(exc: BaseException, process_alive: bool) -> str:
+    """管道读取失败的跨平台分类。
+
+    Windows 子进程退出时 ``poll()`` 抛 BrokenPipeError；Linux spawn 下
+    ``poll()`` 往往返回 True（EOF 可读），随后 ``recv()`` 抛 EOFError。
+    两者都是「子进程已退出」，必须统一成 subprocess_exit，避免 CI 与本地
+    断言漂移。超时/进程仍存活的 OSError 才是通信失败。
+    """
+    if isinstance(exc, EOFError):
+        return "subprocess_exit"
+    if isinstance(exc, TimeoutError):
+        return "subprocess_communication"
+    return "subprocess_exit" if not process_alive else "subprocess_communication"
+
+
 async def parse_pdf_isolated(
     file_path: str,
     profile: str = "auto",
@@ -1014,18 +1029,28 @@ async def parse_pdf_isolated(
         while True:
             try:
                 has_data = parent_conn.poll()
-            except (OSError, EOFError):
-                raise DocumentParseFailedError(
-                    "PDF 解析子进程异常退出", reason="subprocess_exit"
-                ) from None
+            except (OSError, EOFError) as exc:
+                reason = _pdf_pipe_failure_reason(exc, process.is_alive())
+                text = (
+                    "PDF 解析子进程异常退出"
+                    if reason == "subprocess_exit"
+                    else "PDF 解析子进程通信失败"
+                )
+                raise DocumentParseFailedError(text, reason=reason) from None
             if has_data:
                 try:
-                    # 结果可能较大；recv 放线程避免阻塞事件循环。
-                    message = await asyncio.wait_for(asyncio.to_thread(parent_conn.recv), timeout=5)
-                except (TimeoutError, EOFError, OSError):
-                    raise DocumentParseFailedError(
-                        "PDF 解析子进程通信失败", reason="subprocess_communication"
-                    ) from None
+                    # 结果可能较大；recv 放线程避免阻塞事件循环，且始终有超时。
+                    message = await asyncio.wait_for(
+                        asyncio.to_thread(parent_conn.recv), timeout=30
+                    )
+                except (TimeoutError, EOFError, OSError) as exc:
+                    reason = _pdf_pipe_failure_reason(exc, process.is_alive())
+                    text = (
+                        "PDF 解析子进程异常退出"
+                        if reason == "subprocess_exit"
+                        else "PDF 解析子进程通信失败"
+                    )
+                    raise DocumentParseFailedError(text, reason=reason) from None
                 kind = message[0]
                 if kind == "ok":
                     _, result, usage_records = message
