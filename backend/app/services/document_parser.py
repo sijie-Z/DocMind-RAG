@@ -11,6 +11,7 @@ import re
 import shutil
 import tempfile
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Literal
 
@@ -87,6 +88,409 @@ _PDF_MAX_PAGES = 500
 _PDF_MAX_PAGE_DIMENSION_POINTS = 14400.0  # 200 英寸（PDF 规范的页面上限）
 _PPTX_MAX_SLIDES = 1000
 _XLSX_MAX_ROWS = 100_000
+
+# ── PDF 流有界解压（批次七十五 H-05，闭合上一轮 H-04）──────────────────
+# pdfminer 的 Flate/LZW/RunLength 解码没有输出上限：约 1MB 的高压缩比流
+# 可在 zlib.decompress 阶段膨胀到 GB 级，页数/字符上限都在解压**之后**才
+# 能检查。这里在交给 pdfplumber/pdfminer **之前**按 PDF 语法扫描 stream，
+# 用有界解码器（max_length / 输出预算）先走一遍：超限一律 413，绝不进入
+# 无界解压。常量保持模块级，测试可 monkeypatch 构造边界。
+_PDF_MAX_DECODED_STREAM_BYTES = 128 * 1024 * 1024  # 单文档解码后总字节预算
+_PDF_MAX_SINGLE_STREAM_BYTES = 64 * 1024 * 1024  # 单条流解码上限
+_PDF_MAX_STREAM_INPUT_BYTES = 256 * 1024 * 1024  # 扫描期原始流字节总上限
+_PDF_MAX_STREAM_COUNT = 20_000  # 流数量上限（结构洪泛）
+_PDF_STREAM_DICT_LOOKBACK_BYTES = 1024 * 1024  # 单条流向前找字典的窗口
+_PDF_LZW_MAX_CODES = 4_000_000  # LZW 码字数量上限（CPU/字典内存）
+
+_PDF_WS_BYTES = frozenset(b" \t\r\n\f\x00")
+_PDF_STREAM_KW_RE = re.compile(rb"(?<![A-Za-z0-9_])stream[ \t]*(?:\r\n|\n|\r)")
+_PDF_LENGTH_RE = re.compile(rb"/Length\s+(\d{1,10})(?!\d)")
+_PDF_FILTER_KEY_RE = re.compile(rb"/(?:Filter|F)(?![A-Za-z0-9])")
+_PDF_FILTER_NAME_RE = re.compile(
+    rb"/(FlateDecode|Fl|LZWDecode|LZW|ASCII85Decode|A85|ASCIIHexDecode|AHx"
+    rb"|RunLengthDecode|RL|CCITTFaxDecode|CCF|DCTDecode|DCT|JBIG2Decode|JPXDecode|Crypt)"
+    rb"(?![A-Za-z0-9])"
+)
+_PDF_INFLATE_FILTERS = frozenset({"FlateDecode", "Fl", "LZWDecode", "LZW"})
+_PDF_OTHER_DECODE_FILTERS = frozenset(
+    {"ASCII85Decode", "A85", "ASCIIHexDecode", "AHx", "RunLengthDecode", "RL"}
+)
+
+
+def _pdf_looks_like_zlib(data, start: int) -> bool:
+    """stream 数据前两字节是否符合 zlib 头（CMF/FLG 校验）。
+
+    用于「字典没定位到 /Filter」的兜底：即便攻击者用超长注释把 /Filter
+    藏在字典定位窗口之外，只要是真的 Flate 流，数据本身仍带 zlib 头，
+    有界预检依然能拦住解压炸弹。
+    """
+    if start + 2 > len(data):
+        return False
+    cmf = data[start]
+    flg = data[start + 1]
+    return (cmf & 0x0F) == 8 and ((cmf << 8) | flg) % 31 == 0
+
+
+def _pdf_stream_dict_range(data, pos: int) -> tuple[int, int] | None:
+    """定位 ``stream`` 关键字前紧邻的字典 ``<< ... >>`` 字节区间。
+
+    使用 rfind（C 实现）在 mmap/bytes 上反向匹配，避免把每个流的 1MB
+    回看窗口切片复制（大量流时会造成二次方内存开销）。
+    """
+    low = max(0, pos - _PDF_STREAM_DICT_LOOKBACK_BYTES)
+    close = data.rfind(b">>", low, pos)
+    if close < 0:
+        return None
+    depth = 0
+    cursor = close
+    guard = 0
+    while True:
+        open_idx = data.rfind(b"<<", low, cursor)
+        close_idx = data.rfind(b">>", low, cursor)
+        if open_idx < 0 and close_idx < 0:
+            return None
+        if open_idx >= 0 and open_idx == 0:
+            # 文件起始的 <<：不能再有更外层字典，直接作为匹配开括号。
+            return 0, close + 2
+        if open_idx > close_idx:
+            depth -= 1
+            if depth < 0:
+                return open_idx, close + 2
+            cursor = open_idx
+        else:
+            depth += 1
+            cursor = close_idx
+        guard += 1
+        if guard > 20_000:
+            return None
+
+
+def _pdf_filters_in_range(data, start: int, end: int) -> list[str]:
+    """从 stream 字典区间提取过滤器名（保持 PDF 解码顺序）。"""
+    match = _PDF_FILTER_KEY_RE.search(data, start, end)
+    if match is None:
+        return []
+    cursor = match.end()
+    limit = min(end, cursor + 4096)
+    while cursor < limit and data[cursor] in _PDF_WS_BYTES:
+        cursor += 1
+    if cursor < limit and data[cursor : cursor + 1] == b"[":
+        close = data.find(b"]", cursor, limit)
+        scan_end = close + 1 if close >= 0 else limit
+        return [
+            name.decode("ascii") for name in _PDF_FILTER_NAME_RE.findall(data, cursor, scan_end)
+        ]
+    name_match = _PDF_FILTER_NAME_RE.match(data, cursor, limit)
+    return [name_match.group(1).decode("ascii")] if name_match else []
+
+
+def _pdf_inflate_bounded(data: bytes, limit: int) -> tuple[bytes | None, int]:
+    """有界 zlib 解压：输出超过 limit 立即抛资源上限。
+
+    损坏数据返回 ``(None, partial_size)``——交给 pdfminer 按它自己的
+    容错语义处理（这不是「解压炸弹」）。每次 decompress 用 max_length
+    限制输出，内存峰值不超过 limit（而不是整块 GB 级 bytes）。
+    """
+    if not data:
+        return b"", 0
+    decompressor = zlib.decompressobj()
+    chunks: list[bytes] = []
+    total = 0
+    pending = data
+    step = 1024 * 1024
+    guard = 0
+    while True:
+        try:
+            chunk = decompressor.decompress(pending, min(step, limit - total + 1))
+        except zlib.error:
+            return None, total
+        if chunk:
+            total += len(chunk)
+            if total > limit:
+                raise _limit_error(
+                    f"PDF 流解压超过上限（>{limit} 字节）",
+                    limit_type="pdf_decompressed_stream_bytes",
+                    limit=limit,
+                )
+            chunks.append(chunk)
+        if decompressor.eof:
+            break
+        next_pending = decompressor.unconsumed_tail
+        if not next_pending or next_pending == pending:
+            break
+        pending = next_pending
+        guard += 1
+        if guard > len(data) + 1024:
+            break
+    return b"".join(chunks), total
+
+
+def _pdf_lzw_bounded(data: bytes, limit: int) -> tuple[bytes | None, int]:
+    """有界 PDF LZW 解码（输出预算 + 码字数上限 + 字典上限 4096）。
+
+    与 pdfminer.lzw 的位序/宽度切换（EarlyChange=1）一致；区别是任何
+    维度超限都 fail-closed，且输出不会先拼成无界 bytes。
+    """
+    if not data:
+        return b"", 0
+    total_bits = len(data) * 8
+    bitpos = 0
+    table: list[bytes | None] = [bytes((value,)) for value in range(256)] + [None, None]
+    prev: bytes | None = b""
+    chunks: list[bytes] = []
+    total = 0
+    codes = 0
+    nbits = 9
+
+    def read_code(bits: int) -> int:
+        nonlocal bitpos
+        if bitpos + bits > total_bits:
+            raise EOFError
+        value = 0
+        for _ in range(bits):
+            byte = data[bitpos >> 3]
+            value = (value << 1) | ((byte >> (7 - (bitpos & 7))) & 1)
+            bitpos += 1
+        return value
+
+    while True:
+        try:
+            code = read_code(nbits)
+        except EOFError:
+            break
+        codes += 1
+        if codes > _PDF_LZW_MAX_CODES:
+            raise _limit_error(
+                f"PDF LZW 码字数量超过上限（>{_PDF_LZW_MAX_CODES}）",
+                limit_type="pdf_lzw_codes",
+                limit=_PDF_LZW_MAX_CODES,
+            )
+        if code == 256:  # clear
+            table = [bytes((value,)) for value in range(256)] + [None, None]
+            prev = b""
+            nbits = 9
+            continue
+        if code == 257:  # EOD
+            break
+        if prev == b"" or prev is None:
+            if code >= len(table) or table[code] is None:
+                break
+            entry = table[code]
+        elif code < len(table) and table[code] is not None:
+            entry = table[code]
+            if len(table) < 4096:
+                table.append(prev + entry[:1])
+        elif code == len(table):
+            entry = prev + prev[:1]
+            if len(table) < 4096:
+                table.append(entry)
+        else:
+            break
+        total += len(entry)
+        if total > limit:
+            raise _limit_error(
+                f"PDF 流解压超过上限（>{limit} 字节）",
+                limit_type="pdf_decompressed_stream_bytes",
+                limit=limit,
+            )
+        chunks.append(entry)
+        prev = entry
+        table_len = len(table)
+        if table_len == 511:
+            nbits = 10
+        elif table_len == 1023:
+            nbits = 11
+        elif table_len == 2047:
+            nbits = 12
+    return b"".join(chunks), total
+
+
+def _pdf_runlength_bounded(data: bytes, limit: int) -> tuple[bytes | None, int]:
+    """有界 RunLength 解码（每字节最多膨胀 128 倍）。"""
+    if not data:
+        return b"", 0
+    chunks: list[bytes] = []
+    total = 0
+    index = 0
+    length = len(data)
+    while index < length:
+        control = data[index]
+        index += 1
+        if control == 128:
+            break
+        if control < 128:
+            count = control + 1
+            chunk = data[index : index + count]
+            index += len(chunk)
+        else:
+            if index >= length:
+                break
+            chunk = bytes((data[index],)) * (257 - control)
+            index += 1
+        total += len(chunk)
+        if total > limit:
+            raise _limit_error(
+                f"PDF 流解压超过上限（>{limit} 字节）",
+                limit_type="pdf_decompressed_stream_bytes",
+                limit=limit,
+            )
+        chunks.append(chunk)
+    return b"".join(chunks), total
+
+
+def _pdf_decode_stream_chain(data: bytes, filters: list[str], budget: int) -> int:
+    """按解码顺序执行过滤器链，返回该流解码后的总字节数（有界）。"""
+    limit = min(_PDF_MAX_SINGLE_STREAM_BYTES, budget)
+    total = 0
+    current = data
+    for name in filters:
+        remaining = limit - total
+        if remaining <= 0:
+            raise _limit_error(
+                "PDF 流解压超过上限", limit_type="pdf_decompressed_stream_bytes", limit=limit
+            )
+        if name in ("FlateDecode", "Fl"):
+            decoded, size = _pdf_inflate_bounded(current, remaining)
+        elif name in ("LZWDecode", "LZW"):
+            decoded, size = _pdf_lzw_bounded(current, remaining)
+        elif name in ("RunLengthDecode", "RL"):
+            decoded, size = _pdf_runlength_bounded(current, remaining)
+        elif name in ("ASCII85Decode", "A85"):
+            try:
+                from pdfminer.ascii85 import ascii85decode
+
+                decoded = ascii85decode(current)
+            except Exception:  # noqa: BLE001 — 损坏数据交给 pdfminer
+                return total
+            size = len(decoded)
+        elif name in ("ASCIIHexDecode", "AHx"):
+            try:
+                from pdfminer.ascii85 import asciihexdecode
+
+                decoded = asciihexdecode(current)
+            except Exception:  # noqa: BLE001
+                return total
+            size = len(decoded)
+        else:
+            # DCT/JBIG2/JPX 在 pdfminer 中是 pass-through（数据原样进入下一个
+            # 过滤器），Crypt 会在解码前被拒绝。继续沿链检查后续 Flate/LZW：
+            # 否则 ["DCTDecode","FlateDecode"] 这类链可绕过解压预算。
+            # CCITT 由 pdfminer 真正解码，无法在此用低成本模型限界，保守返回。
+            if name in ("CCITTFaxDecode", "CCF"):
+                return total
+            total += len(current)
+            if total > limit:
+                raise _limit_error(
+                    "PDF 流解压超过上限",
+                    limit_type="pdf_decompressed_stream_bytes",
+                    limit=limit,
+                )
+            continue
+        if decoded is None:
+            return total
+        total += size
+        if total > limit:
+            raise _limit_error(
+                "PDF 流解压超过上限",
+                limit_type="pdf_decompressed_stream_bytes",
+                limit=limit,
+            )
+        current = decoded
+    return total
+
+
+def _preflight_pdf_streams(file_path: str) -> None:
+    """在 pdfplumber/pdfminer 之前做有界解压预检（批次七十五 H-05）。
+
+    - 扫描所有 ``stream`` 块，按字典里的 /Filter 链有界解码；
+    - 找不到 /Filter 时按 zlib 头兜底（防注释把字典藏出定位窗口）；
+    - 单流/单文档/原始流总量/流数量四个维度都有上限；
+    - 超限抛 ``DocumentResourceLimitError``（调用方映射 413）。
+    """
+    try:
+        file_size = os.path.getsize(file_path)
+    except OSError:
+        # 文件不存在/不可读：下游 pdfplumber 会按既有语义报错；预检不改变
+        # 其它错误形态（既有单测用 fake.pdf + monkeypatch pdfplumber）。
+        return
+    if file_size <= 0:
+        return
+    try:
+        import mmap
+
+        with open(file_path, "rb") as handle:
+            with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                _scan_pdf_streams(data)
+    except DocumentResourceLimitError:
+        raise
+    except (OSError, ValueError):
+        # mmap 不可用（空文件/特殊文件系统）时退回一次性读入；仍保持有界。
+        with open(file_path, "rb") as handle:
+            data_bytes = handle.read()
+        _scan_pdf_streams(data_bytes)
+
+
+def _scan_pdf_streams(data) -> None:
+    total_decoded = 0
+    total_input = 0
+    stream_count = 0
+    for match in _PDF_STREAM_KW_RE.finditer(data):
+        stream_count += 1
+        if stream_count > _PDF_MAX_STREAM_COUNT:
+            raise _limit_error(
+                f"PDF 流数量超过上限（>{_PDF_MAX_STREAM_COUNT}）",
+                limit_type="pdf_stream_count",
+                limit=_PDF_MAX_STREAM_COUNT,
+            )
+        start = match.end()
+        dict_range = _pdf_stream_dict_range(data, match.start())
+        end = len(data)
+        if dict_range is not None:
+            dict_start, dict_end = dict_range
+            length_match = _PDF_LENGTH_RE.search(data, dict_start, dict_end)
+            if length_match is not None:
+                declared = int(length_match.group(1))
+                if 0 <= declared <= len(data) - start:
+                    end = start + declared
+            filters = _pdf_filters_in_range(data, dict_start, dict_end)
+        else:
+            filters = []
+        if end == len(data):
+            found = data.find(b"endstream", start, len(data))
+            if found >= 0:
+                end = found
+        if end <= start:
+            continue
+        if filters:
+            if not any(
+                name in _PDF_INFLATE_FILTERS or name in _PDF_OTHER_DECODE_FILTERS
+                for name in filters
+            ):
+                # 纯 DCT/CCITT/JBIG2/JPX/Crypt：pdfminer 不解压，跳过。
+                continue
+        elif not _pdf_looks_like_zlib(data, start):
+            continue
+        else:
+            filters = ["FlateDecode"]
+        span = end - start
+        total_input += span
+        if total_input > _PDF_MAX_STREAM_INPUT_BYTES:
+            raise _limit_error(
+                f"PDF 流原始字节总量超过上限（>{_PDF_MAX_STREAM_INPUT_BYTES}）",
+                limit_type="pdf_stream_input_bytes",
+                limit=_PDF_MAX_STREAM_INPUT_BYTES,
+            )
+        raw = bytes(data[start:end])
+        decoded = _pdf_decode_stream_chain(
+            raw, filters, _PDF_MAX_DECODED_STREAM_BYTES - total_decoded
+        )
+        total_decoded += decoded
+        if total_decoded > _PDF_MAX_DECODED_STREAM_BYTES:
+            raise _limit_error(
+                f"PDF 全部流解压总量超过上限（>{_PDF_MAX_DECODED_STREAM_BYTES} 字节）",
+                limit_type="pdf_decompressed_total_bytes",
+                limit=_PDF_MAX_DECODED_STREAM_BYTES,
+            )
 
 
 class DocumentResourceLimitError(ValueError):
@@ -616,6 +1020,10 @@ class DocumentParser:
         页数、页面尺寸与累计字符在提取过程中 fail-closed；表格在同步侧就转成
         Markdown，异步侧只负责可选的逐页 OCR（它本身也走线程池）。
         """
+        # 批次七十五 H-05：在 pdfplumber/pdfminer 解析前先做有界流解压预检。
+        # Flate/LZW 解压发生在页树/内容流解析内部，页数/字符上限无法约束
+        # 解压阶段的内存峰值；这一步超限直接 413。
+        _preflight_pdf_streams(file_path)
         with pdfplumber.open(file_path) as pdf:
             page_count = len(pdf.pages)
             if page_count > _PDF_MAX_PAGES:
