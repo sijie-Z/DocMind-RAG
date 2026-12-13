@@ -423,6 +423,9 @@
                       </n-text>
                     </div>
 
+                    <!-- 批次七十八：审批/预算邮件偏好（站内通知保留）。 -->
+                    <NotificationPreferences />
+
                     <div class="pt-4">
                       <n-button
                         type="primary"
@@ -472,6 +475,7 @@
 <script setup lang="ts">
 import { useProfilePage } from './composables/useProfilePage'
 import MfaSettings from '@/components/identity/MfaSettings.vue'
+import NotificationPreferences from '@/components/identity/NotificationPreferences.vue'
 import {
   PersonOutline,
   MailOutline,

@@ -141,6 +141,31 @@ describe('MfaSettings', () => {
     expect(document.body.textContent).toContain('AAAAA-BBBBB')
     wrapper.unmount()
   })
+
+  it('批次七十八：强制模式下展示组织策略横幅', async () => {
+    const wrapper = mountWithMessage(MfaSettings, { enforce: true })
+    await flushPromises()
+    expect(document.querySelector('[data-testid="mfa-enforce-banner"]')).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('批次七十八：强制模式下启用后隐藏关闭入口', async () => {
+    statusMock.mockResolvedValue({
+      data: {
+        data: {
+          enabled: true,
+          enrolled: true,
+          recovery_codes_remaining: 8,
+          enabled_at: null,
+        },
+      },
+    })
+    const wrapper = mountWithMessage(MfaSettings, { enforce: true })
+    await flushPromises()
+    expect(document.querySelector('[data-testid="mfa-disable"]')).toBeNull()
+    expect(document.querySelector('[data-testid="mfa-regenerate"]')).toBeTruthy()
+    wrapper.unmount()
+  })
 })
 
 describe('InvitationManager', () => {

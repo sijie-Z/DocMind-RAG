@@ -133,6 +133,19 @@
               <n-form-item :label="t('orgSettings.fields.skillScriptsEnabled')">
                 <n-switch v-model:value="form.skillScriptsEnabled" />
               </n-form-item>
+              <!-- 批次七十八：组织级 MFA 强制与审批/预算邮件开关。 -->
+              <n-form-item :label="t('orgSettings.fields.requireMfa')">
+                <n-switch v-model:value="form.requireMfa" data-testid="org-require-mfa" />
+                <span class="ml-3 text-xs text-gray-400">{{ t('orgSettings.requireMfaHint') }}</span>
+              </n-form-item>
+              <n-form-item :label="t('orgSettings.fields.emailNotifyApproval')">
+                <n-switch v-model:value="form.emailNotifyApproval" />
+                <span class="ml-3 text-xs text-gray-400">{{ t('orgSettings.emailNotifyApprovalHint') }}</span>
+              </n-form-item>
+              <n-form-item :label="t('orgSettings.fields.emailNotifyBudget')">
+                <n-switch v-model:value="form.emailNotifyBudget" />
+                <span class="ml-3 text-xs text-gray-400">{{ t('orgSettings.emailNotifyBudgetHint') }}</span>
+              </n-form-item>
             </n-form>
             <p class="text-xs text-gray-400 mt-2">{{ t('orgSettings.toolWhitelistHint') }}</p>
             <p class="text-xs text-gray-400 mt-1">{{ t('orgSettings.skillScriptsHint') }}</p>
@@ -492,6 +505,9 @@ const form = reactive<{
   budgetAlertRecipients: string[]
   toolWhitelist: string[]
   skillScriptsEnabled: boolean
+  requireMfa: boolean
+  emailNotifyApproval: boolean
+  emailNotifyBudget: boolean
 }>({
   defaultProvider: null,
   defaultModel: null,
@@ -504,6 +520,9 @@ const form = reactive<{
   budgetAlertRecipients: [],
   toolWhitelist: [],
   skillScriptsEnabled: false,
+  requireMfa: false,
+  emailNotifyApproval: true,
+  emailNotifyBudget: true,
 })
 
 // 表单初值快照：保存时只发送真正变化的字段，避免「读一次默认值就写出一条
@@ -540,6 +559,9 @@ const settingRows = computed(() => [
   { key: 'budget_alert_recipients', label: t('orgSettings.settingNames.budgetAlertRecipients'), entry: settings.value.budget_alert_recipients },
   { key: 'tool_whitelist', label: t('orgSettings.settingNames.toolWhitelist'), entry: settings.value.tool_whitelist },
   { key: 'skill_scripts_enabled', label: t('orgSettings.settingNames.skillScriptsEnabled'), entry: settings.value.skill_scripts_enabled },
+  { key: 'require_mfa', label: t('orgSettings.settingNames.requireMfa'), entry: settings.value.require_mfa },
+  { key: 'email_notify_approval', label: t('orgSettings.settingNames.emailNotifyApproval'), entry: settings.value.email_notify_approval },
+  { key: 'email_notify_budget', label: t('orgSettings.settingNames.emailNotifyBudget'), entry: settings.value.email_notify_budget },
 ])
 
 const formatValue = (key: string, entry?: EffectiveOrganizationSetting): string => {
@@ -586,6 +608,9 @@ const applySettings = (data: {
   ).map(String)
   form.toolWhitelist = (data.settings.tool_whitelist?.value as string[] | null) ?? []
   form.skillScriptsEnabled = data.settings.skill_scripts_enabled?.value === true
+  form.requireMfa = data.settings.require_mfa?.value === true
+  form.emailNotifyApproval = data.settings.email_notify_approval?.value !== false
+  form.emailNotifyBudget = data.settings.email_notify_budget?.value !== false
   Object.assign(baseline, {
     defaultProvider: form.defaultProvider,
     defaultModel: form.defaultModel,
@@ -598,6 +623,9 @@ const applySettings = (data: {
     budgetAlertRecipients: [...form.budgetAlertRecipients],
     toolWhitelist: [...form.toolWhitelist],
     skillScriptsEnabled: form.skillScriptsEnabled,
+    requireMfa: form.requireMfa,
+    emailNotifyApproval: form.emailNotifyApproval,
+    emailNotifyBudget: form.emailNotifyBudget,
   })
 }
 
@@ -666,6 +694,15 @@ const buildPayload = (): OrganizationSettingsUpdatePayload | null => {
   }
   if (form.skillScriptsEnabled !== baseline.skillScriptsEnabled) {
     payload.skill_scripts_enabled = form.skillScriptsEnabled
+  }
+  if (form.requireMfa !== baseline.requireMfa) {
+    payload.require_mfa = form.requireMfa
+  }
+  if (form.emailNotifyApproval !== baseline.emailNotifyApproval) {
+    payload.email_notify_approval = form.emailNotifyApproval
+  }
+  if (form.emailNotifyBudget !== baseline.emailNotifyBudget) {
+    payload.email_notify_budget = form.emailNotifyBudget
   }
   return payload
 }

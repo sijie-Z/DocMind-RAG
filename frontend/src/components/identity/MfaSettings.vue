@@ -16,6 +16,15 @@
       </n-alert>
 
       <template v-if="status">
+        <n-alert
+          v-if="enforce && !status.enabled"
+          type="warning"
+          class="mb-4"
+          :show-icon="true"
+          data-testid="mfa-enforce-banner"
+        >
+          {{ t('mfa.enforcementBanner') }}
+        </n-alert>
         <div class="flex flex-col gap-3">
           <div class="flex flex-wrap items-center gap-3">
             <n-tag :type="status.enabled ? 'success' : 'default'" round>
@@ -36,7 +45,13 @@
             <n-button secondary data-testid="mfa-regenerate" @click="openRegenerate">
               {{ t('mfa.regenerate') }}
             </n-button>
-            <n-button secondary type="error" data-testid="mfa-disable" @click="openDisable">
+            <n-button
+              v-if="!enforce"
+              secondary
+              type="error"
+              data-testid="mfa-disable"
+              @click="openDisable"
+            >
               {{ t('mfa.disable') }}
             </n-button>
           </div>
@@ -170,6 +185,8 @@ import {
 
 const { t } = useI18n()
 const message = useMessage()
+const props = withDefaults(defineProps<{ enforce?: boolean }>(), { enforce: false })
+const emit = defineEmits<{ enrolled: [] }>()
 
 const loading = ref(false)
 const loadError = ref('')
@@ -254,6 +271,7 @@ function finishEnroll() {
   enrollSecret.value = ''
   qrDataUrl.value = ''
   verifyCode.value = ''
+  if (props.enforce) emit('enrolled')
 }
 
 function openDisable() {

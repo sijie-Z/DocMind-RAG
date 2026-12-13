@@ -478,6 +478,11 @@ const handleSubmit = async () => {
         mfaCode.value = ''
         message.success(t('login.loginSuccess'))
         await nextTick()
+        // 批次七十八：组织强制 MFA 且尚未绑定 → 强制绑定引导页（受限会话）。
+        if (result.mfaEnrollmentRequired) {
+          router.replace({ name: 'MfaSetup' })
+          return
+        }
         // 认证后落点统一走共享函数：合法站内 redirect（如守卫传入的 ?redirect=/chat）
         // 优先，其余（含 //evil.com、/\evil.com、/%09 等恶意变体）一律回落 /dashboard
         router.replace(resolvePostAuthTarget(route.query.redirect))
