@@ -85,6 +85,14 @@ async def delegate_task(
     tool_whitelist: list[str] | None = None,
     session_id: str | None = None,
     workspace_access: str = "rw",
+    *,
+    role_name: str | None = None,
+    role_instructions: str = "",
+    context_mode: str = "isolated",
+    allowed_tools: list[str] | None = None,
+    child_task_id: str | None = None,
+    record_usage: bool = True,
+    usage_sink: dict[str, Any] | None = None,
 ) -> AsyncGenerator[AgentEvent, None]:
     """Delegate a subtask to a child PER agent.
 
@@ -113,6 +121,31 @@ async def delegate_task(
         raise ValueError("delegate_task 缺少 user_id，拒绝无 viewer 身份派发子任务")
     if internal_system_task and user_id:
         raise ValueError("internal_system_task=True 不得同时携带真实 user_id")
+    # 批次七十四：角色路径的工具面 = 编排器算好的 effective 工具集；再与父
+    # 组织白名单取交集是纵深防御（即使调用方算错也绝不放大父权限）。
+    if allowed_tools is not None:
+        if tool_whitelist is not None:
+            parent_allowed = set(tool_whitelist)
+            effective_whitelist = [name for name in allowed_tools if name in parent_allowed]
+        else:
+            effective_whitelist = list(allowed_tools)
+    else:
+        effective_whitelist = list(tool_whitelist) if tool_whitelist is not None else None
+    if role_name is not None:
+        instructions = (role_instructions or "").strip()
+        system_prompt = (
+            f"你是 DocMind 子任务代理「{role_name}」。\n"
+            f"{instructions + chr(10) + chr(10) if instructions else ''}"
+            f"你的任务是：{task}\n\n"
+            f"{parent_context + chr(10) + chr(10) if parent_context else ''}"
+            "请使用可用工具完成任务，然后给出简洁的结论。不要做多余的分析。"
+        )
+    else:
+        system_prompt = (
+            f"你是 DocMind 子任务代理。你的任务是：{task}\n\n"
+            f"## 父代理上下文\n{parent_context}\n\n"
+            "请使用工具完成任务，然后给出简洁的结论。不要做多余的分析。"
+        )
     child_config = AgentConfig(
         model=model,
         max_iterations=max_iterations,
@@ -120,7 +153,7 @@ async def delegate_task(
         tool_tags=SUBAGENT_ALLOWED_TAGS,
         # 批次十四 C4：父白名单继续约束子代理（与 tool_tags 取交集）；
         # None 保持旧行为（仅 tag 限制），绝不放宽父代理已有的名单。
-        tool_whitelist=list(tool_whitelist) if tool_whitelist is not None else None,
+        tool_whitelist=effective_whitelist,
         # 技能（issue #200 评审 B1）：子代理上下文看不到技能工具（schema 过滤 +
         # 执行层白名单拒绝），因此技能索引注入 / 读侧提示 / 写侧学习对子代理全部关闭，
         # 避免提示词承诺一个子代理必被拒绝的工具。
@@ -129,11 +162,7 @@ async def delegate_task(
         enable_reflection=False,
         enable_memory=False,
         enable_thinking=False,
-        system_prompt_override=(
-            f"你是 DocMind 子任务代理。你的任务是：{task}\n\n"
-            f"## 父代理上下文\n{parent_context}\n\n"
-            "请使用工具完成任务，然后给出简洁的结论。不要做多余的分析。"
-        ),
+        system_prompt_override=system_prompt,
     )
 
     child_kwargs: dict[str, Any] = {
@@ -149,17 +178,30 @@ async def delegate_task(
     child = PERAgentLoop(**child_kwargs)
 
     try:
+        run_kwargs: dict[str, Any] = {}
         if session_id is not None:
-            async for event in child.run(task, session_id=session_id):
+            run_kwargs["session_id"] = session_id
+        if child_task_id is not None:
+            # 批次七十四：子执行独立 task id → LLM 调用级 JSONL / trace 可关联。
+            run_kwargs["task_id"] = child_task_id
+        if run_kwargs:
+            async for event in child.run(task, **run_kwargs):
                 yield event
         else:
             # 兼容既有 fake/子类签名：无会话上下文时不额外传参（旧行为）。
             async for event in child.run(task):
                 yield event
     finally:
+        ctx = getattr(child, "last_execution_context", None)
+        if usage_sink is not None:
+            usage = getattr(ctx, "usage_by_model", None)
+            usage_sink["usage_by_model"] = dict(usage) if isinstance(usage, dict) else {}
         # 子代理 token 归因：子循环收尾后写一行（每个 model 一条），
         # 与父代理的 _record_agent_cost 互不重叠；子任务失败也按已发生用量记账。
-        await _record_subagent_usage(child, organization_id=organization_id, user_id=user_id)
+        # 批次七十四：编排器路径关闭这里的无 task_id 记账，改由编排器带
+        # parent_run_id 归因（父 run 聚合包含子任务，且不重复计费）。
+        if record_usage:
+            await _record_subagent_usage(child, organization_id=organization_id, user_id=user_id)
 
 
 async def run_parallel_subtasks(

@@ -2924,6 +2924,11 @@ class Executor:
                         # 批次五十八：工作区访问策略随运行上下文下传；子代理继承
                         # 父策略（delegation 读取本字段），只读/禁用不可被提权。
                         "workspace_access": self.workspace_access,
+                        # 批次七十四：DAG 子任务持久化/恢复需要父 run task id；
+                        # cancel_check 用于父取消向子任务传播（可调用对象不序列化）。
+                        "task_id": self.tool_ledger_task_id,
+                        "cancel_check": self.cancel_check,
+                        "default_model": getattr(self.config, "model", None),
                     },
                 )
                 raw_result = await asyncio.wait_for(

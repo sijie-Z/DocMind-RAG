@@ -18,6 +18,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from app.agent.llm_call_reader import build_trace_tree, read_llm_calls
+from app.agent.multi_agent import (
+    MultiAgentBudgetExceededError,
+    MultiAgentCancelledError,
+    MultiAgentChildFailedError,
+    MultiAgentOrchestrator,
+    MultiAgentValidationError,
+    build_plan,
+    build_plan_from_rows,
+    parse_roles,
+    parse_task_nodes,
+    project_subagent_row,
+    project_subagent_tree,
+    strip_subagent_summaries,
+    validate_role_references,
+)
 from app.agent.observability_masking import mask_report_field
 from app.agent.replay.engine import ReplayEngine
 from app.api.v1.endpoints.knowledge_sources import require_connector_enabled
@@ -39,6 +54,10 @@ from app.exceptions import (
     AuthorizationError,
     ConflictError,
     NotFoundError,
+    ServiceUnavailableError,
+    SubagentBudgetExceededError,
+    SubagentCancelledError,
+    SubagentFailedError,
     ValidationError,
 )
 from app.models.agent_task import AgentTask, TaskStatus
@@ -66,7 +85,18 @@ from app.services.approval_inbox_service import (
 from app.services.audit_service import audit_service
 from app.services.connector_service import connector_service
 from app.services.invitation_service import invitation_service, invitation_status
+from app.services.multi_agent_service import (
+    aggregate_subagent_rows,
+    create_template,
+    delete_template,
+    get_template,
+    list_templates,
+    subagent_rows_for_parent,
+    template_roles,
+    update_template,
+)
 from app.services.organization_service import organization_service
+from app.services.organization_settings_service import organization_settings_service
 from app.services.permission_service import permission_service
 from app.services.public_kb_analytics_service import get_series
 from app.services.public_kb_service import PUBLICATION_INVALID, get_publication
@@ -1367,6 +1397,16 @@ async def get_agent_run_trace(
             "message": mask_report_field(task.last_error) if task.last_error else None,
         }
 
+    # 批次七十四：子代理树 + 子任务成本汇总。结果摘要可能含答案内容，
+    # trace 端点按既有口径不返回（只返回角色/状态/上下文模式/成本/耗时）。
+    subagent_rows = await subagent_rows_for_parent(db, org_id, task_id)
+    subagent_projections = []
+    for row in subagent_rows:
+        item = project_subagent_row(row)
+        item.pop("summary", None)
+        subagent_projections.append(item)
+    subagents = strip_subagent_summaries(project_subagent_tree(subagent_rows))
+
     return {
         "success": True,
         "data": {
@@ -1384,6 +1424,9 @@ async def get_agent_run_trace(
             "llm_calls_truncated": calls_truncated,
             "spans": spans,
             "error_summary": error_summary,
+            "subagents": subagents,
+            "subagent_flat": subagent_projections,
+            "subagent_usage": aggregate_subagent_rows(subagent_rows),
         },
     }
 
@@ -1458,6 +1501,489 @@ async def export_agent_run_trace(
     )
     filename = f"agent-trace-{_safe_task_token(task_id)}.csv"
     return _csv_response(_AGENT_TRACE_CSV_HEADER, csv_rows, filename)
+
+
+# ── 多 Agent 编排：团队模板 + 持久子任务（批次七十四）──────────────────────
+# 路径：/api/v1/organizations/{org_id}/agent-team-templates[/{id}]
+#       /api/v1/organizations/{org_id}/agent-runs/{task_id}/subagents[/recover]
+# 权限：组织管理员 + per-org VIEW_ORGANIZATION；跨组织统一 404。
+# API Key：读 chat:read、写 chat:write（缺失 scope → 403，全局 default-deny）。
+# 数据边界：trace 不返回子任务 task 原文/结果摘要；本组端点只返回角色/状态/
+# context_mode/tokens/cost/latency 与脱敏错误。
+
+
+class AgentTeamRolePayload(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    instructions: str = Field(default="", max_length=8000)
+    allowed_tools: list[str] = Field(default_factory=list, max_length=32)
+    model: str | None = Field(default=None, max_length=100)
+    context_mode: Literal["isolated", "summary", "shared"] = "isolated"
+
+
+class AgentTeamTemplateCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+    roles: list[AgentTeamRolePayload] = Field(min_length=1, max_length=16)
+
+
+class AgentTeamTemplateUpdate(BaseModel):
+    name: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+    roles: list[AgentTeamRolePayload] | None = Field(default=None, max_length=16)
+
+
+class SubagentTaskPayload(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    task: str = Field(min_length=1, max_length=4000)
+    role: str | None = Field(default=None, max_length=64)
+    depends_on: list[str] = Field(default_factory=list, max_length=32)
+    budget_tokens: int | None = Field(default=None, ge=1)
+
+
+class SubagentPlanPayload(BaseModel):
+    roles: list[AgentTeamRolePayload] = Field(default_factory=list, max_length=16)
+    tasks: list[SubagentTaskPayload] = Field(default_factory=list, max_length=32)
+    template_id: int | None = Field(default=None, ge=1)
+    context: str = Field(default="", max_length=8000)
+    failure_policy: Literal["continue", "fail"] = "continue"
+    budget_tokens: int = Field(default=0, ge=0)
+
+
+class SubagentRecoverPayload(BaseModel):
+    budget_tokens: int = Field(default=0, ge=0)
+    failure_policy: Literal["continue", "fail"] = "continue"
+
+
+def _subagent_public_item(item: dict[str, Any], *, include_summary: bool) -> dict[str, Any]:
+    projected = dict(item)
+    if not include_summary:
+        projected.pop("summary", None)
+    projected.pop("task", None)
+    return projected
+
+
+def _children_usage(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """执行响应内的子任务成本汇总（不依赖请求 session 的旧事务快照）。"""
+    total_tokens = 0
+    total_cost = 0.0
+    statuses: dict[str, int] = {}
+    by_role: dict[str, dict[str, Any]] = {}
+    for item in items:
+        status = str(item.get("status") or "unknown")
+        statuses[status] = statuses.get(status, 0) + 1
+        tokens = int(item.get("total_tokens") or 0)
+        cost = float(item.get("cost_usd") or 0.0)
+        total_tokens += tokens
+        total_cost += cost
+        role = str(item.get("role") or "default")
+        bucket = by_role.setdefault(role, {"role": role, "runs": 0, "tokens": 0, "cost_usd": 0.0})
+        bucket["runs"] += 1
+        bucket["tokens"] += tokens
+        bucket["cost_usd"] = round(float(bucket["cost_usd"]) + cost, 6)
+    return {
+        "total_tokens": total_tokens,
+        "cost_usd": round(total_cost, 6),
+        "runs": len(items),
+        "statuses": statuses,
+        "by_role": sorted(by_role.values(), key=lambda entry: entry["role"]),
+    }
+
+
+async def _session_factory_for(db: AsyncSession):
+    """从请求 session 派生独立 session 工厂（编排行使用短会话，不跨 LLM 调用）。"""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    bind = getattr(db, "bind", None)
+    if bind is None:  # pragma: no cover - 正常 AsyncSession 必有 bind
+        from app.core import database as db_module
+
+        return db_module.AsyncSessionLocal
+    return async_sessionmaker(bind, expire_on_commit=False)
+
+
+async def _orchestrator_for_run(
+    db: AsyncSession,
+    org_id: int,
+    task_id: str,
+    payload: SubagentPlanPayload | SubagentRecoverPayload | None,
+    *,
+    failure_policy: str,
+    budget_tokens: int,
+) -> MultiAgentOrchestrator:
+    from app.dependencies import get_rag_pipeline
+
+    client = get_rag_pipeline().openai_client
+    if client is None:
+        raise ServiceUnavailableError("LLM 客户端未配置，无法启动多 Agent 子任务")
+    factory = await _session_factory_for(db)
+
+    async def _cancel_check() -> bool:
+        status = (
+            await db.execute(
+                select(AgentTask.status).where(
+                    AgentTask.id == task_id, AgentTask.organization_id == org_id
+                )
+            )
+        ).scalar_one_or_none()
+        return status == TaskStatus.CANCELLED
+
+    return MultiAgentOrchestrator(
+        parent_run_id=task_id,
+        organization_id=org_id,
+        user_id=None,  # 由端点调用方在 orchestrator 创建后显式设置
+        client=client,
+        session_factory=factory,
+        budget_tokens=budget_tokens,
+        failure_policy=failure_policy,
+        cancel_check=_cancel_check,
+        parent_context=getattr(payload, "context", "") or "",
+        audit_enabled=True,
+    )
+
+
+async def _subagents_response(db: AsyncSession, org_id: int, task_id: str) -> dict[str, Any]:
+    rows = await subagent_rows_for_parent(db, org_id, task_id)
+    return {
+        "subagents": strip_subagent_summaries(project_subagent_tree(rows)),
+        "flat": [
+            _subagent_public_item(project_subagent_row(row), include_summary=False) for row in rows
+        ],
+        "usage": aggregate_subagent_rows(rows),
+    }
+
+
+@router.get(
+    "/{org_id}/agent-team-templates",
+    response_model=dict,
+    summary="组织级团队模板列表（多 Agent 角色定义）",
+    description=(
+        "批次七十四：列出本组织团队模板（角色 name/instructions/allowed_tools/"
+        "model/context_mode）。组织管理员 + VIEW_ORGANIZATION；跨组织 404；"
+        "API Key 需 chat:read。"
+    ),
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(require_scope("chat:read")),
+    ],
+)
+async def list_agent_team_templates(
+    org_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    return {"success": True, "data": {"templates": await list_templates(db, org_id)}}
+
+
+@router.post(
+    "/{org_id}/agent-team-templates",
+    response_model=dict,
+    summary="创建组织级团队模板",
+    description=(
+        "批次七十四：创建团队模板。角色工具白名单会在执行时与子代理安全工具集"
+        "及父运行组织白名单取交集（模板本身不授予任何权限）。组织管理员 + "
+        "VIEW_ORGANIZATION；跨组织 404；API Key 需 chat:write；同名 409。"
+    ),
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(require_scope("chat:write")),
+    ],
+)
+async def create_agent_team_template(
+    org_id: int,
+    body: AgentTeamTemplateCreate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    item = await create_template(db, org_id, current_user.id, body.model_dump())
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="agent_team_template_created",
+        target_type="agent_team_template",
+        target_id=str(item["id"]),
+        detail=json.dumps({"organization_id": org_id, "roles": len(item["roles"])}),
+    )
+    return {"success": True, "data": {"template": item}}
+
+
+@router.get(
+    "/{org_id}/agent-team-templates/{template_id}",
+    response_model=dict,
+    summary="团队模板详情",
+    description="批次七十四：组织管理员 + VIEW_ORGANIZATION；跨组织/不存在统一 404。",
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(require_scope("chat:read")),
+    ],
+)
+async def get_agent_team_template(
+    org_id: int,
+    template_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    from app.services.multi_agent_service import template_item
+
+    row = await get_template(db, org_id, template_id)
+    return {"success": True, "data": {"template": template_item(row)}}
+
+
+@router.put(
+    "/{org_id}/agent-team-templates/{template_id}",
+    response_model=dict,
+    summary="更新团队模板",
+    description=(
+        "批次七十四：部分更新（未提供字段保持原值）。组织管理员 + "
+        "VIEW_ORGANIZATION；跨组织/不存在 404；同名 409；API Key 需 chat:write。"
+    ),
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(require_scope("chat:write")),
+    ],
+)
+async def update_agent_team_template(
+    org_id: int,
+    template_id: int,
+    body: AgentTeamTemplateUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    item = await update_template(db, org_id, template_id, body.model_dump(exclude_unset=True))
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="agent_team_template_updated",
+        target_type="agent_team_template",
+        target_id=str(template_id),
+        detail=json.dumps({"organization_id": org_id, "roles": len(item["roles"])}),
+    )
+    return {"success": True, "data": {"template": item}}
+
+
+@router.delete(
+    "/{org_id}/agent-team-templates/{template_id}",
+    response_model=dict,
+    summary="删除团队模板",
+    description=(
+        "批次七十四：删除本组织模板；跨组织/不存在统一 404；"
+        "组织管理员 + VIEW_ORGANIZATION；API Key 需 chat:write。"
+    ),
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(require_scope("chat:write")),
+    ],
+)
+async def delete_agent_team_template(
+    org_id: int,
+    template_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    await delete_template(db, org_id, template_id)
+    await audit_service.log_activity(
+        user_id=current_user.id,
+        action="agent_team_template_deleted",
+        target_type="agent_team_template",
+        target_id=str(template_id),
+        detail=json.dumps({"organization_id": org_id}),
+    )
+    return {"success": True, "data": {"deleted": True}}
+
+
+@router.get(
+    "/{org_id}/agent-runs/{task_id}/subagents",
+    response_model=dict,
+    summary="父 run 的子代理树（角色/状态/上下文模式/成本）",
+    description=(
+        "批次七十四：返回子任务树（roots.children）+ 扁平列表 + 按角色/模型汇总。"
+        "不返回子任务 task 原文与结果摘要。组织管理员 + VIEW_ORGANIZATION；"
+        "跨组织/不存在统一 404；API Key 需 chat:read。"
+    ),
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(require_scope("chat:read")),
+    ],
+)
+async def list_agent_subagent_runs(
+    org_id: int,
+    task_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    await _load_scoped_run(db, org_id, task_id)
+    return {"success": True, "data": await _subagents_response(db, org_id, task_id)}
+
+
+@router.post(
+    "/{org_id}/agent-runs/{task_id}/subagents",
+    response_model=dict,
+    summary="为父 run 启动多 Agent DAG（角色 + 依赖 + 持久子任务）",
+    description=(
+        "批次七十四：按 roles/plan 执行子任务 DAG（无依赖并行、依赖等待；深度 ≤4、"
+        "扇出 ≤8）；completed 子任务在重放时复用、不重复副作用。入口先做组织月度"
+        "配额与父 run 共享 token 预算预检：预算已用尽 → 429 "
+        "SUBAGENT_BUDGET_EXCEEDED（detail.used/budget）。failure_policy=fail 且子任务"
+        "失败 → 409 SUBAGENT_FAILED；父 run 已取消 → 409 SUBAGENT_CANCELLED。"
+        "组织管理员 + VIEW_ORGANIZATION；跨组织 404；API Key 需 chat:write。"
+    ),
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(require_scope("chat:write")),
+    ],
+)
+async def start_agent_subagents(
+    org_id: int,
+    task_id: str,
+    body: SubagentPlanPayload,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    await _load_scoped_run(db, org_id, task_id)
+    await organization_settings_service.ensure_monthly_quota(
+        db, org_id, user=current_user, request=request
+    )
+    existing_rows = await subagent_rows_for_parent(db, org_id, task_id)
+    used_tokens = sum(int(row.tokens_in or 0) + int(row.tokens_out or 0) for row in existing_rows)
+    if body.budget_tokens > 0 and used_tokens >= body.budget_tokens:
+        raise SubagentBudgetExceededError(
+            detail={"used": used_tokens, "budget": body.budget_tokens}
+        )
+    if body.template_id is not None:
+        template = await get_template(db, org_id, body.template_id)
+        roles = template_roles(template)
+    else:
+        try:
+            roles = parse_roles([role.model_dump() for role in body.roles])
+        except MultiAgentValidationError as exc:
+            raise ValidationError(str(exc)) from exc
+    if not roles:
+        raise ValidationError("roles 不能为空（或提供 template_id）")
+    if not body.tasks:
+        raise ValidationError("tasks 不能为空")
+    try:
+        nodes = parse_task_nodes([task.model_dump() for task in body.tasks])
+        plan = build_plan(nodes)
+        validate_role_references(plan, roles)
+    except MultiAgentValidationError as exc:
+        raise ValidationError(str(exc)) from exc
+    orchestrator = await _orchestrator_for_run(
+        db,
+        org_id,
+        task_id,
+        body,
+        failure_policy=body.failure_policy,
+        budget_tokens=body.budget_tokens,
+    )
+    if current_user is not None:
+        orchestrator.user_id = int(current_user.id)
+    # 释放请求 session 的只读事务：编排使用独立短会话执行/落库（SQLite 下
+    # 长读事务会阻塞写；MySQL 下也避免跨 LLM 调用持有事务）。
+    await db.commit()
+    try:
+        result = await orchestrator.run(plan, roles)
+    except MultiAgentBudgetExceededError as exc:
+        raise SubagentBudgetExceededError(detail={"used": exc.used, "budget": exc.budget}) from exc
+    except MultiAgentCancelledError as exc:
+        raise SubagentCancelledError() from exc
+    except MultiAgentChildFailedError as exc:
+        raise SubagentFailedError(
+            detail={"failed": exc.failed, "failure_policy": body.failure_policy}
+        ) from exc
+    except MultiAgentValidationError as exc:
+        raise ValidationError(str(exc)) from exc
+    children = [_subagent_public_item(item, include_summary=False) for item in result.children]
+    return {
+        "success": True,
+        "data": {
+            "parent_run_id": task_id,
+            "outcome": result.outcome,
+            "children": children,
+            "usage": _children_usage(children),
+            "budget_exhausted": result.budget_exhausted,
+            "budget_tokens": body.budget_tokens,
+            "failure_policy": body.failure_policy,
+            "depth": result.depth,
+            "fanout": result.fanout,
+            "failures": result.failures,
+        },
+    }
+
+
+@router.post(
+    "/{org_id}/agent-runs/{task_id}/subagents/recover",
+    response_model=dict,
+    summary="崩溃恢复：重跑 pending/running 子任务，已完成子任务不重复执行",
+    description=(
+        "批次七十四：从 agent_subagent_runs 的 role_json/depends_on_json 快照重建"
+        "DAG；completed 行直接复用（不重复副作用），pending/running 行重新执行。"
+        "组织管理员 + VIEW_ORGANIZATION；跨组织 404；API Key 需 chat:write。"
+    ),
+    dependencies=[
+        Depends(_ensure_org_visible_or_404),
+        Depends(require_scope("chat:write")),
+    ],
+)
+async def recover_agent_subagents(
+    org_id: int,
+    task_id: str,
+    request: Request,
+    body: SubagentRecoverPayload | None = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await require_org_admin(db, current_user, org_id)
+    await _load_scoped_run(db, org_id, task_id)
+    rows = await subagent_rows_for_parent(db, org_id, task_id)
+    if not rows:
+        raise NotFoundError("没有可恢复的子任务")
+    if body is None:
+        body = SubagentRecoverPayload()
+    nodes, roles = build_plan_from_rows(rows)
+    try:
+        plan = build_plan(nodes)
+        validate_role_references(plan, roles)
+    except MultiAgentValidationError as exc:
+        raise ValidationError(str(exc)) from exc
+    await organization_settings_service.ensure_monthly_quota(
+        db, org_id, user=current_user, request=request
+    )
+    orchestrator = await _orchestrator_for_run(
+        db,
+        org_id,
+        task_id,
+        body,
+        failure_policy=body.failure_policy,
+        budget_tokens=body.budget_tokens,
+    )
+    orchestrator.user_id = int(current_user.id)
+    await db.commit()
+    try:
+        result = await orchestrator.run(plan, roles)
+    except MultiAgentBudgetExceededError as exc:
+        raise SubagentBudgetExceededError(detail={"used": exc.used, "budget": exc.budget}) from exc
+    except MultiAgentCancelledError as exc:
+        raise SubagentCancelledError() from exc
+    except MultiAgentChildFailedError as exc:
+        raise SubagentFailedError(
+            detail={"failed": exc.failed, "failure_policy": body.failure_policy}
+        ) from exc
+    children = [_subagent_public_item(item, include_summary=False) for item in result.children]
+    return {
+        "success": True,
+        "data": {
+            "parent_run_id": task_id,
+            "outcome": result.outcome,
+            "children": children,
+            "usage": _children_usage(children),
+            "budget_exhausted": result.budget_exhausted,
+        },
+    }
 
 
 # ── 统一审批收件箱（批次五十六）─────────────────────────────────────────────
