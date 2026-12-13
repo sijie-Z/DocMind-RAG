@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import time
 from datetime import timedelta
 from unittest.mock import AsyncMock
 
+import bcrypt
 import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy import select
@@ -148,6 +150,66 @@ async def test_recovery_codes_hashed_and_single_use(mfa_env):
     assert await mfa_service.consume_recovery_code(db, user.id, regenerated[0]) is True
 
 
+def _normalized_recovery(code: str) -> str:
+    return "".join(ch for ch in code.lower() if ch.isalnum())
+
+
+@pytest.mark.asyncio
+async def test_new_recovery_codes_are_128bit_salted_bcrypt(mfa_env):
+    """批次七十五 M-05 格式钉死：新码必须 128-bit + 逐码加盐 bcrypt。
+
+    变异（把 `_new_recovery_codes` 改回 ``token_hex(5)`` 且哈希改回无盐
+    SHA-256）会同时打破熵、bcrypt 前缀/成本与「不得等于 legacy SHA-256」
+    断言 → RED。旧格式仅作为**校验**兼容，绝不能用于新码生成。
+    """
+    db, user = mfa_env
+    secret, _ = await mfa_service.enroll(db, user)
+    codes = await mfa_service.activate(db, user, code_at(secret, time.time()))
+    await db.commit()
+
+    row = await mfa_service.get_row(db, user.id)
+    assert row is not None
+    hashes = list(row.recovery_hashes or [])
+    assert len(codes) == len(hashes) == settings.MFA_RECOVERY_CODE_COUNT
+    assert len({_normalized_recovery(code) for code in codes}) == len(codes)
+
+    legacy_sha256 = {
+        hashlib.sha256(_normalized_recovery(code).encode()).hexdigest() for code in codes
+    }
+    salts: set[str] = set()
+    for code, stored in zip(codes, hashes, strict=True):
+        normalized = _normalized_recovery(code)
+        # 40-bit 旧码是 10 个 hex 字符；新码固定 32 hex chars（128 bit）。
+        assert len(normalized) == 32, code
+        assert all(ch in "0123456789abcdef" for ch in normalized), code
+
+        assert isinstance(stored, str)
+        assert stored.startswith("bcrypt$"), stored
+        digest = stored[len("bcrypt$") :]
+        assert digest.startswith(("$2a$", "$2b$", "$2y$")), digest
+        cost = int(digest.split("$")[2])
+        assert cost == settings.MFA_RECOVERY_HASH_ROUNDS
+        salt_and_hash = digest.split("$")[3]
+        salts.add(salt_and_hash[:22])
+
+        # 不得以旧版无盐 SHA-256 落库，且 bcrypt 能验证明文。
+        assert stored not in legacy_sha256
+        assert legacy_sha256.isdisjoint(hashes)
+        assert bcrypt.checkpw(normalized.encode(), digest.encode())
+
+    assert len(salts) == len(codes), "恢复码必须逐码独立加盐"
+
+    # 重新生成同样必须走新格式（不能只在首次激活时修补）。
+    regenerated = await mfa_service.regenerate_recovery_codes(db, user.id)
+    await db.commit()
+    row = await mfa_service.get_row(db, user.id)
+    assert row is not None
+    assert len(regenerated) == len(row.recovery_hashes or [])
+    assert all(
+        isinstance(item, str) and item.startswith("bcrypt$") for item in row.recovery_hashes or []
+    )
+
+
 @pytest.mark.asyncio
 async def test_recovery_code_concurrent_double_use_is_atomic(tmp_path, monkeypatch):
     """R6：两个并发请求使用同一恢复码，最多一个成功（条件 UPDATE CAS）。"""
@@ -196,8 +258,6 @@ async def test_recovery_code_version_cas_is_deterministic(tmp_path, monkeypatch)
     若把版本条件从 UPDATE 中移除（unconditional mutant），两个事务都会
     rowcount=1 → 本用例红。
     """
-    from app.services.mfa_service import _hash_recovery_code
-
     monkeypatch.setattr(settings, "MFA_ENABLED", True)
     monkeypatch.setattr(settings, "MFA_ENCRYPTION_KEY", Fernet.generate_key().decode())
     engine = create_async_engine(
@@ -226,7 +286,7 @@ async def test_recovery_code_version_cas_is_deterministic(tmp_path, monkeypatch)
         row_b = await mfa_service.load_recovery_row(session_b, 1)
         assert row_a is not None and row_b is not None
         assert row_a.recovery_version == row_b.recovery_version
-        candidate = _hash_recovery_code(codes[0])
+        candidate = codes[0]
         barrier = asyncio.Barrier(2)
 
         async def cas(session, row) -> bool:

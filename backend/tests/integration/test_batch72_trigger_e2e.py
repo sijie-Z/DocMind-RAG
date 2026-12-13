@@ -40,6 +40,21 @@ pytestmark = pytest.mark.skipif(
     reason="需要真实 MySQL（设置 RUN_INTEGRATION=1，并确保可达）",
 )
 
+
+def _assert_trigger_execution_input(input_data: dict, trigger_id: int, expected_text: str) -> None:
+    """批次七十五：执行输入含内部触发器归属标记（保留键）。
+
+    只对业务字段做精确断言；标记必须存在且指向本次触发器，可见性/身份依赖它。
+    """
+    assert isinstance(input_data, dict)
+    assert input_data.get("_workflow_trigger_id") == trigger_id
+    assert "_workflow_trigger_creator" in input_data
+    public_input = {
+        key: value for key, value in input_data.items() if not key.startswith("_workflow_trigger")
+    }
+    assert public_input == {"text": expected_text}
+
+
 MIN_FLOW = {
     "nodes": [
         {
@@ -226,7 +241,7 @@ async def test_schedule_trigger_end_to_end(monkeypatch):
             execution = await session.get(WorkflowExecution, runs[0].execution_id)
             assert execution is not None
             assert execution.status == "completed"
-            assert execution.input_data == {"text": "e2e-schedule"}
+            _assert_trigger_execution_input(execution.input_data, trigger_id, "e2e-schedule")
             trigger = await session.get(WorkflowTrigger, trigger_id)
             assert trigger.last_status == "success"
             assert trigger.next_run_at == due.replace(minute=5)
@@ -275,7 +290,7 @@ async def test_webhook_trigger_end_to_end(monkeypatch):
             ).scalar_one()
             assert run.status == "success"
             execution = await session.get(WorkflowExecution, run.execution_id)
-            assert execution.input_data == {"text": "e2e-webhook"}
+            _assert_trigger_execution_input(execution.input_data, trigger_id, "e2e-webhook")
             assert execution.status == "completed"
             trigger = await session.get(WorkflowTrigger, trigger_id)
             assert trigger.last_status == "success"

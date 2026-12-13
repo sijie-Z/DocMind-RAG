@@ -101,6 +101,7 @@ from app.services.organization_settings_service import organization_settings_ser
 from app.services.permission_service import permission_service
 from app.services.public_kb_analytics_service import get_series
 from app.services.public_kb_service import PUBLICATION_INVALID, get_publication
+from app.services.session_service import revoke_session_shares
 
 router = APIRouter()
 
@@ -703,6 +704,15 @@ async def remove_organization_member(
             )
         )
     )
+    # 批次七十五 H-06：成员离开组织后，其在本组织的会话分享链接立即撤销，
+    # 否则匿名链接会继续提供组织内容（详情端点已按组织作用域 404）。
+    revoked_shares = await revoke_session_shares(db, user_id=user_id, organization_id=org_id)
+    # 批次七十五 M-12：离组成员创建的触发器立即停用，不等调度器对账窗口。
+    from app.services.workflow_trigger_service import disable_triggers_for_creator
+
+    disabled_triggers = await disable_triggers_for_creator(
+        db, user_id, organization_id=org_id, reason="member_removed"
+    )
     await db.commit()
 
     await create_notification(
@@ -715,7 +725,12 @@ async def remove_organization_member(
         target_id=str(org_id),
     )
 
-    return {"success": True, "message": "成员已移除"}
+    return {
+        "success": True,
+        "message": "成员已移除",
+        "revoked_share_links": revoked_shares,
+        "disabled_triggers": disabled_triggers,
+    }
 
 
 @router.get(

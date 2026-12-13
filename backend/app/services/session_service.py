@@ -18,7 +18,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import NamedTuple
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -164,6 +164,37 @@ async def load_accessible_session(
     """按 id 加载调用者可见的会话；不存在 / 他人 / 跨组织一律 None。"""
     stmt = select(ChatSession).where(*session_access_conditions(session_id, current_user.id, scope))
     return (await db.execute(stmt)).scalar_one_or_none()
+
+
+async def revoke_session_shares(
+    db: AsyncSession,
+    *,
+    user_id: int,
+    organization_id: int | None = None,
+) -> int:
+    """撤销用户会话的公开分享链接（批次七十五 H-06）。
+
+    - ``organization_id`` 非空：只撤销该组织内该用户的会话（成员移除/调离）；
+    - ``organization_id`` 为空：撤销该用户全部会话分享（账号停用/删除）。
+
+    清空 token/created/expires 三列，与 ``revoke_conversation_share`` 同口径：
+    只清 token 会留下过期时间残值，状态查询可能把「已撤销」误报成「已过期」。
+    不负责 commit，由调用方事务管理。
+    """
+    stmt = update(ChatSession).where(
+        ChatSession.user_id == int(user_id),
+        ChatSession.share_token_hash.is_not(None),
+    )
+    if organization_id is not None:
+        stmt = stmt.where(ChatSession.organization_id == int(organization_id))
+    result = await db.execute(
+        stmt.values(
+            share_token_hash=None,
+            share_created_at=None,
+            share_expires_at=None,
+        )
+    )
+    return int(result.rowcount or 0)
 
 
 def session_visibility_conditions(current_user: User, org_id: int | None) -> list:

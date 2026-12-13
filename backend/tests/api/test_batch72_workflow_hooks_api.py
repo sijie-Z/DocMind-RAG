@@ -231,7 +231,13 @@ async def test_valid_signature_maps_input_and_executes():
             ).scalar_one()
             assert run.status == "success" and run.execution_id is not None
             execution = await s.get(WorkflowExecution, run.execution_id)
-            assert execution.input_data == {"text": "hello"}, "输入映射未生效"
+            # H-04：执行记录携带内部触发器归属标记（保留键），映射结果本身不变。
+            public_input = {
+                key: value
+                for key, value in execution.input_data.items()
+                if not key.startswith("_workflow_trigger")
+            }
+            assert public_input == {"text": "hello"}, "输入映射未生效"
             assert execution.status == "completed"
     finally:
         await engine.dispose()

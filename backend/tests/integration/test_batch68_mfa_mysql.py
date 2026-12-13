@@ -29,7 +29,7 @@ from alembic import command
 from app.core.config import settings
 from app.models.organization import Organization
 from app.models.user import User
-from app.services.mfa_service import _hash_recovery_code, mfa_service
+from app.services.mfa_service import mfa_service
 
 pytestmark = pytest.mark.skipif(
     os.getenv("RUN_INTEGRATION") != "1",
@@ -122,7 +122,7 @@ def test_mysql_recovery_code_consume_and_version_cas(monkeypatch):
                 row_b = await mfa_service.load_recovery_row(session_b, user_id)
                 assert row_a is not None and row_b is not None
                 assert row_a.recovery_version == row_b.recovery_version
-                candidate = _hash_recovery_code(codes[1])
+                candidate = codes[1]
                 barrier = asyncio.Barrier(2)
 
                 async def cas(session, row) -> bool:

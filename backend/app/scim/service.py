@@ -23,6 +23,20 @@ from app.models.organization import Organization, user_organization
 from app.models.rbac import ORG_ADMIN_ROLE_NAME, Role, user_organization_role_association
 from app.models.scim import UserScimLink
 from app.models.user import User
+
+
+async def _cleanup_deprovisioned_identity(db: AsyncSession, user: User) -> None:
+    """SCIM 停用 = 撤销公开会话分享 + 停用其触发器（批次七十五复审）。
+
+    与管理员停用/删除同口径；不负责 commit，由调用方事务管理。
+    """
+    from app.services.session_service import revoke_session_shares
+    from app.services.workflow_trigger_service import disable_triggers_for_creator
+
+    await revoke_session_shares(db, user_id=user.id)
+    await disable_triggers_for_creator(db, user.id, reason="scim_deprovisioned")
+
+
 from app.scim.errors import ScimAPIError
 from app.scim.patch_ops import PatchChanges, parse_active_value
 from app.services.auth_service import auth_service
@@ -346,6 +360,7 @@ async def replace_user(
     await _ensure_external_id_available(db, organization.id, external_id, user.id)
 
     active = _parse_active(payload, default=True)
+    was_active = bool(user.is_active)
     if active is False and user.is_active:
         await ensure_can_deactivate(db, organization, user)
 
@@ -354,6 +369,8 @@ async def replace_user(
     user.is_active = active
     user.scim_managed = True
     user.updated_at = utcnow()
+    if was_active and active is False:
+        await _cleanup_deprovisioned_identity(db, user)
 
     if link is None:
         link = UserScimLink(organization_id=organization.id, user_id=user.id)
@@ -388,9 +405,12 @@ async def apply_patch(
         link.external_id = changes.external_id
 
     if changes.active_set:
+        was_active = bool(user.is_active)
         if changes.active is False and user.is_active:
             await ensure_can_deactivate(db, organization, user)
         user.is_active = changes.active
+        if was_active and changes.active is False:
+            await _cleanup_deprovisioned_identity(db, user)
 
     user.scim_managed = True
     user.updated_at = utcnow()
@@ -410,6 +430,7 @@ async def deactivate_user(db: AsyncSession, organization: Organization, user: Us
     user.is_active = False
     user.scim_managed = True
     user.updated_at = utcnow()
+    await _cleanup_deprovisioned_identity(db, user)
     await db.flush()
     return True
 

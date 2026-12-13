@@ -31,6 +31,7 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.time_utils import utcnow
 from app.exceptions import AuthenticationError, PayloadTooLargeError, ValidationError
+from app.models.organization import user_organization
 from app.models.user import User
 from app.models.workflow import Workflow, WorkflowExecution
 from app.models.workflow_trigger import WorkflowTrigger, WorkflowTriggerRun
@@ -406,12 +407,16 @@ async def execute_trigger(
     input_data: dict[str, Any],
     is_test: bool = False,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
+    trigger_run_id: int | None = None,
 ) -> TriggerExecutionOutcome:
     """执行一次触发器（同步等待工作流结束；调度器/Webhook/测试共用）。
 
     - 触发前复查 enabled / 工作流 active / 组织一致 / 固定版本存在；
     - 配额检查在建执行记录之前（QuotaExceededError 原样上抛，API → 429）；
-    - 执行结果如实落 ``workflow_executions``（paused 保留 checkpoint 与恢复令牌）。
+    - 执行结果如实落 ``workflow_executions``（paused 保留 checkpoint 与恢复令牌）；
+    - ``trigger_run_id``：若调用方已建好运行记录，执行记录创建时立即回填
+      ``workflow_trigger_runs.execution_id``——H-04 的可见性判定从运行第一
+      毫秒就生效，不给工作流作者留「运行尚未关联」的读取窗口。
     """
     factory = session_factory or AsyncSessionLocal
     try:
@@ -439,10 +444,30 @@ async def execute_trigger(
                 return TriggerExecutionOutcome("failed", error=f"工作流配置非法: {exc}")
 
             creator = await db.get(User, trigger.created_by)
-            # 自动化以创建者身份运行：创建者被停用/软删后立即 fail-closed，
-            # 与 scheduled_tasks 的生命周期语义一致（扫描过滤 + 触发点复查）。
+            # 自动化创建者被停用/软删后立即 fail-closed，与 scheduled_tasks
+            # 的生命周期语义一致（扫描过滤 + 触发点复查）。
             if creator is None or not creator.is_active:
                 return TriggerExecutionOutcome("failed", error="触发器创建者已停用")
+
+            # 批次七十五 H-04：自动化以**工作流所有者**身份执行，而不是触发器
+            # 创建者。管理员为成员工作流挂触发器时，创建者 ACL（可能包含管理员
+            # 私有文档/子流程）不应被带进他人编写的图；工作流作者能读到执行
+            # 记录，若以管理员身份运行即构成同组织 confused deputy。
+            owner_id = workflow.created_by
+            owner = await db.get(User, owner_id) if owner_id is not None else None
+            if owner is None or not owner.is_active:
+                return TriggerExecutionOutcome("failed", error="工作流所有者已停用")
+            # 所有者必须仍属于触发器所在组织（成员关系或主组织一致），
+            # 否则以「已离组用户」的残留 ACL 执行同样不成立。
+            membership = await db.execute(
+                select(user_organization.c.user_id).where(
+                    user_organization.c.user_id == owner.id,
+                    user_organization.c.organization_id == trigger.organization_id,
+                )
+            )
+            if membership.first() is None and owner.organization_id != trigger.organization_id:
+                return TriggerExecutionOutcome("failed", error="工作流所有者已不在该组织")
+
             from app.services.organization_settings_service import organization_settings_service
 
             # 自动化消费组织资源，按组织配额硬停；刻意不传 user（超管旁路
@@ -452,22 +477,37 @@ async def execute_trigger(
             )
 
             execution_payload = dict(input_data or {})
+            # 持久归属标记：运行记录可能被删除/重试覆盖，可见性不能依赖它。
+            execution_payload["_workflow_trigger_id"] = trigger.id
+            execution_payload["_workflow_trigger_creator"] = trigger.created_by
             if is_test:
                 execution_payload["_workflow_trigger_test"] = True
             execution = WorkflowExecution(
                 workflow_id=trigger.workflow_id,
                 workflow_version_id=version.id if version is not None else None,
                 organization_id=trigger.organization_id,
-                executed_by=trigger.created_by,
+                executed_by=owner.id,
                 status="pending",
                 input_data=execution_payload,
             )
             db.add(execution)
+            await db.flush()
+            execution_id = execution.id
+            if trigger_run_id is not None:
+                # 与执行记录同一事务回填运行关联：可见性判定从第一毫秒生效。
+                await db.execute(
+                    update(WorkflowTriggerRun)
+                    .where(
+                        WorkflowTriggerRun.id == int(trigger_run_id),
+                        WorkflowTriggerRun.trigger_id == trigger.id,
+                        WorkflowTriggerRun.execution_id.is_(None),
+                    )
+                    .values(execution_id=execution_id)
+                )
             await db.commit()
             await db.refresh(execution)
-            execution_id = execution.id
             org_id = trigger.organization_id
-            user_id = trigger.created_by
+            user_id = owner.id
             workflow_id = trigger.workflow_id
             factory = session_factory_for(db) if session_factory is None else factory
     except Exception:  # noqa: BLE001 — QuotaExceededError 等原样上抛
@@ -731,6 +771,36 @@ async def disable_triggers_for_workflow(
         logger.info(
             "工作流 %s 停用，联动停用 %s 个触发器（%s）", workflow_id, len(triggers), reason
         )
+    return len(triggers)
+
+
+async def disable_triggers_for_creator(
+    db: AsyncSession,
+    user_id: int,
+    *,
+    organization_id: int | None = None,
+    reason: str = "creator_offboarded",
+) -> int:
+    """创建者离组/停用联动：停用其创建的启用触发器（批次七十五 M-12）。
+
+    - ``organization_id`` 非空：只处理该组织内的触发器（成员被移出组织）；
+    - 为空：处理该用户全部触发器（账号停用/删除）。
+
+    不负责 commit，由调用方事务管理；调度器对账仍会兜底（双保险）。
+    """
+    stmt = select(WorkflowTrigger).where(
+        WorkflowTrigger.created_by == int(user_id),
+        WorkflowTrigger.enabled.is_(True),
+    )
+    if organization_id is not None:
+        stmt = stmt.where(WorkflowTrigger.organization_id == int(organization_id))
+    triggers = list((await db.execute(stmt)).scalars().all())
+    for trigger in triggers:
+        trigger.enabled = False
+        trigger.next_run_at = None
+        trigger.last_status = "auto_disabled"
+    if triggers:
+        logger.info("用户 %s 离组/停用，联动停用 %s 个触发器（%s）", user_id, len(triggers), reason)
     return len(triggers)
 
 

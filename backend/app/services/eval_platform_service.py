@@ -1285,6 +1285,11 @@ async def add_cases_from_source(
     )
     if not is_admin and dataset.created_by != user_id:
         raise AuthorizationError("只有创建者或组织管理员可以从来源导入用例")
+    # 批次七十五 H-03：在线采样是组织管理员专属能力（list_samples 已 admin-only）。
+    # 若普通成员可通过「个人数据集 + import-source(source=online)」读取全组织
+    # 采样内容，管理员专属边界被完全绕过。在线来源必须管理员。
+    if source == "online" and not is_admin:
+        raise AuthorizationError("只有组织管理员可以导入在线采样数据")
     if source == "golden":
         cases = _golden_cases(source_ids, limit)
     elif source == "badcase":
@@ -2141,6 +2146,10 @@ async def promote_samples(
     )
     if not is_admin and dataset.created_by != user_id:
         raise AuthorizationError("只有创建者或组织管理员可以把样本加入数据集")
+    # 批次七十五 H-03：推进在线样本 = 读取组织采样全 payload，与采样列表
+    # 同属管理员能力；普通成员即使拥有数据集也不得调用。
+    if not is_admin:
+        raise AuthorizationError("只有组织管理员可以推进在线采样数据")
     if len(sample_ids) > MAX_SAMPLES_PER_PROMOTE:
         raise ValidationError(f"单次最多推进 {MAX_SAMPLES_PER_PROMOTE} 条样本")
     samples = (

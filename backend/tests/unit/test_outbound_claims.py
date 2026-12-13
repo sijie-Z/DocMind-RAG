@@ -215,9 +215,9 @@ def test_product_definition_image_capability_matches_code():
         "docs/product-definition.md",
         [
             "OCR",
-            "624 个测试文件",
+            "631 个测试文件",
             "330 个测试文件",
-            "合计 954 个测试文件",
+            "合计 961 个测试文件",
             "ENABLE_DEMO_ACCOUNT",
             "ENABLE_ENSURE_DEMO_ENDPOINT",
         ],
@@ -337,7 +337,7 @@ def test_index_page_stats_are_current():
     )
     _assert_present(
         "docs/index.html",
-        ["v1.25", "954", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">45<'],
+        ["v1.25", "961", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">45<'],
     )
 
 
@@ -379,7 +379,7 @@ def test_readme_module_counts_match_code():
     assert counts == {
         "endpoints": 45,
         "routers": 45,
-        "services": 83,
+        "services": 84,
         "models": 47,
         "views": 28,
         "route_records": 58,
@@ -547,7 +547,7 @@ def test_readme_module_counts_match_code():
             "45 个端点模块",
             "注册 45 个模块",
             "45 个文件",
-            "83 个服务",
+            "84 个服务",
             "47 个模型文件",
             "28 个页面模块，58 条路由记录 / 53 条具名路由",
             "58 条路由记录（53 条具名路由",
@@ -682,7 +682,7 @@ def test_readme_module_counts_match_code():
             "45 endpoint modules",
             "45 modules registered",
             "45 files",
-            "83 services",
+            "84 services",
             "47 model files",
             "28 page modules, 58 route records / 53 named routes",
             "58 route records (53 named routes",

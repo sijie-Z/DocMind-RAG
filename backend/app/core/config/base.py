@@ -98,6 +98,26 @@ class BaseAppSettings(BaseSettings):
     WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_WORKFLOW: int = Field(default=1, ge=1, le=50)
     # 单次触发执行的墙钟上限（秒）；超时按失败收口（时间预算）。
     WORKFLOW_TRIGGER_MAX_RUNTIME_SECONDS: int = Field(default=900, ge=1, le=86_400)
+    # 单次调度扫描/对账的触发器上限（批次七十五）：避免触发器总量增长后
+    # 每个 tick 全表扫描造成无界内存/CPU 占用；无效触发器在对账中停用后
+    # 自然退出扫描集合，积压会在后续 tick 逐步消化。
+    WORKFLOW_TRIGGER_SCAN_BATCH: int = Field(default=200, ge=1, le=5_000)
+
+    # ── 文档解析隔离（批次七十五复审）──────────────────────────────────
+    # PDF 解析（含 pypdfium2 渲染/OCR）在独立子进程中执行，超时强制终止，
+    # 避免 to_thread 超时后工作线程继续占用 CPU/内存并造成信号量“假释放”。
+    # 默认值与 /chat/parse-upload 的 300s 端点上限对齐；可按部署调整。
+    DOCUMENT_PDF_ISOLATION_ENABLED: bool = True
+    DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS: int = Field(default=300, ge=1, le=900)
+    # POSIX 子进程内存上限（RLIMIT_AS）。Linux 上 RLIMIT_AS 统计**全部地址
+    # 空间**（含已映射的共享库），512MB 会在导入 pandas/pdfplumber 等依赖后
+    # 不足以分配堆内存（CI 实测子进程失败）；默认 2048MB，最小 512MB 可配。
+    # **Windows 无原生等价机制**：该值在 Windows 上被忽略，只能依赖父进程
+    # 超时 terminate/kill 兜底，进程内峰值内存不受此上限约束。
+    DOCUMENT_PDF_SUBPROCESS_MEMORY_MB: int = Field(default=2_048, ge=512, le=4_096)
+    # CCITT 压缩流默认拒绝：即使限制 Columns/Rows，pdfminer 的位流解析仍可
+    # 被极小输入放大成分钟级 CPU（385B → 120s 复现）。仅在明确信任来源时开启。
+    DOCUMENT_PDF_ALLOW_CCITT: bool = False
     # Webhook HMAC 时间戳容差（秒）：|now - timestamp| 超过即 401（5 分钟窗口）。
     WORKFLOW_HOOK_TIMESTAMP_TOLERANCE_SECONDS: int = Field(default=300, ge=1, le=3600)
     # Webhook 每触发器每分钟限流（另有未知 token 的按 IP 桶）。

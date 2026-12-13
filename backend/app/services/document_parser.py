@@ -9,8 +9,11 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import zipfile
+import zlib
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,7 +28,12 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.core.llm_usage import LLMUsageAttribution, llm_usage_attribution, record_response_usage
+from app.core.llm_usage import (
+    LLMUsageAttribution,
+    llm_usage_attribution,
+    record_response_usage,
+    replay_usage_records,
+)
 from app.core.time_utils import utcnow
 from app.models.document import Document, DocumentChunk, DocumentStatus
 from app.rag.citation_integrity import (
@@ -88,6 +96,469 @@ _PDF_MAX_PAGE_DIMENSION_POINTS = 14400.0  # 200 英寸（PDF 规范的页面上�
 _PPTX_MAX_SLIDES = 1000
 _XLSX_MAX_ROWS = 100_000
 
+# ── PDF 流有界解压（批次七十五 H-05，闭合上一轮 H-04）──────────────────
+# pdfminer 的 Flate/LZW/RunLength 解码没有输出上限：约 1MB 的高压缩比流
+# 可在 zlib.decompress 阶段膨胀到 GB 级，页数/字符上限都在解压**之后**才
+# 能检查。这里在交给 pdfplumber/pdfminer **之前**按 PDF 语法扫描 stream，
+# 用有界解码器（max_length / 输出预算）先走一遍：超限一律 413，绝不进入
+# 无界解压。常量保持模块级，测试可 monkeypatch 构造边界。
+_PDF_MAX_DECODED_STREAM_BYTES = 128 * 1024 * 1024  # 单文档解码后总字节预算
+_PDF_MAX_SINGLE_STREAM_BYTES = 64 * 1024 * 1024  # 单条流解码上限
+_PDF_MAX_STREAM_INPUT_BYTES = 256 * 1024 * 1024  # 扫描期原始流字节总上限
+_PDF_MAX_STREAM_COUNT = 20_000  # 流数量上限（结构洪泛）
+_PDF_STREAM_DICT_LOOKBACK_BYTES = 1024 * 1024  # 单条流向前找字典的窗口
+_PDF_LZW_MAX_CODES = 4_000_000  # LZW 码字数量上限（CPU/字典内存）
+# Predictor/CCITT 参数上限（批次七十五复审）：解码器会按 Columns 先分配
+# 行缓冲/位图，必须在调用库函数之前 fail-closed，不能只看解压输出字节。
+_PDF_MAX_PREDICTOR_COLUMNS = 1_000_000
+_PDF_MAX_PREDICTOR_ROW_BYTES = 8 * 1024 * 1024
+_PDF_MAX_CCITT_COLUMNS = 100_000
+
+_PDF_WS_BYTES = frozenset(b" \t\r\n\f\x00")
+# PDF 空白包括 \f；部分生成器在 stream 关键字与 EOL 之间带 \f/空格。
+_PDF_STREAM_KW_RE = re.compile(rb"(?<![A-Za-z0-9_])stream[ \t\f\v\x00]*(?:\r\n|\n|\r)")
+_PDF_LENGTH_RE = re.compile(rb"/Length\s+(\d{1,10})(?!\s+\d{1,5}\s+R)(?!\d)")
+_PDF_INDIRECT_LENGTH_RE = re.compile(rb"/Length\s+\d{1,10}\s+\d{1,5}\s+R")
+_PDF_FILTER_KEY_RE = re.compile(rb"/(?:Filter|F)(?![A-Za-z0-9])")
+# PDF name 可用 #xx 十六进制转义（如 /Run#4CengthDecode）；先捕获再反转义。
+_PDF_FILTER_NAME_RE = re.compile(rb"/((?:[A-Za-z0-9*]|#[0-9A-Fa-f]{2})+)")
+_PDF_INFLATE_FILTERS = frozenset({"FlateDecode", "Fl", "LZWDecode", "LZW"})
+_PDF_OTHER_DECODE_FILTERS = frozenset(
+    {"ASCII85Decode", "A85", "ASCIIHexDecode", "AHx", "RunLengthDecode", "RL"}
+)
+_PDF_CCITT_FILTERS = frozenset({"CCITTFaxDecode", "CCF"})
+
+
+def _pdf_ccitt_allowed() -> bool:
+    """CCITT 仅在显式信任开关下才允许解码（默认 fail-closed）。
+
+    实测 385 字节 CCITT 流可让 pdfminer 的位流解析跑满 120s/3.5MB 输出；
+    单纯校验 Columns/Rows 只能约束输出，不能约束解析时间。默认整类拒绝，
+    扫描件 OCR 走 pypdfium2 渲染路径（同样在隔离子进程内）。
+    """
+    return bool(getattr(settings, "DOCUMENT_PDF_ALLOW_CCITT", False))
+
+
+def _pdf_isolation_enabled() -> bool:
+    return bool(getattr(settings, "DOCUMENT_PDF_ISOLATION_ENABLED", True))
+
+
+# 单次文档解析的解码预算（contextvar：线程池解析互不串扰）。预扫描与
+# pdfminer 实际解码共用同一预算；实际解码侧是权威防线（防止预扫描被语法
+# 变体绕过）。
+_PDF_DECODE_BUDGET: ContextVar[list[int] | None] = ContextVar("pdf_decode_budget", default=None)
+_PDFMINER_ORIG_PNG_PREDICTOR = None
+_PDFMINER_ORIG_TIFF_PREDICTOR = None
+_PDFMINER_ORIG_CCITT = None
+
+
+def _pdf_looks_like_zlib(data, start: int) -> bool:
+    """stream 数据前两字节是否符合 zlib 头（CMF/FLG 校验）。
+
+    用于「字典没定位到 /Filter」的兜底：即便攻击者用超长注释把 /Filter
+    藏在字典定位窗口之外，只要是真的 Flate 流，数据本身仍带 zlib 头，
+    有界预检依然能拦住解压炸弹。
+    """
+    if start + 2 > len(data):
+        return False
+    cmf = data[start]
+    flg = data[start + 1]
+    return (cmf & 0x0F) == 8 and ((cmf << 8) | flg) % 31 == 0
+
+
+def _pdf_stream_dict_range(data, pos: int) -> tuple[int, int] | None:
+    """定位 ``stream`` 关键字前紧邻的字典 ``<< ... >>`` 字节区间。
+
+    使用 rfind（C 实现）在 mmap/bytes 上反向匹配，避免把每个流的 1MB
+    回看窗口切片复制（大量流时会造成二次方内存开销）。
+    """
+    low = max(0, pos - _PDF_STREAM_DICT_LOOKBACK_BYTES)
+    close = data.rfind(b">>", low, pos)
+    if close < 0:
+        return None
+    depth = 0
+    cursor = close
+    guard = 0
+    while True:
+        open_idx = data.rfind(b"<<", low, cursor)
+        close_idx = data.rfind(b">>", low, cursor)
+        if open_idx < 0 and close_idx < 0:
+            return None
+        if open_idx >= 0 and open_idx == 0:
+            # 文件起始的 <<：不能再有更外层字典，直接作为匹配开括号。
+            return 0, close + 2
+        if open_idx > close_idx:
+            depth -= 1
+            if depth < 0:
+                return open_idx, close + 2
+            cursor = open_idx
+        else:
+            depth += 1
+            cursor = close_idx
+        guard += 1
+        if guard > 20_000:
+            return None
+
+
+def _pdf_filters_in_range(data, start: int, end: int) -> list[str]:
+    """从 stream 字典区间提取过滤器名（保持 PDF 解码顺序）。
+
+    PDF name 允许 ``#xx`` 十六进制转义（``/Run#4CengthDecode`` ==
+    ``/RunLengthDecode``）；统一反转义后再匹配，避免转义写法绕过预扫描。
+    """
+    match = _PDF_FILTER_KEY_RE.search(data, start, end)
+    if match is None:
+        return []
+    cursor = match.end()
+    limit = min(end, cursor + 4096)
+    while cursor < limit and data[cursor] in _PDF_WS_BYTES:
+        cursor += 1
+    if cursor < limit and data[cursor : cursor + 1] == b"[":
+        close = data.find(b"]", cursor, limit)
+        scan_end = close + 1 if close >= 0 else limit
+        return [
+            _unescape_pdf_name(name) for name in _PDF_FILTER_NAME_RE.findall(data, cursor, scan_end)
+        ]
+    name_match = _PDF_FILTER_NAME_RE.match(data, cursor, limit)
+    return [_unescape_pdf_name(name_match.group(1))] if name_match else []
+
+
+def _unescape_pdf_name(raw: bytes) -> str:
+    """解码 PDF name 的 ``#xx`` 转义（非法转义原样保留）。"""
+    out = bytearray()
+    index = 0
+    while index < len(raw):
+        if raw[index] == 0x23 and index + 2 < len(raw):
+            try:
+                out.append(int(raw[index + 1 : index + 3], 16))
+                index += 3
+                continue
+            except ValueError:
+                pass
+        out.append(raw[index])
+        index += 1
+    return out.decode("latin-1")
+
+
+def _pdf_inflate_bounded(data: bytes, limit: int) -> tuple[bytes | None, int]:
+    """有界 zlib 解压：输出超过 limit 立即抛资源上限。
+
+    损坏数据返回 ``(None, partial_size)``——交给 pdfminer 按它自己的
+    容错语义处理（这不是「解压炸弹」）。每次 decompress 用 max_length
+    限制输出，内存峰值不超过 limit（而不是整块 GB 级 bytes）。
+    """
+    if not data:
+        return b"", 0
+    decompressor = zlib.decompressobj()
+    chunks: list[bytes] = []
+    total = 0
+    pending = data
+    step = 1024 * 1024
+    guard = 0
+    while True:
+        try:
+            chunk = decompressor.decompress(pending, min(step, limit - total + 1))
+        except zlib.error:
+            return None, total
+        if chunk:
+            total += len(chunk)
+            if total > limit:
+                raise _limit_error(
+                    f"PDF 流解压超过上限（>{limit} 字节）",
+                    limit_type="pdf_decompressed_stream_bytes",
+                    limit=limit,
+                )
+            chunks.append(chunk)
+        if decompressor.eof:
+            break
+        next_pending = decompressor.unconsumed_tail
+        if not next_pending or next_pending == pending:
+            break
+        pending = next_pending
+        guard += 1
+        if guard > len(data) + 1024:
+            break
+    return b"".join(chunks), total
+
+
+def _pdf_lzw_bounded(data: bytes, limit: int) -> tuple[bytes | None, int]:
+    """有界 PDF LZW 解码（输出预算 + 码字数上限 + 字典上限 4096）。
+
+    与 pdfminer.lzw 的位序/宽度切换（EarlyChange=1）一致；区别是任何
+    维度超限都 fail-closed，且输出不会先拼成无界 bytes。
+    """
+    if not data:
+        return b"", 0
+    total_bits = len(data) * 8
+    bitpos = 0
+    table: list[bytes | None] = [bytes((value,)) for value in range(256)] + [None, None]
+    prev: bytes | None = b""
+    chunks: list[bytes] = []
+    total = 0
+    codes = 0
+    nbits = 9
+
+    def read_code(bits: int) -> int:
+        nonlocal bitpos
+        if bitpos + bits > total_bits:
+            raise EOFError
+        value = 0
+        for _ in range(bits):
+            byte = data[bitpos >> 3]
+            value = (value << 1) | ((byte >> (7 - (bitpos & 7))) & 1)
+            bitpos += 1
+        return value
+
+    while True:
+        try:
+            code = read_code(nbits)
+        except EOFError:
+            break
+        codes += 1
+        if codes > _PDF_LZW_MAX_CODES:
+            raise _limit_error(
+                f"PDF LZW 码字数量超过上限（>{_PDF_LZW_MAX_CODES}）",
+                limit_type="pdf_lzw_codes",
+                limit=_PDF_LZW_MAX_CODES,
+            )
+        if code == 256:  # clear
+            table = [bytes((value,)) for value in range(256)] + [None, None]
+            prev = b""
+            nbits = 9
+            continue
+        if code == 257:  # EOD
+            break
+        if prev == b"" or prev is None:
+            if code >= len(table) or table[code] is None:
+                break
+            entry = table[code]
+        elif code < len(table) and table[code] is not None:
+            entry = table[code]
+            if len(table) < 4096:
+                table.append(prev + entry[:1])
+        elif code == len(table):
+            entry = prev + prev[:1]
+            if len(table) < 4096:
+                table.append(entry)
+        else:
+            break
+        total += len(entry)
+        if total > limit:
+            raise _limit_error(
+                f"PDF 流解压超过上限（>{limit} 字节）",
+                limit_type="pdf_decompressed_stream_bytes",
+                limit=limit,
+            )
+        chunks.append(entry)
+        prev = entry
+        table_len = len(table)
+        if table_len == 511:
+            nbits = 10
+        elif table_len == 1023:
+            nbits = 11
+        elif table_len == 2047:
+            nbits = 12
+    return b"".join(chunks), total
+
+
+def _pdf_runlength_bounded(data: bytes, limit: int) -> tuple[bytes | None, int]:
+    """有界 RunLength 解码（每字节最多膨胀 128 倍）。"""
+    if not data:
+        return b"", 0
+    chunks: list[bytes] = []
+    total = 0
+    index = 0
+    length = len(data)
+    while index < length:
+        control = data[index]
+        index += 1
+        if control == 128:
+            break
+        if control < 128:
+            count = control + 1
+            chunk = data[index : index + count]
+            index += len(chunk)
+        else:
+            if index >= length:
+                break
+            chunk = bytes((data[index],)) * (257 - control)
+            index += 1
+        total += len(chunk)
+        if total > limit:
+            raise _limit_error(
+                f"PDF 流解压超过上限（>{limit} 字节）",
+                limit_type="pdf_decompressed_stream_bytes",
+                limit=limit,
+            )
+        chunks.append(chunk)
+    return b"".join(chunks), total
+
+
+def _pdf_decode_stream_chain(data: bytes, filters: list[str], budget: int) -> int:
+    """按解码顺序执行过滤器链，返回该流解码后的总字节数（有界）。"""
+    limit = min(_PDF_MAX_SINGLE_STREAM_BYTES, budget)
+    total = 0
+    current = data
+    for name in filters:
+        remaining = limit - total
+        if remaining <= 0:
+            raise _limit_error(
+                "PDF 流解压超过上限", limit_type="pdf_decompressed_stream_bytes", limit=limit
+            )
+        if name in ("FlateDecode", "Fl"):
+            decoded, size = _pdf_inflate_bounded(current, remaining)
+        elif name in ("LZWDecode", "LZW"):
+            decoded, size = _pdf_lzw_bounded(current, remaining)
+        elif name in ("RunLengthDecode", "RL"):
+            decoded, size = _pdf_runlength_bounded(current, remaining)
+        elif name in ("ASCII85Decode", "A85"):
+            try:
+                from pdfminer.ascii85 import ascii85decode
+
+                decoded = ascii85decode(current)
+            except Exception:  # noqa: BLE001 — 损坏数据交给 pdfminer
+                return total
+            size = len(decoded)
+        elif name in ("ASCIIHexDecode", "AHx"):
+            try:
+                from pdfminer.ascii85 import asciihexdecode
+
+                decoded = asciihexdecode(current)
+            except Exception:  # noqa: BLE001
+                return total
+            size = len(decoded)
+        else:
+            # DCT/JBIG2/JPX 在 pdfminer 中是 pass-through（数据原样进入下一个
+            # 过滤器），Crypt 会在解码前被拒绝。继续沿链检查后续 Flate/LZW：
+            # 否则 ["DCTDecode","FlateDecode"] 这类链可绕过解压预算。
+            # CCITT 由 pdfminer 真正解码，无法在此用低成本模型限界，保守返回。
+            if name in ("CCITTFaxDecode", "CCF"):
+                return total
+            total += len(current)
+            if total > limit:
+                raise _limit_error(
+                    "PDF 流解压超过上限",
+                    limit_type="pdf_decompressed_stream_bytes",
+                    limit=limit,
+                )
+            continue
+        if decoded is None:
+            return total
+        total += size
+        if total > limit:
+            raise _limit_error(
+                "PDF 流解压超过上限",
+                limit_type="pdf_decompressed_stream_bytes",
+                limit=limit,
+            )
+        current = decoded
+    return total
+
+
+def _preflight_pdf_streams(file_path: str) -> None:
+    """在 pdfplumber/pdfminer 之前做有界解压预检（批次七十五 H-05）。
+
+    - 扫描所有 ``stream`` 块，按字典里的 /Filter 链有界解码；
+    - 找不到 /Filter 时按 zlib 头兜底（防注释把字典藏出定位窗口）；
+    - 单流/单文档/原始流总量/流数量四个维度都有上限；
+    - 超限抛 ``DocumentResourceLimitError``（调用方映射 413）。
+    """
+    try:
+        file_size = os.path.getsize(file_path)
+    except OSError:
+        # 文件不存在/不可读：下游 pdfplumber 会按既有语义报错；预检不改变
+        # 其它错误形态（既有单测用 fake.pdf + monkeypatch pdfplumber）。
+        return
+    if file_size <= 0:
+        return
+    try:
+        import mmap
+
+        with open(file_path, "rb") as handle:
+            with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                _scan_pdf_streams(data)
+    except DocumentResourceLimitError:
+        raise
+    except (OSError, ValueError):
+        # mmap 不可用（空文件/特殊文件系统）时退回一次性读入；仍保持有界。
+        with open(file_path, "rb") as handle:
+            data_bytes = handle.read()
+        _scan_pdf_streams(data_bytes)
+
+
+def _scan_pdf_streams(data) -> None:
+    total_decoded = 0
+    total_input = 0
+    stream_count = 0
+    for match in _PDF_STREAM_KW_RE.finditer(data):
+        stream_count += 1
+        if stream_count > _PDF_MAX_STREAM_COUNT:
+            raise _limit_error(
+                f"PDF 流数量超过上限（>{_PDF_MAX_STREAM_COUNT}）",
+                limit_type="pdf_stream_count",
+                limit=_PDF_MAX_STREAM_COUNT,
+            )
+        start = match.end()
+        dict_range = _pdf_stream_dict_range(data, match.start())
+        end = len(data)
+        if dict_range is not None:
+            dict_start, dict_end = dict_range
+            length_match = _PDF_LENGTH_RE.search(data, dict_start, dict_end)
+            if length_match is not None:
+                declared = int(length_match.group(1))
+                if 0 <= declared <= len(data) - start:
+                    end = start + declared
+            filters = _pdf_filters_in_range(data, dict_start, dict_end)
+        else:
+            filters = []
+        if end == len(data):
+            found = data.find(b"endstream", start, len(data))
+            if found >= 0:
+                end = found
+        if end <= start:
+            continue
+        # CCITT 默认整类拒绝：解析时间无法用 Rows/Columns 可靠限界。
+        if (
+            filters
+            and any(name in _PDF_CCITT_FILTERS for name in filters)
+            and not _pdf_ccitt_allowed()
+        ):
+            raise _limit_error(
+                "PDF 含 CCITT 压缩流，默认拒绝（无法证明有界）",
+                limit_type="pdf_ccitt_unsupported",
+                limit=0,
+            )
+        if filters:
+            if not any(
+                name in _PDF_INFLATE_FILTERS or name in _PDF_OTHER_DECODE_FILTERS
+                for name in filters
+            ):
+                # 纯 DCT/CCITT/JBIG2/JPX/Crypt：pdfminer 不解压，跳过。
+                continue
+        elif not _pdf_looks_like_zlib(data, start):
+            continue
+        else:
+            filters = ["FlateDecode"]
+        span = end - start
+        total_input += span
+        if total_input > _PDF_MAX_STREAM_INPUT_BYTES:
+            raise _limit_error(
+                f"PDF 流原始字节总量超过上限（>{_PDF_MAX_STREAM_INPUT_BYTES}）",
+                limit_type="pdf_stream_input_bytes",
+                limit=_PDF_MAX_STREAM_INPUT_BYTES,
+            )
+        raw = bytes(data[start:end])
+        decoded = _pdf_decode_stream_chain(
+            raw, filters, _PDF_MAX_DECODED_STREAM_BYTES - total_decoded
+        )
+        total_decoded += decoded
+        if total_decoded > _PDF_MAX_DECODED_STREAM_BYTES:
+            raise _limit_error(
+                f"PDF 全部流解压总量超过上限（>{_PDF_MAX_DECODED_STREAM_BYTES} 字节）",
+                limit_type="pdf_decompressed_total_bytes",
+                limit=_PDF_MAX_DECODED_STREAM_BYTES,
+            )
+
 
 class DocumentResourceLimitError(ValueError):
     """文档超出服务端解析资源上限（zip bomb / 页数 / 行数 / 字符数）。
@@ -104,10 +575,479 @@ class DocumentResourceLimitError(ValueError):
         self.limit = limit
 
 
+class DocumentParseFailedError(ValueError):
+    """PDF 子进程崩溃/OOM/异常退出（批次七十五复审）。
+
+    与「文件资源超限」区分：这是解析执行面失败，但对上传端点同样是可判别的
+    4xx（413 ``DOCUMENT_PARSE_FAILED``），不得落成 500。
+    """
+
+    error_code = "DOCUMENT_PARSE_FAILED"
+
+    def __init__(self, message: str, *, reason: str | None = None):
+        super().__init__(message)
+        self.reason = reason
+
+
 def _limit_error(
     message: str, *, limit_type: str, limit: int | float
 ) -> DocumentResourceLimitError:
     return DocumentResourceLimitError(message, limit_type=limit_type, limit=limit)
+
+
+# ── 实际解码侧有界化（批次七十五复审）─────────────────────────────────
+# 预扫描会遭遇语法变体（间接 /Length、/F 别名、#xx 转义、stream 后非标准
+# 空白、xref 修复路径等）。最终权威防线是把 pdfminer 的 Flate/LZW/
+# RunLength/Predictor/CCITT 解码本身替换为有预算版本：任何路径进入实际
+# 解码都受限，不依赖预扫描是否识别出流。
+
+
+@contextlib.contextmanager
+def _pdf_decode_budget(total: int | None = None):
+    """为单次文档解析建立解码预算上下文（线程池解析互不串扰）。"""
+    token = _PDF_DECODE_BUDGET.set(
+        [int(total if total is not None else _PDF_MAX_DECODED_STREAM_BYTES)]
+    )
+    try:
+        yield
+    finally:
+        _PDF_DECODE_BUDGET.reset(token)
+
+
+def _pdf_remaining_budget() -> int:
+    state = _PDF_DECODE_BUDGET.get()
+    if state is None:
+        return _PDF_MAX_DECODED_STREAM_BYTES
+    return max(0, int(state[0]))
+
+
+def _pdf_consume_decoded(size: int) -> None:
+    """登记一次实际解码的字节数；超过单流/单文档预算立即 413。"""
+    if size > _PDF_MAX_SINGLE_STREAM_BYTES:
+        raise _limit_error(
+            f"PDF 流解压超过上限（>{_PDF_MAX_SINGLE_STREAM_BYTES} 字节）",
+            limit_type="pdf_decompressed_stream_bytes",
+            limit=_PDF_MAX_SINGLE_STREAM_BYTES,
+        )
+    state = _PDF_DECODE_BUDGET.get()
+    if state is None:
+        return
+    state[0] -= size
+    if state[0] < 0:
+        raise _limit_error(
+            f"PDF 全部流解压总量超过上限（>{_PDF_MAX_DECODED_STREAM_BYTES} 字节）",
+            limit_type="pdf_decompressed_total_bytes",
+            limit=_PDF_MAX_DECODED_STREAM_BYTES,
+        )
+
+
+def _pdf_bounded_zlib_decompress(data: bytes) -> bytes:
+    """替换 pdfminer.pdftypes.zlib.decompress：输出有界，损坏仍抛 zlib.error。"""
+    limit = min(_PDF_MAX_SINGLE_STREAM_BYTES, _pdf_remaining_budget())
+    if limit <= 0:
+        raise _limit_error(
+            "PDF 流解压预算已耗尽",
+            limit_type="pdf_decompressed_total_bytes",
+            limit=_PDF_MAX_DECODED_STREAM_BYTES,
+        )
+    decoded, size = _pdf_inflate_bounded(data, limit)
+    if decoded is None:
+        raise zlib.error("invalid zlib stream")
+    _pdf_consume_decoded(size)
+    return decoded
+
+
+def _pdf_bounded_decompress_corrupted(data: bytes) -> bytes:
+    """pdfminer ``decompress_corrupted`` 的有界版本（跳过 CRC 但仍限输出）。"""
+    limit = min(_PDF_MAX_SINGLE_STREAM_BYTES, _pdf_remaining_budget())
+    if limit <= 0:
+        raise _limit_error(
+            "PDF 流解压预算已耗尽",
+            limit_type="pdf_decompressed_total_bytes",
+            limit=_PDF_MAX_DECODED_STREAM_BYTES,
+        )
+    decompressor = zlib.decompressobj()
+    chunks: list[bytes] = []
+    total = 0
+    for index, byte in enumerate(data):
+        try:
+            chunk = decompressor.decompress(bytes((byte,)), limit - total + 1)
+        except zlib.error:
+            # 与原实现一致：只容忍 CRC 尾部错误，其它损坏向上抛。
+            if index < len(data) - 3:
+                raise
+            break
+        if chunk:
+            total += len(chunk)
+            if total > limit:
+                raise _limit_error(
+                    f"PDF 流解压超过上限（>{limit} 字节）",
+                    limit_type="pdf_decompressed_stream_bytes",
+                    limit=limit,
+                )
+            chunks.append(chunk)
+    _pdf_consume_decoded(total)
+    return b"".join(chunks)
+
+
+def _pdf_bounded_lzwdecode(data: bytes) -> bytes:
+    limit = min(_PDF_MAX_SINGLE_STREAM_BYTES, _pdf_remaining_budget())
+    decoded, size = _pdf_lzw_bounded(data, limit)
+    if decoded is None:  # pragma: no cover — 有界解码器不会返回 None
+        return b""
+    _pdf_consume_decoded(size)
+    return decoded
+
+
+def _pdf_bounded_rldecode(data: bytes) -> bytes:
+    limit = min(_PDF_MAX_SINGLE_STREAM_BYTES, _pdf_remaining_budget())
+    decoded, size = _pdf_runlength_bounded(data, limit)
+    if decoded is None:  # pragma: no cover
+        return b""
+    _pdf_consume_decoded(size)
+    return decoded
+
+
+def _pdf_bounded_png_predictor(
+    pred: int, colors: int, columns: int, bitspercomponent: int, data: bytes
+) -> bytes:
+    try:
+        from pdfminer.pdftypes import int_value
+
+        colors_i = int_value(colors if colors is not None else 1)
+        columns_i = int_value(columns if columns is not None else 1)
+        bits_i = int_value(bitspercomponent)
+    except Exception:  # noqa: BLE001 — 参数不可解析即 fail-closed
+        raise _limit_error(
+            "PDF Predictor 参数非法",
+            limit_type="pdf_predictor_dimensions",
+            limit=_PDF_MAX_PREDICTOR_COLUMNS,
+        ) from None
+    row_bytes = colors_i * columns_i * bits_i // 8
+    if (
+        columns_i <= 0
+        or columns_i > _PDF_MAX_PREDICTOR_COLUMNS
+        or row_bytes <= 0
+        or row_bytes > _PDF_MAX_PREDICTOR_ROW_BYTES
+    ):
+        raise _limit_error(
+            "PDF Predictor Columns/行宽超过上限",
+            limit_type="pdf_predictor_dimensions",
+            limit=_PDF_MAX_PREDICTOR_COLUMNS,
+        )
+    limit = min(_PDF_MAX_SINGLE_STREAM_BYTES, _pdf_remaining_budget())
+    if len(data) > limit:
+        raise _limit_error(
+            "PDF Predictor 输入超过解压预算",
+            limit_type="pdf_decompressed_stream_bytes",
+            limit=limit,
+        )
+    result = _PDFMINER_ORIG_PNG_PREDICTOR(pred, colors_i, columns_i, bits_i, data)
+    if len(result) > limit:
+        raise _limit_error(
+            "PDF Predictor 输出超过解压预算",
+            limit_type="pdf_decompressed_stream_bytes",
+            limit=limit,
+        )
+    _pdf_consume_decoded(len(result))
+    return result
+
+
+def _pdf_bounded_tiff_predictor(
+    colors: int, columns: int, bitspercomponent: int, data: bytes
+) -> bytes:
+    try:
+        from pdfminer.pdftypes import int_value
+
+        colors_i = int_value(colors if colors is not None else 1)
+        columns_i = int_value(columns if columns is not None else 1)
+        bits_i = int_value(bitspercomponent)
+    except Exception:  # noqa: BLE001
+        raise _limit_error(
+            "PDF TIFF Predictor 参数非法",
+            limit_type="pdf_predictor_dimensions",
+            limit=_PDF_MAX_PREDICTOR_COLUMNS,
+        ) from None
+    row_bytes = columns_i * colors_i * bits_i // 8
+    if (
+        columns_i <= 0
+        or columns_i > _PDF_MAX_PREDICTOR_COLUMNS
+        or row_bytes <= 0
+        or row_bytes > _PDF_MAX_PREDICTOR_ROW_BYTES
+    ):
+        raise _limit_error(
+            "PDF TIFF Predictor Columns/行宽超过上限",
+            limit_type="pdf_predictor_dimensions",
+            limit=_PDF_MAX_PREDICTOR_COLUMNS,
+        )
+    limit = min(_PDF_MAX_SINGLE_STREAM_BYTES, _pdf_remaining_budget())
+    if len(data) > limit:
+        raise _limit_error(
+            "PDF TIFF Predictor 输入超过解压预算",
+            limit_type="pdf_decompressed_stream_bytes",
+            limit=limit,
+        )
+    result = _PDFMINER_ORIG_TIFF_PREDICTOR(colors_i, columns_i, bits_i, data)
+    if len(result) > limit:
+        raise _limit_error(
+            "PDF TIFF Predictor 输出超过解压预算",
+            limit_type="pdf_decompressed_stream_bytes",
+            limit=limit,
+        )
+    _pdf_consume_decoded(len(result))
+    return result
+
+
+def _pdf_bounded_ccittfaxdecode(data: bytes, params: dict[str, object]) -> bytes:
+    """CCITT 默认 fail-closed（批次七十五复审）。
+
+    pdfminer 的 CCITT 位流解析可被极小输入放大成分钟级 CPU，Rows/Columns
+    只能约束输出尺寸、不能约束解析时间；默认整类 413。显式开启
+    ``DOCUMENT_PDF_ALLOW_CCITT`` 时才做尺寸校验并解码。
+    """
+    if not _pdf_ccitt_allowed():
+        raise _limit_error(
+            "PDF 含 CCITT 压缩流，默认拒绝（无法证明有界）",
+            limit_type="pdf_ccitt_unsupported",
+            limit=0,
+        )
+    try:
+        from pdfminer.pdftypes import int_value
+
+        k = int_value(params.get("K"))
+        columns = int_value(params.get("Columns"))  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001
+        raise _limit_error(
+            "PDF CCITT 缺少合法 Columns，拒绝无界解码",
+            limit_type="pdf_ccitt_dimensions",
+            limit=_PDF_MAX_CCITT_COLUMNS,
+        ) from None
+    if k != -1:
+        # 非 G4：与原实现一致地拒绝（PDFValueError）。
+        return _PDFMINER_ORIG_CCITT(data, params)
+    if columns <= 0 or columns > _PDF_MAX_CCITT_COLUMNS:
+        raise _limit_error(
+            "PDF CCITT Columns 超过上限",
+            limit_type="pdf_ccitt_dimensions",
+            limit=_PDF_MAX_CCITT_COLUMNS,
+        )
+    rows_raw = params.get("Rows")
+    try:
+        rows = int_value(rows_raw)  # type: ignore[arg-type]
+    except Exception:  # noqa: BLE001
+        raise _limit_error(
+            "PDF CCITT 缺少 Rows，拒绝无界解码",
+            limit_type="pdf_ccitt_dimensions",
+            limit=_PDF_MAX_CCITT_COLUMNS,
+        ) from None
+    if rows <= 0:
+        raise _limit_error(
+            "PDF CCITT 缺少 Rows，拒绝无界解码",
+            limit_type="pdf_ccitt_dimensions",
+            limit=_PDF_MAX_CCITT_COLUMNS,
+        )
+    row_bytes = (columns + 7) // 8
+    expected = row_bytes * rows
+    limit = min(_PDF_MAX_SINGLE_STREAM_BYTES, _pdf_remaining_budget())
+    if expected > limit:
+        raise _limit_error(
+            "PDF CCITT 解码输出超过上限",
+            limit_type="pdf_ccitt_dimensions",
+            limit=limit,
+        )
+    result = _PDFMINER_ORIG_CCITT(data, params)
+    if len(result) > limit:
+        raise _limit_error(
+            "PDF CCITT 解码输出超过上限",
+            limit_type="pdf_ccitt_dimensions",
+            limit=limit,
+        )
+    _pdf_consume_decoded(len(result))
+    return result
+
+
+class _PdfBoundedZlibProxy:
+    """仅替换 pdfminer.pdftypes 模块内 zlib 全局：其它模块不受影响。"""
+
+    error = zlib.error
+
+    @staticmethod
+    def decompress(data: bytes) -> bytes:
+        return _pdf_bounded_zlib_decompress(data)
+
+
+def _install_pdfminer_bounded_decoders() -> None:
+    """把有界解码器安装到 pdfminer.pdftypes（进程级、幂等）。
+
+    预扫描是「解析前尽量早拒」，本补丁是「无论语法如何变体，进入实际解码
+    都受预算约束」的权威防线。
+    """
+    global _PDFMINER_ORIG_PNG_PREDICTOR, _PDFMINER_ORIG_TIFF_PREDICTOR, _PDFMINER_ORIG_CCITT
+    try:
+        import pdfminer.pdftypes as pdftypes
+    except Exception:  # noqa: BLE001 — pdfminer 不可用时由调用方报解析错误
+        return
+    if getattr(pdftypes, "_docmind_bounded_decoders", False):
+        return
+    _PDFMINER_ORIG_PNG_PREDICTOR = pdftypes.apply_png_predictor
+    _PDFMINER_ORIG_TIFF_PREDICTOR = pdftypes.apply_tiff_predictor
+    _PDFMINER_ORIG_CCITT = pdftypes.ccittfaxdecode
+    pdftypes.zlib = _PdfBoundedZlibProxy()
+    pdftypes.decompress_corrupted = _pdf_bounded_decompress_corrupted
+    pdftypes.lzwdecode = _pdf_bounded_lzwdecode
+    pdftypes.rldecode = _pdf_bounded_rldecode
+    pdftypes.apply_png_predictor = _pdf_bounded_png_predictor
+    pdftypes.apply_tiff_predictor = _pdf_bounded_tiff_predictor
+    pdftypes.ccittfaxdecode = _pdf_bounded_ccittfaxdecode
+    pdftypes._docmind_bounded_decoders = True
+
+
+_install_pdfminer_bounded_decoders()
+
+
+def _pdf_unwrap_resource_limit(exc: BaseException) -> DocumentResourceLimitError | None:
+    """沿异常链找回被 pdfplumber/pdfminer 包装的 DocumentResourceLimitError。
+
+    pdfminer 的解析循环可能把底层异常统一包成 PdfminerException/PDFException；
+    若其中有我们的资源上限，必须原样上抛，调用方才能映射 413 而不是 500。
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    for _ in range(12):
+        if current is None:
+            return None
+        if isinstance(current, DocumentResourceLimitError):
+            return current
+        if id(current) in seen:
+            return None
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
+def _pdf_worker_env() -> dict[str, str]:
+    """构造 worker 环境：显式把 backend 根加入 PYTHONPATH。
+
+    subprocess 不像 multiprocessing spawn 那样自动传递父进程 sys.path；
+    生产/测试都通过 ``python -m app.services.document_parser_worker`` 启动，
+    需要保证 ``app`` 包可导入。其余 PYTHONPATH（如测试依赖目录）原样保留。
+    """
+    env = os.environ.copy()
+    backend_root = str(Path(__file__).resolve().parents[2])
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join([part for part in (backend_root, existing) if part])
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
+
+
+async def _terminate_pdf_worker(process) -> None:
+    """硬超时/异常收口：terminate → 2s → kill → 等退出（幂等）。"""
+    if process.returncode is not None:
+        return
+    try:
+        process.terminate()
+    except (ProcessLookupError, OSError):
+        pass
+    try:
+        await asyncio.wait_for(process.wait(), timeout=2)
+    except TimeoutError:
+        try:
+            process.kill()
+        except (ProcessLookupError, OSError):
+            pass
+        await process.wait()
+
+
+async def parse_pdf_isolated(
+    file_path: str,
+    profile: str = "auto",
+    *,
+    timeout_seconds: float | None = None,
+    attribution: LLMUsageAttribution | None = None,
+) -> dict[str, Any]:
+    """用独立 ``python -m`` worker 解析 PDF，硬超时 terminate/kill。
+
+    不使用 multiprocessing fork/spawn（CI 实测 spawn 后段与图像/OCR C 扩展
+    的线程导入冲突，导致父进程 segfault）。worker 通过 stdin 接收 JSON、
+    把 JSON 写入父进程指定的结果文件；stdout 丢弃、stderr 仅用于诊断。
+    """
+    import json
+    import tempfile
+    from dataclasses import asdict
+
+    normalized_profile = normalize_parse_profile(profile)
+    timeout = float(
+        timeout_seconds
+        if timeout_seconds is not None
+        else getattr(settings, "DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS", 300)
+    )
+    timeout = max(0.05, timeout)
+    payload = {
+        "file_path": file_path,
+        "profile": normalized_profile,
+        "attribution": asdict(attribution) if attribution is not None else None,
+        "memory_mb": int(getattr(settings, "DOCUMENT_PDF_SUBPROCESS_MEMORY_MB", 2048)),
+    }
+    fd, result_path = tempfile.mkstemp(prefix="docmind_pdf_worker_", suffix=".json")
+    os.close(fd)
+    process = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "app.services.document_parser_worker",
+            result_path,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            env=_pdf_worker_env(),
+        )
+        try:
+            _stdout, stderr = await asyncio.wait_for(
+                process.communicate(json.dumps(payload, ensure_ascii=False).encode("utf-8")),
+                timeout=timeout,
+            )
+        except TimeoutError:
+            await _terminate_pdf_worker(process)
+            raise TimeoutError(f"PDF 解析超过 {timeout:.1f}s 上限，worker 已终止") from None
+
+        stderr_tail = (stderr or b"").decode("utf-8", "replace")[-2000:]
+        try:
+            message = json.loads(Path(result_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            detail = f"; stderr={stderr_tail}" if stderr_tail else ""
+            raise DocumentParseFailedError(
+                f"PDF 解析 worker 异常退出（code={process.returncode}）{detail}",
+                reason=f"worker_exit_{process.returncode}",
+            ) from None
+        if not isinstance(message, dict):
+            raise DocumentParseFailedError("PDF 解析 worker 返回格式非法", reason="worker_protocol")
+        kind = message.get("kind")
+        if kind == "ok":
+            result = message.get("result")
+            if not isinstance(result, dict):
+                raise DocumentParseFailedError("PDF 解析 worker 结果非法", reason="worker_protocol")
+            await replay_usage_records(message.get("usage_records"))
+            return result
+        if kind == "limit":
+            raise DocumentResourceLimitError(
+                str(message.get("message") or "PDF 解析超过资源上限"),
+                limit_type=str(message.get("limit_type") or "pdf_resource_limit"),
+                limit=message.get("limit"),
+            )
+        error_type = str(message.get("error_type") or "WorkerError")
+        error_text = str(message.get("message") or "")
+        raise DocumentParseFailedError(
+            f"PDF 解析失败（{error_type}）: {error_text}",
+            reason=f"worker_{error_type}",
+        )
+    finally:
+        if process is not None and process.returncode is None:
+            await _terminate_pdf_worker(process)
+        try:
+            os.unlink(result_path)
+        except OSError:
+            pass
 
 
 def _enforce_extracted_chars(text: str, *, parser: str) -> str:
@@ -402,8 +1342,17 @@ class DocumentParser:
             # 固定策略，OCR 位图永远走 OCR），避免给所有 handler 加无用形参。
             parse_method = self.supported_extensions[extension]
             with self._parse_usage_context(organization_id, user_id):
-                if extension == ".pdf" and profile != "auto":
-                    result = await self._parse_pdf(current_file_path, profile)
+                if extension == ".pdf":
+                    if _pdf_isolation_enabled():
+                        result = await parse_pdf_isolated(
+                            current_file_path,
+                            profile,
+                            attribution=self._parse_attribution(organization_id, user_id),
+                        )
+                    elif profile != "auto":
+                        result = await self._parse_pdf(current_file_path, profile)
+                    else:
+                        result = await parse_method(current_file_path)
                 else:
                     result = await parse_method(current_file_path)
 
@@ -427,27 +1376,41 @@ class DocumentParser:
                     os.remove(temp_file_path)
 
     @staticmethod
-    def _parse_usage_context(organization_id: Any, user_id: int | None):
-        """解析期 LLM（文档背景摘要）用量归因上下文。
+    def _parse_attribution(organization_id: Any, user_id: int | None) -> LLMUsageAttribution | None:
+        """构造解析期 LLM（文档背景摘要）归因；无真实用户时返回 None。
 
-        无真实用户（内部脚本/单测直调 parser）时不设置归因、不写账——绝不把
-        成本记到 0 号用户或伪造上传者。
+        显式对象除了给进程内上下文使用，还要序列化传入 PDF 隔离子进程：
+        spawn 子进程不继承 contextvars，只在父进程设置归因会让摘要用量丢失。
         """
         if user_id is None:
-            return contextlib.nullcontext()
+            return None
         try:
             org_id = int(organization_id)
             uid = int(user_id)
         except (TypeError, ValueError):
-            return contextlib.nullcontext()
-        return llm_usage_attribution(
-            LLMUsageAttribution(
-                organization_id=org_id,
-                user_id=uid,
-                source="document_summary",
-                feature="document_summary",
-            )
+            return None
+        request_id = None
+        try:
+            from app.core.request_id import get_request_id
+
+            request_id = get_request_id()
+        except Exception:  # noqa: BLE001 — 无请求上下文
+            request_id = None
+        return LLMUsageAttribution(
+            organization_id=org_id,
+            user_id=uid,
+            source="document_summary",
+            feature="document_summary",
+            request_id=request_id,
         )
+
+    @staticmethod
+    def _parse_usage_context(organization_id: Any, user_id: int | None):
+        """解析期 LLM 用量归因上下文（进程内路径；无语义时为空上下文）。"""
+        attribution = DocumentParser._parse_attribution(organization_id, user_id)
+        if attribution is None:
+            return contextlib.nullcontext()
+        return llm_usage_attribution(attribution)
 
     @staticmethod
     def _stamp_parse_profile(result: dict[str, Any], profile: ParseProfile) -> None:
@@ -503,8 +1466,17 @@ class DocumentParser:
 
         parse_method = self.supported_extensions[extension]
         with self._parse_usage_context(org_id, user_id):
-            if extension == ".pdf" and profile != "auto":
-                result = await self._parse_pdf(str(path), profile)
+            if extension == ".pdf":
+                if _pdf_isolation_enabled():
+                    result = await parse_pdf_isolated(
+                        str(path),
+                        profile,
+                        attribution=self._parse_attribution(org_id, user_id),
+                    )
+                elif profile != "auto":
+                    result = await self._parse_pdf(str(path), profile)
+                else:
+                    result = await parse_method(str(path))
             else:
                 result = await parse_method(str(path))
         result["file_name"] = path.name
@@ -616,56 +1588,61 @@ class DocumentParser:
         页数、页面尺寸与累计字符在提取过程中 fail-closed；表格在同步侧就转成
         Markdown，异步侧只负责可选的逐页 OCR（它本身也走线程池）。
         """
-        with pdfplumber.open(file_path) as pdf:
-            page_count = len(pdf.pages)
-            if page_count > _PDF_MAX_PAGES:
-                raise _limit_error(
-                    f"PDF 页数超过上限（{page_count} > {_PDF_MAX_PAGES}）",
-                    limit_type="pdf_max_pages",
-                    limit=_PDF_MAX_PAGES,
-                )
-            pages: list[dict[str, Any]] = []
-            total_chars = 0
-            for page in pdf.pages:
-                width = float(getattr(page, "width", 0) or 0)
-                height = float(getattr(page, "height", 0) or 0)
-                if (
-                    width > _PDF_MAX_PAGE_DIMENSION_POINTS
-                    or height > _PDF_MAX_PAGE_DIMENSION_POINTS
-                ):
+        # 批次七十五 H-05：在 pdfplumber/pdfminer 解析前先做有界流解压预检；
+        # 同时建立单文档解码预算，实际解码侧（pdfminer 补丁）也共享该预算。
+        # 预扫描可能被语法变体绕过，实际解码侧是权威防线。
+        _preflight_pdf_streams(file_path)
+        with _pdf_decode_budget():
+            with pdfplumber.open(file_path) as pdf:
+                page_count = len(pdf.pages)
+                if page_count > _PDF_MAX_PAGES:
                     raise _limit_error(
-                        "PDF 页面尺寸超过上限"
-                        f"（{width:.0f}x{height:.0f} > {_PDF_MAX_PAGE_DIMENSION_POINTS:.0f}pt）",
-                        limit_type="pdf_max_page_dimension",
-                        limit=_PDF_MAX_PAGE_DIMENSION_POINTS,
+                        f"PDF 页数超过上限（{page_count} > {_PDF_MAX_PAGES}）",
+                        limit_type="pdf_max_pages",
+                        limit=_PDF_MAX_PAGES,
                     )
+                pages: list[dict[str, Any]] = []
+                total_chars = 0
+                for page in pdf.pages:
+                    width = float(getattr(page, "width", 0) or 0)
+                    height = float(getattr(page, "height", 0) or 0)
+                    if (
+                        width > _PDF_MAX_PAGE_DIMENSION_POINTS
+                        or height > _PDF_MAX_PAGE_DIMENSION_POINTS
+                    ):
+                        raise _limit_error(
+                            "PDF 页面尺寸超过上限"
+                            f"（{width:.0f}x{height:.0f} > {_PDF_MAX_PAGE_DIMENSION_POINTS:.0f}pt）",
+                            limit_type="pdf_max_page_dimension",
+                            limit=_PDF_MAX_PAGE_DIMENSION_POINTS,
+                        )
 
-                extracted_text = page.extract_text()
-                page_text: str = str(extracted_text) if extracted_text else ""
+                    extracted_text = page.extract_text()
+                    page_text: str = str(extracted_text) if extracted_text else ""
 
-                if profile == "table_accurate":
-                    tables = page.extract_tables(table_settings=_TABLE_ACCURATE_SETTINGS)
-                else:
-                    tables = page.extract_tables()
-                table_mds: list[str] = []
-                for table in tables:
-                    if table:
-                        df = pd.DataFrame(table)
-                        df = df.dropna(how="all").fillna("")
-                        if not df.empty:
-                            markdown_str = df.to_markdown(index=False)
-                            if markdown_str is not None:
-                                table_mds.append("\n" + str(markdown_str) + "\n")
+                    if profile == "table_accurate":
+                        tables = page.extract_tables(table_settings=_TABLE_ACCURATE_SETTINGS)
+                    else:
+                        tables = page.extract_tables()
+                    table_mds: list[str] = []
+                    for table in tables:
+                        if table:
+                            df = pd.DataFrame(table)
+                            df = df.dropna(how="all").fillna("")
+                            if not df.empty:
+                                markdown_str = df.to_markdown(index=False)
+                                if markdown_str is not None:
+                                    table_mds.append("\n" + str(markdown_str) + "\n")
 
-                total_chars += len(page_text) + sum(len(t_md) for t_md in table_mds)
-                if total_chars > _MAX_EXTRACTED_CHARS:
-                    raise _limit_error(
-                        f"PDF 提取文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
-                        limit_type="max_extracted_chars",
-                        limit=_MAX_EXTRACTED_CHARS,
-                    )
-                pages.append({"text": page_text, "table_mds": table_mds})
-            return pages
+                    total_chars += len(page_text) + sum(len(t_md) for t_md in table_mds)
+                    if total_chars > _MAX_EXTRACTED_CHARS:
+                        raise _limit_error(
+                            f"PDF 提取文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
+                            limit_type="max_extracted_chars",
+                            limit=_MAX_EXTRACTED_CHARS,
+                        )
+                    pages.append({"text": page_text, "table_mds": table_mds})
+                return pages
 
     async def _parse_pdf(self, file_path: str, profile: ParseProfile = "auto") -> dict[str, Any]:
         """
@@ -691,7 +1668,15 @@ class DocumentParser:
             # H-04：pdfplumber 的逐页 extract_text/extract_tables 是同步 CPU/IO
             # 工作。放进线程池后，超大/畸形 PDF 只占一个 worker 线程，不会阻塞
             # 共享事件循环（worker 心跳与全体租户 API 不受影响）。
-            page_payloads = await asyncio.to_thread(self._collect_pdf_pages, file_path, profile)
+            try:
+                page_payloads = await asyncio.to_thread(self._collect_pdf_pages, file_path, profile)
+            except DocumentResourceLimitError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — 解包 pdfminer 包装后原样上抛
+                limit = _pdf_unwrap_resource_limit(exc)
+                if limit is not None:
+                    raise limit from None
+                raise
 
             for page_num, payload in enumerate(page_payloads, 1):
                 page_text: str = payload["text"]
@@ -761,6 +1746,11 @@ class DocumentParser:
             # 普通解析失败（否则调用方无法区分“文件太大”与“文件损坏”）。
             raise
         except Exception as e:
+            # pdfminer/pdfplumber 可能把资源上限包装成自己的异常类型：
+            # 沿异常链找回后必须原样上抛（否则 413 变 500）。
+            limit = _pdf_unwrap_resource_limit(e)
+            if limit is not None:
+                raise limit from None
             logger.error(f"PDF 解析失败: {str(e)}")
             raise Exception(f"PDF 解析失败: {str(e)}")
 

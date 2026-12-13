@@ -8,7 +8,6 @@ import json
 import logging
 import secrets
 import time as time_module
-from datetime import UTC
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -40,7 +39,7 @@ from app.models.user_audit import UserLoginSession
 from app.schemas.auth import ChangePasswordRequest, UpdateProfileRequest
 from app.services import email_service, identity_rate_limit, sso_service
 from app.services.audit_service import audit_service
-from app.services.auth_service import _auth_failed, auth_service
+from app.services.auth_service import _auth_failed, auth_service, token_predates_password_change
 from app.services.invitation_service import invitation_service
 from app.services.mfa_service import mfa_service
 from app.services.password_reset_service import password_reset_service
@@ -132,21 +131,14 @@ async def _issue_login_tokens(db: AsyncSession, user: User, request: Request) ->
     落库后统一提交。登录会话创建失败与既有行为一致：非致命、回滚后继续签发
     token（refresh token 将不带 session_id）。
     """
-    access_token = auth_service.create_access_token(
-        data={
-            "sub": user.username,
-            "user_id": user.id,
-            "role": getattr(user, "role", None) or "user",
-            "organization_id": getattr(user, "organization_id", None),
-        }
-    )
-
     session_id = None
+    login_session = None
     try:
-        token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+        # 批次七十五 H-02：先落登录会话拿到 id，再用它签发 access token。
+        # token_hash 暂用随机占位值（列非空唯一），拿到真实 token 后回填。
         login_session = UserLoginSession(
             user_id=user.id,
-            token_hash=token_hash,
+            token_hash=hashlib.sha256(secrets.token_hex(16).encode("utf-8")).hexdigest(),
             device_name=request.headers.get("sec-ch-ua-platform") or "Web",
             ip_address=(
                 request.headers.get("x-forwarded-for")
@@ -161,6 +153,20 @@ async def _issue_login_tokens(db: AsyncSession, user: User, request: Request) ->
     except Exception as db_err:
         logger.warning(f"Failed to record login session (non-critical): {db_err}")
         await db.rollback()
+
+    token_data: dict[str, Any] = {
+        "sub": user.username,
+        "user_id": user.id,
+        "role": getattr(user, "role", None) or "user",
+        "organization_id": getattr(user, "organization_id", None),
+    }
+    if session_id is not None:
+        # access token 绑定登录会话：会话被「下线设备」/改密撤销后，
+        # get_current_user 立即拒绝，不再等 access token 自然过期。
+        token_data["session_id"] = session_id
+    access_token = auth_service.create_access_token(data=token_data)
+    if login_session is not None and session_id is not None:
+        login_session.token_hash = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
 
     refresh_data: dict[str, Any] = {"sub": user.username, "user_id": user.id}
     if session_id is not None:
@@ -524,29 +530,22 @@ async def refresh_token(body: RefreshRequest, db: AsyncSession = Depends(get_db)
 
         # 批次六十八：密码变更后，签发时间早于变更时刻的 refresh token 一律拒绝。
         # 覆盖没有 session_id 的 refresh token（注册/历史签发），与密码重置的
-        # 「撤销全部登录会话」共同构成完整吊销面。
-        changed_at = getattr(user, "password_changed_at", None)
-        issued_at = payload.get("iat")
-        if changed_at is not None and issued_at is not None:
-            try:
-                changed_ts = changed_at.replace(tzinfo=UTC).timestamp()
-                if float(issued_at) < changed_ts - 1:
-                    logger.warning("refresh_rejected_after_password_change user_id=%s", user_id)
-                    raise AuthenticationError("密码已变更，请重新登录")
-            except AuthenticationError:
-                raise
-            except (TypeError, ValueError, OverflowError):
-                pass
+        # 「撤销全部登录会话」共同构成完整吊销面（批次七十五统一走同一判定）。
+        if token_predates_password_change(payload, user):
+            logger.warning("refresh_rejected_after_password_change user_id=%s", user_id)
+            raise AuthenticationError("密码已变更，请重新登录")
 
         # 生成新的访问令牌（与登录 token 的 claims 保持一致）
-        new_access_token = auth_service.create_access_token(
-            data={
-                "sub": username,
-                "user_id": user_id,
-                "role": user.role,
-                "organization_id": user.organization_id,
-            }
-        )
+        access_data: dict[str, Any] = {
+            "sub": username,
+            "user_id": user_id,
+            "role": user.role,
+            "organization_id": user.organization_id,
+        }
+        if session_id is not None:
+            # 轮换后的 access token 继续绑定同一登录会话（H-02）。
+            access_data["session_id"] = session_id
+        new_access_token = auth_service.create_access_token(data=access_data)
         # 安全加固：refresh token 轮换——旧 refresh 立即吊销，签发新 refresh（保留 session_id）
         await auth_service.blacklist_token(body.refresh_token)
         new_refresh_data: dict[str, Any] = {"sub": username, "user_id": user_id}
@@ -682,10 +681,19 @@ async def change_password(
 
         # 更新密码
         await auth_service.update_user_password(db, current_user.id, body.new_password)
+        # 批次七十五 H-02/M-07：改密即撤销全部登录会话（refresh token 绑定
+        # 的 session 立即失效；access token 由 password_changed_at 判定失效），
+        # 并作废所有未使用的密码重置令牌。
+        revoked = await password_reset_service.revoke_sessions(db, current_user.id)
+        invalidated = await password_reset_service.invalidate_tokens(db, current_user.id)
         # 安全加固：改密后立即对后续请求生效（身份由每次请求回源 DB 决定）
         await db.commit()
 
-        return {"message": "密码修改成功"}
+        return {
+            "message": "密码修改成功",
+            "revoked_sessions": revoked,
+            "invalidated_reset_tokens": invalidated,
+        }
 
     except ValidationError:
         raise
@@ -999,19 +1007,25 @@ async def reset_password(
         raise ValidationError("重置链接无效或已过期")
     await auth_service.update_user_password(db, user.id, body.new_password)
     revoked = await password_reset_service.revoke_sessions(db, user.id)
+    # 批次七十五 M-07：除本次已消费的令牌外，该用户其余未使用重置令牌一并
+    # 作废（并发/历史遗留），避免重置完成后旧链接仍可再次改密。
+    invalidated = await password_reset_service.invalidate_tokens(db, user.id)
     await db.commit()
     await audit_service.log_activity(
         user_id=user.id,
         action="password_reset_completed",
         target_type="auth",
         target_id=str(user.id),
-        detail=f"密码已通过邮件令牌重置，撤销 {revoked} 个登录会话",
+        detail=(
+            f"密码已通过邮件令牌重置，撤销 {revoked} 个登录会话，"
+            f"作废 {invalidated} 个未使用重置令牌"
+        ),
         request=request,
     )
     return {
         "success": True,
         "message": "密码重置成功，请使用新密码登录",
-        "data": {"revoked_sessions": revoked},
+        "data": {"revoked_sessions": revoked, "invalidated_reset_tokens": invalidated},
     }
 
 
@@ -1063,6 +1077,10 @@ async def accept_organization_invitation(
 
 class SsoExchangeRequest(BaseModel):
     code: str = Field(min_length=1, max_length=512)
+    # 批次七十五 H-01：启用 TOTP 的用户必须补第二因子；缺失时返回
+    # MFA_REQUIRED 挑战（一次性 code 保持未消费，客户端可带验证码重试）。
+    totp_code: str | None = Field(default=None, max_length=32)
+    recovery_code: str | None = Field(default=None, max_length=64)
 
 
 class SsoLogoutRequest(BaseModel):
@@ -1350,6 +1368,39 @@ async def sso_exchange(
     cookie_binding = request.cookies.get(sso_service.EXCHANGE_COOKIE_NAME)
     if not cookie_binding:
         raise AuthenticationError("SSO 登录代码无效或已过期，请重新登录")
+    # 批次七十五 H-01：先非破坏性读取 code 定位用户，完成 MFA 第二步后才
+    # 原子消费 code。此前 SSO 兑换直接签发 token，完全绕过 TOTP MFA。
+    try:
+        peeked_user_id, _return_to, peeked_binding = await sso_service.peek_frontend_code(body.code)
+    except sso_service.SsoAuthError as exc:
+        sso_service.log_failure(exc.code)
+        raise AuthenticationError("SSO 登录代码无效或已过期，请重新登录") from exc
+    except sso_service.SsoError as exc:
+        sso_service.log_failure(exc.code)
+        raise ServiceUnavailableError(
+            "企业 SSO 暂不可用，请稍后重试", error_code="SSO_UNAVAILABLE"
+        ) from exc
+    if not secrets.compare_digest(cookie_binding, peeked_binding):
+        sso_service.log_failure("exchange_cookie_mismatch")
+        raise AuthenticationError("SSO 登录代码无效或已过期，请重新登录")
+
+    user = await auth_service.get_user_by_id(db, peeked_user_id)
+    if user is None or not user.is_active:
+        sso_service.log_failure("account_disabled")
+        raise AuthenticationError("账号不存在或已被禁用")
+
+    # 与密码登录同口径：启用 MFA 的账号必须提供 TOTP/恢复码。未提供时
+    # MFARequiredError(401, mfa_required=true) 先行返回，code 未被消费，
+    # 客户端可带验证码重试同一 code。
+    await _enforce_mfa_challenge(
+        request,
+        db,
+        user,
+        totp_code=body.totp_code,
+        recovery_code=body.recovery_code,
+    )
+
+    # MFA 已通过（或账号未启用 MFA）：现在原子消费一次性 code。
     try:
         user_id, _return_to, binding = await sso_service.consume_frontend_code(body.code)
     except sso_service.SsoAuthError as exc:
@@ -1360,14 +1411,9 @@ async def sso_exchange(
         raise ServiceUnavailableError(
             "企业 SSO 暂不可用，请稍后重试", error_code="SSO_UNAVAILABLE"
         ) from exc
-    if not secrets.compare_digest(cookie_binding, binding):
+    if user_id != peeked_user_id or not secrets.compare_digest(cookie_binding, binding):
         sso_service.log_failure("exchange_cookie_mismatch")
         raise AuthenticationError("SSO 登录代码无效或已过期，请重新登录")
-
-    user = await auth_service.get_user_by_id(db, user_id)
-    if user is None or not user.is_active:
-        sso_service.log_failure("account_disabled")
-        raise AuthenticationError("账号不存在或已被禁用")
 
     # 与密码登录同口径：成功登录写 last_login_at（管理端活跃用户真值来源）。
     user.last_login_at = utcnow()

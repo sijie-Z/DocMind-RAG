@@ -606,6 +606,27 @@ async def consume_frontend_code(code: str) -> tuple[int, str | None, str]:
         raise SsoUnavailableError("code_store_unavailable") from exc
     if not raw:
         raise SsoAuthError("code_invalid")
+    return _parse_frontend_code(raw)
+
+
+async def peek_frontend_code(code: str) -> tuple[int, str | None, str]:
+    """非破坏性读取前端 code（批次七十五 H-01）。
+
+    MFA 用户的 exchange 分两步：第一次请求没有 TOTP/恢复码时只能返回
+    ``MFA_REQUIRED`` 挑战，**不能**消费一次性 code——否则客户端拿到挑战后
+    无法带验证码重试，等于把 MFA 用户锁死在 SSO 之外。真正消费发生在
+    MFA 校验通过之后（仍走原子的 GETDEL）。
+    """
+    try:
+        raw = await RedisTools.get_cache(f"{CODE_KEY_PREFIX}{code}")
+    except Exception as exc:  # noqa: BLE001
+        raise SsoUnavailableError("code_store_unavailable") from exc
+    if not raw:
+        raise SsoAuthError("code_invalid")
+    return _parse_frontend_code(raw)
+
+
+def _parse_frontend_code(raw: str) -> tuple[int, str | None, str]:
     try:
         data = json.loads(raw)
         user_id = int(data["user_id"])

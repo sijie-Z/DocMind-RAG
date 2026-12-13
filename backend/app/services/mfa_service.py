@@ -4,7 +4,7 @@
 - secret 加密/解密（Fernet；密钥独立配置或从 SECRET_KEY 域分离派生）；
 - enroll / activate（验证 6 位码后启用 + 生成 10 个一次性恢复码）；
 - 登录验证：±1 步窗口 + 重放拒绝（``last_used_step``）；
-- 恢复码验证：SHA-256 哈希比对，使用即移除；
+- 恢复码验证：逐码加盐 bcrypt 哈希比对（128-bit 一次性码），使用即移除；
 - 关闭 / 重新生成恢复码。
 
 安全纪律：secret、恢复码明文与密文都**不写日志**；审计由端点负责且只带
@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -22,6 +23,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 
+import bcrypt
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -88,15 +90,63 @@ def _normalize_recovery_code(code: str) -> str:
 
 
 def _hash_recovery_code(code: str) -> str:
+    """旧版无盐 SHA-256（仅用于校验升级前已生成的恢复码，勿用于新码）。"""
     return hashlib.sha256(_normalize_recovery_code(code).encode("utf-8")).hexdigest()
+
+
+# 新恢复码格式：``bcrypt$<bcrypt hash>``。前缀用于与升级前的无盐 SHA-256
+# 十六进制区分；旧码在一次性消费后自然淘汰（批次七十五 M-05）。
+_RECOVERY_HASH_PREFIX = "bcrypt$"
+
+
+def _bcrypt_recovery_rounds() -> int:
+    return max(4, int(getattr(settings, "MFA_RECOVERY_HASH_ROUNDS", 10)))
+
+
+def _hash_recovery_code_salted(code: str) -> str:
+    normalized = _normalize_recovery_code(code)
+    salt = bcrypt.gensalt(rounds=_bcrypt_recovery_rounds())
+    digest = bcrypt.hashpw(normalized.encode("utf-8"), salt).decode("ascii")
+    return f"{_RECOVERY_HASH_PREFIX}{digest}"
+
+
+def _recovery_hash_matches(stored: object, code: str) -> bool:
+    """逐码比对：新格式 bcrypt（加盐），旧格式保持无盐 SHA-256 兼容。"""
+    if not isinstance(stored, str):
+        return False
+    normalized = _normalize_recovery_code(code)
+    if not normalized:
+        return False
+    if stored.startswith(_RECOVERY_HASH_PREFIX):
+        try:
+            return bcrypt.checkpw(
+                normalized.encode("utf-8"),
+                stored[len(_RECOVERY_HASH_PREFIX) :].encode("ascii"),
+            )
+        except (ValueError, TypeError):
+            return False
+    return hmac.compare_digest(stored, _hash_recovery_code(normalized))
+
+
+def _matching_recovery_index(hashes: list, code: str) -> int | None:
+    for index, stored in enumerate(hashes):
+        if _recovery_hash_matches(stored, code):
+            return index
+    return None
+
+
+async def _hash_recovery_codes(codes: list[str]) -> list[str]:
+    """bcrypt 是有意放慢的 CPU 运算：整批放到线程池，避免阻塞事件循环。"""
+    return await asyncio.to_thread(lambda: [_hash_recovery_code_salted(item) for item in codes])
 
 
 def _new_recovery_codes() -> list[str]:
     count = max(1, int(getattr(settings, "MFA_RECOVERY_CODE_COUNT", 10)))
     codes: list[str] = []
     for _ in range(count):
-        raw = secrets.token_hex(5).upper()
-        codes.append(f"{raw[:5]}-{raw[5:]}")
+        # 128-bit 熵（32 hex chars），按 8 位分组便于抄写；归一化只保留字母数字。
+        raw = secrets.token_hex(16).upper()
+        codes.append("-".join(raw[i : i + 8] for i in range(0, 32, 8)))
     return codes
 
 
@@ -188,7 +238,7 @@ class MfaService:
         if matched is None:
             raise ValidationError("验证码无效，请确认时间并重试")
         recovery_codes = _new_recovery_codes()
-        row.recovery_hashes = [_hash_recovery_code(item) for item in recovery_codes]
+        row.recovery_hashes = await _hash_recovery_codes(recovery_codes)
         row.recovery_version = int(row.recovery_version or 0) + 1
         row.enabled_at = utcnow()
         row.last_used_step = matched
@@ -253,15 +303,12 @@ class MfaService:
         return row
 
     async def cas_consume_recovery_code(
-        self, db: AsyncSession, row: UserMfa, candidate_hash: str
+        self, db: AsyncSession, row: UserMfa, candidate_code: str
     ) -> bool:
         """以 ``recovery_version`` 为条件的原子消费（跨 SQLite/MySQL 一致）。"""
         hashes = row.recovery_hashes if isinstance(row.recovery_hashes, list) else []
-        matched_index = None
-        for index, stored in enumerate(hashes):
-            if isinstance(stored, str) and hmac.compare_digest(stored, candidate_hash):
-                matched_index = index
-                break
+        # bcrypt 逐码校验在线程池执行（最多 10 次比较，避免阻塞事件循环）。
+        matched_index = await asyncio.to_thread(_matching_recovery_index, hashes, candidate_code)
         if matched_index is None:
             return False
         remaining = list(hashes)
@@ -294,7 +341,7 @@ class MfaService:
         使用 ``recovery_version`` 整数 compare-and-set：不依赖 JSON 列等值
         （MySQL 下 ``json_col = '[...]'`` 恒 false），冲突后按最新版本重试。
         """
-        candidate = _hash_recovery_code(code)
+        candidate = code
         for _ in range(3):
             row = await self.load_recovery_row(db, user_id)
             if row is None:
@@ -319,7 +366,7 @@ class MfaService:
         if row is None:
             raise ValidationError("未启用两步验证")
         codes = _new_recovery_codes()
-        row.recovery_hashes = [_hash_recovery_code(item) for item in codes]
+        row.recovery_hashes = await _hash_recovery_codes(codes)
         row.recovery_version = int(row.recovery_version or 0) + 1
         row.updated_at = utcnow()
         await db.flush()

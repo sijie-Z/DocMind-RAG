@@ -35,6 +35,7 @@ from app.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.models.organization import user_organization
 from app.models.rbac import PermissionType
 from app.models.user import User
 from app.models.workflow import NodeDefinition, Workflow, WorkflowExecution, WorkflowVersion
@@ -287,6 +288,122 @@ def _preflight_raw_flow(raw: Any) -> None:
     _preflight_or_raise(config)
 
 
+# 触发器执行的持久归属标记（写入 execution.input_data，保留键）。
+# 运行记录会被删除/重试覆盖（trigger delete、test-fire、scheduler retry），
+# 仅靠 workflow_trigger_runs.execution_id 会让旧执行变成「无人认领」而回落到
+# 默认可见——工作流作者即可读到管理员触发器输出。标记随执行记录本身持久化。
+_TRIGGER_CREATOR_MARKER = "_workflow_trigger_creator"
+_TRIGGER_ID_MARKER = "_workflow_trigger_id"
+
+
+def _trigger_marker_creator(execution: WorkflowExecution) -> int | None:
+    data = execution.input_data
+    if not isinstance(data, dict):
+        return None
+    value = data.get(_TRIGGER_CREATOR_MARKER)
+    return value if type(value) is int else None
+
+
+async def _run_trigger_creators(db: AsyncSession, execution_ids: list[int]) -> dict[int, int]:
+    """运行记录关联的触发器创建者（不触碰 ORM execution 属性）。"""
+    if not execution_ids:
+        return {}
+    from app.models.workflow_trigger import WorkflowTrigger, WorkflowTriggerRun
+
+    rows = (
+        await db.execute(
+            select(WorkflowTriggerRun.execution_id, WorkflowTrigger.created_by)
+            .join(WorkflowTrigger, WorkflowTrigger.id == WorkflowTriggerRun.trigger_id)
+            .where(WorkflowTriggerRun.execution_id.in_(execution_ids))
+            .order_by(WorkflowTriggerRun.id)
+        )
+    ).all()
+    return {
+        int(execution_id): int(created_by)
+        for execution_id, created_by in rows
+        if execution_id is not None and created_by is not None
+    }
+
+
+async def _trigger_execution_creators(
+    db: AsyncSession, executions: list[WorkflowExecution]
+) -> dict[int, int]:
+    """执行 id → 触发器创建者 id（运行关联优先，持久标记兜底）。
+
+    批次七十五 H-04：触发器执行以工作流所有者身份运行（最小权限），且执行
+    记录只对触发器创建者/组织管理员可见。``workflow_trigger_runs`` 关联可能
+    因触发器删除、test-fire 尚未建运行行、调度重试覆盖而缺失，因此执行
+    创建时同时写入 input_data 标记，保证任何路径都不会回落到默认可见。
+    """
+    if not executions:
+        return {}
+    creators = await _run_trigger_creators(db, [execution.id for execution in executions])
+    for execution in executions:
+        if execution.id in creators:
+            continue
+        marker = _trigger_marker_creator(execution)
+        if marker is not None:
+            creators[execution.id] = marker
+    return creators
+
+
+async def _assert_trigger_execution_visible(
+    db: AsyncSession,
+    execution: WorkflowExecution,
+    current_user: User,
+    org_id: int | None,
+) -> None:
+    """触发器执行的额外可见性：创建者 / 组织管理员 / 平台超管。"""
+    if current_user.is_superuser:
+        return
+    creators = await _trigger_execution_creators(db, [execution])
+    creator_id = creators.get(execution.id)
+    if creator_id is None or creator_id == current_user.id:
+        return
+    if org_id is not None and await is_org_admin(db, current_user, org_id):
+        return
+    raise NotFoundError(detail="执行记录不存在")
+
+
+async def _resolve_execution_actor(
+    db: AsyncSession,
+    *,
+    execution_id: int,
+    executed_by: int | None,
+    organization_id: int | None,
+    workflow_created_by: int | None,
+    marker_creator: int | None,
+    current_user: User,
+) -> User:
+    """恢复/HITL 续跑的执行主体 = 原执行主体（触发器已改为工作流所有者）。
+
+    只接收标量快照，不触碰可能是 expired 的 ORM 属性（claim commit 后并发
+    共享连接会让属性 reload 变成 MissingGreenlet → 500）。审批人只授权，
+    不得把自己的 ACL 带进他人工作流；**触发器发起**的执行在主体失效时
+    fail-closed，历史手工执行在主体不可解析时回退审批人。
+    """
+    run_creators = await _run_trigger_creators(db, [execution_id])
+    is_trigger_execution = execution_id in run_creators or marker_creator is not None
+    actor_id = executed_by if executed_by is not None else workflow_created_by
+    actor = await db.get(User, int(actor_id)) if actor_id is not None else None
+    if actor is None or not actor.is_active:
+        if is_trigger_execution:
+            raise AuthorizationError("原执行主体已停用，无法恢复")
+        return current_user
+    if organization_id is not None:
+        membership = await db.execute(
+            select(user_organization.c.user_id).where(
+                user_organization.c.user_id == actor.id,
+                user_organization.c.organization_id == organization_id,
+            )
+        )
+        if membership.first() is None and actor.organization_id != organization_id:
+            if is_trigger_execution:
+                raise AuthorizationError("原执行主体已不在该组织，无法恢复")
+            return current_user
+    return actor
+
+
 async def _get_visible_execution(
     db: AsyncSession, execution_id: int, current_user: User
 ) -> tuple[WorkflowExecution, Workflow | None]:
@@ -309,6 +426,8 @@ async def _get_visible_execution(
         raise NotFoundError(detail="执行记录不存在")
     if not await is_org_admin(db, current_user, org_id) and workflow.created_by != current_user.id:
         raise NotFoundError(detail="执行记录不存在")
+    # H-04：触发器发起的执行额外限制为触发器创建者/组织管理员可见。
+    await _assert_trigger_execution_visible(db, execution, current_user, org_id)
     return execution, workflow
 
 
@@ -812,6 +931,18 @@ async def list_executions(
             stmt.order_by(desc(WorkflowExecution.created_at)).offset(skip).limit(limit)
         )
     ).all()
+
+    # H-04：触发器发起、但调用者既非触发器创建者、也非组织管理员时，
+    # 列表里不展示（与执行详情同一可见性口径）。total 是 SQL 计数，
+    # 可能包含被隐藏的行——仅用于分页提示，不承载内容。
+    if not current_user.is_superuser:
+        creators = await _trigger_execution_creators(db, [e for e, _ in rows])
+        admin = await is_org_admin(db, current_user, org_id)
+        rows = [
+            (e, version_number)
+            for e, version_number in rows
+            if creators.get(e.id) in (None, current_user.id) or admin
+        ]
 
     return {
         "success": True,
@@ -1787,15 +1918,31 @@ async def list_paused_executions(
     )
     if workflow_id is not None:
         stmt = stmt.where(WorkflowExecution.workflow_id == workflow_id)
+    paused_admin = False
     if not current_user.is_superuser:
         org_id = await require_organization(current_user, db)
         visible = await _apply_workflow_scope(db, select(Workflow.id), current_user, org_id)
         visible = visible.where(Workflow.is_active.is_(True))
         stmt = stmt.where(WorkflowExecution.workflow_id.in_(visible))
+        paused_admin = await is_org_admin(db, current_user, org_id)
     rows = (await db.execute(stmt.order_by(desc(WorkflowExecution.created_at)).limit(limit))).all()
+
+    # H-04：触发器发起的暂停执行（含 resume_token 能力）只对触发器创建者/
+    # 组织管理员可见；工作流作者不能读取管理员触发器的待审批运行。
+    trigger_creators = await _trigger_execution_creators(
+        db, [execution for execution, _name in rows]
+    )
 
     items: list[dict[str, Any]] = []
     for execution, workflow_name in rows:
+        creator_id = trigger_creators.get(execution.id)
+        if (
+            not current_user.is_superuser
+            and creator_id is not None
+            and creator_id != current_user.id
+            and not paused_admin
+        ):
+            continue
         if await expire_overdue_paused(db, execution):
             await audit_service.log_activity(
                 current_user.id,
@@ -1908,6 +2055,7 @@ async def _resume_or_reject(
 
     if workflow is None:
         raise NotFoundError(detail="工作流不存在")
+    workflow_created_by = workflow.created_by
 
     bound_version = await get_version_by_id(
         db, execution.workflow_id, execution.workflow_version_id
@@ -1964,23 +2112,45 @@ async def _resume_or_reject(
     execution = await db.get(WorkflowExecution, execution.id)
     if execution is None:  # pragma: no cover — 并发删除的防御
         raise NotFoundError(detail="执行记录不存在")
+    # claim commit 后对象属性可能被并发共享连接失效；refresh 后立即快照标量，
+    # 后续一律用局部变量，绝不在非 await 的 ORM 属性访问里触发隐式 IO。
+    await db.refresh(execution)
+    execution_id = execution.id
+    execution_org_id = execution.organization_id
+    execution_workflow_id = execution.workflow_id
+    execution_input_data = execution.input_data
+    execution_checkpoint = execution.checkpoint_json
+    execution_executed_by = execution.executed_by
+    execution_marker_creator = _trigger_marker_creator(execution)
 
-    completed_outputs = await load_completed_node_outputs(db, execution.id)
+    completed_outputs = await load_completed_node_outputs(db, execution_id)
+    # H-04：审批人只授权，续跑仍以**原执行主体**的 ACL 运行；触发器执行
+    # 的 executed_by 已是工作流所有者，因此不会把审批人的管理员 ACL 带进
+    # 他人工作流的后续节点。
+    actor = await _resolve_execution_actor(
+        db,
+        execution_id=execution_id,
+        executed_by=execution_executed_by,
+        organization_id=execution_org_id,
+        workflow_created_by=workflow_created_by,
+        marker_creator=execution_marker_creator,
+        current_user=current_user,
+    )
     engine = WorkflowEngine(
         config,
-        organization_id=execution.organization_id,
-        user_id=current_user.id,
-        session_id=_workspace_session_from_input(execution.input_data),
-        workflow_id=execution.workflow_id,
-        execution_id=execution.id,
-        resume_checkpoint=execution.checkpoint_json,
+        organization_id=execution_org_id,
+        user_id=actor.id,
+        session_id=_workspace_session_from_input(execution_input_data),
+        workflow_id=execution_workflow_id,
+        execution_id=execution_id,
+        resume_checkpoint=execution_checkpoint,
         completed_node_outputs=completed_outputs,
         approval_decision="approved" if decision == "approve" else "rejected",
         approval_comment=comment or "",
-        quota_check=_workflow_quota_check(execution.organization_id, current_user.id),
+        quota_check=_workflow_quota_check(execution_org_id, actor.id),
     )
     checkpoint_cb, node_run_cb, heartbeat_cb, write_lock = _execution_db_callbacks(
-        db, execution_id=execution.id, workflow_id=execution.workflow_id
+        db, execution_id=execution_id, workflow_id=execution_workflow_id
     )
     engine.set_checkpoint_callback(checkpoint_cb)
     engine.set_node_run_callback(node_run_cb)
@@ -1988,20 +2158,20 @@ async def _resume_or_reject(
     engine.set_subworkflow_runner(
         _make_subworkflow_runner(
             db,
-            current_user=current_user,
-            effective_org_id=execution.organization_id,
+            current_user=actor,
+            effective_org_id=execution_org_id,
             lock=write_lock,
         )
     )
-    engine.set_cancel_check(_make_cancel_check(db, execution.id, write_lock))
+    engine.set_cancel_check(_make_cancel_check(db, execution_id, write_lock))
 
-    result = await engine.execute(execution.input_data or {})
+    result = await engine.execute(execution_input_data or {})
     result_status = result.get("status")
     await _record_workflow_token_usage(
         engine=engine,
         db=db,
-        organization_id=execution.organization_id,
-        user_id=current_user.id,
+        organization_id=execution_org_id,
+        user_id=actor.id,
         request=request,
     )
 
@@ -2043,16 +2213,19 @@ async def _resume_or_reject(
             "resume_token": None,
         }
     # 与 cancel 并发时先提交者获胜；条件更新失败则保留真实终态。
-    await _conditional_execution_update(db, execution.id, ("running", "paused"), values)
+    await _conditional_execution_update(db, execution_id, ("running", "paused"), values)
     await db.refresh(execution)
+    final_status = execution.status
+    final_resume_token = execution.resume_token
+    final_node_results = execution.node_results
     # 批次七十二：恢复后的终态（completed/failed/paused/cancelled）同步回
     # 触发器运行记录与 trigger.last_status，避免永远停在 paused。
     from app.services.workflow_trigger_service import sync_trigger_run_status
 
     await sync_trigger_run_status(
         db,
-        execution.id,
-        execution.status,
+        execution_id,
+        final_status,
         error=values.get("error_message"),
     )
 
@@ -2060,21 +2233,21 @@ async def _resume_or_reject(
         current_user.id,
         "workflow_execution_resume",
         target_type="workflow_execution",
-        target_id=str(execution.id),
-        detail=f"decision={decision};status={execution.status}",
+        target_id=str(execution_id),
+        detail=f"decision={decision};status={final_status}",
         request=request,
     )
     return {
         "success": True,
         "data": {
-            "execution_id": execution.id,
-            "workflow_id": execution.workflow_id,
-            "status": execution.status,
-            "paused": execution.status == "paused",
+            "execution_id": execution_id,
+            "workflow_id": execution_workflow_id,
+            "status": final_status,
+            "paused": final_status == "paused",
             "pause": result.get("pause"),
-            "resume_token": execution.resume_token,
+            "resume_token": final_resume_token,
             "output": result,
-            "node_results": execution.node_results,
+            "node_results": final_node_results,
         },
     }
 
@@ -2205,6 +2378,8 @@ async def get_execution(
             and workflow.created_by != current_user.id
         ):
             raise NotFoundError(detail="执行记录不存在")
+        # H-04：触发器发起的执行只对触发器创建者/组织管理员可见。
+        await _assert_trigger_execution_visible(db, execution, current_user, org_id)
 
     # 批次五十一：执行绑定版本号；历史执行（version_id NULL）如实返回 None，
     # 前端显示「未知版本」，绝不按当前草稿猜测。

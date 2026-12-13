@@ -641,15 +641,15 @@ def _share_digest(token: str) -> str:
 async def _load_owned_session(
     db: AsyncSession, conversation_id: str, current_user: User
 ) -> ChatSession:
-    """严格按所有者取会话：非所有者（含超管）一律 404，不泄露存在性。"""
-    session = (
-        await db.execute(
-            select(ChatSession).where(
-                ChatSession.id == conversation_id,
-                ChatSession.user_id == current_user.id,
-            )
-        )
-    ).scalar_one_or_none()
+    """严格按所有者 + **当前组织作用域**取会话：非所有者（含超管）一律 404。
+
+    批次七十五 H-06：此前只校验 ``user_id``。成员离开组织/切换主组织后，
+    详情端点已按组织作用域 404，但分享端点仍能把旧组织会话发布为永久匿名
+    链接。分享管理必须复用详情端点的 ``resolve_session_access_scope`` +
+    ``load_accessible_session`` 口径（历史 NULL 组织会话保留给本人）。
+    """
+    scope = await resolve_session_access_scope(current_user, db)
+    session = await load_accessible_session(db, conversation_id, current_user, scope)
     if not session:
         raise NotFoundError("会话不存在或无权分享")
     return session
@@ -1409,6 +1409,7 @@ async def chat_parse_upload(
     from pathlib import Path
 
     from app.services.document_parser import (
+        DocumentParseFailedError,
         DocumentResourceLimitError,
         document_service,
         normalize_parse_profile,
@@ -1523,6 +1524,14 @@ async def chat_parse_upload(
                 "parse_profile_used": result.get("parse_profile_used", effective_parse_profile),
             },
         }
+    except DocumentParseFailedError as exc:
+        # 批次七十五复审：PDF 子进程崩溃/OOM/异常退出是执行面失败，但对上传
+        # 端点仍是可判别的 413（DOCUMENT_PARSE_FAILED），不得落成 500。
+        raise PayloadTooLargeError(
+            str(exc),
+            error_code="DOCUMENT_PARSE_FAILED",
+            detail={"reason": exc.reason},
+        ) from exc
     except DocumentResourceLimitError as exc:
         # H-04：zip bomb / 页数 / 行数 / 字符数超限是客户端可修正的输入问题，
         # 必须以 413 + 可判别的 limit_type 返回，绝不落入 500。
