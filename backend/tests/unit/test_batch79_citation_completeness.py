@@ -411,6 +411,15 @@ def test_agent_payload_and_extract_keep_unified_citation_dto():
     assert extracted[0]["documentProcessFingerprint"] == source["documentProcessFingerprint"]
     assert extracted[0]["liveSourceStale"] is False
     assert extracted[0]["verified"] is True
+    # chat.py 的来源透传必须保留全部 locator/quote/hash 字段；删掉任一项 → 本用例红。
+    assert extracted[0]["clauseNo"] == [12]
+    assert extracted[0]["startPos"] == 100
+    assert extracted[0]["endPos"] == 140
+    assert extracted[0]["quoteSha256"] == source["quoteSha256"]
+    assert extracted[0]["chunkSha256"] == source["chunkSha256"]
+    assert extracted[0]["documentVersion"] == VERSION
+    assert extracted[0]["chunkId"] == CHUNK_ID
+    assert extracted[0]["pageNumber"] == 3
 
 
 def test_export_surfaces_include_new_fields():
@@ -432,6 +441,23 @@ def test_export_surfaces_include_new_fields():
     markdown = _citation_export_line(source, 1)
     assert "处理指纹" in markdown
     assert "第 3 页" in markdown and "字符 100-140" in markdown
+    assert "实时源已变化" not in markdown
+
+    # liveSourceStale 正向分支：只测 False 会让删除该提示的变异存活。
+    stale_source = {**source, "stale": True, "liveSourceStale": True, "verified": False}
+    stale_markdown = _citation_export_line(stale_source, 1)
+    assert "实时源已变化" in stale_markdown
+    assert "原文已更新" in stale_markdown
+    assert "未核验" in stale_markdown, "stale 的 parser 原文引用必须显式标注未核验"
+    stale_csv = _export_csv([message], [[stale_source]])
+    import csv as csv_module
+    import io as io_module
+
+    csv_rows = list(csv_module.reader(io_module.StringIO(stale_csv)))
+    stale_row = dict(zip(csv_rows[0], csv_rows[1], strict=True))
+    assert stale_row["stale"] == "true"
+    assert stale_row["live_source_stale"] == "true"
+    assert stale_row["verified"] == "false"
 
     csv_text = _export_csv([message], [[source]])
     header = csv_text.splitlines()[0]
