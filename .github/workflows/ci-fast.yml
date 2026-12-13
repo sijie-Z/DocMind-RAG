@@ -851,7 +851,9 @@ jobs:
     if: always()
     # eval-gate 是无条件 job（每个 PR 都跑），因此直接进汇聚：
     # 红 = CI Pass 红 = 分支保护拦下（不是孤儿检查）。
-    needs: [backend-tests, migration-mysql, eval-gate, frontend-tests, frontend-e2e, frontend-e2e-real, workflow-lint]
+    # integration 只在 develop push / develop PR 运行；此前不在汇聚里，
+    # 超时/红灯也不会阻止合并（批次七十七审计）。
+    needs: [backend-tests, migration-mysql, integration, eval-gate, frontend-tests, frontend-e2e, frontend-e2e-real, workflow-lint]
     runs-on: ubuntu-latest
     steps:
       - name: Check all jobs
@@ -860,12 +862,18 @@ jobs:
           for r in \
             "backend-tests=${{ needs.backend-tests.result }}" \
             "migration-mysql=${{ needs.migration-mysql.result }}" \
+            "integration=${{ needs.integration.result }}" \
             "eval-gate=${{ needs.eval-gate.result }}" \
             "frontend-tests=${{ needs.frontend-tests.result }}" \
             "frontend-e2e=${{ needs.frontend-e2e.result }}" \
             "frontend-e2e-real=${{ needs.frontend-e2e-real.result }}" \
             "workflow-lint=${{ needs.workflow-lint.result }}"; do
             name="${r%%=*}"; result="${r#*=}"
+            # integration 的 skipped 是合法的：workflow 级 if 只在 develop
+            # push / develop PR 触发；指向 main 的 PR 跳过它。失败/取消仍红。
+            if [ "$name" = "integration" ] && [ "$result" = "skipped" ]; then
+              continue
+            fi
             if [ "$result" != "success" ]; then echo "::error::$name -> $result"; failed=1; fi
           done
           [ "$failed" -eq 0 ] && echo "All CI checks passed!"
