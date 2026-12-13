@@ -295,6 +295,18 @@ export const routes: RouteRecordRaw[] = [
         }
       },
       {
+        // 批次七十三：通用评测平台（数据集 / 标注队列 / 在线采样 / A-B 实验）。
+        // 菜单面无独立项 → 生效高亮归属「合同核验」。
+        path: 'evaluation',
+        name: 'EvaluationPlatform',
+        component: () => import('@/views/eval/evaluationPlatform.vue'),
+        meta: {
+          title: 'router.evaluationPlatform',
+          activeMenu: 'Reviews',
+          icon: 'bar-chart'
+        }
+      },
+      {
         // Rubric 评测：评分表库（列表 → 详情/版本 → 运行）。菜单面无独立项，
         // 生效高亮归属「合同核验」下的评测场景由 rubrics 页内入口承载。
         path: 'eval/rubrics',

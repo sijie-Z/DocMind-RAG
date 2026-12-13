@@ -2923,6 +2923,7 @@ export default {
     evalRubricRun: 'Rubric evaluation run',
     answerQualityRuns: 'Answer quality eval runs',
     answerQualityRun: 'Answer quality eval run details',
+    evaluationPlatform: 'Evaluation platform',
     knowledgeDocument: 'Document Details',
     workflowEditor: 'Workflow Editor',
     agentMemory: 'Agent Memory',
@@ -3928,6 +3929,318 @@ export default {
       noReason: 'No reason provided',
       noSources: 'No source refs',
       backToList: 'Back to run history'
+    }
+  },
+  evaluationPlatform: {
+    navEntry: 'Evaluation platform',
+    subtitle:
+      'Reusable datasets, human annotation queues, online sampling and A/B configuration experiments; experiments report descriptive statistics only and claim no statistical significance',
+    scopeBanner:
+      'This is the reusable evaluation platform: datasets / annotation queue / online sampling / A/B experiments. It evaluates different objects than retrieval evaluation, rubric evaluation and answer quality evaluation, and run records are never shared. simulated mode is a deterministic pipeline check only and says nothing about model quality.',
+    tabs: {
+      datasets: 'Datasets',
+      annotations: 'Annotation queue',
+      sampling: 'Online sampling',
+      experiments: 'A/B experiments'
+    },
+    common: {
+      retry: 'Retry',
+      refresh: 'Refresh',
+      cancel: 'Cancel',
+      close: 'Close',
+      loading: 'Loading…',
+      loadFailed: 'Failed to load',
+      total: '{total} total',
+      none: '—'
+    },
+    datasets: {
+      title: 'Datasets',
+      hint: 'Datasets are reusable case collections for experiments and annotation. Organization-scoped datasets are readable by the whole organization; personal datasets are visible only to their creator.',
+      createOpen: 'New dataset',
+      createTitle: 'New dataset',
+      name: 'Name',
+      namePlaceholder: 'e.g. Contract clause regression set',
+      nameRequired: 'Dataset name is required',
+      description: 'Description',
+      descriptionPlaceholder: 'Optional: purpose, origin and maintainer',
+      scope: 'Scope',
+      scopeOptions: {
+        org: 'Organization',
+        personal: 'Personal'
+      },
+      createSubmit: 'Create dataset',
+      created: 'Dataset created',
+      loadFailed: 'Failed to load datasets',
+      empty: 'No datasets yet',
+      emptyHint:
+        'Create a dataset first, then add cases manually, import them, or bring them in from golden / badcase / online samples.',
+      emptyAction: 'New dataset',
+      columns: {
+        name: 'Name',
+        scope: 'Scope',
+        caseCount: 'Cases',
+        created: 'Created',
+        actions: 'Actions'
+      },
+      open: 'View cases',
+      detailTitle: 'Dataset details',
+      detailHint:
+        'Case content is secret-scanned on write and import; export still applies a redaction fallback.',
+      detailLoadFailed: 'Failed to load dataset details',
+      exportJson: 'Export JSON',
+      exportCsv: 'Export CSV',
+      exportFailed: 'Export failed',
+      enqueue: 'Generate annotation queue',
+      enqueueDone: 'Added {created} item(s) to the annotation queue',
+      enqueueFailed: 'Failed to generate the annotation queue',
+      casesTitle: 'Cases',
+      casesTotal: '{total} case(s)',
+      casesLoadFailed: 'Failed to load cases',
+      casesEmpty: 'This dataset has no cases yet',
+      casesEmptyHint:
+        'Add a case manually, paste JSON/CSV to import, or bring cases in from golden / badcase / online samples.',
+      caseColumns: {
+        key: 'Case key',
+        input: 'Input',
+        expected: 'Expected output',
+        source: 'Source',
+        tags: 'Tags'
+      },
+      caseSource: {
+        golden: 'golden',
+        custom: 'custom',
+        online: 'online',
+        badcase: 'badcase'
+      },
+      caseSourceLabel: 'Source',
+      addCaseOpen: 'Add case',
+      addCaseTitle: 'Add case',
+      caseKey: 'Case key (optional)',
+      caseKeyPlaceholder: 'Leave empty to derive it from input and expected output',
+      caseInput: 'Input',
+      caseInputPlaceholder: 'Required: user question or instruction',
+      caseInputRequired: 'Case input is required',
+      caseExpected: 'Expected output (optional)',
+      caseTags: 'Tags (comma separated, optional)',
+      caseTagsPlaceholder: 'regression, contract',
+      addCaseSubmit: 'Add case',
+      caseAdded: 'Case added',
+      importOpen: 'Import cases',
+      importTitle: 'Import cases',
+      importFormat: 'Format',
+      importFormatOptions: {
+        json: 'JSON',
+        csv: 'CSV'
+      },
+      importContent: 'Content',
+      importContentPlaceholder:
+        'A JSON array or an object containing a cases array, or CSV text with an input column',
+      importContentRequired: 'Import content is required',
+      importSource: 'Source',
+      importSubmit: 'Start import',
+      importResult: 'Import finished: {imported} imported, {skipped} skipped, {failed} failed ({total} total)',
+      sourceOpen: 'Add from source',
+      sourceTitle: 'Add cases from a source',
+      sourceSource: 'Source',
+      sourceSourceOptions: {
+        golden: 'Built-in golden set',
+        badcase: 'Retrieval evaluation badcases',
+        online: 'Online samples'
+      },
+      sourceLimit: 'Maximum cases to add',
+      sourceSubmit: 'Add to dataset',
+      sourceResult: 'Added {imported}, skipped {skipped}, failed {failed}'
+    },
+    annotations: {
+      title: 'Annotation queue',
+      hint: 'Members can claim unassigned items; completing and skipping are both audited. Once completed, labels and notes are no longer shown to other members.',
+      datasetFilter: 'Dataset',
+      datasetFilterAll: 'All datasets',
+      statusFilter: 'Status',
+      statusOptions: {
+        all: 'All statuses',
+        pending: 'Pending',
+        done: 'Done',
+        skip: 'Skipped'
+      },
+      limit: 'Claim count',
+      claim: 'Claim',
+      claimed: 'Claimed {count} item(s)',
+      claimFailed: 'Claim failed',
+      stats: {
+        pending: 'Pending',
+        claimed: 'Claimed',
+        done: 'Done',
+        skip: 'Skipped',
+        total: 'All'
+      },
+      loadFailed: 'Failed to load the annotation queue',
+      empty: 'The annotation queue is empty',
+      emptyHint:
+        'Click "Generate annotation queue" in dataset details, or promote online samples into a dataset to create pending items.',
+      emptyAction: 'Go to datasets',
+      columns: {
+        case: 'Case input',
+        dataset: 'Dataset',
+        status: 'Status',
+        annotator: 'Annotator',
+        label: 'Label',
+        score: 'Score',
+        actions: 'Actions'
+      },
+      status: {
+        pending: 'Pending',
+        done: 'Done',
+        skip: 'Skipped'
+      },
+      unassigned: 'Unassigned',
+      completeOpen: 'Complete',
+      skipOpen: 'Skip',
+      completeTitle: 'Complete annotation',
+      label: 'Label',
+      labelPlaceholder: 'e.g. pass / fail / needs review',
+      labelRequired: 'Annotation label is required',
+      score: 'Score (1-5, optional)',
+      notes: 'Notes (optional)',
+      completeSubmit: 'Submit annotation',
+      completeFailed: 'Failed to submit the annotation',
+      completed: 'Annotation submitted',
+      skipTitle: 'Skip annotation',
+      skipNotes: 'Reason for skipping (optional)',
+      skipSubmit: 'Confirm skip',
+      skipFailed: 'Skip failed',
+      skipped: 'Annotation item skipped'
+    },
+    sampling: {
+      title: 'Online sampling',
+      hint: 'Only organization admins can change sampling settings and view samples; only redacted payloads are persisted, and duplicate payloads are de-duplicated.',
+      settingsTitle: 'Sampling settings',
+      settingsLoadFailed: 'Failed to load sampling settings',
+      enabled: 'Enable online sampling',
+      rate: 'Sample rate (0-1)',
+      maxPerDay: 'Daily cap',
+      retentionDays: 'Retention days',
+      source: 'Source filter',
+      sourceOptions: {
+        any: 'All sources',
+        run: 'Runs',
+        chat: 'Chat',
+        agent: 'Agent',
+        workflow: 'Workflow'
+      },
+      targetDataset: 'Default target dataset',
+      targetDatasetNone: 'Not specified',
+      save: 'Save sampling settings',
+      saved: 'Sampling settings saved',
+      samplesTitle: 'Online samples',
+      statusFilter: 'Sample status',
+      statusOptions: {
+        all: 'All statuses',
+        pending: 'Pending',
+        labeled: 'Labeled',
+        discarded: 'Discarded'
+      },
+      loadFailed: 'Failed to load online samples',
+      empty: 'No online samples yet',
+      emptyHint:
+        'Enable sampling and let qualifying run / chat / agent / workflow requests arrive; redacted samples will show up here.',
+      columns: {
+        select: 'Select',
+        preview: 'Redacted preview',
+        source: 'Source',
+        status: 'Status',
+        redactions: 'Redactions',
+        capturedAt: 'Captured at',
+        promoted: 'Promoted to dataset'
+      },
+      status: {
+        pending: 'Pending',
+        labeled: 'Labeled',
+        discarded: 'Discarded'
+      },
+      promoteTarget: 'Promote to dataset',
+      promote: 'Promote selected',
+      promoted: 'Promoted {promoted}, skipped {skipped}',
+      selectRequired: 'Select samples and a target dataset first',
+      payloadEmpty: '(empty)'
+    },
+    experiments: {
+      title: 'A/B experiments',
+      hint: 'simulated mode is a deterministic pipeline check (no external model calls); only live mode calls the LLM. Comparisons are descriptive statistics only and make no significance claims.',
+      createOpen: 'New experiment',
+      createTitle: 'New A/B experiment',
+      name: 'Experiment name',
+      namePlaceholder: 'e.g. Hybrid retrieval vs vector retrieval',
+      nameRequired: 'Experiment name is required',
+      dataset: 'Dataset',
+      datasetPlaceholder: 'Select a dataset',
+      datasetRequired: 'Select a dataset',
+      configA: 'Config A',
+      configB: 'Config B',
+      retriever: 'Retriever',
+      retrieverOptions: {
+        vector: 'Vector',
+        hybrid: 'Hybrid',
+        keyword: 'Keyword',
+        none: 'None'
+      },
+      rerank: 'Enable rerank',
+      prompt: 'Prompt template',
+      promptPlaceholder: 'Supports input / expected_output / context placeholders',
+      model: 'Model (optional)',
+      mode: 'Mode',
+      modeOptions: {
+        simulated: 'Deterministic simulation (simulated)',
+        live: 'Live calls (live)'
+      },
+      priceIn: 'Input price / 1K tokens',
+      priceOut: 'Output price / 1K tokens',
+      createSubmit: 'Create experiment',
+      created: 'Experiment created',
+      configsMustDiffer: 'Config A and Config B must differ',
+      loadFailed: 'Failed to load experiments',
+      empty: 'No A/B experiments yet',
+      emptyHint:
+        'Create an experiment, pick a dataset and configure two retrieval/prompt strategies, then run it to see descriptive statistics.',
+      emptyAction: 'New experiment',
+      columns: {
+        name: 'Name',
+        dataset: 'Dataset',
+        status: 'Status',
+        runs: 'Runs',
+        created: 'Created',
+        actions: 'Actions'
+      },
+      status: {
+        draft: 'Draft',
+        running: 'Running',
+        completed: 'Completed',
+        failed: 'Failed'
+      },
+      run: 'Run',
+      runDone: 'Experiment run finished ({status})',
+      runFailed: 'Failed to run the experiment',
+      openComparison: 'View comparison',
+      comparisonTitle: 'Experiment comparison',
+      comparisonHint:
+        'The figures below are descriptive statistics for this run; no significance test is performed and no extrapolation is promised.',
+      variantA: 'Config A',
+      variantB: 'Config B',
+      comparisonColumns: {
+        total: 'Cases',
+        completed: 'Completed',
+        failed: 'Failed',
+        exactRate: 'Exact match rate',
+        containsRate: 'Contains-expected rate',
+        avgLatency: 'Average latency (ms)',
+        cost: 'Total cost (USD)'
+      },
+      disclaimerTitle: 'Statistical scope',
+      significanceNotEvaluated: 'No significance test was performed',
+      comparisonLoadFailed: 'Failed to load the experiment comparison',
+      comparisonEmpty: 'This experiment has no run records yet',
+      comparisonEmptyHint: 'Click "Run" first to generate per-case results for both configs.',
+      closeComparison: 'Close comparison'
     }
   },
   memory: {

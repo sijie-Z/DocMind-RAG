@@ -29,6 +29,7 @@ from app.api.v1.endpoints import (
     demo,
     documents,
     eval_rubrics,
+    evaluation,
     files,
     im_gateway,
     knowledge,
@@ -103,6 +104,10 @@ ROUTER_SPECS: dict[str, tuple[APIRouter, str, list[str], str]] = {
         ["答案质量评测"],
         "rag",
     ),
+    # 批次七十三：通用评测平台（数据集 / 标注队列 / 在线采样 / A-B 实验）。
+    # 与 /knowledge/eval（检索）、/eval/rubrics（评分表）、/eval/answer-quality
+    # （三维分）是不同判定对象，独立前缀 /evaluation。
+    "evaluation": (evaluation.router, "/evaluation", ["通用评测平台"], "rag"),
     "organizations": (organizations.router, "/organizations", ["组织管理"], "core"),
     # 批次十：评审门控的组织技能库（提议/审核/启用/回滚/归档）。
     "org_skills": (org_skills.router, "/org-skills", ["组织技能"], "agent"),
