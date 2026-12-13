@@ -33,15 +33,15 @@ DECISION_COLUMNS: dict[str, tuple[str, int]] = {
     "args_hash": ("VARCHAR(64)", 1),
     "tool_name": ("VARCHAR(128)", 1),
     "decision": ("VARCHAR(16)", 1),
-    "requested_at_epoch": ("FLOAT", 0),
-    "sort_epoch": ("FLOAT", 1),
+    "requested_at_epoch": ("BIGINT", 0),
+    "sort_epoch": ("BIGINT", 1),
     "decided_at": ("DATETIME", 0),
     "decided_by": ("INTEGER", 0),
     "risk_level": ("VARCHAR(16)", 0),
     "reason_code": ("VARCHAR(64)", 0),
     "args_summary": ("JSON", 0),
     "args_redacted": ("BOOLEAN", 1),
-    "expires_at_epoch": ("FLOAT", 0),
+    "expires_at_epoch": ("BIGINT", 0),
     "created_at": ("DATETIME", 1),
     "updated_at": ("DATETIME", 1),
 }
@@ -252,14 +252,14 @@ def _assert_upgraded(db_path: Path) -> None:
             "SELECT approval_sort_epoch, approval_expires_epoch, approval_args_hash "
             "FROM agent_tasks WHERE id='task77'"
         ).fetchone()
-    assert pending_columns == (5000.0, 9000.0, "e" * 16)
+    assert pending_columns == (5000, 9000, "e" * 16)
     assert deduped_columns == (None, None, None), "同指纹已决的 pending 列必须清空（列路径去重）"
     assert cleared_columns == (None, None, None), "无 pending 的任务三列必须为 NULL"
     rows = _decision_rows(db_path)
     assert len(rows) == 3, f"回填应为 3 条（重复动作保留最新、畸形/无组织跳过），实际 {rows}"
-    assert rows[0][1:4] == ("a" * 16, "deny", 1000.0), "重复动作必须保留最新决定"
-    assert rows[1][1:4] == ("b" * 16, "approve", 1767398400.0), "缺 requested_at 时用 decided_at"
-    assert rows[2][1:4] == ("d" * 16, "approve", 4000.0)
+    assert rows[0][1:4] == ("a" * 16, "deny", 1000), "重复动作必须保留最新决定"
+    assert rows[1][1:4] == ("b" * 16, "approve", 1767398400), "缺 requested_at 时用 decided_at"
+    assert rows[2][1:4] == ("d" * 16, "approve", 4000)
     with sqlite3.connect(str(db_path)) as conn:
         try:
             conn.execute(
@@ -326,6 +326,69 @@ def test_migration_085_single_head_and_round_trip(tmp_path, monkeypatch):
     _assert_upgraded(db_path)
 
 
+def test_migration_085_backfills_across_batches(tmp_path, monkeypatch):
+    """F6：回填按 id 分批（>batch_size 行也必须全部处理，不能只取首批）。"""
+    from app.core.config import settings
+
+    db_path = tmp_path / "mig_approval_085_batches.db"
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    cfg = _cfg()
+    command.upgrade(cfg, PREV_REV)
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO users "
+            "(id, username, email, hashed_password, role, is_active, is_superuser, "
+            "created_at, updated_at) "
+            "VALUES (7, 'u7', 'u7@example.com', 'x', 'admin', 1, 0, "
+            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        )
+        conn.execute(
+            "INSERT INTO organizations "
+            "(id, name, color, is_private, level, sort_order, owner_id, "
+            "created_at, updated_at) "
+            "VALUES (1, 'Org', '#000000', 0, 0, 0, 7, "
+            "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        )
+        total = 1_100  # > 2 * batch_size(500)
+        for index in range(total):
+            if index % 2 == 0:
+                snapshot = {
+                    "run": {
+                        "approval_decisions": [
+                            {
+                                "tool_name": "execute_sql",
+                                "args_hash": f"{index:016x}",
+                                "decision": "approve",
+                                "requested_at": 1000 + index,
+                            }
+                        ]
+                    }
+                }
+            else:
+                snapshot = {
+                    "run": {
+                        "pending_approval": {
+                            "tool_name": "execute_sql",
+                            "args_hash": f"{index:016x}",
+                            "requested_at": 2000 + index,
+                        }
+                    }
+                }
+            _insert_task(conn, f"bulk-{index:05d}", org=1, snapshot=snapshot)
+        conn.commit()
+    command.upgrade(cfg, NEW_REV)
+    with sqlite3.connect(str(db_path)) as conn:
+        assert conn.execute(f"SELECT COUNT(*) FROM {DECISIONS}").fetchone()[0] == total // 2
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM agent_tasks WHERE approval_args_hash IS NOT NULL"
+        ).fetchone()[0]
+        assert pending == total // 2, f"分批回填遗漏 pending 行：{pending}"
+        decisions = conn.execute(
+            "SELECT COUNT(*) FROM agent_tasks WHERE id LIKE 'bulk-%'"
+        ).fetchone()[0]
+        assert decisions == total
+
+
 def test_orm_create_all_matches_migration_085(tmp_path):
     from app.models import Base
 
@@ -356,6 +419,9 @@ def test_approval_decision_model_matches_migration_085():
     }
     assert "uq_agent_task_approval_decisions_task_hash" in unique_names
     assert table.c.sort_epoch.nullable is False
+    assert isinstance(table.c.sort_epoch.type, sa.BigInteger)
+    assert isinstance(table.c.requested_at_epoch.type, sa.BigInteger)
+    assert isinstance(table.c.expires_at_epoch.type, sa.BigInteger)
     assert table.c.organization_id.nullable is False
 
     from app.models.agent_task import AgentTask

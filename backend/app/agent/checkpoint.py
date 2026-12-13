@@ -459,8 +459,8 @@ def approval_column_values(envelope: Any, task_created_at: datetime | None) -> d
         else None
     )
     return {
-        "approval_sort_epoch": sort_epoch if sort_epoch is not None else 0.0,
-        "approval_expires_epoch": expires_epoch,
+        "approval_sort_epoch": int(sort_epoch) if sort_epoch is not None else 0,
+        "approval_expires_epoch": (int(expires_epoch) if expires_epoch is not None else None),
         "approval_args_hash": args_hash[:64],
     }
 

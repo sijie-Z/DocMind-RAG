@@ -111,7 +111,7 @@ async def _seed_ledger_rows(factory, count: int, *, base_epoch: float) -> None:
                 "tool_name": "execute_sql",
                 "decision": "approve" if index % 2 == 0 else "deny",
                 "requested_at_epoch": base_epoch + index,
-                "sort_epoch": base_epoch + index,
+                "sort_epoch": int(base_epoch + index),
                 "decided_at": datetime.fromtimestamp(base_epoch + index + 1, UTC),
                 "decided_by": 1,
                 "args_summary": ["query=[REDACTED]"],
@@ -249,7 +249,7 @@ async def test_pending_dedupe_uses_ledger_index():
                     args_hash="f" * 16,
                     tool_name="execute_sql",
                     decision="approve",
-                    sort_epoch=now - 5,
+                    sort_epoch=int(now - 5),
                     args_redacted=True,
                     created_at=datetime.now(UTC).replace(tzinfo=None),
                     updated_at=datetime.now(UTC).replace(tzinfo=None),
@@ -265,6 +265,137 @@ async def test_pending_dedupe_uses_ledger_index():
                 db, scope, actor_id=1, status_filter="pending", page=1, now=now
             )
             assert data["total"] == 0 and data["approvals"] == []
+    finally:
+        await engine.dispose()
+
+
+async def test_cursor_fingerprint_rejects_filter_change():
+    """M14：游标绑定过滤条件；换 status/tool 必须 400，不能复用旧 total。"""
+    engine, factory = await _factory()
+    try:
+        await _base_rows(factory)
+        await _seed_ledger_rows(factory, 30, base_epoch=1_700_000_000.0)
+        async with factory() as db:
+            first = await _fetch(db, status_filter="decided", page_size=10)
+            assert first["next_cursor"]
+            with pytest.raises(ValueError, match="游标"):
+                await list_approvals(
+                    db,
+                    ApprovalScope(organization_id=ORG, user_id=None),
+                    actor_id=1,
+                    status_filter="approved",
+                    page=1,
+                    page_size=10,
+                    cursor=first["next_cursor"],
+                )
+            with pytest.raises(ValueError, match="游标"):
+                await list_approvals(
+                    db,
+                    ApprovalScope(organization_id=ORG, user_id=None),
+                    actor_id=1,
+                    status_filter="decided",
+                    page=1,
+                    page_size=10,
+                    tool_name="other_tool",
+                    cursor=first["next_cursor"],
+                )
+    finally:
+        await engine.dispose()
+
+
+async def test_pending_count_view_totals_actionable_expired():
+    """M15：pending_total（快照总数）与 pending_count（未过期可操作）分开。"""
+    engine, factory = await _factory()
+    try:
+        await _base_rows(factory)
+        now = time.time()
+        async with factory() as s:
+            for index, expires in enumerate((now + 3600, None, now - 60)):
+                s.add(
+                    AgentTask(
+                        id=f"pc-{index}",
+                        user_id=1,
+                        organization_id=ORG,
+                        status=TaskStatus.WAITING_APPROVAL,
+                        query="q",
+                        context_snapshot={
+                            "run": {
+                                "pending_approval": {
+                                    "tool_name": "execute_sql",
+                                    "args_hash": f"{index + 1:016x}",
+                                    "requested_at": now - 10,
+                                    "expires_at": expires,
+                                }
+                            }
+                        },
+                        approval_sort_epoch=int(now - 10),
+                        approval_expires_epoch=(int(expires) if expires is not None else None),
+                        approval_args_hash=f"{index + 1:016x}",
+                        created_at=datetime.now(UTC),
+                    )
+                )
+            # 缺 args_hash 的畸形行不得计入角标。
+            s.add(
+                AgentTask(
+                    id="pc-malformed",
+                    user_id=1,
+                    organization_id=ORG,
+                    status=TaskStatus.WAITING_APPROVAL,
+                    query="q",
+                    context_snapshot={"run": {"pending_approval": {"tool_name": "execute_sql"}}},
+                    created_at=datetime.now(UTC),
+                )
+            )
+            await s.commit()
+        async with factory() as db:
+            scope = ApprovalScope(organization_id=ORG, user_id=None)
+            total, actionable = await pending_counts(db, scope, now=now)
+            assert (total, actionable) == (3, 2)
+            listing = await list_approvals(
+                db, scope, actor_id=1, status_filter="pending", page=1, now=now
+            )
+            assert listing["pending_total"] == 3
+            assert listing["pending_count"] == 2
+            assert listing["total"] == 2, "过期 pending 不在 pending 视图"
+    finally:
+        await engine.dispose()
+
+
+async def test_approval_cas_dual_writes_decision_ledger(monkeypatch):
+    """M9：审批 CAS 成功的同一事务必须写规范化账本并清空 pending 列。"""
+    from app.agent import checkpoint
+    from tests.unit.test_batch56_approval_inbox import _FakeRedis, _seed_waiting
+
+    engine, factory = await _factory()
+    try:
+        await _base_rows(factory)
+        monkeypatch.setattr(checkpoint, "AsyncSessionLocal", factory)
+        monkeypatch.setattr(checkpoint, "redis_client", _FakeRedis())
+        task_id = await _seed_waiting(factory, owner_id=1, org_id=ORG)
+        task, envelope, record = await checkpoint.apply_approval_decision(
+            task_id=task_id,
+            user_id=1,
+            organization_id=ORG,
+            decision="approve",
+        )
+        assert record["decision"] == "approve"
+        assert task.approval_args_hash is None, "决定后 pending 列必须清空"
+        async with factory() as db:
+            rows = (
+                (
+                    await db.execute(
+                        select(AgentTaskApprovalDecision).where(
+                            AgentTaskApprovalDecision.task_id == task_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert len(rows) == 1
+        assert rows[0].decision == "approve"
+        assert rows[0].organization_id == ORG
+        assert rows[0].args_hash == record["args_hash"]
     finally:
         await engine.dispose()
 
@@ -302,8 +433,8 @@ async def test_checkpoint_writes_maintain_pending_columns(monkeypatch):
         async with factory() as db:
             task = await db.get(AgentTask, task_id)
             assert task.approval_args_hash == "7" * 16
-            assert task.approval_sort_epoch == now
-            assert task.approval_expires_epoch == now + 3600
+            assert task.approval_sort_epoch == int(now)
+            assert task.approval_expires_epoch == int(now + 3600)
         assert await checkpoint.save_checkpoint(
             task_id=task_id,
             ctx=ctx,
@@ -346,8 +477,8 @@ async def test_pending_list_uses_maintained_columns():
                             }
                         }
                     },
-                    approval_sort_epoch=now - 5,
-                    approval_expires_epoch=now + 3600,
+                    approval_sort_epoch=int(now - 5),
+                    approval_expires_epoch=int(now + 3600),
                     approval_args_hash="e" * 16,
                     created_at=datetime.now(UTC),
                 )

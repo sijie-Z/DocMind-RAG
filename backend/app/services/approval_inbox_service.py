@@ -686,9 +686,9 @@ async def record_approval_decision(
         "args_hash": args_hash,
         "tool_name": str(record.get("tool_name") or "")[:128],
         "decision": decision,
-        "requested_at_epoch": requested_epoch,
-        "sort_epoch": _sort_epoch(
-            record.get("requested_at"), record.get("decided_at"), task.created_at
+        "requested_at_epoch": (int(requested_epoch) if requested_epoch is not None else None),
+        "sort_epoch": int(
+            _sort_epoch(record.get("requested_at"), record.get("decided_at"), task.created_at)
         ),
         "decided_at": decided_at,
         "decided_by": decided_by,
@@ -700,7 +700,11 @@ async def record_approval_decision(
         ),
         "args_summary": summary,
         "args_redacted": bool(record.get("args_redacted", True)),
-        "expires_at_epoch": _epoch_value(record.get("expires_at")),
+        "expires_at_epoch": (
+            int(expires)
+            if (expires := _epoch_value(record.get("expires_at"))) is not None
+            else None
+        ),
     }
     if existing is None:
         db.add(AgentTaskApprovalDecision(**values))

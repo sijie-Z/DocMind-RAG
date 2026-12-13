@@ -16,6 +16,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     DateTime,
     Enum,
@@ -186,15 +187,15 @@ class AgentTaskApprovalDecision(Base):
     args_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     tool_name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     decision: Mapped[str] = mapped_column(String(16), nullable=False)
-    requested_at_epoch: Mapped[float | None] = mapped_column(Float, nullable=True)
-    sort_epoch: Mapped[float] = mapped_column(Float, nullable=False)
+    requested_at_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    sort_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     decided_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
     risk_level: Mapped[str | None] = mapped_column(String(16), nullable=True)
     reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     args_summary: Mapped[Any | None] = mapped_column(JSON, nullable=True)
     args_redacted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    expires_at_epoch: Mapped[float | None] = mapped_column(Float, nullable=True)
+    expires_at_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
@@ -309,13 +310,16 @@ class AgentTask(Base):
     )
     # 批次七十七：审批收件箱的规范化 pending 键（checkpoint 写入时维护）。
     # 仅在快照含 ``run.pending_approval.args_hash`` 时非空；决定落库后清空。
-    approval_sort_epoch: Mapped[float | None] = mapped_column(
-        Float,
+    # BigInteger：MySQL FLOAT 只有 ~6 位有效数字，无法精确表示 10 位 epoch
+    # 秒（游标会向上取整到小时级，翻页重复/丢行）。整数秒 + (task_id,
+    # args_hash) 排序尾键保证稳定分页。
+    approval_sort_epoch: Mapped[int | None] = mapped_column(
+        BigInteger,
         nullable=True,
-        comment="pending 排序键（requested_at epoch；缺失回退任务创建时间）",
+        comment="pending 排序键（requested_at epoch 秒；缺失回退任务创建时间）",
     )
-    approval_expires_epoch: Mapped[float | None] = mapped_column(
-        Float, nullable=True, comment="pending 过期时间 epoch（NULL=无限等待）"
+    approval_expires_epoch: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True, comment="pending 过期时间 epoch 秒（NULL=无限等待）"
     )
     approval_args_hash: Mapped[str | None] = mapped_column(
         String(64), nullable=True, comment="pending 动作参数指纹（收件箱去重键）"

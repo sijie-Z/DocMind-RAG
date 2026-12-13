@@ -54,10 +54,10 @@ DECISION_INDEXES: tuple[tuple[str, list[str]], ...] = (
 AGENT_TASK_APPROVAL_COLUMNS: tuple[tuple[str, sa.types.TypeEngine, str], ...] = (
     (
         "approval_sort_epoch",
-        sa.Float(),
+        sa.BigInteger(),
         "pending 排序键（requested_at epoch；缺失回退任务创建时间）",
     ),
-    ("approval_expires_epoch", sa.Float(), "pending 过期时间 epoch（NULL=无限等待）"),
+    ("approval_expires_epoch", sa.BigInteger(), "pending 过期时间 epoch 秒（NULL=无限等待）"),
     ("approval_args_hash", sa.String(64), "pending 动作参数指纹（收件箱去重键）"),
 )
 AGENT_TASK_APPROVAL_INDEXES: tuple[tuple[str, list[str]], ...] = (
@@ -136,10 +136,12 @@ def _create_decisions_table(tables: set[str]) -> None:
             nullable=False,
             comment="approve/deny（映射 approved/rejected）",
         ),
-        sa.Column("requested_at_epoch", sa.Float(), nullable=True, comment="请求时间 epoch 秒"),
+        sa.Column(
+            "requested_at_epoch", sa.BigInteger(), nullable=True, comment="请求时间 epoch 秒"
+        ),
         sa.Column(
             "sort_epoch",
-            sa.Float(),
+            sa.BigInteger(),
             nullable=False,
             comment="排序键：请求时间 → 决定时间 → 任务创建时间（epoch 秒）",
         ),
@@ -154,7 +156,9 @@ def _create_decisions_table(tables: set[str]) -> None:
             nullable=False,
             comment="摘要是否已脱敏",
         ),
-        sa.Column("expires_at_epoch", sa.Float(), nullable=True, comment="审批过期时间 epoch 秒"),
+        sa.Column(
+            "expires_at_epoch", sa.BigInteger(), nullable=True, comment="审批过期时间 epoch 秒"
+        ),
         sa.Column("created_at", sa.DateTime(), nullable=False),
         sa.Column("updated_at", sa.DateTime(), nullable=False),
         sa.UniqueConstraint(
@@ -238,114 +242,137 @@ def _backfill_decisions() -> int:
         sa.column("args_hash", sa.String),
         sa.column("tool_name", sa.String),
         sa.column("decision", sa.String),
-        sa.column("requested_at_epoch", sa.Float),
-        sa.column("sort_epoch", sa.Float),
+        sa.column("requested_at_epoch", sa.BigInteger),
+        sa.column("sort_epoch", sa.BigInteger),
         sa.column("decided_at", sa.DateTime),
         sa.column("decided_by", sa.Integer),
         sa.column("risk_level", sa.String),
         sa.column("reason_code", sa.String),
         sa.column("args_summary", sa.JSON),
         sa.column("args_redacted", sa.Boolean),
-        sa.column("expires_at_epoch", sa.Float),
+        sa.column("expires_at_epoch", sa.BigInteger),
         sa.column("created_at", sa.DateTime),
         sa.column("updated_at", sa.DateTime),
     )
-    existing = {
-        (str(task_id), str(args_hash))
-        for task_id, args_hash in bind.execute(
-            sa.select(decisions.c.task_id, decisions.c.args_hash)
-        ).all()
-    }
-    rows = bind.execute(
-        sa.select(
-            agent_tasks.c.id,
-            agent_tasks.c.user_id,
-            agent_tasks.c.organization_id,
-            agent_tasks.c.session_id,
-            agent_tasks.c.created_at,
-            agent_tasks.c.context_snapshot,
+    batch_size = 500
+    last_id: str | None = None
+    inserted = 0
+    while True:
+        stmt = (
+            sa.select(
+                agent_tasks.c.id,
+                agent_tasks.c.user_id,
+                agent_tasks.c.organization_id,
+                agent_tasks.c.session_id,
+                agent_tasks.c.created_at,
+                agent_tasks.c.context_snapshot,
+            )
+            .order_by(agent_tasks.c.id)
+            .limit(batch_size)
         )
-    ).all()
-    pending: dict[tuple[str, str], dict[str, Any]] = {}
-    for task_id, user_id, organization_id, session_id, created_at, snapshot in rows:
-        if organization_id is None or user_id is None:
-            continue
-        envelope = _parse_fragment(snapshot)
-        if not isinstance(envelope, dict):
-            continue
-        run_state = envelope.get("run")
-        if not isinstance(run_state, dict):
-            continue
-        records = run_state.get("approval_decisions")
-        if not isinstance(records, list):
-            continue
-        task_created = _as_datetime(created_at)
-        task_id_str = str(task_id)
-        for record in records:
-            if not isinstance(record, dict):
+        if last_id is not None:
+            stmt = stmt.where(agent_tasks.c.id > last_id)
+        rows = bind.execute(stmt).all()
+        if not rows:
+            break
+        last_id = str(rows[-1][0])
+        batch_ids = [str(row[0]) for row in rows]
+        existing = {
+            (str(task_id), str(args_hash))
+            for task_id, args_hash in bind.execute(
+                sa.select(decisions.c.task_id, decisions.c.args_hash).where(
+                    decisions.c.task_id.in_(batch_ids)
+                )
+            ).all()
+        }
+        pending: dict[tuple[str, str], dict[str, Any]] = {}
+        for task_id, user_id, organization_id, session_id, created_at, snapshot in rows:
+            if organization_id is None or user_id is None:
                 continue
-            tool_name = record.get("tool_name")
-            args_hash = record.get("args_hash")
-            decision = record.get("decision")
-            if not tool_name or not args_hash or decision not in ("approve", "deny"):
+            envelope = _parse_fragment(snapshot)
+            if not isinstance(envelope, dict):
                 continue
-            args_hash = str(args_hash)[:64]
-            key = (task_id_str, args_hash)
-            if key in existing:
+            run_state = envelope.get("run")
+            if not isinstance(run_state, dict):
                 continue
-            requested_epoch = _epoch_value(record.get("requested_at"))
-            decided_at = _iso_to_naive_utc(record.get("decided_at"))
-            if requested_epoch is not None:
-                sort_epoch = requested_epoch
-            elif decided_at is not None:
-                sort_epoch = decided_at.replace(tzinfo=UTC).timestamp()
-            elif task_created is not None:
-                sort_epoch = task_created.replace(tzinfo=UTC).timestamp()
-            else:
-                sort_epoch = 0.0
-            summary = record.get("args_summary")
-            if not isinstance(summary, list):
-                summary = []
-            summary = [str(item)[:200] for item in summary[:12]]
-            decided_by = record.get("decided_by")
-            if isinstance(decided_by, bool) or not isinstance(decided_by, int):
-                decided_by = None
-            now = datetime.now(UTC).replace(tzinfo=None)
-            value = {
-                "organization_id": int(organization_id),
-                "user_id": int(user_id),
-                "session_id": session_id,
-                "task_id": task_id_str,
-                "args_hash": args_hash,
-                "tool_name": str(tool_name)[:128],
-                "decision": decision,
-                "requested_at_epoch": requested_epoch,
-                "sort_epoch": sort_epoch,
-                "decided_at": decided_at,
-                "decided_by": decided_by,
-                "risk_level": (
-                    str(record["risk_level"])[:16] if record.get("risk_level") is not None else None
-                ),
-                "reason_code": (
-                    str(record["reason_code"])[:64]
-                    if record.get("reason_code") is not None
-                    else None
-                ),
-                "args_summary": summary,
-                "args_redacted": bool(record.get("args_redacted", True)),
-                "expires_at_epoch": _epoch_value(record.get("expires_at")),
-                "created_at": now,
-                "updated_at": now,
-            }
-            # 同一 (task, args_hash) 重复记账：保留 decided_at 最新一条，
-            # 与收件箱 JSON 路径的「重复只留最新」语义一致。
-            previous = pending.get(key)
-            if previous is None or (decided_at or now) >= (previous.get("decided_at") or now):
-                pending[key] = value
-    values = list(pending.values())
-    for index in range(0, len(values), 500):
-        bind.execute(decisions.insert(), values[index : index + 500])
-    return len(values)
+            records = run_state.get("approval_decisions")
+            if not isinstance(records, list):
+                continue
+            task_created = _as_datetime(created_at)
+            task_id_str = str(task_id)
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                tool_name = record.get("tool_name")
+                args_hash = record.get("args_hash")
+                decision = record.get("decision")
+                if not tool_name or not args_hash or decision not in ("approve", "deny"):
+                    continue
+                args_hash = str(args_hash)[:64]
+                key = (task_id_str, args_hash)
+                if key in existing:
+                    continue
+                requested_epoch = _epoch_value(record.get("requested_at"))
+                requested_epoch = int(requested_epoch) if requested_epoch is not None else None
+                decided_at = _iso_to_naive_utc(record.get("decided_at"))
+                if requested_epoch is not None:
+                    sort_epoch = requested_epoch
+                elif decided_at is not None:
+                    sort_epoch = int(decided_at.replace(tzinfo=UTC).timestamp())
+                elif task_created is not None:
+                    sort_epoch = int(task_created.replace(tzinfo=UTC).timestamp())
+                else:
+                    sort_epoch = 0
+                summary = record.get("args_summary")
+                if not isinstance(summary, list):
+                    summary = []
+                summary = [str(item)[:200] for item in summary[:12]]
+                decided_by = record.get("decided_by")
+                if isinstance(decided_by, bool) or not isinstance(decided_by, int):
+                    decided_by = None
+                now = datetime.now(UTC).replace(tzinfo=None)
+                value = {
+                    "organization_id": int(organization_id),
+                    "user_id": int(user_id),
+                    "session_id": session_id,
+                    "task_id": task_id_str,
+                    "args_hash": args_hash,
+                    "tool_name": str(tool_name)[:128],
+                    "decision": decision,
+                    "requested_at_epoch": requested_epoch,
+                    "sort_epoch": sort_epoch,
+                    "decided_at": decided_at,
+                    "decided_by": decided_by,
+                    "risk_level": (
+                        str(record["risk_level"])[:16]
+                        if record.get("risk_level") is not None
+                        else None
+                    ),
+                    "reason_code": (
+                        str(record["reason_code"])[:64]
+                        if record.get("reason_code") is not None
+                        else None
+                    ),
+                    "args_summary": summary,
+                    "args_redacted": bool(record.get("args_redacted", True)),
+                    "expires_at_epoch": (
+                        int(expires)
+                        if (expires := _epoch_value(record.get("expires_at"))) is not None
+                        else None
+                    ),
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                # 同一 (task, args_hash) 重复记账：保留 decided_at 最新一条，
+                # 与收件箱 JSON 路径的「重复只留最新」语义一致。
+                previous = pending.get(key)
+                if previous is None or (decided_at or now) >= (previous.get("decided_at") or now):
+                    pending[key] = value
+        values = list(pending.values())
+        for index in range(0, len(values), batch_size):
+            bind.execute(decisions.insert(), values[index : index + batch_size])
+        inserted += len(values)
+    return inserted
 
 
 def _columns(table: str) -> set[str]:
@@ -379,58 +406,77 @@ def _backfill_approval_columns() -> int:
         sa.column("id", sa.String),
         sa.column("created_at", sa.DateTime),
         sa.column("context_snapshot", sa.JSON),
-        sa.column("approval_sort_epoch", sa.Float),
-        sa.column("approval_expires_epoch", sa.Float),
+        sa.column("approval_sort_epoch", sa.BigInteger),
+        sa.column("approval_expires_epoch", sa.BigInteger),
         sa.column("approval_args_hash", sa.String),
     )
-    rows = bind.execute(
-        sa.select(
-            agent_tasks.c.id,
-            agent_tasks.c.created_at,
-            agent_tasks.c.context_snapshot,
-        )
-    ).all()
     decisions = sa.table(
         DECISIONS,
         sa.column("task_id", sa.String),
         sa.column("args_hash", sa.String),
     )
-    decided = {
-        (str(task_id), str(args_hash))
-        for task_id, args_hash in bind.execute(
-            sa.select(decisions.c.task_id, decisions.c.args_hash)
-        ).all()
-    }
+    batch_size = 500
+    last_id: str | None = None
     updated = 0
-    for task_id, created_at, snapshot in rows:
-        envelope = _parse_fragment(snapshot)
-        run_state = envelope.get("run") if isinstance(envelope, dict) else None
-        pending = run_state.get("pending_approval") if isinstance(run_state, dict) else None
-        args_hash = str(pending.get("args_hash") or "").strip() if isinstance(pending, dict) else ""
-        if not args_hash or (str(task_id), args_hash[:64]) in decided:
-            # 无 pending 或同一动作已有决定：列保持 NULL（列路径不再做
-            # 每行 NOT EXISTS 去重，必须在这里保证「已决不重复列 pending」）。
-            values = {
-                "approval_sort_epoch": None,
-                "approval_expires_epoch": None,
-                "approval_args_hash": None,
-            }
-        else:
-            requested = _epoch_value(pending.get("requested_at"))
-            task_created = _as_datetime(created_at)
-            if requested is not None:
-                sort_epoch = requested
-            elif task_created is not None:
-                sort_epoch = task_created.replace(tzinfo=UTC).timestamp()
+    while True:
+        stmt = (
+            sa.select(
+                agent_tasks.c.id,
+                agent_tasks.c.created_at,
+                agent_tasks.c.context_snapshot,
+            )
+            .order_by(agent_tasks.c.id)
+            .limit(batch_size)
+        )
+        if last_id is not None:
+            stmt = stmt.where(agent_tasks.c.id > last_id)
+        rows = bind.execute(stmt).all()
+        if not rows:
+            break
+        last_id = str(rows[-1][0])
+        batch_ids = [str(row[0]) for row in rows]
+        decided = {
+            (str(task_id), str(args_hash))
+            for task_id, args_hash in bind.execute(
+                sa.select(decisions.c.task_id, decisions.c.args_hash).where(
+                    decisions.c.task_id.in_(batch_ids)
+                )
+            ).all()
+        }
+        for task_id, created_at, snapshot in rows:
+            envelope = _parse_fragment(snapshot)
+            run_state = envelope.get("run") if isinstance(envelope, dict) else None
+            pending = run_state.get("pending_approval") if isinstance(run_state, dict) else None
+            args_hash = (
+                str(pending.get("args_hash") or "").strip() if isinstance(pending, dict) else ""
+            )
+            if not args_hash or (str(task_id), args_hash[:64]) in decided:
+                # 无 pending 或同一动作已有决定：列保持 NULL（列路径不再做
+                # 每行 NOT EXISTS 去重，必须在这里保证「已决不重复列 pending」）。
+                values = {
+                    "approval_sort_epoch": None,
+                    "approval_expires_epoch": None,
+                    "approval_args_hash": None,
+                }
             else:
-                sort_epoch = 0.0
-            values = {
-                "approval_sort_epoch": sort_epoch,
-                "approval_expires_epoch": _epoch_value(pending.get("expires_at")),
-                "approval_args_hash": args_hash[:64],
-            }
-        bind.execute(sa.update(agent_tasks).where(agent_tasks.c.id == task_id).values(**values))
-        updated += 1
+                requested = _epoch_value(pending.get("requested_at"))
+                task_created = _as_datetime(created_at)
+                if requested is not None:
+                    sort_epoch = int(requested)
+                elif task_created is not None:
+                    sort_epoch = int(task_created.replace(tzinfo=UTC).timestamp())
+                else:
+                    sort_epoch = 0
+                expires_value = _epoch_value(pending.get("expires_at"))
+                values = {
+                    "approval_sort_epoch": sort_epoch,
+                    "approval_expires_epoch": (
+                        int(expires_value) if expires_value is not None else None
+                    ),
+                    "approval_args_hash": args_hash[:64],
+                }
+            bind.execute(sa.update(agent_tasks).where(agent_tasks.c.id == task_id).values(**values))
+            updated += 1
     return updated
 
 
