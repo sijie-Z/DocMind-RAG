@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import zipfile
 import zlib
@@ -29,7 +30,6 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.llm_usage import (
     LLMUsageAttribution,
-    collect_usage_records,
     llm_usage_attribution,
     record_response_usage,
     replay_usage_records,
@@ -925,67 +925,37 @@ def _pdf_unwrap_resource_limit(exc: BaseException) -> DocumentResourceLimitError
     return None
 
 
-def _pdf_parse_subprocess_entry(
-    file_path: str,
-    profile: str,
-    attribution_data: dict[str, Any] | None,
-    conn,
-) -> None:
-    """子进程入口：独立进程执行 PDF 解析（含 pypdfium2 渲染/OCR）。
+def _pdf_worker_env() -> dict[str, str]:
+    """构造 worker 环境：显式把 backend 根加入 PYTHONPATH。
 
-    spawn 子进程不继承 contextvars：归因必须由父进程显式传入，并在子进程
-    重新建立 context，摘要 LLM 用量才会被收集（collect_usage_records）并随
-    结果返回父进程回放入库。
+    subprocess 不像 multiprocessing spawn 那样自动传递父进程 sys.path；
+    生产/测试都通过 ``python -m app.services.document_parser_worker`` 启动，
+    需要保证 ``app`` 包可导入。其余 PYTHONPATH（如测试依赖目录）原样保留。
     """
+    env = os.environ.copy()
+    backend_root = str(Path(__file__).resolve().parents[2])
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join([part for part in (backend_root, existing) if part])
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
+
+
+async def _terminate_pdf_worker(process) -> None:
+    """硬超时/异常收口：terminate → 2s → kill → 等退出（幂等）。"""
+    if process.returncode is not None:
+        return
     try:
+        process.terminate()
+    except (ProcessLookupError, OSError):
+        pass
+    try:
+        await asyncio.wait_for(process.wait(), timeout=2)
+    except TimeoutError:
         try:
-            import resource
-
-            memory_mb = max(64, int(getattr(settings, "DOCUMENT_PDF_SUBPROCESS_MEMORY_MB", 512)))
-            limit_bytes = memory_mb * 1024 * 1024
-            # POSIX only: Windows 无 RLIMIT_AS 等价物，依赖父进程超时 terminate/kill。
-            resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
-        except Exception:  # noqa: BLE001 — Windows/无 resource 模块时跳过
+            process.kill()
+        except (ProcessLookupError, OSError):
             pass
-        attribution = LLMUsageAttribution(**attribution_data) if attribution_data else None
-        attribution_ctx = (
-            llm_usage_attribution(attribution)
-            if attribution is not None
-            else contextlib.nullcontext()
-        )
-        with attribution_ctx, collect_usage_records() as usage_records:
-            result = asyncio.run(DocumentParser()._parse_pdf(file_path, profile))
-        conn.send(("ok", result, usage_records))
-    except DocumentResourceLimitError as exc:
-        try:
-            conn.send(("limit", str(exc), exc.limit_type, exc.limit))
-        except Exception:  # noqa: BLE001
-            pass
-    except BaseException as exc:  # noqa: BLE001 — 子进程必须把失败如实带回
-        try:
-            conn.send(("error", type(exc).__name__, str(exc)[:2000]))
-        except Exception:  # noqa: BLE001
-            pass
-    finally:
-        try:
-            conn.close()
-        except Exception:  # noqa: BLE001
-            pass
-
-
-def _pdf_pipe_failure_reason(exc: BaseException, process_alive: bool) -> str:
-    """管道读取失败的跨平台分类。
-
-    Windows 子进程退出时 ``poll()`` 抛 BrokenPipeError；Linux spawn 下
-    ``poll()`` 往往返回 True（EOF 可读），随后 ``recv()`` 抛 EOFError。
-    两者都是「子进程已退出」，必须统一成 subprocess_exit，避免 CI 与本地
-    断言漂移。超时/进程仍存活的 OSError 才是通信失败。
-    """
-    if isinstance(exc, EOFError):
-        return "subprocess_exit"
-    if isinstance(exc, TimeoutError):
-        return "subprocess_communication"
-    return "subprocess_exit" if not process_alive else "subprocess_communication"
+        await process.wait()
 
 
 async def parse_pdf_isolated(
@@ -994,16 +964,15 @@ async def parse_pdf_isolated(
     *,
     timeout_seconds: float | None = None,
     attribution: LLMUsageAttribution | None = None,
-    entry=None,
 ) -> dict[str, Any]:
-    """在 spawn 子进程中解析 PDF，硬超时后 terminate/kill。
+    """用独立 ``python -m`` worker 解析 PDF，硬超时 terminate/kill。
 
-    ``asyncio.wait_for(to_thread(...))`` 只能取消等待，工作线程仍会继续跑；
-    这里用独立进程，超时后 terminate→join→kill，确保没有孤儿 CPU 占用，
-    调用方的信号量也随协程退出正常释放。子进程崩溃/OOM/通信失败统一抛
-    ``DocumentParseFailedError``（端点映射 413 DOCUMENT_PARSE_FAILED）。
+    不使用 multiprocessing fork/spawn（CI 实测 spawn 后段与图像/OCR C 扩展
+    的线程导入冲突，导致父进程 segfault）。worker 通过 stdin 接收 JSON、
+    把 JSON 写入父进程指定的结果文件；stdout 丢弃、stderr 仅用于诊断。
     """
-    import multiprocessing
+    import json
+    import tempfile
     from dataclasses import asdict
 
     normalized_profile = normalize_parse_profile(profile)
@@ -1013,74 +982,71 @@ async def parse_pdf_isolated(
         else getattr(settings, "DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS", 300)
     )
     timeout = max(0.05, timeout)
-    attribution_data = asdict(attribution) if attribution is not None else None
-    ctx = multiprocessing.get_context("spawn")
-    parent_conn, child_conn = ctx.Pipe(duplex=False)
-    process = ctx.Process(
-        target=entry or _pdf_parse_subprocess_entry,
-        args=(file_path, normalized_profile, attribution_data, child_conn),
-        daemon=True,
-    )
-    process.start()
-    child_conn.close()
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    payload = {
+        "file_path": file_path,
+        "profile": normalized_profile,
+        "attribution": asdict(attribution) if attribution is not None else None,
+        "memory_mb": int(getattr(settings, "DOCUMENT_PDF_SUBPROCESS_MEMORY_MB", 2048)),
+    }
+    fd, result_path = tempfile.mkstemp(prefix="docmind_pdf_worker_", suffix=".json")
+    os.close(fd)
+    process = None
     try:
-        while True:
-            try:
-                has_data = parent_conn.poll()
-            except (OSError, EOFError) as exc:
-                reason = _pdf_pipe_failure_reason(exc, process.is_alive())
-                text = (
-                    "PDF 解析子进程异常退出"
-                    if reason == "subprocess_exit"
-                    else "PDF 解析子进程通信失败"
-                )
-                raise DocumentParseFailedError(text, reason=reason) from None
-            if has_data:
-                try:
-                    # 结果可能较大；recv 放线程避免阻塞事件循环，且始终有超时。
-                    message = await asyncio.wait_for(
-                        asyncio.to_thread(parent_conn.recv), timeout=30
-                    )
-                except (TimeoutError, EOFError, OSError) as exc:
-                    reason = _pdf_pipe_failure_reason(exc, process.is_alive())
-                    text = (
-                        "PDF 解析子进程异常退出"
-                        if reason == "subprocess_exit"
-                        else "PDF 解析子进程通信失败"
-                    )
-                    raise DocumentParseFailedError(text, reason=reason) from None
-                kind = message[0]
-                if kind == "ok":
-                    _, result, usage_records = message
-                    await replay_usage_records(usage_records)
-                    return result
-                if kind == "limit":
-                    _, text, limit_type, limit = message
-                    raise DocumentResourceLimitError(text, limit_type=limit_type, limit=limit)
-                _, error_type, error_text = message
-                raise DocumentParseFailedError(
-                    f"PDF 解析失败（{error_type}）: {error_text}",
-                    reason=f"subprocess_{error_type}",
-                )
-            if not process.is_alive():
-                raise DocumentParseFailedError("PDF 解析子进程异常退出", reason="subprocess_exit")
-            if loop.time() >= deadline:
-                raise TimeoutError(f"PDF 解析超过 {timeout:.1f}s 上限，子进程已终止")
-            await asyncio.sleep(0.02)
-    finally:
-        if process.is_alive():
-            process.terminate()
-            process.join(2)
-            if process.is_alive():
-                process.kill()
-                process.join(2)
-        else:
-            process.join(0.2)
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "app.services.document_parser_worker",
+            result_path,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            env=_pdf_worker_env(),
+        )
         try:
-            parent_conn.close()
-        except Exception:  # noqa: BLE001
+            _stdout, stderr = await asyncio.wait_for(
+                process.communicate(json.dumps(payload, ensure_ascii=False).encode("utf-8")),
+                timeout=timeout,
+            )
+        except TimeoutError:
+            await _terminate_pdf_worker(process)
+            raise TimeoutError(f"PDF 解析超过 {timeout:.1f}s 上限，worker 已终止") from None
+
+        stderr_tail = (stderr or b"").decode("utf-8", "replace")[-2000:]
+        try:
+            message = json.loads(Path(result_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            detail = f"; stderr={stderr_tail}" if stderr_tail else ""
+            raise DocumentParseFailedError(
+                f"PDF 解析 worker 异常退出（code={process.returncode}）{detail}",
+                reason=f"worker_exit_{process.returncode}",
+            ) from None
+        if not isinstance(message, dict):
+            raise DocumentParseFailedError("PDF 解析 worker 返回格式非法", reason="worker_protocol")
+        kind = message.get("kind")
+        if kind == "ok":
+            result = message.get("result")
+            if not isinstance(result, dict):
+                raise DocumentParseFailedError("PDF 解析 worker 结果非法", reason="worker_protocol")
+            await replay_usage_records(message.get("usage_records"))
+            return result
+        if kind == "limit":
+            raise DocumentResourceLimitError(
+                str(message.get("message") or "PDF 解析超过资源上限"),
+                limit_type=str(message.get("limit_type") or "pdf_resource_limit"),
+                limit=message.get("limit"),
+            )
+        error_type = str(message.get("error_type") or "WorkerError")
+        error_text = str(message.get("message") or "")
+        raise DocumentParseFailedError(
+            f"PDF 解析失败（{error_type}）: {error_text}",
+            reason=f"worker_{error_type}",
+        )
+    finally:
+        if process is not None and process.returncode is None:
+            await _terminate_pdf_worker(process)
+        try:
+            os.unlink(result_path)
+        except OSError:
             pass
 
 
