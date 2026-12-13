@@ -2339,7 +2339,8 @@ export default {
       cancelled: 'Cancelled',
       rejected: 'Rejected',
       abandoned: 'Abandoned',
-      paused: 'Paused'
+      paused: 'Paused',
+      skipped: 'Skipped'
     },
     pagination: {
       prev: 'Previous',
@@ -2394,7 +2395,15 @@ export default {
       latency: 'Latency',
       requestId: 'Request ID',
       toolCalls: 'Tool calls',
-      error: 'Error'
+      error: 'Error',
+      subagentsTitle: 'Subagents',
+      subagentSummary: '{runs} subtasks · {tokens} tokens · {cost}',
+      subagentsEmpty: 'No multi-agent subtasks for this run',
+      subagentTask: 'Subtask',
+      subagentRole: 'Role',
+      subagentContext: 'Context',
+      subagentDefaultRole: 'default',
+      status: 'Status',
     },
     detail: {
       status: 'Status',
@@ -2405,7 +2414,49 @@ export default {
       cost: 'Cost',
       model: 'Primary model',
       steps: 'Steps'
-    }
+    },
+    templates: {
+      title: 'Team templates',
+      hint: 'Save reusable role definitions (name / instructions / tool allowlist / model / context mode). Role tools remain bounded by the parent run permissions at execution time.',
+      expand: 'Manage templates',
+      collapse: 'Collapse',
+      loading: 'Loading team templates…',
+      loadFailed: 'Failed to load team templates',
+      empty: 'No team templates yet',
+      roleCount: '{count} roles',
+      edit: 'Edit',
+      delete: 'Delete',
+      deleteConfirm: 'Delete team template “{name}”?',
+      createTitle: 'New team template',
+      editTitle: 'Edit team template',
+      name: 'Template name',
+      description: 'Description',
+      role: 'Role {index}',
+      removeRole: 'Remove role',
+      roleName: 'Role name',
+      roleModel: 'Model (optional)',
+      modelPlaceholder: 'Leave empty for the default model',
+      allowedTools: 'Allowed tools (comma separated)',
+      allowedToolsPlaceholder: 'Empty = safe search/analysis subset',
+      contextMode: 'Context mode',
+      contextModes: {
+        isolated: 'Isolated (task only)',
+        summary: 'Summary',
+        shared: 'Shared (read-only)'
+      },
+      instructions: 'Role instructions',
+      addRole: 'Add role',
+      save: 'Save',
+      saving: 'Saving…',
+      reset: 'Clear',
+      errors: {
+        invalid: 'Provide a template name and at least one named role',
+        conflict: 'A template with this name already exists in the organization',
+        forbidden: 'Organization admin permission is required',
+        failed: 'Save failed, please retry'
+      }
+    },
+
   },
   hitl: {
     cancelled: 'Cancelled',

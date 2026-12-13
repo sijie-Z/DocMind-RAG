@@ -163,6 +163,122 @@
       </label>
     </div>
 
+    <section class="templates-panel" data-testid="agent-team-templates">
+      <header class="templates-head">
+        <div>
+          <h2>{{ t('agentRuns.templates.title') }}</h2>
+          <p class="templates-hint">{{ t('agentRuns.templates.hint') }}</p>
+        </div>
+        <button type="button" class="btn" data-testid="agent-team-templates-toggle" @click="toggleTemplates">
+          {{ templatesOpen ? t('agentRuns.templates.collapse') : t('agentRuns.templates.expand') }}
+        </button>
+      </header>
+      <div v-if="templatesOpen" class="templates-body">
+        <p v-if="templatesLoading" class="section-empty" aria-live="polite">
+          {{ t('agentRuns.templates.loading') }}
+        </p>
+        <p v-else-if="templatesError" class="inline-error" role="alert">
+          {{ t('agentRuns.templates.loadFailed') }}
+        </p>
+        <p v-else-if="templates.length === 0" class="section-empty" data-testid="agent-team-templates-empty">
+          {{ t('agentRuns.templates.empty') }}
+        </p>
+        <ul v-else class="template-list">
+          <li v-for="template in templates" :key="template.id" class="template-item">
+            <div class="template-item-main">
+              <strong>{{ template.name }}</strong>
+              <span v-if="template.description" class="template-desc">{{ template.description }}</span>
+              <span class="template-roles">
+                {{ t('agentRuns.templates.roleCount', { count: template.roles.length }) }}
+              </span>
+            </div>
+            <div class="template-item-actions">
+              <button type="button" class="btn btn-small" @click="editTemplate(template)">
+                {{ t('agentRuns.templates.edit') }}
+              </button>
+              <button type="button" class="btn btn-small btn-danger" @click="removeTemplate(template)">
+                {{ t('agentRuns.templates.delete') }}
+              </button>
+            </div>
+          </li>
+        </ul>
+
+        <form class="template-form" data-testid="agent-team-template-form" @submit.prevent="saveTemplate">
+          <h3>
+            {{ templateForm.id === null ? t('agentRuns.templates.createTitle') : t('agentRuns.templates.editTitle') }}
+          </h3>
+          <p v-if="templateFormError" class="inline-error" role="alert" data-testid="agent-team-template-form-error">
+            {{ t(`agentRuns.templates.errors.${templateFormError}`) }}
+          </p>
+          <div class="template-form-grid">
+            <label class="filter-field">
+              <span>{{ t('agentRuns.templates.name') }}</span>
+              <input v-model="templateForm.name" data-testid="agent-team-template-name" type="text" maxlength="100" required />
+            </label>
+            <label class="filter-field">
+              <span>{{ t('agentRuns.templates.description') }}</span>
+              <input v-model="templateForm.description" data-testid="agent-team-template-description" type="text" maxlength="500" />
+            </label>
+          </div>
+          <div class="role-list">
+            <div v-for="(role, index) in templateForm.roles" :key="`role-${index}`" class="role-card">
+              <div class="role-card-head">
+                <span>{{ t('agentRuns.templates.role', { index: index + 1 }) }}</span>
+                <button
+                  v-if="templateForm.roles.length > 1"
+                  type="button"
+                  class="btn btn-small"
+                  @click="removeRole(index)"
+                >
+                  {{ t('agentRuns.templates.removeRole') }}
+                </button>
+              </div>
+              <div class="template-form-grid">
+                <label class="filter-field">
+                  <span>{{ t('agentRuns.templates.roleName') }}</span>
+                  <input v-model="role.name" :data-testid="`agent-role-name-${index}`" type="text" maxlength="64" required />
+                </label>
+                <label class="filter-field">
+                  <span>{{ t('agentRuns.templates.roleModel') }}</span>
+                  <input v-model="role.model" type="text" maxlength="100" :placeholder="t('agentRuns.templates.modelPlaceholder')" />
+                </label>
+                <label class="filter-field">
+                  <span>{{ t('agentRuns.templates.allowedTools') }}</span>
+                  <input
+                    :value="roleToolsText(role)"
+                    type="text"
+                    :placeholder="t('agentRuns.templates.allowedToolsPlaceholder')"
+                    @input="setRoleTools(role, $event)"
+                  />
+                </label>
+                <label class="filter-field">
+                  <span>{{ t('agentRuns.templates.contextMode') }}</span>
+                  <select v-model="role.context_mode">
+                    <option v-for="mode in CONTEXT_MODE_OPTIONS" :key="mode" :value="mode">
+                      {{ t(`agentRuns.templates.contextModes.${mode}`) }}
+                    </option>
+                  </select>
+                </label>
+              </div>
+              <label class="filter-field">
+                <span>{{ t('agentRuns.templates.instructions') }}</span>
+                <textarea v-model="role.instructions" rows="2" maxlength="8000" />
+              </label>
+            </div>
+          </div>
+          <div class="template-form-actions">
+            <button type="button" class="btn" @click="addRole">{{ t('agentRuns.templates.addRole') }}</button>
+            <button type="submit" class="btn btn-primary" data-testid="agent-team-template-save" :disabled="templateSaving">
+              {{ templateSaving ? t('agentRuns.templates.saving') : t('agentRuns.templates.save') }}
+            </button>
+            <button type="button" class="btn" :disabled="templateSaving" @click="resetTemplateForm">
+              {{ t('agentRuns.templates.reset') }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </section>
+
     <div v-if="drawerOpen" class="drawer-backdrop" @click.self="closeDrawer">
       <aside
         ref="drawerEl"
@@ -248,6 +364,62 @@
             <h3>{{ t('agentRuns.drawer.errorTitle') }}</h3>
             <p class="error-type">{{ trace.error_summary.error_type || '—' }}</p>
             <p v-if="trace.error_summary.message" class="error-message">{{ trace.error_summary.message }}</p>
+          </section>
+
+          <section class="detail-section" data-testid="agent-subagents-section">
+            <h3>
+              {{ t('agentRuns.drawer.subagentsTitle') }}
+              <span v-if="trace.subagent_usage" class="truncated-note">
+                {{ t('agentRuns.drawer.subagentSummary', {
+                  runs: trace.subagent_usage.runs,
+                  tokens: formatInt(trace.subagent_usage.total_tokens),
+                  cost: formatCost(trace.subagent_usage.cost_usd)
+                }) }}
+              </span>
+            </h3>
+            <p v-if="subagentRows.length === 0" class="section-empty">
+              {{ t('agentRuns.drawer.subagentsEmpty') }}
+            </p>
+            <div v-else class="detail-scroll">
+              <table class="detail-table subagent-table">
+                <thead>
+                  <tr>
+                    <th scope="col">{{ t('agentRuns.drawer.subagentTask') }}</th>
+                    <th scope="col">{{ t('agentRuns.drawer.subagentRole') }}</th>
+                    <th scope="col">{{ t('agentRuns.drawer.subagentContext') }}</th>
+                    <th scope="col">{{ t('agentRuns.drawer.status') }}</th>
+                    <th scope="col" class="num">{{ t('agentRuns.drawer.totalTokens') }}</th>
+                    <th scope="col" class="num">{{ t('agentRuns.drawer.cost') }}</th>
+                    <th scope="col" class="num">{{ t('agentRuns.drawer.latency') }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="item in subagentRows"
+                    :key="item.child_run_id"
+                    data-testid="agent-subagent-row"
+                    :data-subagent-status="item.status"
+                  >
+                    <td>
+                      <span :style="{ paddingLeft: `${item.indent * 14}px` }">
+                        <code class="task-id">{{ item.child_task_id }}</code>
+                        <span v-if="item.error_message" class="subagent-error">{{ item.error_message }}</span>
+                      </span>
+                    </td>
+                    <td>{{ item.role || t('agentRuns.drawer.subagentDefaultRole') }}</td>
+                    <td>{{ t(`agentRuns.templates.contextModes.${item.context_mode}`) }}</td>
+                    <td>
+                      <span class="status-badge" :class="`status-${item.status}`">
+                        {{ statusLabel(item.status) }}
+                      </span>
+                    </td>
+                    <td class="num">{{ formatInt(item.total_tokens) }}</td>
+                    <td class="num">{{ formatCost(item.cost_usd) }}</td>
+                    <td class="num">{{ formatLatency(item.latency_ms) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </section>
 
           <section class="detail-section">
@@ -343,18 +515,27 @@ import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import ReplayTimeline from '@/components/agent/ReplayTimeline.vue'
 import {
+  createAgentTeamTemplate,
+  deleteAgentTeamTemplate,
   exportAgentRunsCsv,
   exportAgentTraceCsv,
   filenameFromDisposition,
   getAgentRunTrace,
   listAgentRuns,
-  saveBlobAsFile
+  listAgentTeamTemplates,
+  saveBlobAsFile,
+  updateAgentTeamTemplate
 } from '@/api/agentRuns'
 import type {
   AgentRunFilterParams,
   AgentRunItem,
   AgentRunTraceData,
-  AgentRunUsage
+  AgentRunUsage,
+  AgentSubagentItem,
+  AgentSubagentUsage,
+  AgentTeamContextMode,
+  AgentTeamRole,
+  AgentTeamTemplate
 } from '@/api/agentRuns'
 import { useUserStore } from '@/stores/user'
 import { apiUnwrap } from '@/utils/apiUnwrap'
@@ -414,6 +595,159 @@ let lastFocused: HTMLElement | null = null
 const drawerOpen = computed(() => selectedRun.value !== null)
 const pages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
+// ── 批次七十四：团队模板（角色定义 CRUD）────────────────────────────────
+const templatesOpen = ref(false)
+const templates = ref<AgentTeamTemplate[]>([])
+const templatesLoading = ref(false)
+const templatesError = ref(false)
+const templateSaving = ref(false)
+const templateFormError = ref('')
+const templateForm = reactive({
+  id: null as number | null,
+  name: '',
+  description: '',
+  roles: [] as AgentTeamRole[]
+})
+
+const CONTEXT_MODE_OPTIONS: AgentTeamContextMode[] = ['isolated', 'summary', 'shared']
+
+function emptyRole(): AgentTeamRole {
+  return {
+    name: '',
+    instructions: '',
+    allowed_tools: [],
+    model: null,
+    context_mode: 'isolated'
+  }
+}
+
+function roleToolsText(role: AgentTeamRole): string {
+  return (role.allowed_tools || []).join(', ')
+}
+
+function setRoleTools(role: AgentTeamRole, event: Event): void {
+  const value = (event.target as HTMLInputElement).value
+  role.allowed_tools = value
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+function addRole(): void {
+  templateForm.roles.push(emptyRole())
+}
+
+function removeRole(index: number): void {
+  templateForm.roles.splice(index, 1)
+}
+
+function resetTemplateForm(): void {
+  templateForm.id = null
+  templateForm.name = ''
+  templateForm.description = ''
+  templateForm.roles = [emptyRole()]
+  templateFormError.value = ''
+}
+
+function editTemplate(template: AgentTeamTemplate): void {
+  templateForm.id = template.id
+  templateForm.name = template.name
+  templateForm.description = template.description || ''
+  templateForm.roles = (template.roles || []).map((role) => ({
+    ...role,
+    allowed_tools: [...(role.allowed_tools || [])]
+  }))
+  if (templateForm.roles.length === 0) templateForm.roles = [emptyRole()]
+  templateFormError.value = ''
+}
+
+function templatePayload() {
+  const roles = templateForm.roles
+    .map((role) => ({
+      name: role.name.trim(),
+      instructions: role.instructions.trim(),
+      allowed_tools: role.allowed_tools.map((tool) => tool.trim()).filter(Boolean),
+      model: role.model?.trim() || null,
+      context_mode: role.context_mode
+    }))
+    .filter((role) => role.name)
+  return {
+    name: templateForm.name.trim(),
+    description: templateForm.description.trim() || null,
+    roles
+  }
+}
+
+async function loadTemplates(): Promise<void> {
+  const orgId = userStore.currentOrgId
+  if (!orgId) {
+    templates.value = []
+    return
+  }
+  templatesLoading.value = true
+  templatesError.value = false
+  try {
+    const response = await listAgentTeamTemplates(orgId)
+    templates.value = apiUnwrap<{ templates: AgentTeamTemplate[] }>(response)?.templates ?? []
+  } catch {
+    templatesError.value = true
+    templates.value = []
+  } finally {
+    templatesLoading.value = false
+  }
+}
+
+async function toggleTemplates(): Promise<void> {
+  templatesOpen.value = !templatesOpen.value
+  if (templatesOpen.value && templates.value.length === 0) {
+    resetTemplateForm()
+    await loadTemplates()
+  }
+}
+
+async function saveTemplate(): Promise<void> {
+  const orgId = userStore.currentOrgId
+  if (!orgId || templateSaving.value) return
+  const payload = templatePayload()
+  if (!payload.name || payload.roles.length === 0) {
+    templateFormError.value = 'invalid'
+    return
+  }
+  templateSaving.value = true
+  templateFormError.value = ''
+  try {
+    if (templateForm.id !== null) {
+      await updateAgentTeamTemplate(orgId, templateForm.id, payload)
+    } else {
+      await createAgentTeamTemplate(orgId, payload)
+    }
+    await loadTemplates()
+    resetTemplateForm()
+  } catch (err) {
+    const status = (err as { response?: { status?: number } })?.response?.status
+    templateFormError.value = status === 409 ? 'conflict' : status === 403 ? 'forbidden' : 'failed'
+  } finally {
+    templateSaving.value = false
+  }
+}
+
+async function removeTemplate(template: AgentTeamTemplate): Promise<void> {
+  const orgId = userStore.currentOrgId
+  if (!orgId) return
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+    if (!window.confirm(t('agentRuns.templates.deleteConfirm', { name: template.name }))) {
+      return
+    }
+  }
+  try {
+    await deleteAgentTeamTemplate(orgId, template.id)
+    if (templateForm.id === template.id) resetTemplateForm()
+    await loadTemplates()
+  } catch {
+    templatesError.value = true
+  }
+}
+
 function statusLabel(status: unknown): string {
   if (typeof status !== 'string' || !status) return '—'
   const key = `agentRuns.statuses.${status}`
@@ -470,9 +804,34 @@ function normalizeTrace(
     llm_calls_source: payload.llm_calls_source === 'llm_call_log' ? 'llm_call_log' : 'none',
     llm_calls_truncated: Boolean(payload.llm_calls_truncated),
     spans: Array.isArray(payload.spans) ? payload.spans : null,
-    error_summary: payload.error_summary ?? null
+    error_summary: payload.error_summary ?? null,
+    subagents: Array.isArray(payload.subagents) ? payload.subagents : [],
+    subagent_flat: Array.isArray(payload.subagent_flat) ? payload.subagent_flat : [],
+    subagent_usage: normalizeSubagentUsage(payload.subagent_usage)
   }
 }
+
+function normalizeSubagentUsage(payload: unknown): AgentSubagentUsage | null {
+  if (!payload || typeof payload !== 'object') return null
+  const raw = payload as Partial<AgentSubagentUsage>
+  return {
+    total_tokens: isFiniteNumber(raw.total_tokens) ? raw.total_tokens : 0,
+    cost_usd: isFiniteNumber(raw.cost_usd) ? raw.cost_usd : 0,
+    runs: isFiniteNumber(raw.runs) ? raw.runs : 0,
+    statuses: raw.statuses && typeof raw.statuses === 'object' ? raw.statuses : {},
+    by_role: Array.isArray(raw.by_role) ? raw.by_role : [],
+    by_model: Array.isArray(raw.by_model) ? raw.by_model : []
+  }
+}
+
+/** 子代理树展开成带缩进的平铺行（依赖深度）。 */
+const subagentRows = computed<Array<AgentSubagentItem & { indent: number }>>(() => {
+  const flat = trace.value?.subagent_flat ?? []
+  return flat.map((item) => ({
+    ...item,
+    indent: Math.max(0, Math.min(Number(item.depth || 1) - 1, 4))
+  }))
+})
 
 const replayTimeline = computed<ReplayTimelineData | null>(() => {
   const timeline = trace.value?.timeline
@@ -1063,7 +1422,8 @@ defineExpose({ loadRuns, openRun, applyFilters, resetFilters, goPage, exportRuns
 .status-waiting_approval,
 .status-waiting_plan_approval,
 .status-waiting_human,
-.status-waiting_tool {
+.status-waiting_tool,
+.status-skipped {
   color: var(--c-warning, #b45309);
   background: var(--c-warning-bg, #fffbeb);
 }
@@ -1227,6 +1587,149 @@ defineExpose({ loadRuns, openRun, applyFilters, resetFilters, goPage, exportRuns
   color: var(--c-warning, #b45309);
   font-size: 12px;
   font-weight: 400;
+}
+
+.btn-danger {
+  color: var(--c-danger, #b91c1c);
+  border-color: var(--c-danger, #b91c1c);
+  background: var(--c-surface, #ffffff);
+}
+
+.btn-danger:hover:not(:disabled) {
+  color: #ffffff;
+  background: var(--c-danger, #b91c1c);
+}
+
+.templates-panel {
+  margin-top: 20px;
+  border: 1px solid var(--c-border, #e2e8f0);
+  border-radius: 8px;
+  background: var(--c-surface, #ffffff);
+}
+
+.templates-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+}
+
+.templates-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.templates-hint {
+  margin: 4px 0 0;
+  color: var(--c-text-3, #64748b);
+  font-size: 12px;
+}
+
+.templates-body {
+  padding: 0 16px 16px;
+  border-top: 1px solid var(--c-border, #e2e8f0);
+}
+
+.template-list {
+  margin: 12px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.template-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--c-border, #e2e8f0);
+}
+
+.template-item-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.template-desc,
+.template-roles {
+  color: var(--c-text-3, #64748b);
+  font-size: 12px;
+}
+
+.template-item-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.template-form {
+  padding-top: 12px;
+  border-top: 1px solid var(--c-border, #e2e8f0);
+}
+
+.template-form h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+
+.template-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.template-form textarea {
+  min-height: 56px;
+  padding: 6px 8px;
+  border: 1px solid var(--c-border, #e2e8f0);
+  border-radius: 6px;
+  background: var(--c-bg, #ffffff);
+  color: var(--c-text-1, #0f172a);
+  font-size: 13px;
+  font-family: inherit;
+  resize: vertical;
+}
+
+.role-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.role-card {
+  padding: 10px 12px;
+  border: 1px solid var(--c-border, #e2e8f0);
+  border-radius: 6px;
+  background: var(--c-bg, #f8fafc);
+}
+
+.role-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.template-form-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.subagent-table .task-id {
+  font-size: 12px;
+}
+
+.subagent-error {
+  margin-left: 8px;
+  color: var(--c-danger, #b91c1c);
+  font-size: 12px;
 }
 
 .sr-only {

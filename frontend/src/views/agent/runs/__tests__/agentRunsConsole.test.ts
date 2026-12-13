@@ -16,6 +16,11 @@ const apiMocks = vi.hoisted(() => ({
   getAgentRunTrace: vi.fn(),
   exportAgentRunsCsv: vi.fn(),
   exportAgentTraceCsv: vi.fn(),
+  listAgentSubagents: vi.fn(),
+  listAgentTeamTemplates: vi.fn(),
+  createAgentTeamTemplate: vi.fn(),
+  updateAgentTeamTemplate: vi.fn(),
+  deleteAgentTeamTemplate: vi.fn(),
   saveBlobAsFile: vi.fn(),
   filenameFromDisposition: vi.fn((_header: unknown, fallback: string) => fallback)
 }))
@@ -164,6 +169,11 @@ beforeEach(() => {
   apiMocks.getAgentRunTrace.mockReset()
   apiMocks.exportAgentRunsCsv.mockReset()
   apiMocks.exportAgentTraceCsv.mockReset()
+  apiMocks.listAgentSubagents.mockReset()
+  apiMocks.listAgentTeamTemplates.mockReset()
+  apiMocks.createAgentTeamTemplate.mockReset()
+  apiMocks.updateAgentTeamTemplate.mockReset()
+  apiMocks.deleteAgentTeamTemplate.mockReset()
   apiMocks.saveBlobAsFile.mockReset()
   apiMocks.filenameFromDisposition.mockReset()
   apiMocks.filenameFromDisposition.mockImplementation((_header, fallback) => fallback)
@@ -393,6 +403,139 @@ describe('agent runs console', () => {
     const { wrapper } = await mountView()
     expect(apiMocks.listAgentRuns).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('当前账号没有组织上下文')
+    wrapper.unmount()
+  })
+
+  it('renders the subagent tree with role/status/context/cost', async () => {
+    apiMocks.listAgentRuns.mockResolvedValue(listResponse([run()]))
+    apiMocks.getAgentRunTrace.mockResolvedValue(
+      traceResponse({
+        subagent_flat: [
+          {
+            id: 1,
+            parent_run_id: 'run-a1',
+            child_task_id: 'research',
+            child_run_id: 'child-1',
+            role: 'researcher',
+            status: 'completed',
+            context_mode: 'summary',
+            depth: 1,
+            depends_on: [],
+            model: 'fake-a',
+            tokens_in: 800,
+            tokens_out: 430,
+            total_tokens: 1230,
+            cost_usd: 0.002,
+            latency_ms: 120,
+            error_type: null,
+            error_message: null,
+            started_at: null,
+            finished_at: null,
+            created_at: null
+          },
+          {
+            id: 2,
+            parent_run_id: 'run-a1',
+            child_task_id: 'review',
+            child_run_id: 'child-2',
+            role: 'reviewer',
+            status: 'failed',
+            context_mode: 'isolated',
+            depth: 2,
+            depends_on: ['research'],
+            model: null,
+            tokens_in: 0,
+            tokens_out: 0,
+            total_tokens: 0,
+            cost_usd: null,
+            latency_ms: null,
+            error_type: 'child_error',
+            error_message: 'boom',
+            started_at: null,
+            finished_at: null,
+            created_at: null
+          }
+        ],
+        subagent_usage: {
+          total_tokens: 1230,
+          cost_usd: 0.002,
+          runs: 2,
+          statuses: { completed: 1, failed: 1 },
+          by_role: [],
+          by_model: []
+        }
+      })
+    )
+    const { wrapper } = await mountView()
+    await wrapper.find('.run-row').trigger('click')
+    await flushPromises()
+
+    const rows = wrapper.findAll('[data-testid="agent-subagent-row"]')
+    expect(rows).toHaveLength(2)
+    expect(wrapper.text()).toContain('researcher')
+    expect(wrapper.text()).toContain('reviewer')
+    expect(wrapper.text()).toContain('摘要')
+    expect(wrapper.text()).toContain('1,230')
+    expect(rows[1].attributes('data-subagent-status')).toBe('failed')
+    expect(wrapper.text()).toContain('boom')
+    wrapper.unmount()
+  })
+
+  it('lists and creates team templates from the runs console', async () => {
+    apiMocks.listAgentRuns.mockResolvedValue(listResponse([run()]))
+    apiMocks.listAgentTeamTemplates.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          templates: [
+            {
+              id: 7,
+              organization_id: 1,
+              name: 'tpl-a',
+              description: 'd',
+              roles: [
+                {
+                  name: 'r1',
+                  instructions: '',
+                  allowed_tools: ['web_search'],
+                  model: null,
+                  context_mode: 'isolated'
+                }
+              ],
+              created_by: 10,
+              created_at: null,
+              updated_at: null
+            }
+          ]
+        }
+      }
+    })
+    apiMocks.createAgentTeamTemplate.mockResolvedValue({
+      data: { success: true, data: { template: { id: 8 } } }
+    })
+    const { wrapper } = await mountView()
+    await wrapper.find('[data-testid="agent-team-templates-toggle"]').trigger('click')
+    await flushPromises()
+    expect(apiMocks.listAgentTeamTemplates).toHaveBeenCalledWith(1)
+    expect(wrapper.text()).toContain('tpl-a')
+
+    await wrapper.find('[data-testid="agent-team-template-name"]').setValue('new-tpl')
+    await wrapper.find('[data-testid="agent-role-name-0"]').setValue('writer')
+    await wrapper.find('[data-testid="agent-team-template-form"]').trigger('submit')
+    await flushPromises()
+    expect(apiMocks.createAgentTeamTemplate).toHaveBeenCalledWith(1, {
+      name: 'new-tpl',
+      description: null,
+      roles: [
+        {
+          name: 'writer',
+          instructions: '',
+          allowed_tools: [],
+          model: null,
+          context_mode: 'isolated'
+        }
+      ]
+    })
     wrapper.unmount()
   })
 })

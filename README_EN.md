@@ -225,8 +225,8 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # main router (45 modules registered)
 │   │   │   └── endpoints/           # Endpoint implementations (45 files)
-│   │   ├── services/                # business services (82 services)
-│   │   ├── models/                  # ORM models (46 model files)│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   ├── services/                # business services (83 services)
+│   │   ├── models/                  # ORM models (47 model files)│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
 │   ├── tests/                       # backend tests (unit + API + integration)
 │   ├── alembic/                     # migrations
@@ -262,7 +262,7 @@ DocMind/
 | Public Artifacts | `/public` | Public face of artifact share links (token-only, no sign-in): metadata and content; field allowlist with no internal identifiers; revoked/expired/disabled all 404, with rate limiting and security headers |
 | Public KB (admin) | `/kb-publications` | Org admins publish/rotate/revoke read-only knowledge-base links with an explicit document allow-list (token stored as digest, shown once; org-deletion protection); usage aggregated by UTC day, 90-day retention, no personal data (batch 46) |
 | Public KB (anonymous read) | `/public` | Knowledge-base public face at `/kb/{token}` (shares the `/public` prefix with artifacts): token-only read-only search over the explicit allow-list only, returning title/snippet/score with no internal identifiers; revoked/expired/disabled all 404, rate-limited; each successful metadata read counts one view (iframe/embed shares the same rule) |
-| Organizations | `/organizations` | Org CRUD, member management, role assignment; public knowledge-base access/chat analytics at `GET /{org_id}/publications/{publication_id}/analytics` (org admin + `VIEW_ORGANIZATION`, cross-org 404, days clamped to 1–90); organization-level agent run traces/costs at `GET /{org_id}/agent-runs[/{task_id}/trace][/export]` (page ≤50, CSV ≤10k rows, cross-org 404, no query/answer/prompt)  ; organization approval inbox (list/counts/detail/decisions, approval supervisors/admins, cross-org 404, batch 56) |
+| Organizations | `/organizations` | Org CRUD, member management, role assignment; public knowledge-base access/chat analytics at `GET /{org_id}/publications/{publication_id}/analytics` (org admin + `VIEW_ORGANIZATION`, cross-org 404, days clamped to 1–90); organization-level agent run traces/costs at `GET /{org_id}/agent-runs[/{task_id}/trace][/export]` (page ≤50, CSV ≤10k rows, cross-org 404, no query/answer/prompt); multi-agent orchestration (batch 74): team template CRUD, subagent DAG start/list/recover, role tool allowlists only narrow, durable child tasks (migration 084), isolated/summary/read-only-shared context, per-child trace/tokens/cost aggregated into the parent run, shared budget 429, cancel/failure propagation; organization approval inbox (list/counts/detail/decisions, approval supervisors/admins, cross-org 404, batch 56) |
 | Organization skills | `/org-skills` | Reviewed org skill library: manual authoring/version cloning, proposals, review, enable, rollback, archive; bundle import/export (pending only), effective-catalog precedence, sandboxed script test-run (Docker, off by default) |
 | Personal skill drafts | `/skill-drafts` | Author-private drafts: create/edit/submit to organization review; cross-user/org 404; API keys 403 (batch 60) |
 | Organization Settings | `/organizations` | Org-level settings and audit (shared prefix with Organizations) |
@@ -674,7 +674,7 @@ make eval-ci                                    # evaluation gate (same as CI)
 cd ../frontend && npm run test                  # frontend tests
 ```
 
-Test accounting (code-derived, 2026-12-12): backend **617 test files**, frontend **330 test files**, **947 test files** in total (checked against `docs/facts.json` in CI). Pass/skip/failure counts live in CI only; this page no longer keeps a frozen passed snapshot — see `docs/METRICS.md`.
+Test accounting (code-derived, 2026-12-12): backend **623 test files**, frontend **330 test files**, **953 test files** in total (checked against `docs/facts.json` in CI). Pass/skip/failure counts live in CI only; this page no longer keeps a frozen passed snapshot — see `docs/METRICS.md`.
 
 ---
 

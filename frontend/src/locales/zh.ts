@@ -2345,7 +2345,8 @@ export default {
       cancelled: '已取消',
       rejected: '已拒绝',
       abandoned: '已放弃',
-      paused: '已暂停'
+      paused: '已暂停',
+      skipped: '已跳过'
     },
     pagination: {
       prev: '上一页',
@@ -2400,7 +2401,15 @@ export default {
       latency: '延迟',
       requestId: '请求 ID',
       toolCalls: '工具调用',
-      error: '错误'
+      error: '错误',
+      subagentsTitle: '子代理',
+      subagentSummary: '{runs} 个子任务 · {tokens} tokens · {cost}',
+      subagentsEmpty: '本次运行没有多 Agent 子任务',
+      subagentTask: '子任务',
+      subagentRole: '角色',
+      subagentContext: '上下文',
+      subagentDefaultRole: '默认',
+      status: '状态',
     },
     detail: {
       status: '状态',
@@ -2411,7 +2420,49 @@ export default {
       cost: '成本',
       model: '主模型',
       steps: '步骤'
-    }
+    },
+    templates: {
+      title: '团队模板',
+      hint: '保存可复用的角色定义（名称/指令/工具白名单/模型/上下文模式）；角色工具执行时仍受父代理权限约束。',
+      expand: '管理模板',
+      collapse: '收起',
+      loading: '正在加载团队模板…',
+      loadFailed: '团队模板加载失败',
+      empty: '暂无团队模板',
+      roleCount: '{count} 个角色',
+      edit: '编辑',
+      delete: '删除',
+      deleteConfirm: '删除团队模板「{name}」？',
+      createTitle: '新建团队模板',
+      editTitle: '编辑团队模板',
+      name: '模板名称',
+      description: '描述',
+      role: '角色 {index}',
+      removeRole: '移除角色',
+      roleName: '角色名称',
+      roleModel: '模型（可选）',
+      modelPlaceholder: '留空使用默认模型',
+      allowedTools: '允许的工具（逗号分隔）',
+      allowedToolsPlaceholder: '留空=检索/分析安全子集',
+      contextMode: '上下文模式',
+      contextModes: {
+        isolated: '隔离（仅任务）',
+        summary: '摘要',
+        shared: '共享（只读）'
+      },
+      instructions: '角色指令',
+      addRole: '添加角色',
+      save: '保存',
+      saving: '保存中…',
+      reset: '清空',
+      errors: {
+        invalid: '请填写模板名称，并至少保留一个命名角色',
+        conflict: '同组织已存在同名模板',
+        forbidden: '需要组织管理员权限',
+        failed: '保存失败，请重试'
+      }
+    },
+
   },
   hitl: {
     cancelled: '已取消',

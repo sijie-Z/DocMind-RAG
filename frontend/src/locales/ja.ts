@@ -2326,7 +2326,8 @@ export default {
       cancelled: 'キャンセル',
       rejected: '拒否',
       abandoned: '放棄',
-      paused: '一時停止'
+      paused: '一時停止',
+      skipped: 'スキップ'
     },
     pagination: {
       prev: '前へ',
@@ -2381,7 +2382,15 @@ export default {
       latency: 'レイテンシ',
       requestId: 'リクエスト ID',
       toolCalls: 'ツール呼び出し',
-      error: 'エラー'
+      error: 'エラー',
+      subagentsTitle: 'サブエージェント',
+      subagentSummary: '{runs} 件のサブタスク · {tokens} トークン · {cost}',
+      subagentsEmpty: 'この実行にはマルチエージェントのサブタスクがありません',
+      subagentTask: 'サブタスク',
+      subagentRole: 'ロール',
+      subagentContext: 'コンテキスト',
+      subagentDefaultRole: '既定',
+      status: 'ステータス',
     },
     detail: {
       status: 'ステータス',
@@ -2392,7 +2401,49 @@ export default {
       cost: 'コスト',
       model: '主要モデル',
       steps: 'ステップ'
-    }
+    },
+    templates: {
+      title: 'チームテンプレート',
+      hint: '再利用可能なロール定義（名前 / 指示 / ツール許可リスト / モデル / コンテキストモード）を保存します。実行時のツールは親実行の権限で制限されます。',
+      expand: 'テンプレート管理',
+      collapse: '閉じる',
+      loading: 'チームテンプレートを読み込み中…',
+      loadFailed: 'チームテンプレートの読み込みに失敗しました',
+      empty: 'チームテンプレートはまだありません',
+      roleCount: '{count} 個のロール',
+      edit: '編集',
+      delete: '削除',
+      deleteConfirm: 'チームテンプレート「{name}」を削除しますか？',
+      createTitle: 'チームテンプレートを作成',
+      editTitle: 'チームテンプレートを編集',
+      name: 'テンプレート名',
+      description: '説明',
+      role: 'ロール {index}',
+      removeRole: 'ロールを削除',
+      roleName: 'ロール名',
+      roleModel: 'モデル（任意）',
+      modelPlaceholder: '空欄なら既定モデル',
+      allowedTools: '許可ツール（カンマ区切り）',
+      allowedToolsPlaceholder: '空欄=検索/分析の安全サブセット',
+      contextMode: 'コンテキストモード',
+      contextModes: {
+        isolated: '分離（タスクのみ）',
+        summary: '要約',
+        shared: '共有（読み取り専用）'
+      },
+      instructions: 'ロール指示',
+      addRole: 'ロールを追加',
+      save: '保存',
+      saving: '保存中…',
+      reset: 'クリア',
+      errors: {
+        invalid: 'テンプレート名と 1 つ以上の名前付きロールを入力してください',
+        conflict: '同じ組織に同名のテンプレートが存在します',
+        forbidden: '組織管理者権限が必要です',
+        failed: '保存に失敗しました。再試行してください'
+      }
+    },
+
   },
   hitl: {
     cancelled: 'キャンセル済み',
