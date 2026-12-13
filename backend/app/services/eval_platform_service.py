@@ -686,8 +686,12 @@ async def list_cases(
     page: int = 1,
     page_size: int = 50,
     after_id: int | None = None,
+    view: str = "full",
 ) -> dict[str, Any]:
-    """用例列表：瘦身投影 + 页码/keyset 双模式。
+    """用例列表：页码/keyset 双模式；``view=lean`` 启用瘦身投影。
+
+    默认 ``full`` 保持既有 API 契约（context/expected_output 原样返回）；
+    UI 显式请求 ``lean`` 才省略正文，避免旧客户端/测试被静默破坏。
 
     ``after_id``（上一页最后一条 id）走 ``(dataset_id, id)`` 索引，不再
     使用 OFFSET；页码模式保留（调用方 UI 已有分页控件）。
@@ -707,7 +711,10 @@ async def list_cases(
         conditions.append(
             or_(EvalDatasetCase.input_text.ilike(needle), EvalDatasetCase.case_key.ilike(needle))
         )
+    if view not in ("full", "lean"):
+        raise ValidationError("view 必须是 full/lean", field="view")
     page_size = max(1, min(int(page_size), 200))
+    to_item = _case_to_list_dict if view == "lean" else _case_to_dict
     if after_id is not None:
         conditions.append(EvalDatasetCase.id > int(after_id))
         rows = (
@@ -725,10 +732,11 @@ async def list_cases(
         has_more = len(rows) > page_size
         rows = rows[:page_size]
         return {
-            "items": [_case_to_list_dict(row) for row in rows],
+            "items": [to_item(row) for row in rows],
             "page": page,
             "page_size": page_size,
             "total": None,
+            "view": view,
             "has_more": has_more,
             "next_after_id": (int(rows[-1].id) if has_more and rows else None),
         }
@@ -750,10 +758,11 @@ async def list_cases(
         .all()
     )
     return {
-        "items": [_case_to_list_dict(row) for row in rows],
+        "items": [to_item(row) for row in rows],
         "page": page,
         "page_size": page_size,
         "total": total,
+        "view": view,
         "has_more": page * page_size < total,
         "next_after_id": (int(rows[-1].id) if rows and page * page_size < total else None),
     }
@@ -1437,7 +1446,10 @@ async def list_annotations(
     page: int = 1,
     page_size: int = 20,
     after_id: int | None = None,
+    view: str = "full",
 ) -> dict[str, Any]:
+    if view not in ("full", "lean"):
+        raise ValidationError("view 必须是 full/lean", field="view")
     conditions = [_annotation_visible_clause(organization_id, user_id, is_admin)]
     if dataset_id is not None:
         conditions.append(EvalAnnotation.dataset_id == dataset_id)
@@ -1493,11 +1505,27 @@ async def list_annotations(
             .all()
         )
         cases = {case.id: case for case in case_rows}
+    if view == "lean":
+        case_mapper = lambda case: (  # noqa: E731
+            _case_to_summary_dict(case) if case is not None else None
+        )
+    else:
+        case_mapper = lambda case: (  # noqa: E731
+            _case_to_dict(case) if case is not None else None
+        )
+    items = []
+    for row in rows:
+        item = _annotation_to_dict(row)
+        embedded = case_mapper(cases.get(row.case_id))
+        if embedded is not None:
+            item["case"] = embedded
+        items.append(item)
     return {
-        "items": [_annotation_to_dict(row, cases.get(row.case_id)) for row in rows],
+        "items": items,
         "page": page,
         "page_size": page_size,
         "total": total,
+        "view": view,
         "has_more": has_more,
         "next_after_id": (int(rows[-1].id) if after_id is not None and has_more and rows else None),
     }
@@ -2238,12 +2266,16 @@ async def list_samples(
     page: int = 1,
     page_size: int = 20,
     cursor: str | None = None,
+    view: str = "full",
 ) -> dict[str, Any]:
-    """在线样本列表：瘦身投影（omit 完整 payload）+ keyset 游标。
+    """在线样本列表：页码/keyset；``view=lean`` 省略完整 payload。
 
     排序键 ``(captured_at desc, id desc)`` 与迁移 085 的
     ``(organization_id, captured_at, id)`` 索引一致；游标页不再 OFFSET。
     """
+    if view not in ("full", "lean"):
+        raise ValidationError("view 必须是 full/lean", field="view")
+    to_item = _sample_to_list_dict if view == "lean" else _sample_to_dict
     conditions = [EvalOnlineSample.organization_id == organization_id]
     if status in SAMPLE_STATUSES:
         conditions.append(EvalOnlineSample.status == status)
@@ -2275,10 +2307,11 @@ async def list_samples(
         has_more = len(rows) > page_size
         rows = rows[:page_size]
         return {
-            "items": [_sample_to_list_dict(row) for row in rows],
+            "items": [to_item(row) for row in rows],
             "page": page,
             "page_size": page_size,
             "total": None,
+            "view": view,
             "has_more": has_more,
             "next_cursor": (_encode_sample_cursor(rows[-1]) if has_more and rows else None),
         }
@@ -2301,10 +2334,11 @@ async def list_samples(
     )
     has_more = page * page_size < total
     return {
-        "items": [_sample_to_list_dict(row) for row in rows],
+        "items": [to_item(row) for row in rows],
         "page": page,
         "page_size": page_size,
         "total": total,
+        "view": view,
         "has_more": has_more,
         "next_cursor": (_encode_sample_cursor(rows[-1]) if has_more and rows else None),
     }

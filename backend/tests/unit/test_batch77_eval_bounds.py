@@ -108,6 +108,7 @@ async def test_case_list_is_lean_and_keyset_paginated():
                 is_admin=True,
                 page=1,
                 page_size=2,
+                view="lean",
             )
             assert len(first["items"]) == 2
             item = first["items"][0]
@@ -124,6 +125,7 @@ async def test_case_list_is_lean_and_keyset_paginated():
                 page=1,
                 page_size=2,
                 after_id=first["next_after_id"],
+                view="lean",
             )
             assert second["total"] is None
             first_ids = {row["id"] for row in first["items"]}
@@ -156,7 +158,9 @@ async def test_sample_list_omits_payload_and_keyset_is_stable():
                 )
             await s.commit()
         async with factory() as s:
-            first = await eval_service.list_samples(s, organization_id=ORG, page=1, page_size=2)
+            first = await eval_service.list_samples(
+                s, organization_id=ORG, page=1, page_size=2, view="lean"
+            )
             assert "payload" not in first["items"][0]
             assert first["items"][0]["payload_preview"].startswith("{")
             assert len(first["items"][0]["payload_preview"]) <= 500
@@ -166,6 +170,7 @@ async def test_sample_list_omits_payload_and_keyset_is_stable():
                 page=1,
                 page_size=2,
                 cursor=first["next_cursor"],
+                view="lean",
             )
             assert second["total"] is None
             first_ids = {row["id"] for row in first["items"]}
@@ -203,10 +208,70 @@ async def test_annotation_list_embeds_case_summary_only():
                 is_admin=True,
                 page=1,
                 page_size=20,
+                view="lean",
             )
             embedded = data["items"][0]["case"]
             assert "expected_output" not in embedded and "context" not in embedded
             assert len(embedded["input"]) <= 500
+    finally:
+        await engine.dispose()
+
+
+async def test_full_view_preserves_legacy_body_fields():
+    """默认 full view 保持旧 API 契约：context/expected/payload 原样返回。"""
+    engine, factory = await _factory()
+    try:
+        async with factory() as s:
+            await _seed_org_user(s)
+            dataset = _dataset()
+            s.add(dataset)
+            await s.flush()
+            case = _case(dataset.id, 0, big=True)
+            s.add(case)
+            await s.flush()
+            s.add(
+                EvalOnlineSample(
+                    organization_id=ORG,
+                    source="run",
+                    sample_rate=1.0,
+                    payload_hash="f" * 64,
+                    payload_json={"text": "payload-body"},
+                    redaction_count=0,
+                    status="pending",
+                    captured_at=datetime(2026, 6, 1, tzinfo=UTC),
+                    created_at=datetime(2026, 6, 1, tzinfo=UTC),
+                )
+            )
+            await s.commit()
+            dataset_id, case_id = dataset.id, case.id
+        async with factory() as s:
+            cases = await eval_service.list_cases(
+                s,
+                organization_id=ORG,
+                dataset_id=dataset_id,
+                user_id=USER,
+                is_admin=True,
+                page=1,
+                page_size=50,
+            )
+            full_item = next(item for item in cases["items"] if item["id"] == case_id)
+            assert full_item["context"] == {"doc": "y" * 2000}
+            assert full_item["expected_output"].startswith("expected-")
+            assert cases["view"] == "full"
+            samples = await eval_service.list_samples(s, organization_id=ORG, page=1, page_size=20)
+            assert samples["items"][0]["payload"] == {"text": "payload-body"}
+            lean_cases = await eval_service.list_cases(
+                s,
+                organization_id=ORG,
+                dataset_id=dataset_id,
+                user_id=USER,
+                is_admin=True,
+                page=1,
+                page_size=50,
+                view="lean",
+            )
+            lean_item = next(item for item in lean_cases["items"] if item["id"] == case_id)
+            assert "context" not in lean_item and "expected_output" not in lean_item
     finally:
         await engine.dispose()
 

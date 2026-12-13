@@ -416,7 +416,10 @@ export const evaluationApi = {
 
   // ── 数据集用例 ──────────────────────────────────────────────────────────
   listCases(datasetId: number, params: EvalCaseListParams = {}) {
-    return request.get(`/evaluation/datasets/${pathId(datasetId)}/cases`, { params })
+    // 批次七十七：列表显式请求瘦身投影（省略 context/expected 正文）。
+    return request.get(`/evaluation/datasets/${pathId(datasetId)}/cases`, {
+      params: { ...params, view: 'lean' }
+    })
   },
   createCase(datasetId: number, payload: EvalCaseCreatePayload) {
     return request.post(
@@ -468,7 +471,7 @@ export const evaluationApi = {
 
   // ── 标注队列 ────────────────────────────────────────────────────────────
   listAnnotations(params: EvalAnnotationListParams = {}) {
-    return request.get('/evaluation/annotations', { params })
+    return request.get('/evaluation/annotations', { params: { ...params, view: 'lean' } })
   },
   annotationStats(datasetId?: number | null) {
     return request.get('/evaluation/annotations/stats', {
@@ -509,7 +512,9 @@ export const evaluationApi = {
     return request.post('/evaluation/sampling/capture', payload, SILENT_HEADERS)
   },
   listSamples(params: EvalSampleListParams = {}) {
-    return request.get('/evaluation/sampling/samples', { params })
+    return request.get('/evaluation/sampling/samples', {
+      params: { ...params, view: 'lean' }
+    })
   },
   promoteSamples(payload: EvalPromoteSamplesPayload) {
     return request.post('/evaluation/sampling/promote', payload, SILENT_HEADERS)
