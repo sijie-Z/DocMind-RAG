@@ -943,6 +943,41 @@ async def experiment_detail(
     return data
 
 
+async def experiment_progress(
+    session: AsyncSession,
+    *,
+    organization_id: int,
+    experiment_id: str,
+    viewer_user_id: int | None = None,
+    viewer_is_admin: bool = True,
+) -> dict[str, Any]:
+    """轻量进度（批次七十七）：只做状态 + 分组计数，不加载 runs/指标。
+
+    前端轮询该端点（5–10s、隐藏页暂停），只有状态转终态时才拉完整
+    detail/compare/runs，避免每 3s 重复两个 ≤500-run 的重读。
+    """
+    experiment = await get_experiment(
+        session,
+        organization_id=organization_id,
+        experiment_id=experiment_id,
+        viewer_user_id=viewer_user_id,
+        viewer_is_admin=viewer_is_admin,
+    )
+    counts = (await _variant_run_counts(session, [experiment.id])).get(experiment.id, {})
+    return {
+        "id": experiment.id,
+        "status": experiment.status,
+        "variant_count": int(counts.get("variant_count") or 0),
+        "run_counts": {
+            "total": int(counts.get("total") or 0),
+            "running": int(counts.get("running") or 0),
+            "completed": int(counts.get("completed") or 0),
+            "failed": int(counts.get("failed") or 0),
+        },
+        "updated_at": (experiment.updated_at.isoformat() if experiment.updated_at else None),
+    }
+
+
 async def list_runs(
     session: AsyncSession,
     *,

@@ -19,10 +19,16 @@ export type PromptPlaygroundExperimentStatus =
 export type PromptPlaygroundDatasetKind = 'golden' | 'retrieval_eval' | 'custom'
 
 export type PromptPlaygroundRunStatus = 'running' | 'completed' | 'failed'
-
 export type PromptPlaygroundStatusFilter = PromptPlaygroundExperimentStatus | 'all'
-
 export type PromptPlaygroundRunStatusFilter = PromptPlaygroundRunStatus | 'all'
+
+export interface PromptPlaygroundProgress {
+  id: string
+  status: PromptPlaygroundExperimentStatus
+  variant_count: number
+  run_counts: PromptPlaygroundRunCounts
+  updated_at: string | null
+}
 
 export interface PromptPlaygroundRunCounts {
   total: number
@@ -255,6 +261,10 @@ export const promptPlaygroundApi = {
   },
   getExperiment(experimentId: string) {
     return request.get(experimentPath(experimentId))
+  },
+  /** 轻量进度（批次七十七）：轮询 status + run_counts，不拉完整 detail。 */
+  getExperimentProgress(experimentId: string) {
+    return request.get(`${experimentPath(experimentId)}/progress`, SILENT_HEADERS)
   },
   listRuns(experimentId: string, params: PromptPlaygroundRunListParams = {}) {
     return request.get(`${experimentPath(experimentId)}/runs`, { params })

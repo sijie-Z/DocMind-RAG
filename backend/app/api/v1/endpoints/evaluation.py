@@ -259,6 +259,7 @@ async def list_cases(
     q: str | None = Query(None, max_length=100),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
+    after_id: int | None = Query(None, ge=1, description="keyset：只取 id > after_id 的下一页"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -274,6 +275,7 @@ async def list_cases(
             q=q,
             page=page,
             page_size=page_size,
+            after_id=after_id,
         )
         return {"success": True, "data": data}
     except AppError:
@@ -577,6 +579,7 @@ async def list_annotations(
     mine: bool = Query(False),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    after_id: int | None = Query(None, ge=1, description="keyset：只取 id > after_id 的下一页"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -592,6 +595,7 @@ async def list_annotations(
             mine=mine,
             page=page,
             page_size=page_size,
+            after_id=after_id,
         )
         return {"success": True, "data": data}
     except AppError:
@@ -847,6 +851,7 @@ async def list_samples(
     status: Literal["pending", "labeled", "discarded"] | None = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    cursor: str | None = Query(None, max_length=256, description="keyset 游标（next_cursor）"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -858,6 +863,7 @@ async def list_samples(
             status=status,
             page=page,
             page_size=page_size,
+            cursor=cursor,
         )
         return {"success": True, "data": data}
     except AppError:

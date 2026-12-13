@@ -59,8 +59,12 @@ export interface EvalDatasetCase {
   dataset_id: number
   case_key: string
   input: string
-  expected_output: string | null
-  context: unknown
+  /** 详情接口返回完整金标；列表接口只返回预览（批次七十七瘦身投影）。 */
+  expected_output?: string | null
+  expected_output_preview?: string | null
+  has_expected_output?: boolean
+  has_context?: boolean
+  context?: unknown
   metadata: unknown
   tags: string[]
   source: CaseSource
@@ -78,7 +82,9 @@ export interface EvalCaseList {
   items: EvalDatasetCase[]
   page: number
   page_size: number
-  total: number
+  total: number | null
+  has_more?: boolean
+  next_after_id?: number | null
 }
 
 export interface EvalImportResult {
@@ -157,8 +163,10 @@ export interface EvalOnlineSample {
   source_ref: string | null
   sample_rate: number
   payload_hash: string
-  /** 已脱敏的 payload（敏感键替换为 [SECRET_REDACTED]）。 */
-  payload: unknown
+  /** 详情/捕获接口返回完整（脱敏）payload；列表接口只返回预览。 */
+  payload?: unknown
+  payload_preview?: string | null
+  has_payload?: boolean
   redaction_count: number
   status: SampleStatus
   dataset_case_id: number | null
@@ -171,7 +179,9 @@ export interface EvalSampleList {
   items: EvalOnlineSample[]
   page: number
   page_size: number
-  total: number
+  total: number | null
+  has_more?: boolean
+  next_cursor?: string | null
 }
 
 export interface EvalPromoteResult {

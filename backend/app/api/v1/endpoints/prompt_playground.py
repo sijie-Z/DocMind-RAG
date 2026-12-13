@@ -263,6 +263,34 @@ async def get_experiment(
         raise AppError("获取实验详情失败") from e
 
 
+@router.get(
+    "/experiments/{experiment_id}/progress",
+    response_model=dict,
+    dependencies=_READ_DEPS,
+)
+async def get_experiment_progress(
+    experiment_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """轻量进度：status + 分组运行计数（轮询专用，不加载 runs/指标）。"""
+    try:
+        org_id, admin = await _read_context(current_user, db)
+        data = await playground_service.experiment_progress(
+            db,
+            organization_id=org_id,
+            experiment_id=experiment_id,
+            viewer_user_id=current_user.id,
+            viewer_is_admin=admin,
+        )
+        return {"success": True, "data": data}
+    except AppError:
+        raise
+    except Exception as e:
+        logger.error("Get prompt experiment progress failed: %s", type(e).__name__)
+        raise AppError("获取实验进度失败") from e
+
+
 @router.get("/experiments/{experiment_id}/runs", response_model=dict, dependencies=_READ_DEPS)
 async def list_experiment_runs(
     experiment_id: str,
