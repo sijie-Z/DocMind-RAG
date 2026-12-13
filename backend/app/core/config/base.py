@@ -106,9 +106,12 @@ class BaseAppSettings(BaseSettings):
     # ── 文档解析隔离（批次七十五复审）──────────────────────────────────
     # PDF 解析（含 pypdfium2 渲染/OCR）在独立子进程中执行，超时强制终止，
     # 避免 to_thread 超时后工作线程继续占用 CPU/内存并造成信号量“假释放”。
+    # 默认值与 /chat/parse-upload 的 300s 端点上限对齐；可按部署调整。
     DOCUMENT_PDF_ISOLATION_ENABLED: bool = True
-    DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS: int = Field(default=60, ge=1, le=600)
-    # POSIX 子进程内存上限（RLIMIT_AS）；Windows 无等价原生机制时跳过。
+    DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS: int = Field(default=300, ge=1, le=900)
+    # POSIX 子进程内存上限（RLIMIT_AS）。**Windows 无原生等价机制**：
+    # 该值在 Windows 上被忽略，只能依赖父进程超时 terminate/kill 兜底，
+    # 进程内峰值内存不受此上限约束（部署文档需按此评估并发）。
     DOCUMENT_PDF_SUBPROCESS_MEMORY_MB: int = Field(default=512, ge=64, le=4_096)
     # CCITT 压缩流默认拒绝：即使限制 Columns/Rows，pdfminer 的位流解析仍可
     # 被极小输入放大成分钟级 CPU（385B → 120s 复现）。仅在明确信任来源时开启。

@@ -1409,6 +1409,7 @@ async def chat_parse_upload(
     from pathlib import Path
 
     from app.services.document_parser import (
+        DocumentParseFailedError,
         DocumentResourceLimitError,
         document_service,
         normalize_parse_profile,
@@ -1523,6 +1524,14 @@ async def chat_parse_upload(
                 "parse_profile_used": result.get("parse_profile_used", effective_parse_profile),
             },
         }
+    except DocumentParseFailedError as exc:
+        # 批次七十五复审：PDF 子进程崩溃/OOM/异常退出是执行面失败，但对上传
+        # 端点仍是可判别的 413（DOCUMENT_PARSE_FAILED），不得落成 500。
+        raise PayloadTooLargeError(
+            str(exc),
+            error_code="DOCUMENT_PARSE_FAILED",
+            detail={"reason": exc.reason},
+        ) from exc
     except DocumentResourceLimitError as exc:
         # H-04：zip bomb / 页数 / 行数 / 字符数超限是客户端可修正的输入问题，
         # 必须以 413 + 可判别的 limit_type 返回，绝不落入 500。

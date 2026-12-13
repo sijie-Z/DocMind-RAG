@@ -532,3 +532,246 @@ def test_actual_decode_total_budget_across_streams(monkeypatch):
         "pdf_decompressed_total_bytes",
         "pdf_decompressed_stream_bytes",
     }
+
+
+# ── 复审 2：摘要用量归因跨 spawn / 子进程失败映射 / 超时对齐 ────────────
+
+
+class _FakeConn:
+    def __init__(self):
+        self.messages: list[tuple] = []
+        self.closed = False
+
+    def send(self, message):
+        self.messages.append(message)
+
+    def close(self):
+        self.closed = True
+
+
+def _summary_response():
+    return SimpleNamespace(
+        usage=SimpleNamespace(prompt_tokens=13, completion_tokens=5),
+        choices=[SimpleNamespace(message=SimpleNamespace(content="摘要"))],
+    )
+
+
+def test_subprocess_entry_collects_summary_usage_with_passed_attribution(monkeypatch):
+    """子进程入口必须显式重建归因：摘要用量随结果返回父进程。"""
+    from dataclasses import asdict
+
+    from app.core.llm_usage import LLMUsageAttribution
+
+    async def fake_parse(self, _path, _profile):
+        await document_parser.record_response_usage(
+            _summary_response(), model="summary-model", source="document_summary"
+        )
+        return {"content": "ok", "metadata": {}, "chunks": []}
+
+    monkeypatch.setattr(DocumentParser, "_parse_pdf", fake_parse)
+    attribution = LLMUsageAttribution(
+        organization_id=31,
+        user_id=47,
+        source="document_summary",
+        feature="document_summary",
+        request_id="req-123",
+    )
+    conn = _FakeConn()
+    document_parser._pdf_parse_subprocess_entry("ignored.pdf", "auto", asdict(attribution), conn)
+
+    assert conn.messages and conn.messages[0][0] == "ok"
+    result, usage_records = conn.messages[0][1], conn.messages[0][2]
+    assert result["content"] == "ok"
+    assert usage_records == [
+        {
+            "user_id": 47,
+            "organization_id": 31,
+            "model": "summary-model",
+            "source": "document_summary",
+            "input_tokens": 13,
+            "output_tokens": 5,
+            "task_id": None,
+            "request_id": "req-123",
+            "feature": "document_summary",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_replay_usage_records_writes_to_parent_db(monkeypatch):
+    import app.api.v1.endpoints.token_usage as token_usage_module
+
+    captured: list[dict] = []
+
+    async def _record(**kwargs):
+        captured.append(kwargs)
+
+    monkeypatch.setattr(token_usage_module, "record_token_usage", _record)
+    from app.core.llm_usage import replay_usage_records
+
+    await replay_usage_records(
+        [
+            {
+                "user_id": 47,
+                "organization_id": 31,
+                "model": "summary-model",
+                "source": "document_summary",
+                "input_tokens": 13,
+                "output_tokens": 5,
+                "task_id": None,
+                "request_id": "req-123",
+                "feature": "document_summary",
+            }
+        ]
+    )
+    assert captured and captured[0]["user_id"] == 47
+    assert captured[0]["request_id"] == "req-123"
+    assert captured[0]["input_tokens"] == 13
+
+
+@pytest.mark.asyncio
+async def test_parse_local_file_passes_org_user_request_attribution(monkeypatch, tmp_path):
+    from app.core.request_id import request_id_var
+
+    captured: dict = {}
+
+    async def _fake_isolated(file_path, profile="auto", *, attribution=None, **_kwargs):
+        captured["attribution"] = attribution
+        return {"content": "ok", "metadata": {}, "chunks": []}
+
+    monkeypatch.setattr(document_parser, "parse_pdf_isolated", _fake_isolated)
+    monkeypatch.setattr(settings, "DOCUMENT_PDF_ISOLATION_ENABLED", True)
+    path = tmp_path / "attributed.pdf"
+    path.write_bytes(b"%PDF-1.4 stub")
+
+    token = request_id_var.set("req-from-http")
+    try:
+        await DocumentParser().parse_local_file(str(path), "31", user_id=47)
+    finally:
+        request_id_var.reset(token)
+
+    attribution = captured["attribution"]
+    assert attribution.organization_id == 31
+    assert attribution.user_id == 47
+    assert attribution.request_id == "req-from-http"
+    assert attribution.source == "document_summary"
+
+
+def _crash_entry(_file_path, _profile, _attribution_data, _conn):
+    import os
+
+    os._exit(7)
+
+
+@pytest.mark.asyncio
+async def test_child_crash_maps_to_document_parse_failed():
+    """子进程崩溃/异常退出映射 DocumentParseFailedError（端点 413，不是 500）。"""
+    with pytest.raises(document_parser.DocumentParseFailedError) as exc:
+        await document_parser.parse_pdf_isolated(
+            "ignored.pdf", "auto", timeout_seconds=60, entry=_crash_entry
+        )
+    assert exc.value.reason == "subprocess_exit"
+
+
+@pytest.mark.asyncio
+async def test_child_error_maps_to_document_parse_failed(tmp_path):
+    with pytest.raises(document_parser.DocumentParseFailedError) as exc:
+        await document_parser.parse_pdf_isolated(
+            str(tmp_path / "missing.pdf"), "auto", timeout_seconds=60
+        )
+    assert exc.value.reason and exc.value.reason.startswith("subprocess_")
+
+
+@pytest.mark.asyncio
+async def test_parse_upload_maps_child_failure_to_413(monkeypatch):
+    import io
+
+    import app.api.v1.endpoints.chat as chat_api
+
+    async def _failing_parse(_self, _path, *_args, **_kwargs):
+        raise document_parser.DocumentParseFailedError(
+            "PDF 解析子进程异常退出", reason="subprocess_exit"
+        )
+
+    monkeypatch.setattr(DocumentParser, "parse_local_file", _failing_parse)
+    monkeypatch.setattr(settings, "DOCUMENT_PDF_ISOLATION_ENABLED", False)
+
+    async def _org(_user, _db):
+        return 1
+
+    async def _quota(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chat_api, "require_organization", _org)
+    monkeypatch.setattr(chat_api.organization_settings_service, "ensure_monthly_quota", _quota)
+
+    content = b"%PDF-1.4 stub"
+    upload = SimpleNamespace(
+        filename="crash.pdf",
+        file=io.BytesIO(content),
+        read=AsyncMock(return_value=content),
+        seek=AsyncMock(),
+    )
+    user = SimpleNamespace(id=7, organization_id=1, is_superuser=False)
+    with pytest.raises(PayloadTooLargeError) as exc:
+        await chat_api.chat_parse_upload(file=upload, current_user=user, db=SimpleNamespace())
+    assert exc.value.status_code == 413
+    assert exc.value.error_code == "DOCUMENT_PARSE_FAILED"
+
+
+@pytest.mark.asyncio
+async def test_document_summary_usage_record_exists_through_sink_replay(monkeypatch):
+    """子进程收集 + 父进程回放后，document_summary 用量记录真实存在。"""
+    import app.api.v1.endpoints.token_usage as token_usage_module
+    import app.services.rag_service as rag_service_module
+    from app.core.llm_usage import (
+        LLMUsageAttribution,
+        collect_usage_records,
+        llm_usage_attribution,
+        replay_usage_records,
+    )
+
+    fake_pipeline = SimpleNamespace(openai_client=_summary_response_client())
+    monkeypatch.setattr(rag_service_module, "get_rag_pipeline", lambda: fake_pipeline)
+    captured: list[dict] = []
+
+    async def _record(**kwargs):
+        captured.append(kwargs)
+
+    monkeypatch.setattr(token_usage_module, "record_token_usage", _record)
+
+    attribution = LLMUsageAttribution(
+        organization_id=31,
+        user_id=47,
+        source="document_summary",
+        feature="document_summary",
+        request_id="req-summary",
+    )
+    with llm_usage_attribution(attribution), collect_usage_records() as records:
+        summary = await DocumentParser()._generate_summary("A" * 1500)
+    assert summary == "摘要"
+    await replay_usage_records(records)
+
+    assert len(captured) == 1
+    record = captured[0]
+    assert record["source"] == "document_summary"
+    assert record["feature"] == "document_summary"
+    assert record["organization_id"] == 31
+    assert record["user_id"] == 47
+    assert record["request_id"] == "req-summary"
+    assert (record["input_tokens"], record["output_tokens"]) == (13, 5)
+
+
+def _summary_response_client():
+    class _Completions:
+        async def create(self, **_kwargs):
+            return _summary_response()
+
+    client = SimpleNamespace()
+    client.chat = SimpleNamespace(completions=_Completions())
+    return client
+
+
+def test_pdf_isolation_timeout_aligned_with_endpoint():
+    """隔离超时不得短于 /chat/parse-upload 的 300s 端点上限。"""
+    assert settings.DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS >= 300

@@ -27,7 +27,13 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.core.llm_usage import LLMUsageAttribution, llm_usage_attribution, record_response_usage
+from app.core.llm_usage import (
+    LLMUsageAttribution,
+    collect_usage_records,
+    llm_usage_attribution,
+    record_response_usage,
+    replay_usage_records,
+)
 from app.core.time_utils import utcnow
 from app.models.document import Document, DocumentChunk, DocumentStatus
 from app.rag.citation_integrity import (
@@ -569,6 +575,20 @@ class DocumentResourceLimitError(ValueError):
         self.limit = limit
 
 
+class DocumentParseFailedError(ValueError):
+    """PDF 子进程崩溃/OOM/异常退出（批次七十五复审）。
+
+    与「文件资源超限」区分：这是解析执行面失败，但对上传端点同样是可判别的
+    4xx（413 ``DOCUMENT_PARSE_FAILED``），不得落成 500。
+    """
+
+    error_code = "DOCUMENT_PARSE_FAILED"
+
+    def __init__(self, message: str, *, reason: str | None = None):
+        super().__init__(message)
+        self.reason = reason
+
+
 def _limit_error(
     message: str, *, limit_type: str, limit: int | float
 ) -> DocumentResourceLimitError:
@@ -905,19 +925,37 @@ def _pdf_unwrap_resource_limit(exc: BaseException) -> DocumentResourceLimitError
     return None
 
 
-def _pdf_parse_subprocess_entry(file_path: str, profile: str, conn) -> None:
-    """子进程入口：在独立进程中执行 PDF 解析（含 pypdfium2 渲染/OCR）。"""
+def _pdf_parse_subprocess_entry(
+    file_path: str,
+    profile: str,
+    attribution_data: dict[str, Any] | None,
+    conn,
+) -> None:
+    """子进程入口：独立进程执行 PDF 解析（含 pypdfium2 渲染/OCR）。
+
+    spawn 子进程不继承 contextvars：归因必须由父进程显式传入，并在子进程
+    重新建立 context，摘要 LLM 用量才会被收集（collect_usage_records）并随
+    结果返回父进程回放入库。
+    """
     try:
         try:
             import resource
 
             memory_mb = max(64, int(getattr(settings, "DOCUMENT_PDF_SUBPROCESS_MEMORY_MB", 512)))
             limit_bytes = memory_mb * 1024 * 1024
+            # POSIX only: Windows 无 RLIMIT_AS 等价物，依赖父进程超时 terminate/kill。
             resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
         except Exception:  # noqa: BLE001 — Windows/无 resource 模块时跳过
             pass
-        result = asyncio.run(DocumentParser()._parse_pdf(file_path, profile))
-        conn.send(("ok", result))
+        attribution = LLMUsageAttribution(**attribution_data) if attribution_data else None
+        attribution_ctx = (
+            llm_usage_attribution(attribution)
+            if attribution is not None
+            else contextlib.nullcontext()
+        )
+        with attribution_ctx, collect_usage_records() as usage_records:
+            result = asyncio.run(DocumentParser()._parse_pdf(file_path, profile))
+        conn.send(("ok", result, usage_records))
     except DocumentResourceLimitError as exc:
         try:
             conn.send(("limit", str(exc), exc.limit_type, exc.limit))
@@ -940,27 +978,32 @@ async def parse_pdf_isolated(
     profile: str = "auto",
     *,
     timeout_seconds: float | None = None,
+    attribution: LLMUsageAttribution | None = None,
+    entry=None,
 ) -> dict[str, Any]:
     """在 spawn 子进程中解析 PDF，硬超时后 terminate/kill。
 
     ``asyncio.wait_for(to_thread(...))`` 只能取消等待，工作线程仍会继续跑；
     这里用独立进程，超时后 terminate→join→kill，确保没有孤儿 CPU 占用，
-    调用方的信号量也随协程退出正常释放。
+    调用方的信号量也随协程退出正常释放。子进程崩溃/OOM/通信失败统一抛
+    ``DocumentParseFailedError``（端点映射 413 DOCUMENT_PARSE_FAILED）。
     """
     import multiprocessing
+    from dataclasses import asdict
 
     normalized_profile = normalize_parse_profile(profile)
     timeout = float(
         timeout_seconds
         if timeout_seconds is not None
-        else getattr(settings, "DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS", 60)
+        else getattr(settings, "DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS", 300)
     )
     timeout = max(0.05, timeout)
+    attribution_data = asdict(attribution) if attribution is not None else None
     ctx = multiprocessing.get_context("spawn")
     parent_conn, child_conn = ctx.Pipe(duplex=False)
     process = ctx.Process(
-        target=_pdf_parse_subprocess_entry,
-        args=(file_path, normalized_profile, child_conn),
+        target=entry or _pdf_parse_subprocess_entry,
+        args=(file_path, normalized_profile, attribution_data, child_conn),
         daemon=True,
     )
     process.start()
@@ -969,22 +1012,35 @@ async def parse_pdf_isolated(
     deadline = loop.time() + timeout
     try:
         while True:
-            if parent_conn.poll():
+            try:
+                has_data = parent_conn.poll()
+            except (OSError, EOFError):
+                raise DocumentParseFailedError(
+                    "PDF 解析子进程异常退出", reason="subprocess_exit"
+                ) from None
+            if has_data:
                 try:
                     # 结果可能较大；recv 放线程避免阻塞事件循环。
                     message = await asyncio.wait_for(asyncio.to_thread(parent_conn.recv), timeout=5)
                 except (TimeoutError, EOFError, OSError):
-                    raise RuntimeError("PDF 解析子进程通信失败") from None
+                    raise DocumentParseFailedError(
+                        "PDF 解析子进程通信失败", reason="subprocess_communication"
+                    ) from None
                 kind = message[0]
                 if kind == "ok":
-                    return message[1]
+                    _, result, usage_records = message
+                    await replay_usage_records(usage_records)
+                    return result
                 if kind == "limit":
                     _, text, limit_type, limit = message
                     raise DocumentResourceLimitError(text, limit_type=limit_type, limit=limit)
                 _, error_type, error_text = message
-                raise RuntimeError(f"PDF 解析失败（{error_type}）: {error_text}")
+                raise DocumentParseFailedError(
+                    f"PDF 解析失败（{error_type}）: {error_text}",
+                    reason=f"subprocess_{error_type}",
+                )
             if not process.is_alive():
-                raise RuntimeError("PDF 解析子进程异常退出")
+                raise DocumentParseFailedError("PDF 解析子进程异常退出", reason="subprocess_exit")
             if loop.time() >= deadline:
                 raise TimeoutError(f"PDF 解析超过 {timeout:.1f}s 上限，子进程已终止")
             await asyncio.sleep(0.02)
@@ -1297,7 +1353,11 @@ class DocumentParser:
             with self._parse_usage_context(organization_id, user_id):
                 if extension == ".pdf":
                     if _pdf_isolation_enabled():
-                        result = await parse_pdf_isolated(current_file_path, profile)
+                        result = await parse_pdf_isolated(
+                            current_file_path,
+                            profile,
+                            attribution=self._parse_attribution(organization_id, user_id),
+                        )
                     elif profile != "auto":
                         result = await self._parse_pdf(current_file_path, profile)
                     else:
@@ -1325,27 +1385,41 @@ class DocumentParser:
                     os.remove(temp_file_path)
 
     @staticmethod
-    def _parse_usage_context(organization_id: Any, user_id: int | None):
-        """解析期 LLM（文档背景摘要）用量归因上下文。
+    def _parse_attribution(organization_id: Any, user_id: int | None) -> LLMUsageAttribution | None:
+        """构造解析期 LLM（文档背景摘要）归因；无真实用户时返回 None。
 
-        无真实用户（内部脚本/单测直调 parser）时不设置归因、不写账——绝不把
-        成本记到 0 号用户或伪造上传者。
+        显式对象除了给进程内上下文使用，还要序列化传入 PDF 隔离子进程：
+        spawn 子进程不继承 contextvars，只在父进程设置归因会让摘要用量丢失。
         """
         if user_id is None:
-            return contextlib.nullcontext()
+            return None
         try:
             org_id = int(organization_id)
             uid = int(user_id)
         except (TypeError, ValueError):
-            return contextlib.nullcontext()
-        return llm_usage_attribution(
-            LLMUsageAttribution(
-                organization_id=org_id,
-                user_id=uid,
-                source="document_summary",
-                feature="document_summary",
-            )
+            return None
+        request_id = None
+        try:
+            from app.core.request_id import get_request_id
+
+            request_id = get_request_id()
+        except Exception:  # noqa: BLE001 — 无请求上下文
+            request_id = None
+        return LLMUsageAttribution(
+            organization_id=org_id,
+            user_id=uid,
+            source="document_summary",
+            feature="document_summary",
+            request_id=request_id,
         )
+
+    @staticmethod
+    def _parse_usage_context(organization_id: Any, user_id: int | None):
+        """解析期 LLM 用量归因上下文（进程内路径；无语义时为空上下文）。"""
+        attribution = DocumentParser._parse_attribution(organization_id, user_id)
+        if attribution is None:
+            return contextlib.nullcontext()
+        return llm_usage_attribution(attribution)
 
     @staticmethod
     def _stamp_parse_profile(result: dict[str, Any], profile: ParseProfile) -> None:
@@ -1403,7 +1477,11 @@ class DocumentParser:
         with self._parse_usage_context(org_id, user_id):
             if extension == ".pdf":
                 if _pdf_isolation_enabled():
-                    result = await parse_pdf_isolated(str(path), profile)
+                    result = await parse_pdf_isolated(
+                        str(path),
+                        profile,
+                        attribution=self._parse_attribution(org_id, user_id),
+                    )
                 elif profile != "auto":
                     result = await self._parse_pdf(str(path), profile)
                 else:

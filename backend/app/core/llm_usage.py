@@ -41,6 +41,37 @@ _attribution: ContextVar[LLMUsageAttribution | None] = ContextVar(
     "llm_usage_attribution", default=None
 )
 
+# 子进程/隔离执行用的用量收集器：命中时只追加记录、不直接写库，由父进程
+# 统一回放入库（批次七十五复审：spawn 子进程不继承 contextvars）。
+_usage_sink: ContextVar[list[dict[str, Any]] | None] = ContextVar("llm_usage_sink", default=None)
+
+
+@contextmanager
+def collect_usage_records() -> Iterator[list[dict[str, Any]]]:
+    """在代码块内收集 LLM 用量记录（不写库）；退出后返回收集列表。"""
+    records: list[dict[str, Any]] = []
+    token = _usage_sink.set(records)
+    try:
+        yield records
+    finally:
+        _usage_sink.reset(token)
+
+
+async def replay_usage_records(records: list[dict[str, Any]] | None) -> None:
+    """把子进程收集的用量记录回放到父进程 DB（旁路失败不抛）。"""
+    if not records:
+        return
+    try:
+        from app.api.v1.endpoints.token_usage import record_token_usage
+    except Exception:  # noqa: BLE001 — 记账旁路
+        logger.warning("LLM 用量回放不可用（不影响解析结果）")
+        return
+    for record in records:
+        try:
+            await record_token_usage(db=None, **record)  # type: ignore[arg-type]
+        except Exception:  # noqa: BLE001
+            logger.warning("LLM 用量回放失败（不影响解析结果）")
+
 
 def current_llm_usage_attribution() -> LLMUsageAttribution | None:
     return _attribution.get()
@@ -93,6 +124,23 @@ async def _write_usage(
     input_tokens, output_tokens = _usage_tokens(response)
     if input_tokens <= 0 and output_tokens <= 0:
         return
+    effective_request_id = request_id or _current_request_id()
+    sink = _usage_sink.get()
+    if sink is not None:
+        sink.append(
+            {
+                "user_id": user_id,
+                "organization_id": organization_id,
+                "model": model or "unknown",
+                "source": source,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "task_id": task_id,
+                "request_id": effective_request_id,
+                "feature": feature or source,
+            }
+        )
+        return
     try:
         from app.api.v1.endpoints.token_usage import record_token_usage
 
@@ -105,7 +153,7 @@ async def _write_usage(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             task_id=task_id,
-            request_id=request_id or _current_request_id(),
+            request_id=effective_request_id,
             feature=feature or source,
         )
     except Exception:  # noqa: BLE001 — 记账旁路绝不能反噬主流程
