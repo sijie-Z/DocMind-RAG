@@ -1246,6 +1246,14 @@ class MultiAgentOrchestrator:
                     )
                 )
             ).scalar_one_or_none()
+            if row is not None and row.lease_owner not in (None, self.owner_id):
+                # 租约围栏：另一个执行者持有该行时，本执行者不得改写终态。
+                logger.info(
+                    "子任务 %s 租约已转移（owner=%s），放弃终态写入",
+                    node.id,
+                    row.lease_owner,
+                )
+                return
             if row is None:
                 row = AgentSubagentRun(
                     organization_id=self.organization_id,
@@ -1315,7 +1323,8 @@ class MultiAgentOrchestrator:
                     (
                         await db.execute(
                             select(AgentSubagentRun).where(
-                                AgentSubagentRun.id.in_(list(self._running_children))
+                                AgentSubagentRun.id.in_(list(self._running_children)),
+                                AgentSubagentRun.lease_owner == self.owner_id,
                             )
                         )
                     )
