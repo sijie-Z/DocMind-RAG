@@ -8,14 +8,18 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timedelta
+
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 import app.agent.core_tools  # noqa: F401
 import app.agent.tools  # noqa: F401
 from app.agent.multi_agent import (
     ChildExecutionResult,
     MultiAgentBudgetExceededError,
+    MultiAgentCancelledError,
     MultiAgentOrchestrator,
     SubagentRole,
     SubagentTaskNode,
@@ -163,7 +167,7 @@ async def test_child_cost_and_tokens_aggregate_to_parent_run(tmp_path):
             }
         )
         nodes = [SubagentTaskNode(id="a", task="A"), SubagentTaskNode(id="b", task="B")]
-        result = await _orch(factory, runner, user_id=1).run(
+        result = await _orch(factory, runner, user_id=1, audit_enabled=False).run(
             build_plan(nodes), [SubagentRole(name="default")]
         )
         by_id = as_dicts(result)
@@ -203,7 +207,7 @@ async def test_failure_usage_is_still_reported(tmp_path):
                 )
             }
         )
-        result = await _orch(factory, runner, user_id=1).run(
+        result = await _orch(factory, runner, user_id=1, audit_enabled=False).run(
             build_plan([SubagentTaskNode(id="a", task="A")]),
             [SubagentRole(name="default")],
         )
@@ -229,5 +233,154 @@ async def test_duplicate_completed_rows_are_not_reinserted(tmp_path):
         await _orch(factory, runner).run(plan, roles)
         rows = await _rows(factory)
         assert len(rows) == 1, "(parent_run_id, child_task_id) 必须唯一"
+    finally:
+        await engine.dispose()
+
+
+async def test_usage_recorded_when_runner_raises(tmp_path):
+    """评审 F3：runner 抛异常前已发生的用量必须落 FAILED 行与用量记录。"""
+    engine, factory = await make_factory(tmp_path / "usage_exc.db")
+    await create_org(engine)
+    try:
+
+        async def runner(spec):
+            spec.usage_sink["usage_by_model"] = {"m-exc": (7, 3)}
+            raise RuntimeError("boom after usage")
+
+        result = await _orch(factory, runner, user_id=1, audit_enabled=False).run(
+            build_plan([SubagentTaskNode(id="a", task="A")]),
+            [SubagentRole(name="default")],
+        )
+        by_id = as_dicts(result)
+        assert by_id["a"]["status"] == "failed"
+        assert by_id["a"]["tokens_in"] == 7
+        assert by_id["a"]["tokens_out"] == 3
+        assert by_id["a"]["model"] == "m-exc"
+        row = (await _rows(factory))[0]
+        assert row.tokens_in == 7 and row.tokens_out == 3
+        assert float(row.cost_usd or 0) > 0
+        async with factory() as db:
+            usages = list((await db.execute(select(TokenUsageRecord))).scalars().all())
+        assert len(usages) == 1
+        assert usages[0].task_id == "p-1"
+        assert usages[0].input_tokens == 7 and usages[0].output_tokens == 3
+    finally:
+        await engine.dispose()
+
+
+async def test_usage_recorded_when_child_cancelled(tmp_path):
+    """评审 F3：取消前已发生的子任务用量同样落 CANCELLED 行与用量记录。"""
+    engine, factory = await make_factory(tmp_path / "usage_cancel.db")
+    await create_org(engine)
+    try:
+        checks = {"n": 0}
+        started: list[str] = []
+
+        async def cancel_check() -> bool:
+            checks["n"] += 1
+            # 前两次（层级开始 + 首个 0.25s 轮询）不取消，确保 runner 已开始
+            # 并写入用量槽；第三次轮询再取消。
+            return checks["n"] >= 3
+
+        async def runner(spec):
+            started.append(spec.child_task_id)
+            spec.usage_sink["usage_by_model"] = {"m-cancel": (5, 2)}
+            await asyncio.sleep(3.0)
+            return ChildExecutionResult(summary="late")
+
+        with pytest.raises(MultiAgentCancelledError):
+            await _orch(
+                factory, runner, user_id=1, cancel_check=cancel_check, audit_enabled=False
+            ).run(
+                build_plan([SubagentTaskNode(id="a", task="A")]),
+                [SubagentRole(name="default")],
+            )
+        assert started == ["a"], "runner 必须在取消前已开始"
+        row = (await _rows(factory))[0]
+        assert row.status == "cancelled"
+        assert row.tokens_in == 5 and row.tokens_out == 2
+        assert row.lease_owner is None and row.lease_expires_at is None
+        async with factory() as db:
+            usages = list((await db.execute(select(TokenUsageRecord))).scalars().all())
+        assert len(usages) == 1
+        assert usages[0].task_id == "p-1"
+    finally:
+        await engine.dispose()
+
+
+async def test_recover_skips_active_lease_and_reclaims_stale(tmp_path):
+    """评审 F4：恢复只领取租约为空/已过期的行；活跃租约不得重复执行。"""
+    engine, factory = await make_factory(tmp_path / "lease.db")
+    await create_org(engine)
+    try:
+        now = datetime.utcnow()
+        async with factory() as db:
+            db.add(
+                AgentSubagentRun(
+                    organization_id=ORG,
+                    parent_run_id="p-1",
+                    child_task_id="a",
+                    child_run_id="child-a",
+                    role="default",
+                    role_json={"name": "default"},
+                    task="A",
+                    status="running",
+                    context_mode="isolated",
+                    depth=1,
+                    lease_owner="other-worker",
+                    lease_expires_at=now + timedelta(seconds=60),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await db.commit()
+        rows = await _rows(factory)
+        nodes, roles = build_plan_from_rows(rows)
+        first_runner = FakeRunner()
+        first = await _orch(factory, first_runner).recover(nodes, roles)
+        assert first_runner.started == [], "活跃租约不得被恢复执行"
+        assert first.outcome == "partial"
+        row = (await _rows(factory))[0]
+        assert row.status == "running" and row.lease_owner == "other-worker"
+
+        async with factory() as db:
+            await db.execute(
+                update(AgentSubagentRun)
+                .where(AgentSubagentRun.child_task_id == "a")
+                .values(lease_expires_at=datetime.utcnow() - timedelta(seconds=1))
+            )
+            await db.commit()
+        rows = await _rows(factory)
+        nodes, roles = build_plan_from_rows(rows)
+        second_runner = FakeRunner()
+        second = await _orch(factory, second_runner).recover(nodes, roles)
+        assert second_runner.started == ["a"], "过期租约恢复必须重跑"
+        assert as_dicts(second)["a"]["status"] == "completed"
+        row = (await _rows(factory))[0]
+        assert row.lease_owner is None and row.lease_expires_at is None
+    finally:
+        await engine.dispose()
+
+
+async def test_concurrent_orchestrators_do_not_duplicate_child_execution(tmp_path):
+    """评审 F4：两个执行者并发跑同一父 run，每个子任务只执行一次。"""
+    engine, factory = await make_factory(tmp_path / "concurrent.db")
+    await create_org(engine)
+    try:
+        runner = FakeRunner(delay=0.15)
+        nodes = [SubagentTaskNode(id="a", task="A"), SubagentTaskNode(id="b", task="B")]
+        plan = build_plan(nodes)
+        roles = [SubagentRole(name="default")]
+        first, second = await asyncio.gather(
+            _orch(factory, runner).run(plan, roles),
+            _orch(factory, runner).run(plan, roles),
+            return_exceptions=True,
+        )
+        assert not isinstance(first, Exception), first
+        assert not isinstance(second, Exception), second
+        assert sorted(runner.started) == ["a", "b"], "并发恢复不得重复执行子任务"
+        rows = await _rows(factory)
+        assert {row.child_task_id for row in rows} == {"a", "b"}
+        assert {row.status for row in rows} == {"completed"}
     finally:
         await engine.dispose()

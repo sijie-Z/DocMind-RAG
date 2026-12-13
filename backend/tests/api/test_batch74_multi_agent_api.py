@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from types import SimpleNamespace
 
 import httpx
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.models  # noqa: F401
@@ -21,6 +23,7 @@ from app.core.security import get_current_user
 from app.models.agent_task import AgentTask, TaskStatus
 from app.models.multi_agent import AgentSubagentRun
 from app.models.organization import Organization, user_organization
+from app.models.organization_settings import OrganizationSettings
 from app.models.rbac import (
     ORG_ADMIN_ROLE_NAME,
     PermissionType,
@@ -115,7 +118,10 @@ async def api(tmp_path, monkeypatch):
 
     monkeypatch.setattr(permission_service, "get_user_permissions", _permissions, raising=True)
 
+    runner_specs: list = []
+
     async def _fake_runner(self, spec):
+        runner_specs.append(spec)
         if spec.child_task_id == "a":
             return ChildExecutionResult(
                 summary="result-a",
@@ -158,6 +164,8 @@ async def api(tmp_path, monkeypatch):
             state=state,
             audit=audit_calls,
             engine=engine,
+            runner_specs=runner_specs,
+            monkeypatch=monkeypatch,
         )
     finally:
         await client.aclose()
@@ -307,6 +315,95 @@ async def test_start_subagents_executes_dag_and_trace_has_tree(api):
         assert "summary" not in item and "task" not in item
         for child in item.get("children", []):
             assert "summary" not in child and "task" not in child
+
+
+async def test_start_subagents_inherits_org_tool_whitelist(api):
+    """评审 F1：API 子任务必须继承组织 tool_whitelist，角色不能绕过组织策略。"""
+    async with api.factory() as db:
+        db.add(
+            OrganizationSettings(
+                organization_id=1,
+                tool_whitelist='["search_knowledge_base"]',
+            )
+        )
+        await db.commit()
+    api.runner_specs.clear()
+    payload = {
+        "roles": [
+            {
+                "name": "r1",
+                "allowed_tools": ["search_knowledge_base", "web_search"],
+            }
+        ],
+        "tasks": [{"id": "a", "task": "A", "role": "r1"}],
+    }
+    started = await api.client.post(f"{BASE}/1/agent-runs/run-2/subagents", json=payload)
+    assert started.status_code == 200, started.text
+    assert api.runner_specs, "子任务必须真实执行"
+    assert api.runner_specs[0].allowed_tools == ("search_knowledge_base",)
+    assert "web_search" not in api.runner_specs[0].allowed_tools
+
+
+class _FakeRedis:
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+
+    async def setex(self, key: str, _ttl: int, value: str) -> None:
+        self.values[key] = value
+
+    async def get(self, key: str) -> str | None:
+        return self.values.get(key)
+
+    async def delete(self, key: str) -> None:
+        self.values.pop(key, None)
+
+
+async def test_live_cancel_flag_propagates_to_children(api):
+    """评审 F2：live cancel 只写 Redis 旗；子任务执行必须观察并取消。"""
+    from app.agent import checkpoint
+
+    fake_redis = _FakeRedis()
+    api.monkeypatch.setattr(checkpoint, "redis_client", fake_redis, raising=True)
+    started_nodes: list[str] = []
+
+    async def _slow_runner(self, spec):
+        started_nodes.append(spec.child_task_id)
+        await asyncio.sleep(0.8)
+        return ChildExecutionResult(summary="late", tokens_in=1, tokens_out=1)
+
+    from app.agent.multi_agent import MultiAgentOrchestrator as Orch
+
+    api.monkeypatch.setattr(Orch, "_default_runner", _slow_runner, raising=True)
+    try:
+        payload = {
+            "roles": [{"name": "r1"}],
+            "tasks": [{"id": "a", "task": "A", "role": "r1"}],
+        }
+        request_task = asyncio.create_task(
+            api.client.post(f"{BASE}/1/agent-runs/run-2/subagents", json=payload)
+        )
+        for _ in range(50):
+            if started_nodes:
+                break
+            await asyncio.sleep(0.02)
+        assert started_nodes == ["a"], "子任务必须已开始执行"
+        assert await checkpoint.request_cancel("run-2")
+        response = await asyncio.wait_for(request_task, timeout=10)
+        assert response.status_code == 409, response.text
+        assert response.json()["error_code"] == "SUBAGENT_CANCELLED"
+        async with api.factory() as db:
+            row = (
+                await db.execute(
+                    select(AgentSubagentRun).where(
+                        AgentSubagentRun.parent_run_id == "run-2",
+                        AgentSubagentRun.child_task_id == "a",
+                    )
+                )
+            ).scalar_one()
+            assert row.status == "cancelled"
+            assert row.lease_owner is None
+    finally:
+        await checkpoint.clear_cancel_flag("run-2")
 
 
 async def test_budget_429_and_failure_policy_409(api):

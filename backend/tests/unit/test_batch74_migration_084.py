@@ -45,6 +45,8 @@ SUBAGENT_COLUMNS: dict[str, tuple[str, int]] = {
     "result_summary": ("TEXT", 0),
     "error_type": ("VARCHAR(50)", 0),
     "error_message": ("TEXT", 0),
+    "lease_owner": ("VARCHAR(64)", 0),
+    "lease_expires_at": ("DATETIME", 0),
     "started_at": ("DATETIME", 0),
     "finished_at": ("DATETIME", 0),
     "created_at": ("DATETIME", 1),

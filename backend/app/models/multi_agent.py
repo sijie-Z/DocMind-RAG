@@ -117,6 +117,14 @@ class AgentSubagentRun(Base):
         String(50), nullable=True, comment="失败/跳过类别"
     )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True, comment="脱敏错误信息")
+    # 批次七十四评审 F4：子任务领取租约（CAS 防重复执行）。lease_expires_at
+    # 为空/已过期 = 可被恢复领取；活跃租约 = 其他执行者拥有，恢复必须跳过。
+    lease_owner: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, comment="执行者标识（CAS 租约）"
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="租约到期时间（naive UTC）"
+    )
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)

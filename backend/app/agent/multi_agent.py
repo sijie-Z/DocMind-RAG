@@ -37,10 +37,11 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.agent.observability_masking import mask_report_field
 
@@ -55,6 +56,9 @@ MAX_SUBAGENT_DEPTH = 4
 MAX_SUBAGENT_FANOUT = 8
 MAX_PLAN_NODES = 32
 MAX_PARALLEL_CHILDREN = 3
+#: 子任务领取租约（评审 F4）：活跃租约持有者不被并发恢复重复执行。
+SUBAGENT_LEASE_TTL_SECONDS = 60
+SUBAGENT_LEASE_HEARTBEAT_SECONDS = 20
 MAX_ROLES = 16
 MAX_ROLE_INSTRUCTIONS = 8_000
 MAX_TASK_TEXT = 4_000
@@ -196,6 +200,9 @@ class SubagentRunSpec:
     session_id: str | None
     workspace_access: str
     internal_system_task: bool
+    #: 可变用量槽：runner（含默认 runner）在异常/取消前也能把已发生用量留在这里，
+    #: 编排器据此把失败/取消子任务的 tokens/cost 如实落库（评审 F3）。
+    usage_sink: dict[str, Any] = field(default_factory=dict)
 
 
 ChildRunner = Callable[[SubagentRunSpec], Awaitable[ChildExecutionResult]]
@@ -593,6 +600,7 @@ class MultiAgentOrchestrator:
             raise MultiAgentValidationError("budget_tokens 不能为负")
         self.parent_run_id = parent_run_id
         self.organization_id = int(organization_id)
+        self.owner_id = f"subagent:{uuid.uuid4().hex}"
         self.user_id = user_id
         self.client = client
         self._session_factory = session_factory
@@ -773,7 +781,9 @@ class MultiAgentOrchestrator:
 
         rows = await self._load_existing()
         outcome = "completed"
-        if failures or any(str(row.status) in ("failed", "skipped") for row in rows):
+        if failures or any(
+            str(row.status) in ("failed", "skipped", "pending", "running") for row in rows
+        ):
             outcome = "partial"
         await self._audit(
             "agent_subagent_team_completed",
@@ -872,6 +882,11 @@ class MultiAgentOrchestrator:
             return
         role = self._resolve_role(node)
         row = await self._upsert_running(node, role)
+        if row is None:
+            # 另一个执行者持有活跃租约：不重复执行，也不篡改其状态。
+            self._status_by_id[node.id] = "running"
+            logger.info("子任务 %s 由其他执行者持有活跃租约，跳过", node.id)
+            return
         self._running_children.add(int(row.id))
         self._status_by_id[node.id] = "running"
         context_block = build_context_block(self.parent_context, role.context_mode)
@@ -892,31 +907,71 @@ class MultiAgentOrchestrator:
             session_id=self.session_id,
             workspace_access=self.workspace_access,
             internal_system_task=self.internal_system_task,
+            usage_sink={},
         )
         started = time.perf_counter()
+        heartbeat = asyncio.create_task(self._renew_lease(int(row.id)))
         try:
-            result = await self._runner(spec)
-        except asyncio.CancelledError:
-            await self._mark_node_terminal(
-                node,
-                status="cancelled",
-                error_type="cancelled",
-                error_message="子任务被取消",
-            )
-            raise
-        except Exception as exc:  # noqa: BLE001 — 子任务失败按策略处理
-            message = mask_report_field(f"{type(exc).__name__}: {exc}")
-            await self._mark_node_terminal(
-                node,
-                status="failed",
-                error_type="child_error",
-                error_message=message,
-            )
-            self._status_by_id[node.id] = "failed"
-            self._running_children.discard(int(row.id))
-            logger.warning("子任务 %s 失败: %s", node.id, message)
-            raise _ChildNodeFailure(node.id) from exc
+            try:
+                result = await self._runner(spec)
+            except asyncio.CancelledError:
+                tokens_in, tokens_out, cost, model = self._usage_from_sink(
+                    spec.usage_sink, spec.model
+                )
+                cost = await self._record_child_usage(
+                    row,
+                    model=model,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost_usd=cost,
+                )
+                latency_ms = int((time.perf_counter() - started) * 1000)
+                await self._mark_node_terminal(
+                    node,
+                    status="cancelled",
+                    error_type="cancelled",
+                    error_message="子任务被取消",
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost_usd=cost,
+                    latency_ms=latency_ms,
+                    model=model,
+                )
+                self._used_tokens += tokens_in + tokens_out
+                self._status_by_id[node.id] = "cancelled"
+                raise
+            except Exception as exc:  # noqa: BLE001 — 子任务失败按策略处理
+                message = mask_report_field(f"{type(exc).__name__}: {exc}")
+                tokens_in, tokens_out, cost, model = self._usage_from_sink(
+                    spec.usage_sink, spec.model
+                )
+                cost = await self._record_child_usage(
+                    row,
+                    model=model,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost_usd=cost,
+                )
+                latency_ms = int((time.perf_counter() - started) * 1000)
+                await self._mark_node_terminal(
+                    node,
+                    status="failed",
+                    error_type="child_error",
+                    error_message=message,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost_usd=cost,
+                    latency_ms=latency_ms,
+                    model=model,
+                )
+                self._used_tokens += tokens_in + tokens_out
+                self._status_by_id[node.id] = "failed"
+                self._running_children.discard(int(row.id))
+                logger.warning("子任务 %s 失败: %s", node.id, message)
+                raise _ChildNodeFailure(node.id) from exc
         finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
             if node.id in self._status_by_id and self._status_by_id[node.id] == "running":
                 self._running_children.discard(int(row.id))
 
@@ -1011,59 +1066,154 @@ class MultiAgentOrchestrator:
             lines.append(f"### {dep}\n{summary or '（无摘要）'}")
         return "\n".join(lines)
 
-    async def _upsert_running(self, node: SubagentTaskNode, role: SubagentRole) -> Any:
+    async def _upsert_running(self, node: SubagentTaskNode, role: SubagentRole) -> Any | None:
+        """领取子任务行：插入或 CAS 抢占租约。
+
+        返回 None = 另一个执行者持有**活跃**租约（不得重复执行）。租约为空或
+        已过期（崩溃残留/历史行）→ 重新领取；completed 行不会走到这里（复用）。
+        """
         from app.models.multi_agent import AgentSubagentRun
 
         factory = _session_factory(self._session_factory)
-        now = _utcnow()
-        async with factory() as db:
-            row = (
-                await db.execute(
-                    select(AgentSubagentRun).where(
-                        AgentSubagentRun.parent_run_id == self.parent_run_id,
-                        AgentSubagentRun.child_task_id == node.id,
+        for _attempt in range(2):
+            now = _utcnow()
+            expires = now + timedelta(seconds=SUBAGENT_LEASE_TTL_SECONDS)
+            async with factory() as db:
+                row = (
+                    await db.execute(
+                        select(AgentSubagentRun).where(
+                            AgentSubagentRun.parent_run_id == self.parent_run_id,
+                            AgentSubagentRun.child_task_id == node.id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    row = AgentSubagentRun(
+                        organization_id=self.organization_id,
+                        parent_run_id=self.parent_run_id,
+                        child_task_id=node.id,
+                        child_run_id=uuid.uuid4().hex,
+                        role=node.role,
+                        role_json=role.to_dict(),
+                        task=node.task,
+                        status="running",
+                        context_mode=role.context_mode,
+                        depth=self._depth_for(node),
+                        depends_on_json=list(node.depends_on),
+                        model=role.model or self.default_model,
+                        budget_tokens=node.budget_tokens,
+                        lease_owner=self.owner_id,
+                        lease_expires_at=expires,
+                        started_at=now,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    db.add(row)
+                    try:
+                        await db.commit()
+                    except IntegrityError:
+                        # 并发插入了同一 (parent, child)：回滚后下一轮 CAS 抢占。
+                        await db.rollback()
+                        continue
+                    await db.refresh(row)
+                    return row
+                claimed = await db.execute(
+                    update(AgentSubagentRun)
+                    .where(
+                        AgentSubagentRun.id == row.id,
+                        # completed 永不重跑（并发窗口内刚完成的行也要挡住）。
+                        AgentSubagentRun.status != "completed",
+                        or_(
+                            AgentSubagentRun.lease_owner.is_(None),
+                            AgentSubagentRun.lease_expires_at.is_(None),
+                            AgentSubagentRun.lease_expires_at <= now,
+                            AgentSubagentRun.lease_owner == self.owner_id,
+                        ),
+                    )
+                    .values(
+                        organization_id=self.organization_id,
+                        role=node.role,
+                        role_json=role.to_dict(),
+                        task=node.task,
+                        status="running",
+                        context_mode=role.context_mode,
+                        depth=self._depth_for(node),
+                        depends_on_json=list(node.depends_on),
+                        model=role.model or self.default_model,
+                        budget_tokens=node.budget_tokens,
+                        error_type=None,
+                        error_message=None,
+                        started_at=now,
+                        finished_at=None,
+                        lease_owner=self.owner_id,
+                        lease_expires_at=expires,
+                        updated_at=now,
                     )
                 )
-            ).scalar_one_or_none()
-            if row is None:
-                row = AgentSubagentRun(
-                    organization_id=self.organization_id,
-                    parent_run_id=self.parent_run_id,
-                    child_task_id=node.id,
-                    child_run_id=uuid.uuid4().hex,
-                    role=node.role,
-                    role_json=role.to_dict(),
-                    task=node.task,
-                    status="running",
-                    context_mode=role.context_mode,
-                    depth=self._depth_for(node),
-                    depends_on_json=list(node.depends_on),
-                    model=role.model or self.default_model,
-                    budget_tokens=node.budget_tokens,
-                    started_at=now,
-                    created_at=now,
-                    updated_at=now,
-                )
-                db.add(row)
-            else:
-                row.organization_id = self.organization_id
-                row.role = node.role
-                row.role_json = role.to_dict()
-                row.task = node.task
-                row.status = "running"
-                row.context_mode = role.context_mode
-                row.depth = self._depth_for(node)
-                row.depends_on_json = list(node.depends_on)
-                row.model = role.model or self.default_model
-                row.budget_tokens = node.budget_tokens
-                row.error_type = None
-                row.error_message = None
-                row.started_at = now
-                row.finished_at = None
-                row.updated_at = now
-            await db.commit()
-            await db.refresh(row)
-            return row
+                await db.commit()
+                if not claimed.rowcount:
+                    return None
+                await db.refresh(row)
+                return row
+        return None
+
+    async def _renew_lease(self, row_id: int) -> None:
+        """持有期间续期租约；丢失所有权（rowcount=0）即停止续期。"""
+        from app.models.multi_agent import AgentSubagentRun
+
+        factory = _session_factory(self._session_factory)
+        while True:
+            await asyncio.sleep(SUBAGENT_LEASE_HEARTBEAT_SECONDS)
+            now = _utcnow()
+            try:
+                async with factory() as db:
+                    renewed = await db.execute(
+                        update(AgentSubagentRun)
+                        .where(
+                            AgentSubagentRun.id == row_id,
+                            AgentSubagentRun.lease_owner == self.owner_id,
+                        )
+                        .values(
+                            lease_expires_at=now + timedelta(seconds=SUBAGENT_LEASE_TTL_SECONDS),
+                            updated_at=now,
+                        )
+                    )
+                    await db.commit()
+                    if not renewed.rowcount:
+                        return
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — 续期抖动下轮再试
+                logger.warning("子任务租约续期失败（下轮重试）")
+
+    def _usage_from_sink(
+        self, sink: Any, fallback_model: str | None
+    ) -> tuple[int, int, float, str | None]:
+        """从 runner 的用量槽提取已发生 tokens/cost/model（异常/取消路径）。"""
+        usage = sink.get("usage_by_model") if isinstance(sink, dict) else None
+        tokens_in = tokens_out = 0
+        cost = 0.0
+        best = -1
+        model = fallback_model
+        if isinstance(usage, dict):
+            for model_name, counts in usage.items():
+                try:
+                    nin, nout = int(counts[0]), int(counts[1])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                nin, nout = max(0, nin), max(0, nout)
+                tokens_in += nin
+                tokens_out += nout
+                try:
+                    from app.api.v1.endpoints.token_usage import _estimate_cost
+
+                    cost += float(_estimate_cost(str(model_name), nin, nout))
+                except Exception:  # noqa: BLE001 — 成本估算失败不伪造金额
+                    pass
+                if nin + nout > best:
+                    best = nin + nout
+                    model = str(model_name)
+        return tokens_in, tokens_out, round(cost, 6), model
 
     def _depth_for(self, node: SubagentTaskNode) -> int:
         # 层级由 build_plan 的最长依赖链给出（根=1）；plan 已在入口校验过上界。
@@ -1114,6 +1264,9 @@ class MultiAgentOrchestrator:
             row.status = status
             row.updated_at = now
             row.finished_at = now if status in TERMINAL_STATUSES else None
+            # 终态释放租约（completed 复用不重跑；pending/running 可被恢复领取）。
+            row.lease_owner = None
+            row.lease_expires_at = None
             if summary is not None:
                 row.result_summary = summary
             if tokens_in is not None:
@@ -1174,6 +1327,8 @@ class MultiAgentOrchestrator:
                     row.error_type = "cancelled"
                     row.error_message = message[:200]
                     row.finished_at = now
+                    row.lease_owner = None
+                    row.lease_expires_at = None
                     row.updated_at = now
                     self._status_by_id[str(row.child_task_id)] = "cancelled"
                 await db.commit()
@@ -1311,7 +1466,7 @@ class MultiAgentOrchestrator:
             raise MultiAgentValidationError("LLM 客户端未配置，无法执行子代理")
         from app.agent.subagent import delegate_task
 
-        usage_sink: dict[str, Any] = {}
+        usage_sink = spec.usage_sink
         parts: list[str] = []
         errors: list[str] = []
         started = time.perf_counter()
@@ -1341,27 +1496,9 @@ class MultiAgentOrchestrator:
                 errors.append(str(event.content))
                 parts.append(f"[Error: {event.content}]")
         latency_ms = int((time.perf_counter() - started) * 1000)
-        usage = usage_sink.get("usage_by_model") or {}
-        tokens_in = tokens_out = 0
-        cost = 0.0
-        primary_model = spec.model or self.default_model
-        best = -1
-        for model, counts in usage.items():
-            try:
-                nin, nout = int(counts[0]), int(counts[1])
-            except (TypeError, ValueError, IndexError):
-                continue
-            tokens_in += max(0, nin)
-            tokens_out += max(0, nout)
-            try:
-                from app.api.v1.endpoints.token_usage import _estimate_cost
-
-                cost += float(_estimate_cost(str(model), max(0, nin), max(0, nout)))
-            except Exception:  # noqa: BLE001 — 成本估算失败不伪造金额
-                pass
-            if nin + nout > best:
-                best = nin + nout
-                primary_model = str(model)
+        tokens_in, tokens_out, cost, primary_model = self._usage_from_sink(
+            usage_sink, spec.model or self.default_model
+        )
         summary = "".join(parts).strip() or "No result."
         return ChildExecutionResult(
             summary=summary,

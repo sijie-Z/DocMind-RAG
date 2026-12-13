@@ -124,6 +124,18 @@ def _create_subagent_runs_table(tables: set[str]) -> None:
         ),
         sa.Column("error_type", sa.String(50), nullable=True, comment="失败/跳过类别"),
         sa.Column("error_message", sa.Text(), nullable=True, comment="脱敏错误信息"),
+        sa.Column(
+            "lease_owner",
+            sa.String(64),
+            nullable=True,
+            comment="执行者标识（CAS 租约）",
+        ),
+        sa.Column(
+            "lease_expires_at",
+            sa.DateTime(),
+            nullable=True,
+            comment="租约到期时间（naive UTC）",
+        ),
         sa.Column("started_at", sa.DateTime(), nullable=True),
         sa.Column("finished_at", sa.DateTime(), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False),

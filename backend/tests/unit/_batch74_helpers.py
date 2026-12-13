@@ -58,7 +58,10 @@ class FakeRunner:
 
 
 async def make_factory(db_path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_path.as_posix()}",
+        connect_args={"timeout": 30},
+    )
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, expire_on_commit=False)

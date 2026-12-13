@@ -6,6 +6,7 @@ import asyncio
 import csv
 import io
 import json
+import logging
 import re
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -102,6 +103,8 @@ from app.services.public_kb_analytics_service import get_series
 from app.services.public_kb_service import PUBLICATION_INVALID, get_publication
 
 router = APIRouter()
+
+logger = logging.getLogger(__name__)
 
 _replay_engine = ReplayEngine()
 
@@ -1616,8 +1619,24 @@ async def _orchestrator_for_run(
     if client is None:
         raise ServiceUnavailableError("LLM 客户端未配置，无法启动多 Agent 子任务")
     factory = await _session_factory_for(db)
+    # 评审 F1：API 启动/恢复的子任务同样必须继承组织工具白名单；否则角色
+    # 工具集只与子代理 universe 取交集，会绕过组织策略放大权限。
+    try:
+        parent_tool_whitelist = await organization_settings_service.get_tool_whitelist(db, org_id)
+    except Exception:  # noqa: BLE001 — 与 AgentService 同口径：策略读取失败 fail-open
+        logger.warning("组织工具白名单读取失败（子任务按未设置处理）")
+        parent_tool_whitelist = None
 
     async def _cancel_check() -> bool:
+        # 评审 F2：live cancel 只写 Redis 协作取消旗，DB 状态要在 run 收敛后
+        # 才变 CANCELLED；两者必须都查，否则活跃父 run 的取消传不到子任务。
+        try:
+            from app.agent import checkpoint
+
+            if await checkpoint.is_cancel_requested(task_id):
+                return True
+        except Exception:  # noqa: BLE001 — 取消通道抖动按 DB 状态继续判断
+            logger.warning("取消旗读取失败（按 DB 状态继续判断）")
         status = (
             await db.execute(
                 select(AgentTask.status).where(
@@ -1625,6 +1644,8 @@ async def _orchestrator_for_run(
                 )
             )
         ).scalar_one_or_none()
+        # 释放只读事务：SQLite 下长读事务会阻塞编排写连接。
+        await db.rollback()
         return status == TaskStatus.CANCELLED
 
     return MultiAgentOrchestrator(
@@ -1633,6 +1654,7 @@ async def _orchestrator_for_run(
         user_id=None,  # 由端点调用方在 orchestrator 创建后显式设置
         client=client,
         session_factory=factory,
+        parent_tool_whitelist=parent_tool_whitelist,
         budget_tokens=budget_tokens,
         failure_policy=failure_policy,
         cancel_check=_cancel_check,
