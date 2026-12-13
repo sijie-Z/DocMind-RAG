@@ -16,8 +16,10 @@ import pytest
 from app.agent import core_tools
 from app.agent.registry import ToolResult
 from app.agent.service import AgentService
+from app.api.v1.endpoints import knowledge as knowledge_api
 from app.rag.citation_integrity import chunk_text_sha256, document_process_fingerprint
 from app.rag.source_provenance import PARSER_ORIGINAL
+from app.schemas.knowledge import KnowledgeSearchRequest
 from app.services import public_kb_service
 from app.services.chat_service import run_rag_pipeline
 from app.services.knowledge_service import KnowledgeService
@@ -257,3 +259,51 @@ async def test_knowledge_search_wiring_drops_tampered_snapshot(monkeypatch):
         )
 
     assert results == [], "删除 knowledge search 核验接线后篡改快照会进入搜索结果"
+
+
+@pytest.mark.asyncio
+async def test_public_kb_chat_wiring_drops_tampered_snapshot(monkeypatch):
+    """匿名公开聊天（public_chat_context）删除核验调用 → 篡改快照进入引用。"""
+    pipeline = MagicMock()
+    pipeline.search_knowledge_base = AsyncMock(return_value=([_tampered_result()], None))
+    monkeypatch.setattr(public_kb_service, "get_rag_pipeline", lambda: pipeline)
+    monkeypatch.setattr(
+        public_kb_service,
+        "_searchable_whitelist",
+        AsyncMock(return_value={DOC_ID: {"title": "公开标题"}}),
+    )
+
+    context, citations = await public_kb_service.public_chat_context(
+        _VerificationOnlySession(),
+        publication=SimpleNamespace(organization_id=1),
+        query="引用",
+        top_k=5,
+    )
+    assert context == [] and citations == [], (
+        "删除 public_chat_context 核验调用后篡改快照会进入匿名聊天引用"
+    )
+
+
+@pytest.mark.asyncio
+async def test_search_endpoint_passes_db_into_verification(monkeypatch):
+    """/knowledge/search 删除 `db=db` 透传 → 服务层跳过核验，篡改快照进入结果。"""
+    monkeypatch.setattr(
+        knowledge_api.organization_settings_service,
+        "ensure_monthly_quota",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(knowledge_api, "_diagnose_empty_results", AsyncMock(return_value=("ok", 0)))
+    request = KnowledgeSearchRequest(query="引用", organization_id=1, top_k=5)
+    user = SimpleNamespace(id=1, organization_id=1, is_superuser=True)
+
+    with patch(
+        "app.services.rag_service.RagServiceFacade.search_knowledge_base",
+        new=AsyncMock(return_value=([_tampered_result()], None)),
+    ):
+        out = await knowledge_api.search_knowledge(
+            request, current_user=user, db=_VerificationOnlySession()
+        )
+
+    assert out["results"] == [], (
+        "端点漏传 db=db 时服务层无法回读存储原文，篡改快照会被当作 verified 结果返回"
+    )
