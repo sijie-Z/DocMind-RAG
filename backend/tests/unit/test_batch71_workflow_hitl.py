@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 import pytest
 from langchain_core.messages import HumanMessage
 
+from app.core.config import settings
 from app.services.workflow_engine import NodeExecutor, WorkflowCancelledError
 from tests.unit._batch71_helpers import CountingEngine, StubEngine, config, edge, node
 
@@ -36,7 +37,10 @@ def _approval_config():
 
 
 @pytest.mark.asyncio
-async def test_approval_node_pauses_with_checkpoint_and_token():
+async def test_approval_node_pauses_with_checkpoint_and_token(monkeypatch):
+    # 批次七十七：运行中 checkpoint 默认每 N 节点持久化；本用例钉住「完成节点
+    # 后先有一次 running、暂停再有一次 paused」，因此把间隔设为 1。
+    monkeypatch.setattr(settings, "WORKFLOW_CHECKPOINT_INTERVAL_NODES", 1)
     checkpoints: list[dict] = []
 
     async def record(checkpoint):
