@@ -20,6 +20,14 @@
   `/mfa-setup` 强制绑定页。
 - 完成绑定后，限制由请求门禁按 **DB 实时状态**解除（同一受限 token 立即
   可用），无需重新登录；未完成前刷新 token 仍保持受限。
+- **关闭开关同样实时解除**：门禁不只看 token claim，而是重读当前组织策略；
+  关闭 `require_mfa` 后，已签发的受限 token 立即恢复业务访问。
+- **多组织**：判定覆盖主组织 + `user_organization` 成员关系 + 组织角色关联；
+  任一关联组织强制 MFA，即约束该用户（不只 primary org）。
+- **所有认证面同口径**：HTTP 业务 API、WebSocket 握手
+  （`authenticate_ws`，close 4001 + `MFA enrollment required`）与可选鉴权
+  端点（`optional_current_user`，如 `/files` 代理）都会拒绝受限会话；
+  受限用户完成绑定/策略关闭后自动放行。
 - **关闭开关只解除强制，不删除任何用户 MFA**；已启用 MFA 的成员继续走
   TOTP/恢复码 challenge。
 - 全局 `MFA_ENABLED=false` 是平台 kill switch：关闭时组织强制也不生效
@@ -50,6 +58,10 @@
 `POST /api/v1/users/{user_id}/mfa/reset`（JWT 会话；需要
 `credentials:manage` scope）：
 
+- **权限门禁与管理员重置密码同口径**：必须持有
+  `MANAGE_USER_ROLES`（OrgAdmin 默认具备）；同组织普通成员一律 403
+  （`require_scope` 对 JWT 是兼容性 no-op，不能单独作为授权依据）。
+
 - **组织管理员**只能重置本组织成员（主组织 + 可见组织并集都必须落在管理
   组织内）；跨组织/无组织目标 403。
 - **平台超管**目标只能由平台超管重置；组织管理员重置平台超管 403。
@@ -63,12 +75,16 @@
 
 ## 3. 邮件 outbox 自动排空
 
-- lifespan 在 **web/worker** 入口启动后台循环（`EMAIL_OUTBOX_DRAIN_ENABLED`
-  默认 true；`EMAIL_OUTBOX_DRAIN_INTERVAL_SECONDS` 默认 15s）。
+- lifespan 在 **web** 入口启动后台循环；**worker 入口不进入 lifespan**，
+  由 `app/worker/consumer.py` 的 `start_email_outbox_drain()` 在 Kafka
+  消费进程内单独启动同一循环（`EMAIL_OUTBOX_DRAIN_ENABLED` 默认 true；
+  `EMAIL_OUTBOX_DRAIN_INTERVAL_SECONDS` 默认 15s）。
 - 领取：到期 pending 行 `SELECT ... FOR UPDATE SKIP LOCKED`（MySQL）+ 条件
-  UPDATE + `claimed_until` 租约；SQLite 下条件 UPDATE 的 rowcount 同样保证
-  只有一个副本领到同一行。投递失败按 `EMAIL_OUTBOX_RETRY_BASE_SECONDS`
-  指数退避，达到 `EMAIL_OUTBOX_MAX_ATTEMPTS` 后 `failed`。
+  UPDATE + `claimed_until` 租约；**SELECT 与 UPDATE 两侧都校验租约**，
+  SQLite 下条件 UPDATE 的 rowcount 同样保证只有一个副本领到同一行
+  （并发 SELECT 到同一候选时，第二个 UPDATE rowcount=0）。
+  投递失败按 `EMAIL_OUTBOX_RETRY_BASE_SECONDS` 指数退避，达到
+  `EMAIL_OUTBOX_MAX_ATTEMPTS` 后 `failed`。
 - **没有 SMTP 配置时保持 pending**：不累加 `attempts`、不标 failed、不打
   warning；按 `EMAIL_OUTBOX_NO_CONFIG_RETRY_SECONDS`（默认 300s）重查，
   配置补好后自动投递。`email_outbox_no_config_total` 计数用于观测。

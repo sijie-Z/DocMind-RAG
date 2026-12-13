@@ -330,14 +330,16 @@ class AuthService:
         user.token_organization_id = token_org_id
 
         # 批次七十八：组织强制 MFA 的受限会话。token 带 claim 时只放行 MFA
-        # 绑定/登出/读身份端点；若用户已完成绑定（DB 实时状态），限制立即
-        # 解除——不需要用户重新登录。
+        # 绑定/登出/读身份端点；限制按 **DB 实时策略** 重算（F4/F5）：
+        # - 用户完成绑定 → 解除；
+        # - 组织关闭 require_mfa → 解除（即使 token 仍带旧 claim）；
+        # - 多组织用户任一成员组织强制 → 继续限制。
         if bool(payload.get("mfa_enrollment_required")):
             from app.services.mfa_service import mfa_service
 
-            if await mfa_service.get_enabled_row(
-                db, user.id
-            ) is None and not _mfa_enrollment_path_allowed(request):
+            if await mfa_service.is_enrollment_required(
+                db, user
+            ) and not _mfa_enrollment_path_allowed(request):
                 raise MFAEnrollmentRequiredError(
                     detail={
                         "mfa_enrollment_required": True,

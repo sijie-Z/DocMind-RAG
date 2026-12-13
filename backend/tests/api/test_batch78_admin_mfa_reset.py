@@ -25,6 +25,8 @@ from app.models.organization import Organization, user_organization
 from app.models.organization_settings import OrganizationSettings
 from app.models.rbac import (
     ORG_ADMIN_ROLE_NAME,
+    Permission,
+    PermissionType,
     Role,
     user_organization_role_association,
 )
@@ -126,7 +128,17 @@ async def admin_mfa_api(monkeypatch):
                 {"user_id": 98, "organization_id": 2},
             ],
         )
-        admin_role = Role(name=ORG_ADMIN_ROLE_NAME, description="组织管理员", is_system_role=False)
+        admin_role = Role(
+            name=ORG_ADMIN_ROLE_NAME,
+            description="组织管理员",
+            is_system_role=False,
+            permissions=[
+                Permission(
+                    name=PermissionType.MANAGE_USER_ROLES.value,
+                    description="管理员密码/MFA 重置所需权限",
+                )
+            ],
+        )
         session.add(admin_role)
         await session.flush()
         await session.execute(
@@ -247,6 +259,26 @@ async def test_only_superadmin_can_reset_superadmin(admin_mfa_api):
     allowed = await api.client.post(RESET.format(user_id=98), json={})
     assert allowed.status_code == 200, allowed.text
     assert allowed.json()["data"]["had_mfa"] is True
+
+
+async def test_member_without_role_cannot_reset_mfa(admin_mfa_api):
+    """F1：同组织普通成员（无 OrgAdmin/MANAGE_USER_ROLES）不得重置管理员 MFA。"""
+    api = admin_mfa_api
+    async with api.factory() as session:
+        admin_user = await session.get(User, 11)
+        secret, _uri = await mfa_service.enroll(session, admin_user)
+        await mfa_service.activate(session, admin_user, code_at(secret, time.time()))
+        await session.commit()
+
+    api.state.current_user_id = 10  # alice：org1 普通成员，无组织角色
+    denied = await api.client.post(RESET.format(user_id=11), json={})
+    assert denied.status_code == 403, denied.text
+    # 目标管理员 MFA 未被删除（越权请求在依赖层即被拒绝）。
+    assert await _user_mfa(api.factory, 11) is not None
+    # 管理员本人仍可操作（同一端点 200 由其他用例覆盖）。
+    api.state.current_user_id = 11
+    allowed = await api.client.post(RESET.format(user_id=10), json={})
+    assert allowed.status_code == 200, allowed.text
 
 
 async def test_step_up_required_and_wrong_password_rejected(admin_mfa_api, monkeypatch):

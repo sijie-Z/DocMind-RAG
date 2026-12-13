@@ -183,6 +183,64 @@ async def test_no_smtp_config_stays_pending_without_retry_storm(outbox_env, monk
     assert counter.count >= 2
 
 
+async def test_update_lease_condition_rejects_already_claimed_row(outbox_env):
+    """F7：领取 UPDATE 自身必须校验租约（仅 SELECT 过滤不够）。"""
+    db = outbox_env
+    await _configure_smtp(db)
+    row = await _queue(db)
+
+    assert await email_service._claim_outbox_row(db, row.id) is True
+    # 候选 id 已持有有效租约：条件 UPDATE 必须 rowcount=0。
+    claimed = await email_service._claim_outbox_ids(db, [row.id])
+    assert claimed == []
+
+
+async def test_worker_consume_calls_drain_start(monkeypatch):
+    """F6：consume() 本身必须接线排空启动（只测 helper 不足以钉住调用点）。"""
+    from app.worker import consumer
+
+    calls: list[int] = []
+
+    def _start():
+        calls.append(1)
+        return
+
+    class _FakeKafkaConsumer:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def start(self):
+            raise RuntimeError("stop after start")
+
+        async def stop(self):
+            return None
+
+    monkeypatch.setattr(consumer, "start_email_outbox_drain", _start)
+    monkeypatch.setattr(consumer, "AIOKafkaConsumer", _FakeKafkaConsumer)
+    await consumer.consume()
+    assert calls == [1]
+
+
+async def test_worker_entrypoint_starts_outbox_drain(monkeypatch):
+    """F6：worker 不进入 lifespan，必须由 consumer 单独启动排空循环。"""
+    import asyncio
+
+    from app.worker import consumer
+
+    async def _loop():
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr("app.services.email_service.outbox_drain_loop", _loop)
+    monkeypatch.setattr(settings, "EMAIL_OUTBOX_DRAIN_ENABLED", True)
+    task = consumer.start_email_outbox_drain()
+    assert task is not None and not task.done()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    monkeypatch.setattr(settings, "EMAIL_OUTBOX_DRAIN_ENABLED", False)
+    assert consumer.start_email_outbox_drain() is None
+
+
 async def test_drain_loop_wiring_uses_email_service(monkeypatch):
     from app import bootstrap
 

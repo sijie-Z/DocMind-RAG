@@ -164,13 +164,16 @@ async def _login(client, username: str, **extra):
     )
 
 
-async def _set_org_require_mfa(factory, required: bool) -> None:
+async def _set_org_require_mfa(factory, required: bool, org_id: int = 1) -> None:
     async with factory() as session:
         row = (
             await session.execute(
-                select(OrganizationSettings).where(OrganizationSettings.organization_id == 1)
+                select(OrganizationSettings).where(OrganizationSettings.organization_id == org_id)
             )
-        ).scalar_one()
+        ).scalar_one_or_none()
+        if row is None:
+            row = OrganizationSettings(organization_id=org_id)
+            session.add(row)
         row.require_mfa = required
         await session.commit()
 
@@ -242,6 +245,53 @@ async def test_disabling_require_mfa_keeps_user_mfa_and_challenge(org_mfa_api):
     again = await _login(api.client, "alice")
     assert again.status_code == 401
     assert again.json()["error_code"] == "MFA_REQUIRED"
+
+
+async def test_disabling_require_mfa_lifts_already_issued_restricted_token(org_mfa_api):
+    """F4：关闭组织强制后，已签发的受限 token 必须按实时策略解除。"""
+    api = org_mfa_api
+    await _set_org_require_mfa(api.factory, True)
+
+    login = await _login(api.client, "alice")
+    assert login.status_code == 200, login.text
+    assert login.json()["data"]["user_info"]["mfa_enrollment_required"] is True
+    headers = {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
+
+    blocked = await api.client.get("/api/v1/notifications/", headers=headers)
+    assert blocked.status_code == 403
+    assert blocked.json()["error_code"] == "MFA_ENROLLMENT_REQUIRED"
+
+    await _set_org_require_mfa(api.factory, False)
+    lifted = await api.client.get("/api/v1/notifications/", headers=headers)
+    assert lifted.status_code == 200, lifted.text
+
+
+async def test_member_of_any_mfa_org_is_restricted_regardless_of_primary_org(org_mfa_api):
+    """F5：primary=A（不强制）但成员/管理员于 B（强制）→ 登录受限。"""
+    api = org_mfa_api
+    async with api.factory() as session:
+        await session.execute(
+            user_organization.insert(),
+            [{"user_id": 10, "organization_id": 2}],
+        )
+        settings_row = (
+            await session.execute(
+                select(OrganizationSettings).where(OrganizationSettings.organization_id == 2)
+            )
+        ).scalar_one_or_none()
+        if settings_row is None:
+            settings_row = OrganizationSettings(organization_id=2)
+            session.add(settings_row)
+        settings_row.require_mfa = True
+        await session.commit()
+
+    login = await _login(api.client, "alice")
+    assert login.status_code == 200, login.text
+    assert login.json()["data"]["user_info"]["mfa_enrollment_required"] is True
+    headers = {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
+    blocked = await api.client.get("/api/v1/notifications/", headers=headers)
+    assert blocked.status_code == 403
+    assert blocked.json()["error_code"] == "MFA_ENROLLMENT_REQUIRED"
 
 
 async def test_org_admin_toggles_require_mfa_with_audit(org_mfa_api):

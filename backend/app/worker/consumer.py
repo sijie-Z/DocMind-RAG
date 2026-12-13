@@ -269,9 +269,26 @@ async def run_consume_loop(
                 raise result
 
 
+def start_email_outbox_drain() -> asyncio.Task | None:
+    """worker 入口的邮件 outbox 自动排空接线（批次七十八 F6）。
+
+    worker 不进入 FastAPI lifespan，必须在这里单独启动；多副本领取租约保证
+    与 web 进程并发时不会重复投递。开关关闭时返回 None。
+    """
+    if not bool(getattr(settings, "EMAIL_OUTBOX_DRAIN_ENABLED", True)):
+        return None
+    from app.services.email_service import outbox_drain_loop
+
+    return asyncio.create_task(outbox_drain_loop())
+
+
 async def consume():
     """Kafka 消费者主循环"""
     logger.info(f"Connecting to Kafka at {settings.KAFKA_BOOTSTRAP_SERVERS}...")
+
+    drain_task = start_email_outbox_drain()
+    if drain_task is not None:
+        logger.info("worker 入口邮件 outbox 自动排空已启动")
 
     consumer = AIOKafkaConsumer(
         settings.KAFKA_FILE_PROCESSING_TOPIC,
@@ -307,6 +324,9 @@ async def consume():
         logger.error(f"Consumer crashed: {e}")
     finally:
         logger.info("Stopping consumer...")
+        if drain_task is not None:
+            drain_task.cancel()
+            logger.info("worker 入口邮件 outbox 自动排空已取消")
         try:
             await consumer.stop()
         except Exception as e:

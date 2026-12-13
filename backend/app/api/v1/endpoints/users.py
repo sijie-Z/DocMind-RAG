@@ -448,7 +448,13 @@ async def reset_user_password_admin(
     "/{user_id:int}/mfa/reset",
     response_model=dict,
     summary="管理员重置他人 MFA（丢失设备；审计 + 可选 step-up）",
-    dependencies=[Depends(require_scope("credentials:manage"))],
+    dependencies=[
+        # 与管理员重置密码同口径：需要 MANAGE_USER_ROLES（OrgAdmin 默认具备），
+        # 防止同组织普通成员重置他人 MFA（F1）。JWT 会话下 require_scope 为
+        # 兼容性 no-op，不能把它当作权限检查。
+        Depends(permission_required([PermissionType.MANAGE_USER_ROLES])),
+        Depends(require_scope("credentials:manage")),
+    ],
 )
 async def admin_reset_user_mfa(
     user_id: int,

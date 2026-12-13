@@ -703,29 +703,17 @@ def build_due_outbox_claim_stmt(
     return stmt
 
 
-async def claim_due_outbox(
-    db: AsyncSession,
-    *,
-    limit: int | None = None,
-    organization_id: int | None = None,
-    now=None,
-) -> list[int]:
-    """领取到期邮件，返回成功领取的行 id（已提交租约）。"""
+async def _claim_outbox_ids(db: AsyncSession, row_ids: list[int], *, now=None) -> list[int]:
+    """对候选行执行带租约条件的原子 UPDATE；返回真正领取成功的 id（F7）。
+
+    WHERE 同时校验 status=pending、到期与 ``claimed_until`` 空闲；只有 rowcount=1
+    才算领取成功。即使两个副本同时 SELECT 到同一候选，这里也只有一个能更新，
+    第二个 rowcount=0。公开给单测以钉住 UPDATE 的租约条件（去掉即重复投递）。
+    """
     claim_time = now or utcnow()
-    rows = (
-        (
-            await db.execute(
-                build_due_outbox_claim_stmt(
-                    claim_time, limit=limit, organization_id=organization_id
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    claimed: list[int] = []
     lease_until = claim_time + timedelta(seconds=_claim_lease_seconds())
-    for row_id in rows:
+    claimed: list[int] = []
+    for row_id in row_ids:
         result = await db.execute(
             update(NotificationOutbox)
             .where(
@@ -748,6 +736,29 @@ async def claim_due_outbox(
     if claimed:
         EMAIL_OUTBOX_CLAIMED_TOTAL.inc(len(claimed))
     return claimed
+
+
+async def claim_due_outbox(
+    db: AsyncSession,
+    *,
+    limit: int | None = None,
+    organization_id: int | None = None,
+    now=None,
+) -> list[int]:
+    """领取到期邮件，返回成功领取的行 id（已提交租约）。"""
+    claim_time = now or utcnow()
+    rows = (
+        (
+            await db.execute(
+                build_due_outbox_claim_stmt(
+                    claim_time, limit=limit, organization_id=organization_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return await _claim_outbox_ids(db, list(rows), now=claim_time)
 
 
 async def _claim_outbox_row(db: AsyncSession, outbox_id: int, now=None) -> bool:

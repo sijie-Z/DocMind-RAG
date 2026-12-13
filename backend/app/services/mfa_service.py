@@ -33,7 +33,9 @@ from app.core.time_utils import utcnow
 from app.core.totp import build_otpauth_uri, generate_secret, verify_code
 from app.exceptions import ConflictError, ServiceUnavailableError, ValidationError
 from app.models.mfa import UserMfa
+from app.models.organization import user_organization
 from app.models.organization_settings import OrganizationSettings
+from app.models.rbac import user_organization_role_association
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -196,17 +198,70 @@ class MfaService:
             return False
         return value is True
 
+    async def organization_ids_for_user(self, db: AsyncSession, user: User) -> set[int]:
+        """用户关联的全部组织：主组织 + 成员关系 + 组织角色关联（批次七十八 F5）。
+
+        多组织用户不能只看 primary：任一成员组织强制 MFA 都必须约束该用户。
+        读取失败只保留主组织（fail-open），不阻断登录。
+        """
+        org_ids: set[int] = set()
+        primary = getattr(user, "organization_id", None)
+        if type(primary) is int:
+            org_ids.add(primary)
+        user_id = getattr(user, "id", None)
+        if user_id is None:
+            return org_ids
+        try:
+            member_rows = await db.execute(
+                select(user_organization.c.organization_id).where(
+                    user_organization.c.user_id == int(user_id)
+                )
+            )
+            org_ids.update(
+                int(org_id) for org_id in member_rows.scalars().all() if org_id is not None
+            )
+            role_rows = await db.execute(
+                select(user_organization_role_association.c.organization_id).where(
+                    user_organization_role_association.c.user_id == int(user_id)
+                )
+            )
+            org_ids.update(
+                int(org_id) for org_id in role_rows.scalars().all() if org_id is not None
+            )
+        except Exception:  # noqa: BLE001 — fail-open：保留主组织判定
+            logger.warning("mfa_user_organizations_read_failed user_id=%s", user_id)
+        return org_ids
+
+    async def any_organization_requires_mfa(self, db: AsyncSession, user: User) -> bool:
+        """任一关联组织强制 MFA 即为 True（批次七十八 F5）。"""
+        org_ids = await self.organization_ids_for_user(db, user)
+        if not org_ids:
+            return False
+        try:
+            stmt = (
+                select(OrganizationSettings.organization_id)
+                .where(
+                    OrganizationSettings.organization_id.in_(sorted(org_ids)),
+                    OrganizationSettings.require_mfa.is_(True),
+                )
+                .limit(1)
+            )
+            return (await db.execute(stmt)).first() is not None
+        except Exception:  # noqa: BLE001 — fail-open 是显式策略
+            logger.warning("organization_require_mfa_read_failed orgs=%s", len(org_ids))
+            return False
+
     async def is_enrollment_required(self, db: AsyncSession, user: User) -> bool:
         """该用户当前是否处于「组织强制 MFA 但尚未绑定」状态。
 
-        已启用 MFA（enabled_at 非空）→ 不需要 enroll；全局功能关闭 → 不强制。
+        已启用 MFA（enabled_at 非空）→ 不需要 enroll；全局功能关闭 → 不强制；
+        多组织：任一成员/角色组织强制即视为需要（F5）。
         """
         if not feature_enabled():
             return False
         if await self.get_enabled_row(db, user.id) is not None:
             return False
-        organization_id = getattr(user, "organization_id", None)
-        return await self.org_requires_mfa(db, organization_id)
+        return await self.any_organization_requires_mfa(db, user)
 
     async def admin_reset(self, db: AsyncSession, user_id: int) -> bool:
         """管理员重置用户 MFA：删除 secret/恢复码，下次登录重新 enroll。
