@@ -23,6 +23,13 @@ from app.models.artifact import AgentArtifact
 from app.models.artifact_share import AgentArtifactShare
 from app.models.chat import ChatSession
 from app.models.document import Document
+from app.models.eval_platform import (
+    EvalAnnotation,
+    EvalDataset,
+    EvalExperiment,
+    EvalOnlineSample,
+    EvalSamplingSettings,
+)
 from app.models.eval_rubric import EvalRubric, EvalRubricRun, EvalRubricVersion
 from app.models.knowledge_base import KnowledgeBase
 from app.models.knowledge_job import KnowledgeProcessingJob
@@ -393,6 +400,16 @@ class OrganizationService:
         # 批次八：答案质量评测运行同样是组织资产（organization_id 外键），
         # 未纳入清理会在 MySQL 上以 1451 失败；必须先转移再删组织。
         ("答案质量评测运行", AnswerQualityEvalRun),
+        # 批次七十五 M-16（批次七十三评测表）：数据集/标注/在线样本/采样
+        # 设置/实验都以 organization_id 外键引用 organizations 且迁移 083
+        # 未加 ondelete（MySQL 默认 RESTRICT）。未纳入预检会在删组织时
+        # 1451→500（成员摘除随事务回滚）；SQLite 关闭外键时则留下跨租户
+        # 悬挂行。子表（cases/annotations/experiment_runs）随父表级联。
+        ("评测数据集", EvalDataset),
+        ("评测标注", EvalAnnotation),
+        ("在线采样样本", EvalOnlineSample),
+        ("评测采样设置", EvalSamplingSettings),
+        ("评测实验", EvalExperiment),
         ("工作流", Workflow),
         ("提示词模板", PromptTemplate),
         ("用量记录", TokenUsageRecord),
