@@ -218,7 +218,7 @@ class MfaService:
                 )
             )
             org_ids.update(
-                int(org_id) for org_id in member_rows.scalars().all() if org_id is not None
+                int(org_id) for org_id in member_rows.scalars().all() if type(org_id) is int
             )
             role_rows = await db.execute(
                 select(user_organization_role_association.c.organization_id).where(
@@ -226,7 +226,7 @@ class MfaService:
                 )
             )
             org_ids.update(
-                int(org_id) for org_id in role_rows.scalars().all() if org_id is not None
+                int(org_id) for org_id in role_rows.scalars().all() if type(org_id) is int
             )
         except Exception:  # noqa: BLE001 — fail-open：保留主组织判定
             logger.warning("mfa_user_organizations_read_failed user_id=%s", user_id)
@@ -246,7 +246,12 @@ class MfaService:
                 )
                 .limit(1)
             )
-            return (await db.execute(stmt)).first() is not None
+            # R1：`.first() is not None` 在 MagicMock 驱动下会返回 truthy 哨兵，
+            # 让不使用真实 DB 的既有 WS/chat 测试被误判为「组织强制 MFA」并
+            # 关闭 4001。改用 `.scalar()` + 严格类型闸门：只有真实数据库返回
+            # 的 int 组织 id（bool 是 int 子类，必须排除）才算命中。
+            value = (await db.execute(stmt)).scalar()
+            return type(value) is int
         except Exception:  # noqa: BLE001 — fail-open 是显式策略
             logger.warning("organization_require_mfa_read_failed orgs=%s", len(org_ids))
             return False
