@@ -269,6 +269,59 @@ async def test_pending_dedupe_uses_ledger_index():
         await engine.dispose()
 
 
+async def test_checkpoint_writes_maintain_pending_columns(monkeypatch):
+    """写路径：pending 快照落库时同步三列；审批完成（pending 移除）清空。"""
+    from app.agent import checkpoint
+    from app.agent.config import AgentConfig
+    from app.agent.exec_context import ExecutionContext
+    from app.agent.planner import Plan, PlanStep
+
+    engine, factory = await _factory()
+    try:
+        await _base_rows(factory)
+        monkeypatch.setattr(checkpoint, "AsyncSessionLocal", factory)
+        task_id = await checkpoint.create_task(user_id=1, organization_id=ORG, query="q")
+        ctx = ExecutionContext(query="q", task_id=task_id)
+        plan = Plan(id="p1", goal="g", steps=[PlanStep(id="s1", description="d")])
+        now = time.time()
+        pending = {
+            "tool_name": "execute_sql",
+            "args_hash": "7" * 16,
+            "requested_at": now,
+            "expires_at": now + 3600,
+        }
+        assert await checkpoint.save_checkpoint(
+            task_id=task_id,
+            ctx=ctx,
+            plan=plan,
+            trigger="before_approval",
+            config=AgentConfig(),
+            run_state={"pending_approval": pending},
+            session_id="sess",
+        )
+        async with factory() as db:
+            task = await db.get(AgentTask, task_id)
+            assert task.approval_args_hash == "7" * 16
+            assert task.approval_sort_epoch == now
+            assert task.approval_expires_epoch == now + 3600
+        assert await checkpoint.save_checkpoint(
+            task_id=task_id,
+            ctx=ctx,
+            plan=plan,
+            trigger="after_execute_turn",
+            config=AgentConfig(),
+            run_state={},
+            session_id="sess",
+        )
+        async with factory() as db:
+            task = await db.get(AgentTask, task_id)
+            assert task.approval_args_hash is None
+            assert task.approval_sort_epoch is None
+            assert task.approval_expires_epoch is None
+    finally:
+        await engine.dispose()
+
+
 async def test_pending_list_uses_maintained_columns():
     """列路径：排序/过期/去重不再对 JSON 表达式做 per-row 过滤。"""
     engine, factory = await _factory()
