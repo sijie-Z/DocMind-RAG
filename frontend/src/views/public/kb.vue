@@ -177,7 +177,7 @@
                       <span class="public-kb-result-rank">#{{ source.rank }}</span>
                       <span class="public-kb-result-title">{{ source.title }}</span>
                       <span class="public-kb-result-score">{{ Number(source.score ?? 0).toFixed(3) }}</span>
-                      <span v-if="source.stale" class="public-kb-stale" data-testid="public-kb-chat-stale-badge">{{ t('chat.sourceStale') }}</span>
+                      <span v-if="source.stale || source.live_source_stale" class="public-kb-stale" data-testid="public-kb-chat-stale-badge">{{ t('chat.sourceStale') }}</span>
                     </div>
                     <p class="public-kb-result-snippet">{{ source.quote || source.snippet }}</p>
                     <div class="public-kb-citation-meta">

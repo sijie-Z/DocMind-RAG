@@ -273,7 +273,7 @@
                       >
                         {{ t('search.charRange', { start: result.start_pos, end: result.end_pos }) }}
                       </n-tag>
-                      <n-tag v-if="result.stale" :bordered="false" size="small" round type="warning" data-testid="search-stale-badge">
+                      <n-tag v-if="result.stale || result.live_source_stale" :bordered="false" size="small" round type="warning" data-testid="search-stale-badge">
                         {{ t('search.staleBadge') }}
                       </n-tag>
                       <n-tag v-if="result.has_keyword" :bordered="false" size="small" round>
@@ -456,7 +456,7 @@
             {{ selectedResult.quote }}
           </div>
           <div
-            v-if="selectedResult.stale"
+            v-if="selectedResult.stale || selectedResult.live_source_stale"
             data-testid="search-modal-stale-badge"
             class="text-xs text-amber-700 dark:text-amber-400"
           >

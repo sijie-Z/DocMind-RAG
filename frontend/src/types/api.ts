@@ -191,7 +191,9 @@ export interface KnowledgeSourceRef {
   quote?: string
   quoteSha256?: string | null
   chunkSha256?: string | null
+  documentProcessFingerprint?: string | null
   stale?: boolean
+  liveSourceStale?: boolean
   verified?: boolean
   textProvenance?: 'parser_original' | 'legacy_unverified'
 }

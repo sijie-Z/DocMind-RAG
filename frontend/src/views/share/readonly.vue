@@ -40,7 +40,7 @@
                 <div class="flex items-center gap-1.5">
                   <span class="font-medium">[{{ source.rank ?? i + 1 }}] {{ source.filename || t('chat.sourceDoc') }}</span>
                   <span
-                    v-if="source.stale"
+                    v-if="source.stale || source.liveSourceStale"
                     data-testid="share-source-stale-badge"
                     class="rounded-full bg-amber-50 px-1.5 py-[1px] text-[10px] font-medium text-amber-700 dark:bg-amber-900/20 dark:text-amber-400"
                   >{{ t('chat.sourceStale') }}</span>
