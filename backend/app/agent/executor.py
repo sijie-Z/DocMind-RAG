@@ -2959,6 +2959,11 @@ class Executor:
                         # 据此阻止 provenance laundering（子任务/父上下文降级为
                         # untrusted，子代理高风险调用必须审批/拒绝）。
                         "untrusted_influence": self._untrusted_influence_metadata(func.name, args),
+                        # 批次七十四：DAG 子任务持久化/恢复需要父 run task id；
+                        # cancel_check 用于父取消向子任务传播（可调用对象不序列化）。
+                        "task_id": self.tool_ledger_task_id,
+                        "cancel_check": self.cancel_check,
+                        "default_model": getattr(self.config, "model", None),
                     },
                 )
                 raw_result = await asyncio.wait_for(

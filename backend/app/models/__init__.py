@@ -42,6 +42,13 @@ from app.models.knowledge_source import KnowledgeSource, KnowledgeSourceItem, Kn
 from app.models.manual import SystemManual
 from app.models.mcp import MCPConfigMeta, MCPOrgEnablement, MCPOutboundAudit, MCPServerConfig
 from app.models.mfa import UserMfa
+from app.models.multi_agent import (
+    SUBAGENT_CONTEXT_MODES,
+    SUBAGENT_FAILURE_POLICIES,
+    SUBAGENT_RUN_STATUSES,
+    AgentSubagentRun,
+    AgentTeamTemplate,
+)
 from app.models.notification import Notification
 from app.models.notification_outbox import OUTBOX_STATUSES, NotificationOutbox
 from app.models.org_invitation import INVITATION_ROLES, INVITATION_STATUSES, OrgInvitation

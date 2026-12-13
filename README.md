@@ -236,8 +236,8 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 45 个模块）
 │   │   │   └── endpoints/           # 端点实现（45 个文件）
-│   │   ├── services/                # 业务服务层（82 个服务）
-│   │   ├── models/                  # ORM 模型（46 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
+│   │   ├── services/                # 业务服务层（83 个服务）
+│   │   ├── models/                  # ORM 模型（47 个模型文件）│   │   ├── core/                    # 配置 / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka 消费者（解析 → 分块 → 嵌入 → 索引）
 │   ├── tests/                       # 后端测试（单测 + API + 集成）
 │   ├── alembic/                     # 数据库迁移
@@ -273,7 +273,7 @@ DocMind/
 | 公开工件 | `/public` | 工件只读分享的公开面（凭 token 免登录）：元数据与正文；字段白名单不含内部标识；撤销/过期/开关关闭一律 404，带限流与安全响应头 |
 | 公开知识库（管理） | `/kb-publications` | 组织管理员发布/轮换/撤销知识库只读链接与显式文档白名单（token 只存摘要、一次性展示；组织删除保护）；使用情况按 UTC 日聚合、仅保留 90 天、无个人数据（批次四十六） |
 | 公开知识库（公开检索） | `/public` | 知识库公开面 `/kb/{token}`（与公开工件共用前缀）：匿名凭 token 的只读检索，只查显式白名单文档，返回 title/snippet/score + 统一引用 DTO（document_id/version/chunk/page/条款/字符范围/quote/hash/stale）；不含文件路径、组织、上传者或知识库 id；撤销/过期/开关关闭一律 404，带限流；成功元数据读取计一次访问（iframe/嵌入同口径） |
-| 组织管理 | `/organizations` | 组织 CRUD、成员管理、角色分配；组织级审批收件箱（列表/计数/详情/决定，审批监督者/管理员，跨组织 404，批次五十六）；公开知识库访问/聊天聚合分析 `GET /{org_id}/publications/{publication_id}/analytics`（组织管理员 + `VIEW_ORGANIZATION`，跨组织 404，days clamp 1–90）；组织级 Agent Run Trace/成本 `GET /{org_id}/agent-runs[/{task_id}/trace][/export]`（分页 ≤50，CSV ≤10k 行，跨组织 404，不含 query/回答/prompt） |
+| 组织管理 | `/organizations` | 组织 CRUD、成员管理、角色分配；组织级审批收件箱（列表/计数/详情/决定，审批监督者/管理员，跨组织 404，批次五十六）；公开知识库访问/聊天聚合分析 `GET /{org_id}/publications/{publication_id}/analytics`（组织管理员 + `VIEW_ORGANIZATION`，跨组织 404，days clamp 1–90）；组织级 Agent Run Trace/成本 `GET /{org_id}/agent-runs[/{task_id}/trace][/export]`（分页 ≤50，CSV ≤10k 行，跨组织 404，不含 query/回答/prompt）；多 Agent 编排（批次七十四）：团队模板 CRUD、子代理 DAG 启动/列表/恢复，角色工具白名单只减不增、持久子任务（迁移 084）、隔离/摘要/只读共享上下文、子任务 trace/tokens/cost 汇总到父 run、共享预算 429、取消/失败传播 |
 | 组织设置 | `/organizations` | 组织级设置读写与审计（与组织管理共用前缀） |
 | 组织技能 | `/org-skills` | 评审门控的组织技能库：手工创作/克隆版本/提议 / 审核 / 启用 / 回滚 / 归档；技能包导入导出（只落 pending）、有效目录优先级、脚本试运行（Docker 沙箱，默认关闭） |
 | 个人技能草稿 | `/skill-drafts` | 作者私有草稿：创建/编辑/提交组织评审；跨用户/跨组织 404；API Key 403（批次六十） |
@@ -605,7 +605,7 @@ make eval-ci                                    # 评测门禁（CI 同口径）
 cd ../frontend && npm run test                  # 前端测试
 ```
 
-测试口径（代码派生，2026-12-12）：后端 **618 个测试文件**、前端 **330 个测试文件**，合计 **948 个测试文件**（由 `docs/facts.json` 在 CI 自动校验）。通过/跳过/失败数以 CI 为唯一真源，本页不再记录易失的 passed 快照；口径见 `docs/METRICS.md`。
+测试口径（代码派生，2026-12-12）：后端 **624 个测试文件**、前端 **330 个测试文件**，合计 **954 个测试文件**（由 `docs/facts.json` 在 CI 自动校验）。通过/跳过/失败数以 CI 为唯一真源，本页不再记录易失的 passed 快照；口径见 `docs/METRICS.md`。
 
 ---
 

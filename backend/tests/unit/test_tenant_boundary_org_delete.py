@@ -8,6 +8,7 @@
 真 SQLite（``Base.metadata.create_all``），不依赖外部服务。
 """
 
+from datetime import datetime
 from types import SimpleNamespace
 
 import httpx
@@ -25,6 +26,7 @@ from app.models.answer_quality_eval import AnswerQualityEvalRun
 from app.models.chat import ChatSession
 from app.models.document import Document, DocumentType
 from app.models.eval_rubric import EvalRubric, EvalRubricRun, EvalRubricVersion
+from app.models.multi_agent import AgentSubagentRun, AgentTeamTemplate
 from app.models.organization import Organization
 from app.models.retrieval_eval import RetrievalEvalCase, RetrievalEvalRun
 from app.models.review import ReviewCase, ReviewExport, ReviewRuleSet
@@ -447,6 +449,60 @@ async def test_delete_org_with_eval_rubric_runs_blocks():
         assert "评分表评测运行 1 条" in str(excinfo.value)
         async with factory() as s:
             assert await s.get(Organization, 10) is not None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_delete_org_with_subagent_runs_blocks():
+    """批次七十四评审 F5：agent_subagent_runs 有组织外键，裸删会在 MySQL 1451。"""
+    engine, factory = await _setup()
+    try:
+        async with factory() as s:
+            s.add(
+                AgentSubagentRun(
+                    organization_id=10,
+                    parent_run_id="run-1",
+                    child_task_id="a",
+                    child_run_id="child-a",
+                    task="work",
+                    status="completed",
+                    context_mode="isolated",
+                    depth=1,
+                    created_at=datetime.utcnow(),
+                    updated_at=datetime.utcnow(),
+                )
+            )
+            await s.commit()
+        async with factory() as s:
+            with pytest.raises(ConflictError) as exc_info:
+                await organization_service.delete_organization_thoroughly(s, 10)
+        assert "子任务运行" in str(exc_info.value)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_delete_org_with_team_templates_blocks():
+    """批次七十四评审 F5：agent_team_templates 有组织外键，裸删会在 MySQL 1451。"""
+    engine, factory = await _setup()
+    try:
+        async with factory() as s:
+            s.add(
+                AgentTeamTemplate(
+                    organization_id=10,
+                    name="tpl",
+                    roles_json=[],
+                    created_by=20,
+                    created_at=datetime.utcnow(),
+                    updated_at=datetime.utcnow(),
+                )
+            )
+            await s.commit()
+        async with factory() as s:
+            with pytest.raises(ConflictError) as exc_info:
+                await organization_service.delete_organization_thoroughly(s, 10)
+        assert "团队模板" in str(exc_info.value)
     finally:
         await engine.dispose()
 

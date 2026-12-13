@@ -201,6 +201,10 @@ def test_product_definition_image_capability_matches_code():
             "943 个测试文件",
             "617 个测试文件",
             "合计 947 个测试文件",
+            "618 个测试文件",
+            "合计 948 个测试文件",
+            "623 个测试文件",
+            "合计 953 个测试文件",
             "guest 账号自动初始化",
             "2223",
             "861",
@@ -211,9 +215,9 @@ def test_product_definition_image_capability_matches_code():
         "docs/product-definition.md",
         [
             "OCR",
-            "618 个测试文件",
+            "624 个测试文件",
             "330 个测试文件",
-            "合计 948 个测试文件",
+            "合计 954 个测试文件",
             "ENABLE_DEMO_ACCOUNT",
             "ENABLE_ENSURE_DEMO_ENDPOINT",
         ],
@@ -315,6 +319,8 @@ def test_index_page_stats_are_current():
             "v1.2 ·",
             "3084",
             "947",
+            "948",
+            "953",
             "冻结快照",
             'stat-num">17<',
             'stat-num">23<',
@@ -331,7 +337,7 @@ def test_index_page_stats_are_current():
     )
     _assert_present(
         "docs/index.html",
-        ["v1.25", "948", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">45<'],
+        ["v1.25", "954", "静态派生", 'stat-num">28<', 'stat-num">33<', 'stat-num">45<'],
     )
 
 
@@ -373,8 +379,8 @@ def test_readme_module_counts_match_code():
     assert counts == {
         "endpoints": 45,
         "routers": 45,
-        "services": 82,
-        "models": 46,
+        "services": 83,
+        "models": 47,
         "views": 28,
         "route_records": 58,
         "route_names": 53,
@@ -541,8 +547,8 @@ def test_readme_module_counts_match_code():
             "45 个端点模块",
             "注册 45 个模块",
             "45 个文件",
-            "82 个服务",
-            "46 个模型文件",
+            "83 个服务",
+            "47 个模型文件",
             "28 个页面模块，58 条路由记录 / 53 条具名路由",
             "58 条路由记录（53 条具名路由",
         ],
@@ -676,8 +682,8 @@ def test_readme_module_counts_match_code():
             "45 endpoint modules",
             "45 modules registered",
             "45 files",
-            "82 services",
-            "46 model files",
+            "83 services",
+            "47 model files",
             "28 page modules, 58 route records / 53 named routes",
             "58 route records (53 named routes",
         ],
