@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -21,6 +22,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import app.models  # noqa: F401 — 填充 Base.metadata
 from app.agent.commands.builtins import _citation_export_line, _export_csv, _message_sources
 from app.agent.core_tools import _build_search_payload
+from app.api.v1.endpoints import agent as agent_api
+from app.api.v1.endpoints import knowledge as knowledge_api
 from app.api.v1.endpoints.chat import _PUBLIC_SOURCE_FIELDS, _extract_agent_sources
 from app.core.database import Base
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
@@ -37,6 +40,7 @@ from app.rag.citation_integrity import (
     verify_quote_against_stored_source,
 )
 from app.rag.source_provenance import COMPAT, PARSER_ORIGINAL, STRICT
+from app.schemas.knowledge import KnowledgeSearchRequest
 from app.services.citation_verification_service import verify_retrieval_results
 
 DOC_ID = "doc-b79"
@@ -289,6 +293,39 @@ async def test_generation_verification_fails_closed_on_snapshot_drift(session):
         == []
     )
 
+    # 引用自带的 chunk hash 与存储原文不一致：不得静默用存储 hash 修复。
+    chunk_hash_changed = _result(chunk_sha256="f" * 64)
+    assert (
+        await verify_retrieval_results(
+            [chunk_hash_changed], query=QUERY, mode=STRICT, db=session, surface="test"
+        )
+        == []
+    )
+    demoted = await verify_retrieval_results(
+        [chunk_hash_changed], query=QUERY, mode=COMPAT, db=session, surface="test"
+    )
+    assert demoted[0]["verified"] is False
+    assert demoted[0]["citation_verification"] == "source_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_generation_verification_rejects_precomputed_quote_drift(session):
+    """快照 hash 正常但预置 quote 不在存储原文中：仍必须拒绝（非自证）。"""
+    precomputed = _result(
+        quote="模型中编造且存储原文中不存在的引用",
+        quote_sha256=quote_sha256("模型中编造且存储原文中不存在的引用"),
+    )
+    assert (
+        await verify_retrieval_results(
+            [precomputed], query=QUERY, mode=STRICT, db=session, surface="test"
+        )
+        == []
+    )
+    compat_out = await verify_retrieval_results(
+        [precomputed], query=QUERY, mode=COMPAT, db=session, surface="test"
+    )
+    assert compat_out[0]["verified"] is False
+
 
 @pytest.mark.asyncio
 async def test_generation_verification_store_unavailable_fails_closed():
@@ -306,6 +343,42 @@ async def test_generation_verification_store_unavailable_fails_closed():
         [_result()], query=QUERY, mode=COMPAT, db=_BrokenSession(), surface="test"
     )
     assert compat_out[0]["verified"] is False
+
+
+@pytest.mark.asyncio
+async def test_compat_legacy_citations_are_counted(monkeypatch):
+    """compat 窗口仍服务 legacy 引用时必须计入健康指标，不能伪装成 0。"""
+    calls: list[dict] = []
+
+    class _RecordingMetric:
+        def labels(self, **kwargs):
+            calls.append(kwargs)
+            return self
+
+        def inc(self):
+            return None
+
+    monkeypatch.setattr(
+        "app.services.citation_verification_service.CITATION_LEGACY_SOURCES",
+        _RecordingMetric(),
+    )
+    legacy = {
+        "document_id": "doc-legacy",
+        "snippet": "系统生成的旧摘要",
+        "text_provenance": "legacy_unverified",
+    }
+    compat_out = await verify_retrieval_results(
+        [legacy], query=QUERY, mode=COMPAT, db=object(), surface="compat_surface"
+    )
+    assert len(compat_out) == 1
+    assert {"surface": "compat_surface", "reason": "legacy_marker"} in calls
+
+    calls.clear()
+    strict_out = await verify_retrieval_results(
+        [legacy], query=QUERY, mode=STRICT, db=object(), surface="strict_surface"
+    )
+    assert strict_out == []
+    assert {"surface": "strict_surface", "reason": "legacy_marker"} in calls
 
 
 @pytest.mark.asyncio
@@ -367,6 +440,53 @@ async def test_legacy_citation_health_metric_is_real_counts(monkeypatch, tmp_pat
     assert payload["legacy_documents"] == 1
     assert payload["legacy_ratio"] == 0.5
     assert payload["provenance_mode"] == "strict"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_health_flags_legacy_documents_without_legacy_chunks(monkeypatch, tmp_path):
+    """文档缺 content_sha256 也要 needs_reindex，不能只看 chunk.original_text。"""
+    import app.bootstrap as bootstrap
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'health-doc.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as db:
+        db.add(
+            Document(
+                id="doc-health-2",
+                filename="health2.md",
+                file_path="health2.md",
+                file_size=1,
+                file_type=DocumentType.TXT,
+                status=DocumentStatus.INDEXED,
+                organization_id=1,
+                uploaded_by=1,
+                version_seq=1,
+                content_sha256=None,
+            )
+        )
+        db.add(
+            DocumentChunk(
+                id="chunk-original-only",
+                document_id="doc-health-2",
+                document_version=1,
+                chunk_sha256=chunk_text_sha256(TEXT),
+                chunk_index=0,
+                chunk_text=TEXT,
+                original_text=TEXT,
+                chunk_length=len(TEXT),
+            )
+        )
+        await db.commit()
+    monkeypatch.setattr("app.core.database.AsyncSessionLocal", factory)
+    monkeypatch.setattr(bootstrap, "_citation_inventory_cache", None)
+
+    payload = await bootstrap._citation_inventory_health()
+    assert payload["legacy_chunks"] == 0
+    assert payload["legacy_documents"] == 1
+    assert payload["status"] == "needs_reindex"
     await engine.dispose()
 
 
@@ -516,3 +636,81 @@ def test_public_share_allowlist_only_locator_fields():
         "knowledge_base_id",
     ):
         assert forbidden not in filtered
+
+
+@pytest.mark.asyncio
+async def test_knowledge_search_endpoint_projects_fingerprint_and_live_stale(monkeypatch):
+    """/knowledge/search 的显式投影不得丢新字段（否则 response_model 回落 null/false）。"""
+    citation = citation_view_snake(build_citation(_result(), query=QUERY, mode=STRICT))
+    citation.update(
+        {
+            "id": DOC_ID,
+            "text": TEXT,
+            "content": TEXT,
+            "score": 0.9,
+            "source": {"filename": "legal.md"},
+            "stale": True,
+            "live_source_stale": True,
+            "verified": False,
+        }
+    )
+    monkeypatch.setattr(
+        knowledge_api.knowledge_service,
+        "search_knowledge_with_meta",
+        AsyncMock(return_value=([citation], None)),
+    )
+    monkeypatch.setattr(
+        knowledge_api.organization_settings_service,
+        "ensure_monthly_quota",
+        AsyncMock(return_value=None),
+    )
+    request = KnowledgeSearchRequest(query="引用", organization_id=1, top_k=5)
+    user = SimpleNamespace(id=1, organization_id=1, is_superuser=True)
+
+    out = await knowledge_api.search_knowledge(request, current_user=user, db=object())
+
+    row = out["results"][0]
+    assert row["document_process_fingerprint"] == document_process_fingerprint(VERSION, CONTENT_SHA)
+    assert row["live_source_stale"] is True
+    assert row["stale"] is True
+    assert row["verified"] is False
+
+
+@pytest.mark.asyncio
+async def test_agent_session_accepts_dict_meta_data(monkeypatch):
+    """agent.py 的 meta 解析必须接受已反序列化的 dict（json.loads(dict) 会 TypeError）。"""
+    session_obj = SimpleNamespace(
+        id="sess-dict",
+        title="t",
+        settings={},
+        parent_session_id=None,
+        root_session_id="sess-dict",
+        fork_point_message_id=None,
+        fork_reason=None,
+        created_at=None,
+        updated_at=None,
+    )
+    meta = {"sources": [{"documentId": DOC_ID}]}
+    message = SimpleNamespace(
+        id="msg-dict",
+        content="回答",
+        message_type=SimpleNamespace(value="assistant"),
+        created_at=None,
+        meta_data=meta,
+    )
+
+    class _Scalars:
+        def all(self):
+            return [message]
+
+    class _Result:
+        def scalars(self):
+            return _Scalars()
+
+    db = SimpleNamespace(execute=AsyncMock(return_value=_Result()))
+    monkeypatch.setattr(agent_api, "resolve_session_access_scope", AsyncMock(return_value=object()))
+    monkeypatch.setattr(agent_api, "load_accessible_session", AsyncMock(return_value=session_obj))
+    monkeypatch.setattr(agent_api.AgentConfig, "load_from_redis", AsyncMock(return_value=None))
+
+    out = await agent_api.get_session("sess-dict", current_user=SimpleNamespace(id=1), db=db)
+    assert out["data"]["messages"][0]["meta"] == meta

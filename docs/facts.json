@@ -10,9 +10,9 @@
     "default_tools": 10,
     "http_route_decorators": 490,
     "websocket_route_decorators": 3,
-    "backend_test_files": 640,
+    "backend_test_files": 641,
     "frontend_test_files": 331,
-    "test_files_total": 971
+    "test_files_total": 972
   },
   "sources": {
     "sse_event_types": "backend/app/agent/events.py — EventType = Literal[...] 的字符串成员数（闭集）",

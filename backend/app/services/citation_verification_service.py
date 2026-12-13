@@ -44,12 +44,12 @@ logger = logging.getLogger(__name__)
 
 
 def _chunk_id_of(source: dict[str, Any]) -> str | None:
-    value = source.get("chunk_id", source.get("chunkId"))
+    value = source.get("chunk_id") or source.get("chunkId")
     return str(value) if value else None
 
 
 def _document_id_of(source: dict[str, Any]) -> str | None:
-    value = source.get("document_id", source.get("documentId"))
+    value = source.get("document_id") or source.get("documentId")
     return str(value) if value else None
 
 
@@ -83,6 +83,12 @@ def _verify_one(
         # The DB row itself is inconsistent; never treat it as evidence.
         return "snapshot_drift", "stored_hash_mismatch"
 
+    # 引用自带的 chunk hash 必须与存储原文一致；不一致说明检索快照/引用被
+    # 改写。严禁用存储 hash 静默「修复」后继续标记 verified。
+    cited_chunk_hash = source.get("chunk_sha256") or source.get("chunkSha256")
+    if cited_chunk_hash and cited_chunk_hash != stored_hash:
+        return "snapshot_drift", "chunk_sha256_mismatch"
+
     snapshot_text = source.get("original_text")
     if isinstance(snapshot_text, str) and snapshot_text.strip():
         if chunk_text_sha256(snapshot_text) != stored_hash:
@@ -93,14 +99,14 @@ def _verify_one(
     if result_document_id and stored_document_id and result_document_id != stored_document_id:
         return "snapshot_drift", "document_id_changed"
 
-    cited_version = source.get("document_version")
+    cited_version = source.get("document_version") or source.get("documentVersion")
     stored_version = state.get("document_version")
     if cited_version is not None and stored_version is not None:
         if int(cited_version) != int(stored_version):
             return "snapshot_drift", "document_version_changed"
 
-    cited_fingerprint = source.get(
-        "document_process_fingerprint", source.get("documentProcessFingerprint")
+    cited_fingerprint = source.get("document_process_fingerprint") or source.get(
+        "documentProcessFingerprint"
     )
     stored_fingerprint = state.get("document_process_fingerprint")
     if cited_fingerprint and stored_fingerprint and cited_fingerprint != stored_fingerprint:
@@ -112,7 +118,7 @@ def _verify_one(
     if isinstance(precomputed_quote, str) and precomputed_quote.strip():
         if not locate_quote(precomputed_quote, stored_text):
             return "snapshot_drift", "quote_drift"
-        cited_quote_hash = source.get("quote_sha256", source.get("quoteSha256"))
+        cited_quote_hash = source.get("quote_sha256") or source.get("quoteSha256")
         if cited_quote_hash and cited_quote_hash != quote_sha256(precomputed_quote):
             return "snapshot_drift", "quote_hash_mismatch"
 
@@ -175,8 +181,10 @@ async def verify_retrieval_results(
             continue
         provenance = provenance_of(result)
         if provenance != PARSER_ORIGINAL:
+            # Compat 保留 legacy 行，但它同样是「仍在流通的 legacy 引用」：
+            # 严格迁移口径必须计数，否则兼容窗口会被伪装成 0 legacy。
+            CITATION_LEGACY_SOURCES.labels(surface=surface, reason="legacy_marker").inc()
             if strict:
-                CITATION_LEGACY_SOURCES.labels(surface=surface, reason="legacy_marker").inc()
                 continue
             verified_results.append(dict(result))
             continue

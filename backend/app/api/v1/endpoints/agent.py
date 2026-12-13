@@ -2512,8 +2512,13 @@ async def get_session(
                 "created_at": msg.created_at.isoformat() if msg.created_at else "",
             }
             if msg.meta_data:
-                with contextlib.suppress(json.JSONDecodeError):
-                    msg_dict["meta"] = json.loads(msg.meta_data)
+                if isinstance(msg.meta_data, dict):
+                    # 批次 79：dict-shaped legacy meta_data 直接返回；json.loads
+                    # 对 dict 抛 TypeError，旧 suppress 只捕获 JSONDecodeError。
+                    msg_dict["meta"] = msg.meta_data
+                else:
+                    with contextlib.suppress(json.JSONDecodeError, TypeError):
+                        msg_dict["meta"] = json.loads(msg.meta_data)
             formatted.append(msg_dict)
 
         # Try to load agent config

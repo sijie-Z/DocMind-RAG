@@ -1529,7 +1529,9 @@ async def _citation_inventory_health() -> dict:
             )
         ratio = (legacy_chunks / total_chunks) if total_chunks else 0.0
         payload = {
-            "status": "needs_reindex" if legacy_chunks else "ok",
+            # 文档缺 content_sha256 同样意味着未对齐批次 66/79 的引用契约；
+            # 只看 chunk 会把「文档级 legacy」误报成 ok。
+            "status": "needs_reindex" if (legacy_chunks or legacy_documents) else "ok",
             "provenance_mode": _settings.RAG_SOURCE_PROVENANCE_MODE,
             "total_chunks": total_chunks,
             "legacy_chunks": legacy_chunks,
