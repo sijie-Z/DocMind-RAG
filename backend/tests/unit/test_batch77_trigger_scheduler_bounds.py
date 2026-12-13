@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 
 import pytest
@@ -118,6 +119,55 @@ async def _seed(factory, *, trigger_count: int) -> list[int]:
         s.add_all(triggers)
         await s.commit()
         return [trigger.id for trigger in triggers]
+
+
+async def _seed_multi_org(factory, org_counts: dict[int, int], *, org2_delay_seconds: int = 60):
+    """每个组织一个 workflow/user；org1 行更早、org2 行更晚（检验队头阻塞）。"""
+    async with factory() as s:
+        trigger_ids: dict[int, list[int]] = {}
+        for org_id in org_counts:
+            s.add(Organization(id=org_id, name=f"Org{org_id}", owner_id=org_id))
+            s.add(
+                User(
+                    id=org_id,
+                    username=f"u{org_id}",
+                    email=f"u{org_id}@example.com",
+                    hashed_password="x",
+                    role="admin",
+                    organization_id=org_id,
+                    is_active=True,
+                )
+            )
+        await s.flush()
+        for org_id in org_counts:
+            workflow = Workflow(
+                id=org_id,
+                name=f"wf{org_id}",
+                flow_data=MIN_FLOW,
+                is_active=True,
+                organization_id=org_id,
+                created_by=org_id,
+            )
+            s.add(workflow)
+            await s.flush()
+            next_run = NOW if org_id == 1 else NOW + timedelta(seconds=org2_delay_seconds)
+            trigger_ids[org_id] = []
+            for _ in range(org_counts[org_id]):
+                trigger = WorkflowTrigger(
+                    organization_id=org_id,
+                    workflow_id=workflow.id,
+                    trigger_type="schedule",
+                    cron="*/5 * * * *",
+                    timezone="UTC",
+                    enabled=True,
+                    next_run_at=next_run,
+                    created_by=org_id,
+                )
+                s.add(trigger)
+                await s.flush()
+                trigger_ids[org_id].append(trigger.id)
+        await s.commit()
+        return trigger_ids
 
 
 class _Clock:
@@ -290,3 +340,95 @@ async def test_trigger_execution_releases_db_session_before_engine_runs(monkeypa
         assert tracked.active == 0, "执行结束后不得残留会话"
     finally:
         await engine.dispose()
+
+
+async def test_global_concurrency_cap_spans_organizations(monkeypatch):
+    """M17：全局上限跨组织生效（组织各自未满也不能超过全局名额）。"""
+    monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_SCAN_BATCH", 200)
+    monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_MAX_GLOBAL_CONCURRENCY", 2)
+    monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_ORGANIZATION", 10)
+    monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_WORKFLOW", 50)
+    engine, factory = await _factory(monkeypatch)
+    try:
+        await _seed_multi_org(factory, {1: 10, 2: 10}, org2_delay_seconds=0)
+        executor = _GateExecutor()  # gate 未开：名额保持占用
+        scheduler = _scheduler(factory, executor=executor)
+        fired = await scheduler.tick_once(NOW + timedelta(seconds=1))
+        assert len(fired) == 2, f"全局上限 2，实际发起 {len(fired)}"
+        assert scheduler.in_flight_count == 2
+        orgs = await _trigger_orgs(factory, fired)
+        assert orgs == {1, 2}, "全局名额必须跨组织分配（round-robin），不能只给第一个组织"
+        executor.gate.set()
+        await scheduler.wait_for_idle()
+    finally:
+        await engine.dispose()
+
+
+async def test_org_cap_does_not_block_other_organizations(monkeypatch):
+    """F5：组织 A 达上限时不能 break——组织 B 的到点行仍须执行。"""
+    monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_SCAN_BATCH", 200)
+    monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_MAX_GLOBAL_CONCURRENCY", 10)
+    # 组织 1 与组织 2 各 2 个名额：组织 1 大量行在前，round-robin 仍应让
+    # 组织 2 拿到 2 个名额；只按 next_run_at 排序会把组织 2 挤出扫描窗口。
+    monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_ORGANIZATION", 2)
+    monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_WORKFLOW", 50)
+    engine, factory = await _factory(monkeypatch)
+    try:
+        trigger_ids = await _seed_multi_org(factory, {1: 500, 2: 5})
+        executor = _GateExecutor()
+        scheduler = _scheduler(factory, executor=executor)
+        fired = await scheduler.tick_once(NOW + timedelta(seconds=120))
+        assert trigger_ids[2][0] in fired, (
+            "组织 1 的积压占满扫描窗口，组织 2 被队头阻塞（缺少 round-robin）"
+        )
+        assert len(fired) == 4, f"组织上限 2+2，实际发起 {len(fired)}"
+        executor.gate.set()
+        await scheduler.wait_for_idle()
+    finally:
+        await engine.dispose()
+
+
+async def test_tick_continues_past_a_full_org(monkeypatch):
+    """F5：遇到已达上限的组织必须 continue（break 会直接饿死后面的组织）。"""
+    monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_SCAN_BATCH", 200)
+    monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_MAX_GLOBAL_CONCURRENCY", 10)
+    monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_ORGANIZATION", 1)
+    monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_WORKFLOW", 50)
+    engine, factory = await _factory(monkeypatch)
+    try:
+        trigger_ids = await _seed_multi_org(factory, {1: 10, 2: 1})
+        executor = _GateExecutor()
+        scheduler = _scheduler(factory, executor=executor)
+        # 预置组织 1 已占满名额（模拟上一 tick 的在途任务）。
+        dummy = asyncio.create_task(asyncio.sleep(60))
+        scheduler._in_flight[-1] = dummy
+        scheduler._in_flight_by_org[1] = 1
+        try:
+            fired = await scheduler.tick_once(NOW + timedelta(seconds=120))
+        finally:
+            dummy.cancel()
+            await asyncio.gather(dummy, return_exceptions=True)
+        assert trigger_ids[2][0] in fired, (
+            "组织 1 已满时 break 会饿死组织 2；必须 continue 继续扫描其它组织"
+        )
+        assert fired == [trigger_ids[2][0]]
+        executor.gate.set()
+        await scheduler.wait_for_idle()
+    finally:
+        await engine.dispose()
+
+
+async def _trigger_orgs(factory, trigger_ids: list[int]) -> set[int]:
+    async with factory() as s:
+        rows = (
+            (
+                await s.execute(
+                    select(WorkflowTrigger.organization_id).where(
+                        WorkflowTrigger.id.in_(trigger_ids)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return {int(org) for org in rows}

@@ -188,14 +188,21 @@ class WorkflowTriggerScheduler:
             due = await self._load_due(now)
             fired: list[int] = []
             for row in due:
-                if self._at_capacity(row.organization_id):
+                if self._global_at_capacity():
                     logger.info(
-                        "工作流触发器调度：并发上限已达（global=%s，org=%s），"
+                        "工作流触发器调度：全局并发上限已达（global=%s），"
                         "本 tick 剩余到点触发器留待后续",
                         self.in_flight_count,
-                        self._org_in_flight(row.organization_id),
                     )
                     break
+                if self._org_at_capacity(row.organization_id):
+                    # 批次七十七复审 F5：只跳过已达上限的组织，不能 break——
+                    # 否则一个组织的积压会阻塞其它组织的到点运行（队头阻塞）。
+                    logger.debug(
+                        "工作流触发器调度：组织 %s 并发上限已达，跳过该行",
+                        row.organization_id,
+                    )
+                    continue
                 claim = await self._claim(row, now)
                 if claim is None:
                     continue
@@ -221,10 +228,16 @@ class WorkflowTriggerScheduler:
     def _org_in_flight(self, org_id: int) -> int:
         return int(self._in_flight_by_org.get(int(org_id), 0))
 
-    def _at_capacity(self, org_id: int) -> bool:
+    def _global_at_capacity(self) -> bool:
         global_limit = max(1, int(settings.WORKFLOW_TRIGGER_MAX_GLOBAL_CONCURRENCY))
+        return self.in_flight_count >= global_limit
+
+    def _org_at_capacity(self, org_id: int) -> bool:
         org_limit = max(1, int(settings.WORKFLOW_TRIGGER_MAX_CONCURRENT_PER_ORGANIZATION))
-        return self.in_flight_count >= global_limit or self._org_in_flight(org_id) >= org_limit
+        return self._org_in_flight(org_id) >= org_limit
+
+    def _at_capacity(self, org_id: int) -> bool:
+        return self._global_at_capacity() or self._org_at_capacity(org_id)
 
     # ── leader 租约 ────────────────────────────────────────────────
 
@@ -399,30 +412,55 @@ class WorkflowTriggerScheduler:
         return disabled
 
     async def _load_due(self, now: datetime) -> list:
+        """有界扫描到点触发器，按组织轮转（round-robin）返回。
+
+        批次七十七复审 F5：若直接按 ``next_run_at`` 取前 N 行，一个组织的大量
+        积压会占满扫描窗口，其它组织永远进不了本 tick（队头阻塞）。用窗口
+        函数给每个组织内部按 (next_run_at, id) 编号，再按 (org_rank, time)
+        取前 N：每个组织先出第一条，再出第二条……，扫描有界且跨组织公平。
+        """
+        batch = max(1, int(settings.WORKFLOW_TRIGGER_SCAN_BATCH))
+        ranked = (
+            select(
+                WorkflowTrigger.id.label("id"),
+                WorkflowTrigger.organization_id.label("organization_id"),
+                WorkflowTrigger.workflow_id.label("workflow_id"),
+                WorkflowTrigger.cron.label("cron"),
+                WorkflowTrigger.timezone.label("timezone"),
+                WorkflowTrigger.next_run_at.label("next_run_at"),
+                WorkflowTrigger.input_mapping_json.label("input_mapping_json"),
+                func.row_number()
+                .over(
+                    partition_by=WorkflowTrigger.organization_id,
+                    order_by=(WorkflowTrigger.next_run_at, WorkflowTrigger.id),
+                )
+                .label("org_rank"),
+            )
+            .join(Workflow, Workflow.id == WorkflowTrigger.workflow_id)
+            .join(User, User.id == WorkflowTrigger.created_by)
+            .where(
+                WorkflowTrigger.enabled.is_(True),
+                WorkflowTrigger.trigger_type == "schedule",
+                WorkflowTrigger.next_run_at.isnot(None),
+                WorkflowTrigger.next_run_at <= now,
+                Workflow.is_active.is_(True),
+                User.is_active.is_(True),
+            )
+            .subquery("due_triggers")
+        )
         async with self._session() as db:
             result = await db.execute(
                 select(
-                    WorkflowTrigger.id,
-                    WorkflowTrigger.organization_id,
-                    WorkflowTrigger.workflow_id,
-                    WorkflowTrigger.cron,
-                    WorkflowTrigger.timezone,
-                    WorkflowTrigger.next_run_at,
-                    WorkflowTrigger.input_mapping_json,
+                    ranked.c.id,
+                    ranked.c.organization_id,
+                    ranked.c.workflow_id,
+                    ranked.c.cron,
+                    ranked.c.timezone,
+                    ranked.c.next_run_at,
+                    ranked.c.input_mapping_json,
                 )
-                .join(Workflow, Workflow.id == WorkflowTrigger.workflow_id)
-                .join(User, User.id == WorkflowTrigger.created_by)
-                .where(
-                    WorkflowTrigger.enabled.is_(True),
-                    WorkflowTrigger.trigger_type == "schedule",
-                    WorkflowTrigger.next_run_at.isnot(None),
-                    WorkflowTrigger.next_run_at <= now,
-                    Workflow.is_active.is_(True),
-                    User.is_active.is_(True),
-                )
-                .order_by(WorkflowTrigger.next_run_at, WorkflowTrigger.id)
-                # 批次七十五：到点触发器单次领取有界，避免积压时无界扫描。
-                .limit(max(1, int(settings.WORKFLOW_TRIGGER_SCAN_BATCH)))
+                .order_by(ranked.c.org_rank, ranked.c.next_run_at, ranked.c.id)
+                .limit(batch)
             )
             return list(result.all())
 
