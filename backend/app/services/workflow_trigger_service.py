@@ -477,6 +477,9 @@ async def execute_trigger(
             )
 
             execution_payload = dict(input_data or {})
+            # 持久归属标记：运行记录可能被删除/重试覆盖，可见性不能依赖它。
+            execution_payload["_workflow_trigger_id"] = trigger.id
+            execution_payload["_workflow_trigger_creator"] = trigger.created_by
             if is_test:
                 execution_payload["_workflow_trigger_test"] = True
             execution = WorkflowExecution(

@@ -27,7 +27,7 @@ from app.api.v1.endpoints.workflow import (  # noqa: E402
     _require_version_admin,
 )
 from app.core.database import get_db
-from app.core.security import require_scope
+from app.core.security import is_org_admin, require_scope
 from app.core.time_utils import utcnow
 from app.exceptions import NotFoundError, ValidationError
 from app.models.user import User
@@ -494,6 +494,13 @@ async def list_trigger_runs(
 ):
     workflow, _org_id = await _get_visible_workflow(db, workflow_id, current_user, management=True)
     trigger = await _load_trigger(db, workflow.id, trigger_id)
+    # H-04：运行历史含 execution_id/error（触发器执行输出的定位与失败细节），
+    # 只对触发器创建者/组织管理员/平台超管可见；普通成员统一 404 不泄露存在性。
+    if not current_user.is_superuser and trigger.created_by != current_user.id:
+        if workflow.organization_id is None or not await is_org_admin(
+            db, current_user, workflow.organization_id
+        ):
+            raise NotFoundError(detail="触发器不存在")
     rows = (
         (
             await db.execute(

@@ -35,6 +35,7 @@ from app.exceptions import (
     NotFoundError,
     ValidationError,
 )
+from app.models.organization import user_organization
 from app.models.rbac import PermissionType
 from app.models.user import User
 from app.models.workflow import NodeDefinition, Workflow, WorkflowExecution, WorkflowVersion
@@ -287,17 +288,37 @@ def _preflight_raw_flow(raw: Any) -> None:
     _preflight_or_raise(config)
 
 
-async def _trigger_execution_creators(db: AsyncSession, execution_ids: list[int]) -> dict[int, int]:
-    """执行 id → 触发器创建者 id（仅触发器发起的执行）。
+# 触发器执行的持久归属标记（写入 execution.input_data，保留键）。
+# 运行记录会被删除/重试覆盖（trigger delete、test-fire、scheduler retry），
+# 仅靠 workflow_trigger_runs.execution_id 会让旧执行变成「无人认领」而回落到
+# 默认可见——工作流作者即可读到管理员触发器输出。标记随执行记录本身持久化。
+_TRIGGER_CREATOR_MARKER = "_workflow_trigger_creator"
+_TRIGGER_ID_MARKER = "_workflow_trigger_id"
+
+
+def _trigger_marker_creator(execution: WorkflowExecution) -> int | None:
+    data = execution.input_data
+    if not isinstance(data, dict):
+        return None
+    value = data.get(_TRIGGER_CREATOR_MARKER)
+    return value if type(value) is int else None
+
+
+async def _trigger_execution_creators(
+    db: AsyncSession, executions: list[WorkflowExecution]
+) -> dict[int, int]:
+    """执行 id → 触发器创建者 id（运行关联优先，持久标记兜底）。
 
     批次七十五 H-04：触发器执行以工作流所有者身份运行（最小权限），且执行
-    记录只对触发器创建者/组织管理员可见。工作流作者不再因为「工作流是我写的」
-    就能读取管理员为它配置的自动化运行输出。
+    记录只对触发器创建者/组织管理员可见。``workflow_trigger_runs`` 关联可能
+    因触发器删除、test-fire 尚未建运行行、调度重试覆盖而缺失，因此执行
+    创建时同时写入 input_data 标记，保证任何路径都不会回落到默认可见。
     """
-    if not execution_ids:
+    if not executions:
         return {}
     from app.models.workflow_trigger import WorkflowTrigger, WorkflowTriggerRun
 
+    execution_ids = [execution.id for execution in executions]
     rows = (
         await db.execute(
             select(WorkflowTriggerRun.execution_id, WorkflowTrigger.created_by)
@@ -306,29 +327,71 @@ async def _trigger_execution_creators(db: AsyncSession, execution_ids: list[int]
             .order_by(WorkflowTriggerRun.id)
         )
     ).all()
-    return {
+    creators = {
         int(execution_id): int(created_by)
         for execution_id, created_by in rows
         if execution_id is not None and created_by is not None
     }
+    for execution in executions:
+        if execution.id in creators:
+            continue
+        marker = _trigger_marker_creator(execution)
+        if marker is not None:
+            creators[execution.id] = marker
+    return creators
 
 
 async def _assert_trigger_execution_visible(
     db: AsyncSession,
-    execution_id: int,
+    execution: WorkflowExecution,
     current_user: User,
     org_id: int | None,
 ) -> None:
     """触发器执行的额外可见性：创建者 / 组织管理员 / 平台超管。"""
     if current_user.is_superuser:
         return
-    creators = await _trigger_execution_creators(db, [execution_id])
-    creator_id = creators.get(int(execution_id))
+    creators = await _trigger_execution_creators(db, [execution])
+    creator_id = creators.get(execution.id)
     if creator_id is None or creator_id == current_user.id:
         return
     if org_id is not None and await is_org_admin(db, current_user, org_id):
         return
     raise NotFoundError(detail="执行记录不存在")
+
+
+async def _resolve_execution_actor(
+    db: AsyncSession,
+    execution: WorkflowExecution,
+    workflow: Workflow,
+    current_user: User,
+) -> User:
+    """恢复/HITL 续跑的执行主体 = 原执行主体（触发器已改为工作流所有者）。
+
+    审批人只负责授权，不得把自己的 ACL 带进他人工作流：复用 ``executed_by``
+    （历史执行回退到 workflow.created_by），并校验主体仍 active 且仍属于执行
+    组织。**触发器发起**的执行在主体失效时 fail-closed；历史手工执行在没有
+    可解析主体时回退审批人（兼容旧数据/轻量测试替身，不涉及触发器 ACL）。
+    """
+    trigger_creators = await _trigger_execution_creators(db, [execution])
+    is_trigger_execution = execution.id in trigger_creators
+    actor_id = execution.executed_by if execution.executed_by is not None else workflow.created_by
+    actor = await db.get(User, int(actor_id)) if actor_id is not None else None
+    if actor is None or not actor.is_active:
+        if is_trigger_execution:
+            raise AuthorizationError("原执行主体已停用，无法恢复")
+        return current_user
+    if execution.organization_id is not None:
+        membership = await db.execute(
+            select(user_organization.c.user_id).where(
+                user_organization.c.user_id == actor.id,
+                user_organization.c.organization_id == execution.organization_id,
+            )
+        )
+        if membership.first() is None and actor.organization_id != execution.organization_id:
+            if is_trigger_execution:
+                raise AuthorizationError("原执行主体已不在该组织，无法恢复")
+            return current_user
+    return actor
 
 
 async def _get_visible_execution(
@@ -354,7 +417,7 @@ async def _get_visible_execution(
     if not await is_org_admin(db, current_user, org_id) and workflow.created_by != current_user.id:
         raise NotFoundError(detail="执行记录不存在")
     # H-04：触发器发起的执行额外限制为触发器创建者/组织管理员可见。
-    await _assert_trigger_execution_visible(db, execution.id, current_user, org_id)
+    await _assert_trigger_execution_visible(db, execution, current_user, org_id)
     return execution, workflow
 
 
@@ -863,7 +926,7 @@ async def list_executions(
     # 列表里不展示（与执行详情同一可见性口径）。total 是 SQL 计数，
     # 可能包含被隐藏的行——仅用于分页提示，不承载内容。
     if not current_user.is_superuser:
-        creators = await _trigger_execution_creators(db, [e.id for e, _ in rows])
+        creators = await _trigger_execution_creators(db, [e for e, _ in rows])
         admin = await is_org_admin(db, current_user, org_id)
         rows = [
             (e, version_number)
@@ -1857,7 +1920,7 @@ async def list_paused_executions(
     # H-04：触发器发起的暂停执行（含 resume_token 能力）只对触发器创建者/
     # 组织管理员可见；工作流作者不能读取管理员触发器的待审批运行。
     trigger_creators = await _trigger_execution_creators(
-        db, [execution.id for execution, _name in rows]
+        db, [execution for execution, _name in rows]
     )
 
     items: list[dict[str, Any]] = []
@@ -2040,10 +2103,14 @@ async def _resume_or_reject(
         raise NotFoundError(detail="执行记录不存在")
 
     completed_outputs = await load_completed_node_outputs(db, execution.id)
+    # H-04：审批人只授权，续跑仍以**原执行主体**的 ACL 运行；触发器执行
+    # 的 executed_by 已是工作流所有者，因此不会把审批人的管理员 ACL 带进
+    # 他人工作流的后续节点。
+    actor = await _resolve_execution_actor(db, execution, workflow, current_user)
     engine = WorkflowEngine(
         config,
         organization_id=execution.organization_id,
-        user_id=current_user.id,
+        user_id=actor.id,
         session_id=_workspace_session_from_input(execution.input_data),
         workflow_id=execution.workflow_id,
         execution_id=execution.id,
@@ -2051,7 +2118,7 @@ async def _resume_or_reject(
         completed_node_outputs=completed_outputs,
         approval_decision="approved" if decision == "approve" else "rejected",
         approval_comment=comment or "",
-        quota_check=_workflow_quota_check(execution.organization_id, current_user.id),
+        quota_check=_workflow_quota_check(execution.organization_id, actor.id),
     )
     checkpoint_cb, node_run_cb, heartbeat_cb, write_lock = _execution_db_callbacks(
         db, execution_id=execution.id, workflow_id=execution.workflow_id
@@ -2062,7 +2129,7 @@ async def _resume_or_reject(
     engine.set_subworkflow_runner(
         _make_subworkflow_runner(
             db,
-            current_user=current_user,
+            current_user=actor,
             effective_org_id=execution.organization_id,
             lock=write_lock,
         )
@@ -2075,7 +2142,7 @@ async def _resume_or_reject(
         engine=engine,
         db=db,
         organization_id=execution.organization_id,
-        user_id=current_user.id,
+        user_id=actor.id,
         request=request,
     )
 
@@ -2280,7 +2347,7 @@ async def get_execution(
         ):
             raise NotFoundError(detail="执行记录不存在")
         # H-04：触发器发起的执行只对触发器创建者/组织管理员可见。
-        await _assert_trigger_execution_visible(db, execution.id, current_user, org_id)
+        await _assert_trigger_execution_visible(db, execution, current_user, org_id)
 
     # 批次五十一：执行绑定版本号；历史执行（version_id NULL）如实返回 None，
     # 前端显示「未知版本」，绝不按当前草稿猜测。

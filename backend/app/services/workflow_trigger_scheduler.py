@@ -120,6 +120,9 @@ class WorkflowTriggerScheduler:
         self._sleep = sleep or asyncio.sleep
         self._lock = asyncio.Lock()
         self._in_flight: dict[int, asyncio.Task] = {}
+        # 对账轮转游标：LIMIT 不能总是从 id 最小的一批开始，否则有效触发器
+        # 长期占满窗口、后面失效的触发器永远得不到停用（批次七十五复审）。
+        self._reconcile_cursor: int = 0
 
     def now(self) -> datetime:
         return as_naive_utc(self._clock())
@@ -208,18 +211,34 @@ class WorkflowTriggerScheduler:
                     finished_at=now,
                 )
             )
-            rows = (
-                await db.execute(
+            batch = max(1, int(settings.WORKFLOW_TRIGGER_SCAN_BATCH))
+
+            def _reconcile_stmt():
+                return (
                     select(WorkflowTrigger, Workflow, User)
                     .outerjoin(Workflow, Workflow.id == WorkflowTrigger.workflow_id)
                     .outerjoin(User, User.id == WorkflowTrigger.created_by)
                     .where(WorkflowTrigger.enabled.is_(True))
                     .order_by(WorkflowTrigger.id)
-                    # 批次七十五：单次对账扫描有界；失效触发器被停用后
-                    # 自然退出后续扫描，积压逐步消化。
-                    .limit(max(1, int(settings.WORKFLOW_TRIGGER_SCAN_BATCH)))
                 )
-            ).all()
+
+            stmt = _reconcile_stmt()
+            if self._reconcile_cursor:
+                stmt = stmt.where(WorkflowTrigger.id > self._reconcile_cursor)
+            rows = list((await db.execute(stmt.limit(batch))).all())
+            if len(rows) < batch and self._reconcile_cursor:
+                # 环形扫描：越过末尾后从头补齐，保证每条启用触发器都会在
+                # 有限个 tick 内被对账（失效项停用后自然退出集合）。
+                wrapped = (
+                    _reconcile_stmt()
+                    .where(WorkflowTrigger.id <= self._reconcile_cursor)
+                    .limit(batch - len(rows))
+                )
+                rows.extend((await db.execute(wrapped)).all())
+            if rows:
+                self._reconcile_cursor = int(rows[-1][0].id)
+            else:
+                self._reconcile_cursor = 0
             # 批次七十五 M-12：创建者离组后自动停用（不能以离组用户身份
             # 继续消费组织资源）。成员关系一次性批量查询，避免逐行 N+1。
             user_ids = {int(t.created_by) for t, _w, _u in rows if t.created_by is not None}

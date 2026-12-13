@@ -148,3 +148,55 @@ async def test_due_scan_is_bounded(monkeypatch):
         assert len(due) == 2
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_rotation_prevents_limit_starvation(monkeypatch):
+    """LIMIT 不能永远卡在前 N 条有效触发器上，否则后面的失效项永不处理。"""
+    engine, factory = await _setup()
+    try:
+        async with factory() as session:
+            # 1-4 有效（成员 2），5 失效（创建者 1 已离组）。
+            for index in range(4):
+                session.add(
+                    WorkflowTrigger(
+                        id=index + 1,
+                        organization_id=1,
+                        workflow_id=1,
+                        trigger_type="schedule",
+                        cron="*/5 * * * *",
+                        timezone="UTC",
+                        enabled=True,
+                        next_run_at=NOW,
+                        created_by=2,
+                    )
+                )
+            session.add(
+                WorkflowTrigger(
+                    id=5,
+                    organization_id=1,
+                    workflow_id=1,
+                    trigger_type="schedule",
+                    cron="*/5 * * * *",
+                    timezone="UTC",
+                    enabled=True,
+                    next_run_at=NOW,
+                    created_by=1,
+                )
+            )
+            await session.commit()
+
+        monkeypatch.setattr(settings, "WORKFLOW_TRIGGER_SCAN_BATCH", 2)
+        scheduler = _scheduler(factory)
+        disabled: list[int] = []
+        for _ in range(5):
+            disabled.extend(await scheduler._reconcile(NOW))
+            if 5 in disabled:
+                break
+        assert 5 in disabled, disabled
+
+        async with factory() as session:
+            row = await session.get(WorkflowTrigger, 5)
+            assert row is not None and row.enabled is False
+    finally:
+        await engine.dispose()
