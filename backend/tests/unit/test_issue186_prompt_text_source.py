@@ -48,6 +48,20 @@
 
 import json
 from types import SimpleNamespace
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _passthrough_citation_verification(monkeypatch):
+    """本文件测 prompt 正文来源；存储原文独立核验由 batch79 用例覆盖。"""
+
+    async def _identity(results, **_kwargs):
+        return list(results)
+
+    monkeypatch.setattr("app.agent.core_tools._verify_agent_sources", _identity)
+
+
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -340,6 +354,8 @@ async def test_agent_tool_prefers_prompt_text():
             "snippet": "SNIPPET-ONLY",
             "text": full,
             "prompt_text": full,
+            "original_text": full,
+            "text_provenance": "parser_original",
             "document_id": "d1",
         }
     ]
@@ -389,6 +405,8 @@ async def test_agent_tool_preserves_complete_late_response_clause():
             "filename": "security.md",
             "snippet": full[:260],
             "prompt_text": full,
+            "original_text": full,
+            "text_provenance": "parser_original",
             "document_id": "doc-security",
         }
     ]
@@ -431,6 +449,8 @@ async def test_agent_tool_fair_budget_preserves_clause_after_three_long_chunks()
             "score": 0.9,
             "filename": f"filler-{index}.pdf",
             "prompt_text": long_text,
+            "original_text": long_text,
+            "text_provenance": "parser_original",
             "document_id": f"filler-{index}",
         }
         for index in range(3)
@@ -440,6 +460,8 @@ async def test_agent_tool_fair_budget_preserves_clause_after_three_long_chunks()
             "score": 0.8,
             "filename": "security.md",
             "prompt_text": target,
+            "original_text": target,
+            "text_provenance": "parser_original",
             "document_id": "doc-security",
         }
     )

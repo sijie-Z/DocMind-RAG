@@ -1,0 +1,219 @@
+"""Independent citation verification against the stored parser original.
+
+Generation used to prove a quote by locating it in the very retrieval text that
+produced it (a tautology): a drifted/poisoned Elasticsearch snapshot could pass
+because it was compared with itself. This service re-reads the authoritative
+``document_chunks`` row (parser original + hash + document version + content
+fingerprint) and only then lets a citation be marked ``verified``.
+
+Fail-closed contract:
+
+- stored chunk/original unavailable -> strict drops the result, compat demotes
+  it to ``legacy_unverified`` (never evidence);
+- snapshot hash/version/fingerprint drift -> strict drops, compat demotes;
+- a precomputed quote (cache/agent payload) must locate in the stored text.
+
+Counters ``citation_legacy_sources_total`` and
+``citation_verification_total`` expose rollout health (see
+``docs/reliability/citation-rollout.md``).
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.prometheus import CITATION_LEGACY_SOURCES, CITATION_VERIFICATION_TOTAL
+from app.rag.citation_integrity import (
+    chunk_text_sha256,
+    locate_quote,
+    quote_sha256,
+)
+from app.rag.source_provenance import (
+    LEGACY_UNVERIFIED,
+    PARSER_ORIGINAL,
+    STRICT,
+    normalize_mode,
+    provenance_of,
+)
+from app.services.citation_state_service import load_current_chunk_state
+
+logger = logging.getLogger(__name__)
+
+
+def _chunk_id_of(source: dict[str, Any]) -> str | None:
+    value = source.get("chunk_id", source.get("chunkId"))
+    return str(value) if value else None
+
+
+def _document_id_of(source: dict[str, Any]) -> str | None:
+    value = source.get("document_id", source.get("documentId"))
+    return str(value) if value else None
+
+
+def _demote_to_legacy(source: dict[str, Any]) -> dict[str, Any]:
+    """Keep the row for explicit compat mode, but strip its evidence claim."""
+    demoted = dict(source)
+    demoted["text_provenance"] = LEGACY_UNVERIFIED
+    demoted["textProvenance"] = LEGACY_UNVERIFIED
+    demoted["original_text"] = None
+    demoted["verified"] = False
+    demoted["stale"] = False
+    demoted["live_source_stale"] = False
+    demoted["liveSourceStale"] = False
+    demoted["citation_verification"] = "source_unavailable"
+    return demoted
+
+
+def _verify_one(
+    source: dict[str, Any],
+    state: dict[str, Any] | None,
+) -> tuple[str, str | None]:
+    """Return (outcome, reason) for one parser-original retrieval result."""
+    if state is None:
+        return "source_unavailable", "source_unavailable"
+    stored_text = state.get("original_text")
+    if not isinstance(stored_text, str) or not stored_text.strip():
+        return "source_unavailable", "source_unavailable"
+
+    stored_hash = state.get("chunk_sha256") or chunk_text_sha256(stored_text)
+    if state.get("chunk_sha256") and state["chunk_sha256"] != chunk_text_sha256(stored_text):
+        # The DB row itself is inconsistent; never treat it as evidence.
+        return "snapshot_drift", "stored_hash_mismatch"
+
+    snapshot_text = source.get("original_text")
+    if isinstance(snapshot_text, str) and snapshot_text.strip():
+        if chunk_text_sha256(snapshot_text) != stored_hash:
+            return "snapshot_drift", "snapshot_hash_changed"
+
+    result_document_id = _document_id_of(source)
+    stored_document_id = state.get("document_id")
+    if result_document_id and stored_document_id and result_document_id != stored_document_id:
+        return "snapshot_drift", "document_id_changed"
+
+    cited_version = source.get("document_version")
+    stored_version = state.get("document_version")
+    if cited_version is not None and stored_version is not None:
+        if int(cited_version) != int(stored_version):
+            return "snapshot_drift", "document_version_changed"
+
+    cited_fingerprint = source.get(
+        "document_process_fingerprint", source.get("documentProcessFingerprint")
+    )
+    stored_fingerprint = state.get("document_process_fingerprint")
+    if cited_fingerprint and stored_fingerprint and cited_fingerprint != stored_fingerprint:
+        return "snapshot_drift", "document_process_fingerprint_changed"
+
+    # Precomputed quotes (cache/agent envelope) must independently locate in the
+    # stored original; a quote that only matches its own snapshot is not proof.
+    precomputed_quote = source.get("quote")
+    if isinstance(precomputed_quote, str) and precomputed_quote.strip():
+        if not locate_quote(precomputed_quote, stored_text):
+            return "snapshot_drift", "quote_drift"
+        cited_quote_hash = source.get("quote_sha256", source.get("quoteSha256"))
+        if cited_quote_hash and cited_quote_hash != quote_sha256(precomputed_quote):
+            return "snapshot_drift", "quote_hash_mismatch"
+
+    return "verified", None
+
+
+async def verify_retrieval_results(
+    results: list[dict[str, Any]] | None,
+    *,
+    query: str,
+    mode: str | None,
+    db: AsyncSession | None = None,
+    surface: str = "retrieval",
+) -> list[dict[str, Any]]:
+    """Re-read stored sources and drop/demote citations that cannot be proven.
+
+    ``query`` is accepted for call-site symmetry with ``build_citation`` (the
+    stored gate never trusts retrieval-derived text, so it is not used to
+    select the quote); keeping it explicit prevents a future caller from
+    assuming verification is query-relative.
+    """
+    _ = query
+    if not results:
+        return []
+    normalized_mode = normalize_mode(mode)
+    strict = normalized_mode == STRICT
+
+    chunk_ids = [
+        chunk_id
+        for chunk_id in (
+            _chunk_id_of(result) for result in results or [] if isinstance(result, dict)
+        )
+        if chunk_id
+    ]
+
+    close_db = False
+    session = db
+    try:
+        if session is None:
+            from app.core.database import AsyncSessionLocal
+
+            session = AsyncSessionLocal()
+            close_db = True
+        state = await load_current_chunk_state(session, chunk_ids)
+    except Exception:
+        # Cannot re-read the authoritative source: never treat retrieval text as
+        # verified evidence. Compat keeps an explicitly unverified row.
+        logger.exception("citation verification store unavailable (surface=%s)", surface)
+        CITATION_VERIFICATION_TOTAL.labels(surface=surface, result="store_unavailable").inc()
+        if strict:
+            return []
+        return [_demote_to_legacy(result) for result in results if isinstance(result, dict)]
+    finally:
+        if close_db and session is not None:
+            await session.close()
+
+    verified_results: list[dict[str, Any]] = []
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        provenance = provenance_of(result)
+        if provenance != PARSER_ORIGINAL:
+            if strict:
+                CITATION_LEGACY_SOURCES.labels(surface=surface, reason="legacy_marker").inc()
+                continue
+            verified_results.append(dict(result))
+            continue
+
+        chunk_id = _chunk_id_of(result)
+        state_for_result = state.get(chunk_id) if chunk_id else None
+        outcome, reason = _verify_one(result, state_for_result)
+        CITATION_VERIFICATION_TOTAL.labels(surface=surface, result=outcome).inc()
+        if outcome != "verified":
+            CITATION_LEGACY_SOURCES.labels(
+                surface=surface, reason=reason or "source_unavailable"
+            ).inc()
+            if strict:
+                continue
+            verified_results.append(_demote_to_legacy(result))
+            continue
+
+        assert state_for_result is not None
+        stored_text = state_for_result["original_text"]
+        stored_hash = state_for_result.get("chunk_sha256") or chunk_text_sha256(stored_text)
+        stored_version = state_for_result.get("document_version")
+        verified_result = dict(result)
+        # Replace retrieval-derived evidence with the authoritative stored
+        # original; every downstream citation is built from this text.
+        verified_result["original_text"] = stored_text
+        verified_result["text_provenance"] = PARSER_ORIGINAL
+        if not _document_id_of(verified_result):
+            verified_result["document_id"] = state_for_result.get("document_id")
+        verified_result["chunk_sha256"] = stored_hash
+        verified_result["document_version"] = stored_version
+        verified_result["document_process_fingerprint"] = state_for_result.get(
+            "document_process_fingerprint"
+        )
+        verified_result["document_content_sha256"] = state_for_result.get("document_content_sha256")
+        verified_result["citation_verification"] = "verified"
+        verified_results.append(verified_result)
+    return verified_results
+
+
+__all__ = ["verify_retrieval_results"]

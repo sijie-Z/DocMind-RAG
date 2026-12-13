@@ -34,6 +34,7 @@ from app.rag.citation_integrity import (
     chunk_text_sha256,
     deterministic_chunk_id,
     document_content_sha256,
+    document_process_fingerprint,
     next_document_version,
 )
 from app.rag.source_provenance import PARSER_ORIGINAL
@@ -824,6 +825,12 @@ class DocumentProcessor:
             # 显式标记。
             "document_version": int(getattr(doc, "version_seq", 1) or 1),
             "chunk_sha256": chunk_data.get("_chunk_sha256"),
+            # 批次 79：文档内容/处理契约指纹随命中返回，读路径据此检测
+            # 「版本号没变但处理契约/内容指纹变了」的引用过期。
+            "document_content_sha256": getattr(doc, "content_sha256", None),
+            "document_process_fingerprint": document_process_fingerprint(
+                getattr(doc, "version_seq", 1), getattr(doc, "content_sha256", None)
+            ),
             "start_pos": chunk_data.get("start_pos"),
             "end_pos": chunk_data.get("end_pos"),
             "section_title": metadata.get("section_title"),

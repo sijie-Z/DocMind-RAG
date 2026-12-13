@@ -338,6 +338,7 @@ async def search_knowledge(
             debug=request.debug,
             viewer_user_id=current_user.id,
             rerank_status_sink=rerank_status,
+            db=db,
         )
         elapsed = time.perf_counter() - _t0
 

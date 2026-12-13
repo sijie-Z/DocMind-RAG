@@ -78,7 +78,7 @@ from app.rag.source_provenance import (
 from app.schemas.chat import ChatSessionCreate, ChatShareCreate, ChatStreamRequest, FeedbackRequest
 from app.services.audit_service import audit_service
 from app.services.chat_service import RAGEvent, run_rag_pipeline
-from app.services.citation_state_service import enrich_message_sources
+from app.services.citation_state_service import enrich_message_sources, parse_message_meta
 from app.services.document_preview import TEXT_PROVENANCE_MIXED
 from app.services.llm_settings_service import cache_scope, resolve_for_user
 from app.services.organization_settings_service import organization_settings_service
@@ -220,6 +220,8 @@ def _extract_agent_sources(tool_result: str, sources: list[dict]) -> None:
                                 "quote",
                                 "quoteSha256",
                                 "chunkSha256",
+                                "documentProcessFingerprint",
+                                "liveSourceStale",
                             )
                             if key in item
                         },
@@ -251,7 +253,9 @@ def _extract_agent_sources(tool_result: str, sources: list[dict]) -> None:
                     "textProvenance": provenance_of({}),
                     # 批次 66：旧纯文本格式没有可核验身份，显式标记。
                     "quote": "",
+                    "documentProcessFingerprint": None,
                     "stale": False,
+                    "liveSourceStale": False,
                     "verified": False,
                 }
             )
@@ -620,7 +624,9 @@ _PUBLIC_SOURCE_FIELDS = frozenset(
         "quote",
         "quoteSha256",
         "chunkSha256",
+        "documentProcessFingerprint",
         "stale",
+        "liveSourceStale",
         "stale_reasons",
         "verified",
         "textProvenance",
@@ -869,14 +875,11 @@ async def get_shared_conversation(
             "sources": [],
         }
         if msg.meta_data and msg.message_type == MessageType.ASSISTANT:
-            try:
-                meta = json.loads(msg.meta_data)
-                if isinstance(meta, dict) and isinstance(meta.get("sources"), list):
-                    item["sources"] = [
-                        source for source in meta["sources"] if isinstance(source, dict)
-                    ]
-            except (TypeError, ValueError):
-                pass
+            # 批次 79：dict 形状的 legacy meta_data 也必须解析；此前按 JSON
+            # 字符串强解会静默丢掉整张来源卡。
+            meta = parse_message_meta(msg.meta_data)
+            if isinstance(meta.get("sources"), list):
+                item["sources"] = [source for source in meta["sources"] if isinstance(source, dict)]
         snapshot.append(item)
 
     # 批次 66：对旧记录补 legacy 标记，并按当前 chunk hash/版本标记 stale；
@@ -1001,19 +1004,24 @@ async def get_conversation(
         parsed_messages: list[tuple[ChatMessage, Any]] = []
         all_file_ids: set[str] = set()
         for msg in messages:
+            # 批次 79：同时接受已反序列化的 dict 与 JSON 字符串；字符串解析失败
+            # 仍必须带堆栈留痕（不得把坏元数据静默降级）。
             meta: Any = None
             if msg.meta_data:
-                try:
-                    meta = json.loads(msg.meta_data)
-                except Exception:
-                    # 单条消息的脏元数据（非 JSON、file_ids 形状异常等）不得拖垮
-                    # 整段历史 —— 保留逐消息隔离，但必须带堆栈留痕。
-                    logger.exception(
-                        "解析历史消息元数据失败（message=%s, conversation=%s），"
-                        "该条消息的附件/来源降级为空",
-                        log_safe(msg.id),
-                        log_safe(conversation_id),
-                    )
+                if isinstance(msg.meta_data, dict):
+                    meta = msg.meta_data
+                else:
+                    try:
+                        meta = json.loads(msg.meta_data)
+                    except Exception:
+                        # 单条消息的脏元数据（非 JSON、file_ids 形状异常等）不得拖垮
+                        # 整段历史 —— 保留逐消息隔离，但必须带堆栈留痕。
+                        logger.exception(
+                            "解析历史消息元数据失败（message=%s, conversation=%s），"
+                            "该条消息的附件/来源降级为空",
+                            log_safe(msg.id),
+                            log_safe(conversation_id),
+                        )
             parsed_messages.append((msg, meta))
             if (
                 isinstance(meta, dict)

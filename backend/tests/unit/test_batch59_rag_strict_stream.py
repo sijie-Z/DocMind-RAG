@@ -31,6 +31,16 @@ from app.rag.errors import LLMStreamInterruptedError
 from app.services.chat_service import RAGEvent, run_rag_pipeline
 
 
+@pytest.fixture(autouse=True)
+def _passthrough_citation_verification(monkeypatch):
+    """本文件用假 session 测 RAG 边界；存储原文独立核验由 batch79 用例覆盖。"""
+
+    async def _identity(results, **_kwargs):
+        return list(results)
+
+    monkeypatch.setattr("app.services.chat_service.verify_retrieval_results", _identity)
+
+
 def _hit(chunk_id: str = "d1_c1") -> dict:
     return {
         "chunk_id": chunk_id,

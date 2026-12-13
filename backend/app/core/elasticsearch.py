@@ -174,6 +174,9 @@ def _source_provenance_mapping_properties() -> dict:
         # 引用层回退 document_version=1 并从原文计算 chunk hash，不冒充新版本。
         "document_version": {"type": "integer"},
         "chunk_sha256": {"type": "keyword"},
+        # 批次 79：内容/处理契约指纹（读路径/核验服务据此检测引用过期）。
+        "document_content_sha256": {"type": "keyword"},
+        "document_process_fingerprint": {"type": "keyword"},
         "start_pos": {"type": "integer"},
         "end_pos": {"type": "integer"},
     }

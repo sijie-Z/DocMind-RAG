@@ -365,6 +365,8 @@ _HIT_SOURCE_FIELDS = [
     "chunk_index",
     "document_version",
     "chunk_sha256",
+    "document_content_sha256",
+    "document_process_fingerprint",
     "start_pos",
     "end_pos",
     "section_title",
@@ -1181,6 +1183,8 @@ class HybridRetriever:
                         # 批次 66：稳定引用身份（旧索引缺字段时为 None）
                         "document_version": source.get("document_version"),
                         "chunk_sha256": source.get("chunk_sha256"),
+                        "document_content_sha256": source.get("document_content_sha256"),
+                        "document_process_fingerprint": source.get("document_process_fingerprint"),
                         "start_pos": source.get("start_pos"),
                         "end_pos": source.get("end_pos"),
                         # #197：PDF 页码透传（非 PDF / 旧索引为 None）

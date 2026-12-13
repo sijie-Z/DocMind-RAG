@@ -43,6 +43,18 @@ from app.services import organization_settings_service, public_kb_service
 ORG = 1
 OTHER_ORG = 2
 USER = 1
+
+
+@pytest.fixture(autouse=True)
+def _passthrough_citation_verification(monkeypatch):
+    """本文件用合成命中测匿名聊天契约；存储原文核验由 batch79 用例覆盖。"""
+
+    async def _identity(results, **_kwargs):
+        return list(results)
+
+    monkeypatch.setattr("app.services.public_kb_service.verify_retrieval_results", _identity)
+
+
 KB = "kb-main"
 OTHER_KB = "kb-other"
 
@@ -572,7 +584,9 @@ async def test_whitelist_second_filter_and_read_time_document_status(
             "quote",
             "quote_sha256",
             "chunk_sha256",
+            "document_process_fingerprint",
             "stale",
+            "live_source_stale",
             "verified",
             "text_provenance",
         }

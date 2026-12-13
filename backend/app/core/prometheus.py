@@ -256,6 +256,19 @@ def _build_metrics() -> dict[str, Any]:
         "Context precision",
         buckets=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
     )
+    # 批次 79：引用核验/legacy 滚动的健康口径。surface 区分 chat/agent/search/
+    # public_kb/read；reason 区分 legacy_marker/source_unavailable/snapshot_drift
+    # 等。strict 迁移期间「legacy 还有多少」必须可观测，而不是只看拒答率。
+    m["CITATION_LEGACY_SOURCES"] = Counter(
+        "citation_legacy_sources_total",
+        "Citations served without a verifiable stored parser original",
+        ["surface", "reason"],
+    )
+    m["CITATION_VERIFICATION_TOTAL"] = Counter(
+        "citation_verification_total",
+        "Independent citation source verification decisions",
+        ["surface", "result"],
+    )
     m["AGENT_PLANNING_TOTAL"] = Counter("agent_planning_total", "Total planning attempts")
     m["AGENT_PLANNING_LATENCY"] = Histogram(
         "agent_planning_latency_seconds",
@@ -447,6 +460,8 @@ RAG_EVAL_TOTAL = _LazyMetric("RAG_EVAL_TOTAL")
 RAG_EVAL_FAITHFULNESS = _LazyMetric("RAG_EVAL_FAITHFULNESS")
 RAG_EVAL_RELEVANCY = _LazyMetric("RAG_EVAL_RELEVANCY")
 RAG_EVAL_CONTEXT_PRECISION = _LazyMetric("RAG_EVAL_CONTEXT_PRECISION")
+CITATION_LEGACY_SOURCES = _LazyMetric("CITATION_LEGACY_SOURCES")
+CITATION_VERIFICATION_TOTAL = _LazyMetric("CITATION_VERIFICATION_TOTAL")
 AGENT_PLANNING_TOTAL = _LazyMetric("AGENT_PLANNING_TOTAL")
 AGENT_PLANNING_LATENCY = _LazyMetric("AGENT_PLANNING_LATENCY")
 AGENT_EXECUTION_STEPS = _LazyMetric("AGENT_EXECUTION_STEPS")

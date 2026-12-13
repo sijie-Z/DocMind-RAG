@@ -37,6 +37,16 @@ KB = "kb-main"
 OTHER_KB = "kb-other"
 
 
+@pytest.fixture(autouse=True)
+def _passthrough_citation_verification(monkeypatch):
+    """本文件测白名单/隔离；存储原文独立核验由 batch79 用例覆盖。"""
+
+    async def _identity(results, **_kwargs):
+        return list(results)
+
+    monkeypatch.setattr("app.services.public_kb_service.verify_retrieval_results", _identity)
+
+
 def _doc(
     doc_id: str,
     *,
@@ -428,7 +438,9 @@ async def test_public_search_filters_whitelist_and_hides_internal_fields(db_fact
             "quote",
             "quote_sha256",
             "chunk_sha256",
+            "document_process_fingerprint",
             "stale",
+            "live_source_stale",
             "verified",
             "text_provenance",
         }

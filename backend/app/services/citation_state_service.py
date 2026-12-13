@@ -9,14 +9,17 @@ the citation to the new text.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.prometheus import CITATION_LEGACY_SOURCES
 from app.models.document import Document, DocumentChunk
 from app.rag.citation_integrity import (
     chunk_text_sha256,
+    document_process_fingerprint,
     mark_stale,
     normalize_stored_citation,
 )
@@ -27,6 +30,25 @@ MAX_ENRICH_CHUNKS = 500  # 单批 IN(...) 大小；分页处理，绝不截断�
 def _chunk_id_of(source: dict[str, Any]) -> str | None:
     value = source.get("chunk_id", source.get("chunkId"))
     return str(value) if value else None
+
+
+def parse_message_meta(raw: Any) -> dict[str, Any]:
+    """Parse persisted message metadata tolerantly.
+
+    Production rows store a JSON string, but legacy/fixture rows may already be
+    dicts. Treating a dict as an unparsable string silently dropped every
+    stored source card on export/history/share; this helper accepts both and
+    never raises.
+    """
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
 
 
 async def load_current_chunk_state(
@@ -48,11 +70,13 @@ async def load_current_chunk_state(
             await db.execute(
                 select(
                     DocumentChunk.id,
+                    DocumentChunk.document_id,
                     DocumentChunk.document_version,
                     DocumentChunk.chunk_sha256,
                     DocumentChunk.chunk_text,
                     DocumentChunk.original_text,
                     Document.version_seq,
+                    Document.content_sha256,
                 )
                 .join(Document, Document.id == DocumentChunk.document_id)
                 .where(DocumentChunk.id.in_(batch))
@@ -66,21 +90,34 @@ async def load_current_chunk_state(
             version = row.version_seq
             if version is None:
                 version = row.document_version
+            chunk_hash = row.chunk_sha256 or chunk_text_sha256(text)
             state[str(row.id)] = {
-                "chunk_sha256": row.chunk_sha256 or chunk_text_sha256(text),
+                "chunk_sha256": chunk_hash,
+                "document_id": row.document_id,
                 "document_version": version,
                 "text": text,
+                "original_text": row.original_text,
+                "chunk_text": row.chunk_text,
+                "document_content_sha256": row.content_sha256,
+                "document_process_fingerprint": document_process_fingerprint(
+                    version, row.content_sha256
+                ),
             }
     return state
 
 
 async def enrich_sources_with_current_state(
-    db: AsyncSession, sources: list[dict[str, Any]]
+    db: AsyncSession,
+    sources: list[dict[str, Any]],
+    *,
+    surface: str = "read",
 ) -> list[dict[str, Any]]:
     """Normalize legacy markers and mark stale against current chunks.
 
     Sources without a chunk id cannot be checked; they remain explicitly
-    ``legacy_unverified`` and are not fabricated as stale.
+    ``legacy_unverified`` and are not fabricated as stale. A legacy marker in
+    the normalized record is counted in the citation health metric so strict
+    rollout can observe how much pre-batch-66 evidence is still in circulation.
     """
     normalized = [
         normalize_stored_citation(source) for source in sources if isinstance(source, dict)
@@ -91,14 +128,21 @@ async def enrich_sources_with_current_state(
     for source in normalized:
         chunk_id = _chunk_id_of(source)
         if not chunk_id:
+            CITATION_LEGACY_SOURCES.labels(surface=surface, reason="missing_chunk_id").inc()
             enriched.append(source)
             continue
+        provenance = source.get("textProvenance") or source.get("text_provenance")
+        if provenance != "parser_original":
+            CITATION_LEGACY_SOURCES.labels(surface=surface, reason="legacy_marker").inc()
         enriched.append(mark_stale(source, current_chunk=state.get(chunk_id)))
     return enriched
 
 
 async def enrich_message_sources(
-    db: AsyncSession, messages: list[dict[str, Any]]
+    db: AsyncSession,
+    messages: list[dict[str, Any]],
+    *,
+    surface: str = "read",
 ) -> list[dict[str, Any]]:
     """Enrich every message's ``sources`` list in place (read-only response shaping)."""
     all_sources: list[dict[str, Any]] = []
@@ -108,7 +152,7 @@ async def enrich_message_sources(
             all_sources.extend(source for source in sources if isinstance(source, dict))
     if not all_sources:
         return messages
-    enriched = await enrich_sources_with_current_state(db, all_sources)
+    enriched = await enrich_sources_with_current_state(db, all_sources, surface=surface)
     iterator = iter(enriched)
     for message in messages:
         sources = message.get("sources")

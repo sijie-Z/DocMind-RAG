@@ -1466,6 +1466,86 @@ def _overall_status(services: dict) -> str:
     return "degraded"
 
 
+# ── 批次 79：引用 rollout 健康口径 ─────────────────────────────
+# strict 迁移期间最重要的运维事实是「还有多少分块没有 parser 原文」。
+# /health 只做诊断（恒 200），60 秒缓存避免高频探针反复全表计数；
+# 查询失败返回 unknown，绝不把「查不到」伪装成 0。
+_CITATION_INVENTORY_TTL_SECONDS = 60.0
+_citation_inventory_cache: tuple[float, dict] | None = None
+
+
+async def _citation_inventory_health() -> dict:
+    global _citation_inventory_cache
+    now = time.time()
+    if _citation_inventory_cache is not None:
+        cached_at, cached = _citation_inventory_cache
+        if now - cached_at < _CITATION_INVENTORY_TTL_SECONDS:
+            return dict(cached)
+
+    payload: dict
+    try:
+        # 局部导入是有意的：测试通过 patch("app.core.database.AsyncSessionLocal")
+        # 隔离 DB；模块级导入会让 patch 失效。
+        from sqlalchemy import func, or_, select
+
+        from app.core.config import settings as _settings
+        from app.core.database import AsyncSessionLocal
+        from app.models.document import Document, DocumentChunk
+
+        async with AsyncSessionLocal() as sess:
+            total_chunks = int(
+                (await sess.execute(select(func.count()).select_from(DocumentChunk))).scalar_one()
+                or 0
+            )
+            legacy_chunks = int(
+                (
+                    await sess.execute(
+                        select(func.count())
+                        .select_from(DocumentChunk)
+                        .where(
+                            or_(
+                                DocumentChunk.original_text.is_(None),
+                                DocumentChunk.original_text == "",
+                            )
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            legacy_documents = int(
+                (
+                    await sess.execute(
+                        select(func.count())
+                        .select_from(Document)
+                        .where(
+                            or_(
+                                Document.content_sha256.is_(None),
+                                Document.content_sha256 == "",
+                            )
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+        ratio = (legacy_chunks / total_chunks) if total_chunks else 0.0
+        payload = {
+            "status": "needs_reindex" if legacy_chunks else "ok",
+            "provenance_mode": _settings.RAG_SOURCE_PROVENANCE_MODE,
+            "total_chunks": total_chunks,
+            "legacy_chunks": legacy_chunks,
+            "legacy_documents": legacy_documents,
+            "legacy_ratio": round(ratio, 6),
+        }
+    except Exception as exc:  # noqa: BLE001 — 诊断视图不得因计数失败而 500
+        logger.warning("citation inventory health unavailable: %s", exc)
+        payload = {
+            "status": "unknown",
+            "provenance_mode": getattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "unknown"),
+        }
+    _citation_inventory_cache = (now, dict(payload))
+    return payload
+
+
 # ── 异常处理器（模块级）──────────────────────────────────────────
 
 
@@ -1719,6 +1799,8 @@ def build_app(
             "version": settings.APP_VERSION,
             "services": services,
             "uptime_seconds": round(uptime, 1),
+            # 批次 79：引用 rollout 健康（legacy 分块计数；查询失败显式 unknown）。
+            "citations": await _citation_inventory_health(),
             # 批次六十九：重排部署真相（provider=local/zhipu/llm/degraded/none）。
             "rerank_provider": reranker.get("rerank_provider"),
             "rerank_degraded": bool(reranker.get("rerank_degraded")),

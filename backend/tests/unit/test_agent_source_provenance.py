@@ -29,6 +29,17 @@ ENHANCED = f"{BACKGROUND}\n\n{ORIGINAL}"
 QUERY = "审计日志保留期限"
 
 
+@pytest.fixture(autouse=True)
+def _passthrough_citation_verification(monkeypatch):
+    """本文件隔离检索/来源溯源；存储原文独立核验由 batch79 用例覆盖。"""
+
+    async def _identity(results, **_kwargs):
+        return list(results)
+
+    monkeypatch.setattr("app.agent.core_tools._verify_agent_sources", _identity)
+    monkeypatch.setattr("app.agent.service.verify_retrieval_results", _identity)
+
+
 def _result(*, original=True):
     result = {
         "score": 0.91,

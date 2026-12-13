@@ -8,13 +8,18 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 import app.models  # noqa: F401 — 填充 Base.metadata
 from app.core.database import Base
 from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
-from app.rag.citation_integrity import chunk_text_sha256, quote_sha256
+from app.rag.citation_integrity import (
+    chunk_text_sha256,
+    document_process_fingerprint,
+    quote_sha256,
+)
 from app.services.citation_state_service import enrich_sources_with_current_state
 
 DOC_ID = "doc-stale"
 CHUNK_ID = "chunk-stale"
 TEXT = "第九条 文档保存期限为十年。"
 VERSION = 2
+DOCUMENT_CONTENT_SHA256 = "d" * 64
 
 
 @pytest.fixture
@@ -35,7 +40,7 @@ async def session(tmp_path):
                 organization_id=1,
                 uploaded_by=1,
                 version_seq=VERSION,
-                content_sha256="d" * 64,
+                content_sha256=DOCUMENT_CONTENT_SHA256,
             )
         )
         db.add(
@@ -60,6 +65,9 @@ def _citation(**overrides):
         "chunkId": CHUNK_ID,
         "chunkSha256": chunk_text_sha256(TEXT),
         "documentVersion": VERSION,
+        "documentProcessFingerprint": document_process_fingerprint(
+            VERSION, DOCUMENT_CONTENT_SHA256
+        ),
         "quote": TEXT,
         "quoteSha256": quote_sha256(TEXT),
         "textProvenance": "parser_original",
@@ -73,6 +81,7 @@ def _citation(**overrides):
 async def test_current_chunk_match_is_not_stale(session):
     out = await enrich_sources_with_current_state(session, [_citation()])
     assert out[0]["stale"] is False
+    assert out[0]["liveSourceStale"] is False
     assert out[0]["verified"] is True
 
 
@@ -82,19 +91,31 @@ async def test_chunk_hash_and_version_changes_are_stale(session):
         session, [_citation(chunkSha256="e" * 64)]
     )
     assert hash_changed[0]["stale"] is True
+    assert hash_changed[0]["liveSourceStale"] is True
+    assert hash_changed[0]["verified"] is False, "stale 引用不得继续冒称 verified"
     assert "chunk_hash_changed" in hash_changed[0]["stale_reasons"]
 
     version_changed = await enrich_sources_with_current_state(
         session, [_citation(documentVersion=VERSION + 1)]
     )
     assert version_changed[0]["stale"] is True
+    assert version_changed[0]["verified"] is False
     assert "document_version_changed" in version_changed[0]["stale_reasons"]
+
+    fingerprint_changed = await enrich_sources_with_current_state(
+        session, [_citation(documentProcessFingerprint="f" * 64)]
+    )
+    assert fingerprint_changed[0]["stale"] is True
+    assert "document_process_fingerprint_changed" in fingerprint_changed[0]["stale_reasons"]
+    assert fingerprint_changed[0]["verified"] is False
 
 
 @pytest.mark.asyncio
 async def test_missing_chunk_and_quote_drift_are_stale(session):
     missing = await enrich_sources_with_current_state(session, [_citation(chunkId="chunk-deleted")])
     assert missing[0]["stale"] is True
+    assert missing[0]["liveSourceStale"] is True
+    assert missing[0]["verified"] is False
     assert missing[0]["stale_reasons"] == ["chunk_missing"]
 
     # 当前文本被改写但 hash 尚未更新（历史/人工路径）：quote 定位失败即 drift。
