@@ -641,15 +641,15 @@ def _share_digest(token: str) -> str:
 async def _load_owned_session(
     db: AsyncSession, conversation_id: str, current_user: User
 ) -> ChatSession:
-    """严格按所有者取会话：非所有者（含超管）一律 404，不泄露存在性。"""
-    session = (
-        await db.execute(
-            select(ChatSession).where(
-                ChatSession.id == conversation_id,
-                ChatSession.user_id == current_user.id,
-            )
-        )
-    ).scalar_one_or_none()
+    """严格按所有者 + **当前组织作用域**取会话：非所有者（含超管）一律 404。
+
+    批次七十五 H-06：此前只校验 ``user_id``。成员离开组织/切换主组织后，
+    详情端点已按组织作用域 404，但分享端点仍能把旧组织会话发布为永久匿名
+    链接。分享管理必须复用详情端点的 ``resolve_session_access_scope`` +
+    ``load_accessible_session`` 口径（历史 NULL 组织会话保留给本人）。
+    """
+    scope = await resolve_session_access_scope(current_user, db)
+    session = await load_accessible_session(db, conversation_id, current_user, scope)
     if not session:
         raise NotFoundError("会话不存在或无权分享")
     return session

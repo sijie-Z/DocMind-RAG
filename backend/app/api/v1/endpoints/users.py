@@ -54,7 +54,10 @@ from app.schemas.user import (
 from app.scim import groups as scim_groups
 from app.services.auth_service import auth_service
 from app.services.organization_service import organization_service
+from app.services.password_reset_service import password_reset_service
 from app.services.permission_service import permission_service
+from app.services.session_service import revoke_session_shares
+from app.services.workflow_trigger_service import disable_triggers_for_creator
 
 router = APIRouter()
 
@@ -305,6 +308,27 @@ async def update_user_admin(
             pref["remark"] = body.remark
             user.preferences = json.dumps(pref, ensure_ascii=False)
 
+        # 批次七十五 H-06/M-12：调离组织或停用账号时，立即撤销旧组织会话的
+        # 公开分享链接，并停用其创建的触发器（不等调度器对账）。停用是
+        # 全局语义：该用户所有组织的分享/触发器都不应继续以旧身份运行。
+        revoked_share_links = 0
+        disabled_triggers = 0
+        if body.organization_ids and org_changed and old_org_id is not None:
+            revoked_share_links += await revoke_session_shares(
+                db, user_id=user_id, organization_id=old_org_id
+            )
+            disabled_triggers += await disable_triggers_for_creator(
+                db,
+                user_id,
+                organization_id=old_org_id,
+                reason="user_moved_organization",
+            )
+        if body.status is not None and not user.is_active:
+            revoked_share_links += await revoke_session_shares(db, user_id=user_id)
+            disabled_triggers += await disable_triggers_for_creator(
+                db, user_id, reason="user_deactivated"
+            )
+
         await _log_user_activity(
             db,
             current_user.id,
@@ -316,7 +340,12 @@ async def update_user_admin(
         # 安全加固：角色/组织/状态变更立即对后续请求生效
         # （身份由每次请求回源 DB 决定，不再需要让任何缓存失效）
         await db.commit()
-        return {"message": "用户更新成功", "user_id": user_id}
+        return {
+            "message": "用户更新成功",
+            "user_id": user_id,
+            "revoked_share_links": revoked_share_links,
+            "disabled_triggers": disabled_triggers,
+        }
     except (AppError, NotFoundError, ValidationError, AuthorizationError, ConflictError):
         raise
     except Exception as e:
@@ -364,6 +393,8 @@ async def reset_user_password_admin(
         user.password_changed_at = utcnow()
         # 批次六十八：管理员重置后撤销该用户全部登录会话（refresh token
         # 绑定的 session 立即失效），避免旧会话继续续期。
+        # 批次七十五 M-07：同时作废该用户未使用的密码重置令牌。
+        invalidated_resets = await password_reset_service.invalidate_tokens(db, user_id)
         revoked_sessions = 0
         for session_row in (
             (
@@ -388,7 +419,12 @@ async def reset_user_password_admin(
             detail=f"重置用户 {user.username} 的密码（撤销 {revoked_sessions} 个登录会话）",
         )
         await db.commit()
-        return {"message": "密码重置成功", "user_id": user_id}
+        return {
+            "message": "密码重置成功",
+            "user_id": user_id,
+            "revoked_sessions": revoked_sessions,
+            "invalidated_reset_tokens": invalidated_resets,
+        }
     except (AppError, NotFoundError, ValidationError, AuthorizationError, ConflictError):
         raise
     except Exception as e:
@@ -771,6 +807,9 @@ async def switch_my_organization(
         # 批次二十六：个人切换主组织同样要清理旧组织的 SCIM 组成员行（先成员后用户行）。
         if previous_org_id is not None and previous_org_id != organization_id:
             await scim_groups.remove_user_from_org_groups(db, previous_org_id, user.id)
+            # 批次七十五 H-06：切换主组织后旧组织会话已不在可见作用域内，
+            # 其公开分享链接必须同步失效（否则旧匿名链接继续提供组织内容）。
+            await revoke_session_shares(db, user_id=user.id, organization_id=previous_org_id)
         user.organization_id = organization_id
         # W0-1：切换后前端需要立即知道目标组织的 per-org 管理身份，
         # 否则组织管理菜单要等下一次 /users/me 才刷新。
@@ -1346,6 +1385,9 @@ async def delete_user(
 
         user_to_deactivate: Any = user
         user_to_deactivate.is_active = False
+        # 批次七十五 H-06/M-12：彻底停用 = 撤销全部会话分享 + 停用其触发器。
+        revoked_share_links = await revoke_session_shares(db, user_id=user_id)
+        disabled_triggers = await disable_triggers_for_creator(db, user_id, reason="user_deleted")
         await _log_user_activity(
             db,
             current_user.id,
@@ -1355,7 +1397,13 @@ async def delete_user(
             detail=f"删除用户 {user.username}",
         )
         await db.commit()
-        return {"message": "用户删除成功", "user_id": user_id, "username": user.username}
+        return {
+            "message": "用户删除成功",
+            "user_id": user_id,
+            "username": user.username,
+            "revoked_share_links": revoked_share_links,
+            "disabled_triggers": disabled_triggers,
+        }
     except (AppError, NotFoundError, ValidationError, AuthorizationError, ConflictError):
         raise
     except Exception as e:
@@ -1492,8 +1540,12 @@ async def update_password(
         if not auth_service.verify_password(password_in.old_password, db_user.hashed_password):
             raise ValidationError("旧密码错误")
 
-        current_user_obj: Any = db_user
-        current_user_obj.hashed_password = auth_service.hash_password(password_in.new_password)
+        # 批次七十五 H-02：走统一改密服务（写 password_changed_at），并撤销
+        # 全部登录会话/刷新令牌 + 作废未使用的重置令牌。此前这里直接改 hash，
+        # 旧 access token 还能用满 24h、旧 refresh token 还能无限续期。
+        await auth_service.update_user_password(db, current_user.id, password_in.new_password)
+        revoked_sessions = await password_reset_service.revoke_sessions(db, current_user.id)
+        invalidated_resets = await password_reset_service.invalidate_tokens(db, current_user.id)
 
         await create_notification(
             db,
@@ -1511,11 +1563,15 @@ async def update_password(
             request=request,
             target_type="user",
             target_id=str(current_user.id),
-            detail="修改账户密码",
+            detail=f"修改账户密码（撤销 {revoked_sessions} 个登录会话）",
         )
 
         await db.commit()
-        return {"message": "密码修改成功"}
+        return {
+            "message": "密码修改成功",
+            "revoked_sessions": revoked_sessions,
+            "invalidated_reset_tokens": invalidated_resets,
+        }
     except (AppError, NotFoundError, ValidationError, AuthorizationError, ConflictError):
         raise
     except Exception as e:
