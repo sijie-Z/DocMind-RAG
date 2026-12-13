@@ -53,9 +53,9 @@
 
 | 指标 | 值 | 口径 | 命令 | 日期 | 备注 |
 |---|---|---|---|---|---|
-| backend_test_files | 643 | live：`backend/tests` 递归 `test_*.py` 文件数（静态派生；不是 passed/skipped；批次七十四新增 6 个多 Agent 测试文件；批次七十七新增 7 个性能/迁移测试文件；批次七十八新增 5 个身份/通知可靠性测试文件） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-13 | `docs/facts.json` 同值；通过数以 CI 为唯一真源 |
+| backend_test_files | 644 | live：`backend/tests` 递归 `test_*.py` 文件数（静态派生；不是 passed/skipped；批次七十四新增 6 个多 Agent 测试文件；批次七十七新增 7 个性能/迁移测试文件；批次七十八新增 6 个身份/通知可靠性测试文件（含 SSO × 组织 MFA 组合）） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-13 | `docs/facts.json` 同值；通过数以 CI 为唯一真源 |
 | frontend_test_files | 332 | live：`frontend/src` 递归 `*.spec.ts` / `*.test.ts` / `*.spec.tsx` / `*.test.tsx` 文件数（静态派生；批次七十八新增 1 个通知偏好组件测试文件） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-13 | `docs/facts.json` 同值；通过数以 CI 为唯一真源 |
-| test_files_total | 975 | live：后端 643 + 前端 332（静态测试文件合计） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-13 | 首页 / 架构页引用 953 时以本行为准 |
+| test_files_total | 976 | live：后端 644 + 前端 332（静态测试文件合计） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-13 | 首页 / 架构页引用 953 时以本行为准 |
 
 ## 4. 引用与边界
 

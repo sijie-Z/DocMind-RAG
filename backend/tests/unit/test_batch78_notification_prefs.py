@@ -78,7 +78,10 @@ async def prefs_env(monkeypatch):
         return
 
     monkeypatch.setattr(email_service, "send_email", _send_email)
-    return SimpleNamespace(factory=factory, sent=sent, engine=engine)
+    try:
+        yield SimpleNamespace(factory=factory, sent=sent, engine=engine)
+    finally:
+        await engine.dispose()
 
 
 async def _in_app_count(factory, user_id: int) -> int:
