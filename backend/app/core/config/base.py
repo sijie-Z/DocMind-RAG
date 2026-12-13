@@ -123,10 +123,12 @@ class BaseAppSettings(BaseSettings):
     # 默认值与 /chat/parse-upload 的 300s 端点上限对齐；可按部署调整。
     DOCUMENT_PDF_ISOLATION_ENABLED: bool = True
     DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS: int = Field(default=300, ge=1, le=900)
-    # POSIX 子进程内存上限（RLIMIT_AS）。**Windows 无原生等价机制**：
-    # 该值在 Windows 上被忽略，只能依赖父进程超时 terminate/kill 兜底，
-    # 进程内峰值内存不受此上限约束（部署文档需按此评估并发）。
-    DOCUMENT_PDF_SUBPROCESS_MEMORY_MB: int = Field(default=512, ge=64, le=4_096)
+    # POSIX 子进程内存上限（RLIMIT_AS）。Linux 上 RLIMIT_AS 统计**全部地址
+    # 空间**（含已映射的共享库），512MB 会在导入 pandas/pdfplumber 等依赖后
+    # 不足以分配堆内存（CI 实测子进程失败）；默认 2048MB，最小 512MB 可配。
+    # **Windows 无原生等价机制**：该值在 Windows 上被忽略，只能依赖父进程
+    # 超时 terminate/kill 兜底，进程内峰值内存不受此上限约束（部署文档需按此评估并发）。
+    DOCUMENT_PDF_SUBPROCESS_MEMORY_MB: int = Field(default=2_048, ge=512, le=4_096)
     # CCITT 压缩流默认拒绝：即使限制 Columns/Rows，pdfminer 的位流解析仍可
     # 被极小输入放大成分钟级 CPU（385B → 120s 复现）。仅在明确信任来源时开启。
     DOCUMENT_PDF_ALLOW_CCITT: bool = False

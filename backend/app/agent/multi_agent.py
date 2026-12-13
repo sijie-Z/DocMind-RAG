@@ -200,6 +200,8 @@ class SubagentRunSpec:
     session_id: str | None
     workspace_access: str
     internal_system_task: bool
+    #: 批次七十六：父轮次委派调用受不可信内容影响时，子任务/上下文按数据下派。
+    parent_untrusted: bool = False
     #: 可变用量槽：runner（含默认 runner）在异常/取消前也能把已发生用量留在这里，
     #: 编排器据此把失败/取消子任务的 tokens/cost 如实落库（评审 F3）。
     usage_sink: dict[str, Any] = field(default_factory=dict)
@@ -587,6 +589,7 @@ class MultiAgentOrchestrator:
         cancel_check: Callable[[], Awaitable[bool]] | None = None,
         parent_context: str = "",
         default_model: str | None = None,
+        parent_untrusted: bool = False,
         audit_enabled: bool = True,
         request_audit: Any = None,
     ):
@@ -613,6 +616,7 @@ class MultiAgentOrchestrator:
         self.failure_policy = failure_policy
         self.cancel_check = cancel_check
         self.parent_context = parent_context or ""
+        self.parent_untrusted = bool(parent_untrusted)
         self.default_model = default_model
         self.audit_enabled = audit_enabled
         self.request_audit = request_audit
@@ -907,6 +911,7 @@ class MultiAgentOrchestrator:
             session_id=self.session_id,
             workspace_access=self.workspace_access,
             internal_system_task=self.internal_system_task,
+            parent_untrusted=self.parent_untrusted,
             usage_sink={},
         )
         started = time.perf_counter()
@@ -1497,6 +1502,7 @@ class MultiAgentOrchestrator:
             child_task_id=spec.child_run_id,
             record_usage=False,
             usage_sink=usage_sink,
+            parent_untrusted=spec.parent_untrusted,
         ):
             if event.type == "chunk":
                 parts.append(str(event.content))

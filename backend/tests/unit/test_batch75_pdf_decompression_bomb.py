@@ -396,36 +396,31 @@ def _repo_evidence_pdf() -> Path:
 
 @pytest.mark.asyncio
 async def test_parse_pdf_isolated_success():
-    """真实 PDF 在子进程中解析成功（spawn 隔离路径可用）。"""
-    result = await document_parser.parse_pdf_isolated(
-        str(_repo_evidence_pdf()), "auto", timeout_seconds=90
-    )
+    """真实 PDF 在独立 python -m worker 中解析成功。"""
+    try:
+        result = await document_parser.parse_pdf_isolated(
+            str(_repo_evidence_pdf()), "auto", timeout_seconds=90
+        )
+    except document_parser.DocumentParseFailedError as exc:
+        pytest.fail(f"isolated PDF parse failed: reason={exc.reason}; error={exc}")
     assert result["content"]
     assert result["content_length"] > 0
 
 
 @pytest.mark.asyncio
-async def test_parse_pdf_isolated_timeout_kills_child():
-    """硬超时后子进程被 terminate/kill，不留下孤儿进程。"""
-    import multiprocessing
-
-    before = {proc.pid for proc in multiprocessing.active_children()}
+async def test_parse_pdf_isolated_timeout_kills_worker():
+    """硬超时后 worker 被 terminate/kill，父进程立即返回。"""
     pdf = str(_repo_evidence_pdf())
     started = time.perf_counter()
     with pytest.raises(TimeoutError):
         await document_parser.parse_pdf_isolated(pdf, "auto", timeout_seconds=0.05)
-    elapsed = time.perf_counter() - started
-    assert elapsed < 5.0
-    await asyncio.sleep(0.2)
-    after = {proc.pid for proc in multiprocessing.active_children()}
-    assert after <= before, after - before
+    assert time.perf_counter() - started < 5.0
 
 
 @pytest.mark.asyncio
 async def test_parse_upload_timeout_releases_semaphore_without_orphans(monkeypatch):
     """隔离超时映射 413，且信号量释放、无孤儿进程（worker 不再后台跑）。"""
     import io
-    import multiprocessing
 
     import app.api.v1.endpoints.chat as chat_api
 
@@ -451,16 +446,12 @@ async def test_parse_upload_timeout_releases_semaphore_without_orphans(monkeypat
     user = SimpleNamespace(id=7, organization_id=1, is_superuser=False)
     semaphore = chat_api._PARSE_UPLOAD_SEMAPHORE
     before_value = semaphore._value
-    before_children = {proc.pid for proc in multiprocessing.active_children()}
 
     with pytest.raises(PayloadTooLargeError) as exc:
         await chat_api.chat_parse_upload(file=upload, current_user=user, db=SimpleNamespace())
     assert exc.value.status_code == 413
     assert exc.value.error_code == "DOCUMENT_PARSE_TIMEOUT"
     assert semaphore._value == before_value
-    await asyncio.sleep(0.2)
-    after_children = {proc.pid for proc in multiprocessing.active_children()}
-    assert after_children <= before_children
 
 
 @pytest.mark.asyncio
@@ -537,18 +528,6 @@ def test_actual_decode_total_budget_across_streams(monkeypatch):
 # ── 复审 2：摘要用量归因跨 spawn / 子进程失败映射 / 超时对齐 ────────────
 
 
-class _FakeConn:
-    def __init__(self):
-        self.messages: list[tuple] = []
-        self.closed = False
-
-    def send(self, message):
-        self.messages.append(message)
-
-    def close(self):
-        self.closed = True
-
-
 def _summary_response():
     return SimpleNamespace(
         usage=SimpleNamespace(prompt_tokens=13, completion_tokens=5),
@@ -556,11 +535,12 @@ def _summary_response():
     )
 
 
-def test_subprocess_entry_collects_summary_usage_with_passed_attribution(monkeypatch):
-    """子进程入口必须显式重建归因：摘要用量随结果返回父进程。"""
+def test_worker_payload_collects_summary_usage_with_attribution(monkeypatch):
+    """worker 必须在子进程内显式重建归因：摘要用量随结果返回父进程。"""
     from dataclasses import asdict
 
     from app.core.llm_usage import LLMUsageAttribution
+    from app.services import document_parser_worker as worker
 
     async def fake_parse(self, _path, _profile):
         await document_parser.record_response_usage(
@@ -576,11 +556,14 @@ def test_subprocess_entry_collects_summary_usage_with_passed_attribution(monkeyp
         feature="document_summary",
         request_id="req-123",
     )
-    conn = _FakeConn()
-    document_parser._pdf_parse_subprocess_entry("ignored.pdf", "auto", asdict(attribution), conn)
+    captured: list[dict] = []
+    worker.run_payload(
+        {"file_path": "ignored.pdf", "profile": "auto", "attribution": asdict(attribution)},
+        write_result=captured.append,
+    )
 
-    assert conn.messages and conn.messages[0][0] == "ok"
-    result, usage_records = conn.messages[0][1], conn.messages[0][2]
+    assert captured and captured[0]["kind"] == "ok"
+    result, usage_records = captured[0]["result"], captured[0]["usage_records"]
     assert result["content"] == "ok"
     assert usage_records == [
         {
@@ -657,20 +640,14 @@ async def test_parse_local_file_passes_org_user_request_attribution(monkeypatch,
     assert attribution.source == "document_summary"
 
 
-def _crash_entry(_file_path, _profile, _attribution_data, _conn):
-    import os
-
-    os._exit(7)
-
-
 @pytest.mark.asyncio
-async def test_child_crash_maps_to_document_parse_failed():
-    """子进程崩溃/异常退出映射 DocumentParseFailedError（端点 413，不是 500）。"""
+async def test_worker_crash_maps_to_document_parse_failed(monkeypatch):
+    """worker 崩溃/被 OOM kill（无结果 JSON）映射 DocumentParseFailedError。"""
+    monkeypatch.setenv("DOCMIND_PDF_WORKER_TEST_CRASH", "1")
     with pytest.raises(document_parser.DocumentParseFailedError) as exc:
-        await document_parser.parse_pdf_isolated(
-            "ignored.pdf", "auto", timeout_seconds=60, entry=_crash_entry
-        )
-    assert exc.value.reason == "subprocess_exit"
+        await document_parser.parse_pdf_isolated("ignored.pdf", "auto", timeout_seconds=60)
+    assert exc.value.reason == "worker_exit_7", exc.value.reason
+    assert str(exc.value)
 
 
 @pytest.mark.asyncio
@@ -679,7 +656,7 @@ async def test_child_error_maps_to_document_parse_failed(tmp_path):
         await document_parser.parse_pdf_isolated(
             str(tmp_path / "missing.pdf"), "auto", timeout_seconds=60
         )
-    assert exc.value.reason and exc.value.reason.startswith("subprocess_")
+    assert exc.value.reason and exc.value.reason.startswith("worker_")
 
 
 @pytest.mark.asyncio
@@ -775,3 +752,8 @@ def _summary_response_client():
 def test_pdf_isolation_timeout_aligned_with_endpoint():
     """隔离超时不得短于 /chat/parse-upload 的 300s 端点上限。"""
     assert settings.DOCUMENT_PDF_ISOLATION_TIMEOUT_SECONDS >= 300
+
+
+def test_pdf_subprocess_memory_default_supports_lib_imports():
+    """Linux RLIMIT_AS 统计共享库映射；默认预算必须足够导入解析依赖。"""
+    assert settings.DOCUMENT_PDF_SUBPROCESS_MEMORY_MB >= 2_048

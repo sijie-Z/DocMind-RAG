@@ -22,12 +22,48 @@ import time
 from typing import Any
 
 from app.agent.registry import ToolResult, register_tool
+from app.agent.untrusted_content import contains_untrusted_payload
 
 logger = logging.getLogger(__name__)
 
 MAX_TASKS = 3
 PER_TASK_TIMEOUT = 300.0
 RESULT_SNIPPET_LIMIT = 1200
+
+
+def _parent_delegation_untrusted(
+    run_context: Any,
+    context: Any,
+    tasks: Any,
+    plan: Any,
+    roles: Any,
+) -> bool:
+    """父轮次委派调用是否受不可信内容影响（批次七十六，含 DAG 路径）。
+
+    判定优先级：执行器下传的影响元数据；其次是 base64/已包裹载荷兜底。
+    DAG 路径的 ``plan[].task`` 与角色 instructions 同样检查，避免多代理
+    角色/计划成为新的 provenance laundering 通道。
+    """
+    extra = getattr(run_context, "extra", None) if run_context is not None else None
+    if isinstance(extra, dict):
+        raw_influence = extra.get("untrusted_influence")
+        if isinstance(raw_influence, dict) and raw_influence.get("required"):
+            return True
+    if contains_untrusted_payload(context):
+        return True
+    for item in tasks or []:
+        if contains_untrusted_payload(item):
+            return True
+    for node in plan or []:
+        if isinstance(node, dict) and contains_untrusted_payload(node.get("task")):
+            return True
+    for role in roles or []:
+        if isinstance(role, dict):
+            if contains_untrusted_payload(role.get("name")):
+                return True
+            if contains_untrusted_payload(role.get("instructions")):
+                return True
+    return False
 
 
 def _delegation_enabled(config) -> bool:
@@ -139,6 +175,7 @@ async def delegate_subtask(
     run_context=None,
     **_: Any,
 ) -> str | ToolResult:
+    parent_untrusted = _parent_delegation_untrusted(run_context, context, tasks, plan, roles)
     multi_agent_requested = bool(plan) or bool(roles)
     if multi_agent_requested:
         return await _delegate_plan(
@@ -151,6 +188,7 @@ async def delegate_subtask(
             organization_id=organization_id,
             user_id=user_id,
             run_context=run_context,
+            parent_untrusted=parent_untrusted,
         )
     if not tasks:
         return ToolResult.fail(code="validation_error", message="tasks 不能为空")
@@ -229,6 +267,7 @@ async def delegate_subtask(
         tool_whitelist=tool_whitelist,
         session_id=session_id,
         workspace_access=workspace_access,
+        parent_untrusted=parent_untrusted,
     )
     elapsed = time.perf_counter() - start
 
@@ -262,6 +301,7 @@ async def _delegate_plan(
     organization_id: int | None,
     user_id: int | None,
     run_context,
+    parent_untrusted: bool = False,
 ) -> str | ToolResult:
     """批次七十四：角色 + 依赖 DAG + 持久子任务的委派路径。
 
@@ -350,6 +390,7 @@ async def _delegate_plan(
             cancel_check=cancel_check,
             parent_context=context,
             default_model=extra.get("default_model"),
+            parent_untrusted=parent_untrusted,
         )
         result = await orchestrator.run(dag, effective_roles)
     except ma.MultiAgentBudgetExceededError as exc:
