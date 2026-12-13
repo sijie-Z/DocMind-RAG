@@ -2,10 +2,11 @@
 DocMind 文档问答与合同核验平台 - 用户设置端点
 """
 
+import json
 import logging
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,6 +20,7 @@ from app.schemas.user_settings import (
     UserSettingsUpdate,
 )
 from app.services import llm_settings_service
+from app.services.audit_service import audit_service
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +74,7 @@ async def get_user_settings(
 @router.put("/settings", response_model=dict)
 async def update_user_settings(
     body: UserSettingsUpdate,
+    request: Request = None,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -89,11 +92,29 @@ async def update_user_settings(
         if "ai_provider" in existing_prefs:
             incoming["ai_provider"] = existing_prefs["ai_provider"]
         update_data["preferences"] = incoming
+    notification_changes: dict[str, dict[str, bool | None]] = {}
+    for field in ("email_notify_approval", "email_notify_budget"):
+        if field in update_data:
+            old_value = getattr(settings, field, None)
+            new_value = update_data[field]
+            if old_value != new_value:
+                notification_changes[field] = {"old": old_value, "new": new_value}
     for field, value in update_data.items():
         setattr(settings, field, value)
 
     await db.commit()
     await db.refresh(settings)
+
+    # 批次七十八：邮件通知偏好变更必须审计（只记录开关，不含任何内容数据）。
+    if notification_changes:
+        await audit_service.log_activity(
+            user_id=current_user.id,
+            action="update_notification_preferences",
+            target_type="user",
+            target_id=str(current_user.id),
+            detail=json.dumps(notification_changes, ensure_ascii=False),
+            request=request,
+        )
 
     return {
         "success": True,

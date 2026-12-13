@@ -347,6 +347,17 @@ async def connector_sync_loop():
     await connector_scheduler.run_loop()
 
 
+async def email_outbox_drain_loop():
+    """邮件 outbox 自动排空循环（批次七十八，EMAIL_OUTBOX_DRAIN_ENABLED 门控）。
+
+    多副本靠领取租约（条件 UPDATE + claimed_until）互斥；无 SMTP 配置时保持
+    pending 不累加 attempts。关闭时由 lifespan cancel。
+    """
+    from app.services.email_service import outbox_drain_loop
+
+    await outbox_drain_loop()
+
+
 async def terminal_service_startup():
     """持久终端启动接线（issue #477）：注册 worker 心跳 → 清理孤儿 → 回收循环。
 
@@ -458,6 +469,8 @@ class LifespanDeps:
     workflow_triggers_loop: Callable[[], Any] = workflow_triggers_loop
     # 批次二十：URL/网站连接器同步循环（CONNECTOR_ENABLED 门控）。
     connector_sync_loop: Callable[[], Any] = connector_sync_loop
+    # 批次七十八：邮件 outbox 自动排空（EMAIL_OUTBOX_DRAIN_ENABLED 门控）。
+    email_outbox_drain_loop: Callable[[], Any] = email_outbox_drain_loop
     # issue #477：持久终端生命周期（有默认值，app/main.py 兼容壳无需改动）。
     terminal_service_startup: Callable[[], Any] = terminal_service_startup
     terminal_service_stop: Callable[[], Any] = terminal_service_stop
@@ -728,6 +741,24 @@ def build_lifespan(deps: LifespanDeps):
             else:
                 logger.info("ENABLE_SCHEDULER=false，定时任务/触发器调度器不启动")
 
+            # 批次七十八：邮件 outbox 自动排空（默认开启）。web/worker 入口
+            # 都启动；多副本靠领取租约互斥，不会重复投递同一封邮件。
+            email_outbox_task: asyncio.Task | None = None
+            if settings.EMAIL_OUTBOX_DRAIN_ENABLED and get_active_entrypoint() in (
+                "web",
+                "worker",
+            ):
+                email_outbox_task = asyncio.create_task(deps.email_outbox_drain_loop())
+                logger.info(
+                    "邮件 outbox 自动排空已启动（entrypoint=%s, interval=%ss）",
+                    get_active_entrypoint(),
+                    settings.EMAIL_OUTBOX_DRAIN_INTERVAL_SECONDS,
+                )
+            else:
+                logger.info(
+                    "EMAIL_OUTBOX_DRAIN_ENABLED=false 或入口不适用，邮件 outbox 自动排空不启动"
+                )
+
             # 批次二十：URL/网站连接器同步循环（CONNECTOR_ENABLED 门控）。
             # web 与 worker 入口都启动；到期领取用 FOR UPDATE SKIP LOCKED 互斥，
             # 不会重复同步同一数据源。无新 Kafka topic：文档走本机处理。
@@ -893,6 +924,15 @@ def build_lifespan(deps: LifespanDeps):
                 logger.info("工作流触发器调度器已取消")
         except Exception as e:
             logger.warning(f"取消定时任务调度器失败: {e}")
+
+        # 取消邮件 outbox 自动排空（在途投递随事件循环终止；领取租约到期后
+        # 下一轮可重新领取，不丢邮件）
+        try:
+            if email_outbox_task:
+                email_outbox_task.cancel()
+                logger.info("邮件 outbox 自动排空已取消")
+        except Exception as e:
+            logger.warning(f"取消邮件 outbox 自动排空失败: {e}")
 
         # 取消 URL 连接器同步循环（在途同步随事件循环终止；next_sync_at 已
         # 在领取时推进，下一轮按间隔重试）

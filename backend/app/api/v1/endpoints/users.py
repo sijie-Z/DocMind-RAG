@@ -53,6 +53,7 @@ from app.schemas.user import (
 )
 from app.scim import groups as scim_groups
 from app.services.auth_service import auth_service
+from app.services.mfa_service import mfa_service
 from app.services.organization_service import organization_service
 from app.services.password_reset_service import password_reset_service
 from app.services.permission_service import permission_service
@@ -116,6 +117,18 @@ class UserUpdateAdmin(BaseModel):
 
 class UserResetPasswordAdmin(BaseModel):
     new_password: str
+
+
+class AdminMfaResetRequest(BaseModel):
+    """管理员重置他人 MFA 的可选 step-up 凭据（批次七十八）。
+
+    ``MFA_ADMIN_RESET_STEP_UP_REQUIRED=false``（默认）时两者都可省略；
+    开启后必须提供其一：管理员当前密码，或管理员自己的 TOTP 验证码。
+    提供了错误凭据时一律拒绝。
+    """
+
+    password: str | None = None
+    totp_code: str | None = None
 
 
 def _client_ip(request: Request) -> str | None:
@@ -431,6 +444,95 @@ async def reset_user_password_admin(
         raise AppError(f"重置密码失败: {str(e)}")
 
 
+@router.post(
+    "/{user_id:int}/mfa/reset",
+    response_model=dict,
+    summary="管理员重置他人 MFA（丢失设备；审计 + 可选 step-up）",
+    dependencies=[Depends(require_scope("credentials:manage"))],
+)
+async def admin_reset_user_mfa(
+    user_id: int,
+    body: AdminMfaResetRequest | None = None,
+    request: Request = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """清除目标用户的 TOTP secret 与恢复码，并撤销其全部登录会话。
+
+    - 组织管理员只能重置**本组织**成员；跨组织/无组织目标一律 403。
+    - 非平台超管不得重置平台超管（防同组织 OrgAdmin 接管超管）。
+    - 目标下次登录重新 enroll；组织 require_mfa 时受限会话会引导绑定。
+    - 审计记录操作者与目标（不含任何 secret/恢复码）。
+    """
+    try:
+        target = (
+            await db.execute(select(User).where(User.id == int(user_id)))
+        ).scalar_one_or_none()
+        if target is None:
+            raise NotFoundError("用户不存在")
+
+        # 归属校验与管理员重置密码同口径：先判归属，再判超管，避免跨组织
+        # 目标暴露「是否平台超管」的枚举 oracle。
+        current_org_id = get_user_org_id(current_user)
+        if not current_user.is_superuser:
+            if current_org_id is None or target.organization_id != current_org_id:
+                raise AuthorizationError("无权重置该用户的 MFA")
+            if target.is_superuser:
+                raise AuthorizationError("无权重置平台超管的 MFA")
+            affiliation_ids = await organization_service.resolve_visible_organization_ids(
+                db, target
+            )
+            if affiliation_ids is None or affiliation_ids.difference({current_org_id}):
+                raise AuthorizationError("无权重置该用户的 MFA")
+
+        # 可选 step-up：配置要求时必须提供密码或管理员自己的 TOTP；提供错误
+        # 凭据一律拒绝（不会因为「提供了但错了」而降级放行）。
+        step_up_required = bool(getattr(settings, "MFA_ADMIN_RESET_STEP_UP_REQUIRED", False))
+        password = (body.password if body is not None else None) or ""
+        totp_code = (body.totp_code if body is not None else None) or ""
+        if step_up_required and not password and not totp_code:
+            raise ValidationError("该操作需要 step-up 验证：请提供当前密码或验证码")
+        if password:
+            if not auth_service.verify_password(password, current_user.hashed_password):
+                raise ValidationError("管理员密码错误")
+        if totp_code:
+            if not await mfa_service.verify_login_code(db, current_user.id, totp_code):
+                raise ValidationError("管理员验证码无效或已被使用")
+
+        had_mfa = await mfa_service.admin_reset(db, target.id)
+        # 丢失设备的会话必须立即失效：否则旧 access token 在有效期内仍可用，
+        # 重置 MFA 就只是「下次登录」才生效。
+        revoked_sessions = await password_reset_service.revoke_sessions(db, target.id)
+        enrollment_required = await mfa_service.is_enrollment_required(db, target)
+        await _log_user_activity(
+            db,
+            current_user.id,
+            action="mfa_admin_reset",
+            target_type="user",
+            target_id=str(target.id),
+            detail=(
+                f"重置用户 {target.username} 的 MFA（had_mfa={had_mfa}，"
+                f"撤销 {revoked_sessions} 个登录会话）"
+            ),
+            request=request,
+        )
+        await db.commit()
+        return {
+            "success": True,
+            "message": "MFA 已重置，目标用户下次登录需重新绑定",
+            "data": {
+                "user_id": target.id,
+                "had_mfa": had_mfa,
+                "revoked_sessions": revoked_sessions,
+                "mfa_enrollment_required": enrollment_required,
+            },
+        }
+    except (AppError, NotFoundError, ValidationError, AuthorizationError, ConflictError):
+        raise
+    except Exception as e:
+        raise AppError(f"重置 MFA 失败: {str(e)}")
+
+
 # --- Endpoints ---
 
 
@@ -686,6 +788,8 @@ async def get_user_profile(
             "created_at": current_user.created_at,
             "last_login_at": current_user.last_login_at,
             "preferences": current_user.preferences,
+            # 批次七十八：组织强制 MFA 且尚未绑定（前端跳强制绑定页）。
+            "mfa_enrollment_required": await mfa_service.is_enrollment_required(db, current_user),
             # 前端按 RBAC 显隐入口（如知识库「重新解析」）：登录态即知的权限集，
             # 缺权限按钮时前端隐藏（诚实降级：字段缺失 = 前端保持可见）。
             "permissions": sorted(

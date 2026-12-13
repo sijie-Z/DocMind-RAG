@@ -101,6 +101,20 @@ class OrganizationSettings(Base):
     smtp_use_tls: Mapped[bool | None] = mapped_column(
         Boolean, comment="是否 STARTTLS/TLS；NULL/True=启用"
     )
+    # 批次七十八：组织级 MFA 强制（NULL/False=不强制）。开启后未绑定 MFA 的
+    # 成员登录只拿到受限会话（仅可访问 MFA 绑定端点），完成绑定后放行；
+    # 关闭开关只解除强制，不删除任何用户 MFA。
+    require_mfa: Mapped[bool | None] = mapped_column(
+        Boolean, comment="组织是否强制成员启用 MFA；NULL/False=不强制"
+    )
+    # 批次七十八：审批/预算邮件开关（NULL/True=允许）。in-app 通知不受影响；
+    # 用户级同名开关另需允许（生效值 = 组织 AND 用户）。
+    email_notify_approval: Mapped[bool | None] = mapped_column(
+        Boolean, comment="组织是否允许审批邮件；NULL/True=允许"
+    )
+    email_notify_budget: Mapped[bool | None] = mapped_column(
+        Boolean, comment="组织是否允许预算邮件；NULL/True=允许"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), onupdate=func.now()

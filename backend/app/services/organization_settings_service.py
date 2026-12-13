@@ -270,6 +270,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     "budget_alert_recipients": SettingSpec("budget_alert_recipients", lambda: None, False),
     "tool_whitelist": SettingSpec("tool_whitelist", lambda: None, False),
     "skill_scripts_enabled": SettingSpec("skill_scripts_enabled", lambda: False, False),
+    # 批次七十八：组织级 MFA 强制与审批/预算邮件开关。
+    "require_mfa": SettingSpec("require_mfa", lambda: False, False),
+    "email_notify_approval": SettingSpec("email_notify_approval", lambda: True, False),
+    "email_notify_budget": SettingSpec("email_notify_budget", lambda: True, False),
 }
 
 
@@ -991,6 +995,11 @@ class OrganizationSettingsService:
             ).all()
             for recipient_id, recipient_email in user_rows:
                 if not recipient_email:
+                    continue
+                # 批次七十八：组织/用户预算邮件偏好（站内通知已在上方创建）。
+                if not await email_service.email_notifications_allowed(
+                    db, int(recipient_id), "budget", int(organization_id)
+                ):
                     continue
                 locale = await email_service.user_locale(db, int(recipient_id))
                 await email_service.send_email(

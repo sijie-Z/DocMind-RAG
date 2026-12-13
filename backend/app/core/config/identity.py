@@ -74,3 +74,17 @@ class IdentitySettings(BaseSettings):
     EMAIL_OUTBOX_MAX_ATTEMPTS: int = 5
     EMAIL_OUTBOX_RETRY_BASE_SECONDS: int = 60
     EMAIL_OUTBOX_BATCH_SIZE: int = 20
+    # 批次七十八：lifespan 后台自动排空。默认开启，web/worker 入口都启动；
+    # 多副本靠原子领取租约互斥，不会重复投递。
+    EMAIL_OUTBOX_DRAIN_ENABLED: bool = True
+    EMAIL_OUTBOX_DRAIN_INTERVAL_SECONDS: int = 15
+    # 领取租约：处理中（SMTP 网络 IO）其它副本跳过；进程崩溃后到期重领。
+    EMAIL_OUTBOX_CLAIM_LEASE_SECONDS: int = 120
+    # 没有任何 SMTP 配置时，保持 pending 并按该间隔重新检查（不累加 attempts，
+    # 不形成错误风暴；配置好后下一轮自动投递）。
+    EMAIL_OUTBOX_NO_CONFIG_RETRY_SECONDS: int = 300
+
+    # ── 管理员 MFA 重置 ─────────────────────────────────────────────────
+    # 批次七十八：管理员为他人重置 MFA 时可要求 step-up（当前密码或管理员
+    # 自己的 TOTP）。默认关闭以兼容 SSO-only 管理员；开启后必须提供其一。
+    MFA_ADMIN_RESET_STEP_UP_REQUIRED: bool = False

@@ -47,6 +47,10 @@ ORG_SETTINGS_COLUMNS = {
     "smtp_from_email",
     "smtp_from_name",
     "smtp_use_tls",
+    # 批次七十八 086：组织 MFA 强制与审批/预算邮件开关。
+    "require_mfa",
+    "email_notify_approval",
+    "email_notify_budget",
     "created_at",
     "updated_at",
 }

@@ -33,6 +33,7 @@ from app.core.time_utils import utcnow
 from app.core.totp import build_otpauth_uri, generate_secret, verify_code
 from app.exceptions import ConflictError, ServiceUnavailableError, ValidationError
 from app.models.mfa import UserMfa
+from app.models.organization_settings import OrganizationSettings
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -176,6 +177,50 @@ class MfaService:
         if row is None or row.enabled_at is None:
             return None
         return row
+
+    async def org_requires_mfa(self, db: AsyncSession, organization_id: int | None) -> bool:
+        """组织是否强制成员启用 MFA（批次七十八；只有显式 True 才生效）。
+
+        读取失败按「不强制」fail-open：身份策略库抖动不得把整个组织锁在门外；
+        但显式 True 的强制路径仍由登录/请求门禁严格执行。
+        """
+        if organization_id is None:
+            return False
+        try:
+            stmt = select(OrganizationSettings.require_mfa).where(
+                OrganizationSettings.organization_id == int(organization_id)
+            )
+            value = (await db.execute(stmt)).scalar_one_or_none()
+        except Exception:  # noqa: BLE001 — fail-open 是显式策略
+            logger.warning("organization_require_mfa_read_failed org_id=%s", organization_id)
+            return False
+        return value is True
+
+    async def is_enrollment_required(self, db: AsyncSession, user: User) -> bool:
+        """该用户当前是否处于「组织强制 MFA 但尚未绑定」状态。
+
+        已启用 MFA（enabled_at 非空）→ 不需要 enroll；全局功能关闭 → 不强制。
+        """
+        if not feature_enabled():
+            return False
+        if await self.get_enabled_row(db, user.id) is not None:
+            return False
+        organization_id = getattr(user, "organization_id", None)
+        return await self.org_requires_mfa(db, organization_id)
+
+    async def admin_reset(self, db: AsyncSession, user_id: int) -> bool:
+        """管理员重置用户 MFA：删除 secret/恢复码，下次登录重新 enroll。
+
+        返回是否确有 MFA 行被删除。仅清除 MFA；登录会话撤销由调用端点负责
+        （避免旧会话在设备丢失场景下继续可用）。
+        """
+        row = await self.get_row(db, user_id)
+        if row is None:
+            return False
+        await db.delete(row)
+        await db.flush()
+        logger.info("mfa_admin_reset user_id=%s", user_id)
+        return True
 
     async def status(self, db: AsyncSession, user_id: int) -> MfaStatus:
         row = await self.get_row(db, user_id)

@@ -26,10 +26,17 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from typing import Any
 
-from sqlalchemy import exists, or_, select
+from sqlalchemy import exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.prometheus import (
+    EMAIL_OUTBOX_CLAIMED_TOTAL,
+    EMAIL_OUTBOX_DRAIN_ERRORS_TOTAL,
+    EMAIL_OUTBOX_FAILED_TOTAL,
+    EMAIL_OUTBOX_NO_CONFIG_TOTAL,
+    EMAIL_OUTBOX_SENT_TOTAL,
+)
 from app.core.time_utils import utcnow
 from app.exceptions import ValidationError
 from app.models.notification_outbox import NotificationOutbox
@@ -646,6 +653,127 @@ def _smtp_error_code(exc: BaseException) -> str:
 
 
 # ── outbox ──────────────────────────────────────────────────────────────────
+# 批次七十八：领取租约 + 原子条件 UPDATE。``next_retry_at`` 是「到期时间」，
+# ``claimed_until`` 是「处理租约」——两者分离，重试退避与多副本互斥不互相
+# 污染。领取必须同时满足：pending、到期、无有效租约；UPDATE 的 WHERE 带同样
+# 条件并以 rowcount 判定，因此 SQLite（忽略 FOR UPDATE）与 MySQL 都只有
+# 一个副本能领到同一行。进程在领取后崩溃时租约到期，行会被重新领取
+# （投递语义为 at-least-once；SMTP 本身不提供跨副本 exactly-once）。
+
+
+def _claim_lease_seconds() -> int:
+    return max(1, int(getattr(settings, "EMAIL_OUTBOX_CLAIM_LEASE_SECONDS", 120) or 120))
+
+
+def _no_config_retry_seconds() -> int:
+    return max(1, int(getattr(settings, "EMAIL_OUTBOX_NO_CONFIG_RETRY_SECONDS", 300) or 300))
+
+
+def build_due_outbox_claim_stmt(
+    now,
+    *,
+    limit: int | None = None,
+    organization_id: int | None = None,
+):
+    """到期 pending 行领取语句；MySQL 下携带 ``FOR UPDATE SKIP LOCKED``。
+
+    独立成函数便于单测对 MySQL 方言编译并断言锁子句（SQLite 方言会忽略）。
+    """
+    batch = int(limit or getattr(settings, "EMAIL_OUTBOX_BATCH_SIZE", 20))
+    stmt = (
+        select(NotificationOutbox.id)
+        .where(
+            NotificationOutbox.channel == "email",
+            NotificationOutbox.status == "pending",
+            or_(
+                NotificationOutbox.next_retry_at.is_(None),
+                NotificationOutbox.next_retry_at <= now,
+            ),
+            or_(
+                NotificationOutbox.claimed_until.is_(None),
+                NotificationOutbox.claimed_until <= now,
+            ),
+        )
+        .order_by(NotificationOutbox.next_retry_at.asc(), NotificationOutbox.id.asc())
+        .limit(max(1, min(batch, 100)))
+        .with_for_update(skip_locked=True)
+    )
+    if organization_id is not None:
+        stmt = stmt.where(NotificationOutbox.organization_id == int(organization_id))
+    return stmt
+
+
+async def claim_due_outbox(
+    db: AsyncSession,
+    *,
+    limit: int | None = None,
+    organization_id: int | None = None,
+    now=None,
+) -> list[int]:
+    """领取到期邮件，返回成功领取的行 id（已提交租约）。"""
+    claim_time = now or utcnow()
+    rows = (
+        (
+            await db.execute(
+                build_due_outbox_claim_stmt(
+                    claim_time, limit=limit, organization_id=organization_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    claimed: list[int] = []
+    lease_until = claim_time + timedelta(seconds=_claim_lease_seconds())
+    for row_id in rows:
+        result = await db.execute(
+            update(NotificationOutbox)
+            .where(
+                NotificationOutbox.id == int(row_id),
+                NotificationOutbox.status == "pending",
+                or_(
+                    NotificationOutbox.next_retry_at.is_(None),
+                    NotificationOutbox.next_retry_at <= claim_time,
+                ),
+                or_(
+                    NotificationOutbox.claimed_until.is_(None),
+                    NotificationOutbox.claimed_until <= claim_time,
+                ),
+            )
+            .values(claimed_until=lease_until)
+        )
+        if result.rowcount == 1:
+            claimed.append(int(row_id))
+    await db.commit()
+    if claimed:
+        EMAIL_OUTBOX_CLAIMED_TOTAL.inc(len(claimed))
+    return claimed
+
+
+async def _claim_outbox_row(db: AsyncSession, outbox_id: int, now=None) -> bool:
+    """按 id 原子领取单行（即时投递与后台排空互斥）。"""
+    claim_time = now or utcnow()
+    result = await db.execute(
+        update(NotificationOutbox)
+        .where(
+            NotificationOutbox.id == int(outbox_id),
+            NotificationOutbox.status == "pending",
+            or_(
+                NotificationOutbox.next_retry_at.is_(None),
+                NotificationOutbox.next_retry_at <= claim_time,
+            ),
+            or_(
+                NotificationOutbox.claimed_until.is_(None),
+                NotificationOutbox.claimed_until <= claim_time,
+            ),
+        )
+        .values(claimed_until=claim_time + timedelta(seconds=_claim_lease_seconds()))
+    )
+    await db.commit()
+    if result.rowcount == 1:
+        EMAIL_OUTBOX_CLAIMED_TOTAL.inc()
+        return True
+    return False
 
 
 async def _attempt_delivery(db: AsyncSession, row: NotificationOutbox) -> bool:
@@ -655,7 +783,9 @@ async def _attempt_delivery(db: AsyncSession, row: NotificationOutbox) -> bool:
         row.last_error = "payload_undecryptable"
         row.status = "failed"
         row.next_retry_at = None
+        row.claimed_until = None
         await db.commit()
+        EMAIL_OUTBOX_FAILED_TOTAL.inc()
         logger.warning("email_payload_undecryptable outbox_id=%s", row.id)
         return False
     subject = str(payload.get("subject") or "")
@@ -670,22 +800,34 @@ async def _attempt_delivery(db: AsyncSession, row: NotificationOutbox) -> bool:
         code = "smtp_not_configured" if config is None else ""
     exc: BaseException | None = None
     if config is None:
-        pass
-    else:
-        try:
-            await asyncio.to_thread(_smtp_send, config, row.recipient, subject, text, body_html)
-            row.status = "sent"
-            row.sent_at = utcnow()
-            row.attempts = int(row.attempts or 0) + 1
-            row.last_error = None
-            row.next_retry_at = None
-            await db.commit()
-            return True
-        except Exception as send_exc:  # noqa: BLE001 — 邮件失败不阻断业务
-            code = _smtp_error_code(send_exc)
-            exc = send_exc
+        # 批次七十八：无任何 SMTP 配置时保持 pending —— 不累加 attempts、
+        # 不标记 failed、不打 warning。配置补好后下一轮自动投递；用固定
+        # 间隔重查避免 15s 轮询形成错误风暴。
+        row.last_error = code
+        row.status = "pending"
+        row.next_retry_at = utcnow() + timedelta(seconds=_no_config_retry_seconds())
+        row.claimed_until = None
+        await db.commit()
+        EMAIL_OUTBOX_NO_CONFIG_TOTAL.inc()
+        logger.debug("email_delivery_deferred outbox_id=%s code=%s", row.id, code)
+        return False
+    try:
+        await asyncio.to_thread(_smtp_send, config, row.recipient, subject, text, body_html)
+        row.status = "sent"
+        row.sent_at = utcnow()
+        row.attempts = int(row.attempts or 0) + 1
+        row.last_error = None
+        row.next_retry_at = None
+        row.claimed_until = None
+        await db.commit()
+        EMAIL_OUTBOX_SENT_TOTAL.inc()
+        return True
+    except Exception as send_exc:  # noqa: BLE001 — 邮件失败不阻断业务
+        code = _smtp_error_code(send_exc)
+        exc = send_exc
     row.attempts = int(row.attempts or 0) + 1
     row.last_error = code
+    row.claimed_until = None
     max_attempts = max(1, int(getattr(settings, "EMAIL_OUTBOX_MAX_ATTEMPTS", 5)))
     if row.attempts >= max_attempts:
         row.status = "failed"
@@ -695,6 +837,7 @@ async def _attempt_delivery(db: AsyncSession, row: NotificationOutbox) -> bool:
         row.status = "pending"
         row.next_retry_at = utcnow() + timedelta(seconds=base * (2 ** (row.attempts - 1)))
     await db.commit()
+    EMAIL_OUTBOX_FAILED_TOTAL.inc()
     logger.warning(
         "email_delivery_failed outbox_id=%s attempts=%s code=%s",
         row.id,
@@ -775,7 +918,11 @@ async def send_email(
             context=context,
             commit=True,
         )
-        await _attempt_delivery(db, row)
+        # 即时投递与后台排空共享同一领取租约：另一副本先领走时这里直接返回，
+        # 由领取者负责投递（避免同一封邮件被两条路径各发一次）。
+        if await _claim_outbox_row(db, row.id):
+            await db.refresh(row)
+            await _attempt_delivery(db, row)
         return row
     except Exception as exc:  # noqa: BLE001 — 邮件是旁路，绝不反噬业务
         logger.warning("email_queue_failed template=%s type=%s", template, type(exc).__name__)
@@ -787,11 +934,15 @@ async def deliver_outbox_row(outbox_id: int) -> None:
 
     用途：忘记密码等「响应时间不得泄漏账号是否存在」的端点——先落库并立即
     返回，再由后台任务投递 SMTP，响应时间与账号存在性无关。
+
+    批次七十八：先领取租约再投递；与 lifespan 排空循环并发时不会重复发送。
     """
     try:
         from app.core.database import AsyncSessionLocal
 
         async with AsyncSessionLocal() as db:
+            if not await _claim_outbox_row(db, int(outbox_id)):
+                return
             row = await db.get(NotificationOutbox, int(outbox_id))
             if row is not None and row.status == "pending":
                 await _attempt_delivery(db, row)
@@ -804,35 +955,48 @@ async def deliver_outbox_row(outbox_id: int) -> None:
 async def process_due_outbox(
     db: AsyncSession, *, limit: int | None = None, organization_id: int | None = None
 ) -> int:
-    """重试到期的 pending 邮件；返回尝试条数（管理端/测试可主动触发）。"""
-    batch = int(limit or getattr(settings, "EMAIL_OUTBOX_BATCH_SIZE", 20))
-    now = utcnow()
-    stmt = select(NotificationOutbox).where(
-        NotificationOutbox.channel == "email",
-        NotificationOutbox.status == "pending",
-        # 历史/崩溃残留的 NULL next_retry_at 也必须可被重试（否则永久卡住）；
-        # 新行创建时已写 now，正常情况下走 <= now 分支。
-        or_(
-            NotificationOutbox.next_retry_at.is_(None),
-            NotificationOutbox.next_retry_at <= now,
-        ),
-    )
-    if organization_id is not None:
-        stmt = stmt.where(NotificationOutbox.organization_id == int(organization_id))
-    rows = (
-        (
-            await db.execute(
-                stmt.order_by(NotificationOutbox.next_retry_at.asc()).limit(max(1, min(batch, 100)))
-            )
-        )
-        .scalars()
-        .all()
-    )
+    """领取并投递到期的 pending 邮件；返回尝试条数（管理端/测试可主动触发）。
+
+    批次七十八：多副本安全。领取是「SELECT ... FOR UPDATE SKIP LOCKED +
+    条件 UPDATE + rowcount」的两步组合；租约写入后其它副本看到
+    ``claimed_until > now`` 会跳过。投递完成后释放租约，失败按指数退避
+    推进 ``next_retry_at``。
+    """
+    claimed_ids = await claim_due_outbox(db, limit=limit, organization_id=organization_id)
     attempted = 0
-    for row in rows:
+    for outbox_id in claimed_ids:
+        row = await db.get(NotificationOutbox, int(outbox_id))
+        if row is None or row.status != "pending":
+            continue
         await _attempt_delivery(db, row)
         attempted += 1
     return attempted
+
+
+async def outbox_drain_loop(*, session_factory=None) -> None:
+    """lifespan 后台排空循环：按间隔领取 due 邮件并投递。
+
+    - 单轮异常隔离：任何失败只计数/告警，不终止循环；
+    - 无 SMTP 配置时 ``_attempt_delivery`` 保持 pending 且不累加 attempts，
+      本循环不会形成错误风暴；
+    - 关闭由 lifespan cancel；领取租约让在途/崩溃处理可恢复。
+    """
+    interval = max(1, int(getattr(settings, "EMAIL_OUTBOX_DRAIN_INTERVAL_SECONDS", 15) or 15))
+    while True:
+        try:
+            factory = session_factory
+            if factory is None:
+                from app.core.database import AsyncSessionLocal
+
+                factory = AsyncSessionLocal
+            async with factory() as db:
+                await process_due_outbox(db)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — 单轮失败不终止循环
+            EMAIL_OUTBOX_DRAIN_ERRORS_TOTAL.inc()
+            logger.warning("email_outbox_drain_failed type=%s", type(exc).__name__)
+        await asyncio.sleep(interval)
 
 
 async def send_test_email(db: AsyncSession, organization_id: int | None, recipient: str) -> None:
@@ -866,6 +1030,36 @@ async def user_locale(db: AsyncSession, user_id: int) -> str:
     except Exception:  # noqa: BLE001
         pass
     return DEFAULT_LOCALE
+
+
+# ── 通知偏好（批次七十八） ──────────────────────────────────────────────────
+# 审批/预算邮件受两层开关约束：组织允许 AND 用户允许（NULL/True=允许）。
+# 站内通知不受影响；读取失败按允许处理（邮件是旁路，偏保守地保持既有行为）。
+
+
+async def email_notifications_allowed(
+    db: AsyncSession,
+    user_id: int,
+    kind: str,
+    organization_id: int | None,
+) -> bool:
+    """该用户当前是否允许接收 ``kind``（approval/budget）邮件。"""
+    if kind not in ("approval", "budget"):
+        return True
+    column = f"email_notify_{kind}"
+    try:
+        if organization_id is not None:
+            org_row = await get_settings_row(db, organization_id)
+            if org_row is not None and getattr(org_row, column, None) is False:
+                return False
+        user_row = (
+            await db.execute(select(UserSettings).where(UserSettings.user_id == int(user_id)))
+        ).scalar_one_or_none()
+        if user_row is not None and getattr(user_row, column, None) is False:
+            return False
+    except Exception:  # noqa: BLE001 — 偏好读取失败不阻断邮件旁路
+        logger.warning("email_notification_pref_read_failed user_id=%s kind=%s", user_id, kind)
+    return True
 
 
 def frontend_base_url() -> str:
@@ -940,6 +1134,11 @@ async def notify_approval_waiting(task_id: str) -> None:
             query_part = " ".join((task.query or "").split())[:80]
             action_url = f"{frontend_base_url()}/agent?id={task_id}"
             for user in recipients:
+                # 批次七十八：组织/用户邮件偏好（站内通知不受影响）。
+                if not await email_notifications_allowed(
+                    db, user.id, "approval", task.organization_id
+                ):
+                    continue
                 locale = await user_locale(db, user.id)
                 await send_email(
                     db,
