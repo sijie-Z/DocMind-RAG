@@ -789,19 +789,105 @@ async def test_stale_engine_cannot_write_checkpoint_or_heartbeat(audit_calls):
             await session.commit()
 
         async with factory() as session:
-            checkpoint_cb, _node_cb, heartbeat_cb, _lock = _execution_db_callbacks(
+            checkpoint_cb, node_run_cb, heartbeat_cb, _lock = _execution_db_callbacks(
                 session,
                 execution_id=execution_id,
                 workflow_id=workflow_id,
                 lease_token="lease:old",
             )
             await checkpoint_cb({"status": "stale-write", "owner": "old-lease"})
+            await node_run_cb(
+                {
+                    "node_id": "stale-node",
+                    "node_type": "input",
+                    "status": "completed",
+                    "attempt": 1,
+                }
+            )
             await heartbeat_cb()
 
         row = await _execution_row(factory, execution_id)
         assert row.resume_token == "lease:new", "旧引擎不得改写租约归属"
         assert row.checkpoint_json == takeover_checkpoint, (
             "旧引擎的 checkpoint/心跳不得覆盖新租约行: "
+            f"{row.checkpoint_json} != {takeover_checkpoint}"
+        )
+        stale_rows = [
+            r for r in await _node_run_rows(factory, execution_id) if r.node_id == "stale-node"
+        ]
+        assert stale_rows == [], "旧引擎不得为新租约追加节点运行行"
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_toctou_cannot_override_new_lease(monkeypatch, audit_calls):
+    """批次八十二 M7b：心跳读行后、提交前被接管，原子条件 UPDATE 必须拒绝写入。
+
+    变异判别：把心跳恢复成「检查后 ORM 赋值 + commit」（无 token WHERE）→
+    旧检查看到的 token 是旧的，commit 会覆盖新租约 checkpoint → 本用例红。
+    """
+    from sqlalchemy import update
+
+    from app.api.v1.endpoints.workflow import _execution_db_callbacks
+    from app.models.workflow import WorkflowExecution
+
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        paused = await _execute_paused(factory, workflow_id)
+        execution_id = paused["execution_id"]
+        old_checkpoint = {
+            "status": "running",
+            "workflow_id": workflow_id,
+            "saved_at": "2020-01-01T00:00:00+00:00",
+            "owner": "old-lease",
+        }
+        takeover_checkpoint = {
+            "status": "running",
+            "workflow_id": workflow_id,
+            "saved_at": "2021-01-01T00:00:00+00:00",
+            "owner": "new-lease",
+        }
+        async with factory() as session:
+            row = await session.get(WorkflowExecution, execution_id)
+            row.status = "running"
+            row.resume_token = "lease:old"
+            row.checkpoint_json = old_checkpoint
+            await session.commit()
+
+        async with factory() as session:
+            original_get = session.get
+
+            async def get_then_takeover(model, ident, *args, **kwargs):
+                loaded = await original_get(model, ident, *args, **kwargs)
+                if model is WorkflowExecution:
+                    # 模拟：心跳检查通过后、写入提交前，新 resume 接管。
+                    await session.execute(
+                        update(WorkflowExecution)
+                        .where(WorkflowExecution.id == ident)
+                        .values(
+                            status="running",
+                            resume_token="lease:new",
+                            checkpoint_json=dict(takeover_checkpoint),
+                        )
+                        .execution_options(synchronize_session=False)
+                    )
+                    await session.commit()
+                return loaded
+
+            monkeypatch.setattr(session, "get", get_then_takeover, raising=False)
+            _checkpoint_cb, _node_cb, heartbeat_cb, _lock = _execution_db_callbacks(
+                session,
+                execution_id=execution_id,
+                workflow_id=workflow_id,
+                lease_token="lease:old",
+            )
+            await heartbeat_cb()
+
+        row = await _execution_row(factory, execution_id)
+        assert row.resume_token == "lease:new"
+        assert row.checkpoint_json == takeover_checkpoint, (
+            "心跳 TOCTOU：旧租约不得覆盖新租约 checkpoint: "
             f"{row.checkpoint_json} != {takeover_checkpoint}"
         )
     finally:

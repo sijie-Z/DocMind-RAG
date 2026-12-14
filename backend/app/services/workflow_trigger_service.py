@@ -39,7 +39,7 @@ from app.schemas.workflow import WorkflowConfig
 from app.services.scheduler.cron import CronError, load_timezone, next_fire, parse_cron
 from app.services.workflow_run_service import (
     is_jsonable,
-    record_node_run,
+    record_node_run_on_session,
     session_factory_for,
 )
 from app.services.workflow_version_service import get_version_by_id, resolve_execution_version
@@ -403,6 +403,67 @@ async def _claim_execution_start(
         return str(current_status) if current_status is not None else "missing"
 
 
+def _execution_callbacks(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    execution_id: int,
+    workflow_id: int,
+    lease_token: str,
+) -> tuple[Any, Any, Any]:
+    """触发执行的 checkpoint / node-run / heartbeat 回调（租约 fence）。
+
+    批次八十二：heartbeat 使用原子条件 UPDATE（id + status + lease token），
+    读写之间的接管会让 rowcount=0；node-run 先验租约再写，旧引擎不得为新
+    租约追加节点运行行。抽成模块级函数便于直接做 TOCTOU 变异测试。
+    """
+
+    async def checkpoint_cb(checkpoint: dict[str, Any]) -> None:
+        if not is_jsonable(checkpoint):
+            return
+        async with factory() as s:
+            await s.execute(
+                update(WorkflowExecution)
+                .where(
+                    WorkflowExecution.id == execution_id,
+                    WorkflowExecution.resume_token == lease_token,
+                )
+                .values(checkpoint_json=checkpoint, checkpoint_version=1)
+            )
+            await s.commit()
+
+    async def node_run_cb(payload: dict[str, Any]) -> None:
+        merged = dict(payload)
+        merged["execution_id"] = execution_id
+        merged["workflow_id"] = workflow_id
+        async with factory() as s:
+            row = await s.get(WorkflowExecution, execution_id)
+            if row is None or (row.resume_token or "") != lease_token:
+                return
+            await record_node_run_on_session(s, merged)
+
+    async def heartbeat_cb() -> None:
+        async with factory() as s:
+            row = await s.get(WorkflowExecution, execution_id)
+            if row is None or row.status != "running":
+                return
+            if row.resume_token != lease_token:
+                return
+            checkpoint = dict(row.checkpoint_json) if isinstance(row.checkpoint_json, dict) else {}
+            checkpoint["saved_at"] = datetime.now(UTC).isoformat()
+            await s.execute(
+                update(WorkflowExecution)
+                .where(
+                    WorkflowExecution.id == execution_id,
+                    WorkflowExecution.status == "running",
+                    WorkflowExecution.resume_token == lease_token,
+                )
+                .values(checkpoint_json=checkpoint)
+            )
+            await s.commit()
+
+    return checkpoint_cb, node_run_cb, heartbeat_cb
+
+
 async def _record_usage(
     engine: Any, factory: async_sessionmaker[AsyncSession], *, org_id: int | None, user_id: int
 ) -> None:
@@ -570,40 +631,12 @@ async def execute_trigger(
     # 首跑租约：暂停/恢复端点按既有语义识别 running 租约。批次八十二：回调与
     # 终态写入都绑定本 token，租约过期被 resume 接管后旧引擎不能再写。
     lease_token = f"lease:{secrets.token_urlsafe(16)}"
-
-    async def checkpoint_cb(checkpoint: dict[str, Any]) -> None:
-        if not is_jsonable(checkpoint):
-            return
-        async with factory() as s:
-            await s.execute(
-                update(WorkflowExecution)
-                .where(
-                    WorkflowExecution.id == execution_id,
-                    WorkflowExecution.resume_token == lease_token,
-                )
-                .values(checkpoint_json=checkpoint, checkpoint_version=1)
-            )
-            await s.commit()
-
-    async def node_run_cb(payload: dict[str, Any]) -> None:
-        merged = dict(payload)
-        merged["execution_id"] = execution_id
-        merged["workflow_id"] = workflow_id
-        await record_node_run(factory, merged)
-
-    async def heartbeat_cb() -> None:
-        """长节点执行期间的租约心跳：刷新 checkpoint.saved_at，避免被误判为
-        崩溃遗留的 running 行而被 resume 并发接管（只刷新**本租约**行）。"""
-        async with factory() as s:
-            row = await s.get(WorkflowExecution, execution_id)
-            if row is None or row.status != "running":
-                return
-            if row.resume_token != lease_token:
-                return
-            checkpoint = dict(row.checkpoint_json) if isinstance(row.checkpoint_json, dict) else {}
-            checkpoint["saved_at"] = datetime.now(UTC).isoformat()
-            row.checkpoint_json = checkpoint
-            await s.commit()
+    checkpoint_cb, node_run_cb, heartbeat_cb = _execution_callbacks(
+        factory,
+        execution_id=execution_id,
+        workflow_id=workflow_id,
+        lease_token=lease_token,
+    )
 
     async def cancel_check() -> bool:
         """取消/拒绝后尽快停止执行（与手动执行同一 cancel check 语义）。

@@ -534,10 +534,21 @@ def _execution_db_callbacks(
         merged["execution_id"] = execution_id
         merged["workflow_id"] = workflow_id
         async with write_lock:
+            # 批次八十二：节点运行同样是执行状态写入；租约被接管后，旧引擎
+            # 不得再为新租约追加/更新节点运行行。
+            if lease_token is not None:
+                row = await db.get(WorkflowExecution, execution_id)
+                if row is None or (row.resume_token or "") != lease_token:
+                    return
             await record_node_run_on_session(db, merged)
 
     async def heartbeat_callback() -> None:
-        """长节点执行期间的租约心跳：只刷新 running + 本租约行的 saved_at。"""
+        """长节点执行期间的租约心跳：只刷新 running + 本租约行的 saved_at。
+
+        批次八十二：读行后的 token 检查存在 TOCTOU——检查与提交之间可能被新
+        resume 接管。写入改为**原子条件 UPDATE**（id + status + lease token），
+        rowcount=0 即表示租约已易主，旧心跳不得覆盖新租约的 checkpoint。
+        """
         async with write_lock:
             row = await db.get(WorkflowExecution, execution_id)
             if row is None or row.status != "running":
@@ -550,7 +561,15 @@ def _execution_db_callbacks(
                 return
             checkpoint = dict(row.checkpoint_json) if isinstance(row.checkpoint_json, dict) else {}
             checkpoint["saved_at"] = datetime.now(UTC).isoformat()
-            row.checkpoint_json = checkpoint
+            stmt = update(WorkflowExecution).where(
+                WorkflowExecution.id == execution_id,
+                WorkflowExecution.status == "running",
+            )
+            if lease_token is not None:
+                stmt = stmt.where(WorkflowExecution.resume_token == lease_token)
+            else:
+                stmt = stmt.where(WorkflowExecution.resume_token.like("lease:%"))
+            await db.execute(stmt.values(checkpoint_json=checkpoint))
             await db.commit()
 
     return checkpoint_callback, node_run_callback, heartbeat_callback, write_lock

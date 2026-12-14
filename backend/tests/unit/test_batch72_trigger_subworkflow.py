@@ -12,9 +12,10 @@ from sqlalchemy.pool import StaticPool
 from app.models import Base
 from app.models.organization import Organization
 from app.models.user import User
-from app.models.workflow import Workflow, WorkflowExecution
+from app.models.workflow import Workflow, WorkflowExecution, WorkflowNodeRun
 from app.models.workflow_trigger import WorkflowTrigger, WorkflowTriggerRun
 from app.services.workflow_trigger_service import (
+    _finalize_execution,
     execute_trigger,
     sync_trigger_run_status,
 )
@@ -204,6 +205,7 @@ async def test_trigger_stale_engine_cannot_write_checkpoint_or_heartbeat(monkeyp
             def __init__(self, config, **kwargs):
                 self.execution_id = kwargs["execution_id"]
                 captured["checkpoint"] = kwargs["checkpoint_callback"]
+                captured["node_run"] = kwargs["node_run_callback"]
 
             def set_heartbeat_callback(self, callback) -> None:
                 captured["heartbeat"] = callback
@@ -220,6 +222,14 @@ async def test_trigger_stale_engine_cannot_write_checkpoint_or_heartbeat(monkeyp
                     row.checkpoint_json = dict(takeover_checkpoint)
                     await s.commit()
                 await captured["checkpoint"]({"status": "stale-write", "owner": "old-lease"})
+                await captured["node_run"](
+                    {
+                        "node_id": "stale-trigger-node",
+                        "node_type": "input",
+                        "status": "completed",
+                        "attempt": 1,
+                    }
+                )
                 await captured["heartbeat"]()
                 return {"status": "completed", "success": True}
 
@@ -241,6 +251,191 @@ async def test_trigger_stale_engine_cannot_write_checkpoint_or_heartbeat(monkeyp
         assert row.status == "running", "旧触发引擎的终态写入必须被 fence"
         assert row.checkpoint_json == takeover_checkpoint, (
             "旧触发引擎的 checkpoint/心跳不得覆盖新租约行: "
+            f"{row.checkpoint_json} != {takeover_checkpoint}"
+        )
+        async with factory() as s:
+            stale_rows = (
+                (
+                    await s.execute(
+                        select(WorkflowNodeRun).where(
+                            WorkflowNodeRun.node_id == "stale-trigger-node"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert stale_rows == [], "旧触发引擎不得为新租约追加节点运行行"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_trigger_terminal_write_is_fenced_by_lease():
+    """批次八十二：触发执行终态写入必须绑定本 worker 租约。
+
+    变异判别：删除 ``_finalize_execution`` 的 ``expected_lease_token`` WHERE →
+    旧触发引擎会把新 resume 接管后的 running 行覆盖成 completed → 本用例红。
+    """
+    engine = create_async_engine(
+        "sqlite+aiosqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as s:
+            s.add(
+                Workflow(
+                    id=1,
+                    name="wf",
+                    flow_data=CHILD_FLOW,
+                    is_active=True,
+                    organization_id=1,
+                    created_by=1,
+                )
+            )
+            await s.flush()
+            execution = WorkflowExecution(
+                workflow_id=1,
+                status="running",
+                resume_token="lease:new",
+                checkpoint_json={"status": "running", "owner": "new-lease"},
+            )
+            s.add(execution)
+            await s.commit()
+            execution_id = execution.id
+
+        await _finalize_execution(
+            factory,
+            execution_id,
+            status="completed",
+            error=None,
+            resume_token=None,
+            expected_lease_token="lease:old",
+        )
+        async with factory() as s:
+            row = await s.get(WorkflowExecution, execution_id)
+        assert row.status == "running" and row.resume_token == "lease:new", (
+            "旧租约的触发终态写入必须 rowcount=0"
+        )
+
+        await _finalize_execution(
+            factory,
+            execution_id,
+            status="completed",
+            error=None,
+            resume_token=None,
+            expected_lease_token="lease:new",
+        )
+        async with factory() as s:
+            row = await s.get(WorkflowExecution, execution_id)
+        assert row.status == "completed" and row.resume_token is None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_trigger_heartbeat_toctou_cannot_override_new_lease():
+    """触发心跳读行后被接管：原子条件 UPDATE 必须拒绝旧租约写入。"""
+    from sqlalchemy import update
+
+    from app.services.workflow_trigger_service import _execution_callbacks
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    takeover_checkpoint = {
+        "status": "running",
+        "workflow_id": 1,
+        "saved_at": "2021-01-01T00:00:00+00:00",
+        "owner": "new-lease",
+    }
+    try:
+        async with factory() as s:
+            s.add(
+                Workflow(
+                    id=1,
+                    name="wf",
+                    flow_data=CHILD_FLOW,
+                    is_active=True,
+                    organization_id=1,
+                    created_by=1,
+                )
+            )
+            await s.flush()
+            execution = WorkflowExecution(
+                workflow_id=1,
+                status="running",
+                resume_token="lease:old",
+                checkpoint_json={
+                    "status": "running",
+                    "workflow_id": 1,
+                    "saved_at": "2020-01-01T00:00:00+00:00",
+                    "owner": "old-lease",
+                },
+            )
+            s.add(execution)
+            await s.commit()
+            execution_id = execution.id
+
+        class _TakeoverCtx:
+            def __init__(self):
+                self._cm = None
+                self.taken = False
+
+            async def __aenter__(self):
+                self._cm = factory()
+                session = await self._cm.__aenter__()
+                original_get = session.get
+
+                async def get_then_takeover(model, ident, *args, **kwargs):
+                    loaded = await original_get(model, ident, *args, **kwargs)
+                    if model is WorkflowExecution and not self.taken:
+                        self.taken = True
+                        await session.execute(
+                            update(WorkflowExecution)
+                            .where(WorkflowExecution.id == ident)
+                            .values(
+                                status="running",
+                                resume_token="lease:new",
+                                checkpoint_json=dict(takeover_checkpoint),
+                            )
+                            .execution_options(synchronize_session=False)
+                        )
+                        await session.commit()
+                    return loaded
+
+                session.get = get_then_takeover
+                return session
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return await self._cm.__aexit__(exc_type, exc, tb)
+
+        class _TakeoverFactory:
+            def __call__(self):
+                return _TakeoverCtx()
+
+        _checkpoint_cb, _node_cb, heartbeat_cb = _execution_callbacks(
+            _TakeoverFactory(),
+            execution_id=execution_id,
+            workflow_id=1,
+            lease_token="lease:old",
+        )
+        await heartbeat_cb()
+
+        async with factory() as s:
+            row = await s.get(WorkflowExecution, execution_id)
+        assert row.resume_token == "lease:new"
+        assert row.checkpoint_json == takeover_checkpoint, (
+            "触发心跳 TOCTOU 不得覆盖新租约 checkpoint: "
             f"{row.checkpoint_json} != {takeover_checkpoint}"
         )
     finally:
