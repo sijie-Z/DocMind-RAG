@@ -108,8 +108,9 @@ def _current_request_id() -> str | None:
         return None
 
 
-async def _write_usage(
-    response: Any,
+async def _write_usage_counts(
+    input_tokens: int,
+    output_tokens: int,
     *,
     model: str | None,
     source: str,
@@ -121,7 +122,6 @@ async def _write_usage(
 ) -> None:
     if user_id is None:
         return
-    input_tokens, output_tokens = _usage_tokens(response)
     if input_tokens <= 0 and output_tokens <= 0:
         return
     effective_request_id = request_id or _current_request_id()
@@ -161,6 +161,31 @@ async def _write_usage(
         logger.warning("LLM 用量归因写库失败（不影响主流程）")
 
 
+async def _write_usage(
+    response: Any,
+    *,
+    model: str | None,
+    source: str,
+    organization_id: int | None,
+    user_id: int | None,
+    feature: str | None = None,
+    task_id: str | None = None,
+    request_id: str | None = None,
+) -> None:
+    input_tokens, output_tokens = _usage_tokens(response)
+    await _write_usage_counts(
+        input_tokens,
+        output_tokens,
+        model=model,
+        source=source,
+        organization_id=organization_id,
+        user_id=user_id,
+        feature=feature,
+        task_id=task_id,
+        request_id=request_id,
+    )
+
+
 async def record_response_usage(
     response: Any,
     *,
@@ -183,6 +208,43 @@ async def record_response_usage(
         organization_id=attribution.organization_id,
         user_id=attribution.user_id,
         feature=attribution.feature,
+        task_id=attribution.task_id,
+        request_id=attribution.request_id,
+    )
+
+
+async def record_usage_tokens(
+    *,
+    input_tokens: int,
+    output_tokens: int = 0,
+    model: str | None,
+    source: str | None = None,
+    feature: str | None = None,
+    task_id: str | None = None,
+    request_id: str | None = None,
+) -> None:
+    """显式 token 数版本（provider 只回 usage 计数、不回 OpenAI 形状时使用）。
+
+    无归因 / user_id / 计数为 0：静默跳过。Zhipu rerank 等非 chat/embedding
+    provider 返回的是 ``usage.total_tokens``，无法交给 ``record_response_usage``
+    的 ``prompt_tokens`` 读取器。
+    """
+    attribution = _attribution.get()
+    if attribution is None:
+        return
+    try:
+        input_count = max(0, int(input_tokens or 0))
+        output_count = max(0, int(output_tokens or 0))
+    except (TypeError, ValueError):
+        return
+    await _write_usage_counts(
+        input_count,
+        output_count,
+        model=model,
+        source=source or attribution.source,
+        organization_id=attribution.organization_id,
+        user_id=attribution.user_id,
+        feature=feature or attribution.feature,
         task_id=attribution.task_id,
         request_id=attribution.request_id,
     )

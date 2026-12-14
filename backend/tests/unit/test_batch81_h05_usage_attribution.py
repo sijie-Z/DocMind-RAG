@@ -149,3 +149,75 @@ async def test_embedding_records_usage_under_current_attribution(monkeypatch):
     assert records[0]["user_id"] == 9
     assert records[0]["source"] == "public_kb_search"
     assert records[0]["input_tokens"] == 6
+
+
+@pytest.mark.asyncio
+async def test_zhipu_rerank_usage_is_recorded_under_attribution(monkeypatch):
+    """H-05 复审：付费 Zhipu rerank 必须按当前归因记账（不依赖 OpenAI 形状）。
+
+    默认镜像不装本地交叉编码器，公开匿名检索会走 Zhipu；旧实现只读
+    OpenAI ``usage.prompt_tokens``，Zhipu 的 ``usage.total_tokens`` 被丢弃，
+    预算仍看不到公开流量。
+    """
+    import app.api.v1.endpoints.token_usage as token_usage_endpoint
+    from app.rag import reranker
+
+    records: list[dict] = []
+
+    async def _capture(**kwargs):
+        records.append(kwargs)
+
+    monkeypatch.setattr(token_usage_endpoint, "record_token_usage", _capture)
+    monkeypatch.setattr(reranker, "_resolve_api_key", lambda: "test-key")
+    monkeypatch.setattr(reranker, "_resolve_api_url", lambda: "https://rerank.example/v1")
+    monkeypatch.setattr(reranker, "_resolve_api_model", lambda: "rerank-model")
+
+    class _Response:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {
+                "results": [
+                    {"index": 1, "relevance_score": 0.2},
+                    {"index": 0, "relevance_score": 0.9},
+                ],
+                "usage": {"total_tokens": 42},
+            }
+
+    class _Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, *_args, **_kwargs):
+            return _Response()
+
+    monkeypatch.setattr("httpx.AsyncClient", lambda: _Client())
+
+    hits = [
+        {"chunk_id": "a", "content": "doc a", "filename": "a.pdf"},
+        {"chunk_id": "b", "content": "doc b", "filename": "b.pdf"},
+    ]
+    attribution = LLMUsageAttribution(
+        organization_id=3,
+        user_id=9,
+        source="public_kb_search",
+        feature="public_kb_search:pub-1",
+    )
+    with llm_usage_attribution(attribution):
+        ordered, reason = await reranker._rerank_zhipu("找制度", hits, top_n=2)
+
+    assert reason is None
+    # Zhipu 结果按响应顺序回填（本例 index 1 → 0）。
+    assert ordered[0] is hits[1]
+    assert {hit["chunk_id"] for hit in ordered} == {"a", "b"}
+    assert len(records) == 1
+    assert records[0]["organization_id"] == 3
+    assert records[0]["user_id"] == 9
+    assert records[0]["source"] == "public_kb_search"
+    assert records[0]["feature"] == "public_kb_search:pub-1"
+    assert records[0]["model"] == "rerank-model"
+    assert records[0]["input_tokens"] == 42
