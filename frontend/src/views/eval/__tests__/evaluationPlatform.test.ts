@@ -669,7 +669,7 @@ describe('evaluation platform · online sampling', () => {
     expect(wrapper.get('[data-testid="evaluation-dashboard-by-source"]').text()).toContain('公开知识库')
     expect(wrapper.get('[data-testid="evaluation-dashboard-auto-dist"]').text()).toContain('0.8-1.0')
     expect(wrapper.get('[data-testid="evaluation-dashboard-manual-dist"]').text()).toContain('4')
-    expect(wrapper.get('[data-testid="evaluation-regression-alert-5"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="evaluation-regression-alert-5"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="evaluation-sample-row-30"]').text()).toContain('deepseek-v4-flash')
 
     const vm = wrapper.vm as unknown as {

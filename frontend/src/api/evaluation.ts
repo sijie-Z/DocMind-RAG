@@ -396,6 +396,7 @@ export interface EvalSamplingDashboard {
   filters: { source: SampleSource | null; dataset_id: number | null }
   sampling: {
     total: number
+    discarded?: number
     by_source: Record<string, number>
     by_status: Record<string, number>
   }
