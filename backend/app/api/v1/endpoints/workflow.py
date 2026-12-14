@@ -321,6 +321,11 @@ def _trigger_marker_creator(execution: WorkflowExecution) -> int | None:
     return value if type(value) is int else None
 
 
+def _strict_int_id(value: Any) -> int | None:
+    """只有真实 int 才是 id；MagicMock/None/bool 不得冒充（测试替身安全）。"""
+    return value if type(value) is int else None
+
+
 async def _run_trigger_creators(db: AsyncSession, execution_ids: list[int]) -> dict[int, int]:
     """运行记录关联的触发器创建者（不触碰 ORM execution 属性）。"""
     if not execution_ids:
@@ -388,13 +393,14 @@ async def _execution_visible_to_actor(
     current_user: User,
     *,
     is_admin: bool,
+    workflow_created_by: int | None = None,
 ) -> bool:
-    """批次八十 H04：执行详情/续跑能力只对**执行主体本人**或组织管理员可见。
+    """批次八十 H04：执行详情/续跑能力对**执行主体本人 / 工作流所有者**或
+    组织管理员可见。
 
-    工作流作者不再自动看到他人（如管理员）代为执行的 output_data 与
-    resume_token：执行以实际发起人的 ACL 运行，输出可能包含发起人私有文档
-    内容，续跑令牌更不能转交。触发器执行保留既有 H-04 语义（触发器创建者
-    可见），因为它以工作流所有者身份运行且创建者即自动化责任人。
+    只隐藏「管理员代非管理员工作流作者执行」的 output_data 与 resume_token：
+    正常手工执行（executed_by 为空的历史行）仍保留工作流作者可见性；触发器
+    执行继续只对触发器创建者/组织管理员可见。
     """
     if is_admin:
         return True
@@ -404,8 +410,11 @@ async def _execution_visible_to_actor(
         # 应看到自动化创建者（可能是管理员）的输入/输出。沿用 H-04：
         # 仅触发器创建者或组织管理员可见。
         return creators.get(execution.id) == current_user.id
-    executed_by = getattr(execution, "executed_by", None)
-    return executed_by is not None and int(executed_by) == int(current_user.id)
+    executed_by = _strict_int_id(getattr(execution, "executed_by", None))
+    if executed_by is not None:
+        return executed_by == int(current_user.id)
+    owner_id = _strict_int_id(workflow_created_by)
+    return owner_id is not None and owner_id == int(current_user.id)
 
 
 async def _resolve_execution_actor(
@@ -470,7 +479,13 @@ async def _get_visible_execution(
     # 批次八十 H04：非管理员只对**自己发起**的执行（或自己创建的触发器运行）
     # 可见；工作流作者身份本身不再放行他人执行的 output/resume_token。
     is_admin = await is_org_admin(db, current_user, org_id)
-    if not await _execution_visible_to_actor(db, execution, current_user, is_admin=is_admin):
+    if not await _execution_visible_to_actor(
+        db,
+        execution,
+        current_user,
+        is_admin=is_admin,
+        workflow_created_by=getattr(workflow, "created_by", None),
+    ):
         raise NotFoundError(detail="执行记录不存在")
     return execution, workflow
 
@@ -1042,10 +1057,10 @@ async def list_executions(
                 if trigger_creator == current_user.id:
                     rows.append((execution_row, version_number))
                 continue
-            # 手工执行：只对执行主体本人/管理员可见（H04）。
-            if execution_row.executed_by is not None and int(execution_row.executed_by) == int(
-                current_user.id
-            ):
+            # 手工执行：执行主体本人可见；executed_by 为空的历史行保留
+            # 工作流所有者可见性（scope 已把非管理员限制在本人创建工作流）。
+            executed_by = _strict_int_id(execution_row.executed_by)
+            if executed_by is None or executed_by == int(current_user.id):
                 rows.append((execution_row, version_number))
 
     return {
@@ -2047,11 +2062,12 @@ async def list_paused_executions(
                 if creator_id != current_user.id:
                     continue
             else:
-                # 批次八十复审 H04：手工（含管理员代执行）的暂停运行只对
-                # 执行主体本人或组织管理员可见，不能把 resume_token 暴露给
-                # 仅仅是工作流作者的成员。
-                executed_by = getattr(execution, "executed_by", None)
-                if executed_by is None or int(executed_by) != int(current_user.id):
+                # 批次八十复审 H04：手工暂停运行对执行主体本人/管理员可见；
+                # executed_by 为空的历史行保留工作流所有者可见性（scope 已
+                # 把非管理员限制在本人创建工作流）。管理员代执行时 executed_by
+                # 非空，作者不会拿到 resume_token。
+                executed_by = _strict_int_id(getattr(execution, "executed_by", None))
+                if executed_by is not None and executed_by != int(current_user.id):
                     continue
         if await expire_overdue_paused(db, execution):
             await audit_service.log_activity(
@@ -2490,10 +2506,16 @@ async def get_execution(
         if not workflow:
             raise NotFoundError(detail="执行记录不存在")
         # SQL 作用域之外再做一次显式主体校验（防御纵深，批次八十 H04）：
-        # 非管理员只能查看自己发起的执行 / 自己创建的触发器运行，工作流作者
-        # 不能读取他人执行（管理员代执行）的 output_data 与 resume_token。
+        # 执行主体本人/工作流所有者/组织管理员可见；仅隐藏管理员代执行时
+        # 非管理员工作流作者对 output_data 与 resume_token 的读取。
         is_admin = await is_org_admin(db, current_user, org_id)
-        if not await _execution_visible_to_actor(db, execution, current_user, is_admin=is_admin):
+        if not await _execution_visible_to_actor(
+            db,
+            execution,
+            current_user,
+            is_admin=is_admin,
+            workflow_created_by=getattr(workflow, "created_by", None),
+        ):
             raise NotFoundError(detail="执行记录不存在")
 
     # 批次五十一：执行绑定版本号；历史执行（version_id NULL）如实返回 None，
