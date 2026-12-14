@@ -133,6 +133,7 @@ async def delegate_task(
     record_usage: bool = True,
     usage_sink: dict[str, Any] | None = None,
     parent_untrusted: bool = False,
+    max_total_tokens: int | None = None,
 ) -> AsyncGenerator[AgentEvent, None]:
     """Delegate a subtask to a child PER agent.
 
@@ -198,6 +199,8 @@ async def delegate_task(
         enable_memory=False,
         enable_thinking=False,
         system_prompt_override=system_prompt,
+        # 批次八十：节点级 token 预算（0 = 仅受父 run 共享预算约束）。
+        max_total_tokens=max(0, int(max_total_tokens or 0)),
     )
 
     child_kwargs: dict[str, Any] = {

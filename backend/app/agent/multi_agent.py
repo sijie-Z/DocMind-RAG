@@ -6,7 +6,10 @@ trace/cost。本模块是编排语义的唯一判定点，入口有三处：
 - LLM 工具 ``delegate_subtask`` 的扩展参数（``plan`` / ``roles``）；
 - 组织级 API ``POST /organizations/{org}/agent-runs/{task_id}/subagents``；
 - 崩溃恢复 ``POST .../subagents/recover``（从 ``agent_subagent_runs`` 的
-  ``role_json`` / ``depends_on_json`` 快照重建，无需重新向 LLM 要计划）。
+  ``role_json`` / ``depends_on_json`` 快照重建）。批次八十起，启动时即把
+  **完整 DAG 的所有节点**持久化为 pending 行（含 role/model/context/budget
+  快照），因此恢复能重建从未被领取的节点；批次八十前创建的旧运行若缺少
+  从未领取节点的行，无法事后补造该节点，恢复只覆盖已有行。
 
 不可退让的边界：
 
@@ -200,6 +203,11 @@ class SubagentRunSpec:
     session_id: str | None
     workspace_access: str
     internal_system_task: bool
+    #: 批次八十：本子任务 token 预算（None = 仅受父 run 共享预算约束）。
+    #: 默认 runner 会把它传给子 PER 循环的 ``max_total_tokens``；自定义
+    #: runner 完成后编排器仍会复核实际用量，超预算的子任务如实标
+    #: ``failed/budget_exceeded``。
+    budget_tokens: int | None = None
     #: 批次七十六：父轮次委派调用受不可信内容影响时，子任务/上下文按数据下派。
     parent_untrusted: bool = False
     #: 可变用量槽：runner（含默认 runner）在异常/取消前也能把已发生用量留在这里，
@@ -644,6 +652,11 @@ class MultiAgentOrchestrator:
             for node_id in level_ids
         }
         validate_role_references(plan, roles)
+        # 批次八十 P1：先把完整 DAG 的全部节点持久化为 pending 行（含
+        # role/model/context/budget 快照）。此前只有被领取的节点才有行：
+        # 崩溃时从未领取的节点没有快照，恢复无法重建它们，甚至会把残缺
+        # DAG 报告为 completed。现在每个节点的计划快照从第一毫秒就存在。
+        await self._ensure_plan_rows(plan)
         existing = await self._load_existing()
         self._index_existing(existing)
         if self.budget_tokens > 0 and self._used_tokens >= self.budget_tokens:
@@ -784,16 +797,25 @@ class MultiAgentOrchestrator:
             raise MultiAgentCancelledError("父 run 已取消")
 
         rows = await self._load_existing()
-        outcome = "completed"
-        if failures or any(
-            str(row.status) in ("failed", "skipped", "pending", "running") for row in rows
-        ):
-            outcome = "partial"
+        # 批次八十 P1：outcome 必须对**完整计划**求值。此前只看已存在行，
+        # 从未领取（无行）的节点不影响结果，残缺 DAG 会被报告为 completed。
+        terminal = frozenset(TERMINAL_STATUSES)
+        incomplete = [
+            node.id for node in plan.nodes if self._status_by_id.get(node.id) not in terminal
+        ]
+        outcome = "partial" if failures or incomplete else "completed"
+        if incomplete:
+            logger.warning(
+                "多 Agent 计划未完整收敛（parent=%s）：未终态节点 %s",
+                self.parent_run_id,
+                ", ".join(sorted(incomplete)[:10]),
+            )
         await self._audit(
             "agent_subagent_team_completed",
             {
                 "outcome": outcome,
                 "failures": failures,
+                "incomplete": incomplete,
                 "used_tokens": self._used_tokens,
                 "budget_exhausted": budget_exhausted,
             },
@@ -891,6 +913,7 @@ class MultiAgentOrchestrator:
             self._status_by_id[node.id] = "running"
             logger.info("子任务 %s 由其他执行者持有活跃租约，跳过", node.id)
             return
+        effective_budget = self._effective_child_budget(node)
         self._running_children.add(int(row.id))
         self._status_by_id[node.id] = "running"
         context_block = build_context_block(self.parent_context, role.context_mode)
@@ -911,6 +934,7 @@ class MultiAgentOrchestrator:
             session_id=self.session_id,
             workspace_access=self.workspace_access,
             internal_system_task=self.internal_system_task,
+            budget_tokens=effective_budget,
             parent_untrusted=self.parent_untrusted,
             usage_sink={},
         )
@@ -1012,6 +1036,27 @@ class MultiAgentOrchestrator:
             tokens_out=result.tokens_out,
             cost_usd=result.cost_usd,
         )
+        actual_tokens = max(0, result.tokens_in) + max(0, result.tokens_out)
+        if effective_budget is not None and actual_tokens > effective_budget:
+            # 批次八十 P1：per-node budget_tokens 此前只落库、从不执行。
+            # 默认 runner 会把预算传给子 PER 循环；自定义 runner 忽略预算时，
+            # 这里复核真实用量并如实失败（不把超预算结果伪装成成功）。
+            message = f"子任务 token 用量 {actual_tokens} 超过预算 {effective_budget}"
+            await self._mark_node_terminal(
+                node,
+                status="failed",
+                error_type="budget_exceeded",
+                error_message=message,
+                tokens_in=result.tokens_in,
+                tokens_out=result.tokens_out,
+                cost_usd=cost,
+                latency_ms=latency_ms,
+                model=result.model or spec.model,
+            )
+            self._status_by_id[node.id] = "failed"
+            self._used_tokens += actual_tokens
+            self._running_children.discard(int(row.id))
+            raise _ChildNodeFailure(node.id)
         await self._mark_node_terminal(
             node,
             status="completed",
@@ -1045,6 +1090,63 @@ class MultiAgentOrchestrator:
                 self._summaries[str(row.child_task_id)] = str(row.result_summary or "")
             self._used_tokens += int(row.tokens_in or 0) + int(row.tokens_out or 0)
 
+    async def _ensure_plan_rows(self, plan: DagPlan) -> None:
+        """把完整计划的每个节点持久化为 pending 行（幂等）。
+
+        行内保存 role_json / model / context_mode / depends_on_json /
+        budget_tokens 快照。这样崩溃恢复（甚至从未领取过的节点）可以直接从
+        ``agent_subagent_runs`` 重建完整 DAG，而不是只看到执行过的行。
+        """
+        from app.models.multi_agent import AgentSubagentRun
+
+        factory = _session_factory(self._session_factory)
+        now = _utcnow()
+        async with factory() as db:
+            existing = set(
+                (
+                    await db.execute(
+                        select(AgentSubagentRun.child_task_id).where(
+                            AgentSubagentRun.parent_run_id == self.parent_run_id,
+                            AgentSubagentRun.organization_id == self.organization_id,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            missing = [node for node in plan.nodes if node.id not in existing]
+            if not missing:
+                return
+            for node in missing:
+                role = self._resolve_role(node)
+                db.add(
+                    AgentSubagentRun(
+                        organization_id=self.organization_id,
+                        parent_run_id=self.parent_run_id,
+                        child_task_id=node.id,
+                        child_run_id=uuid.uuid4().hex,
+                        role=node.role,
+                        role_json=role.to_dict(),
+                        task=node.task,
+                        status="pending",
+                        context_mode=role.context_mode,
+                        depth=self._depth_for(node),
+                        depends_on_json=list(node.depends_on),
+                        model=role.model or self.default_model,
+                        budget_tokens=node.budget_tokens,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            try:
+                await db.commit()
+            except IntegrityError:
+                # 并发启动/恢复已为同一 (parent, child) 插入行：下一轮读取复用。
+                await db.rollback()
+                logger.info(
+                    "多 Agent 计划行并发插入（parent=%s），按既有行继续", self.parent_run_id
+                )
+
     def _context_mode_for(self, node: SubagentTaskNode) -> str:
         role = self._roles_by_name.get(node.role or "default")
         return role.context_mode if role is not None else CONTEXT_ISOLATED
@@ -1056,6 +1158,20 @@ class MultiAgentOrchestrator:
         if role is None:
             raise MultiAgentValidationError(f"任务 {node.id} 引用了未定义的角色 {node.role}")
         return role
+
+    def _effective_child_budget(self, node: SubagentTaskNode) -> int | None:
+        """本子任务实际 token 预算：节点预算与共享预算剩余量的较小值。
+
+        ``budget_tokens=None`` 表示仅受父 run 共享预算约束。节点预算存在时
+        还要收紧到共享预算剩余量，避免单个子任务提前吃掉其它分支的额度。
+        """
+        budget = node.budget_tokens
+        if budget is None:
+            return None
+        if self.budget_tokens > 0:
+            remaining = max(0, self.budget_tokens - self._used_tokens)
+            return max(1, min(int(budget), remaining))
+        return int(budget)
 
     def _deps_blocked(self, node: SubagentTaskNode) -> bool:
         return any(self._status_by_id.get(dep) != "completed" for dep in node.depends_on)
@@ -1238,66 +1354,156 @@ class MultiAgentOrchestrator:
         error_type: str | None = None,
         error_message: str | None = None,
     ) -> None:
+        """写入子任务终态（批次八十：租约围栏 + 终态 CAS）。
+
+        契约：
+        - 只有当前执行者实际持有/成功领取租约时才能写终态；
+          ``lease_owner=None`` 不是「无主可写」，completed 行释放租约后
+          迟到写者不得覆盖；
+        - 已终态行一律拒绝改写（``status NOT IN terminal`` 条件 UPDATE）；
+        - 缺失的计划行以当前 owner 领取后补写，并补齐 role/model/context/
+          budget/depends_on 快照（skipped 行恢复不丢工具面）。
+        """
         from app.models.multi_agent import AgentSubagentRun
 
         factory = _session_factory(self._session_factory)
+        role = self._resolve_role(node)
         now = _utcnow()
-        async with factory() as db:
-            row = (
-                await db.execute(
-                    select(AgentSubagentRun).where(
-                        AgentSubagentRun.parent_run_id == self.parent_run_id,
-                        AgentSubagentRun.child_task_id == node.id,
+        for _attempt in range(2):
+            async with factory() as db:
+                row = (
+                    await db.execute(
+                        select(AgentSubagentRun).where(
+                            AgentSubagentRun.parent_run_id == self.parent_run_id,
+                            AgentSubagentRun.child_task_id == node.id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    # 兼容批次八十前的旧运行：计划行不存在时以本执行者身份
+                    # 插入 pending 行；唯一约束竞争由下一轮读取处理。
+                    row = AgentSubagentRun(
+                        organization_id=self.organization_id,
+                        parent_run_id=self.parent_run_id,
+                        child_task_id=node.id,
+                        child_run_id=uuid.uuid4().hex,
+                        role=node.role,
+                        role_json=role.to_dict(),
+                        task=node.task,
+                        status="pending",
+                        context_mode=role.context_mode,
+                        depth=self._depth_for(node),
+                        depends_on_json=list(node.depends_on),
+                        model=role.model or self.default_model,
+                        budget_tokens=node.budget_tokens,
+                        lease_owner=self.owner_id,
+                        lease_expires_at=now + timedelta(seconds=SUBAGENT_LEASE_TTL_SECONDS),
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    db.add(row)
+                    try:
+                        await db.flush()
+                    except IntegrityError:
+                        await db.rollback()
+                        continue
+                current_status = str(row.status)
+                if current_status in TERMINAL_STATUSES:
+                    await db.rollback()
+                    logger.info(
+                        "子任务 %s 已终态（%s），拒绝迟到的 %s 写入",
+                        node.id,
+                        current_status,
+                        status,
+                    )
+                    return
+                # 领取（或确认）当前租约：活跃租约属于其他执行者时绝不改写。
+                claimed = await db.execute(
+                    update(AgentSubagentRun)
+                    .where(
+                        AgentSubagentRun.id == row.id,
+                        AgentSubagentRun.status.not_in(TERMINAL_STATUSES),
+                        or_(
+                            AgentSubagentRun.lease_owner == self.owner_id,
+                            AgentSubagentRun.lease_owner.is_(None),
+                            AgentSubagentRun.lease_expires_at.is_(None),
+                            AgentSubagentRun.lease_expires_at <= now,
+                        ),
+                    )
+                    .values(
+                        lease_owner=self.owner_id,
+                        lease_expires_at=now + timedelta(seconds=SUBAGENT_LEASE_TTL_SECONDS),
+                        updated_at=now,
                     )
                 )
-            ).scalar_one_or_none()
-            if row is not None and row.lease_owner not in (None, self.owner_id):
-                # 租约围栏：另一个执行者持有该行时，本执行者不得改写终态。
-                logger.info(
-                    "子任务 %s 租约已转移（owner=%s），放弃终态写入",
-                    node.id,
-                    row.lease_owner,
+                if not claimed.rowcount:
+                    await db.rollback()
+                    logger.info(
+                        "子任务 %s 租约由其他执行者持有，放弃终态写入（%s）",
+                        node.id,
+                        status,
+                    )
+                    return
+                values: dict[str, Any] = {
+                    "status": status,
+                    "updated_at": now,
+                    "finished_at": now if status in TERMINAL_STATUSES else None,
+                    # 终态释放租约；下一轮恢复按 status/完成后复用判断。
+                    "lease_owner": None,
+                    "lease_expires_at": None,
+                }
+                # 快照补齐：旧行/跳过行不得因为缺 role_json 而在恢复时回退到
+                # 默认角色（默认角色工具面可能更宽）。
+                if not row.role_json:
+                    values["role_json"] = role.to_dict()
+                if not row.role:
+                    values["role"] = node.role
+                if not row.model:
+                    values["model"] = role.model or self.default_model
+                if row.budget_tokens is None:
+                    values["budget_tokens"] = node.budget_tokens
+                if not row.depends_on_json:
+                    values["depends_on_json"] = list(node.depends_on)
+                if not row.context_mode:
+                    values["context_mode"] = role.context_mode
+                if summary is not None:
+                    values["result_summary"] = summary
+                if tokens_in is not None:
+                    values["tokens_in"] = int(tokens_in)
+                if tokens_out is not None:
+                    values["tokens_out"] = int(tokens_out)
+                if cost_usd is not None:
+                    values["cost_usd"] = round(float(cost_usd), 6)
+                if latency_ms is not None:
+                    values["latency_ms"] = int(latency_ms)
+                if model is not None:
+                    values["model"] = model
+                if error_type is not None:
+                    values["error_type"] = error_type
+                if error_message is not None:
+                    values["error_message"] = error_message[:MAX_RESULT_SUMMARY]
+                written = await db.execute(
+                    update(AgentSubagentRun)
+                    .where(
+                        AgentSubagentRun.id == row.id,
+                        # 终态围栏：只允许持有具体租约的执行者写，且不得覆盖
+                        # 已终态行（并发完成/取消的最后防线）。
+                        AgentSubagentRun.lease_owner == self.owner_id,
+                        AgentSubagentRun.status.not_in(TERMINAL_STATUSES),
+                    )
+                    .values(**values)
                 )
-                return
-            if row is None:
-                row = AgentSubagentRun(
-                    organization_id=self.organization_id,
-                    parent_run_id=self.parent_run_id,
-                    child_task_id=node.id,
-                    child_run_id=uuid.uuid4().hex,
-                    role=node.role,
-                    task=node.task,
-                    status=status,
-                    context_mode=self._context_mode_for(node),
-                    depth=self._depth_for(node),
-                    depends_on_json=list(node.depends_on),
-                    created_at=now,
-                )
-                db.add(row)
-            row.status = status
-            row.updated_at = now
-            row.finished_at = now if status in TERMINAL_STATUSES else None
-            # 终态释放租约（completed 复用不重跑；pending/running 可被恢复领取）。
-            row.lease_owner = None
-            row.lease_expires_at = None
-            if summary is not None:
-                row.result_summary = summary
-            if tokens_in is not None:
-                row.tokens_in = int(tokens_in)
-            if tokens_out is not None:
-                row.tokens_out = int(tokens_out)
-            if cost_usd is not None:
-                row.cost_usd = round(float(cost_usd), 6)
-            if latency_ms is not None:
-                row.latency_ms = int(latency_ms)
-            if model is not None:
-                row.model = model
-            if error_type is not None:
-                row.error_type = error_type
-            if error_message is not None:
-                row.error_message = error_message[:MAX_RESULT_SUMMARY]
-            await db.commit()
-        self._status_by_id[node.id] = status
+                await db.commit()
+                if not written.rowcount:
+                    logger.info(
+                        "子任务 %s 终态写入被围栏拒绝（并发完成或租约转移），丢弃 %s",
+                        node.id,
+                        status,
+                    )
+                    return
+            self._status_by_id[node.id] = status
+            return
+        logger.warning("子任务 %s 终态写入失败（计划行竞争），保留既有状态", node.id)
 
     async def _skip_node(
         self,
@@ -1503,6 +1709,7 @@ class MultiAgentOrchestrator:
             record_usage=False,
             usage_sink=usage_sink,
             parent_untrusted=spec.parent_untrusted,
+            max_total_tokens=spec.budget_tokens,
         ):
             if event.type == "chunk":
                 parts.append(str(event.content))
