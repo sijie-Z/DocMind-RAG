@@ -4196,7 +4196,7 @@ export default {
       loadFailed: 'オンラインサンプルの読み込みに失敗しました',
       empty: 'オンラインサンプルがまだありません',
       emptyHint:
-        'サンプリングを有効にし、条件を満たす実行 / チャット / Agent / ワークフローのリクエストが発生すると、マスク済みサンプルがここに表示されます。',
+        'サンプリングは管理者が POST /evaluation/sampling/capture で送信したサンプルのみを処理します（チャット / Agent / ワークフローの本番キャプチャは未接続）。',
       columns: {
         select: '選択',
         preview: 'マスク済みプレビュー',

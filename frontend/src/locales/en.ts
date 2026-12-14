@@ -4211,7 +4211,7 @@ export default {
       loadFailed: 'Failed to load online samples',
       empty: 'No online samples yet',
       emptyHint:
-        'Enable sampling and let qualifying run / chat / agent / workflow requests arrive; redacted samples will show up here.',
+        'Sampling only processes samples submitted by an admin through POST /evaluation/sampling/capture; chat / agent / workflow production capture is not wired yet.',
       columns: {
         select: 'Select',
         preview: 'Redacted preview',

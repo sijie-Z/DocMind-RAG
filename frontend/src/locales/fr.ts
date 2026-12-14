@@ -4213,7 +4213,7 @@ export default {
       loadFailed: 'Échec du chargement des échantillons en ligne',
       empty: 'Aucun échantillon en ligne pour le moment',
       emptyHint:
-        "Activez l'échantillonnage et laissez arriver des requêtes éligibles (exécution / chat / Agent / workflow) ; les échantillons masqués apparaîtront ici.",
+        "L'échantillonnage ne traite que les échantillons soumis par un administrateur via POST /evaluation/sampling/capture ; la capture de production chat / Agent / workflow n'est pas encore branchée.",
       columns: {
         select: 'Sélection',
         preview: 'Aperçu masqué',

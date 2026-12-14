@@ -1,8 +1,9 @@
 <template>
   <footer class="absolute bottom-0 left-0 right-0 p-4 md:p-6 bg-gradient-to-t from-gray-50 via-gray-50 to-transparent dark:from-gray-950 dark:via-gray-950 transition-colors duration-300">
     <div class="max-w-3xl mx-auto relative">
-      <!-- Stop generation button -->
-      <div v-if="isLoading" class="absolute -top-12 left-1/2 -translate-x-1/2">
+      <!-- Stop generation button（v-show 保持 DOM 稳定：流式结束/切换时 E2E
+           的 stop 目标不会在点击前被卸载重建） -->
+      <div v-show="isLoading" class="absolute -top-12 left-1/2 -translate-x-1/2">
         <n-button
           round
           size="small"

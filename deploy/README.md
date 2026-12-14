@@ -222,7 +222,7 @@ Key environment variables (set in `.env.docker` or the k8s Secret):
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| SECRET_KEY | Yes | 32-byte hex key（部署契约：k8s/样例注入 + 启动非空校验；当前未被代码消费，issue #242） |
+| SECRET_KEY | Yes | 32-byte hex key（部署契约：k8s/样例注入 + 启动非空校验）。**会被代码消费**：MFA secret、SMTP 口令、邮件 outbox payload、工作流触发器 secret 在未配置各自专用加密密钥时以 `SECRET_KEY` 域分离派生密钥做 Fernet 加密；个人 LLM key 始终由它派生。轮换会导致既有密文不可解密（需先轮换/重录相关凭据） |
 | JWT_SECRET_KEY | Yes | 32-byte hex key for JWT signing |
 | DEEPSEEK_API_KEY | Yes | LLM API key (DeepSeek / OpenAI-compatible) |
 | EMBEDDING_API_KEY | No | Embedding API key（默认本机 Ollama，可复用 DEEPSEEK_API_KEY） |

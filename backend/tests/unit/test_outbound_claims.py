@@ -805,3 +805,58 @@ def test_semantic_chunking_claims_are_qualified():
     assert _bare_semantic_chunking_lines("`semantic_chunker.py` 是文件名，不是声明") == []
     assert _bare_semantic_chunking_lines("系统支持语义分块、混合检索") == [1]
     assert _bare_semantic_chunking_lines("The system supports semantic chunking.") == [1]
+
+
+def test_batch80_truth_corrections():
+    """批次八十文档真实性门禁：过时/危险口径写回即红。
+
+    覆盖 SECRET_KEY 实际用途、AGENTS 基线/迁移 head/计数、在线采样仍为
+    管理员端点捕获、多 Agent 恢复边界、引用 runbook 迁移 head。
+    """
+    _assert_present(
+        "deploy/README.md",
+        ["会被代码消费", "MFA secret", "工作流触发器 secret", "轮换会导致既有密文不可解密"],
+    )
+    _assert_absent("deploy/README.md", ["当前未被代码消费"])
+    _assert_present("docs/USER_GUIDE.md", ["回退加密密钥来源", "轮换会使既有密文不可解密"])
+    _assert_absent("docs/USER_GUIDE.md", ["目前只承担「非空启动校验」"])
+    _assert_present(
+        "docs/USER_GUIDE_EN.md",
+        ["fallback encryption-key source", "makes existing ciphertexts undecryptable"],
+    )
+    _assert_absent(
+        "docs/USER_GUIDE_EN.md", ["currently only enforces the non-empty startup contract"]
+    )
+
+    _assert_present(
+        "AGENTS.md",
+        [
+            "`5bb72971`",
+            "`086_identity_reliability`",
+            "85 个",
+            "47 个文件",
+            "59 条路由记录/54 具名",
+            "启动即持久化完整计划的全部节点",
+        ],
+    )
+    _assert_absent("AGENTS.md", ["`0c246544`", "`084_multi_agent_orchestration`"])
+
+    _assert_present(
+        "CHANGELOG.md", ["POST /evaluation/sampling/capture", "没有** chat/agent/workflow/worker"]
+    )
+    _assert_absent("CHANGELOG.md", ["采集真实 run"])
+    for locale in _LOCALES:
+        _assert_present(locale, ["POST /evaluation/sampling/capture"])
+    _assert_absent("frontend/src/locales/zh.ts", ["产生符合条件的运行 / 对话 / Agent / 工作流请求"])
+
+    _assert_present(
+        "docs/reliability/citation-rollout.md",
+        ["086_identity_reliability", "python -m alembic current        # 期望 086"],
+    )
+    _assert_absent("docs/reliability/citation-rollout.md", ["迁移 head 保持 `085_approval_ledger`"])
+    _assert_present(
+        "README.md", ["批次八十起启动即持久化完整计划节点"]
+    )
+    _assert_present(
+        "README_EN.md", ["since batch 80 the full plan is persisted at start"]
+    )

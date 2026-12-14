@@ -18,11 +18,12 @@ class SecuritySettings(BaseSettings):
     )
 
     # JWT
-    # 保留字段（issue #242 终单标注）：除下方 validator 的非空启动校验外，
-    # SECRET_KEY 当前无任何代码消费（全仓无加密/hmac/Fernet 读取点）。保留原因是
-    # 真实部署契约：k8s（02-secrets.yaml）、.env 样例、CI 均注入它，validator 借
-    # 此拦住「无密钥启动」。未来若赋予用途，优先候选=provider API key 的静态加密
-    # （user/llm_config 的 api_key 目前明文落盘）。
+    # 部署契约 + 回退加密密钥源（批次八十更正）：除下方 validator 的非空启动
+    # 校验外，SECRET_KEY 还被多个服务**实际消费**为加密密钥来源——当各专用
+    # 加密密钥为空时，MFA secret（mfa_service）、SMTP 口令/邮件 outbox payload
+    # （email_service）与工作流触发器 secret（workflow_trigger_service）都用它
+    # 域分离派生 Fernet 密钥；个人 LLM key（llm_settings_service）始终由它派生。
+    # 轮换会让既有密文不可解密；生产应优先配置各自的专用加密密钥，并谨慎轮换本值。
     SECRET_KEY: str = ""
     JWT_SECRET_KEY: str = ""
     JWT_ALGORITHM: str = "HS256"

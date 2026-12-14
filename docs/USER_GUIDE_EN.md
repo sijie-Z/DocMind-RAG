@@ -244,7 +244,7 @@ Two read paths coexist:
 
 | Variable | Default | Notes |
 |----------|---------|-------|
-| `SECRET_KEY` / `JWT_SECRET_KEY` | empty (startup fails) | generate your own; `SECRET_KEY` currently only enforces the non-empty startup contract, JWT uses `JWT_SECRET_KEY` (`backend/app/core/config/security.py`) |
+| `SECRET_KEY` / `JWT_SECRET_KEY` | empty (startup fails) | generate your own; JWT uses `JWT_SECRET_KEY`; `SECRET_KEY` is also the **fallback encryption-key source** for MFA secrets, SMTP passwords and workflow-trigger secrets (domain-separated derivation when dedicated keys are unset), and the only source for personal LLM-key encryption — rotating it makes existing ciphertexts undecryptable |
 | `DEEPSEEK_API_KEY` | empty | chat model credential (required) |
 | `EMBEDDING_API_KEY` | empty | falls back to `DEEPSEEK_API_KEY` (local Ollama does not check keys) |
 | `MYSQL_ROOT_PASSWORD` / `MYSQL_PASSWORD` | empty (compose fails) | database passwords |
