@@ -37,10 +37,11 @@ import math
 import re
 import time
 from functools import lru_cache
+from typing import Any
 
 from app.core.config import settings
 from app.core.llm_failfast import LLMUnreachableError, create_chat_completion
-from app.core.llm_usage import record_response_usage
+from app.core.llm_usage import record_response_usage, record_usage_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -281,6 +282,27 @@ async def _rerank_local(
 # ── Zhipu rerank API (paid) ──────────────────────────────────────
 
 
+def _zhipu_usage_tokens(usage: Any) -> int:
+    """从 Zhipu rerank 的 ``usage`` 提取计费 token（total/prompt/input）。
+
+    不同版本返回 ``total_tokens`` 或 ``prompt_tokens``；非法值一律按 0 处理，
+    由调用方决定是否使用输入长度估算，绝不 int() 任意对象。
+    """
+    if not isinstance(usage, dict):
+        return 0
+    for key in ("total_tokens", "prompt_tokens", "input_tokens"):
+        value = usage.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        try:
+            count = int(value)
+        except (OverflowError, ValueError):
+            continue
+        if count > 0:
+            return count
+    return 0
+
+
 async def _rerank_zhipu(
     query: str, candidates: list[dict], top_n: int
 ) -> tuple[list[dict] | None, str | None]:
@@ -314,10 +336,33 @@ async def _rerank_zhipu(
                 logger.warning("Zhipu rerank failed (%s)", resp.status_code)
                 return None, f"zhipu_http_{resp.status_code}"
 
-            results = resp.json().get("results", [])
+            try:
+                payload = resp.json()
+            except Exception:  # noqa: BLE001 — 非 JSON 响应按失败降级
+                logger.warning("Zhipu rerank returned non-JSON body")
+                return None, "zhipu_bad_json"
+            if not isinstance(payload, dict):
+                return None, "zhipu_bad_json"
+
+            # H-05：Zhipu rerank 是付费路径且不经 OpenAI 客户端；usage 只在
+            # provider 返回 ``usage`` 时存在。归因上下文（用户检索 / 公开 KB）
+            # 存在时按 org/user 记账；缺失时用输入字符/4 估算，避免成本完全
+            # 不可见（公开匿名检索的组织预算硬停依赖这笔账）。
+            usage_tokens = _zhipu_usage_tokens(payload.get("usage"))
+            if usage_tokens <= 0:
+                usage_tokens = max(1, (len(query) + sum(len(doc) for doc in documents)) // 4)
+            await record_usage_tokens(
+                input_tokens=usage_tokens,
+                output_tokens=0,
+                model=_resolve_api_model(),
+            )
+
+            results = payload.get("results", [])
             ordered: list[dict] = []
             used: set[int] = set()
             for res in results:
+                if not isinstance(res, dict):
+                    continue
                 idx = res.get("index")
                 if idx is not None and 0 <= idx < len(candidates):
                     hit = candidates[idx]

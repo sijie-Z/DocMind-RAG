@@ -571,3 +571,56 @@ async def test_org_delete_is_blocked_by_public_kb_attached_data(db_factory):
         message = str(exc.value)
         assert "公开知识库发布 1 条" in message
         assert "公开知识库文档 1 条" in message
+
+
+# ── 批次八十一 H-05：匿名公开检索的付费 rerank/embedding 用量归因 ──────────
+
+
+class _AttributionPipeline:
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    async def search_knowledge_base(self, *_args, **kwargs):
+        self.calls.append(dict(kwargs))
+        return [], None
+
+
+async def test_public_search_attributes_paid_retrieval_usage(db_factory, monkeypatch):
+    """匿名检索必须显式传 usage_attribution（org + 发布创建人 + source）。
+
+    变异：去掉 public_search 的 usage_attribution → calls 中为 None，本用例红。
+    """
+    pipeline = _AttributionPipeline()
+    monkeypatch.setattr(service, "get_rag_pipeline", lambda: pipeline)
+
+    async with db_factory() as db:
+        publication, _token = await _create(db, document_ids=["doc-a"])
+        await db.commit()
+        await service.public_search(db, publication=publication, query="制度")
+
+    assert pipeline.calls, "公开检索必须调用 pipeline"
+    attribution = pipeline.calls[0]["usage_attribution"]
+    assert attribution is not None
+    assert attribution.organization_id == ORG
+    assert attribution.user_id == USER
+    assert attribution.source == service.SEARCH_SOURCE
+    assert attribution.feature == f"{service.SEARCH_FEATURE_PREFIX}{publication.id}"
+
+
+async def test_public_chat_context_attributes_paid_retrieval_usage(db_factory, monkeypatch):
+    """公开聊天检索同样归因，避免“回答记账、检索成本免费”。"""
+    pipeline = _AttributionPipeline()
+    monkeypatch.setattr(service, "get_rag_pipeline", lambda: pipeline)
+
+    async with db_factory() as db:
+        publication, _token = await _create(db, document_ids=["doc-a"])
+        await db.commit()
+        await service.public_chat_context(db, publication=publication, query="制度")
+
+    assert pipeline.calls, "公开聊天检索必须调用 pipeline"
+    attribution = pipeline.calls[0]["usage_attribution"]
+    assert attribution is not None
+    assert attribution.organization_id == ORG
+    assert attribution.user_id == USER
+    assert attribution.source == service.CHAT_SOURCE
+    assert attribution.feature == f"{service.CHAT_FEATURE_PREFIX}{publication.id}"
