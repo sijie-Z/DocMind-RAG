@@ -71,7 +71,7 @@ async def test_executor_step_records_usage_into_ctx_and_step():
             tc = MagicMock()
             tc.id = "tc1"
             tc.function.name = "search_knowledge_base"
-            tc.function.arguments = "{}"
+            tc.function.arguments = '{"query": "q"}'
             msg.tool_calls = [tc]
             resp.usage = _usage(200, 50)  # 主调
         else:
@@ -111,6 +111,60 @@ async def test_executor_step_records_usage_into_ctx_and_step():
 
     assert ctx.total_tokens == 400, f"主调+合成应累计入账，实际 {ctx.total_tokens}"
     assert ctx.completed_steps[-1].tokens_used == 250, "步骤级只应记本步骤主调"
+
+
+@pytest.mark.asyncio
+async def test_executor_invalid_arguments_accounts_llm_but_not_tool_usage():
+    """批次八十二：非法入参不派发工具；本步 LLM 主调+合成的用量仍如实入账。"""
+    from unittest.mock import AsyncMock, patch
+
+    from app.agent.registry import tool_registry
+
+    client = MagicMock()
+    call_count = {"n": 0}
+
+    async def _create(*, messages, tools=None, **kwargs):
+        call_count["n"] += 1
+        resp = MagicMock()
+        choice = MagicMock()
+        msg = MagicMock()
+        if call_count["n"] == 1:
+            tc = MagicMock()
+            tc.id = "tc-invalid"
+            tc.function.name = "search_knowledge_base"
+            tc.function.arguments = '{"q": "x"}'
+            msg.tool_calls = [tc]
+            resp.usage = _usage(200, 50)
+        else:
+            msg.tool_calls = None
+            resp.usage = _usage(120, 30)
+        msg.content = "s"
+        msg.role = "assistant"
+        choice.message = msg
+        resp.choices = [choice]
+        return resp
+
+    client.chat.completions.create = _create
+    memory = AgentMemoryBridge(agent_id="t", organization_id=1, user_id=0)
+    executor = Executor(client, AgentConfig(enable_planning=False, enable_reflection=False), memory)
+    ctx = ExecutionContext(query="t")
+    step = PlanStep(id="s1", description="d")
+    plan = Plan(id="p1", goal="g", steps=[step])
+    spy = AsyncMock()
+    with patch.object(tool_registry, "execute_detailed", new=spy):
+        async for _ in executor._execute_step_once(
+            step=step,
+            plan=plan,
+            history=None,
+            organization_id=1,
+            user_id=0,
+            enable_thinking=False,
+            ctx=ctx,
+        ):
+            pass
+
+    assert spy.await_count == 0, "非法参数不得触发工具执行/工具内部记账"
+    assert ctx.total_tokens == 400, f"主调+合成仍应入账，实际 {ctx.total_tokens}"
 
 
 @pytest.mark.asyncio

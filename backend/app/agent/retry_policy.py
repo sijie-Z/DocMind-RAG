@@ -134,6 +134,12 @@ RETRY_POLICIES: dict[str, RetryPolicy] = {
         retryable=False,
         action="fatal",
     ),
+    # 批次八十二：入参不符合声明 schema —— 确定性失败；与 tool_observation 的
+    # _NON_RECOVERABLE_CODES 一致，不进入模型恢复轮、不自动重试。
+    "invalid_arguments": RetryPolicy(
+        retryable=False,
+        action="fatal",
+    ),
     "auth_expired": RetryPolicy(
         retryable=False,
         action="fatal",

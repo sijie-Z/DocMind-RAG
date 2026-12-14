@@ -42,9 +42,55 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from app.agent.schema_validation import validate_against_schema
+from app.agent.schema_validation import (
+    SchemaIssue,
+    prepare_arguments,
+    validate_against_schema,
+)
 
 logger = logging.getLogger(__name__)
+
+# 批次八十二：超时后被放弃的 handler 任务。硬超时不能再 await 取消完成
+# （恶意/顽固 handler 吞掉 CancelledError 会拖住调用方）；保留引用并消费
+# 最终异常，避免 "Task was destroyed but it is pending" 与未取异常告警。
+_ABANDONED_HANDLER_TASKS: set[asyncio.Task] = set()
+
+
+def _abandon_handler_task(task: asyncio.Task) -> None:
+    _ABANDONED_HANDLER_TASKS.add(task)
+
+    def _consume(done: asyncio.Task) -> None:
+        _ABANDONED_HANDLER_TASKS.discard(done)
+        try:
+            done.exception()
+        except BaseException:  # noqa: BLE001 — CancelledError / handler 异常都要消费
+            pass
+
+    task.add_done_callback(_consume)
+
+
+async def _run_handler_with_hard_timeout(coro: Any, timeout: float) -> Any:
+    """Run one handler coroutine with a hard wall-clock bound.
+
+    ``asyncio.wait_for`` waits for cancellation to complete, so a handler that
+    swallows ``CancelledError`` can exceed its timeout indefinitely. This helper
+    cancels the handler and raises ``TimeoutError`` immediately at the deadline;
+    the abandoned task is detached and its outcome consumed by a callback.
+    """
+
+    task = asyncio.ensure_future(coro)
+    try:
+        done, _pending = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+            _abandon_handler_task(task)
+        raise
+    if task in done:
+        return task.result()
+    task.cancel()
+    _abandon_handler_task(task)
+    raise TimeoutError(f"handler exceeded hard timeout ({timeout}s)")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -56,7 +102,7 @@ logger = logging.getLogger(__name__)
 class ToolError:
     """Structured error information returned by a tool.
 
-    code: one of 27 ToolErrorType literals (§13.3 agent-reliability-design.md)
+    code: one of 28 ToolErrorType literals (§13.3 agent-reliability-design.md)
     """
 
     # ── Union of all known error types ──────────────────────────────────
@@ -71,6 +117,8 @@ class ToolError:
         "not_found",
         "permission_denied",
         "validation_error",
+        # 批次八十二：工具入参不符合声明 schema（确定性失败，绝无 handler 副作用）。
+        "invalid_arguments",
         "auth_expired",
         # 以下三个此前只被赋值、未入 Literal（issue #242 第 5 条：契约漂移）
         "auth_expired_refreshable",
@@ -431,6 +479,52 @@ class ToolEntry:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
+@dataclass(frozen=True)
+class PreparedToolCall:
+    """Canonicalized + default-filled + validated tool call（批次八十二）。
+
+    ``prepare_tool_call`` 在任何 hook/审批/执行之前产出本对象：
+      - ``name`` 已是规范名（别名默认参数已合并）；
+      - ``arguments`` 已应用 schema ``default``（深拷贝，绝不清空原参数）；
+      - ``errors`` 非空 ⇒ 调用方必须直接物化 ``invalid_arguments`` 失败，
+        不得执行 handler、不得产生副作用。
+    """
+
+    name: str
+    entry: ToolEntry | None
+    arguments: dict[str, Any]
+    errors: tuple[SchemaIssue, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+    @property
+    def argument_error_code(self) -> str:
+        """入参校验失败时的稳定错误码。
+
+        MCP 工具（动态注册的 ``category="mcp"`` 或静态 ``mcp_call``）保留
+        MCP 协议错误码 ``validation_error``；其余原生工具使用批次八十二的
+        ``invalid_arguments``。
+        """
+        entry = self.entry
+        if entry is not None and (
+            getattr(entry, "category", "") == "mcp" or "mcp" in (entry.tags or [])
+        ):
+            return "validation_error"
+        return "invalid_arguments"
+
+    def error_dicts(self) -> list[dict[str, str]]:
+        return [issue.to_dict() for issue in self.errors]
+
+    def summary(self, *, limit: int = 3) -> str:
+        parts = [f"{issue.path}: {issue.reason}" for issue in self.errors[:limit]]
+        extra = len(self.errors) - limit
+        if extra > 0:
+            parts.append(f"... 另有 {extra} 处")
+        return "; ".join(parts)
+
+
 @dataclass
 class HookContext:
     """Context passed to pre/post hooks for a single tool execution."""
@@ -674,6 +768,38 @@ class ToolRegistry:
 
     # ── Execution ─────────────────────────────────────────────────────────
 
+    def prepare_tool_call(self, name: str, arguments: dict[str, Any] | None) -> PreparedToolCall:
+        """Canonicalize + apply schema defaults + validate, with no side effects.
+
+        批次八十二：审批/钩子/执行看到的必须是同一组**已校验**参数。executor 在
+        审批预检前调用本方法；``execute_detailed`` 入口再调用一次（幂等）作为
+        直接调用方（skills / 历史技能序列 / 旧客户端）的防御纵深。
+
+        - 非对象参数不改写：保持 ``serialization_error`` 由 execute_detailed 判定；
+        - 未注册工具返回 ``entry=None``（由调用方决定 not_found 语义）；
+        - schema 不是 object schema 时跳过校验（注册自检由测试覆盖）。
+        """
+
+        merged_args: dict[str, Any] = dict(arguments) if isinstance(arguments, dict) else {}
+        canonical, merged_args = canonicalize_tool_call(name, merged_args)
+        entry = self._tools.get(canonical)
+        if entry is None or not isinstance(entry.parameters, dict):
+            return PreparedToolCall(name=canonical, entry=entry, arguments=merged_args)
+        schema = entry.parameters
+        object_like = (
+            schema.get("type") == "object" or "properties" in schema or "required" in schema
+        )
+        if not object_like:
+            return PreparedToolCall(name=canonical, entry=entry, arguments=merged_args)
+        prepared = prepare_arguments(merged_args, schema)
+        value = prepared.value if isinstance(prepared.value, dict) else merged_args
+        return PreparedToolCall(
+            name=canonical,
+            entry=entry,
+            arguments=value,
+            errors=tuple(prepared.errors),
+        )
+
     async def execute(self, name: str, arguments: dict[str, Any], **context) -> str:
         """Execute a tool by name. Returns a string (backward compatible).
 
@@ -730,14 +856,27 @@ class ToolRegistry:
                 code="serialization_error",
                 message=f"工具 '{name}' 的 arguments 必须是 JSON 对象，实际为 {type(arguments).__name__}",
             )
-        name, arguments = canonicalize_tool_call(name, arguments)
-        entry = self._tools.get(name)
+        # 批次八十二：canonicalize → schema defaults → 入参校验，全部发生在
+        # pre-hooks / 审批 / handler 之前。校验失败直接结构化返回：
+        # 不执行 handler、不触发任何副作用、也不把原始参数值写进日志。
+        prepared = self.prepare_tool_call(name, arguments)
+        name, arguments = prepared.name, prepared.arguments
+        entry = prepared.entry
         if not entry:
             # 对外提示只列规范可见工具（hidden 旧名仍在注册表，但不作为建议项）。
             available = ", ".join(t.name for t in self.list_tools())
             return ToolResult.fail(
                 code="not_found",
                 message=f"未知工具 '{name}'。可用工具: {available}",
+            )
+        if prepared.errors:
+            error_code = prepared.argument_error_code
+            logger.warning("工具 %s 入参校验失败（未执行）: %s", name, prepared.summary())
+            return ToolResult.fail(
+                code=error_code,
+                message=f"工具 '{name}' 参数校验失败: {prepared.summary()}",
+                raw={"tool": name, "errors": prepared.error_dicts()},
+                meta=ToolMeta(tool_name=name),
             )
 
         # Build hook context
@@ -826,7 +965,7 @@ class ToolRegistry:
                         span.end(output=result.to_dict()["error"], level="WARNING")
                     return result
 
-            raw_result = await asyncio.wait_for(
+            raw_result = await _run_handler_with_hard_timeout(
                 entry.handler(**arguments, **ctx_kwargs),
                 timeout=max(1.0, float(entry.timeout or 30.0)),
             )
@@ -881,10 +1020,13 @@ class ToolRegistry:
             )
         except Exception as e:
             elapsed = (time.perf_counter() - start) * 1000
+            # 批次八十二：handler 异常统一收敛为 ToolResult.fail；对外 message
+            # 只带稳定错误分类与异常类型，绝不把堆栈/原始异常正文带到 SSE/HTTP。
+            # 原始异常保留在 error.raw，仅供内部日志与错误映射钩子分类。
             logger.error("Tool '%s' failed: %s", name, e, exc_info=True)
             result = ToolResult.fail(
                 code="unknown",
-                message=f"{type(e).__name__}: {e}",
+                message=f"工具 {name} 执行失败（{type(e).__name__}）",
                 raw=e,
                 meta=ToolMeta(latency_ms=elapsed, tool_name=name),
             )
@@ -938,7 +1080,7 @@ class ToolRegistry:
             )
 
     async def _builtin_error_mapper_hook(self, result: ToolResult, ctx: HookContext) -> None:
-        """Post-hook: map raw exception types to 27 standardised ToolErrorType codes.
+        """Post-hook: map raw exception types to 28 standardised ToolErrorType codes.
 
         Classifies into retryable (timeout/rate/unreachable/interrupted),
         non-retryable (not_found/perm/validation/empty/payload...),

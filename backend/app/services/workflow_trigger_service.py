@@ -39,7 +39,7 @@ from app.schemas.workflow import WorkflowConfig
 from app.services.scheduler.cron import CronError, load_timezone, next_fire, parse_cron
 from app.services.workflow_run_service import (
     is_jsonable,
-    record_node_run,
+    record_node_run_on_session,
     session_factory_for,
 )
 from app.services.workflow_version_service import get_version_by_id, resolve_execution_version
@@ -329,7 +329,13 @@ async def _finalize_execution(
     node_results: Any = None,
     checkpoint: Any = None,
     resume_token: str | None = None,
+    expected_lease_token: str | None = None,
 ) -> None:
+    """条件写终态；``expected_lease_token`` 绑定本 worker 的租约（批次八十二）。
+
+    租约过期被 resume 接管后，旧触发执行引擎的迟到终态写入 rowcount=0——
+    只保留新执行的真实状态。
+    """
     values: dict[str, Any] = {
         "status": status,
         "error_message": error,
@@ -344,14 +350,15 @@ async def _finalize_execution(
         values["checkpoint_json"] = checkpoint
         values["checkpoint_version"] = 1
     async with factory() as db:
-        await db.execute(
-            update(WorkflowExecution)
-            .where(
-                WorkflowExecution.id == execution_id,
-                WorkflowExecution.status.in_(("pending", "running", "paused")),
-            )
-            .values(**values)
+        stmt = update(WorkflowExecution).where(
+            WorkflowExecution.id == execution_id,
+            WorkflowExecution.status.in_(("pending", "running", "paused")),
         )
+        if expected_lease_token is None:
+            stmt = stmt.where(WorkflowExecution.resume_token.is_(None))
+        else:
+            stmt = stmt.where(WorkflowExecution.resume_token == expected_lease_token)
+        await db.execute(stmt.values(**values))
         await db.commit()
 
 
@@ -394,6 +401,65 @@ async def _claim_execution_start(
             )
         ).scalar_one_or_none()
         return str(current_status) if current_status is not None else "missing"
+
+
+def _execution_callbacks(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    execution_id: int,
+    workflow_id: int,
+    lease_token: str,
+) -> tuple[Any, Any, Any]:
+    """触发执行的 checkpoint / node-run / heartbeat 回调（租约 fence）。
+
+    批次八十二：heartbeat 使用原子条件 UPDATE（id + status + lease token），
+    读写之间的接管会让 rowcount=0；node-run 先验租约再写，旧引擎不得为新
+    租约追加节点运行行。抽成模块级函数便于直接做 TOCTOU 变异测试。
+    """
+
+    async def checkpoint_cb(checkpoint: dict[str, Any]) -> None:
+        if not is_jsonable(checkpoint):
+            return
+        async with factory() as s:
+            await s.execute(
+                update(WorkflowExecution)
+                .where(
+                    WorkflowExecution.id == execution_id,
+                    WorkflowExecution.resume_token == lease_token,
+                )
+                .values(checkpoint_json=checkpoint, checkpoint_version=1)
+            )
+            await s.commit()
+
+    async def node_run_cb(payload: dict[str, Any]) -> None:
+        merged = dict(payload)
+        merged["execution_id"] = execution_id
+        merged["workflow_id"] = workflow_id
+        async with factory() as s:
+            # 原子条件插入（lease token 与插入同一条 SQL）：无先读后写窗口。
+            await record_node_run_on_session(s, merged, lease_token=lease_token)
+
+    async def heartbeat_cb() -> None:
+        async with factory() as s:
+            row = await s.get(WorkflowExecution, execution_id)
+            if row is None or row.status != "running":
+                return
+            if row.resume_token != lease_token:
+                return
+            checkpoint = dict(row.checkpoint_json) if isinstance(row.checkpoint_json, dict) else {}
+            checkpoint["saved_at"] = datetime.now(UTC).isoformat()
+            await s.execute(
+                update(WorkflowExecution)
+                .where(
+                    WorkflowExecution.id == execution_id,
+                    WorkflowExecution.status == "running",
+                    WorkflowExecution.resume_token == lease_token,
+                )
+                .values(checkpoint_json=checkpoint)
+            )
+            await s.commit()
+
+    return checkpoint_cb, node_run_cb, heartbeat_cb
 
 
 async def _record_usage(
@@ -560,34 +626,15 @@ async def execute_trigger(
         async with factory() as qdb:
             await organization_settings_service.ensure_monthly_quota(qdb, org_id, user=None)
 
-    async def checkpoint_cb(checkpoint: dict[str, Any]) -> None:
-        if not is_jsonable(checkpoint):
-            return
-        async with factory() as s:
-            await s.execute(
-                update(WorkflowExecution)
-                .where(WorkflowExecution.id == execution_id)
-                .values(checkpoint_json=checkpoint, checkpoint_version=1)
-            )
-            await s.commit()
-
-    async def node_run_cb(payload: dict[str, Any]) -> None:
-        merged = dict(payload)
-        merged["execution_id"] = execution_id
-        merged["workflow_id"] = workflow_id
-        await record_node_run(factory, merged)
-
-    async def heartbeat_cb() -> None:
-        """长节点执行期间的租约心跳：刷新 checkpoint.saved_at，避免被误判为
-        崩溃遗留的 running 行而被 resume 并发接管。"""
-        async with factory() as s:
-            row = await s.get(WorkflowExecution, execution_id)
-            if row is None or row.status != "running":
-                return
-            checkpoint = dict(row.checkpoint_json) if isinstance(row.checkpoint_json, dict) else {}
-            checkpoint["saved_at"] = datetime.now(UTC).isoformat()
-            row.checkpoint_json = checkpoint
-            await s.commit()
+    # 首跑租约：暂停/恢复端点按既有语义识别 running 租约。批次八十二：回调与
+    # 终态写入都绑定本 token，租约过期被 resume 接管后旧引擎不能再写。
+    lease_token = f"lease:{secrets.token_urlsafe(16)}"
+    checkpoint_cb, node_run_cb, heartbeat_cb = _execution_callbacks(
+        factory,
+        execution_id=execution_id,
+        workflow_id=workflow_id,
+        lease_token=lease_token,
+    )
 
     async def cancel_check() -> bool:
         """取消/拒绝后尽快停止执行（与手动执行同一 cancel check 语义）。
@@ -605,8 +652,7 @@ async def execute_trigger(
             ).scalar_one_or_none()
         return status in {"cancelled", "rejected"}
 
-    # 首跑租约：暂停/恢复端点按既有语义识别 running 租约。
-    lease_token = f"lease:{secrets.token_urlsafe(16)}"
+    # 首跑租约已在上方生成（回调需要绑定同一 token）。
     start_status = await _claim_execution_start(
         factory,
         execution_id,
@@ -664,7 +710,12 @@ async def execute_trigger(
     except Exception:  # noqa: BLE001 — 接线失败按执行失败收口，避免运行无 runner 的引擎
         error_text = "子流程执行器接线失败"
         await _finalize_execution(
-            factory, execution_id, status="failed", error=error_text, resume_token=None
+            factory,
+            execution_id,
+            status="failed",
+            error=error_text,
+            resume_token=None,
+            expected_lease_token=lease_token,
         )
         return TriggerExecutionOutcome("failed", execution_id, error=error_text)
 
@@ -678,6 +729,7 @@ async def execute_trigger(
             status="failed",
             error=f"触发执行超时（>{timeout}s）",
             resume_token=None,
+            expected_lease_token=lease_token,
         )
         return TriggerExecutionOutcome("failed", execution_id, error=f"触发执行超时（>{timeout}s）")
     except asyncio.CancelledError:
@@ -687,6 +739,7 @@ async def execute_trigger(
             status="cancelled",
             error="触发执行被取消",
             resume_token=None,
+            expected_lease_token=lease_token,
         )
         raise
     except Exception as exc:  # noqa: BLE001 — 终态必须如实落库
@@ -694,7 +747,12 @@ async def execute_trigger(
             redact_sensitive_text(f"{type(exc).__name__}: {exc}", input_data) or "工作流执行失败"
         )
         await _finalize_execution(
-            factory, execution_id, status="failed", error=error_text, resume_token=None
+            factory,
+            execution_id,
+            status="failed",
+            error=error_text,
+            resume_token=None,
+            expected_lease_token=lease_token,
         )
         return TriggerExecutionOutcome("failed", execution_id, error=error_text)
     finally:
@@ -716,6 +774,7 @@ async def execute_trigger(
             node_results=node_results_payload,
             checkpoint=getattr(engine, "last_checkpoint", None),
             resume_token=result.get("resume_token"),
+            expected_lease_token=lease_token,
         )
         return TriggerExecutionOutcome("paused", execution_id, error=None)
 
@@ -729,6 +788,7 @@ async def execute_trigger(
             output=result,
             node_results=node_results_payload,
             resume_token=None,
+            expected_lease_token=lease_token,
         )
         return TriggerExecutionOutcome("cancelled", execution_id, error=cancelled_error)
 
@@ -747,6 +807,7 @@ async def execute_trigger(
         output=result,
         node_results=node_results_payload,
         resume_token=None,
+        expected_lease_token=lease_token,
     )
     return TriggerExecutionOutcome("success" if success else "failed", execution_id, error=error)
 

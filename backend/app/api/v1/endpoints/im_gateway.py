@@ -595,6 +595,14 @@ async def slack_interactions(channel_id: str, request: Request, db: AsyncSession
     from app.agent import checkpoint
 
     try:
+        # 批次八十二：与 /agent/tasks/{id}/approval 的 queue 路径同纪律——
+        # worker 仍持租约（mark_waiting 到 final release 之间）时先 409，
+        # 否则重新入队会被 lease-busy 吞掉，任务悬空。
+        if queue_mode and await runtime_store.lease_exists(task_id):
+            raise checkpoint.TaskBusyError(
+                "任务仍由 Agent Runtime worker 持有租约，请稍后重试",
+                detail={"task_id": task_id, "state": "running"},
+            )
         task, payload_snapshot, _decision_record = await checkpoint.apply_approval_decision(
             task_id=task_id,
             user_id=int(binding.docmind_user_id),

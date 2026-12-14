@@ -687,6 +687,11 @@ async def _slack_interaction_fixture(api):
     return channel
 
 
+async def _no_runtime_lease(_task_id: str) -> bool:
+    """queue 模式测试：Redis 不可用时 lease_exists fail-closed；这里明确无租约。"""
+    return False
+
+
 @pytest.mark.asyncio
 async def test_slack_interaction_valid_signed_decision_uses_cas(api, monkeypatch):
     channel = await _slack_interaction_fixture(api)
@@ -718,6 +723,7 @@ async def test_slack_interaction_valid_signed_decision_uses_cas(api, monkeypatch
     import app.api.v1.endpoints.im_gateway as endpoint_mod
 
     monkeypatch.setattr(endpoint_mod, "runtime_mode", lambda: "queue")
+    monkeypatch.setattr(endpoint_mod.runtime_store, "lease_exists", _no_runtime_lease)
     raw = _interactivity_body()
     response = await api.client.post(
         f"{BASE}/slack/{channel['id']}/interactions",
@@ -738,6 +744,35 @@ async def test_slack_interaction_valid_signed_decision_uses_cas(api, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_slack_interaction_queue_mode_lease_busy_is_409(api, monkeypatch):
+    """queue 模式 worker 仍持租约：审批先 409，不得 CAS 后再被 lease-busy 吞掉。"""
+    channel = await _slack_interaction_fixture(api)
+    calls: list[dict] = []
+
+    async def fake_apply(**kwargs):  # pragma: no cover - 不应被调用
+        calls.append(kwargs)
+
+    async def _lease_held(_task_id: str) -> bool:
+        return True
+
+    import app.agent.checkpoint as checkpoint_mod
+    import app.api.v1.endpoints.im_gateway as endpoint_mod
+
+    monkeypatch.setattr(checkpoint_mod, "apply_approval_decision", fake_apply)
+    monkeypatch.setattr(endpoint_mod, "runtime_mode", lambda: "queue")
+    monkeypatch.setattr(endpoint_mod.runtime_store, "lease_exists", _lease_held)
+    raw = _interactivity_body()
+    response = await api.client.post(
+        f"{BASE}/slack/{channel['id']}/interactions",
+        content=raw,
+        headers=_slack_headers("slack-signing", raw),
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error_code"] == "TASK_BUSY"
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_slack_interaction_queue_enqueue_failure_is_503(api, monkeypatch):
     channel = await _slack_interaction_fixture(api)
     import app.agent.checkpoint as checkpoint_mod
@@ -754,6 +789,7 @@ async def test_slack_interaction_queue_enqueue_failure_is_503(api, monkeypatch):
     monkeypatch.setattr(checkpoint_mod, "apply_approval_decision", fake_apply)
     monkeypatch.setattr(queue_resume_mod, "arm_continuation", fake_arm)
     monkeypatch.setattr(endpoint_mod, "runtime_mode", lambda: "queue")
+    monkeypatch.setattr(endpoint_mod.runtime_store, "lease_exists", _no_runtime_lease)
     raw = _interactivity_body()
     response = await api.client.post(
         f"{BASE}/slack/{channel['id']}/interactions",
@@ -782,6 +818,7 @@ async def test_slack_interaction_bad_signature_never_touches_cas(api, monkeypatc
 
     monkeypatch.setattr(queue_resume_mod, "arm_continuation", fake_arm)
     monkeypatch.setattr(endpoint_mod, "runtime_mode", lambda: "queue")
+    monkeypatch.setattr(endpoint_mod.runtime_store, "lease_exists", _no_runtime_lease)
     raw = _interactivity_body()
     response = await api.client.post(
         f"{BASE}/slack/{channel['id']}/interactions",

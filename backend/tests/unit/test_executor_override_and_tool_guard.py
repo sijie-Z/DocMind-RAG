@@ -124,7 +124,8 @@ async def test_b3_disallowed_tool_rejected_at_execution_layer():
 
 @pytest.mark.asyncio
 async def test_b3_allowed_tool_still_executes():
-    client = _client_with_tool_call("search_knowledge_base")
+    # 批次八十二：入参必须满足声明的 required（search_knowledge_base 需要 query）。
+    client = _client_with_tool_call("search_knowledge_base", '{"query": "q"}')
     cfg = AgentConfig(
         enable_planning=False,
         enable_reflection=False,

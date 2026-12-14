@@ -728,7 +728,7 @@ There are **45 endpoint modules** (`docs/facts.json` → `endpoint_modules`, der
 | monitoring | `/api/v1/monitoring` | metrics, health, alerts, RAG quality |
 | notifications | `/api/v1/notifications` | notifications and WebSocket |
 | prompts | `/api/v1/prompts` | templates and versions; three scopes |
-| prompt_playground | `/api/v1/prompt-playground` | prompt experiments: dataset snapshot / 2–5 variants / background runs / scoring & compare / CSV / promote new version |
+| prompt_playground | `/api/v1/prompt-playground` | prompt experiments: dataset snapshot / 2–5 variants / background runs / scoring & compare / CSV / promote new version. Background runs are **process-local** (do not survive a process restart); the `/run` response exposes `durability`, and orphaned running rows are reconciled to failed(INTERRUPTED) via `/reset` |
 | token_usage | `/api/v1/token-usage` | token usage and reports |
 | manuals | `/api/v1/manuals` | operations manuals |
 | workflow | `/api/v1/workflows` | workflow CRUD, execution, debugging |

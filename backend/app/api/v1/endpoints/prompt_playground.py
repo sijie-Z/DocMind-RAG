@@ -12,6 +12,12 @@
 前端轮询实验详情查看进度。逐条失败隔离、单次超时、每次调用前预算闸门，
 预算超限后不再发起新调用（未执行条目记 ``BUDGET_EXCEEDED``，无无限重试）。
 
+持久性边界（批次八十二明示）：后台运行是**进程内 asyncio 任务**，不进入
+Agent Runtime 队列；进程重启/崩溃会丢失未完成的运行。运行响应显式携带
+``durability``（``execution="in_process"``、``restart_safe=false``、
+``recovery_endpoint=.../reset``）；``/reset`` 会把遗留 running 行标记为
+failed(INTERRUPTED)，需要重跑请重新发起 ``/run``。
+
 隐私：prompt/答案不写日志；审计只记 org/user/实验/变体/模板/版本与计数；
 CSV 只导出结构化指标（不含 prompt/答案/密钥）。
 """
@@ -417,6 +423,16 @@ async def run_experiment(
                 "experiment_id": experiment.id,
                 "status": experiment.status,
                 "scheduled_runs": int(scheduled),
+                # 批次八十二：进程内后台运行不会跨进程重启存活。把边界显式
+                # 暴露给 API 消费者（前端可提示；运维可据 reset 端点收口）。
+                "durability": {
+                    "execution": "in_process",
+                    "restart_safe": False,
+                    "recovery_endpoint": (
+                        f"/api/v1/prompt-playground/experiments/{experiment.id}/reset"
+                    ),
+                    "note": "进程重启会中断未完成的运行；reset 会将其标记为 failed(INTERRUPTED)",
+                },
             },
         }
     except AppError:

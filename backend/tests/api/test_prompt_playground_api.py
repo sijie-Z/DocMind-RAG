@@ -193,6 +193,43 @@ async def _create(ac, payload=None, *, name=None):
     return response.json()["data"]
 
 
+@pytest.mark.asyncio
+async def test_run_response_exposes_process_local_durability(factory, monkeypatch):
+    """批次八十二：后台运行是进程内任务，API 必须显式暴露「重启会丢」。
+
+    变异判别：删掉 durability 字段（或改成 restart_safe=true）→ 本用例红。
+    """
+    _grant_search(monkeypatch)
+    _spy_audit(monkeypatch)
+    scheduled_calls: list[dict] = []
+
+    async def _resolve(_db, _user):
+        return SimpleNamespace(client=object(), source="server", model="deepseek-chat")
+
+    async def _noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.api.v1.endpoints.prompt_playground.resolve_for_user", _resolve)
+    monkeypatch.setattr(
+        "app.api.v1.endpoints.prompt_playground.schedule_experiment_run",
+        lambda **kwargs: scheduled_calls.append(kwargs),
+    )
+    monkeypatch.setattr(
+        "app.services.organization_settings_service.organization_settings_service.ensure_monthly_quota",
+        _noop,
+    )
+    async with _Ctx(_user(), factory) as ac:
+        experiment = await _create(ac)
+        run = await ac.post(f"{BASE}/experiments/{experiment['id']}/run")
+        assert run.status_code == 202, run.text
+        durability = run.json()["data"]["durability"]
+        assert durability["execution"] == "in_process"
+        assert durability["restart_safe"] is False
+        assert durability["recovery_endpoint"].endswith(f"/experiments/{experiment['id']}/reset")
+        assert "failed(INTERRUPTED)" in durability["note"]
+        assert len(scheduled_calls) == 1
+
+
 async def _seed_template(factory) -> int:
     async with factory() as db:
         template = PromptTemplate(

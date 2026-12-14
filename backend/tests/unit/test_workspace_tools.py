@@ -201,7 +201,7 @@ async def test_prefixed_or_missing_session_id_fails_closed(factory):
         assert result.error.code == "workspace_unavailable"
 
 
-def _client_with_tool_call(tool_name: str):
+def _client_with_tool_call(tool_name: str, raw_arguments: str = "{}"):
     client = MagicMock()
 
     async def _create(*, messages, tools=None, **kwargs):
@@ -211,7 +211,7 @@ def _client_with_tool_call(tool_name: str):
         tc = MagicMock()
         tc.id = "tc-1"
         tc.function.name = tool_name
-        tc.function.arguments = "{}"
+        tc.function.arguments = raw_arguments
         msg.tool_calls = [tc]
         msg.content = ""
         msg.role = "assistant"
@@ -234,7 +234,7 @@ class _Ok:
 
 async def test_executor_runcontext_carries_raw_session_and_policy():
     executor = Executor(
-        _client_with_tool_call("search_knowledge_base"),
+        _client_with_tool_call("search_knowledge_base", '{"query": "q"}'),
         AgentConfig(agent_id="session:legacy-agent-id", enable_planning=False),
         AgentMemoryBridge(agent_id="t", organization_id=ORG, user_id=USER),
     )

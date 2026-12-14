@@ -155,16 +155,20 @@ async def test_summary_mode_rejects_insights_only_arguments():
 
 @pytest.mark.asyncio
 async def test_invalid_mode_values_are_rejected():
-    """规范入口的 mode 不得静默降级（未知值显式 validation_error）。"""
+    """规范入口的 mode 不得静默降级（未知值显式结构化拒绝）。
+
+    批次八十二：mode 已在声明 enum 中，注册表在 handler 之前返回
+    ``invalid_arguments``（不再是 handler 内的 validation_error）。
+    """
     bad_search = await tool_registry.execute_detailed(
         "search_knowledge_base", {"query": "q", "mode": "bogus"}, organization_id=1
     )
-    assert not bad_search.success and bad_search.error.code == "validation_error"
+    assert not bad_search.success and bad_search.error.code == "invalid_arguments"
 
     bad_insights = await tool_registry.execute_detailed(
         "extract_insights", {"document_id": "d", "mode": "bogus"}, organization_id=1
     )
-    assert not bad_insights.success and bad_insights.error.code == "validation_error"
+    assert not bad_insights.success and bad_insights.error.code == "invalid_arguments"
 
 
 def test_disabled_tools_old_name_blocks_matching_capability_not_whole_umbrella():

@@ -297,11 +297,25 @@ class TestExecutorBehavior:
 
     @pytest.mark.asyncio
     async def test_empty_arguments_remain_legal_no_arg_call(self):
-        """空 arguments 是无参工具的合法形态：仍应按 {} 执行（与解析失败区分）。"""
+        """空 arguments 是无参工具的合法形态：仍应按 {} 执行（与解析失败区分）。
+
+        批次八十二：入参 schema 校验后，只有**确实无必填参数**的工具才允许
+        空参数调用（search_knowledge_base 缺 query 现在会得到
+        invalid_arguments，而不是被派发）。
+        """
         from app.agent.config import AgentConfig
         from app.agent.executor import Executor
 
-        client = self._client_with_tool_call("search_knowledge_base", None)
+        async def _noarg_handler(**_ctx):
+            return "ok"
+
+        tool_registry.register(
+            name="zz_batch82_noarg",
+            description="no-arg test tool",
+            parameters={"type": "object", "properties": {}},
+            handler=_noarg_handler,
+        )
+        client = self._client_with_tool_call("zz_batch82_noarg", None)
         memory = AgentMemoryBridge(agent_id="test_no_args", organization_id=1, user_id=0)
         executor = Executor(client, AgentConfig(), memory)
 
@@ -335,8 +349,9 @@ class TestExecutorBehavior:
                 events.append(event)
         finally:
             tool_registry.execute_detailed = original
+            tool_registry.unregister("zz_batch82_noarg")
 
-        assert executed == [("search_knowledge_base", {})], (
+        assert executed == [("zz_batch82_noarg", {})], (
             f"空参数应作为无参调用继续执行，实际: {executed}"
         )
         assert any(e.type == "tool_result" for e in events), (

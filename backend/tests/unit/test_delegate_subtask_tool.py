@@ -89,7 +89,8 @@ async def test_more_than_three_tasks_rejected():
         user_id=0,
     )
     assert not result.success
-    assert result.error.code == "validation_error"
+    # 批次八十二：maxItems=3 由 schema 在 handler 之前拒绝。
+    assert result.error.code == "invalid_arguments"
 
 
 @pytest.mark.asyncio

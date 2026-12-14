@@ -54,6 +54,9 @@ _NON_RECOVERABLE_CODES = frozenset(
         "doom_loop_detected",
         "circuit_open",
         "invalid_configuration",
+        # 批次八十二复审：invalid_arguments 与 retry_policy fatal 保持一致——
+        # 确定性失败，不进入模型恢复轮（否则 recoverable=True 但 fatal 永不重试）。
+        "invalid_arguments",
     }
 )
 
