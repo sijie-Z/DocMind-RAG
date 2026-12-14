@@ -57,7 +57,7 @@ from app.core.log_safety import log_safe
 from app.models.agent_task import AgentTask, TaskStatus
 from app.models.chat import ChatMessage, ChatSession
 from app.rag.citation_integrity import normalize_stored_citation
-from app.services.citation_state_service import enrich_message_sources
+from app.services.citation_state_service import enrich_message_sources, parse_message_meta
 from app.services.session_service import SessionAccessScope, session_access_conditions
 
 logger = logging.getLogger(__name__)
@@ -372,12 +372,8 @@ def _message_role(message: ChatMessage) -> str:
 
 def _message_sources(message: ChatMessage) -> list[dict[str, Any]]:
     """Read persisted citation cards; old records get explicit legacy markers."""
-    try:
-        raw_meta = getattr(message, "meta_data", None)
-        meta = json.loads(raw_meta) if raw_meta else {}
-    except (TypeError, ValueError):
-        return []
-    sources = meta.get("sources") if isinstance(meta, dict) else None
+    meta = parse_message_meta(getattr(message, "meta_data", None))
+    sources = meta.get("sources")
     if not isinstance(sources, list):
         return []
     return [normalize_stored_citation(source) for source in sources if isinstance(source, dict)]
@@ -396,7 +392,7 @@ async def _message_sources_map(
         for index, message in enumerate(messages)
     ]
     if ctx.db is not None and any(item["sources"] for item in payload):
-        await enrich_message_sources(ctx.db, payload)
+        await enrich_message_sources(ctx.db, payload, surface="export")
     return [item["sources"] for item in payload]
 
 
@@ -416,11 +412,96 @@ def _citation_export_line(source: dict[str, Any], index: int) -> str:
         parts.append(f"字符 {start}-{end}")
     if source.get("stale"):
         parts.append("原文已更新")
+    if source.get("liveSourceStale"):
+        parts.append("实时源已变化")
+    fingerprint = source.get("documentProcessFingerprint")
+    if fingerprint:
+        parts.append(f"处理指纹 {str(fingerprint)[:12]}")
     if source.get("textProvenance") != "parser_original":
         parts.append("legacy_unverified")
+    elif source.get("verified") is False:
+        parts.append("未核验")
     quote = str(source.get("quote") or source.get("content") or "").strip()
     suffix = f"：{quote}" if quote else ""
     return "- " + " · ".join(parts) + suffix
+
+
+def _csv_cell(value: Any) -> str:
+    """Neutralize spreadsheet formula injection without altering normal text."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    text = str(value)
+    if text[:1] in ("=", "+", "-", "@"):
+        return "'" + text
+    return text
+
+
+def _export_csv(messages: list[ChatMessage], sources_by_message: list[list[dict[str, Any]]]) -> str:
+    """CSV export: one row per source, locator/quote/fingerprint fields included."""
+    import csv
+    import io
+
+    header = [
+        "message_index",
+        "role",
+        "created_at",
+        "content",
+        "source_index",
+        "rank",
+        "document_id",
+        "document_version",
+        "chunk_id",
+        "page",
+        "clause_no",
+        "start_pos",
+        "end_pos",
+        "quote",
+        "quote_sha256",
+        "chunk_sha256",
+        "document_process_fingerprint",
+        "stale",
+        "live_source_stale",
+        "verified",
+        "text_provenance",
+    ]
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer)
+    writer.writerow(header)
+    for message_index, message in enumerate(messages, 1):
+        role = _message_role(message)
+        created_at = message.created_at.isoformat() if message.created_at else ""
+        sources = sources_by_message[message_index - 1]
+        rows = sources or [None]
+        for source_index, source in enumerate(rows, 1):
+            source = source or {}
+            writer.writerow(
+                [
+                    message_index,
+                    role,
+                    _csv_cell(created_at),
+                    _csv_cell(message.content),
+                    source_index if source else "",
+                    _csv_cell(source.get("rank")),
+                    _csv_cell(source.get("documentId")),
+                    _csv_cell(source.get("documentVersion")),
+                    _csv_cell(source.get("chunkId")),
+                    _csv_cell(source.get("pageNumber")),
+                    _csv_cell(",".join(str(item) for item in (source.get("clauseNo") or []))),
+                    _csv_cell(source.get("startPos")),
+                    _csv_cell(source.get("endPos")),
+                    _csv_cell(source.get("quote")),
+                    _csv_cell(source.get("quoteSha256")),
+                    _csv_cell(source.get("chunkSha256")),
+                    _csv_cell(source.get("documentProcessFingerprint")),
+                    _csv_cell(source.get("stale")),
+                    _csv_cell(source.get("liveSourceStale")),
+                    _csv_cell(source.get("verified")),
+                    _csv_cell(source.get("textProvenance")),
+                ]
+            )
+    return buffer.getvalue()
 
 
 async def cmd_export(ctx: CommandContext, args: dict[str, Any]) -> CommandResult:
@@ -466,6 +547,10 @@ async def cmd_export(ctx: CommandContext, args: dict[str, Any]) -> CommandResult
         }
         content = json.dumps(payload, ensure_ascii=False, indent=2)
         ext = "json"
+    elif fmt == "csv":
+        # 批次 79：CSV 与 JSON/Markdown 同一引用 DTO（新字段不丢失）。
+        content = _export_csv(messages, sources_by_message)
+        ext = "csv"
     else:
         lines = [
             f"# {title}",
@@ -599,18 +684,18 @@ BUILTIN_COMMANDS: tuple[Command, ...] = (
     ),
     Command(
         name="export",
-        description="导出当前会话（Markdown / JSON）",
+        description="导出当前会话（Markdown / JSON / CSV）",
         description_i18n={
-            "zh": "导出当前会话（Markdown / JSON）",
-            "en": "Export the current session (Markdown / JSON)",
+            "zh": "导出当前会话（Markdown / JSON / CSV）",
+            "en": "Export the current session (Markdown / JSON / CSV)",
         },
-        usage="/export [markdown|json]",
+        usage="/export [markdown|json|csv]",
         args=(
             CommandArg(
                 name="format",
                 description="导出格式",
                 required=False,
-                choices=("markdown", "json"),
+                choices=("markdown", "json", "csv"),
                 default="markdown",
             ),
         ),

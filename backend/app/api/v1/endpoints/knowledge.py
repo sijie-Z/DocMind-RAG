@@ -338,6 +338,7 @@ async def search_knowledge(
             debug=request.debug,
             viewer_user_id=current_user.id,
             rerank_status_sink=rerank_status,
+            db=db,
         )
         elapsed = time.perf_counter() - _t0
 
@@ -381,7 +382,11 @@ async def search_knowledge(
                     "quote": r.get("quote") or "",
                     "quote_sha256": r.get("quote_sha256"),
                     "chunk_sha256": r.get("chunk_sha256"),
+                    # 批次 79：内容/处理契约指纹与实时源过期必须逐层透传；
+                    # 端点显式投影漏字段会让 response_model 回落到 null/false。
+                    "document_process_fingerprint": r.get("document_process_fingerprint"),
                     "stale": bool(r.get("stale")),
+                    "live_source_stale": bool(r.get("live_source_stale")),
                     "verified": bool(r.get("verified")),
                     # 分块身份与条号：检索自测/引用定位用。
                     "rank": rank,

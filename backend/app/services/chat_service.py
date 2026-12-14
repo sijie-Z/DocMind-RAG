@@ -53,6 +53,7 @@ from app.rag.source_provenance import (
     provenance_of,
 )
 from app.services.chat_seq import next_message_seq
+from app.services.citation_verification_service import verify_retrieval_results
 from app.services.memory_service import get_memory_system
 from app.services.organization_settings_service import (
     organization_settings_service,
@@ -911,6 +912,19 @@ async def run_rag_pipeline(
                 )
             )
             return
+
+    # ── 批次 79：独立引用核验（生成前）──────────────────────────────
+    # 检索文本（ES snapshot）不是证据本身：必须回读 document_chunks 的
+    # parser 原文，核对 chunk hash / 文档版本 / 内容指纹后，才允许生成
+    # verified 引用。strict 下核验失败直接丢弃（全部失败 → 下方显式拒答）；
+    # compat 保留来源但显式降级 legacy_unverified，绝不冒充当前证据。
+    context_results = await verify_retrieval_results(
+        context_results,
+        query=user_content,
+        mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+        db=session,
+        surface="chat",
+    )
 
     # ── issue #209：检索不合格 → 拒答闸门 ─────────────────────────────
     # 位置刻意在 chat 链路（检索之后、build_sources_list/生成之前），**不**进

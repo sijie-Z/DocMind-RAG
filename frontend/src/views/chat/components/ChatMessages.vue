@@ -245,7 +245,7 @@
                           </div>
                           <!-- 批次 66：引用固化的 hash/version 与当前分块不一致 -->
                           <span
-                            v-if="source.stale"
+                            v-if="source.stale || source.liveSourceStale"
                             data-testid="source-stale-badge"
                             class="shrink-0 rounded-full border border-amber-200 dark:border-amber-800/50 bg-amber-50 dark:bg-amber-900/20 px-1.5 py-[1px] text-[10px] font-medium leading-4 text-amber-700 dark:text-amber-400"
                           >{{ t('chat.sourceStale') }}</span>

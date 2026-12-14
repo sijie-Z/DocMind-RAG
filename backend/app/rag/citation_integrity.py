@@ -39,6 +39,13 @@ from app.rag.source_provenance import (
 # local constant so the pure module does not depend on Settings.
 CITATION_QUOTE_MAX_CHARS = 260
 
+# Version of the citation-processing contract that participates in
+# ``document_process_fingerprint``. Bump only when a change to parsing/chunking
+# or citation identity semantics means citations produced under the previous
+# contract must no longer be accepted as current evidence. Keeping it stable
+# lets old and new citations be compared without a DB migration.
+CITATION_PROCESS_VERSION = "docmind.citation_process.v1"
+
 # Canonical (snake_case) citation fields. Chat surfaces adapt these to the
 # existing camelCase source-card contract; search/public KB/export use them
 # directly.
@@ -53,7 +60,9 @@ CITATION_FIELDS: tuple[str, ...] = (
     "quote",
     "quote_sha256",
     "chunk_sha256",
+    "document_process_fingerprint",
     "stale",
+    "live_source_stale",
     "verified",
     "text_provenance",
 )
@@ -115,6 +124,32 @@ def document_content_sha256(chunk_texts: Iterable[str]) -> str:
         hasher.update(f"{index}:{chunk_text_sha256(text)}".encode())
         hasher.update(b"\x1e")
     return hasher.hexdigest()
+
+
+def document_process_fingerprint(
+    document_version: int | None,
+    content_sha256: str | None,
+    *,
+    process_version: str = CITATION_PROCESS_VERSION,
+) -> str | None:
+    """Stable content/process version hash carried by every citation.
+
+    Unlike ``document_version`` (a monotonic integer) this binds the citation
+    to the *content* fingerprint that produced it and to the citation
+    processing contract. A changed content fingerprint, a changed document
+    version, or a bumped process contract all produce a different hash, so a
+    read path can detect stale citations even when an old chunk row is still
+    present. Legacy documents without a content fingerprint yield ``None``
+    rather than a fabricated value.
+    """
+    if not isinstance(content_sha256, str) or not content_sha256:
+        return None
+    try:
+        version = int(document_version or 1)
+    except (TypeError, ValueError):
+        version = 1
+    payload = "\x1f".join([str(process_version), str(version), content_sha256])
+    return _sha256_hex(payload)
 
 
 def next_document_version(
@@ -202,9 +237,11 @@ def _citation_payload(
     quote_hash: str | None,
     chunk_hash: str | None,
     document_version: Any,
+    document_process_fingerprint: str | None,
     provenance: str,
     verified: bool,
     stale: bool,
+    live_source_stale: bool = False,
 ) -> dict[str, Any]:
     start, end = _start_end(source)
     return {
@@ -218,7 +255,9 @@ def _citation_payload(
         "quote": quote,
         "quote_sha256": quote_hash,
         "chunk_sha256": chunk_hash,
+        "document_process_fingerprint": document_process_fingerprint,
         "stale": bool(stale),
+        "live_source_stale": bool(live_source_stale),
         "verified": bool(verified),
         "text_provenance": provenance,
     }
@@ -245,20 +284,34 @@ def build_citation(
         quote = extract_quote(original, query)
         if not locate_quote(quote, original):
             return None
+        # Migration 079 gives every existing document version 1. Legacy ES rows
+        # therefore belong to their document's current version.
         document_version = source.get("document_version")
         if document_version is None:
-            # Migration 079 gives every existing document version 1. Legacy ES
-            # rows therefore belong to their document's current version.
             document_version = 1
+        process_fingerprint = _first_present(
+            source, "document_process_fingerprint", "documentProcessFingerprint"
+        )
+        if not process_fingerprint:
+            process_fingerprint = document_process_fingerprint(
+                document_version,
+                _first_present(source, "document_content_sha256", "documentContentSha256"),
+            )
+        # stale/实时源已变化的输入绝不能产出 verified 引用（纵深防御；读路径
+        # 也会在 mark_stale 中再次撤销 verified）。
+        stale = bool(
+            source.get("stale") or source.get("live_source_stale") or source.get("liveSourceStale")
+        )
         return _citation_payload(
             source,
             quote=quote,
             quote_hash=quote_sha256(quote),
             chunk_hash=source.get("chunk_sha256") or chunk_text_sha256(original),
             document_version=document_version,
+            document_process_fingerprint=process_fingerprint,
             provenance=PARSER_ORIGINAL,
-            verified=True,
-            stale=False,
+            verified=not stale,
+            stale=stale,
         )
 
     if normalized_mode == STRICT:
@@ -278,10 +331,86 @@ def build_citation(
         quote_hash=quote_sha256(quote) if quote else None,
         chunk_hash=source.get("chunk_sha256"),
         document_version=source.get("document_version") or 1,
+        document_process_fingerprint=None,
         provenance=LEGACY_UNVERIFIED,
         verified=False,
         stale=False,
     )
+
+
+def verify_quote_against_stored_source(
+    citation: dict[str, Any],
+    stored_text: str | None,
+    *,
+    stored_chunk_sha256: str | None = None,
+    stored_document_version: int | None = None,
+    stored_document_process_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Independently verify a citation against the *stored* source text.
+
+    ``build_citation`` extracts a quote from retrieval evidence and can only
+    prove the quote locates in that same evidence (a tautology if the evidence
+    itself drifted). This function is the independent gate: the caller passes
+    the parser original re-read from the document chunk store, and every
+    locator/hash in the citation must agree with that stored source.
+
+    Fail closed: missing stored text, missing quote, or a hash/version/
+    fingerprint mismatch marks the citation unverified (reason list). The
+    function never substitutes the citation's own fields for the stored text.
+    """
+    citation = normalize_stored_citation(citation)
+    reasons: list[str] = []
+    text = stored_text if isinstance(stored_text, str) else ""
+    if not text.strip():
+        reasons.append("source_unavailable")
+    provenance = _read(citation, "text_provenance", "textProvenance")
+    if provenance != PARSER_ORIGINAL:
+        reasons.append("legacy_unverified")
+    if not _read(citation, "chunk_id", "chunkId"):
+        reasons.append("missing_chunk_id")
+    quote = str(citation.get("quote") or "")
+    if not quote.strip():
+        reasons.append("quote_missing")
+
+    computed_store_hash = chunk_text_sha256(text) if text.strip() else None
+    if computed_store_hash and stored_chunk_sha256:
+        if stored_chunk_sha256 != computed_store_hash:
+            # DB column and DB original text disagree: source is corrupt.
+            reasons.append("stored_hash_mismatch")
+    cited_chunk_hash = _read(citation, "chunk_sha256", "chunkSha256")
+    if computed_store_hash and cited_chunk_hash and cited_chunk_hash != computed_store_hash:
+        reasons.append("chunk_hash_mismatch")
+
+    if text.strip() and quote.strip():
+        if not locate_quote(quote, text):
+            reasons.append("quote_drift")
+        quoted_hash = _read(citation, "quote_sha256", "quoteSha256")
+        if quoted_hash and quoted_hash != quote_sha256(quote):
+            reasons.append("quote_hash_mismatch")
+
+    cited_version = _read(citation, "document_version", "documentVersion")
+    if (
+        cited_version is not None
+        and stored_document_version is not None
+        and int(cited_version) != int(stored_document_version)
+    ):
+        reasons.append("document_version_changed")
+
+    cited_fingerprint = _read(
+        citation, "document_process_fingerprint", "documentProcessFingerprint"
+    )
+    if (
+        cited_fingerprint
+        and stored_document_process_fingerprint
+        and cited_fingerprint != stored_document_process_fingerprint
+    ):
+        reasons.append("document_process_fingerprint_changed")
+
+    return {
+        "verified": not reasons,
+        "reasons": reasons,
+        "stored_chunk_sha256": computed_store_hash,
+    }
 
 
 def citation_view_snake(citation: dict[str, Any]) -> dict[str, Any]:
@@ -289,7 +418,9 @@ def citation_view_snake(citation: dict[str, Any]) -> dict[str, Any]:
     view = {field: citation.get(field) for field in CITATION_FIELDS}
     view["clause_no"] = list(citation.get("clause_no") or [])
     view["quote"] = citation.get("quote") or ""
+    view["document_process_fingerprint"] = citation.get("document_process_fingerprint")
     view["stale"] = bool(citation.get("stale"))
+    view["live_source_stale"] = bool(citation.get("live_source_stale"))
     view["verified"] = bool(citation.get("verified"))
     view["text_provenance"] = citation.get("text_provenance") or LEGACY_UNVERIFIED
     return view
@@ -308,7 +439,9 @@ def citation_view_camel(citation: dict[str, Any]) -> dict[str, Any]:
         "quote": citation.get("quote") or "",
         "quoteSha256": citation.get("quote_sha256"),
         "chunkSha256": citation.get("chunk_sha256"),
+        "documentProcessFingerprint": citation.get("document_process_fingerprint"),
         "stale": bool(citation.get("stale")),
+        "liveSourceStale": bool(citation.get("live_source_stale")),
         "verified": bool(citation.get("verified")),
         "textProvenance": citation.get("text_provenance") or LEGACY_UNVERIFIED,
     }
@@ -347,6 +480,23 @@ def normalize_stored_citation(source: dict[str, Any]) -> dict[str, Any]:
         citation["chunkSha256"] = chunk_hash
     if "documentVersion" not in citation:
         citation["documentVersion"] = document_version
+    if "documentProcessFingerprint" not in citation and (
+        "document_process_fingerprint" in citation
+    ):
+        citation["documentProcessFingerprint"] = citation.get("document_process_fingerprint")
+    if "liveSourceStale" not in citation and "live_source_stale" in citation:
+        citation["liveSourceStale"] = bool(citation.get("live_source_stale"))
+    citation.setdefault("documentProcessFingerprint", None)
+    citation.setdefault("liveSourceStale", False)
+    citation.setdefault("live_source_stale", bool(citation.get("liveSourceStale")))
+    # 批次 79：stale 引用绝不能再冒充 verified=true——历史记录可能带着旧的
+    # verified 标记，读路径必须收敛为「已变化，不可作为当前证据」。
+    if (
+        citation.get("stale")
+        or citation.get("liveSourceStale")
+        or citation.get("live_source_stale")
+    ):
+        citation["verified"] = False
     return citation
 
 
@@ -386,13 +536,29 @@ def mark_stale(
             and int(cited_version) != int(live_version)
         ):
             reasons.append("document_version_changed")
+        cited_fingerprint = _read(
+            updated, "document_process_fingerprint", "documentProcessFingerprint"
+        )
+        live_fingerprint = current_chunk.get("document_process_fingerprint")
+        if cited_fingerprint and live_fingerprint and cited_fingerprint != live_fingerprint:
+            reasons.append("document_process_fingerprint_changed")
         live_text = current_chunk.get("text")
         quote = updated.get("quote")
         if live_text and quote and not locate_quote(str(quote), str(live_text)):
             reasons.append("quote_drift")
     if reasons:
         updated["stale"] = True
+        # 批次 79：stale 同时意味着「实时源已变化」，且必须撤销 verified——
+        # 旧实现只置 stale，引用卡仍显示「已验证」，会把漂移文本当当前证据。
+        updated["live_source_stale"] = True
+        if "liveSourceStale" in updated:
+            updated["liveSourceStale"] = True
         updated["stale_reasons"] = reasons
+        updated["verified"] = False
+    else:
+        updated.setdefault("live_source_stale", False)
+        if "liveSourceStale" in updated:
+            updated["liveSourceStale"] = False
     return updated
 
 
@@ -409,6 +575,7 @@ def has_verified_citation(sources: list[dict[str, Any]]) -> bool:
 
 __all__ = [
     "CITATION_FIELDS",
+    "CITATION_PROCESS_VERSION",
     "CITATION_QUOTE_MAX_CHARS",
     "build_citation",
     "chunk_text_sha256",
@@ -417,6 +584,7 @@ __all__ = [
     "citation_view_snake",
     "deterministic_chunk_id",
     "document_content_sha256",
+    "document_process_fingerprint",
     "extract_quote",
     "has_verified_citation",
     "locate_quote",
@@ -426,4 +594,5 @@ __all__ = [
     "normalize_stored_citation",
     "quote_sha256",
     "verified_citation",
+    "verify_quote_against_stored_source",
 ]

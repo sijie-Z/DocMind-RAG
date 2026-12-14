@@ -77,7 +77,9 @@ export interface PublicKbSearchHit {
   quote?: string
   quote_sha256?: string | null
   chunk_sha256?: string | null
+  document_process_fingerprint?: string | null
   stale?: boolean
+  live_source_stale?: boolean
   verified?: boolean
   text_provenance?: string | null
 }
@@ -110,7 +112,9 @@ export interface PublicKbChatSource {
   quote?: string
   quote_sha256?: string | null
   chunk_sha256?: string | null
+  document_process_fingerprint?: string | null
   stale?: boolean
+  live_source_stale?: boolean
   verified?: boolean
   text_provenance?: string | null
 }

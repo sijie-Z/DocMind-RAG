@@ -225,7 +225,7 @@ DocMind/
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # main router (45 modules registered)
 │   │   │   └── endpoints/           # Endpoint implementations (45 files)
-│   │   ├── services/                # business services (84 services)
+│   │   ├── services/                # business services (85 services)
 │   │   ├── models/                  # ORM models (47 model files)│   │   ├── core/                    # config / DB / Redis / ES / MinIO / Kafka / JWT
 │   │   └── worker/                  # Kafka consumer (parse → chunk → embed → index)
 │   ├── tests/                       # backend tests (unit + API + integration)
@@ -674,7 +674,7 @@ make eval-ci                                    # evaluation gate (same as CI)
 cd ../frontend && npm run test                  # frontend tests
 ```
 
-Test accounting (code-derived, 2026-12-14): backend **646 test files**, frontend **332 test files**, **978 test files** in total (checked against `docs/facts.json` in CI). Pass/skip/failure counts live in CI only; this page no longer keeps a frozen passed snapshot — see `docs/METRICS.md`.
+Test accounting (code-derived, 2026-12-14): backend **648 test files**, frontend **332 test files**, **980 test files** in total (checked against `docs/facts.json` in CI). Pass/skip/failure counts live in CI only; this page no longer keeps a frozen passed snapshot — see `docs/METRICS.md`.
 
 ---
 

@@ -129,7 +129,11 @@ class SearchResult(BaseModel):
     quote: str = Field("", description="可核验引用原文（规范化连续片段）")
     quote_sha256: str | None = Field(None, description="quote 的 SHA-256（规范化后）")
     chunk_sha256: str | None = Field(None, description="当前分块文本的 SHA-256")
+    document_process_fingerprint: str | None = Field(
+        None, description="文档内容/处理契约指纹；变化即视为引用过期"
+    )
     stale: bool = Field(False, description="引用是否已与当前分块/文档版本不一致")
+    live_source_stale: bool = Field(False, description="实时源是否已变化（stale 的显式口径）")
     verified: bool = Field(False, description="引用是否来自 parser 原文且 quote 可定位")
     # 检索命中的分块身份（与聊天引用同源）：rank 为 1-based 检索序位。
     rank: int | None = Field(None, description="1-based 检索序位")

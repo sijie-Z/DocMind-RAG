@@ -269,8 +269,11 @@ async def test_public_sources_are_allowlisted(share_env):
                 "quote": "证据引用原文",
                 "quoteSha256": "a" * 64,
                 "chunkSha256": "b" * 64,
+                "documentProcessFingerprint": None,
                 "stale": True,
+                "liveSourceStale": True,
                 "stale_reasons": ["chunk_missing"],
+                "verified": False,
             }
         ]
         serialized = json.dumps(resp.json())

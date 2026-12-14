@@ -30,6 +30,7 @@ from app.models.review import ReviewCase, ReviewDocumentMeta
 from app.rag.citation_integrity import build_citation, citation_view_snake
 from app.rag.errors import RetrievalUnavailableError
 from app.rag.source_provenance import STRICT, SourceProvenanceUnavailableError, normalize_mode
+from app.services.citation_verification_service import verify_retrieval_results
 from app.services.document_status import (
     require_count_response,
     require_delete_by_query_response,
@@ -140,6 +141,8 @@ class KnowledgeService:
         top_k: int = 5,
         search_mode: str | None = None,
         viewer_user_id: int | None = None,
+        *,
+        db: Any | None = None,
     ) -> list[dict[str, Any]]:
         """搜索知识库（兼容入口：只要结果，不要诊断信息）。"""
         results, _ = await self.search_knowledge_with_meta(
@@ -150,6 +153,7 @@ class KnowledgeService:
             document_ids=None,
             debug=False,
             viewer_user_id=viewer_user_id,
+            db=db,
         )
         return results
 
@@ -167,6 +171,7 @@ class KnowledgeService:
         *,
         strict: bool = False,
         rerank_status_sink: dict[str, Any] | None = None,
+        db: Any | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         """
         搜索知识库 - 统一使用 RagService 以获得更强能力
@@ -216,6 +221,18 @@ class KnowledgeService:
             logger.debug(
                 f"search_knowledge: got {len(results) if isinstance(results, list) else 'n/a'} results"
             )
+
+            # 批次 79：调用方带来 DB 会话时，引用必须回读存储原文核验（不可用
+            # 时 strict 丢弃、compat 降级 legacy）。无会话的评测/建议词路径
+            # 不伪造核验结果，也不静默改变既有 best-effort 语义。
+            if db is not None and results:
+                results = await verify_retrieval_results(
+                    list(results),
+                    query=query,
+                    mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+                    db=db,
+                    surface="knowledge_search",
+                )
 
             # 格式化为 KnowledgeService 期望的输出格式以保持兼容性
             formatted_results = []

@@ -45,6 +45,7 @@ from app.models.token_usage import TokenUsageRecord
 from app.rag.citation_integrity import build_citation, citation_view_snake
 from app.rag.source_provenance import STRICT, normalize_mode
 from app.schemas.public_kb import MAX_DAILY_TOKEN_BUDGET
+from app.services.citation_verification_service import verify_retrieval_results
 from app.services.masking_service import masking_service
 from app.services.share_link_service import new_share_token, share_token_digest
 
@@ -893,6 +894,14 @@ async def public_search(
         # 否则匿名流量可持续消耗服务端 token 而不入账。
         enable_llm_rewrite=False,
     )
+    # 批次 79：公开面同样回读存储原文；核验失败（strict）不进入公开引用。
+    results = await verify_retrieval_results(
+        results,
+        query=cleaned,
+        mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+        db=db,
+        surface="public_kb",
+    )
 
     public_results: list[dict[str, Any]] = []
     for hit in results or []:
@@ -986,6 +995,14 @@ async def public_chat_context(
         # 并关闭关键词臂的 LLM 改写（F5：匿名流量不得消耗未归因 token）。
         search_mode="hybrid",
         enable_llm_rewrite=False,
+    )
+    # 批次 79：匿名聊天生成前同样回读存储原文并核验引用。
+    results = await verify_retrieval_results(
+        results,
+        query=cleaned,
+        mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+        db=db,
+        surface="public_kb_chat",
     )
 
     context: list[dict[str, Any]] = []

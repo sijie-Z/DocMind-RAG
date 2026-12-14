@@ -37,6 +37,7 @@ from app.core.llm_failures import (
 from app.core.log_safety import log_safe
 from app.core.request_id import get_request_id
 from app.models.agent_task import AgentTask, TaskStatus
+from app.rag.citation_integrity import build_citation, citation_view_camel
 from app.rag.context_compressor import get_prompt_text
 from app.rag.retriever import HybridRetriever
 from app.rag.source_provenance import (
@@ -47,6 +48,7 @@ from app.rag.source_provenance import (
     normalize_result_for_evidence,
     provenance_of,
 )
+from app.services.citation_verification_service import verify_retrieval_results
 from app.services.notification_service import create_notification
 from app.services.organization_settings_service import organization_settings_service
 
@@ -1294,19 +1296,49 @@ class AgentService:
                 )
                 for doc in context_docs
             ]
+            # 批次 79：Agent 上下文/来源卡同样回读存储原文核验；strict 下
+            # 全部无法核验时显式拒跑，不把漂移快照喂给模型。
+            verified_sources = await verify_retrieval_results(
+                normalized_sources,
+                query=query,
+                mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+                surface="agent_context",
+            )
+            if normalized_sources and not verified_sources:
+                yield {
+                    "type": "error",
+                    "content": "检索来源无法通过存储原文核验（可能已漂移或待重建），严格模式拒绝在该证据上作答",
+                    "debug_data": {
+                        "code": "source_original_unavailable",
+                        "status": "needs_rebuild",
+                    },
+                }
+                return
+            context_docs = verified_sources
+            cards = []
+            for doc in verified_sources:
+                citation = build_citation(
+                    doc,
+                    query=query,
+                    mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+                )
+                if citation is None:
+                    continue
+                card = {
+                    "filename": doc.get("filename", "Unknown"),
+                    "score": doc.get("score", 0),
+                    "snippet": doc.get("snippet", "")[:200],
+                    "documentId": doc.get("document_id") or "",
+                    "chunkId": doc.get("chunk_id") or "",
+                    "textProvenance": provenance_of(doc),
+                }
+                # 批次 79：Agent 来源卡投递统一引用 DTO（定位/quote/hash/
+                # stale/verified 不再在 Agent 侧丢弃）。
+                card.update(citation_view_camel(citation))
+                cards.append(card)
             yield {
                 "type": "context",
-                "sources": [
-                    {
-                        "filename": doc.get("filename", "Unknown"),
-                        "score": doc.get("score", 0),
-                        "snippet": doc.get("snippet", "")[:200],
-                        "documentId": doc.get("document_id") or "",
-                        "chunkId": doc.get("chunk_id") or "",
-                        "textProvenance": provenance_of(doc),
-                    }
-                    for doc in normalized_sources
-                ],
+                "sources": cards,
             }
 
         # Step 2: Run PER agent with retrieved context

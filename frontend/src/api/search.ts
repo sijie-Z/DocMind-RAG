@@ -186,7 +186,9 @@ export interface SearchResult {
   quote?: string
   quote_sha256?: string | null
   chunk_sha256?: string | null
+  document_process_fingerprint?: string | null
   stale?: boolean
+  live_source_stale?: boolean
   verified?: boolean
 }
 

@@ -341,7 +341,7 @@ async def test_executor_mounts_exec_ctx_for_tool_internal_accounting():
 
 
 @pytest.mark.asyncio
-async def test_composite_skill_inner_calls_counted_into_ctx():
+async def test_composite_skill_inner_calls_counted_into_ctx(monkeypatch):
     """P2③：复合技能（knowledge_analysis）内层工具的 LLM 用量经 run_context 透传
     计入任务级累计。
 
@@ -381,12 +381,57 @@ async def test_composite_skill_inner_calls_counted_into_ctx():
     llm_client.chat.completions.create = _create
 
     search_modes = []
+    # 批次 79：strict 引用核验回读 document_chunks 的 parser 原文；合成检索结果
+    # 必须提供真实存储源（fake DB state），不得为测试放宽核验。
+    from app.rag.citation_integrity import chunk_text_sha256
+
+    stored_text = "ID: doc1 | 文件名: f.md"
+    stored_hash = chunk_text_sha256(stored_text)
+
+    class _StoredRows:
+        def all(self):
+            return [
+                SimpleNamespace(
+                    id="chunk-doc1",
+                    document_id="doc1",
+                    document_version=1,
+                    chunk_sha256=stored_hash,
+                    chunk_text=stored_text,
+                    original_text=stored_text,
+                    version_seq=1,
+                    content_sha256="a" * 64,
+                )
+            ]
+
+    class _FakeSession:
+        async def execute(self, stmt):
+            assert "document_chunks" in str(stmt)
+            return _StoredRows()
+
+        async def close(self):
+            return None
+
+    monkeypatch.setattr("app.core.database.AsyncSessionLocal", lambda: _FakeSession())
 
     async def _search_kb(*, query, organization_id, top_k, document_ids=None, search_mode=None):
         search_modes.append(search_mode)
         # snippet 带 "ID: doc1" → 技能会把它解析成内层 extract_insights 的入参
         return (
-            [{"score": 0.9, "filename": "f.md", "snippet": "ID: doc1 | 文件名: f.md"}],
+            [
+                {
+                    "score": 0.9,
+                    "relevance_score": 0.9,
+                    "filename": "f.md",
+                    "snippet": stored_text,
+                    "document_id": "doc1",
+                    "chunk_id": "chunk-doc1",
+                    "document_version": 1,
+                    "chunk_sha256": stored_hash,
+                    "original_text": stored_text,
+                    "text": stored_text,
+                    "text_provenance": "parser_original",
+                }
+            ],
             None,
         )
 

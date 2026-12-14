@@ -30,12 +30,16 @@ from app.agent.untrusted_content import (
 from app.agent.usage import ctx_from_run_context, record_llm_call_error, record_llm_usage
 from app.core.config import ai as ai_config
 from app.core.config import settings
+from app.rag.citation_integrity import build_citation, citation_view_camel
 from app.rag.source_provenance import (
     LEGACY_UNVERIFIED,
+    STRICT,
     SourceProvenanceUnavailableError,
     filter_original_results,
+    normalize_mode,
     provenance_of,
 )
+from app.services.citation_verification_service import verify_retrieval_results
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +79,20 @@ def _provenance_failure(error: SourceProvenanceUnavailableError) -> ToolResult:
     )
 
 
+async def _verify_agent_sources(results: list[dict], *, query: str, surface: str) -> list[dict]:
+    """Read stored parser originals before an Agent citation becomes evidence.
+
+    Kept as a module-level seam so payload tests can isolate source-card shaping
+    without a DB; the real path always uses ``verify_retrieval_results``.
+    """
+    return await verify_retrieval_results(
+        results,
+        query=query,
+        mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+        surface=surface,
+    )
+
+
 def _original_hits(hits: list[dict], *, query: str) -> list[dict]:
     """Apply the shared O gate while retaining full text for direct Agent readers."""
     return filter_original_results(
@@ -86,12 +104,14 @@ def _original_hits(hits: list[dict], *, query: str) -> list[dict]:
 
 
 def _entry_parts(entry: tuple) -> list:
-    """Support new seven-field entries and legacy five-field entries honestly."""
+    """Support new eight-field entries (citation DTO) and legacy five/seven-field entries."""
     parts = list(entry)
     if len(parts) == 5:
         parts.extend([LEGACY_UNVERIFIED, ""])
-    if len(parts) != 7:
-        raise ValueError("检索 entry 必须为5或7个字段")
+    if len(parts) == 7:
+        parts.append(None)
+    if len(parts) != 8:
+        raise ValueError("检索 entry 必须为5、7或8个字段")
     return parts
 
 
@@ -100,14 +120,27 @@ def _build_search_payload(
     *,
     include_evidence: bool = False,
 ) -> str:
-    """Pack score/relevance/filename/document/text/provenance/chunk into a JSON envelope.
+    """Pack score/relevance/filename/document/text/provenance/chunk/citation into JSON.
 
     Legacy five-field entries remain accepted and are marked legacy_unverified.
     Text stays inside content/evidence strings and can never forge source metadata.
+    The optional eighth element is the unified citation DTO (camelCase); agent
+    source cards therefore carry document/version/chunk/page/clause/range/quote/
+    hash/stale/verified instead of only id+score.
     """
     normalized_entries = [_entry_parts(entry) for entry in entries]
-    sources = [
-        {
+    sources = []
+    for index, (
+        score,
+        relevance_score,
+        filename,
+        document_id,
+        _snippet,
+        text_provenance,
+        chunk_id,
+        citation,
+    ) in enumerate(normalized_entries, 1):
+        source = {
             "index": index,
             "score": score,
             "relevanceScore": relevance_score,
@@ -116,16 +149,20 @@ def _build_search_payload(
             "textProvenance": text_provenance,
             "chunkId": chunk_id or "",
         }
-        for index, (
-            score,
-            relevance_score,
-            filename,
-            document_id,
-            _snippet,
-            text_provenance,
-            chunk_id,
-        ) in enumerate(normalized_entries, 1)
-    ]
+        if isinstance(citation, dict):
+            # 批次 79：Agent 工具来源卡复用统一引用 DTO（含定位/quote/hash/
+            # stale/verified），不得只回 id+score 丢定位字段。
+            source.update(citation)
+            source["index"] = index
+            source["score"] = score
+            source["relevanceScore"] = relevance_score
+            source["filename"] = filename
+        else:
+            source["documentProcessFingerprint"] = None
+            source["liveSourceStale"] = False
+            source["verified"] = False
+            source["stale"] = False
+        sources.append(source)
     content = "\n\n".join(
         f"[{index}] ({score:.2f}) {filename}\n{snippet}"
         for index, (
@@ -136,6 +173,7 @@ def _build_search_payload(
             snippet,
             _text_provenance,
             _chunk_id,
+            _citation,
         ) in enumerate(normalized_entries, 1)
     )
     payload: dict[str, Any] = {
@@ -155,6 +193,7 @@ def _build_search_payload(
                 snippet,
                 _text_provenance,
                 _chunk_id,
+                _citation,
             ) in enumerate(normalized_entries, 1)
         ]
     return json.dumps(payload, ensure_ascii=False)
@@ -253,6 +292,23 @@ async def search_knowledge_base(
     if not results:
         return "No relevant documents found for this query."
 
+    # 批次 79：Agent 生成前同样回读存储原文核验引用；strict 下无法证明的
+    # 来源不进入工具证据，全部失败则返回结构化 needs_rebuild，而不是把
+    # 漂移快照当原文喂给模型。
+    hit_results = results
+    results = await _verify_agent_sources(
+        list(hit_results),
+        query=query,
+        surface="agent_tool",
+    )
+    if hit_results and not results:
+        return _provenance_failure(
+            SourceProvenanceUnavailableError(
+                [str(item.get("document_id") or "") for item in hit_results],
+                unverified_count=len(hit_results),
+            )
+        )
+
     prompt_max_chars = max(1, int(settings.RAG_PROMPT_TEXT_MAX_CHARS))
     remaining_evidence_chars = _AGENT_SEARCH_TOTAL_EVIDENCE_MAX_CHARS
     entries = []
@@ -274,6 +330,14 @@ async def search_knowledge_base(
         else:
             snippet = ""
         remaining_evidence_chars -= len(snippet)
+        citation = build_citation(
+            doc,
+            query=query,
+            mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+        )
+        if citation is None and normalize_mode(settings.RAG_SOURCE_PROVENANCE_MODE) == STRICT:
+            # 无法形成可核验引用：strict 下不得作为 Agent 证据。
+            continue
         entries.append(
             (
                 score,
@@ -283,6 +347,7 @@ async def search_knowledge_base(
                 snippet,
                 provenance_of(doc),
                 doc.get("chunk_id") or "",
+                citation_view_camel(citation) if citation else None,
             )
         )
     return _build_search_payload(
@@ -424,8 +489,29 @@ async def _vector_search_impl(
     except SourceProvenanceUnavailableError as e:
         return _provenance_failure(e)
 
+    # 批次 79：纯向量臂同样回读存储原文核验（不可用/漂移在 strict 下丢弃）。
+    verified_hits = await _verify_agent_sources(
+        list(original_hits),
+        query=query,
+        surface="agent_vector",
+    )
+    if original_hits and not verified_hits:
+        return _provenance_failure(
+            SourceProvenanceUnavailableError(
+                [str(item.get("document_id") or "") for item in original_hits],
+                unverified_count=len(original_hits),
+            )
+        )
+
     entries = []
-    for src in original_hits:
+    for src in verified_hits:
+        citation = build_citation(
+            src,
+            query=query,
+            mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+        )
+        if citation is None and normalize_mode(settings.RAG_SOURCE_PROVENANCE_MODE) == STRICT:
+            continue
         entries.append(
             (
                 float(src.get("_score") or 0.0),
@@ -438,6 +524,7 @@ async def _vector_search_impl(
                 compress(src.get("prompt_text") or "", query, max_chars=300),
                 provenance_of(src),
                 src.get("chunk_id") or src.get("_id") or "",
+                citation_view_camel(citation) if citation else None,
             )
         )
     return _build_search_payload(

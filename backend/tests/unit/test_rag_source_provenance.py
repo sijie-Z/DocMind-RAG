@@ -225,6 +225,9 @@ def test_mapping_is_additive_and_retrieval_fields_are_unchanged():
         "chunk_sha256",
         "start_pos",
         "end_pos",
+        # 批次 79：内容/处理契约指纹
+        "document_content_sha256",
+        "document_process_fingerprint",
     }
     assert props["content"] == {
         "type": "text",
@@ -302,6 +305,8 @@ async def test_existing_index_mapping_is_additive_idempotent_and_read_back():
 
     assert added == [
         "chunk_sha256",
+        "document_content_sha256",
+        "document_process_fingerprint",
         "document_version",
         "end_pos",
         "is_chunk_enabled",

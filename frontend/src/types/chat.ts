@@ -90,8 +90,12 @@ export interface KnowledgeSource {
   quote?: string
   quoteSha256?: string | null
   chunkSha256?: string | null
+  /** 批次 79：文档内容/处理契约指纹；变化即表示引用过期。 */
+  documentProcessFingerprint?: string | null
   /** 当前 chunk hash/版本与引用固化值不一致时为 true；UI 显示「原文已更新」。 */
   stale?: boolean
+  /** 批次 79：实时源是否已变化（stale 的显式别名，读路径同时置位）。 */
+  liveSourceStale?: boolean
   /** quote 来自 parser 原文且可在当前 chunk 中定位。 */
   verified?: boolean
   /**
