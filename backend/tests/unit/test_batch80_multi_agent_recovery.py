@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from sqlalchemy import select
 
@@ -122,6 +124,77 @@ async def test_terminal_fence_rejects_late_write_after_completion(tmp_path):
         assert len(rows) == 1
         assert rows[0].status == "completed", "迟到写者不得覆盖 completed"
         assert rows[0].error_type is None
+    finally:
+        await engine.dispose()
+
+
+async def test_terminal_fence_requires_concrete_lease_owner(tmp_path):
+    """终态 SQL 围栏：无主租约/他人活跃租约都不能被迟到写者改成终态。
+
+    与 completed 用例不同，这里行是 ``running``，不会命中「已终态」早退；
+    唯一防线是终态条件 UPDATE 的 ``lease_owner == self.owner_id``。删除该
+    条件后两条行都会被写成 failed → 本用例 RED。
+    """
+    engine, factory = await make_factory(tmp_path / "lease_fence.db")
+    await create_org(engine)
+    try:
+        now = datetime.now(UTC)
+        async with factory() as db:
+            db.add_all(
+                [
+                    AgentSubagentRun(
+                        organization_id=ORG,
+                        parent_run_id="p-1",
+                        child_task_id="no-lease",
+                        child_run_id="child-no-lease",
+                        task="A",
+                        status="running",
+                        context_mode="isolated",
+                        depth=1,
+                        lease_owner=None,
+                        lease_expires_at=None,
+                        created_at=now,
+                        updated_at=now,
+                    ),
+                    AgentSubagentRun(
+                        organization_id=ORG,
+                        parent_run_id="p-1",
+                        child_task_id="foreign-lease",
+                        child_run_id="child-foreign",
+                        task="B",
+                        status="running",
+                        context_mode="isolated",
+                        depth=1,
+                        lease_owner="other-executor",
+                        lease_expires_at=now + timedelta(minutes=5),
+                        created_at=now,
+                        updated_at=now,
+                    ),
+                ]
+            )
+            await db.commit()
+
+        late_writer = _orch(factory, FakeRunner())
+        await late_writer._mark_node_terminal(
+            SubagentTaskNode(id="no-lease", task="A"),
+            status="failed",
+            error_type="late",
+            error_message="late writer",
+        )
+        await late_writer._mark_node_terminal(
+            SubagentTaskNode(id="foreign-lease", task="B"),
+            status="failed",
+            error_type="late",
+            error_message="late writer",
+        )
+
+        rows = {row.child_task_id: row for row in await _rows(factory)}
+        assert rows["no-lease"].status == "running"
+        assert rows["no-lease"].lease_owner is None
+        assert rows["no-lease"].error_type is None
+        assert rows["foreign-lease"].status == "running"
+        assert rows["foreign-lease"].lease_owner == "other-executor"
+        assert rows["foreign-lease"].error_type is None
     finally:
         await engine.dispose()
 

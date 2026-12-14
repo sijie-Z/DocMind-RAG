@@ -750,12 +750,7 @@ class MultiAgentOrchestrator:
                 if node.id in self._reused_ids:
                     continue
                 if self._status_by_id.get(node.id) in ("pending", None):
-                    await self._mark_node_terminal(
-                        node,
-                        status="cancelled",
-                        error_type="cancelled",
-                        error_message="父 run 已取消",
-                    )
+                    await self._cancel_unstarted_node(node, "父 run 已取消")
             await self._audit("agent_subagent_cancelled", {"used_tokens": self._used_tokens})
             raise
         except asyncio.CancelledError:
@@ -786,12 +781,7 @@ class MultiAgentOrchestrator:
             for node in plan.nodes:
                 if self._status_by_id.get(node.id) in ("pending", None):
                     if node.id not in self._reused_ids:
-                        await self._mark_node_terminal(
-                            node,
-                            status="cancelled",
-                            error_type="cancelled",
-                            error_message="父 run 已取消",
-                        )
+                        await self._cancel_unstarted_node(node, "父 run 已取消")
                         self._status_by_id[node.id] = "cancelled"
             await self._audit("agent_subagent_cancelled", {"used_tokens": self._used_tokens})
             raise MultiAgentCancelledError("父 run 已取消")
@@ -892,12 +882,7 @@ class MultiAgentOrchestrator:
 
     async def _execute_node(self, node: SubagentTaskNode) -> None:
         if await self._cancelled():
-            await self._mark_node_terminal(
-                node,
-                status="cancelled",
-                error_type="cancelled",
-                error_message="父 run 已取消",
-            )
+            await self._cancel_unstarted_node(node, "父 run 已取消")
             raise MultiAgentCancelledError()
         if self.budget_tokens > 0 and self._used_tokens >= self.budget_tokens:
             await self._skip_node(
@@ -1417,33 +1402,10 @@ class MultiAgentOrchestrator:
                         status,
                     )
                     return
-                # 领取（或确认）当前租约：活跃租约属于其他执行者时绝不改写。
-                claimed = await db.execute(
-                    update(AgentSubagentRun)
-                    .where(
-                        AgentSubagentRun.id == row.id,
-                        AgentSubagentRun.status.not_in(TERMINAL_STATUSES),
-                        or_(
-                            AgentSubagentRun.lease_owner == self.owner_id,
-                            AgentSubagentRun.lease_owner.is_(None),
-                            AgentSubagentRun.lease_expires_at.is_(None),
-                            AgentSubagentRun.lease_expires_at <= now,
-                        ),
-                    )
-                    .values(
-                        lease_owner=self.owner_id,
-                        lease_expires_at=now + timedelta(seconds=SUBAGENT_LEASE_TTL_SECONDS),
-                        updated_at=now,
-                    )
-                )
-                if not claimed.rowcount:
-                    await db.rollback()
-                    logger.info(
-                        "子任务 %s 租约由其他执行者持有，放弃终态写入（%s）",
-                        node.id,
-                        status,
-                    )
-                    return
+                # 批次八十复审：终态写入**只**依赖下方条件 UPDATE 的
+                # ``lease_owner == self.owner_id`` 围栏。这里刻意不做「None/
+                # 过期租约自动领取」：领取是恢复/跳过路径显式动作
+                # （``_claim_node_row``），终态函数本身绝不把无主行写成终态。
                 values: dict[str, Any] = {
                     "status": status,
                     "updated_at": now,
@@ -1505,6 +1467,94 @@ class MultiAgentOrchestrator:
             return
         logger.warning("子任务 %s 终态写入失败（计划行竞争），保留既有状态", node.id)
 
+    async def _claim_node_row(self, node: SubagentTaskNode) -> bool:
+        """为**终态写入**显式领取无主/过期租约（skip/cancel 路径专用）。
+
+        与 ``_mark_node_terminal`` 分离：终态函数只接受已经由本执行者持有的
+        具体租约；恢复/跳过未领取节点时先走这里 CAS 领取（None、过期或本
+        owner 可领；其他 owner 的活跃租约不可抢），再写终态。
+        """
+        from app.models.multi_agent import AgentSubagentRun
+
+        factory = _session_factory(self._session_factory)
+        role = self._resolve_role(node)
+        now = _utcnow()
+        expires = now + timedelta(seconds=SUBAGENT_LEASE_TTL_SECONDS)
+        for _attempt in range(2):
+            async with factory() as db:
+                row = (
+                    await db.execute(
+                        select(AgentSubagentRun).where(
+                            AgentSubagentRun.parent_run_id == self.parent_run_id,
+                            AgentSubagentRun.child_task_id == node.id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    db.add(
+                        AgentSubagentRun(
+                            organization_id=self.organization_id,
+                            parent_run_id=self.parent_run_id,
+                            child_task_id=node.id,
+                            child_run_id=uuid.uuid4().hex,
+                            role=node.role,
+                            role_json=role.to_dict(),
+                            task=node.task,
+                            status="pending",
+                            context_mode=role.context_mode,
+                            depth=self._depth_for(node),
+                            depends_on_json=list(node.depends_on),
+                            model=role.model or self.default_model,
+                            budget_tokens=node.budget_tokens,
+                            lease_owner=self.owner_id,
+                            lease_expires_at=expires,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    try:
+                        await db.commit()
+                    except IntegrityError:
+                        await db.rollback()
+                        continue
+                    return True
+                if str(row.status) in TERMINAL_STATUSES:
+                    await db.rollback()
+                    return False
+                claimed = await db.execute(
+                    update(AgentSubagentRun)
+                    .where(
+                        AgentSubagentRun.id == row.id,
+                        AgentSubagentRun.status.not_in(TERMINAL_STATUSES),
+                        or_(
+                            AgentSubagentRun.lease_owner == self.owner_id,
+                            AgentSubagentRun.lease_owner.is_(None),
+                            AgentSubagentRun.lease_expires_at.is_(None),
+                            AgentSubagentRun.lease_expires_at <= now,
+                        ),
+                    )
+                    .values(
+                        lease_owner=self.owner_id,
+                        lease_expires_at=expires,
+                        updated_at=now,
+                    )
+                )
+                await db.commit()
+                return bool(claimed.rowcount)
+        return False
+
+    async def _cancel_unstarted_node(self, node: SubagentTaskNode, message: str) -> None:
+        """领取并取消一个尚未执行的节点（租约被他人持有时不改写）。"""
+        if not await self._claim_node_row(node):
+            logger.info("子任务 %s 租约由其他执行者持有，跳过取消终态写入", node.id)
+            return
+        await self._mark_node_terminal(
+            node,
+            status="cancelled",
+            error_type="cancelled",
+            error_message=message,
+        )
+
     async def _skip_node(
         self,
         node: SubagentTaskNode,
@@ -1513,6 +1563,9 @@ class MultiAgentOrchestrator:
         error_message: str,
     ) -> None:
         if node.id in self._reused_ids:
+            return
+        if not await self._claim_node_row(node):
+            logger.info("子任务 %s 租约由其他执行者持有，跳过 skipped 终态写入", node.id)
             return
         await self._mark_node_terminal(
             node,
