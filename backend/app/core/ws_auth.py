@@ -134,7 +134,7 @@ async def _load_user_state(db: AsyncSession, user_id: int) -> WsUserState | None
         is_active=bool(row.is_active),
         organization_id=row.organization_id,
         is_superuser=bool(getattr(row, "is_superuser", False)),
-        password_changed_at=row.password_changed_at,
+        password_changed_at=getattr(row, "password_changed_at", None),
     )
 
 

@@ -479,6 +479,28 @@ def _session_factory(session_factory: Any = None):
     return db_module.AsyncSessionLocal
 
 
+async def _retry_lock(
+    operation: Callable[[], Awaitable[Any]],
+    *,
+    attempts: int = 5,
+    base_delay: float = 0.02,
+) -> Any:
+    """Retry a DB write on SQLite ``database is locked`` with linear backoff.
+
+    文件型 SQLite 在并发编排（successor/前任/多子任务）下会短暂锁库；MySQL
+    不会走这里。重试耗尽后把 OperationalError 交给调用方按旁路/部分结果
+    处理，绝不把锁竞争包装成 500。每次重试重新开短会话，避免复用已失败事务。
+    """
+    for attempt in range(attempts):
+        try:
+            return await operation()
+        except OperationalError:
+            if attempt >= attempts - 1:
+                raise
+            await asyncio.sleep(base_delay * (attempt + 1))
+    return None
+
+
 def _row_projection(row: Any) -> dict[str, Any]:
     """子 run 安全投影（绝不含 task 原文）。"""
     depends = row.depends_on_json if isinstance(row.depends_on_json, list) else []
@@ -1173,6 +1195,14 @@ class MultiAgentOrchestrator:
         return "\n".join(lines)
 
     async def _upsert_running(self, node: SubagentTaskNode, role: SubagentRole) -> Any | None:
+        """领取子任务行（SQLite 写锁重试包装，见 _retry_lock）。"""
+        try:
+            return await _retry_lock(lambda: self._upsert_running_once(node, role))
+        except OperationalError:
+            logger.warning("子任务 %s 领取重试耗尽（SQLite 写锁），按未领取处理", node.id)
+            return None
+
+    async def _upsert_running_once(self, node: SubagentTaskNode, role: SubagentRole) -> Any | None:
         """领取子任务行：插入或 CAS 抢占租约。
 
         返回 None = 另一个执行者持有**活跃**租约（不得重复执行）。租约为空或
@@ -1339,6 +1369,39 @@ class MultiAgentOrchestrator:
         error_type: str | None = None,
         error_message: str | None = None,
     ) -> None:
+        """终态写入（SQLite 写锁重试包装；语义见 _mark_node_terminal_once）。"""
+        try:
+            await _retry_lock(
+                lambda: self._mark_node_terminal_once(
+                    node,
+                    status=status,
+                    summary=summary,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost_usd=cost_usd,
+                    latency_ms=latency_ms,
+                    model=model,
+                    error_type=error_type,
+                    error_message=error_message,
+                )
+            )
+        except OperationalError:
+            logger.warning("子任务 %s 终态写入重试耗尽（SQLite 写锁）", node.id)
+
+    async def _mark_node_terminal_once(
+        self,
+        node: SubagentTaskNode,
+        *,
+        status: str,
+        summary: str | None = None,
+        tokens_in: int | None = None,
+        tokens_out: int | None = None,
+        cost_usd: float | None = None,
+        latency_ms: int | None = None,
+        model: str | None = None,
+        error_type: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
         """写入子任务终态（批次八十：租约围栏 + 终态 CAS）。
 
         契约：
@@ -1473,14 +1536,11 @@ class MultiAgentOrchestrator:
         batch74 并发用例在文件型 SQLite 上偶发 ``database is locked``：
         successor 与前任同时写同一行时，重试退避而不是把编排打成 500。
         """
-        for attempt in range(5):
-            try:
-                return await self._claim_node_row_once(node)
-            except OperationalError:
-                if attempt >= 4:
-                    raise
-                await asyncio.sleep(0.02 * (attempt + 1))
-        return False
+        try:
+            return bool(await _retry_lock(lambda: self._claim_node_row_once(node)))
+        except OperationalError:
+            logger.warning("子任务 %s 租约领取重试耗尽（SQLite 写锁）", node.id)
+            return False
 
     async def _claim_node_row_once(self, node: SubagentTaskNode) -> bool:
         """为**终态写入**显式领取无主/过期租约（skip/cancel 路径专用）。
@@ -1658,7 +1718,8 @@ class MultiAgentOrchestrator:
         if not self.user_id:
             # 无 viewer 的内部任务没有可归属用户，如实跳过（不写 user_id=0 假记录）。
             return round(estimated, 6)
-        try:
+
+        async def _write_usage_once() -> None:
             from app.models.token_usage import TokenUsageRecord
 
             factory = _session_factory(self._session_factory)
@@ -1678,6 +1739,9 @@ class MultiAgentOrchestrator:
                     )
                 )
                 await db.commit()
+
+        try:
+            await _retry_lock(_write_usage_once)
             try:
                 from app.services.organization_settings_service import apply_usage_delta
 
@@ -1688,6 +1752,8 @@ class MultiAgentOrchestrator:
                 )
             except Exception:  # noqa: BLE001 — 预算快照缓存更新是旁路
                 pass
+        except OperationalError:
+            logger.warning("子任务 token 记账遇到 SQLite 写锁（重试耗尽）")
         except Exception:  # noqa: BLE001 — 记账是旁路，绝不反噬编排
             logger.warning("子任务 token 记账失败（不影响结果）")
         return round(estimated, 6)
