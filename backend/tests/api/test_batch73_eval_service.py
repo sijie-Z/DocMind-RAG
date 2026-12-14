@@ -610,8 +610,16 @@ async def test_sampling_rate_redaction_caps_retention_and_promotion(env):
     assert f"online:{discarded_id}" not in {item["case_key"] for item in cases["items"]}
 
 
-async def test_experiment_metrics_cost_failure_isolation_and_budget(env):
+async def test_experiment_metrics_cost_failure_isolation_and_budget(env, monkeypatch):
     factory = env
+    # 批次八十一 H-06：live 实验的 provider 用量必须按 org/user/experiment
+    # 入账；测试用独立 capture 代替真实 DB session。
+    recorded_usage: list[dict] = []
+
+    async def _capture_usage(**kwargs):
+        recorded_usage.append(kwargs)
+
+    monkeypatch.setattr("app.api.v1.endpoints.token_usage.record_token_usage", _capture_usage)
 
     async with factory() as db:
         dataset = await service.create_dataset(
@@ -758,6 +766,15 @@ async def test_experiment_metrics_cost_failure_isolation_and_budget(env):
     assert len(failed) == 2  # 变体 A/B 各一条
     assert len(completed) == 4
     assert all(row["error_code"] == service.ERROR_RUNNER for row in failed)
+    # H-06：4 次成功 completion 各记一次 usage（失败调用无 provider usage）。
+    assert len(recorded_usage) == 4
+    for record in recorded_usage:
+        assert record["organization_id"] == 1
+        assert record["user_id"] == 7
+        assert record["source"] == service.EVAL_USAGE_SOURCE
+        assert record["feature"] == f"{service.EVAL_USAGE_FEATURE_PREFIX}{live['id']}"
+        assert record["model"] == "m"
+        assert (record["input_tokens"], record["output_tokens"]) == (4, 2)
 
     # 预算闸门：quota=0 时 429 语义（QuotaExceededError），且实验不进入 running。
     async with factory() as db:

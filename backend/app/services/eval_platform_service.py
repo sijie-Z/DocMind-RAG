@@ -91,6 +91,13 @@ MAX_SAMPLES_PER_PROMOTE = 200
 MAX_EXPERIMENT_CASES = 50
 MAX_EXPERIMENT_CONCURRENCY = 2
 MAX_EXPERIMENT_CALL_SECONDS = 30.0
+# 批次八十一 H-06：live 实验每次 completion 的 provider 用量必须记账
+# （org/user/source/feature 可归因）。单次运行总 token 预算在运行中复核，
+# 超出后剩余 (case, variant) 如实落 budget_exceeded，不伪装完成。
+MAX_EXPERIMENT_RUN_TOKENS = 1_000_000
+EXPERIMENT_TOKEN_BUDGET_ERROR = "EVAL_EXPERIMENT_TOKEN_BUDGET"
+EVAL_USAGE_SOURCE = "eval_experiment"
+EVAL_USAGE_FEATURE_PREFIX = "eval_experiment:"
 # 批次七十七：单次 A/B 运行的墙钟预算（可由 settings 覆盖）。超时后未执行的
 # (case, variant) 如实落 budget_exceeded，不伪装完成。
 EXPERIMENT_TIME_BUDGET_ERROR = "EVAL_EXPERIMENT_TIME_BUDGET"
@@ -2753,6 +2760,41 @@ def _estimate_cost(config: dict[str, Any], tokens_in: int, tokens_out: int) -> f
     )
 
 
+async def _record_experiment_usage(
+    *,
+    organization_id: int,
+    user_id: int,
+    experiment_id: int,
+    config: dict[str, Any],
+    tokens_in: int,
+    tokens_out: int,
+) -> None:
+    """H-06：live 实验的 provider 用量按 org/user/experiment 入账。
+
+    记账是旁路：失败只 warning，绝不影响实验行与结果。使用
+    ``record_token_usage`` 的独立 session，因此运行中的取消/回滚不会让已经
+    发生的 provider 成本消失；同时增量更新组织预算快照，让同一次运行内后续
+    case 的月度闸门能看到最新花费。
+    """
+    if int(tokens_in or 0) <= 0 and int(tokens_out or 0) <= 0:
+        return
+    try:
+        from app.api.v1.endpoints.token_usage import record_token_usage
+
+        await record_token_usage(
+            db=None,  # type: ignore[arg-type] — 独立 session
+            user_id=user_id,
+            organization_id=organization_id,
+            model=str(config.get("model") or "unknown"),
+            source=EVAL_USAGE_SOURCE,
+            input_tokens=max(0, int(tokens_in or 0)),
+            output_tokens=max(0, int(tokens_out or 0)),
+            feature=f"{EVAL_USAGE_FEATURE_PREFIX}{experiment_id}",
+        )
+    except Exception as exc:  # noqa: BLE001 — 记账旁路
+        logger.warning("评测实验 provider 用量记账失败（不影响实验结果）: %s", type(exc).__name__)
+
+
 async def _execute_variant(
     *,
     config: dict[str, Any],
@@ -2939,11 +2981,13 @@ async def run_experiment(
     stop_event = asyncio.Event()
     budget_error: str | None = None
     run_started = time.monotonic()
+    run_tokens = 0
     run_budget_seconds = float(getattr(settings, "EVAL_EXPERIMENT_MAX_RUN_SECONDS", 120.0))
     semaphore = asyncio.Semaphore(MAX_EXPERIMENT_CONCURRENCY)
+    live_enabled = any(str(config.get("mode")) == "live" for config in configs.values())
 
     async def _run_case_variant(case: EvalDatasetCase, variant: str) -> dict[str, Any]:
-        nonlocal budget_error
+        nonlocal budget_error, run_tokens
         row = existing.get((case.id, variant))
         if row is None:
             row = EvalExperimentRun(
@@ -3011,6 +3055,23 @@ async def run_experiment(
             row.tokens_in = result["tokens_in"]
             row.tokens_out = result["tokens_out"]
             row.error_code = None
+            if configs[variant].get("mode") == "live":
+                # H-06：真实 provider 调用必须入账；单次运行 token 预算在
+                # 运行中复核，超出后剩余行标记 budget_exceeded。
+                await _record_experiment_usage(
+                    organization_id=organization_id,
+                    user_id=user_id,
+                    experiment_id=experiment.id,
+                    config=configs[variant],
+                    tokens_in=result["tokens_in"],
+                    tokens_out=result["tokens_out"],
+                )
+                run_tokens += max(0, int(result["tokens_in"] or 0)) + max(
+                    0, int(result["tokens_out"] or 0)
+                )
+                if run_tokens > MAX_EXPERIMENT_RUN_TOKENS and budget_error is None:
+                    budget_error = EXPERIMENT_TOKEN_BUDGET_ERROR
+                    stop_event.set()
             return {"row": row, "status": "completed"}
 
     try:
@@ -3020,6 +3081,14 @@ async def run_experiment(
             if budget_error is None and time.monotonic() - run_started >= run_budget_seconds:
                 budget_error = EXPERIMENT_TIME_BUDGET_ERROR
                 stop_event.set()
+            # H-06：live 实验在每个 case 前复核组织月度配额（包含本运行刚写入
+            # 的用量）；超限后不再发起 provider 调用，剩余行如实标记。
+            if budget_error is None and live_enabled:
+                try:
+                    await organization_settings_service.ensure_monthly_quota(db, organization_id)
+                except QuotaExceededError as exc:
+                    budget_error = getattr(exc, "error_code", ERROR_BUDGET)
+                    stop_event.set()
             # 预算终止后仍继续遍历：未执行的 (case, variant) 会以
             # budget_exceeded 落行，而不是从记录里消失（诚实终态）。
             await asyncio.gather(
