@@ -413,6 +413,195 @@
 
         <section
           class="mb-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900"
+          data-testid="evaluation-sampling-dashboard"
+        >
+          <div class="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {{ t('evaluationPlatform.sampling.dashboard.title') }}
+              </h3>
+              <p class="mt-1 max-w-2xl text-xs text-slate-500 dark:text-slate-400">
+                {{ t('evaluationPlatform.sampling.dashboard.hint') }}
+              </p>
+            </div>
+            <div class="flex flex-wrap items-end gap-2">
+              <div class="flex flex-col gap-1">
+                <span class="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {{ t('evaluationPlatform.sampling.dashboard.window') }}
+                </span>
+                <n-select
+                  v-model:value="dashboardWindowDays"
+                  :options="dashboardWindowOptions"
+                  class="w-28"
+                  :aria-label="t('evaluationPlatform.sampling.dashboard.window')"
+                  data-testid="evaluation-dashboard-window"
+                  @update:value="loadDashboard"
+                />
+              </div>
+              <div class="flex flex-col gap-1">
+                <span class="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {{ t('evaluationPlatform.sampling.dashboard.sourceFilter') }}
+                </span>
+                <n-select
+                  v-model:value="dashboardSource"
+                  :options="dashboardSourceOptions"
+                  class="w-36"
+                  :aria-label="t('evaluationPlatform.sampling.dashboard.sourceFilter')"
+                  data-testid="evaluation-dashboard-source"
+                  @update:value="loadDashboard"
+                />
+              </div>
+              <div class="flex flex-col gap-1">
+                <span class="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {{ t('evaluationPlatform.sampling.dashboard.datasetFilter') }}
+                </span>
+                <n-select
+                  v-model:value="dashboardDatasetId"
+                  :options="dashboardDatasetOptions"
+                  class="w-44"
+                  :aria-label="t('evaluationPlatform.sampling.dashboard.datasetFilter')"
+                  data-testid="evaluation-dashboard-dataset"
+                  @update:value="loadDashboard"
+                />
+              </div>
+              <n-button
+                secondary
+                :loading="dashboardLoading"
+                data-testid="evaluation-dashboard-refresh"
+                @click="loadDashboard"
+              >
+                {{ t('evaluationPlatform.common.refresh') }}
+              </n-button>
+              <n-button
+                type="primary"
+                :loading="alertChecking"
+                data-testid="evaluation-regression-check"
+                @click="checkRegressionAlert"
+              >
+                {{ t('evaluationPlatform.sampling.dashboard.checkAlert') }}
+              </n-button>
+            </div>
+          </div>
+
+          <p
+            v-if="dashboardNotice"
+            class="mt-3 text-xs text-emerald-700 dark:text-emerald-500"
+            data-testid="evaluation-regression-notice"
+          >
+            {{ dashboardNotice }}
+          </p>
+
+          <div
+            v-if="dashboardLoading"
+            class="mt-3 flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400"
+            data-testid="evaluation-dashboard-loading"
+          >
+            <n-spin size="small" />
+            <span>{{ t('evaluationPlatform.common.loading') }}</span>
+          </div>
+
+          <div
+            v-else-if="dashboardError"
+            class="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/40 dark:text-red-300"
+            data-testid="evaluation-dashboard-error"
+          >
+            <p class="font-medium">{{ t('evaluationPlatform.sampling.dashboard.loadFailed') }}</p>
+            <p class="mt-1 font-mono text-xs">{{ dashboardError }}</p>
+            <n-button
+              secondary
+              size="small"
+              class="mt-2"
+              data-testid="evaluation-dashboard-retry"
+              @click="loadDashboard"
+            >
+              {{ t('evaluationPlatform.common.retry') }}
+            </n-button>
+          </div>
+
+          <template v-else-if="dashboard">
+            <div class="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3" data-testid="evaluation-dashboard-cards">
+              <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-700" data-testid="evaluation-dashboard-total">
+                <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('evaluationPlatform.sampling.dashboard.total') }}</p>
+                <p class="mt-1 text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">{{ dashboard.sampling.total }}</p>
+              </div>
+              <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-700" data-testid="evaluation-dashboard-completion">
+                <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('evaluationPlatform.sampling.dashboard.completionRate') }}</p>
+                <p class="mt-1 text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">{{ formatPercent(dashboard.completion.completion_rate) }}</p>
+              </div>
+              <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-700" data-testid="evaluation-dashboard-judged">
+                <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('evaluationPlatform.sampling.dashboard.judged') }}</p>
+                <p class="mt-1 text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">{{ dashboard.completion.judged }}</p>
+                <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{{ formatPercent(dashboard.completion.judged_rate) }}</p>
+              </div>
+              <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-700" data-testid="evaluation-dashboard-auto-avg">
+                <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('evaluationPlatform.sampling.dashboard.autoAvg') }}</p>
+                <p class="mt-1 text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">{{ formatScore(dashboard.auto_scores.avg) }}</p>
+              </div>
+              <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-700" data-testid="evaluation-dashboard-manual-avg">
+                <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('evaluationPlatform.sampling.dashboard.manualAvg') }}</p>
+                <p class="mt-1 text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">{{ formatScore(dashboard.manual_scores.avg) }}</p>
+              </div>
+              <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-700" data-testid="evaluation-dashboard-cost">
+                <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('evaluationPlatform.sampling.dashboard.cost') }}</p>
+                <p class="mt-1 text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">{{ formatCost(dashboard.cost.total_usd) }}</p>
+              </div>
+            </div>
+
+            <div class="mt-4 grid gap-4 lg:grid-cols-2">
+              <div data-testid="evaluation-dashboard-by-source">
+                <h4 class="text-xs font-semibold text-slate-700 dark:text-slate-200">{{ t('evaluationPlatform.sampling.dashboard.bySource') }}</h4>
+                <ul class="mt-1 space-y-1 text-xs text-slate-600 dark:text-slate-300">
+                  <li v-for="(count, key) in dashboard.sampling.by_source" :key="key" class="flex justify-between">
+                    <span>{{ t(`evaluationPlatform.sampling.sourceOptions.${key}`) }}</span>
+                    <span class="tabular-nums">{{ count }}</span>
+                  </li>
+                </ul>
+              </div>
+              <div data-testid="evaluation-dashboard-auto-dist">
+                <h4 class="text-xs font-semibold text-slate-700 dark:text-slate-200">{{ t('evaluationPlatform.sampling.dashboard.autoDistribution') }}</h4>
+                <ul class="mt-1 space-y-1 text-xs text-slate-600 dark:text-slate-300">
+                  <li v-for="(count, key) in dashboard.auto_scores.distribution" :key="key" class="flex justify-between">
+                    <span>{{ key }}</span>
+                    <span class="tabular-nums">{{ count }}</span>
+                  </li>
+                </ul>
+              </div>
+              <div data-testid="evaluation-dashboard-manual-dist">
+                <h4 class="text-xs font-semibold text-slate-700 dark:text-slate-200">{{ t('evaluationPlatform.sampling.dashboard.manualDistribution') }}</h4>
+                <ul class="mt-1 space-y-1 text-xs text-slate-600 dark:text-slate-300">
+                  <li v-for="(count, key) in dashboard.manual_scores.distribution" :key="key" class="flex justify-between">
+                    <span>{{ key }}</span>
+                    <span class="tabular-nums">{{ count }}</span>
+                  </li>
+                </ul>
+              </div>
+              <div data-testid="evaluation-dashboard-judge">
+                <h4 class="text-xs font-semibold text-slate-700 dark:text-slate-200">{{ t('evaluationPlatform.sampling.dashboard.judgeStatusTitle') }}</h4>
+                <ul class="mt-1 space-y-1 text-xs text-slate-600 dark:text-slate-300">
+                  <li v-for="(count, key) in dashboard.judge.by_status" :key="key" class="flex justify-between">
+                    <span>{{ t(`evaluationPlatform.sampling.judgeStatus.${key}`) }}</span>
+                    <span class="tabular-nums">{{ count }}</span>
+                  </li>
+                </ul>
+              </div>
+            </div>
+          </template>
+
+          <div class="mt-4" data-testid="evaluation-regression-alerts">
+            <h4 class="text-xs font-semibold text-slate-700 dark:text-slate-200">{{ t('evaluationPlatform.sampling.dashboard.regressionAlertsTitle') }}</h4>
+            <p v-if="regressionAlerts.length === 0" class="mt-1 text-xs text-slate-500 dark:text-slate-400" data-testid="evaluation-regression-alerts-empty">
+              {{ t('evaluationPlatform.sampling.dashboard.noAlerts') }}
+            </p>
+            <ul v-else class="mt-1 space-y-1 text-xs text-slate-600 dark:text-slate-300">
+              <li v-for="alert in regressionAlerts" :key="alert.id" :data-testid="`evaluation-regression-alert-${alert.id}`">
+                {{ t(`evaluationPlatform.sampling.dashboard.metrics.${alert.metric}`) }} · {{ formatScore(alert.current_value) }} / {{ formatScore(alert.baseline_value) }} · {{ formatPercent(alert.drop_ratio) }}
+              </li>
+            </ul>
+          </div>
+        </section>
+
+        <section
+          class="mb-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900"
           data-testid="evaluation-sampling-settings"
         >
           <h3 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -522,6 +711,83 @@
                   data-testid="evaluation-sampling-target-dataset"
                 />
               </div>
+              <label class="flex flex-col gap-1">
+                <span class="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {{ t('evaluationPlatform.sampling.regressionEnabled') }}
+                </span>
+                <n-switch
+                  v-model:checked="samplingForm.regression_alert_enabled"
+                  :aria-label="t('evaluationPlatform.sampling.regressionEnabled')"
+                  data-testid="evaluation-sampling-regression-enabled"
+                />
+              </label>
+              <div class="flex flex-col gap-1">
+                <span class="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {{ t('evaluationPlatform.sampling.regressionMetric') }}
+                </span>
+                <n-select
+                  v-model:value="samplingForm.regression_metric"
+                  :options="regressionMetricOptions"
+                  :aria-label="t('evaluationPlatform.sampling.regressionMetric')"
+                  data-testid="evaluation-sampling-regression-metric"
+                />
+              </div>
+              <label class="flex flex-col gap-1">
+                <span class="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {{ t('evaluationPlatform.sampling.regressionThreshold') }}
+                </span>
+                <n-input-number
+                  v-model:value="samplingForm.regression_threshold"
+                  :min="0"
+                  :max="1"
+                  :step="0.05"
+                  class="w-full"
+                  :aria-label="t('evaluationPlatform.sampling.regressionThreshold')"
+                  data-testid="evaluation-sampling-regression-threshold"
+                />
+              </label>
+              <label class="flex flex-col gap-1">
+                <span class="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {{ t('evaluationPlatform.sampling.regressionMinSamples') }}
+                </span>
+                <n-input-number
+                  v-model:value="samplingForm.regression_min_samples"
+                  :min="1"
+                  :max="10000"
+                  :precision="0"
+                  class="w-full"
+                  :aria-label="t('evaluationPlatform.sampling.regressionMinSamples')"
+                  data-testid="evaluation-sampling-regression-min-samples"
+                />
+              </label>
+              <label class="flex flex-col gap-1">
+                <span class="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {{ t('evaluationPlatform.sampling.regressionWindowHours') }}
+                </span>
+                <n-input-number
+                  v-model:value="samplingForm.regression_window_hours"
+                  :min="1"
+                  :max="2160"
+                  :precision="0"
+                  class="w-full"
+                  :aria-label="t('evaluationPlatform.sampling.regressionWindowHours')"
+                  data-testid="evaluation-sampling-regression-window-hours"
+                />
+              </label>
+              <label class="flex flex-col gap-1">
+                <span class="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {{ t('evaluationPlatform.sampling.regressionBaselineHours') }}
+                </span>
+                <n-input-number
+                  v-model:value="samplingForm.regression_baseline_hours"
+                  :min="1"
+                  :max="8760"
+                  :precision="0"
+                  class="w-full"
+                  :aria-label="t('evaluationPlatform.sampling.regressionBaselineHours')"
+                  data-testid="evaluation-sampling-regression-baseline-hours"
+                />
+              </label>
             </div>
             <div class="mt-3 flex items-center gap-3">
               <n-button
@@ -661,6 +927,10 @@
                   <th class="py-1.5 pr-3 font-medium">{{ t('evaluationPlatform.sampling.columns.preview') }}</th>
                   <th class="py-1.5 pr-3 font-medium">{{ t('evaluationPlatform.sampling.columns.source') }}</th>
                   <th class="py-1.5 pr-3 font-medium">{{ t('evaluationPlatform.sampling.columns.status') }}</th>
+                  <th class="py-1.5 pr-3 font-medium">{{ t('evaluationPlatform.sampling.columns.judgeStatus') }}</th>
+                  <th class="py-1.5 pr-3 font-medium">{{ t('evaluationPlatform.sampling.columns.autoScore') }}</th>
+                  <th class="py-1.5 pr-3 font-medium">{{ t('evaluationPlatform.sampling.columns.judgeModel') }}</th>
+                  <th class="py-1.5 pr-3 font-medium">{{ t('evaluationPlatform.sampling.columns.cost') }}</th>
                   <th class="py-1.5 pr-3 font-medium">{{ t('evaluationPlatform.sampling.columns.redactions') }}</th>
                   <th class="py-1.5 pr-3 font-medium">{{ t('evaluationPlatform.sampling.columns.capturedAt') }}</th>
                   <th class="py-1.5 font-medium">{{ t('evaluationPlatform.sampling.columns.promoted') }}</th>
@@ -695,6 +965,24 @@
                     >
                       {{ t(`evaluationPlatform.sampling.status.${row.status}`) }}
                     </n-tag>
+                  </td>
+                  <td class="py-2 pr-3">
+                    <n-tag
+                      size="tiny"
+                      :bordered="false"
+                      :type="row.judge_status === 'judged' ? 'success' : row.judge_status === 'failed' ? 'error' : row.judge_status === 'skipped_budget' ? 'warning' : 'default'"
+                    >
+                      {{ t(`evaluationPlatform.sampling.judgeStatus.${row.judge_status ?? 'unjudged'}`) }}
+                    </n-tag>
+                  </td>
+                  <td class="py-2 pr-3 tabular-nums text-slate-600 dark:text-slate-300">
+                    {{ row.judged_score == null ? t('evaluationPlatform.common.none') : formatScore(row.judged_score) }}
+                  </td>
+                  <td class="py-2 pr-3 text-xs text-slate-600 dark:text-slate-300">
+                    {{ row.judge_model ?? t('evaluationPlatform.common.none') }}
+                  </td>
+                  <td class="py-2 pr-3 tabular-nums text-slate-600 dark:text-slate-300">
+                    {{ formatCost(row.judge_cost_usd) }}
                   </td>
                   <td class="py-2 pr-3 tabular-nums text-slate-600 dark:text-slate-300">{{ row.redaction_count }}</td>
                   <td class="py-2 pr-3 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400">
@@ -1696,15 +1984,22 @@ import {
   type EvalImportResult,
   type EvalOnlineSample,
   type EvalPromoteResult,
+  type EvalRegressionAlert,
+  type EvalRegressionAlertList,
+  type EvalRegressionCheckResult,
   type EvalSampleList,
   type EvalSampleListParams,
+  type EvalSamplingDashboard,
+  type EvalSamplingDashboardParams,
   type EvalSamplingSettings,
   type EvalSamplingSettingsPayload,
   type EvalVariantAggregate,
   type ExperimentVariant,
   type ImportFormat,
+  type RegressionMetric,
   type RetrieverKind,
   type SampleStatus,
+  type SampleSource,
   type SamplingSource
 } from '@/api/evaluation'
 import { apiUnwrap } from '@/utils/apiUnwrap'
@@ -1777,6 +2072,11 @@ function formatCost(value: number | null | undefined): string {
   return `$${value.toFixed(4)}`
 }
 
+function formatScore(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return t('evaluationPlatform.common.none')
+  return value.toFixed(4)
+}
+
 function samplePreview(payload: unknown): string {
   let text: string
   if (typeof payload === 'string') {
@@ -1830,7 +2130,16 @@ const samplingSourceOptions = computed(() => [
   { label: t('evaluationPlatform.sampling.sourceOptions.run'), value: 'run' },
   { label: t('evaluationPlatform.sampling.sourceOptions.chat'), value: 'chat' },
   { label: t('evaluationPlatform.sampling.sourceOptions.agent'), value: 'agent' },
-  { label: t('evaluationPlatform.sampling.sourceOptions.workflow'), value: 'workflow' }
+  { label: t('evaluationPlatform.sampling.sourceOptions.workflow'), value: 'workflow' },
+  { label: t('evaluationPlatform.sampling.sourceOptions.public_kb'), value: 'public_kb' }
+])
+const regressionMetricOptions = computed(() => [
+  { label: t('evaluationPlatform.sampling.dashboard.metrics.auto_score'), value: 'auto_score' },
+  { label: t('evaluationPlatform.sampling.dashboard.metrics.manual_score'), value: 'manual_score' },
+  {
+    label: t('evaluationPlatform.sampling.dashboard.metrics.completion_rate'),
+    value: 'completion_rate'
+  }
 ])
 const samplingTargetOptions = computed(() => [
   { label: t('evaluationPlatform.sampling.targetDatasetNone'), value: 0 },
@@ -2321,7 +2630,13 @@ const samplingForm = reactive({
   max_per_day: 200,
   retention_days: 30,
   source: 'any' as SamplingSource,
-  target_dataset_id: 0
+  target_dataset_id: 0,
+  regression_alert_enabled: false,
+  regression_metric: 'auto_score' as RegressionMetric,
+  regression_threshold: 0.1,
+  regression_min_samples: 5,
+  regression_window_hours: 24,
+  regression_baseline_hours: 168
 })
 
 const samples = ref<EvalOnlineSample[]>([])
@@ -2342,6 +2657,77 @@ const sampleStatusOptions = computed(() => [
   { label: t('evaluationPlatform.sampling.statusOptions.discarded'), value: 'discarded' }
 ])
 
+// 在线评测看板与回归告警
+const dashboard = ref<EvalSamplingDashboard | null>(null)
+const dashboardLoading = ref(false)
+const dashboardError = ref<string | null>(null)
+const dashboardWindowDays = ref(7)
+const dashboardSource = ref<'all' | SampleSource>('all')
+const dashboardDatasetId = ref(0)
+const dashboardNotice = ref<string | null>(null)
+const alertChecking = ref(false)
+const regressionAlerts = ref<EvalRegressionAlert[]>([])
+
+const dashboardWindowOptions = computed(() => [
+  { label: t('evaluationPlatform.sampling.dashboard.windowOptions.d1'), value: 1 },
+  { label: t('evaluationPlatform.sampling.dashboard.windowOptions.d7'), value: 7 },
+  { label: t('evaluationPlatform.sampling.dashboard.windowOptions.d30'), value: 30 }
+])
+const dashboardSourceOptions = computed(() => [
+  { label: t('evaluationPlatform.sampling.sourceOptions.any'), value: 'all' },
+  ...samplingSourceOptions.value.filter((item) => item.value !== 'any')
+])
+const dashboardDatasetOptions = computed(() => [
+  { label: t('evaluationPlatform.sampling.dashboard.allDatasets'), value: 0 },
+  ...datasetOptions.value
+])
+
+async function loadDashboard(): Promise<void> {
+  dashboardLoading.value = true
+  dashboardError.value = null
+  try {
+    const params: EvalSamplingDashboardParams = { window_days: dashboardWindowDays.value }
+    if (dashboardSource.value !== 'all') params.source = dashboardSource.value
+    if (dashboardDatasetId.value > 0) params.dataset_id = dashboardDatasetId.value
+    const res = await evaluationApi.getSamplingDashboard(params)
+    dashboard.value = apiUnwrap<EvalSamplingDashboard>(res) ?? null
+  } catch (err) {
+    dashboardError.value = errorMessage(err)
+    dashboard.value = null
+  } finally {
+    dashboardLoading.value = false
+  }
+}
+
+async function loadRegressionAlerts(): Promise<void> {
+  try {
+    const res = await evaluationApi.listRegressionAlerts(20)
+    const data = apiUnwrap<EvalRegressionAlertList>(res)
+    regressionAlerts.value = data?.items ?? []
+  } catch {
+    regressionAlerts.value = []
+  }
+}
+
+async function checkRegressionAlert(): Promise<void> {
+  alertChecking.value = true
+  dashboardNotice.value = null
+  try {
+    const payload: { source?: SampleSource; dataset_id?: number } = {}
+    if (dashboardSource.value !== 'all') payload.source = dashboardSource.value
+    if (dashboardDatasetId.value > 0) payload.dataset_id = dashboardDatasetId.value
+    const res = await evaluationApi.checkRegressionAlert(payload)
+    const data = apiUnwrap<EvalRegressionCheckResult>(res)
+    const status = data?.status ?? 'ok'
+    dashboardNotice.value = t(`evaluationPlatform.sampling.dashboard.checkResult.${status}`)
+    await Promise.all([loadRegressionAlerts(), loadDashboard()])
+  } catch (err) {
+    dashboardError.value = errorMessage(err)
+  } finally {
+    alertChecking.value = false
+  }
+}
+
 function applySamplingSettings(settings: EvalSamplingSettings | null): void {
   samplingForm.enabled = settings?.enabled ?? false
   samplingForm.sample_rate = settings?.sample_rate ?? 0
@@ -2349,6 +2735,12 @@ function applySamplingSettings(settings: EvalSamplingSettings | null): void {
   samplingForm.retention_days = settings?.retention_days ?? 30
   samplingForm.source = settings?.source ?? 'any'
   samplingForm.target_dataset_id = settings?.target_dataset_id ?? 0
+  samplingForm.regression_alert_enabled = settings?.regression_alert_enabled ?? false
+  samplingForm.regression_metric = settings?.regression_metric ?? 'auto_score'
+  samplingForm.regression_threshold = settings?.regression_threshold ?? 0.1
+  samplingForm.regression_min_samples = settings?.regression_min_samples ?? 5
+  samplingForm.regression_window_hours = settings?.regression_window_hours ?? 24
+  samplingForm.regression_baseline_hours = settings?.regression_baseline_hours ?? 168
 }
 
 async function loadSamplingSettings(): Promise<void> {
@@ -2374,7 +2766,13 @@ async function saveSamplingSettings(): Promise<void> {
     max_per_day: samplingForm.max_per_day,
     retention_days: samplingForm.retention_days,
     source: samplingForm.source,
-    target_dataset_id: samplingForm.target_dataset_id > 0 ? samplingForm.target_dataset_id : null
+    target_dataset_id: samplingForm.target_dataset_id > 0 ? samplingForm.target_dataset_id : null,
+    regression_alert_enabled: samplingForm.regression_alert_enabled,
+    regression_metric: samplingForm.regression_metric,
+    regression_threshold: samplingForm.regression_threshold,
+    regression_min_samples: samplingForm.regression_min_samples,
+    regression_window_hours: samplingForm.regression_window_hours,
+    regression_baseline_hours: samplingForm.regression_baseline_hours
   }
   try {
     const res = await evaluationApi.updateSamplingSettings(payload)
@@ -2668,6 +3066,8 @@ function loadTab(tab: TabKey): void {
   } else if (tab === 'sampling') {
     void loadSamplingSettings()
     void loadSamples()
+    void loadDashboard()
+    void loadRegressionAlerts()
   } else {
     void loadExperiments()
   }
@@ -2685,7 +3085,12 @@ async function refresh(): Promise<void> {
     if (activeTab.value === 'annotations') {
       await loadAnnotations()
     } else if (activeTab.value === 'sampling') {
-      await Promise.all([loadSamplingSettings(), loadSamples()])
+      await Promise.all([
+        loadSamplingSettings(),
+        loadSamples(),
+        loadDashboard(),
+        loadRegressionAlerts()
+      ])
     } else if (activeTab.value === 'experiments') {
       await loadExperiments()
     }
@@ -2718,6 +3123,15 @@ defineExpose({
   claiming,
   annotationNotice,
   samplingForm,
+  dashboard,
+  dashboardLoading,
+  dashboardError,
+  dashboardWindowDays,
+  dashboardSource,
+  dashboardDatasetId,
+  dashboardNotice,
+  alertChecking,
+  regressionAlerts,
   samplingSettingsLoading,
   samplingSettingsError,
   samplingSaving,
@@ -2751,6 +3165,9 @@ defineExpose({
   loadSamplingSettings,
   saveSamplingSettings,
   loadSamples,
+  loadDashboard,
+  loadRegressionAlerts,
+  checkRegressionAlert,
   loadExperiments,
   submitDatasetCreate,
   submitExperiment,
