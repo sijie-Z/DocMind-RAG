@@ -595,3 +595,210 @@ async def test_stale_running_manual_execution_resume_defaults_to_creator(audit_c
         assert row.resume_token is None
     finally:
         await db_engine.dispose()
+
+
+# ── 批次八十二：stale-lease resume CAS / 终态 fencing / 崩溃窗口 ────────────
+
+
+async def _make_stale_running(factory, execution_id: int, *, token: str = "lease:old") -> None:
+    """把暂停执行改成「running + 过期租约」（模拟 worker 崩溃遗留）。"""
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.workflow import WorkflowExecution
+
+    async with factory() as session:
+        row = await session.get(WorkflowExecution, execution_id)
+        checkpoint = dict(row.checkpoint_json)
+        checkpoint["saved_at"] = (datetime.now(UTC) - timedelta(seconds=3600)).isoformat()
+        row.status = "running"
+        row.resume_token = token
+        row.checkpoint_json = checkpoint
+        await session.commit()
+
+
+async def _load_snapshot(factory, execution_id: int):
+    """独立会话加载后关闭：得到一个仍带旧 token/saved_at 的 detached 快照。"""
+    from app.models.workflow import WorkflowExecution
+
+    async with factory() as session:
+        return await session.get(WorkflowExecution, execution_id)
+
+
+@pytest.mark.asyncio
+async def test_stale_lease_concurrent_resume_only_one_claims(monkeypatch, audit_calls):
+    """两个并发 resume 读到同一份过期租约：只有第一个 CAS 成功（第二步 409）。
+
+    变异判别：删除 running 分支的 resume_token 条件（只按 status CAS）→ 第二个
+    请求也能 rowcount=1 并再次启动引擎 → 本用例红（得到 RuntimeError 而不是
+    ConflictError）。
+    """
+    from app.exceptions import ConflictError
+    from app.models.workflow import WorkflowExecution
+    from app.services.workflow_engine import WorkflowEngine
+
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        paused = await _execute_paused(factory, workflow_id)
+        execution_id = paused["execution_id"]
+        await _make_stale_running(factory, execution_id)
+
+        # 两份 stale 快照：都看到 token="lease:old"、saved_at 已过期。
+        stale_a = await _load_snapshot(factory, execution_id)
+        stale_b = await _load_snapshot(factory, execution_id)
+        assert stale_a.resume_token == "lease:old" and stale_b.resume_token == "lease:old"
+
+        from app.api.v1.endpoints.workflow import _resume_or_reject
+        from app.models.workflow import Workflow
+
+        async def _crash_after_claim(self, *args, **kwargs):
+            raise RuntimeError("crash-after-claim")
+
+        monkeypatch.setattr(WorkflowEngine, "execute", _crash_after_claim)
+        async with factory() as session_a:
+            workflow = await session_a.get(Workflow, workflow_id)
+            with pytest.raises(RuntimeError):
+                await _resume_or_reject(
+                    session_a,
+                    stale_a,
+                    workflow,
+                    current_user=_make_user(),
+                    request=MagicMock(),
+                    decision="approve",
+                    comment=None,
+                    resume_token="unused-for-running",
+                )
+
+        async with factory() as session:
+            row = await session.get(WorkflowExecution, execution_id)
+        assert row.status == "running"
+        assert (row.resume_token or "").startswith("lease:")
+        assert row.resume_token != "lease:old"
+
+        # 第二个 stale 快照仍认为 status=running / token=lease:old / 租约过期；
+        # 若没有 token CAS，它会再次 claim 并执行（→ RuntimeError）。
+        async with factory() as session_b:
+            workflow_b = await session_b.get(Workflow, workflow_id)
+            with pytest.raises(ConflictError):
+                await _resume_or_reject(
+                    session_b,
+                    stale_b,
+                    workflow_b,
+                    current_user=_make_user(),
+                    request=MagicMock(),
+                    decision="approve",
+                    comment=None,
+                    resume_token="unused-for-running",
+                )
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_crashed_resume_lease_can_be_taken_over_after_expiry(monkeypatch, audit_calls):
+    """claim 后崩溃（running + 新 lease）→ 租约过期后新 resume 可接管完成。"""
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.workflow import WorkflowExecution
+    from app.services.workflow_engine import WorkflowEngine
+
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        paused = await _execute_paused(factory, workflow_id)
+        execution_id = paused["execution_id"]
+        await _make_stale_running(factory, execution_id)
+        stale = await _load_snapshot(factory, execution_id)
+
+        from app.api.v1.endpoints.workflow import _resume_or_reject
+        from app.models.workflow import Workflow
+
+        original_execute = WorkflowEngine.execute
+
+        async def _crash_after_claim(self, *args, **kwargs):
+            raise RuntimeError("crash-after-claim")
+
+        monkeypatch.setattr(WorkflowEngine, "execute", _crash_after_claim)
+        async with factory() as session:
+            workflow = await session.get(Workflow, workflow_id)
+            with pytest.raises(RuntimeError):
+                await _resume_or_reject(
+                    session,
+                    stale,
+                    workflow,
+                    current_user=_make_user(),
+                    request=MagicMock(),
+                    decision="approve",
+                    comment=None,
+                    resume_token="unused-for-running",
+                )
+
+        # 模拟崩溃后租约过期：新 token 的 saved_at 变旧。
+        async with factory() as session:
+            row = await session.get(WorkflowExecution, execution_id)
+            checkpoint = dict(row.checkpoint_json)
+            checkpoint["saved_at"] = (datetime.now(UTC) - timedelta(seconds=3600)).isoformat()
+            row.checkpoint_json = checkpoint
+            await session.commit()
+
+        monkeypatch.setattr(WorkflowEngine, "execute", original_execute)
+        fresh = await _load_snapshot(factory, execution_id)
+        async with factory() as session:
+            workflow = await session.get(Workflow, workflow_id)
+            data = await _resume_or_reject(
+                session,
+                fresh,
+                workflow,
+                current_user=_make_user(),
+                request=MagicMock(),
+                decision="approve",
+                comment=None,
+                resume_token="unused-for-running",
+            )
+        assert data["data"]["status"] == "completed"
+        row = await _execution_row(factory, execution_id)
+        assert row.status == "completed" and row.resume_token is None
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_terminal_write_is_fenced_by_lease_token(audit_calls):
+    """迟到引擎的终态写入必须绑定自己的 lease token（不能覆盖新接管者）。"""
+    from app.api.v1.endpoints.workflow import _conditional_execution_update
+
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        paused = await _execute_paused(factory, workflow_id)
+        execution_id = paused["execution_id"]
+        await _make_stale_running(factory, execution_id, token="lease:new")
+
+        values = {
+            "status": "completed",
+            "error_message": None,
+            "completed_at": None,
+            "resume_token": None,
+        }
+        async with factory() as session:
+            won = await _conditional_execution_update(
+                session,
+                execution_id,
+                ("running", "paused"),
+                values,
+                expected_lease_token="lease:old",
+            )
+        assert won is False, "旧租约的终态写入必须被拒绝"
+        row = await _execution_row(factory, execution_id)
+        assert row.status == "running" and row.resume_token == "lease:new"
+
+        async with factory() as session:
+            won = await _conditional_execution_update(
+                session,
+                execution_id,
+                ("running", "paused"),
+                values,
+                expected_lease_token="lease:new",
+            )
+        assert won is True
+        row = await _execution_row(factory, execution_id)
+        assert row.status == "completed" and row.resume_token is None
+    finally:
+        await db_engine.dispose()

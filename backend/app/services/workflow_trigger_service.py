@@ -329,7 +329,13 @@ async def _finalize_execution(
     node_results: Any = None,
     checkpoint: Any = None,
     resume_token: str | None = None,
+    expected_lease_token: str | None = None,
 ) -> None:
+    """条件写终态；``expected_lease_token`` 绑定本 worker 的租约（批次八十二）。
+
+    租约过期被 resume 接管后，旧触发执行引擎的迟到终态写入 rowcount=0——
+    只保留新执行的真实状态。
+    """
     values: dict[str, Any] = {
         "status": status,
         "error_message": error,
@@ -344,14 +350,15 @@ async def _finalize_execution(
         values["checkpoint_json"] = checkpoint
         values["checkpoint_version"] = 1
     async with factory() as db:
-        await db.execute(
-            update(WorkflowExecution)
-            .where(
-                WorkflowExecution.id == execution_id,
-                WorkflowExecution.status.in_(("pending", "running", "paused")),
-            )
-            .values(**values)
+        stmt = update(WorkflowExecution).where(
+            WorkflowExecution.id == execution_id,
+            WorkflowExecution.status.in_(("pending", "running", "paused")),
         )
+        if expected_lease_token is None:
+            stmt = stmt.where(WorkflowExecution.resume_token.is_(None))
+        else:
+            stmt = stmt.where(WorkflowExecution.resume_token == expected_lease_token)
+        await db.execute(stmt.values(**values))
         await db.commit()
 
 
@@ -560,13 +567,20 @@ async def execute_trigger(
         async with factory() as qdb:
             await organization_settings_service.ensure_monthly_quota(qdb, org_id, user=None)
 
+    # 首跑租约：暂停/恢复端点按既有语义识别 running 租约。批次八十二：回调与
+    # 终态写入都绑定本 token，租约过期被 resume 接管后旧引擎不能再写。
+    lease_token = f"lease:{secrets.token_urlsafe(16)}"
+
     async def checkpoint_cb(checkpoint: dict[str, Any]) -> None:
         if not is_jsonable(checkpoint):
             return
         async with factory() as s:
             await s.execute(
                 update(WorkflowExecution)
-                .where(WorkflowExecution.id == execution_id)
+                .where(
+                    WorkflowExecution.id == execution_id,
+                    WorkflowExecution.resume_token == lease_token,
+                )
                 .values(checkpoint_json=checkpoint, checkpoint_version=1)
             )
             await s.commit()
@@ -579,10 +593,12 @@ async def execute_trigger(
 
     async def heartbeat_cb() -> None:
         """长节点执行期间的租约心跳：刷新 checkpoint.saved_at，避免被误判为
-        崩溃遗留的 running 行而被 resume 并发接管。"""
+        崩溃遗留的 running 行而被 resume 并发接管（只刷新**本租约**行）。"""
         async with factory() as s:
             row = await s.get(WorkflowExecution, execution_id)
             if row is None or row.status != "running":
+                return
+            if row.resume_token != lease_token:
                 return
             checkpoint = dict(row.checkpoint_json) if isinstance(row.checkpoint_json, dict) else {}
             checkpoint["saved_at"] = datetime.now(UTC).isoformat()
@@ -605,8 +621,7 @@ async def execute_trigger(
             ).scalar_one_or_none()
         return status in {"cancelled", "rejected"}
 
-    # 首跑租约：暂停/恢复端点按既有语义识别 running 租约。
-    lease_token = f"lease:{secrets.token_urlsafe(16)}"
+    # 首跑租约已在上方生成（回调需要绑定同一 token）。
     start_status = await _claim_execution_start(
         factory,
         execution_id,
@@ -664,7 +679,12 @@ async def execute_trigger(
     except Exception:  # noqa: BLE001 — 接线失败按执行失败收口，避免运行无 runner 的引擎
         error_text = "子流程执行器接线失败"
         await _finalize_execution(
-            factory, execution_id, status="failed", error=error_text, resume_token=None
+            factory,
+            execution_id,
+            status="failed",
+            error=error_text,
+            resume_token=None,
+            expected_lease_token=lease_token,
         )
         return TriggerExecutionOutcome("failed", execution_id, error=error_text)
 
@@ -678,6 +698,7 @@ async def execute_trigger(
             status="failed",
             error=f"触发执行超时（>{timeout}s）",
             resume_token=None,
+            expected_lease_token=lease_token,
         )
         return TriggerExecutionOutcome("failed", execution_id, error=f"触发执行超时（>{timeout}s）")
     except asyncio.CancelledError:
@@ -687,6 +708,7 @@ async def execute_trigger(
             status="cancelled",
             error="触发执行被取消",
             resume_token=None,
+            expected_lease_token=lease_token,
         )
         raise
     except Exception as exc:  # noqa: BLE001 — 终态必须如实落库
@@ -694,7 +716,12 @@ async def execute_trigger(
             redact_sensitive_text(f"{type(exc).__name__}: {exc}", input_data) or "工作流执行失败"
         )
         await _finalize_execution(
-            factory, execution_id, status="failed", error=error_text, resume_token=None
+            factory,
+            execution_id,
+            status="failed",
+            error=error_text,
+            resume_token=None,
+            expected_lease_token=lease_token,
         )
         return TriggerExecutionOutcome("failed", execution_id, error=error_text)
     finally:
@@ -716,6 +743,7 @@ async def execute_trigger(
             node_results=node_results_payload,
             checkpoint=getattr(engine, "last_checkpoint", None),
             resume_token=result.get("resume_token"),
+            expected_lease_token=lease_token,
         )
         return TriggerExecutionOutcome("paused", execution_id, error=None)
 
@@ -729,6 +757,7 @@ async def execute_trigger(
             output=result,
             node_results=node_results_payload,
             resume_token=None,
+            expected_lease_token=lease_token,
         )
         return TriggerExecutionOutcome("cancelled", execution_id, error=cancelled_error)
 
@@ -747,6 +776,7 @@ async def execute_trigger(
         output=result,
         node_results=node_results_payload,
         resume_token=None,
+        expected_lease_token=lease_token,
     )
     return TriggerExecutionOutcome("success" if success else "failed", execution_id, error=error)
 

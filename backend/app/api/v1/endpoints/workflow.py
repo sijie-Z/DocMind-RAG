@@ -80,6 +80,9 @@ from app.services.workflow_version_service import (
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
+# 批次八十二：区分「不校验租约」与「要求 resume_token 为 NULL」的哨兵。
+_LEASE_UNSET = object()
+
 
 def _workspace_session_from_input(input_data: Any) -> str | None:
     """代码节点工作区会话 id：只接受原始 id；归属由引擎挂载前校验。"""
@@ -496,6 +499,7 @@ def _execution_db_callbacks(
     execution_id: int,
     workflow_id: int,
     lock: asyncio.Lock | None = None,
+    lease_token: str | None = None,
 ) -> tuple[Any, Any, asyncio.Lock]:
     """节点运行/checkpoint 回调（复用请求会话 + 串行化）。
 
@@ -503,6 +507,9 @@ def _execution_db_callbacks(
     避免并发使用 AsyncSession。SQLite（StaticPool）下尤其不能另开 session：
     独立连接会与请求会话抢同一底层连接，导致主事务状态被回滚。
     回调失败由引擎吞掉，不影响执行结果（如序列化毒化场景）。
+
+    批次八十二：``lease_token`` 非空时，checkpoint/心跳只写**仍持有该租约**的
+    行——租约过期被新 resume 接管后，旧引擎的迟到写入不得覆盖新执行状态。
     """
     write_lock = lock or asyncio.Lock()
 
@@ -511,13 +518,12 @@ def _execution_db_callbacks(
             # 毒化回归场景：跳过观测落库，绝不让坏载荷把请求会话打成
             # PendingRollback（真正的失败收口仍由事件泵负责）。
             raise ValueError("checkpoint 不可 JSON 化，已跳过持久化")
+        stmt = update(WorkflowExecution).where(WorkflowExecution.id == execution_id)
+        if lease_token is not None:
+            stmt = stmt.where(WorkflowExecution.resume_token == lease_token)
         async with write_lock:
             try:
-                await db.execute(
-                    update(WorkflowExecution)
-                    .where(WorkflowExecution.id == execution_id)
-                    .values(checkpoint_json=checkpoint, checkpoint_version=1)
-                )
+                await db.execute(stmt.values(checkpoint_json=checkpoint, checkpoint_version=1))
                 await db.commit()
             except Exception:
                 await db.rollback()
@@ -531,12 +537,16 @@ def _execution_db_callbacks(
             await record_node_run_on_session(db, merged)
 
     async def heartbeat_callback() -> None:
-        """长节点执行期间的租约心跳：只刷新 running + lease 行的 saved_at。"""
+        """长节点执行期间的租约心跳：只刷新 running + 本租约行的 saved_at。"""
         async with write_lock:
             row = await db.get(WorkflowExecution, execution_id)
             if row is None or row.status != "running":
                 return
-            if not (row.resume_token or "").startswith("lease:"):
+            token = row.resume_token or ""
+            if lease_token is not None:
+                if token != lease_token:
+                    return
+            elif not token.startswith("lease:"):
                 return
             checkpoint = dict(row.checkpoint_json) if isinstance(row.checkpoint_json, dict) else {}
             checkpoint["saved_at"] = datetime.now(UTC).isoformat()
@@ -577,20 +587,28 @@ async def _conditional_execution_update(
     execution_id: int,
     allowed_statuses: tuple[str, ...],
     values: dict[str, Any],
+    *,
+    expected_lease_token: Any = _LEASE_UNSET,
 ) -> bool:
     """仅当执行仍处于允许状态时落终态（cancel/completion 竞态的最后防线）。
 
     取消与完成并发时，先提交者获胜：条件 UPDATE rowcount=0 表示状态已被
     对方迁移，调用方必须读回真实状态而不是覆盖。
+
+    批次八十二：``expected_lease_token`` 额外把写入绑定到当前恢复租约——租约
+    过期被新 resume 接管后，旧引擎的迟到终态/检查点写入 rowcount=0，不再
+    可能覆盖新执行（崩溃窗口不双写）。传 None 表示要求该列确为 NULL。
     """
-    result = await db.execute(
-        update(WorkflowExecution)
-        .where(
-            WorkflowExecution.id == execution_id,
-            WorkflowExecution.status.in_(allowed_statuses),
-        )
-        .values(**values)
+    stmt = update(WorkflowExecution).where(
+        WorkflowExecution.id == execution_id,
+        WorkflowExecution.status.in_(allowed_statuses),
     )
+    if expected_lease_token is not _LEASE_UNSET:
+        if expected_lease_token is None:
+            stmt = stmt.where(WorkflowExecution.resume_token.is_(None))
+        else:
+            stmt = stmt.where(WorkflowExecution.resume_token == expected_lease_token)
+    result = await db.execute(stmt.values(**values))
     await db.commit()
     return result.rowcount == 1
 
@@ -1498,7 +1516,9 @@ async def execute_workflow(
         # 不再因事件序列化等异常永卡 running。rollback 先行：异常可能来自上一次
         # commit 失败（会话处于 PendingRollback，直接 commit 会再抛）；收尾自身
         # 失败只记日志、不向上抛——不得掩盖原始错误，也不得吞掉事件流收口。
-        async def mark_execution_failed(error_text: str | None) -> None:
+        async def mark_execution_failed(
+            error_text: str | None, *, expected_lease_token: Any = _LEASE_UNSET
+        ) -> None:
             # rollback 会 expire ORM 属性；同步 f-string/参数取值前先缓存主键，
             # 否则在事件泵同步上下文里触发 MissingGreenlet。
             execution_id = stream_execution_id
@@ -1517,6 +1537,7 @@ async def execute_workflow(
                         "completed_at": utcnow(),
                         "resume_token": None,
                     },
+                    expected_lease_token=expected_lease_token,
                 )
             except Exception as finalize_err:
                 logger.warning(f"执行记录（id={execution_id}）failed 收尾失败: {finalize_err}")
@@ -1526,6 +1547,13 @@ async def execute_workflow(
             engine: WorkflowEngine | None = None
             usage_recorded = False
             run_task: asyncio.Task | None = None
+            # 批次八十二：首跑租约在开流前生成；所有终态/断连收口都绑定该
+            # token。租约过期被 resume 接管后，本流的迟到写不得覆盖新状态。
+            # guard 在租约真正 commit 前保持 None（pending 行 token 为 NULL），
+            # 避免装配期异常用未落库的 token 去 fence 而把行卡在 pending。
+            lease_values = _initial_run_lease_values(workflow_id)
+            stream_lease_token: str = lease_values["resume_token"]
+            stream_lease_guard: dict[str, str | None] = {"token": None}
 
             async def record_usage_once() -> None:
                 nonlocal usage_recorded
@@ -1572,7 +1600,11 @@ async def execute_workflow(
                                 r.model_dump(mode="json") for r in engine.get_node_results()
                             ]
                         await _conditional_execution_update(
-                            final_db, stream_execution_id, ("pending", "running"), values
+                            final_db,
+                            stream_execution_id,
+                            ("pending", "running"),
+                            values,
+                            expected_lease_token=stream_lease_guard["token"],
                         )
                         # 3) 已发生但尚未记账的 LLM 用量补记（成功路径已记则跳过）。
                         if not usage_recorded:
@@ -1607,7 +1639,10 @@ async def execute_workflow(
                     citation_session_factory=_workflow_citation_session_factory(db),
                 )
                 checkpoint_cb, node_run_cb, heartbeat_cb, write_lock = _execution_db_callbacks(
-                    db, execution_id=stream_execution_id, workflow_id=workflow_id
+                    db,
+                    execution_id=stream_execution_id,
+                    workflow_id=workflow_id,
+                    lease_token=stream_lease_token,
                 )
                 if hasattr(engine, "set_checkpoint_callback"):
                     engine.set_checkpoint_callback(checkpoint_cb)
@@ -1641,12 +1676,13 @@ async def execute_workflow(
                 yield f"event: workflow_start\ndata: {json.dumps({'execution_id': stream_execution_id, 'workflow_name': workflow.name}, ensure_ascii=False)}\n\n"
 
                 # 更新执行状态：首跑即持有恢复租约（心跳会持续刷新 saved_at）。
-                lease_values = _initial_run_lease_values(workflow_id)
                 execution.status = "running"
                 execution.started_at = utcnow()
                 execution.resume_token = lease_values["resume_token"]
                 execution.checkpoint_json = lease_values["checkpoint_json"]
                 await db.commit()
+                # 租约已落库：从此迟到收口必须命中该 token 才能写。
+                stream_lease_guard["token"] = stream_lease_token
 
                 # 在后台执行工作流
                 async def run_workflow():
@@ -1688,6 +1724,7 @@ async def execute_workflow(
                                             for r in engine.get_node_results()
                                         ],
                                     },
+                                    expected_lease_token=stream_lease_guard["token"],
                                 )
                                 await db.refresh(execution)
                                 await record_usage_once()
@@ -1735,6 +1772,7 @@ async def execute_workflow(
                                             for r in engine.get_node_results()
                                         ],
                                     },
+                                    expected_lease_token=stream_lease_guard["token"],
                                 )
                                 await db.refresh(execution)
                                 await record_usage_once()
@@ -1776,6 +1814,7 @@ async def execute_workflow(
                                         r.model_dump(mode="json") for r in engine.get_node_results()
                                     ],
                                 },
+                                expected_lease_token=stream_lease_guard["token"],
                             )
                             await db.refresh(execution)
                             result_ok = execution.status == "completed"
@@ -1795,7 +1834,10 @@ async def execute_workflow(
                             yield f"event: complete\ndata: {json.dumps(event_data, ensure_ascii=False)}\n\n"
                             break
                         elif event_type == "workflow_error":
-                            await mark_execution_failed(event_data.get("error"))
+                            await mark_execution_failed(
+                                event_data.get("error"),
+                                expected_lease_token=stream_lease_guard["token"],
+                            )
                             # 引擎异常前已完成的 LLM 节点用量同样要记账。
                             await record_usage_once()
 
@@ -1821,7 +1863,9 @@ async def execute_workflow(
                         if run_task is not None and not run_task.done():
                             run_task.cancel()
                             await asyncio.gather(run_task, return_exceptions=True)
-                        await mark_execution_failed(str(e))
+                        await mark_execution_failed(
+                            str(e), expected_lease_token=stream_lease_guard["token"]
+                        )
                         await record_usage_once()
                         yield f"event: error\ndata: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
                         yield f"event: done\ndata: {json.dumps({'success': False, 'execution_id': stream_execution_id}, ensure_ascii=False)}\n\n"
@@ -1837,7 +1881,9 @@ async def execute_workflow(
             except Exception as e:
                 # #281：开流前/开流中的装配类异常同样按"落 failed + error 后补 done"
                 # 收口（与 /chat 错误路径同模式）。
-                await mark_execution_failed(str(e))
+                await mark_execution_failed(
+                    str(e), expected_lease_token=stream_lease_guard["token"]
+                )
                 await record_usage_once()
 
                 yield f"event: error\ndata: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
@@ -1865,6 +1911,10 @@ async def execute_workflow(
         )
     # 非流式执行
     engine: WorkflowEngine | None = None
+    # 批次八十二：首跑租约 token（异常收口同样绑定；None = 尚未写入租约的
+    # pending 行，期望 resume_token 为 NULL）。
+    run_lease_token: str | None = None
+    run_lease_committed = False
     try:
         from app.schemas.workflow import WorkflowConfig as WConfig
 
@@ -1881,8 +1931,13 @@ async def execute_workflow(
         if hasattr(engine, "workflow_id"):
             engine.workflow_id = workflow_id
             engine.execution_id = execution.id
+        lease_values = _initial_run_lease_values(workflow_id)
+        run_lease_token = lease_values["resume_token"]
         checkpoint_cb, node_run_cb, heartbeat_cb, write_lock = _execution_db_callbacks(
-            db, execution_id=execution.id, workflow_id=workflow_id
+            db,
+            execution_id=execution.id,
+            workflow_id=workflow_id,
+            lease_token=run_lease_token,
         )
         if hasattr(engine, "set_checkpoint_callback"):
             engine.set_checkpoint_callback(checkpoint_cb)
@@ -1901,12 +1956,12 @@ async def execute_workflow(
         if hasattr(engine, "set_cancel_check"):
             engine.set_cancel_check(_make_cancel_check(db, execution.id, write_lock))
 
-        lease_values = _initial_run_lease_values(workflow_id)
         execution.status = "running"
         execution.started_at = utcnow()
         execution.resume_token = lease_values["resume_token"]
         execution.checkpoint_json = lease_values["checkpoint_json"]
         await db.commit()
+        run_lease_committed = True
 
         result = await engine.execute(input_data)
         result_status = result.get("status")
@@ -1925,6 +1980,7 @@ async def execute_workflow(
                     "output_data": result,
                     "node_results": node_results_payload,
                 },
+                expected_lease_token=run_lease_token,
             )
             await db.refresh(execution)
             await audit_service.log_activity(
@@ -1978,6 +2034,7 @@ async def execute_workflow(
                 "resume_token": None,
                 "node_results": node_results_payload,
             },
+            expected_lease_token=run_lease_token,
         )
         await db.refresh(execution)
         result_ok = execution.status == "completed"
@@ -2007,6 +2064,7 @@ async def execute_workflow(
                 "completed_at": utcnow(),
                 "resume_token": None,
             },
+            expected_lease_token=(run_lease_token if run_lease_committed else None),
         )
         await db.refresh(execution)
         raise AppError(detail=str(e))
@@ -2216,12 +2274,20 @@ async def _resume_or_reject(
     )
     if isinstance(checkpoint_for_claim, dict):
         checkpoint_for_claim["saved_at"] = datetime.now(UTC).isoformat()
+    # 批次八十二：running 行同样按**观测到的租约令牌**做 CAS。两个并发 resume
+    # 都读到同一份过期租约时，只有一个 UPDATE 能命中旧 token；另一个 rowcount=0
+    # → 409。此前只校验 status，租约过期窗口内的并发请求会双起引擎。
+    observed_lease_token = execution.resume_token
     claim = update(WorkflowExecution).where(
         WorkflowExecution.id == execution.id,
         WorkflowExecution.status.in_(("paused", "running")),
     )
     if execution.status == "paused":
         claim = claim.where(WorkflowExecution.resume_token == resume_token)
+    elif observed_lease_token is None:
+        claim = claim.where(WorkflowExecution.resume_token.is_(None))
+    else:
+        claim = claim.where(WorkflowExecution.resume_token == observed_lease_token)
     claimed = await db.execute(
         claim.values(
             status="running",
@@ -2277,7 +2343,10 @@ async def _resume_or_reject(
         citation_session_factory=_workflow_citation_session_factory(db),
     )
     checkpoint_cb, node_run_cb, heartbeat_cb, write_lock = _execution_db_callbacks(
-        db, execution_id=execution_id, workflow_id=execution_workflow_id
+        db,
+        execution_id=execution_id,
+        workflow_id=execution_workflow_id,
+        lease_token=lease_token,
     )
     engine.set_checkpoint_callback(checkpoint_cb)
     engine.set_node_run_callback(node_run_cb)
@@ -2340,7 +2409,15 @@ async def _resume_or_reject(
             "resume_token": None,
         }
     # 与 cancel 并发时先提交者获胜；条件更新失败则保留真实终态。
-    await _conditional_execution_update(db, execution_id, ("running", "paused"), values)
+    # 批次八十二：同时绑定本次 claim 的 lease token——若执行已被更新的 resume
+    # 接管，本引擎的迟到终态不得覆盖新执行。
+    await _conditional_execution_update(
+        db,
+        execution_id,
+        ("running", "paused"),
+        values,
+        expected_lease_token=lease_token,
+    )
     await db.refresh(execution)
     final_status = execution.status
     final_resume_token = execution.resume_token
