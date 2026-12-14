@@ -132,6 +132,7 @@ async def verify_retrieval_results(
     mode: str | None,
     organization_id: int | None,
     db: AsyncSession | None = None,
+    viewer_user_id: int | None = None,
     surface: str = "retrieval",
 ) -> list[dict[str, Any]]:
     """Re-read stored sources and drop/demote citations that cannot be proven.
@@ -141,6 +142,10 @@ async def verify_retrieval_results(
     lookup must still be tenant-bound: an ES snapshot forged with another
     tenant's chunk id must resolve to nothing and be dropped/demoted instead
     of being verified against foreign text.
+
+    ``viewer_user_id`` applies document status/enabled + ACL checks on the
+    authoritative row (批次八十复审): INDEXED only, enabled only, and private
+    documents only for their uploader or explicit ``document_acl`` grantee.
 
     ``query`` is accepted for call-site symmetry with ``build_citation`` (the
     stored gate never trusts retrieval-derived text, so it is not used to
@@ -169,7 +174,12 @@ async def verify_retrieval_results(
 
             session = AsyncSessionLocal()
             close_db = True
-        state = await load_current_chunk_state(session, chunk_ids, organization_id=organization_id)
+        state = await load_current_chunk_state(
+            session,
+            chunk_ids,
+            organization_id=organization_id,
+            viewer_user_id=viewer_user_id,
+        )
     except Exception:
         # Cannot re-read the authoritative source: never treat retrieval text as
         # verified evidence. Compat keeps an explicitly unverified row.
@@ -198,9 +208,23 @@ async def verify_retrieval_results(
 
         chunk_id = _chunk_id_of(result)
         document_id = _document_id_of(result)
-        if not chunk_id or not document_id:
-            # 批次八十 H03：核验必须有完整身份（chunk_id + document_id）。
-            # 缺身份时不得用存储行「补全」后再宣称 verified。
+        document_version = result.get("document_version") or result.get("documentVersion")
+        chunk_sha = result.get("chunk_sha256") or result.get("chunkSha256")
+        fingerprint = result.get("document_process_fingerprint") or result.get(
+            "documentProcessFingerprint"
+        )
+        if (
+            not chunk_id
+            or not document_id
+            or document_version is None
+            or not isinstance(chunk_sha, str)
+            or not chunk_sha
+            or not isinstance(fingerprint, str)
+            or not fingerprint
+        ):
+            # 批次八十复审：核验必须有完整身份（chunk_id + document_id +
+            # document_version + chunk_sha256 + process fingerprint）。缺任一
+            # 字段时不得用存储行「补全」后再宣称 verified。
             state_for_result = None
             outcome, reason = "source_unavailable", "missing_identity"
         else:

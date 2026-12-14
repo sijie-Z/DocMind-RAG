@@ -768,6 +768,7 @@ class KnowledgeSearchNodeExecutor(NodeExecutor):
                     mode=settings.RAG_SOURCE_PROVENANCE_MODE,
                     organization_id=organization_id,
                     db=citation_db,
+                    viewer_user_id=getattr(self, "user_id", None),
                     surface="workflow_knowledge",
                 )
 

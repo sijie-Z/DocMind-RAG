@@ -44,7 +44,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.agent.observability_masking import mask_report_field
 
@@ -1468,6 +1468,21 @@ class MultiAgentOrchestrator:
         logger.warning("子任务 %s 终态写入失败（计划行竞争），保留既有状态", node.id)
 
     async def _claim_node_row(self, node: SubagentTaskNode) -> bool:
+        """领取租约（带 SQLite 写锁重试）。
+
+        batch74 并发用例在文件型 SQLite 上偶发 ``database is locked``：
+        successor 与前任同时写同一行时，重试退避而不是把编排打成 500。
+        """
+        for attempt in range(5):
+            try:
+                return await self._claim_node_row_once(node)
+            except OperationalError:
+                if attempt >= 4:
+                    raise
+                await asyncio.sleep(0.02 * (attempt + 1))
+        return False
+
+    async def _claim_node_row_once(self, node: SubagentTaskNode) -> bool:
         """为**终态写入**显式领取无主/过期租约（skip/cancel 路径专用）。
 
         与 ``_mark_node_terminal`` 分离：终态函数只接受已经由本执行者持有的
