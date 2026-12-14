@@ -735,7 +735,7 @@ API 前缀 `/api/v1/workflows`：工作流 CRUD、执行、调试、节点定义
 | monitoring | `/api/v1/monitoring` | 性能指标、健康、告警、RAG 质量 |
 | notifications | `/api/v1/notifications` | 通知 CRUD 与 WebSocket |
 | prompts | `/api/v1/prompts` | 提示词模板与版本；三层 scope |
-| prompt_playground | `/api/v1/prompt-playground` | 提示词实验：数据集快照 / 2–5 变体 / 后台运行 / 评分对比 / CSV / 提升新版本 |
+| prompt_playground | `/api/v1/prompt-playground` | 提示词实验：数据集快照 / 2–5 变体 / 后台运行 / 评分对比 / CSV / 提升新版本。后台运行是**进程内任务**（不跨进程重启存活）；`/run` 响应带 `durability` 显式说明，崩溃遗留的 running 行用 `/reset` 收敛为 failed(INTERRUPTED) |
 | token_usage | `/api/v1/token-usage` | Token 用量与报告 |
 | manuals | `/api/v1/manuals` | 操作手册 |
 | workflow | `/api/v1/workflows` | 工作流 CRUD、执行、调试 |
