@@ -6,8 +6,9 @@ source/run_ref/payload（删除 hook → 用例 RED），并验证失败/错误�
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -300,6 +301,108 @@ async def test_chat_legacy_agent_branch_wiring(chat_client, monkeypatch):
     )
     assert resp.status_code == 200
     assert calls == []
+
+
+# ── chat WebSocket（RAG）────────────────────────────────────────────────────
+
+
+def test_websocket_rag_success_schedules_sample_once(monkeypatch):
+    """WS RAG 成功 message 事件 → schedule_production_sample 恰调用一次。
+
+    变异点：删除 chat.py WebSocket 分支的 schedule_production_sample 调用 →
+    本用例 RED（m01f 存活 mutant 的判别用例）。
+    """
+    from fastapi.testclient import TestClient
+
+    from app.services.auth_service import auth_service
+
+    calls = _calls(monkeypatch)
+    monkeypatch.setattr(
+        "app.core.ws_auth.auth_service.is_token_blacklisted",
+        AsyncMock(return_value=False),
+    )
+    token = auth_service.create_access_token(
+        {"sub": "ws-ok-83", "user_id": 1, "role": "user", "organization_id": 1}
+    )
+
+    handshake_db = MagicMock()
+    handshake_result = MagicMock()
+    handshake_result.first = MagicMock(
+        return_value=SimpleNamespace(id=1, is_active=True, organization_id=1)
+    )
+    handshake_db.execute = AsyncMock(return_value=handshake_result)
+    handshake_db.close = AsyncMock()
+
+    async def _override_get_db():
+        yield handshake_db
+
+    class _Ctx:
+        async def __aenter__(self):
+            return MagicMock()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    async def _resolve(_db, _user):
+        return SimpleNamespace(source="server", client=None, model="server-model")
+
+    async def _fake_rag(**kwargs):
+        queue = kwargs["event_queue"]
+        await queue.put(
+            RAGEvent(
+                type="chunk",
+                content="WS ",
+                conversation_id="conv-ws",
+                message_id="msg-ws-83",
+            )
+        )
+        await queue.put(
+            RAGEvent(
+                type="message",
+                content="WS 完整回答",
+                conversation_id="conv-ws",
+                message_id="msg-ws-83",
+                sources=[{"title": "制度", "snippet": "证据"}],
+            )
+        )
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        with (
+            patch(
+                "app.api.v1.endpoints.chat.load_active_ws_user",
+                new=AsyncMock(
+                    return_value=SimpleNamespace(id=1, is_active=True, organization_id=1)
+                ),
+            ),
+            patch("app.api.v1.endpoints.chat.AsyncSessionLocal", new=lambda: _Ctx()),
+            patch("app.api.v1.endpoints.chat.resolve_for_user", new=_resolve),
+            patch("app.api.v1.endpoints.chat.cache_scope", new=lambda *_a, **_k: None),
+            patch("app.api.v1.endpoints.chat.run_rag_pipeline", new=_fake_rag),
+            TestClient(app).websocket_connect(
+                "/api/v1/chat/ws", subprotocols=[f"auth.{token}"]
+            ) as ws,
+        ):
+            ws.send_json({"content": "WS 问题", "conversationId": "conv-ws"})
+            frames = [ws.receive_json(), ws.receive_json()]
+            # 事件泵在收到 message 后需等一次 0.1s 队列超时收口才执行采样。
+            deadline = time.monotonic() + 3.0
+            while not calls and time.monotonic() < deadline:
+                time.sleep(0.02)
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+    assert [frame["type"] for frame in frames] == ["chunk", "message"]
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["organization_id"] == 1
+    assert call["source"] == "chat"
+    assert call["run_ref"] == "chat:msg-ws-83"
+    assert call["source_ref"] == "msg-ws-83"
+    assert call["user_id"] == 1
+    assert call["payload"]["input"] == "WS 问题"
+    assert call["payload"]["answer"] == "WS 完整回答"
+    assert call["payload"]["context"][0]["title"] == "制度"
 
 
 # ── agent /chat ──────────────────────────────────────────────────────────────
