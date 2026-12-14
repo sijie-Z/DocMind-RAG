@@ -134,6 +134,12 @@ RETRY_POLICIES: dict[str, RetryPolicy] = {
         retryable=False,
         action="fatal",
     ),
+    # 批次八十二：入参不符合声明 schema —— 确定性失败；只读工具允许模型改参数
+    # 恢复（见 tool_observation._ARGUMENT_CODES），非只读工具按 fatal 处理。
+    "invalid_arguments": RetryPolicy(
+        retryable=False,
+        action="fatal",
+    ),
     "auth_expired": RetryPolicy(
         retryable=False,
         action="fatal",

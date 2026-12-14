@@ -58,7 +58,9 @@ _NON_RECOVERABLE_CODES = frozenset(
 )
 
 # 参数类失败：只读工具可让模型改参数；mutating 工具不自动重试。
-_ARGUMENT_CODES = frozenset({"validation_error", "serialization_error", "ambiguous_input"})
+_ARGUMENT_CODES = frozenset(
+    {"validation_error", "serialization_error", "ambiguous_input", "invalid_arguments"}
+)
 
 # 瞬时可重试码：只读工具允许一次恢复；mutating 由重放门禁阻断。
 _TRANSIENT_CODES = frozenset(

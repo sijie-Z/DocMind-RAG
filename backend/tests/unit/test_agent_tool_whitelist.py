@@ -457,7 +457,7 @@ async def test_child_cannot_execute_web_search_under_whitelist():
 
 @pytest.mark.asyncio
 async def test_executor_run_context_carries_tool_whitelist():
-    client = _client_with_tool_call("search_knowledge_base")
+    client = _client_with_tool_call("search_knowledge_base", '{"query": "q"}')
     cfg = AgentConfig(
         enable_planning=False,
         enable_reflection=False,

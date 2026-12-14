@@ -125,7 +125,7 @@ async def test_executor_approval_request_uses_canonical_name(monkeypatch):
     """executor 收到别名调用 → 审批预检看到的是规范名。"""
     monkeypatch.setitem(TOOL_ALIASES, "zz_high_alias", ToolAlias("execute_python"))
     cfg = _cfg(approval_mode="risky")
-    client = _client_with_tool_calls([("zz_high_alias", "{}", "c1")])
+    client = _client_with_tool_calls([("zz_high_alias", '{"code": "print(1)"}', "c1")])
     executor = _executor(cfg, client)
     requests: list[approval.ApprovalRequest] = []
 
@@ -168,7 +168,13 @@ async def test_executor_ledger_and_sse_use_canonical_name(monkeypatch):
 
     assert exc is None
     assert spy.await_args.args[0] == "utility"
-    assert spy.await_args.args[1] == {"expression": "1+1", "operation": "calculate"}
+    # 批次八十二：schema default 在审批/账本/派发前统一应用（与别名默认参数合并）。
+    assert spy.await_args.args[1] == {
+        "expression": "1+1",
+        "operation": "calculate",
+        "output_format": "json",
+        "input_format": "auto",
+    }
     assert registered and registered[0][1][0][1] == "utility"
     tool_events = [e for e in events if e.type in ("tool_call", "tool_result")]
     assert tool_events and {e.tool_name for e in tool_events} == {"utility"}

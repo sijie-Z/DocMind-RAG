@@ -403,7 +403,7 @@ class TestExecutorApprovalGate:
     async def test_cancelled_during_gate_check_raises_run_cancelled(self):
         executor = _mk_executor(
             _cfg(approval_mode="risky"),
-            _client_with_tool_calls([("execute_python", "{}", "c1")]),
+            _client_with_tool_calls([("execute_python", '{"code": "print(1)"}', "c1")]),
         )
         _arm(executor, outcome="cancelled")
         spy = AsyncMock(return_value=ToolResult.ok(data="x"))
@@ -421,7 +421,7 @@ class TestExecutorApprovalGate:
         → 本用例红）。"""
         executor = _mk_executor(
             _cfg(approval_mode="risky"),
-            _client_with_tool_calls([("execute_python", "{}", "c1")]),
+            _client_with_tool_calls([("execute_python", '{"code": "print(1)"}', "c1")]),
         )
         _arm(executor, outcome="unavailable")
         spy = AsyncMock(return_value=ToolResult.ok(data="x"))
@@ -438,7 +438,7 @@ class TestExecutorApprovalGate:
     async def test_never_mode_gates_nothing(self):
         executor = _mk_executor(
             _cfg(approval_mode="never"),
-            _client_with_tool_calls([("execute_python", "{}", "c1")]),
+            _client_with_tool_calls([("execute_python", '{"code": "print(1)"}', "c1")]),
         )
 
         async def _boom(_req):
@@ -456,7 +456,7 @@ class TestExecutorApprovalGate:
     async def test_always_mode_gates_low_risk_tool(self):
         executor = _mk_executor(
             _cfg(approval_mode="always"),
-            _client_with_tool_calls([("search_knowledge_base", "{}", "c1")]),
+            _client_with_tool_calls([("search_knowledge_base", '{"query": "q"}', "c1")]),
         )
         requests: list = []
         _arm(executor, outcome="paused", calls=requests)
@@ -488,12 +488,142 @@ class TestExecutorApprovalGate:
         assert errors and errors[0].error_type == "serialization_error"
 
 
+class TestExecutorArgumentValidation:
+    """批次八十二：审批、账本与派发共享同一组已校验参数。
+
+    变异判别：
+    - 跳过入参校验 → 非法调用仍会进入审批/派发（本类最后一条红）；
+    - 只校验顶层 / 忽略 defaults → 审批请求缺少 schema 默认值（本类第一条红）；
+    - 审批用校验后参数、派发用原始参数 → 两者不一致（第二条红）。
+    """
+
+    @staticmethod
+    def _register(name: str, parameters: dict) -> None:
+        async def _handler(**_):
+            return "ok"
+
+        tool_registry.register(
+            name=name,
+            description="batch82 test tool",
+            parameters=parameters,
+            handler=_handler,
+            risk_level="high",
+            semantic={"type": "mutating", "idempotent": False, "retry_safe": False},
+        )
+
+    @pytest.mark.asyncio
+    async def test_approval_request_contains_schema_defaults(self):
+        name = "zz_batch82_defaulted_high"
+        self._register(
+            name,
+            {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string"},
+                    "mode": {"type": "string", "default": "safe"},
+                },
+                "required": ["code"],
+                "additionalProperties": False,
+            },
+        )
+        try:
+            executor = _mk_executor(
+                _cfg(approval_mode="risky"),
+                _client_with_tool_calls([(name, '{"code": "print(1)"}', "c1")]),
+            )
+            requests: list = []
+            _arm(executor, outcome="paused", calls=requests)
+            spy = AsyncMock(return_value=ToolResult.ok(data="x"))
+            with patch.object(tool_registry, "execute_detailed", new=spy):
+                (events, exc), _, _ = await _run_step_once(executor)
+
+            assert isinstance(exc, approval.ApprovalRequired)
+            assert len(requests) == 1
+            assert requests[0].tool_args == {"code": "print(1)", "mode": "safe"}
+            assert spy.await_count == 0
+        finally:
+            tool_registry.unregister(name)
+
+    @pytest.mark.asyncio
+    async def test_dispatch_uses_same_validated_args_as_approval(self):
+        name = "zz_batch82_dispatch_high"
+        expected_args = {"code": "print(1)", "mode": "safe"}
+        self._register(
+            name,
+            {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string"},
+                    "mode": {"type": "string", "default": "safe"},
+                },
+                "required": ["code"],
+                "additionalProperties": False,
+            },
+        )
+        try:
+            executor = _mk_executor(
+                _cfg(approval_mode="risky"),
+                _client_with_tool_calls([(name, '{"code": "print(1)"}', "c1")]),
+            )
+            requests: list = []
+            _arm(executor, outcome="paused", calls=requests)
+            executor.approval_decisions = [
+                {
+                    "tool_name": name,
+                    "args_hash": approval.args_fingerprint(expected_args),
+                    "decision": "approve",
+                }
+            ]
+            spy = AsyncMock(return_value=ToolResult.ok(data="x"))
+            with patch.object(tool_registry, "execute_detailed", new=spy):
+                (events, exc), _, _ = await _run_step_once(executor)
+
+            assert exc is None
+            assert requests == []
+            assert spy.await_count == 1
+            assert spy.await_args.args[1] == expected_args
+        finally:
+            tool_registry.unregister(name)
+
+    @pytest.mark.asyncio
+    async def test_invalid_arguments_not_approved_or_dispatched(self):
+        name = "zz_batch82_strict_high"
+        self._register(
+            name,
+            {
+                "type": "object",
+                "properties": {"count": {"type": "integer", "minimum": 1}},
+                "required": ["count"],
+                "additionalProperties": False,
+            },
+        )
+        try:
+            executor = _mk_executor(
+                _cfg(approval_mode="always"),
+                _client_with_tool_calls([(name, '{"count": 0}', "c1")]),
+            )
+            requests: list = []
+            _arm(executor, outcome="paused", calls=requests)
+            spy = AsyncMock(return_value=ToolResult.ok(data="x"))
+            with patch.object(tool_registry, "execute_detailed", new=spy):
+                (events, exc), _, _ = await _run_step_once(executor)
+
+            assert exc is None, "非法参数不得触发审批暂停"
+            assert requests == [], "非法参数不得进入审批门"
+            assert spy.await_count == 0, "非法参数不得派发"
+            errors = [e for e in events if e.type == "tool_error"]
+            assert errors and errors[0].error_type == "invalid_arguments"
+            assert "minimum" in errors[0].content
+        finally:
+            tool_registry.unregister(name)
+
+
 class TestExecutorCancelChecks:
     @pytest.mark.asyncio
     async def test_cancel_flag_blocks_tool_before_execution(self):
         executor = _mk_executor(
             _cfg(approval_mode="risky"),
-            _client_with_tool_calls([("search_knowledge_base", "{}", "c1")]),
+            _client_with_tool_calls([("search_knowledge_base", '{"query": "q"}', "c1")]),
         )
         executor.cancel_check = AsyncMock(return_value=True)
         spy = AsyncMock(return_value=ToolResult.ok(data="x"))
@@ -561,7 +691,7 @@ class TestExecutorCancelChecks:
 
         executor = _mk_executor(
             _cfg(approval_mode="risky"),
-            _client_with_tool_calls([("search_knowledge_base", "{}", "c1")]),
+            _client_with_tool_calls([("search_knowledge_base", '{"query": "q"}', "c1")]),
         )
         executor.cancel_check = _broken
         spy = AsyncMock(return_value=ToolResult.ok(data="x"))
@@ -580,7 +710,9 @@ class TestHumanGuidanceInjection:
         capture: dict = {}
         executor = _mk_executor(
             _cfg(approval_mode="risky"),
-            _client_with_tool_calls([("search_knowledge_base", "{}", "c1")], capture=capture),
+            _client_with_tool_calls(
+                [("search_knowledge_base", '{"query": "q"}', "c1")], capture=capture
+            ),
         )
         executor.human_guidance = "请只查询 2024 年之后的文档"
         spy = AsyncMock(return_value=ToolResult.ok(data="x"))

@@ -417,6 +417,9 @@ class Executor:
         self.session_id: str | None = None
         # 工作区访问策略（rw/ro/none），由 loop 从运行配置注入、子代理继承。
         self.workspace_access: str = "rw"
+        # 批次八十二：本回合入参未通过 schema 校验的调用（key=id(tool_call)）。
+        # 这些调用不进入审批预检/账本/派发，只物化为 invalid_arguments 失败。
+        self._invalid_argument_calls: dict[int, dict[str, Any]] = {}
 
     def reset_for_request(self) -> None:
         """Clear per-request state so a reused Executor doesn't leak across calls."""
@@ -437,6 +440,7 @@ class Executor:
         self.pending_control = ""
         self.tool_ledger_task_id = None
         self._hook_turn_denied = False
+        self._invalid_argument_calls = {}
 
     # ── Hooks（issue #474）────────────────────────────────────────────────────
 
@@ -590,10 +594,17 @@ class Executor:
         tool_calls: list[Any],
         allowed_tool_names: set[str] | None,
     ) -> list[tuple[Any, dict[str, Any]]]:
-        """本回合**将实际执行**的调用（白名单通过 + 参数可解析）——审批预检扫描域。
+        """本回合**将实际执行**的调用（白名单通过 + 参数合法）——审批预检扫描域。
 
-        与主循环的过滤条件保持一致：不在白名单 / 在配置禁用清单 / JSON 非法的调用
-        在执行前会被各自的结构化失败分支拦下（不执行），因此不参与审批预检。
+        与主循环的过滤条件保持一致：不在白名单 / 在配置禁用清单 / JSON 非法 /
+        **入参不符合声明 schema** 的调用在执行前会被各自的结构化失败分支拦下
+        （不执行），因此不参与审批预检。
+
+        批次八十二：这里同时是审批前唯一的入参规范化点——通过校验的调用返回
+        **已应用 schema default 的参数**，审批预检与真实派发共享同一份参数。
+        校验失败的调用记入 ``_invalid_argument_calls``（key=id(tool_call)），
+        主循环物化为 ``invalid_arguments``，绝不询问人类是否批准一份注定失败的
+        调用，也绝不把原始参数写进事件。
         """
         executable: list[tuple[Any, dict[str, Any]]] = []
         # issue #206：配置禁用清单里的工具在主循环会被结构化拒绝（tool_disabled），
@@ -611,7 +622,15 @@ class Executor:
                     continue
             except (json.JSONDecodeError, TypeError, ValueError):
                 continue
-            executable.append((tc, args))
+            prepared = tool_registry.prepare_tool_call(name, args)
+            if prepared.errors:
+                self._invalid_argument_calls[id(tc)] = {
+                    "tool": name,
+                    "arguments": args,
+                    "errors": prepared.error_dicts(),
+                }
+                continue
+            executable.append((tc, prepared.arguments))
         return executable
 
     # ── 批次七十：不可信内容影响判定与工具输出来源登记 ─────────────────────
@@ -2509,6 +2528,8 @@ class Executor:
         if await self._cancel_requested():
             self.pending_control = "cancel"
             raise approval.RunCancelled()
+        # 批次八十二：本回合入参校验失败集合（每回合重新收集）。
+        self._invalid_argument_calls = {}
         gated_calls = self._filter_executable_calls(
             turn_calls,
             allowed_tool_names,
@@ -2521,6 +2542,9 @@ class Executor:
         #   modify → 用改写的 arguments 登记/审批/派发（审批对象是修改后的参数）。
         effective_calls: list[tuple[Any, dict[str, Any]]] = []
         hooked_args: dict[str, dict[str, Any]] = {}
+        # 批次八十二：最终（hook modify 之后）已校验参数，按 call_id 共享给
+        # 审批预检、账本登记与派发——审批看到的就是实际执行的那一组参数。
+        prepared_args_by_call_id: dict[str, dict[str, Any]] = {}
         hook_denied_reasons: dict[str, str] = {}
         hook_forced_reasons: dict[int, str] = {}
         hook_reason_codes: dict[str, str] = {}
@@ -2568,6 +2592,19 @@ class Executor:
                     hook_denied_reasons[call_id] = (
                         decision.reason or "hook 要求人工审批，但当前没有审批通道"
                     )
+            if decision.action != "deny":
+                # 批次八十二：hook 改写后的参数同样必须过 schema（改写出
+                # 未知/越界参数时不得进入审批，更不得派发）。
+                prepared = tool_registry.prepare_tool_call(tc.function.name, args)
+                if prepared.errors:
+                    self._invalid_argument_calls[id(tc)] = {
+                        "tool": tc.function.name,
+                        "arguments": dict(args),
+                        "errors": prepared.error_dicts(),
+                    }
+                    continue
+                args = prepared.arguments
+                prepared_args_by_call_id[call_id] = args
             effective_calls.append((tc, args))
         # C3a：先落库再 dispatch——登记发生在审批预检与任何执行之前；进程若在
         # 预检/派发窗口内死亡，账本留下的是"已登记未派发"（可被合成终态收敛）。
@@ -2708,6 +2745,51 @@ class Executor:
                 attempt_error_detail = gated_detail
                 continue
 
+            # 批次八十二：参数 schema 校验失败的调用——确定性失败，不审批、
+            # 不派发、不写工具账本（未 REGISTERED，避免孤儿 result）。错误只
+            # 带 path/reason，不回显参数值。
+            invalid_info = self._invalid_argument_calls.get(id(tc))
+            if invalid_info is not None:
+                issue_text = "; ".join(
+                    f"{issue.get('path')}: {issue.get('reason')}"
+                    for issue in invalid_info.get("errors", [])[:3]
+                )
+                invalid_detail = f"工具 {func.name} 参数校验失败，未执行：{issue_text}"
+                logger.warning(
+                    "拒绝执行参数不合法的工具调用: %s (%s)",
+                    func.name,
+                    invalid_detail,
+                )
+                AGENT_TOOL_CALLS.labels(tool=func.name, result="error").inc()
+                observation = self._observe_tool_failure(
+                    tool_name=func.name,
+                    tool_call_id=tool_call_id,
+                    arguments=invalid_info.get("arguments"),
+                    arguments_text=func.arguments or "",
+                    error_type="invalid_arguments",
+                    detail=invalid_detail,
+                    recovery_sink=recovery_sink,
+                )
+                yield AgentEvent(
+                    type="tool_error",
+                    tool_name=func.name,
+                    tool_call_id=tool_call_id,
+                    content=invalid_detail,
+                    plan_id=plan.id,
+                    plan_step_id=step.id,
+                    retry_attempt=getattr(step, "retry_count", 0),
+                    error_type="invalid_arguments",
+                )
+                tool_results.append(
+                    {
+                        "tool": func.name,
+                        "result": render_tool_observation(observation),
+                        "error_type": "invalid_arguments",
+                    }
+                )
+                attempt_error_detail = invalid_detail
+                continue
+
             # Parse arguments
             # 区分两种形态（issue #205）：
             #   空/None arguments —— 无参工具的合法形态，继续按 {} 执行；
@@ -2755,7 +2837,9 @@ class Executor:
 
             # ── Hooks（issue #474）：pre_execute 改写后的参数生效 ─────────────
             # 审批判定与真实派发都使用改写后的参数（人类批准的是"这次调用"）。
-            args = hooked_args.get(tool_call_id, args)
+            # 批次八十二：优先使用预检时已应用 default 且通过 schema 校验的
+            # 同一份参数（prepared_args_by_call_id），保证审批/账本/派发一致。
+            args = prepared_args_by_call_id.get(tool_call_id, hooked_args.get(tool_call_id, args))
 
             # 批次五十九：恢复轮执行层兜底——只读/幂等之外的工具一律不派发
             # （模型可能幻觉出未出现在恢复轮 schema 里的 mutating 工具名）。
@@ -3139,8 +3223,16 @@ class Executor:
                 # ── Hooks（issue #474）：tools/post_execute 对异常结果同样生效 ──
                 # 工具抛异常/超时也是"执行结果"；观察者不应漏掉这条路径。
                 # deny 替换为拒绝结果，modify 仅允许替换 content（异常态保持失败）。
-                exception_result = f"{type(e).__name__}: {e}"
-                exception_error_type = type(e).__name__
+                # 批次八十二：外层 wait_for 超时（registry 自身超时 +1s 缓冲，
+                # 只有 handler 拒绝被取消时才会走到这里）必须沿用稳定错误码
+                # "timeout"，不能把 Python 类名 TimeoutError 当错误类型外发
+                # （retry policy / 前端 / 恢复语义都按稳定码分类）。
+                if isinstance(e, TimeoutError):
+                    exception_result = f"工具 {func.name} 执行超时"
+                    exception_error_type = "timeout"
+                else:
+                    exception_result = f"{type(e).__name__}: {e}"
+                    exception_error_type = type(e).__name__
                 post_decision, post_events = await self._emit_hooks(
                     agent_hooks.TOOLS_POST_EXECUTE,
                     {
@@ -3204,7 +3296,7 @@ class Executor:
                         "error_type": exception_error_type,
                     }
                 )
-                attempt_error_detail = f"{type(e).__name__}: {e}"
+                attempt_error_detail = exception_result
 
         # Synthesize tool results into a natural language answer
         if tool_results:
