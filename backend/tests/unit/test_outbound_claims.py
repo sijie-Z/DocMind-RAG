@@ -854,9 +854,5 @@ def test_batch80_truth_corrections():
         ["086_identity_reliability", "python -m alembic current        # 期望 086"],
     )
     _assert_absent("docs/reliability/citation-rollout.md", ["迁移 head 保持 `085_approval_ledger`"])
-    _assert_present(
-        "README.md", ["批次八十起启动即持久化完整计划节点"]
-    )
-    _assert_present(
-        "README_EN.md", ["since batch 80 the full plan is persisted at start"]
-    )
+    _assert_present("README.md", ["批次八十起启动即持久化完整计划节点"])
+    _assert_present("README_EN.md", ["since batch 80 the full plan is persisted at start"])
