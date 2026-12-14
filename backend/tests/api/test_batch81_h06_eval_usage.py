@@ -131,3 +131,78 @@ async def test_live_experiment_usage_is_recorded_and_stops_on_quota(env, monkeyp
         assert row.model == "m"
         assert (row.input_tokens, row.output_tokens) == (4, 2)
     assert len(run_rows) == 6
+
+
+@pytest.mark.asyncio
+async def test_live_run_token_budget_stops_remaining_cases(env, monkeypatch):
+    """H-06：单次运行的 token 预算必须在运行中复核（1M 上限的可测变体）。"""
+    factory = env
+    reset_quota_caches()
+    recorded: list[dict] = []
+
+    async def _capture(**kwargs):
+        recorded.append(kwargs)
+
+    monkeypatch.setattr("app.api.v1.endpoints.token_usage.record_token_usage", _capture)
+    monkeypatch.setattr(service, "MAX_EXPERIMENT_RUN_TOKENS", 10)
+
+    async with factory() as db:
+        dataset = await service.create_dataset(
+            db,
+            organization_id=1,
+            user_id=7,
+            is_admin=True,
+            name="h06-token-cap",
+            description=None,
+            scope="org",
+        )
+    for index in range(2):
+        async with factory() as db:
+            await service.create_case(
+                db,
+                organization_id=1,
+                dataset_id=dataset["id"],
+                user_id=7,
+                is_admin=True,
+                case_key=f"t{index}",
+                input_text=f"input-{index}",
+                expected_output=None,
+                context=None,
+                metadata=None,
+                tags=None,
+                source="custom",
+            )
+    async with factory() as db:
+        experiment = await service.create_experiment(
+            db,
+            organization_id=1,
+            user_id=7,
+            is_admin=True,
+            name="live-token-cap",
+            dataset_id=dataset["id"],
+            config_a={"mode": "live", "model": "m", "prompt": "{input}"},
+            config_b={"mode": "live", "model": "m", "prompt": "B {input}"},
+        )
+
+    async def completer(_messages, _model):
+        return {
+            "choices": [{"message": {"content": "answer"}}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+        }
+
+    async with factory() as db:
+        result = await service.run_experiment(
+            db,
+            organization_id=1,
+            experiment_id=experiment["id"],
+            user_id=7,
+            is_admin=True,
+            llm_completer=completer,
+        )
+
+    assert result["status"] == "failed"
+    assert result["error_code"] == service.EXPERIMENT_TOKEN_BUDGET_ERROR
+    statuses = [row["status"] for row in result["runs"]]
+    assert statuses.count("completed") == 2
+    assert statuses.count("budget_exceeded") == 2
+    assert len(recorded) == 2
