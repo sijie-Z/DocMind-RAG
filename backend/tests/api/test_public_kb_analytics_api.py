@@ -50,7 +50,8 @@ from app.models.rbac import (
     user_organization_role_association,
 )
 from app.models.user import User
-from app.rag.citation_integrity import chunk_text_sha256
+from app.rag.citation_integrity import chunk_text_sha256, document_process_fingerprint
+from app.rag.source_provenance import PARSER_ORIGINAL
 from app.services import openai_compat_service as compat_service
 from app.services import public_kb_analytics_service, public_kb_service
 from app.services.share_link_service import share_token_digest
@@ -66,6 +67,8 @@ PUB = "pub-1"
 TOKEN = "tok-public-1"
 
 ANSWER_CHUNKS = ["根据", "制度 A，", "这是回答。"]
+DOC_TEXT = "制度 A 正文"
+DOC_CONTENT_SHA = "b" * 64
 
 
 def _doc(doc_id: str, *, org_id: int = ORG, kb_id: str | None = KB) -> Document:
@@ -80,6 +83,8 @@ def _doc(doc_id: str, *, org_id: int = ORG, kb_id: str | None = KB) -> Document:
         uploaded_by=ADMIN,
         knowledge_base_id=kb_id,
         title=doc_id,
+        version_seq=1,
+        content_sha256=DOC_CONTENT_SHA,
         is_enabled=True,
         visibility=DocumentVisibility.ORGANIZATION,
     )
@@ -262,9 +267,12 @@ def _hit(doc_id: str) -> dict:
     return {
         "document_id": doc_id,
         "chunk_id": f"chunk-{doc_id}",
-        "prompt_text": "制度 A 正文",
-        "original_text": "制度 A 正文",
-        "text_provenance": "parser_original",
+        "document_version": 1,
+        "chunk_sha256": chunk_text_sha256(DOC_TEXT),
+        "document_process_fingerprint": document_process_fingerprint(1, DOC_CONTENT_SHA),
+        "prompt_text": DOC_TEXT,
+        "original_text": DOC_TEXT,
+        "text_provenance": PARSER_ORIGINAL,
         "snippet": "制度 A 片段",
         "score": 0.9,
     }

@@ -21,12 +21,15 @@ import app.models  # noqa: F401 — 注册全部表
 from app.core.database import Base
 from app.models.organization import Organization
 from app.models.user import User
-from app.models.workflow import Workflow
+from app.models.workflow import Workflow, WorkflowExecution
 from app.models.workflow_trigger import WorkflowTrigger, WorkflowTriggerRun
 from app.schemas.workflow import WorkflowConfig
 from app.services.workflow_engine import WorkflowEngine
 from app.services.workflow_trigger_scheduler import TriggerClaim, WorkflowTriggerScheduler
-from app.services.workflow_trigger_service import TriggerExecutionOutcome
+from app.services.workflow_trigger_service import (
+    TriggerExecutionOutcome,
+    _claim_execution_start,
+)
 
 pytestmark = pytest.mark.asyncio
 NOW = datetime(2026, 5, 1, 10, 0, 0)
@@ -121,6 +124,38 @@ async def test_engine_honors_boolean_trigger_cancel_check():
     assert result["status"] == "cancelled"
     assert result.get("cancelled") is True
     assert engine.node_results == {}, "取消后不得再执行节点副作用"
+
+
+async def test_execution_start_cas_preserves_pending_cancel():
+    """执行记录在租约落地前被取消：CAS 不得把它改回 running。"""
+    engine, factory = await _factory()
+    try:
+        await _seed(factory)
+        async with factory() as session:
+            session.add_all(
+                [
+                    WorkflowExecution(id=50, workflow_id=1, organization_id=1, status="pending"),
+                    WorkflowExecution(id=51, workflow_id=1, organization_id=1, status="cancelled"),
+                ]
+            )
+            await session.commit()
+
+        cancelled_status = await _claim_execution_start(
+            factory, 51, workflow_id=1, lease_token="lease:cancelled"
+        )
+        assert cancelled_status == "cancelled"
+        claimed = await _claim_execution_start(factory, 50, workflow_id=1, lease_token="lease:ok")
+        assert claimed is None
+
+        async with factory() as session:
+            row51 = await session.get(WorkflowExecution, 51)
+            row50 = await session.get(WorkflowExecution, 50)
+        assert row51.status == "cancelled", "启动租约覆盖了待启动取消"
+        assert row51.resume_token is None
+        assert row50.status == "running"
+        assert row50.resume_token == "lease:ok"
+    finally:
+        await engine.dispose()
 
 
 async def test_scheduler_does_not_overwrite_manually_cancelled_run():

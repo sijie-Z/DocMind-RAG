@@ -307,6 +307,7 @@ async def retrieve_context(
             mode=settings.RAG_SOURCE_PROVENANCE_MODE,
             organization_id=organization_id,
             db=db,
+            viewer_user_id=user_id,
             surface="openai_compat",
         )
     return results or []

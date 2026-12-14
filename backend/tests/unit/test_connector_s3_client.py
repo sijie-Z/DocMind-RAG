@@ -1228,7 +1228,8 @@ async def test_endpoint_validation_timeout_is_bounded():
     import asyncio
 
     async def hanging_resolver(host: str, port: int) -> list[str]:
-        await asyncio.sleep(5)
+        # 远长于超时：若超时语义被删除，用例会等待 30s 并因 elapsed 上界变红。
+        await asyncio.sleep(30)
         return ["8.8.8.8"]
 
     client = S3ConnectorClient(
@@ -1249,7 +1250,10 @@ async def test_endpoint_validation_timeout_is_bounded():
         )
     elapsed = loop.time() - started
     assert exc.value.code == "s3_endpoint_invalid"
-    assert elapsed < 3.0
+    # 超时预算仍是 1s。CI/共享 runner 的调度停顿会让 1s 定时器晚触发（实测
+    # 4.7s），因此用 6s 上界吸收调度抖动；resolver 挂起 30s——若超时语义被
+    # 删除，elapsed 会到 30s 并变红。
+    assert elapsed < 6.0
 
 
 def test_default_minio_factory_builds_client_without_network():

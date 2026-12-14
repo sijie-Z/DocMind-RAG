@@ -44,7 +44,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.agent.observability_masking import mask_report_field
 
@@ -479,6 +479,28 @@ def _session_factory(session_factory: Any = None):
     return db_module.AsyncSessionLocal
 
 
+async def _retry_lock(
+    operation: Callable[[], Awaitable[Any]],
+    *,
+    attempts: int = 5,
+    base_delay: float = 0.02,
+) -> Any:
+    """Retry a DB write on SQLite ``database is locked`` with linear backoff.
+
+    文件型 SQLite 在并发编排（successor/前任/多子任务）下会短暂锁库；MySQL
+    不会走这里。重试耗尽后把 OperationalError 交给调用方按旁路/部分结果
+    处理，绝不把锁竞争包装成 500。每次重试重新开短会话，避免复用已失败事务。
+    """
+    for attempt in range(attempts):
+        try:
+            return await operation()
+        except OperationalError:
+            if attempt >= attempts - 1:
+                raise
+            await asyncio.sleep(base_delay * (attempt + 1))
+    return None
+
+
 def _row_projection(row: Any) -> dict[str, Any]:
     """子 run 安全投影（绝不含 task 原文）。"""
     depends = row.depends_on_json if isinstance(row.depends_on_json, list) else []
@@ -750,12 +772,7 @@ class MultiAgentOrchestrator:
                 if node.id in self._reused_ids:
                     continue
                 if self._status_by_id.get(node.id) in ("pending", None):
-                    await self._mark_node_terminal(
-                        node,
-                        status="cancelled",
-                        error_type="cancelled",
-                        error_message="父 run 已取消",
-                    )
+                    await self._cancel_unstarted_node(node, "父 run 已取消")
             await self._audit("agent_subagent_cancelled", {"used_tokens": self._used_tokens})
             raise
         except asyncio.CancelledError:
@@ -786,12 +803,7 @@ class MultiAgentOrchestrator:
             for node in plan.nodes:
                 if self._status_by_id.get(node.id) in ("pending", None):
                     if node.id not in self._reused_ids:
-                        await self._mark_node_terminal(
-                            node,
-                            status="cancelled",
-                            error_type="cancelled",
-                            error_message="父 run 已取消",
-                        )
+                        await self._cancel_unstarted_node(node, "父 run 已取消")
                         self._status_by_id[node.id] = "cancelled"
             await self._audit("agent_subagent_cancelled", {"used_tokens": self._used_tokens})
             raise MultiAgentCancelledError("父 run 已取消")
@@ -892,12 +904,7 @@ class MultiAgentOrchestrator:
 
     async def _execute_node(self, node: SubagentTaskNode) -> None:
         if await self._cancelled():
-            await self._mark_node_terminal(
-                node,
-                status="cancelled",
-                error_type="cancelled",
-                error_message="父 run 已取消",
-            )
+            await self._cancel_unstarted_node(node, "父 run 已取消")
             raise MultiAgentCancelledError()
         if self.budget_tokens > 0 and self._used_tokens >= self.budget_tokens:
             await self._skip_node(
@@ -1188,6 +1195,14 @@ class MultiAgentOrchestrator:
         return "\n".join(lines)
 
     async def _upsert_running(self, node: SubagentTaskNode, role: SubagentRole) -> Any | None:
+        """领取子任务行（SQLite 写锁重试包装，见 _retry_lock）。"""
+        try:
+            return await _retry_lock(lambda: self._upsert_running_once(node, role))
+        except OperationalError:
+            logger.warning("子任务 %s 领取重试耗尽（SQLite 写锁），按未领取处理", node.id)
+            return None
+
+    async def _upsert_running_once(self, node: SubagentTaskNode, role: SubagentRole) -> Any | None:
         """领取子任务行：插入或 CAS 抢占租约。
 
         返回 None = 另一个执行者持有**活跃**租约（不得重复执行）。租约为空或
@@ -1354,6 +1369,39 @@ class MultiAgentOrchestrator:
         error_type: str | None = None,
         error_message: str | None = None,
     ) -> None:
+        """终态写入（SQLite 写锁重试包装；语义见 _mark_node_terminal_once）。"""
+        try:
+            await _retry_lock(
+                lambda: self._mark_node_terminal_once(
+                    node,
+                    status=status,
+                    summary=summary,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost_usd=cost_usd,
+                    latency_ms=latency_ms,
+                    model=model,
+                    error_type=error_type,
+                    error_message=error_message,
+                )
+            )
+        except OperationalError:
+            logger.warning("子任务 %s 终态写入重试耗尽（SQLite 写锁）", node.id)
+
+    async def _mark_node_terminal_once(
+        self,
+        node: SubagentTaskNode,
+        *,
+        status: str,
+        summary: str | None = None,
+        tokens_in: int | None = None,
+        tokens_out: int | None = None,
+        cost_usd: float | None = None,
+        latency_ms: int | None = None,
+        model: str | None = None,
+        error_type: str | None = None,
+        error_message: str | None = None,
+    ) -> None:
         """写入子任务终态（批次八十：租约围栏 + 终态 CAS）。
 
         契约：
@@ -1417,33 +1465,10 @@ class MultiAgentOrchestrator:
                         status,
                     )
                     return
-                # 领取（或确认）当前租约：活跃租约属于其他执行者时绝不改写。
-                claimed = await db.execute(
-                    update(AgentSubagentRun)
-                    .where(
-                        AgentSubagentRun.id == row.id,
-                        AgentSubagentRun.status.not_in(TERMINAL_STATUSES),
-                        or_(
-                            AgentSubagentRun.lease_owner == self.owner_id,
-                            AgentSubagentRun.lease_owner.is_(None),
-                            AgentSubagentRun.lease_expires_at.is_(None),
-                            AgentSubagentRun.lease_expires_at <= now,
-                        ),
-                    )
-                    .values(
-                        lease_owner=self.owner_id,
-                        lease_expires_at=now + timedelta(seconds=SUBAGENT_LEASE_TTL_SECONDS),
-                        updated_at=now,
-                    )
-                )
-                if not claimed.rowcount:
-                    await db.rollback()
-                    logger.info(
-                        "子任务 %s 租约由其他执行者持有，放弃终态写入（%s）",
-                        node.id,
-                        status,
-                    )
-                    return
+                # 批次八十复审：终态写入**只**依赖下方条件 UPDATE 的
+                # ``lease_owner == self.owner_id`` 围栏。这里刻意不做「None/
+                # 过期租约自动领取」：领取是恢复/跳过路径显式动作
+                # （``_claim_node_row``），终态函数本身绝不把无主行写成终态。
                 values: dict[str, Any] = {
                     "status": status,
                     "updated_at": now,
@@ -1505,6 +1530,106 @@ class MultiAgentOrchestrator:
             return
         logger.warning("子任务 %s 终态写入失败（计划行竞争），保留既有状态", node.id)
 
+    async def _claim_node_row(self, node: SubagentTaskNode) -> bool:
+        """领取租约（带 SQLite 写锁重试）。
+
+        batch74 并发用例在文件型 SQLite 上偶发 ``database is locked``：
+        successor 与前任同时写同一行时，重试退避而不是把编排打成 500。
+        """
+        try:
+            return bool(await _retry_lock(lambda: self._claim_node_row_once(node)))
+        except OperationalError:
+            logger.warning("子任务 %s 租约领取重试耗尽（SQLite 写锁）", node.id)
+            return False
+
+    async def _claim_node_row_once(self, node: SubagentTaskNode) -> bool:
+        """为**终态写入**显式领取无主/过期租约（skip/cancel 路径专用）。
+
+        与 ``_mark_node_terminal`` 分离：终态函数只接受已经由本执行者持有的
+        具体租约；恢复/跳过未领取节点时先走这里 CAS 领取（None、过期或本
+        owner 可领；其他 owner 的活跃租约不可抢），再写终态。
+        """
+        from app.models.multi_agent import AgentSubagentRun
+
+        factory = _session_factory(self._session_factory)
+        role = self._resolve_role(node)
+        now = _utcnow()
+        expires = now + timedelta(seconds=SUBAGENT_LEASE_TTL_SECONDS)
+        for _attempt in range(2):
+            async with factory() as db:
+                row = (
+                    await db.execute(
+                        select(AgentSubagentRun).where(
+                            AgentSubagentRun.parent_run_id == self.parent_run_id,
+                            AgentSubagentRun.child_task_id == node.id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    db.add(
+                        AgentSubagentRun(
+                            organization_id=self.organization_id,
+                            parent_run_id=self.parent_run_id,
+                            child_task_id=node.id,
+                            child_run_id=uuid.uuid4().hex,
+                            role=node.role,
+                            role_json=role.to_dict(),
+                            task=node.task,
+                            status="pending",
+                            context_mode=role.context_mode,
+                            depth=self._depth_for(node),
+                            depends_on_json=list(node.depends_on),
+                            model=role.model or self.default_model,
+                            budget_tokens=node.budget_tokens,
+                            lease_owner=self.owner_id,
+                            lease_expires_at=expires,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    try:
+                        await db.commit()
+                    except IntegrityError:
+                        await db.rollback()
+                        continue
+                    return True
+                if str(row.status) in TERMINAL_STATUSES:
+                    await db.rollback()
+                    return False
+                claimed = await db.execute(
+                    update(AgentSubagentRun)
+                    .where(
+                        AgentSubagentRun.id == row.id,
+                        AgentSubagentRun.status.not_in(TERMINAL_STATUSES),
+                        or_(
+                            AgentSubagentRun.lease_owner == self.owner_id,
+                            AgentSubagentRun.lease_owner.is_(None),
+                            AgentSubagentRun.lease_expires_at.is_(None),
+                            AgentSubagentRun.lease_expires_at <= now,
+                        ),
+                    )
+                    .values(
+                        lease_owner=self.owner_id,
+                        lease_expires_at=expires,
+                        updated_at=now,
+                    )
+                )
+                await db.commit()
+                return bool(claimed.rowcount)
+        return False
+
+    async def _cancel_unstarted_node(self, node: SubagentTaskNode, message: str) -> None:
+        """领取并取消一个尚未执行的节点（租约被他人持有时不改写）。"""
+        if not await self._claim_node_row(node):
+            logger.info("子任务 %s 租约由其他执行者持有，跳过取消终态写入", node.id)
+            return
+        await self._mark_node_terminal(
+            node,
+            status="cancelled",
+            error_type="cancelled",
+            error_message=message,
+        )
+
     async def _skip_node(
         self,
         node: SubagentTaskNode,
@@ -1513,6 +1638,9 @@ class MultiAgentOrchestrator:
         error_message: str,
     ) -> None:
         if node.id in self._reused_ids:
+            return
+        if not await self._claim_node_row(node):
+            logger.info("子任务 %s 租约由其他执行者持有，跳过 skipped 终态写入", node.id)
             return
         await self._mark_node_terminal(
             node,
@@ -1590,7 +1718,8 @@ class MultiAgentOrchestrator:
         if not self.user_id:
             # 无 viewer 的内部任务没有可归属用户，如实跳过（不写 user_id=0 假记录）。
             return round(estimated, 6)
-        try:
+
+        async def _write_usage_once() -> None:
             from app.models.token_usage import TokenUsageRecord
 
             factory = _session_factory(self._session_factory)
@@ -1610,6 +1739,9 @@ class MultiAgentOrchestrator:
                     )
                 )
                 await db.commit()
+
+        try:
+            await _retry_lock(_write_usage_once)
             try:
                 from app.services.organization_settings_service import apply_usage_delta
 
@@ -1620,6 +1752,8 @@ class MultiAgentOrchestrator:
                 )
             except Exception:  # noqa: BLE001 — 预算快照缓存更新是旁路
                 pass
+        except OperationalError:
+            logger.warning("子任务 token 记账遇到 SQLite 写锁（重试耗尽）")
         except Exception:  # noqa: BLE001 — 记账是旁路，绝不反噬编排
             logger.warning("子任务 token 记账失败（不影响结果）")
         return round(estimated, 6)

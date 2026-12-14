@@ -627,16 +627,20 @@ async def _require_scim_enabled_dep() -> None:
 
 
 async def _ensure_scim_admin(db: AsyncSession, current_user: User, organization_id: int) -> None:
-    """组织管理员 + UPDATE_ORGANIZATION；跨组织非成员 404，成员非管理员 403。"""
+    """组织管理员 + UPDATE_ORGANIZATION；跨组织非成员 404，成员非管理员 403。
+
+    批次八十复审：bound-key 组织校验先于超管旁路（平台超管用绑定 A 的 key
+    也不能管理 B 的 SCIM 令牌）。
+    """
     _require_scim_enabled()
     org = await db.get(Organization, organization_id)
     if org is None:
         raise NotFoundError("组织不存在")
-    if is_platform_admin(current_user):
-        return
     bound_key_org_id = get_bound_api_key_org_id(current_user)
     if bound_key_org_id is not None and organization_id != bound_key_org_id:
         raise NotFoundError("组织不存在")
+    if is_platform_admin(current_user):
+        return
     is_member = current_user.organization_id == organization_id
     if not is_member:
         membership = await db.execute(

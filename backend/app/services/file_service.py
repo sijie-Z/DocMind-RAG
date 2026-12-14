@@ -549,16 +549,15 @@ class FileUploadService:
 
             # 检查是否所有分块都已上传完成
             if await self._check_all_chunks_uploaded(temp_dir, total_chunks):
-                # 合并分块
-                merged_file_path = await self._merge_chunks(temp_dir, total_chunks, file_name)
-
-                # 处理完整文件
-                result = await self._process_merged_file(
-                    merged_file_path, file_name, organization_id, user_id
-                )
-
-                # 清理临时文件
-                await self._cleanup_temp_files(temp_dir)
+                # 批次八十复审：合并/处理失败也必须清理临时目录，避免坏文件
+                # 永久占用 UPLOAD_TEMP_DIR（成功路径行为不变）。
+                try:
+                    merged_file_path = await self._merge_chunks(temp_dir, total_chunks, file_name)
+                    result = await self._process_merged_file(
+                        merged_file_path, file_name, organization_id, user_id
+                    )
+                finally:
+                    await self._cleanup_temp_files(temp_dir)
 
                 return {
                     "status": "completed",

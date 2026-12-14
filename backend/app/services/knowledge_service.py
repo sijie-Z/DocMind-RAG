@@ -232,6 +232,7 @@ class KnowledgeService:
                     mode=settings.RAG_SOURCE_PROVENANCE_MODE,
                     organization_id=org_id,
                     db=db,
+                    viewer_user_id=viewer_user_id,
                     surface="knowledge_search",
                 )
 
