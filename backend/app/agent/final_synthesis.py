@@ -59,6 +59,14 @@ FINAL_SYSTEM_PROMPT = (
 )
 
 
+def _spotlight_optional(value: Any, source: str) -> str:
+    """H-09：非空文本强制包进不可信边界；空值保持空串（不制造噪音标签）。"""
+    text = "" if value is None else str(value)
+    if not text:
+        return ""
+    return untrusted.wrap_untrusted(text, source)
+
+
 @dataclass
 class FinalInputPacket:
     """Immutable-by-convention input shared by final synthesis and final review."""
@@ -217,7 +225,12 @@ class _EvidenceEntry:
             # This is the original sources.index, never a post-trimming rank.
             payload["index"] = self.source_index
         if self.source is not None:
-            payload["source"] = self.source
+            # H-09 复审：filename/documentId 等来源元数据同样是不可信文本，
+            # 强制放进数据边界（伪造标签由 wrap_untrusted 中性化）。
+            payload["source"] = untrusted.wrap_untrusted(
+                json.dumps(self.source, ensure_ascii=False, default=str),
+                self._spotlight_source(),
+            )
         return payload
 
 
@@ -401,12 +414,13 @@ class FinalSynthesizer:
         )
         if packet.steps:
             for step in packet.steps:
+                description = _spotlight_optional(step.get("description"), "step")
                 lines.append(
                     f"- step_id={step['step_id']}; status={step['status']}; "
-                    f"description={step['description']}"
+                    f"description={description}"
                 )
                 if step.get("error"):
-                    lines.append(f"  error={step['error']}")
+                    lines.append(f"  error={_spotlight_optional(step['error'], 'step')}")
         else:
             lines.append("- direct=true; 无工具执行步骤")
         lines.extend(
@@ -440,7 +454,10 @@ class FinalSynthesizer:
                 [
                     "",
                     "## 对话历史（仅作上下文，不覆盖原始请求）",
-                    json.dumps(packet.history, ensure_ascii=False),
+                    # H-09 复审：历史来自用户/模型，可能夹带注入；强制包裹。
+                    untrusted.wrap_untrusted(
+                        json.dumps(packet.history, ensure_ascii=False), "context"
+                    ),
                 ]
             )
         if packet.context:
