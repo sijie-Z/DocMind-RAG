@@ -93,9 +93,9 @@ async def test_input_schema_validation_before_remote_call(registry_isolation):
         await mgr.initialize()
         result = await tool_registry.execute_detailed("mcp__fake__echo", {})
         assert not result.success
-        # 批次八十二：注册表统一入参 schema 校验（MCP inputSchema 同样纳入），
-        # 在 manager 的远端调用前即结构化拒绝。
-        assert result.error.code == "invalid_arguments"
+        # 批次八十二更正：MCP 动态工具保留协议错误码 validation_error（注册表在
+        # 远端调用前仍做统一 schema 校验并返回结构化 path/reason）。
+        assert result.error.code == "validation_error"
         assert "required" in result.error.message.lower() or "text" in result.error.message
     finally:
         await mgr.shutdown()
