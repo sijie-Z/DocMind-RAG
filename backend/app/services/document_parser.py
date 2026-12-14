@@ -114,6 +114,33 @@ _PDF_MAX_PREDICTOR_COLUMNS = 1_000_000
 _PDF_MAX_PREDICTOR_ROW_BYTES = 8 * 1024 * 1024
 _PDF_MAX_CCITT_COLUMNS = 100_000
 
+# ── PDF 对象/ token /布局字符放大预算（批次八十一 H-07）────────────────────
+# 解压字节有界仍不足：63MB 的 /ObjStm 可被 pdfminer 解析成数百万 token/
+# 对象，单页海量文本操作会在 extract_text() 返回前为每个 glyph 创建 LTChar。
+# 预扫描先数间接对象头；实际解析侧 patch pdfminer 的 tokenizer / layout /
+# document 层，在任何大对象结构构造前 fail-closed（413）。
+_PDF_MAX_OBJECTS = 200_000  # 文档级间接对象/ObjStm 对象数上限
+_PDF_MAX_TOKENS = 2_000_000  # pdfminer tokenizer 累计 token 上限
+_PDF_MAX_LAYOUT_CHARS = _MAX_EXTRACTED_CHARS  # LTChar 字符对象上限
+_PDF_MAX_PATH_SEGMENTS = 1_000_000  # 路径段/LTCurve 累计上限
+_PDF_MAX_OBJSTM_STREAM_BYTES = 16 * 1024 * 1024  # 单条 ObjStm 解码后字节上限
+_PDF_OBJECT_KW_RE = re.compile(
+    rb"(?<![A-Za-z0-9_])[0-9]{1,10}[ \t\r\n\f\x00]+[0-9]{1,5}[ \t\r\n\f\x00]+obj(?![A-Za-z0-9_])"
+)
+_PDF_OBJSTM_TYPE_RE = re.compile(rb"/ObjStm(?![A-Za-z0-9_])")
+_PDF_OBJSTM_N_RE = re.compile(rb"/N[ \t\r\n\f\x00]+([0-9]{1,12})")
+
+# 位图 OCR 像素预算（批次八十一 H-07）：Pillow 打开时只读头，但
+# exif_transpose/convert 会先完整解码；13k×13k 图片可在几 MB 内产生 1GB+
+# 峰值。必须在任何转换前按 width*height 拒绝。
+_IMAGE_MAX_PIXELS = 40_000_000
+
+# XLSX 单元格放大预算（批次八十一 H-07）：单行百万 <c> 会让 openpyxl 在
+# yield 该行时构造巨型 tuple；在 load_workbook 前按工作表 XML 预扫。
+_XLSX_MAX_CELLS_PER_ROW = 20_000
+_XLSX_MAX_TOTAL_CELLS = 2_000_000
+_XLSX_ROW_TAG_RE = re.compile(rb"<row(?=[\s/>])")
+
 _PDF_WS_BYTES = frozenset(b" \t\r\n\f\x00")
 # PDF 空白包括 \f；部分生成器在 stream 关键字与 EOL 之间带 \f/空格。
 _PDF_STREAM_KW_RE = re.compile(rb"(?<![A-Za-z0-9_])stream[ \t\f\v\x00]*(?:\r\n|\n|\r)")
@@ -150,6 +177,12 @@ _PDF_DECODE_BUDGET: ContextVar[list[int] | None] = ContextVar("pdf_decode_budget
 _PDFMINER_ORIG_PNG_PREDICTOR = None
 _PDFMINER_ORIG_TIFF_PREDICTOR = None
 _PDFMINER_ORIG_CCITT = None
+# 批次八十一 H-07：pdfminer 解析放大守卫的原始函数（进程级安装一次）。
+_PDFMINER_ORIG_NEXTTOKEN = None
+_PDFMINER_ORIG_RENDER_CHAR = None
+_PDFMINER_ORIG_PAINT_PATH = None
+_PDFMINER_ORIG_GETOBJ = None
+_PDFMINER_ORIG_GET_OBJECTS = None
 
 
 def _pdf_looks_like_zlib(data, start: int) -> bool:
@@ -490,6 +523,15 @@ def _scan_pdf_streams(data) -> None:
     total_decoded = 0
     total_input = 0
     stream_count = 0
+    # H-07：先数间接对象头（``N G obj``）。预扫描只读字节，不构造对象；
+    # 对象数本身即可放大 pdfminer 的解析/缓存结构。
+    for object_count, _match in enumerate(_PDF_OBJECT_KW_RE.finditer(data), 1):
+        if object_count > _PDF_MAX_OBJECTS:
+            raise _limit_error(
+                f"PDF 对象数量超过上限（>{_PDF_MAX_OBJECTS}）",
+                limit_type="pdf_max_objects",
+                limit=_PDF_MAX_OBJECTS,
+            )
     for match in _PDF_STREAM_KW_RE.finditer(data):
         stream_count += 1
         if stream_count > _PDF_MAX_STREAM_COUNT:
@@ -501,6 +543,7 @@ def _scan_pdf_streams(data) -> None:
         start = match.end()
         dict_range = _pdf_stream_dict_range(data, match.start())
         end = len(data)
+        is_objstm = False
         if dict_range is not None:
             dict_start, dict_end = dict_range
             length_match = _PDF_LENGTH_RE.search(data, dict_start, dict_end)
@@ -509,6 +552,18 @@ def _scan_pdf_streams(data) -> None:
                 if 0 <= declared <= len(data) - start:
                     end = start + declared
             filters = _pdf_filters_in_range(data, dict_start, dict_end)
+            # /ObjStm：pdfminer 会把解码结果整体 tokenize 成对象列表。
+            # 在解压前按 /N 与单流解码上限拒绝放大结构。
+            dict_bytes = data[dict_start:dict_end]
+            is_objstm = bool(_PDF_OBJSTM_TYPE_RE.search(dict_bytes))
+            if is_objstm:
+                n_match = _PDF_OBJSTM_N_RE.search(dict_bytes)
+                if n_match is not None and int(n_match.group(1)) > _PDF_MAX_OBJECTS:
+                    raise _limit_error(
+                        f"PDF ObjStm 对象数超过上限（>{_PDF_MAX_OBJECTS}）",
+                        limit_type="pdf_objstm_objects",
+                        limit=_PDF_MAX_OBJECTS,
+                    )
         else:
             filters = []
         if end == len(data):
@@ -548,9 +603,20 @@ def _scan_pdf_streams(data) -> None:
                 limit=_PDF_MAX_STREAM_INPUT_BYTES,
             )
         raw = bytes(data[start:end])
-        decoded = _pdf_decode_stream_chain(
-            raw, filters, _PDF_MAX_DECODED_STREAM_BYTES - total_decoded
-        )
+        stream_budget = _PDF_MAX_DECODED_STREAM_BYTES - total_decoded
+        if is_objstm:
+            # ObjStm 解码结果会被整体 tokenize；单流预算收紧到 16MB。
+            stream_budget = min(stream_budget, _PDF_MAX_OBJSTM_STREAM_BYTES)
+        try:
+            decoded = _pdf_decode_stream_chain(raw, filters, stream_budget)
+        except DocumentResourceLimitError:
+            if is_objstm:
+                raise _limit_error(
+                    f"PDF ObjStm 解码后超过上限（>{_PDF_MAX_OBJSTM_STREAM_BYTES} 字节）",
+                    limit_type="pdf_objstm_bytes",
+                    limit=_PDF_MAX_OBJSTM_STREAM_BYTES,
+                ) from None
+            raise
         total_decoded += decoded
         if total_decoded > _PDF_MAX_DECODED_STREAM_BYTES:
             raise _limit_error(
@@ -604,9 +670,18 @@ def _limit_error(
 
 @contextlib.contextmanager
 def _pdf_decode_budget(total: int | None = None):
-    """为单次文档解析建立解码预算上下文（线程池解析互不串扰）。"""
+    """为单次文档解析建立解码/解析预算上下文（线程池解析互不串扰）。
+
+    预算槽位：``[解码字节, token 数, 布局字符数, 对象数, 路径段数]``。
+    """
     token = _PDF_DECODE_BUDGET.set(
-        [int(total if total is not None else _PDF_MAX_DECODED_STREAM_BYTES)]
+        [
+            int(total if total is not None else _PDF_MAX_DECODED_STREAM_BYTES),
+            int(_PDF_MAX_TOKENS),
+            int(_PDF_MAX_LAYOUT_CHARS),
+            int(_PDF_MAX_OBJECTS),
+            int(_PDF_MAX_PATH_SEGMENTS),
+        ]
     )
     try:
         yield
@@ -638,6 +713,66 @@ def _pdf_consume_decoded(size: int) -> None:
             f"PDF 全部流解压总量超过上限（>{_PDF_MAX_DECODED_STREAM_BYTES} 字节）",
             limit_type="pdf_decompressed_total_bytes",
             limit=_PDF_MAX_DECODED_STREAM_BYTES,
+        )
+
+
+def _pdf_consume_token() -> None:
+    """登记一个 pdfminer token（实际解析侧；预扫描没有上下文时 no-op）。"""
+    state = _PDF_DECODE_BUDGET.get()
+    if state is None:
+        return
+    state[1] -= 1
+    if state[1] < 0:
+        raise _limit_error(
+            f"PDF token 数量超过上限（>{_PDF_MAX_TOKENS}）",
+            limit_type="pdf_max_tokens",
+            limit=_PDF_MAX_TOKENS,
+        )
+
+
+def _pdf_consume_layout_chars(count: int = 1) -> None:
+    """登记 LTChar 布局字符；在 pdfminer 创建对象前 fail-closed。"""
+    if count <= 0:
+        return
+    state = _PDF_DECODE_BUDGET.get()
+    if state is None:
+        return
+    state[2] -= count
+    if state[2] < 0:
+        raise _limit_error(
+            f"PDF 布局字符数量超过上限（>{_PDF_MAX_LAYOUT_CHARS}）",
+            limit_type="pdf_max_layout_chars",
+            limit=_PDF_MAX_LAYOUT_CHARS,
+        )
+
+
+def _pdf_consume_object() -> None:
+    """登记一个被实际解析的间接对象（缓存命中不重复计数）。"""
+    state = _PDF_DECODE_BUDGET.get()
+    if state is None:
+        return
+    state[3] -= 1
+    if state[3] < 0:
+        raise _limit_error(
+            f"PDF 对象数量超过上限（>{_PDF_MAX_OBJECTS}）",
+            limit_type="pdf_max_objects",
+            limit=_PDF_MAX_OBJECTS,
+        )
+
+
+def _pdf_consume_path_segments(count: int) -> None:
+    """登记路径段（LTCurve 放大）；超过预算立即 413。"""
+    if count <= 0:
+        return
+    state = _PDF_DECODE_BUDGET.get()
+    if state is None:
+        return
+    state[4] -= count
+    if state[4] < 0:
+        raise _limit_error(
+            f"PDF 路径段数量超过上限（>{_PDF_MAX_PATH_SEGMENTS}）",
+            limit_type="pdf_max_path_segments",
+            limit=_PDF_MAX_PATH_SEGMENTS,
         )
 
 
@@ -876,30 +1011,105 @@ class _PdfBoundedZlibProxy:
         return _pdf_bounded_zlib_decompress(data)
 
 
-def _install_pdfminer_bounded_decoders() -> None:
-    """把有界解码器安装到 pdfminer.pdftypes（进程级、幂等）。
+def _pdfminer_bounded_nexttoken(self):
+    """pdfminer tokenizer 守卫：每个 token 在构造/入栈前计入预算。"""
+    _pdf_consume_token()
+    return _PDFMINER_ORIG_NEXTTOKEN(self)
 
-    预扫描是「解析前尽量早拒」，本补丁是「无论语法如何变体，进入实际解码
-    都受预算约束」的权威防线。
+
+def _pdfminer_bounded_render_char(self, *args, **kwargs):
+    """layout 守卫：LTChar 创建前计数字符（page.extract_text 之前的防线）。"""
+    _pdf_consume_layout_chars(1)
+    return _PDFMINER_ORIG_RENDER_CHAR(self, *args, **kwargs)
+
+
+def _pdfminer_bounded_paint_path(self, *args, **kwargs):
+    """路径守卫：按 path 段数计数，防止 LTCurve 放大。"""
+    path = args[4] if len(args) > 4 else kwargs.get("path")
+    try:
+        segments = len(path) if path is not None else 0
+    except TypeError:
+        segments = 0
+    _pdf_consume_path_segments(segments)
+    return _PDFMINER_ORIG_PAINT_PATH(self, *args, **kwargs)
+
+
+def _pdfminer_bounded_getobj(self, objid):
+    """对象守卫：缓存未命中的间接对象解析计入文档预算。"""
+    if objid not in getattr(self, "_cached_objs", {}):
+        _pdf_consume_object()
+    return _PDFMINER_ORIG_GETOBJ(self, objid)
+
+
+def _pdfminer_bounded_get_objects(self, stream):
+    """ObjStm 守卫：/N 与解码字节上限在 tokenize 之前检查。"""
+    declared = None
+    try:
+        declared = int(stream.get("N"))
+    except (TypeError, ValueError):
+        declared = None
+    if declared is not None and declared > _PDF_MAX_OBJECTS:
+        raise _limit_error(
+            f"PDF ObjStm 对象数超过上限（>{_PDF_MAX_OBJECTS}）",
+            limit_type="pdf_objstm_objects",
+            limit=_PDF_MAX_OBJECTS,
+        )
+    data = stream.get_data()
+    if len(data) > _PDF_MAX_OBJSTM_STREAM_BYTES:
+        raise _limit_error(
+            f"PDF ObjStm 解码后超过上限（>{_PDF_MAX_OBJSTM_STREAM_BYTES} 字节）",
+            limit_type="pdf_objstm_bytes",
+            limit=_PDF_MAX_OBJSTM_STREAM_BYTES,
+        )
+    return _PDFMINER_ORIG_GET_OBJECTS(self, stream)
+
+
+def _install_pdfminer_bounded_decoders() -> None:
+    """把有界解码器 + 解析放大守卫安装到 pdfminer（进程级、幂等）。
+
+    预扫描是「解析前尽量早拒」，本补丁是「无论语法如何变体，进入实际解码/
+    解析都受预算约束」的权威防线：
+    - pdftypes 解码器：Flate/LZW/RunLength/Predictor/CCITT 字节预算；
+    - tokenizer（PSBaseParser.nexttoken）：token 数；
+    - layout（PDFLayoutAnalyzer.render_char / paint_path）：LTChar/LTCurve 数；
+    - document（PDFDocument.getobj / _get_objects）：对象数与 ObjStm 上限。
     """
     global _PDFMINER_ORIG_PNG_PREDICTOR, _PDFMINER_ORIG_TIFF_PREDICTOR, _PDFMINER_ORIG_CCITT
+    global _PDFMINER_ORIG_NEXTTOKEN, _PDFMINER_ORIG_RENDER_CHAR, _PDFMINER_ORIG_PAINT_PATH
+    global _PDFMINER_ORIG_GETOBJ, _PDFMINER_ORIG_GET_OBJECTS
     try:
+        import pdfminer.converter as converter
+        import pdfminer.pdfdocument as pdfdocument
+        import pdfminer.pdfparser  # noqa: F401 — 确保 pdfparser 模块已加载
         import pdfminer.pdftypes as pdftypes
+        import pdfminer.psparser as psparser
     except Exception:  # noqa: BLE001 — pdfminer 不可用时由调用方报解析错误
         return
-    if getattr(pdftypes, "_docmind_bounded_decoders", False):
+    if not getattr(pdftypes, "_docmind_bounded_decoders", False):
+        _PDFMINER_ORIG_PNG_PREDICTOR = pdftypes.apply_png_predictor
+        _PDFMINER_ORIG_TIFF_PREDICTOR = pdftypes.apply_tiff_predictor
+        _PDFMINER_ORIG_CCITT = pdftypes.ccittfaxdecode
+        pdftypes.zlib = _PdfBoundedZlibProxy()
+        pdftypes.decompress_corrupted = _pdf_bounded_decompress_corrupted
+        pdftypes.lzwdecode = _pdf_bounded_lzwdecode
+        pdftypes.rldecode = _pdf_bounded_rldecode
+        pdftypes.apply_png_predictor = _pdf_bounded_png_predictor
+        pdftypes.apply_tiff_predictor = _pdf_bounded_tiff_predictor
+        pdftypes.ccittfaxdecode = _pdf_bounded_ccittfaxdecode
+        pdftypes._docmind_bounded_decoders = True
+    if getattr(pdftypes, "_docmind_amplification_guards", False):
         return
-    _PDFMINER_ORIG_PNG_PREDICTOR = pdftypes.apply_png_predictor
-    _PDFMINER_ORIG_TIFF_PREDICTOR = pdftypes.apply_tiff_predictor
-    _PDFMINER_ORIG_CCITT = pdftypes.ccittfaxdecode
-    pdftypes.zlib = _PdfBoundedZlibProxy()
-    pdftypes.decompress_corrupted = _pdf_bounded_decompress_corrupted
-    pdftypes.lzwdecode = _pdf_bounded_lzwdecode
-    pdftypes.rldecode = _pdf_bounded_rldecode
-    pdftypes.apply_png_predictor = _pdf_bounded_png_predictor
-    pdftypes.apply_tiff_predictor = _pdf_bounded_tiff_predictor
-    pdftypes.ccittfaxdecode = _pdf_bounded_ccittfaxdecode
-    pdftypes._docmind_bounded_decoders = True
+    _PDFMINER_ORIG_NEXTTOKEN = psparser.PSBaseParser.nexttoken
+    _PDFMINER_ORIG_RENDER_CHAR = converter.PDFLayoutAnalyzer.render_char
+    _PDFMINER_ORIG_PAINT_PATH = converter.PDFLayoutAnalyzer.paint_path
+    _PDFMINER_ORIG_GETOBJ = pdfdocument.PDFDocument.getobj
+    _PDFMINER_ORIG_GET_OBJECTS = pdfdocument.PDFDocument._get_objects
+    psparser.PSBaseParser.nexttoken = _pdfminer_bounded_nexttoken
+    converter.PDFLayoutAnalyzer.render_char = _pdfminer_bounded_render_char
+    converter.PDFLayoutAnalyzer.paint_path = _pdfminer_bounded_paint_path
+    pdfdocument.PDFDocument.getobj = _pdfminer_bounded_getobj
+    pdfdocument.PDFDocument._get_objects = _pdfminer_bounded_get_objects
+    pdftypes._docmind_amplification_guards = True
 
 
 _install_pdfminer_bounded_decoders()
@@ -1061,83 +1271,157 @@ def _enforce_extracted_chars(text: str, *, parser: str) -> str:
     return text
 
 
+def _preflight_zip_entry_count(file_path: str) -> None:
+    """H-07：在构造 ``zipfile.ZipFile`` 之前按 EOCD/Zip64 预扫条目数。
+
+    ``ZipFile`` 会先完整解析中央目录再返回 ``infolist()``；一个伪造了百万
+    条目的中央目录可在条目数检查之前就吃掉大量内存。这里只读文件尾部
+    （EOCD 最大注释 64KB + 固定 22 字节）和 Zip64 记录，超过上限立即 413。
+    读不到合法 EOCD 时交给后续 ZipFile 的 BadZipFile 语义。
+    """
+    try:
+        size = os.path.getsize(file_path)
+    except OSError:
+        return
+    if size < 22:
+        return
+    try:
+        with open(file_path, "rb") as fh:
+            tail_len = min(size, 65_557)
+            fh.seek(size - tail_len)
+            tail = fh.read()
+            idx = tail.rfind(b"PK\x05\x06")
+            if idx < 0 or len(tail) - idx < 22:
+                return
+            eocd = tail[idx : idx + 22]
+            entries = int.from_bytes(eocd[10:12], "little")
+            cd_size = int.from_bytes(eocd[12:16], "little")
+            cd_offset = int.from_bytes(eocd[16:20], "little")
+            if entries != 0xFFFF and cd_size != 0xFFFFFFFF and cd_offset != 0xFFFFFFFF:
+                if entries > _OOXML_MAX_ENTRIES:
+                    raise _limit_error(
+                        f"OOXML 条目数超过上限（{entries} > {_OOXML_MAX_ENTRIES}）",
+                        limit_type="ooxml_max_entries",
+                        limit=_OOXML_MAX_ENTRIES,
+                    )
+                return
+            # Zip64：locator 紧邻 EOCD 之前（20 字节），指向 Zip64 EOCD record。
+            locator_pos = size - tail_len + idx - 20
+            if locator_pos < 0:
+                return
+            fh.seek(locator_pos)
+            locator = fh.read(20)
+            if len(locator) < 20 or not locator.startswith(b"PK\x06\x07"):
+                return
+            z64_offset = int.from_bytes(locator[8:16], "little")
+            if z64_offset <= 0 or z64_offset >= size:
+                return
+            fh.seek(z64_offset)
+            record = fh.read(56)
+            if len(record) < 40 or not record.startswith(b"PK\x06\x06"):
+                return
+            total_entries = int.from_bytes(record[32:40], "little")
+            if total_entries > _OOXML_MAX_ENTRIES:
+                raise _limit_error(
+                    f"OOXML 条目数超过上限（{total_entries} > {_OOXML_MAX_ENTRIES}）",
+                    limit_type="ooxml_max_entries",
+                    limit=_OOXML_MAX_ENTRIES,
+                )
+    except DocumentResourceLimitError:
+        raise
+    except (OSError, ValueError):
+        # 结构不可解析：交给 zipfile 的 BadZipFile 语义，不在此处伪造结论。
+        return
+
+
 def _preflight_ooxml_zip(file_path: str) -> None:
     """OOXML zip 包资源预检（必须在任何解压/库解析之前调用）。
 
     拒绝：条目过多、单项/总解压体积超限、压缩比异常（zip bomb）、加密条目、
     超大的内嵌图片。读取中央目录本身不接触成员内容，不会触发解压膨胀。
+    H-07 扩展：先按 EOCD/Zip64 预扫条目数（不构造 ZipFile 即可拒绝超大中央
+    目录）；XLSX 在 load_workbook 前按工作表 XML 预扫行/单元格放大。
     """
+    _preflight_zip_entry_count(file_path)
     try:
         with zipfile.ZipFile(file_path) as zf:
             infos = zf.infolist()
+
+            if len(infos) > _OOXML_MAX_ENTRIES:
+                raise _limit_error(
+                    f"OOXML 条目数超过上限（{len(infos)} > {_OOXML_MAX_ENTRIES}）",
+                    limit_type="ooxml_max_entries",
+                    limit=_OOXML_MAX_ENTRIES,
+                )
+
+            total_uncompressed = 0
+            total_compressed = 0
+            for info in infos:
+                if info.flag_bits & 0x1:
+                    raise _limit_error(
+                        f"OOXML 包含加密条目，拒绝解析: {info.filename[:200]}",
+                        limit_type="ooxml_encrypted_entry",
+                        limit=1,
+                    )
+                size = max(0, int(info.file_size or 0))
+                compressed = max(0, int(info.compress_size or 0))
+                if size > _OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES:
+                    raise _limit_error(
+                        f"OOXML 单条目解压后超过上限（{size} > "
+                        f"{_OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES} 字节）",
+                        limit_type="ooxml_max_entry_bytes",
+                        limit=_OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES,
+                    )
+                if size > _OOXML_MAX_IMAGE_BYTES and info.filename.lower().startswith(
+                    _OOXML_IMAGE_PREFIXES
+                ):
+                    raise _limit_error(
+                        f"OOXML 内嵌图片超过上限（{size} > {_OOXML_MAX_IMAGE_BYTES} 字节）",
+                        limit_type="ooxml_max_image_bytes",
+                        limit=_OOXML_MAX_IMAGE_BYTES,
+                    )
+                total_uncompressed += size
+                total_compressed += compressed
+                if total_uncompressed > _OOXML_MAX_TOTAL_UNCOMPRESSED_BYTES:
+                    raise _limit_error(
+                        f"OOXML 总解压大小超过上限（>{_OOXML_MAX_TOTAL_UNCOMPRESSED_BYTES} 字节）",
+                        limit_type="ooxml_max_total_bytes",
+                        limit=_OOXML_MAX_TOTAL_UNCOMPRESSED_BYTES,
+                    )
+                # 小条目（如纯 XML 声明）的比率没有统计意义，只在有效体积上判断。
+                if (
+                    size >= _OOXML_RATIO_MIN_BYTES
+                    and compressed > 0
+                    and size / compressed > _OOXML_MAX_COMPRESSION_RATIO
+                ):
+                    raise _limit_error(
+                        f"OOXML 压缩比异常（{size}/{compressed}），疑似 zip bomb",
+                        limit_type="ooxml_max_compression_ratio",
+                        limit=_OOXML_MAX_COMPRESSION_RATIO,
+                    )
+
+            if (
+                total_uncompressed >= _OOXML_RATIO_MIN_BYTES
+                and total_compressed > 0
+                and total_uncompressed / total_compressed > _OOXML_MAX_COMPRESSION_RATIO
+            ):
+                raise _limit_error(
+                    "OOXML 总体压缩比异常，疑似 zip bomb",
+                    limit_type="ooxml_max_compression_ratio",
+                    limit=_OOXML_MAX_COMPRESSION_RATIO,
+                )
+
+            sheet_names = [
+                info.filename
+                for info in infos
+                if info.filename.startswith("xl/worksheets/") and info.filename.endswith(".xml")
+            ]
+            if sheet_names:
+                _preflight_xlsx_sheet_cells(zf, sheet_names)
     except zipfile.BadZipFile as exc:
         raise ValueError(f"不是有效的 OOXML 压缩包: {exc}") from exc
     except OSError as exc:
         raise ValueError(f"无法读取 OOXML 压缩包: {exc}") from exc
-
-    if len(infos) > _OOXML_MAX_ENTRIES:
-        raise _limit_error(
-            f"OOXML 条目数超过上限（{len(infos)} > {_OOXML_MAX_ENTRIES}）",
-            limit_type="ooxml_max_entries",
-            limit=_OOXML_MAX_ENTRIES,
-        )
-
-    total_uncompressed = 0
-    total_compressed = 0
-    for info in infos:
-        if info.flag_bits & 0x1:
-            raise _limit_error(
-                f"OOXML 包含加密条目，拒绝解析: {info.filename[:200]}",
-                limit_type="ooxml_encrypted_entry",
-                limit=1,
-            )
-        size = max(0, int(info.file_size or 0))
-        compressed = max(0, int(info.compress_size or 0))
-        if size > _OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES:
-            raise _limit_error(
-                f"OOXML 单条目解压后超过上限（{size} > "
-                f"{_OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES} 字节）",
-                limit_type="ooxml_max_entry_bytes",
-                limit=_OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES,
-            )
-        if size > _OOXML_MAX_IMAGE_BYTES and info.filename.lower().startswith(
-            _OOXML_IMAGE_PREFIXES
-        ):
-            raise _limit_error(
-                f"OOXML 内嵌图片超过上限（{size} > {_OOXML_MAX_IMAGE_BYTES} 字节）",
-                limit_type="ooxml_max_image_bytes",
-                limit=_OOXML_MAX_IMAGE_BYTES,
-            )
-        total_uncompressed += size
-        total_compressed += compressed
-        if total_uncompressed > _OOXML_MAX_TOTAL_UNCOMPRESSED_BYTES:
-            raise _limit_error(
-                f"OOXML 总解压大小超过上限（>{_OOXML_MAX_TOTAL_UNCOMPRESSED_BYTES} 字节）",
-                limit_type="ooxml_max_total_bytes",
-                limit=_OOXML_MAX_TOTAL_UNCOMPRESSED_BYTES,
-            )
-        # 小条目（如纯 XML 声明）的比率没有统计意义，只在有效体积上判断。
-        if (
-            size >= _OOXML_RATIO_MIN_BYTES
-            and compressed > 0
-            and size / compressed > _OOXML_MAX_COMPRESSION_RATIO
-        ):
-            raise _limit_error(
-                f"OOXML 压缩比异常（{size}/{compressed}），疑似 zip bomb",
-                limit_type="ooxml_max_compression_ratio",
-                limit=_OOXML_MAX_COMPRESSION_RATIO,
-            )
-
-    if (
-        total_uncompressed >= _OOXML_RATIO_MIN_BYTES
-        and total_compressed > 0
-        and total_uncompressed / total_compressed > _OOXML_MAX_COMPRESSION_RATIO
-    ):
-        raise _limit_error(
-            "OOXML 总体压缩比异常，疑似 zip bomb",
-            limit_type="ooxml_max_compression_ratio",
-            limit=_OOXML_MAX_COMPRESSION_RATIO,
-        )
 
 
 def _read_zip_member_bounded(zf: zipfile.ZipFile, name: str, *, max_bytes: int) -> bytes:
@@ -1173,6 +1457,49 @@ def _read_zip_member_bounded(zf: zipfile.ZipFile, name: str, *, max_bytes: int) 
             limit=max_bytes,
         )
     return data
+
+
+def _preflight_xlsx_sheet_cells(zf: zipfile.ZipFile, sheet_names: list[str]) -> None:
+    """H-07：在 openpyxl 之前按工作表 XML 预扫行/单元格放大。
+
+    单行百万 ``<c>`` 会让 ``iter_rows(values_only=True)`` 在 yield 时构造巨型
+    tuple；行数/总字符检查都发生在 tuple 构造之后。这里按 ``<row>`` 边界
+    分段（每段只扫一次，O(n)），超限在校验阶段直接 413。
+    """
+    total_cells = 0
+    total_rows = 0
+    for name in sheet_names:
+        data = _read_zip_member_bounded(zf, name, max_bytes=_OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES)
+        row_starts = [match.start() for match in _XLSX_ROW_TAG_RE.finditer(data)]
+        total_rows += len(row_starts)
+        if total_rows > _XLSX_MAX_ROWS:
+            raise _limit_error(
+                f"XLSX 行数超过上限（>{_XLSX_MAX_ROWS}）",
+                limit_type="xlsx_max_rows",
+                limit=_XLSX_MAX_ROWS,
+            )
+        if not row_starts:
+            continue
+        boundaries = row_starts[1:] + [len(data)]
+        for start, end in zip(row_starts, boundaries, strict=True):
+            cells = (
+                data.count(b"<c ", start, end)
+                + data.count(b"<c>", start, end)
+                + data.count(b"<c/", start, end)
+            )
+            if cells > _XLSX_MAX_CELLS_PER_ROW:
+                raise _limit_error(
+                    f"XLSX 单行单元格数超过上限（{cells} > {_XLSX_MAX_CELLS_PER_ROW}）",
+                    limit_type="xlsx_max_cells_per_row",
+                    limit=_XLSX_MAX_CELLS_PER_ROW,
+                )
+            total_cells += cells
+            if total_cells > _XLSX_MAX_TOTAL_CELLS:
+                raise _limit_error(
+                    f"XLSX 单元格总数超过上限（>{_XLSX_MAX_TOTAL_CELLS}）",
+                    limit_type="xlsx_max_cells",
+                    limit=_XLSX_MAX_TOTAL_CELLS,
+                )
 
 
 def normalize_parse_profile(value: Any) -> ParseProfile:
@@ -1775,9 +2102,23 @@ class DocumentParser:
             meta: dict[str, Any] = {"paragraphs": [], "tables": []}
             doc = DocxDocument(file_path)
 
+            # H-07：累计字符在循环内检查，避免“先构造完整超大字符串再判限”。
+            def _consume_docx_chars(count: int) -> None:
+                nonlocal text_length
+                text_length += max(0, int(count))
+                if text_length > _MAX_EXTRACTED_CHARS:
+                    raise _limit_error(
+                        f"DOCX 提取文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
+                        limit_type="max_extracted_chars",
+                        limit=_MAX_EXTRACTED_CHARS,
+                    )
+
+            text_length = 0
+
             # 提取段落文本
             for para_num, paragraph in enumerate(doc.paragraphs, 1):
                 if paragraph.text.strip():
+                    _consume_docx_chars(len(paragraph.text))
                     text += paragraph.text + "\n\n"
 
                     # 记录段落信息
@@ -1794,7 +2135,9 @@ class DocumentParser:
                 for row in table.rows:
                     row_text = []
                     for cell in row.cells:
-                        row_text.append(cell.text.strip())
+                        cell_text = cell.text.strip()
+                        _consume_docx_chars(len(cell_text) + 3)
+                        row_text.append(cell_text)
                     table_text += " | ".join(row_text) + "\n"
 
                 if table_text.strip():
@@ -1836,6 +2179,12 @@ class DocumentParser:
         if len(text_content.strip()) < 20:
             try:
                 fallback = await asyncio.to_thread(docx2txt.process, file_path) or ""
+                if len(fallback) > _MAX_EXTRACTED_CHARS:
+                    raise _limit_error(
+                        f"DOCX 提取文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
+                        limit_type="max_extracted_chars",
+                        limit=_MAX_EXTRACTED_CHARS,
+                    )
                 if fallback.strip():
                     text_content = fallback.strip()
                     metadata["fallback_parser"] = "docx2txt"
@@ -1846,6 +2195,12 @@ class DocumentParser:
 
         if len(text_content.strip()) < 20:
             xml_text = await asyncio.to_thread(self._extract_docx_text_from_xml, file_path)
+            if len(xml_text) > _MAX_EXTRACTED_CHARS:
+                raise _limit_error(
+                    f"DOCX 提取文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
+                    limit_type="max_extracted_chars",
+                    limit=_MAX_EXTRACTED_CHARS,
+                )
             if xml_text.strip():
                 text_content = xml_text.strip()
                 metadata["fallback_parser"] = "zip_xml"
@@ -1932,6 +2287,13 @@ class DocumentParser:
                                 limit_type="xlsx_max_rows",
                                 limit=_XLSX_MAX_ROWS,
                             )
+                        # H-07：预检已按 XML 行段拒绝；这里对库实际产出的行再兜一层。
+                        if len(row) > _XLSX_MAX_CELLS_PER_ROW:
+                            raise _limit_error(
+                                f"XLSX 单行单元格数超过上限（>{_XLSX_MAX_CELLS_PER_ROW}）",
+                                limit_type="xlsx_max_cells_per_row",
+                                limit=_XLSX_MAX_CELLS_PER_ROW,
+                            )
                         row_data = []
                         for cell_value in row:
                             if cell_value is not None:
@@ -1982,11 +2344,22 @@ class DocumentParser:
         """有界计数：恶意文件里媒体/异常 shape 再多也只记到上限。"""
         counter[name] = min(counter.get(name, 0) + 1, _PPTX_MAX_SKIP_COUNTER)
 
+    def _pptx_consume_text(self, char_budget: list[int], count: int) -> None:
+        """H-07：逐 shape 累计字符，超限在任何后续行/页拼接前 fail-closed。"""
+        char_budget[0] += max(0, int(count))
+        if char_budget[0] > _MAX_EXTRACTED_CHARS:
+            raise _limit_error(
+                f"PPTX 提取文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
+                limit_type="max_extracted_chars",
+                limit=_MAX_EXTRACTED_CHARS,
+            )
+
     def _pptx_shape_texts(
         self,
         shape: Any,
         depth: int,
         counters: dict[str, int],
+        char_budget: list[int] | None = None,
     ) -> list[str]:
         """递归抽取单个 shape 的文本；图片/媒体/其它无文本 shape 只计数跳过。
 
@@ -1997,6 +2370,8 @@ class DocumentParser:
         """
         from pptx.enum.shapes import MSO_SHAPE_TYPE
 
+        if char_budget is None:
+            char_budget = [0]
         shape_type = getattr(shape, "shape_type", None)
         if shape_type == MSO_SHAPE_TYPE.GROUP:
             if depth >= _PPTX_MAX_GROUP_DEPTH:
@@ -2004,7 +2379,7 @@ class DocumentParser:
                 return []
             texts: list[str] = []
             for child in shape.shapes:
-                texts.extend(self._pptx_shape_texts(child, depth + 1, counters))
+                texts.extend(self._pptx_shape_texts(child, depth + 1, counters, char_budget))
             return texts
 
         if getattr(shape, "has_table", False):
@@ -2012,7 +2387,9 @@ class DocumentParser:
             for row in shape.table.rows:
                 cells = [cell.text.strip() for cell in row.cells]
                 if any(cells):
-                    table_lines.append(" | ".join(cells))
+                    line = " | ".join(cells)
+                    self._pptx_consume_text(char_budget, len(line))
+                    table_lines.append(line)
             if table_lines:
                 self._pptx_bump(counters, "tables")
                 return ["\n".join(table_lines)]
@@ -2037,6 +2414,7 @@ class DocumentParser:
         if getattr(shape, "has_text_frame", False):
             text = shape.text_frame.text.strip()
             if text:
+                self._pptx_consume_text(char_budget, len(text))
                 return [text]
             return []
 
@@ -2094,13 +2472,15 @@ class DocumentParser:
             slide_count = 0
             text_slide_count = 0
             total_chars = 0
+            # H-07：跨 slide 的字符预算；超限在 shape 抽取阶段即拒绝。
+            char_budget: list[int] = [0]
 
             for slide_number, slide in enumerate(presentation.slides, 1):
                 slide_count = slide_number
                 before = dict(counters)
                 slide_texts: list[str] = []
                 for shape in slide.shapes:
-                    slide_texts.extend(self._pptx_shape_texts(shape, 0, counters))
+                    slide_texts.extend(self._pptx_shape_texts(shape, 0, counters, char_budget))
                 slide_text = "\n".join(part for part in slide_texts if part.strip())
                 if slide_text.strip():
                     part = f"{_PPTX_SLIDE_HEADER.format(number=slide_number)}\n{slide_text}"
@@ -2257,6 +2637,7 @@ class DocumentParser:
         engine = _get_ocr_engine()
         blocks: list[str] = []
         scores: list[float] = []
+        total_chars = 0
         tmpdir = tempfile.mkdtemp(prefix="docmind-docx-ocr-")
         try:
             for idx, (name, blob) in enumerate(blobs):
@@ -2266,12 +2647,24 @@ class DocumentParser:
                     tmp.write_bytes(blob)
                     img, _info = await asyncio.to_thread(self._load_prepared_image, str(tmp))
                     ocr_result, _elapse = await asyncio.to_thread(engine, img)
+                except DocumentResourceLimitError:
+                    # H-07：内嵌图片超像素/字符预算是确定性 413，不得跳过图片
+                    # 降级成“没识别到文字”。
+                    raise
                 except Exception as e:
                     logger.warning(f"内嵌图片 OCR 失败（{name}）: {e}")
                     continue
                 lines = self._order_ocr_lines(ocr_result) if ocr_result else []
                 if lines:
-                    blocks.append("\n".join(lines))
+                    block = "\n".join(lines)
+                    total_chars += len(block) + 1
+                    if total_chars > _MAX_EXTRACTED_CHARS:
+                        raise _limit_error(
+                            f"DOCX OCR 文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
+                            limit_type="max_extracted_chars",
+                            limit=_MAX_EXTRACTED_CHARS,
+                        )
+                    blocks.append(block)
                     scores.extend(float(item[2]) for item in ocr_result if str(item[1]).strip())
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
@@ -2363,6 +2756,7 @@ class DocumentParser:
 
             scores = [float(item[2]) for item in ocr_result if str(item[1]).strip()]
             text_content = "\n".join(lines)
+            _enforce_extracted_chars(text_content, parser="图片")
 
             metadata: dict[str, Any] = {
                 "ocr_engine": "rapidocr-onnxruntime",
@@ -2387,6 +2781,10 @@ class DocumentParser:
                 "metadata": metadata,
                 "chunks": await self._create_contextual_chunks(text_content),
             }
+        except DocumentResourceLimitError:
+            # H-07：像素预算/字符上限是确定性拒绝（413），不得被包装成普通
+            # “图片解析失败”而丢失 limit_type。
+            raise
         except Exception as e:
             logger.error(f"图片 OCR 解析失败: {str(e)}")
             raise Exception(f"图片解析失败: {str(e)}") from e
@@ -2396,16 +2794,37 @@ class DocumentParser:
 
         独立成同步方法：调用方用 asyncio.to_thread 跑，解码+缩放的 CPU
         活在文件句柄关闭前全部完成（返回的图像已 load，与文件解耦）。
+
+        H-07：``Image.open`` 只读头，但 ``exif_transpose`` / ``convert`` 会先
+        完整解码。必须在任何转换前按 ``width*height`` 拒绝超预算图片；同时把
+        Pillow 的 ``MAX_IMAGE_PIXELS`` 对齐到同一预算，避免其默认 89MP 阈值
+        只发警告。
         """
         from PIL import Image
 
-        with Image.open(file_path) as img:
-            info: dict[str, Any] = {
-                "original_size": (img.width, img.height),
-                "frames": getattr(img, "n_frames", 1),
-            }
-            prepared = self._prepare_image(img)
-            prepared.load()  # 强制在 with 内物化数据
+        max_pixels = max(1, int(_IMAGE_MAX_PIXELS))
+        Image.MAX_IMAGE_PIXELS = max_pixels
+        try:
+            with Image.open(file_path) as img:
+                width, height = img.size
+                if width <= 0 or height <= 0 or width * height > max_pixels:
+                    raise _limit_error(
+                        f"图片像素数超过上限（{width}x{height} > {max_pixels}）",
+                        limit_type="image_max_pixels",
+                        limit=max_pixels,
+                    )
+                info: dict[str, Any] = {
+                    "original_size": (img.width, img.height),
+                    "frames": getattr(img, "n_frames", 1),
+                }
+                prepared = self._prepare_image(img)
+                prepared.load()  # 强制在 with 内物化数据
+        except Image.DecompressionBombError as exc:
+            raise _limit_error(
+                f"图片像素数超过上限（>{max_pixels}）",
+                limit_type="image_max_pixels",
+                limit=max_pixels,
+            ) from exc
         info["prepared_size"] = prepared.size
         info["resized"] = prepared.size != info["original_size"]
         return prepared, info
