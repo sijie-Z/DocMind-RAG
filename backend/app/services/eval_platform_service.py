@@ -52,6 +52,7 @@ from app.models.eval_platform import (
     DATASET_SCOPES,
     EXPERIMENT_STATUSES,
     EXPERIMENT_VARIANTS,
+    REGRESSION_METRICS,
     SAMPLE_SOURCES,
     SAMPLE_STATUSES,
     EvalAnnotation,
@@ -98,6 +99,13 @@ MAX_EXPERIMENT_RUN_TOKENS = 1_000_000
 EXPERIMENT_TOKEN_BUDGET_ERROR = "EVAL_EXPERIMENT_TOKEN_BUDGET"
 EVAL_USAGE_SOURCE = "eval_experiment"
 EVAL_USAGE_FEATURE_PREFIX = "eval_experiment:"
+# 批次八十三：回归告警默认值（与模型可空列 / 迁移 087 对齐；None 时回退）。
+DEFAULT_REGRESSION_METRIC = "auto_score"
+DEFAULT_REGRESSION_THRESHOLD = 0.1
+DEFAULT_REGRESSION_MIN_SAMPLES = 5
+DEFAULT_REGRESSION_WINDOW_HOURS = 24
+DEFAULT_REGRESSION_BASELINE_HOURS = 168
+MAX_RUN_REF_CHARS = 150
 # 批次七十七：单次 A/B 运行的墙钟预算（可由 settings 覆盖）。超时后未执行的
 # (case, variant) 如实落 budget_exceeded，不伪装完成。
 EXPERIMENT_TIME_BUDGET_ERROR = "EVAL_EXPERIMENT_TIME_BUDGET"
@@ -269,6 +277,7 @@ def _sample_to_dict(row: EvalOnlineSample) -> dict[str, Any]:
         "organization_id": row.organization_id,
         "source": row.source,
         "source_ref": row.source_ref,
+        "run_ref": row.run_ref,
         "sample_rate": row.sample_rate,
         "payload_hash": row.payload_hash,
         "payload": row.payload_json,
@@ -276,6 +285,15 @@ def _sample_to_dict(row: EvalOnlineSample) -> dict[str, Any]:
         "status": row.status,
         "dataset_case_id": row.dataset_case_id,
         "annotation_id": row.annotation_id,
+        # 批次八十三：自动评委字段（score_json 只含数值指标；失败/跳过 score 为 None）。
+        "judged_score": row.judged_score,
+        "score_json": row.score_json,
+        "judge_status": row.judge_status,
+        "judge_annotator": row.judge_annotator,
+        "judge_model": row.judge_model,
+        "judge_cost_usd": row.judge_cost_usd,
+        "judge_error": row.judge_error,
+        "judged_at": _iso(row.judged_at),
         "captured_at": _iso(row.captured_at),
         "created_at": _iso(row.created_at),
     }
@@ -1874,6 +1892,12 @@ def _settings_to_dict(row: EvalSamplingSettings | None) -> dict[str, Any]:
             "retention_days": 30,
             "source": "any",
             "target_dataset_id": None,
+            "regression_alert_enabled": False,
+            "regression_metric": DEFAULT_REGRESSION_METRIC,
+            "regression_threshold": DEFAULT_REGRESSION_THRESHOLD,
+            "regression_min_samples": DEFAULT_REGRESSION_MIN_SAMPLES,
+            "regression_window_hours": DEFAULT_REGRESSION_WINDOW_HOURS,
+            "regression_baseline_hours": DEFAULT_REGRESSION_BASELINE_HOURS,
             "updated_by": None,
             "updated_at": None,
         }
@@ -1886,6 +1910,31 @@ def _settings_to_dict(row: EvalSamplingSettings | None) -> dict[str, Any]:
         "retention_days": row.retention_days,
         "source": row.source,
         "target_dataset_id": row.target_dataset_id,
+        # 批次八十三：可空列 NULL 回退默认（默认关闭）。
+        "regression_alert_enabled": bool(row.regression_alert_enabled),
+        "regression_metric": row.regression_metric
+        if row.regression_metric in REGRESSION_METRICS
+        else DEFAULT_REGRESSION_METRIC,
+        "regression_threshold": (
+            float(row.regression_threshold)
+            if row.regression_threshold is not None
+            else DEFAULT_REGRESSION_THRESHOLD
+        ),
+        "regression_min_samples": (
+            int(row.regression_min_samples)
+            if row.regression_min_samples is not None
+            else DEFAULT_REGRESSION_MIN_SAMPLES
+        ),
+        "regression_window_hours": (
+            int(row.regression_window_hours)
+            if row.regression_window_hours is not None
+            else DEFAULT_REGRESSION_WINDOW_HOURS
+        ),
+        "regression_baseline_hours": (
+            int(row.regression_baseline_hours)
+            if row.regression_baseline_hours is not None
+            else DEFAULT_REGRESSION_BASELINE_HOURS
+        ),
         "updated_by": row.updated_by,
         "updated_at": _iso(row.updated_at),
     }
@@ -1996,6 +2045,33 @@ async def update_sampling_settings(
                 is_admin=True,
             )
         row.target_dataset_id = int(target) if target is not None else None
+    if "regression_alert_enabled" in changes and changes["regression_alert_enabled"] is not None:
+        row.regression_alert_enabled = bool(changes["regression_alert_enabled"])
+    if "regression_metric" in changes and changes["regression_metric"] is not None:
+        metric = str(changes["regression_metric"])
+        if metric not in REGRESSION_METRICS:
+            raise ValidationError("regression_metric 必须是合法指标")
+        row.regression_metric = metric
+    if "regression_threshold" in changes and changes["regression_threshold"] is not None:
+        threshold = float(changes["regression_threshold"])
+        if not 0.0 <= threshold <= 1.0:
+            raise ValidationError("regression_threshold 必须在 0-1 之间")
+        row.regression_threshold = threshold
+    if "regression_min_samples" in changes and changes["regression_min_samples"] is not None:
+        value = int(changes["regression_min_samples"])
+        if not 1 <= value <= 10_000:
+            raise ValidationError("regression_min_samples 必须在 1-10000 之间")
+        row.regression_min_samples = value
+    if "regression_window_hours" in changes and changes["regression_window_hours"] is not None:
+        value = int(changes["regression_window_hours"])
+        if not 1 <= value <= 24 * 90:
+            raise ValidationError("regression_window_hours 必须在 1-2160 之间")
+        row.regression_window_hours = value
+    if "regression_baseline_hours" in changes and changes["regression_baseline_hours"] is not None:
+        value = int(changes["regression_baseline_hours"])
+        if not 1 <= value <= 24 * 365:
+            raise ValidationError("regression_baseline_hours 必须在 1-8760 之间")
+        row.regression_baseline_hours = value
     row.updated_by = user_id
     row.updated_at = _now()
     await db.commit()
@@ -2108,6 +2184,19 @@ async def _expire_samples(db: AsyncSession, *, organization_id: int, retention_d
     return int(result.rowcount or 0)
 
 
+def _normalize_run_ref(value: str | None) -> str | None:
+    """运行/消息唯一引用归一：空白→None；超长按确定性摘要压缩到 150 字符。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if len(text) <= MAX_RUN_REF_CHARS:
+        return text
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return f"{text[: MAX_RUN_REF_CHARS - 41]}:{digest[:40]}"
+
+
 async def capture_sample(
     db: AsyncSession,
     *,
@@ -2116,9 +2205,11 @@ async def capture_sample(
     source_ref: str | None = None,
     payload: Any = None,
     force: bool = False,
+    run_ref: str | None = None,
 ) -> dict[str, Any]:
     if source not in SAMPLE_SOURCES:
         raise ValidationError("采样来源非法")
+    normalized_run_ref = _normalize_run_ref(run_ref)
     settings = (
         await db.execute(
             select(EvalSamplingSettings).where(
@@ -2152,6 +2243,23 @@ async def capture_sample(
             "sample": None,
             "expired": expired,
         }
+    # 批次八十三：同一 run/message 只采样一次（幂等；先于 payload 去重与比例判定）。
+    if normalized_run_ref is not None:
+        existing_run = (
+            await db.execute(
+                select(EvalOnlineSample).where(
+                    EvalOnlineSample.organization_id == organization_id,
+                    EvalOnlineSample.run_ref == normalized_run_ref,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_run is not None:
+            return {
+                "status": "duplicate",
+                "reason": "run_ref_duplicate",
+                "sample": _sample_to_dict(existing_run),
+                "expired": expired,
+            }
     payload_hash = _payload_hash(source, payload)
     existing = (
         await db.execute(
@@ -2202,6 +2310,7 @@ async def capture_sample(
         organization_id=organization_id,
         source=source,
         source_ref=source_ref,
+        run_ref=normalized_run_ref,
         sample_rate=float(effective["sample_rate"]),
         payload_hash=payload_hash,
         payload_json=redacted,
@@ -2215,6 +2324,22 @@ async def capture_sample(
         await db.commit()
     except IntegrityError as exc:
         await db.rollback()
+        if normalized_run_ref is not None:
+            duplicate_run = (
+                await db.execute(
+                    select(EvalOnlineSample).where(
+                        EvalOnlineSample.organization_id == organization_id,
+                        EvalOnlineSample.run_ref == normalized_run_ref,
+                    )
+                )
+            ).scalar_one_or_none()
+            if duplicate_run is not None:
+                return {
+                    "status": "duplicate",
+                    "reason": "run_ref_duplicate",
+                    "sample": _sample_to_dict(duplicate_run),
+                    "expired": expired,
+                }
         duplicate = (
             await db.execute(
                 select(EvalOnlineSample).where(

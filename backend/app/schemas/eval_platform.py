@@ -27,7 +27,8 @@ MAX_PROMPT_CHARS = 10_000
 
 DatasetScope = Literal["org", "personal"]
 CaseSource = Literal["golden", "custom", "online", "badcase"]
-SampleSource = Literal["run", "chat", "agent", "workflow"]
+SampleSource = Literal["run", "chat", "agent", "workflow", "public_kb"]
+RegressionMetric = Literal["auto_score", "manual_score", "completion_rate"]
 ImportFormat = Literal["json", "csv"]
 ExperimentMode = Literal["simulated", "live"]
 RetrieverKind = Literal["vector", "hybrid", "keyword", "none"]
@@ -155,8 +156,15 @@ class SamplingSettingsUpdate(BaseModel):
     condition: dict[str, Any] | None = None
     max_per_day: int | None = Field(None, ge=1, le=10_000)
     retention_days: int | None = Field(None, ge=1, le=365)
-    source: Literal["any", "run", "chat", "agent", "workflow"] | None = None
+    source: Literal["any", "run", "chat", "agent", "workflow", "public_kb"] | None = None
     target_dataset_id: int | None = Field(None, ge=1)
+    # 批次八十三：回归告警设定（默认关闭；阈值/窗口可配置）。
+    regression_alert_enabled: bool | None = None
+    regression_metric: RegressionMetric | None = None
+    regression_threshold: float | None = Field(None, ge=0.0, le=1.0)
+    regression_min_samples: int | None = Field(None, ge=1, le=10_000)
+    regression_window_hours: int | None = Field(None, ge=1, le=24 * 90)
+    regression_baseline_hours: int | None = Field(None, ge=1, le=24 * 365)
 
 
 class SampleCaptureRequest(BaseModel):
@@ -174,6 +182,19 @@ class SampleCaptureRequest(BaseModel):
         if len(text) > MAX_SAMPLE_PAYLOAD_CHARS:
             raise ValueError(f"payload 不能超过 {MAX_SAMPLE_PAYLOAD_CHARS} 字符")
         return self
+
+
+class SampleJudgeRequest(BaseModel):
+    """显式触发单条在线样本的自动评委（默认不覆盖已有成功自动评分）。"""
+
+    force: bool = False
+
+
+class RegressionAlertCheckRequest(BaseModel):
+    """立即检查一次回归告警（按组织采样设定里的窗口/阈值/开关）。"""
+
+    source: SampleSource | None = None
+    dataset_id: int | None = Field(None, ge=1)
 
 
 class PromoteSamplesRequest(BaseModel):

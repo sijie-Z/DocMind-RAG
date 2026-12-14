@@ -552,6 +552,73 @@ _TEMPLATES: dict[str, dict[str, dict[str, str]]] = {
             ),
         },
     },
+    "eval_regression_alert": {
+        "zh": {
+            "subject": "评测回归告警：{metric_label} 低于基线（{window_start}）",
+            "text": (
+                "组织 {org_name} 在线评测的{metric_label}在 {window_start} 起的窗口"
+                "（{sample_count} 条样本）为 {current}，基线为 {baseline}"
+                "（{baseline_count} 条），相对下降 {drop_percent}%，达到阈值 {threshold_percent}%。\n"
+                "请前往通用评测平台查看在线看板。\n"
+            ),
+            "html": (
+                "<p>组织 <strong>{org_name}</strong> 在线评测的{metric_label}在 {window_start} 起的窗口"
+                "（{sample_count} 条样本）为 {current}，基线为 {baseline}"
+                "（{baseline_count} 条），相对下降 {drop_percent}%，达到阈值 {threshold_percent}%。</p>"
+                "<p>请前往通用评测平台查看在线看板。</p>"
+            ),
+        },
+        "en": {
+            "subject": "Eval regression alert: {metric_label} below baseline ({window_start})",
+            "text": (
+                "Organization {org_name} online evaluation {metric_label} for the window from "
+                "{window_start} ({sample_count} samples) is {current} vs baseline {baseline} "
+                "({baseline_count} samples), a relative drop of {drop_percent}% "
+                "(threshold {threshold_percent}%).\n"
+                "Review it on the evaluation platform online dashboard.\n"
+            ),
+            "html": (
+                "<p>Organization <strong>{org_name}</strong> online evaluation {metric_label} for the "
+                "window from {window_start} ({sample_count} samples) is {current} vs baseline "
+                "{baseline} ({baseline_count} samples), a relative drop of {drop_percent}% "
+                "(threshold {threshold_percent}%).</p>"
+                "<p>Review it on the evaluation platform online dashboard.</p>"
+            ),
+        },
+        "ja": {
+            "subject": "評価回帰アラート：{metric_label} がベースラインを下回りました（{window_start}）",
+            "text": (
+                "組織 {org_name} のオンライン評価の{metric_label}は {window_start} からのウィンドウ"
+                "（サンプル {sample_count} 件）で {current}、ベースラインは {baseline}"
+                "（{baseline_count} 件）、相対低下 {drop_percent}%、しきい値 {threshold_percent}% に達しました。\n"
+                "評価プラットフォームのオンラインダッシュボードを確認してください。\n"
+            ),
+            "html": (
+                "<p>組織 <strong>{org_name}</strong> のオンライン評価の{metric_label}は "
+                "{window_start} からのウィンドウ（サンプル {sample_count} 件）で {current}、"
+                "ベースラインは {baseline}（{baseline_count} 件）、相対低下 {drop_percent}%、"
+                "しきい値 {threshold_percent}% に達しました。</p>"
+                "<p>評価プラットフォームのオンラインダッシュボードを確認してください。</p>"
+            ),
+        },
+        "fr": {
+            "subject": "Alerte de régression d'évaluation : {metric_label} sous la référence ({window_start})",
+            "text": (
+                "L'évaluation en ligne de l'organisation {org_name} pour {metric_label} sur la fenêtre "
+                "depuis {window_start} ({sample_count} échantillons) est de {current} contre une "
+                "référence de {baseline} ({baseline_count} échantillons), soit une baisse relative de "
+                "{drop_percent} % (seuil {threshold_percent} %).\n"
+                "Consultez le tableau de bord en ligne de la plateforme d'évaluation.\n"
+            ),
+            "html": (
+                "<p>L'évaluation en ligne de l'organisation <strong>{org_name}</strong> pour "
+                "{metric_label} sur la fenêtre depuis {window_start} ({sample_count} échantillons) "
+                "est de {current} contre une référence de {baseline} ({baseline_count} échantillons), "
+                "soit une baisse relative de {drop_percent} % (seuil {threshold_percent} %).</p>"
+                "<p>Consultez le tableau de bord en ligne de la plateforme d'évaluation.</p>"
+            ),
+        },
+    },
     "smtp_test": {
         "zh": {
             "subject": "DocMind SMTP 测试邮件",

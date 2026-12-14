@@ -12,7 +12,7 @@
 - 读：API Key scope ``knowledge:read`` + RBAC ``SEARCH_KNOWLEDGE_BASE``；
 - 写：API Key scope ``knowledge:write`` + RBAC ``SEARCH_KNOWLEDGE_BASE``；
 - 组织管理员：组织作用域数据集写入/删除、标注队列建队、采样设定/采集/样本
-  列表、查看全组织实验；普通成员可建个人数据集、认领/完成标注、读自己创建
+  列表、在线看板与回归告警、查看全组织实验；普通成员可建个人数据集、认领/完成标注、读自己创建
   的数据集与实验。跨组织一律 404（服务层统一过滤）。
 
 隐私：审计只记 org/user/id/条数/状态等元数据；用例正文、payload、标注标签/
@@ -51,9 +51,12 @@ from app.schemas.eval_platform import (
     DatasetUpdate,
     ExperimentCreate,
     PromoteSamplesRequest,
+    RegressionAlertCheckRequest,
     SampleCaptureRequest,
+    SampleJudgeRequest,
     SamplingSettingsUpdate,
 )
+from app.services import eval_online_loop_service as online_service
 from app.services import eval_platform_service as eval_service
 from app.services.audit_service import audit_service
 
@@ -916,6 +919,141 @@ async def promote_samples(
     except Exception as exc:  # noqa: BLE001
         logger.error("Promote eval samples failed: %s", type(exc).__name__)
         raise AppError("推进在线样本失败") from exc
+
+
+@router.post(
+    "/sampling/samples/{sample_id}/judge",
+    response_model=dict,
+    dependencies=_WRITE_DEPS,
+)
+async def judge_sample(
+    sample_id: int,
+    request: Request,
+    payload: SampleJudgeRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """显式触发单条在线样本的自动评委（失败不写分数；不覆盖人工评分）。"""
+    try:
+        org_id, _admin = await _context(current_user, db, admin_required=True)
+        data = await online_service.judge_sample(
+            db,
+            organization_id=org_id,
+            sample_id=sample_id,
+            user_id=current_user.id,
+            request=request,
+            force=bool(payload.force) if payload is not None else False,
+        )
+        sample = data.get("sample") or {}
+        await audit_service.log_activity(
+            user_id=current_user.id,
+            action="eval_sampling_judge",
+            target_type="eval_online_sample",
+            target_id=str(sample_id),
+            detail=_audit_detail(
+                org_id,
+                current_user.id,
+                status=data.get("status"),
+                judge_status=sample.get("judge_status"),
+                judge_model=sample.get("judge_model"),
+                judge_error=sample.get("judge_error"),
+                judged_score=sample.get("judged_score"),
+            ),
+            request=request,
+            db=db,
+        )
+        return {"success": True, "data": data}
+    except AppError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Judge eval sample failed: %s", type(exc).__name__)
+        raise AppError("在线样本自动评分失败") from exc
+
+
+@router.get("/sampling/dashboard", response_model=dict, dependencies=_READ_DEPS)
+async def sampling_dashboard(
+    window_days: int = Query(7, ge=1, le=90),
+    source: Literal["run", "chat", "agent", "workflow", "public_kb"] | None = Query(None),
+    dataset_id: int | None = Query(None, ge=1),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """在线评测看板：采样量 / 完成率 / 自动与人工分数分布 / 成本（按窗口与过滤）。"""
+    try:
+        org_id, _admin = await _context(current_user, db, admin_required=True)
+        data = await online_service.online_dashboard(
+            db,
+            organization_id=org_id,
+            window_days=window_days,
+            source=source,
+            dataset_id=dataset_id,
+        )
+        return {"success": True, "data": data}
+    except AppError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Eval sampling dashboard failed: %s", type(exc).__name__)
+        raise AppError("获取在线评测看板失败") from exc
+
+
+@router.post("/sampling/regression/check", response_model=dict, dependencies=_WRITE_DEPS)
+async def check_regression_alert(
+    request: Request,
+    payload: RegressionAlertCheckRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """立即检查一次回归告警（默认关闭；按组织采样设定里的窗口/阈值）。"""
+    try:
+        org_id, _admin = await _context(current_user, db, admin_required=True)
+        data = await online_service.evaluate_regression_alert(
+            db,
+            organization_id=org_id,
+            source=payload.source if payload is not None else None,
+            dataset_id=payload.dataset_id if payload is not None else None,
+        )
+        await audit_service.log_activity(
+            user_id=current_user.id,
+            action="eval_regression_check",
+            target_type="eval_regression_alert",
+            target_id=str(data["alert_id"]) if data.get("alert_id") is not None else None,
+            detail=_audit_detail(
+                org_id,
+                current_user.id,
+                status=data.get("status"),
+                metric=data.get("metric"),
+                current=data.get("current"),
+                baseline=data.get("baseline"),
+                drop_ratio=data.get("drop_ratio"),
+                threshold=data.get("threshold"),
+                alert_created=bool(data.get("alert_created")),
+            ),
+            request=request,
+            db=db,
+        )
+        return {"success": True, "data": data}
+    except AppError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Check eval regression alert failed: %s", type(exc).__name__)
+        raise AppError("检查回归告警失败") from exc
+
+
+@router.get("/sampling/regression/alerts", response_model=dict, dependencies=_READ_DEPS)
+async def list_regression_alerts(
+    limit: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        org_id, _admin = await _context(current_user, db, admin_required=True)
+        data = await online_service.list_regression_alerts(db, organization_id=org_id, limit=limit)
+        return {"success": True, "data": data}
+    except AppError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.error("List eval regression alerts failed: %s", type(exc).__name__)
+        raise AppError("获取回归告警列表失败") from exc
 
 
 # ── 实验（A/B）────────────────────────────────────────────────────────────

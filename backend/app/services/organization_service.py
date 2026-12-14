@@ -28,6 +28,7 @@ from app.models.eval_platform import (
     EvalDataset,
     EvalExperiment,
     EvalOnlineSample,
+    EvalRegressionAlert,
     EvalSamplingSettings,
 )
 from app.models.eval_rubric import EvalRubric, EvalRubricRun, EvalRubricVersion
@@ -409,6 +410,8 @@ class OrganizationService:
         ("评测数据集", EvalDataset),
         ("评测标注", EvalAnnotation),
         ("在线采样样本", EvalOnlineSample),
+        # 批次八十三：回归告警行同样以 organization_id 外键引用 organizations。
+        ("评测回归告警", EvalRegressionAlert),
         ("评测采样设置", EvalSamplingSettings),
         ("评测实验", EvalExperiment),
         ("工作流", Workflow),

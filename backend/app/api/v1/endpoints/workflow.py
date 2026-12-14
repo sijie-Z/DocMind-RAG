@@ -48,6 +48,7 @@ from app.schemas.workflow import (
     WorkflowUpdate,
     WorkflowVersionAction,
 )
+from app.services import eval_online_loop_service
 from app.services.audit_service import audit_service
 from app.services.organization_settings_service import organization_settings_service
 from app.services.permission_service import permission_service
@@ -82,6 +83,61 @@ logger = logging.getLogger(__name__)
 
 # 批次八十二：区分「不校验租约」与「要求 resume_token 为 NULL」的哨兵。
 _LEASE_UNSET = object()
+
+
+def _workflow_sample_context(payload: dict[str, Any] | None) -> list[dict[str, str]]:
+    """批次八十三：把工作流节点输出整理为有界 context（交给在线采样脱敏）。"""
+    if not isinstance(payload, dict):
+        return []
+    node_outputs = payload.get("node_outputs")
+    items: list[dict[str, str]] = []
+    if isinstance(node_outputs, dict):
+        for node_id, value in list(node_outputs.items())[:8]:
+            if isinstance(value, dict):
+                text = value.get("output") or value.get("text") or value.get("result")
+                if not text:
+                    text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+            else:
+                text = value
+            if text:
+                items.append({"title": str(node_id)[:120], "prompt_text": str(text)[:4000]})
+    elif isinstance(node_outputs, list):
+        for index, value in enumerate(node_outputs[:8]):
+            text = (
+                json.dumps(value, ensure_ascii=False, sort_keys=True)
+                if not isinstance(value, str)
+                else value
+            )
+            if text:
+                items.append({"title": f"node-{index}", "prompt_text": text[:4000]})
+    return items
+
+
+def _schedule_workflow_sample(
+    *,
+    organization_id: int | None,
+    user_id: int,
+    execution_id: int,
+    input_data: Any,
+    payload: dict[str, Any] | None,
+) -> None:
+    """批次八十三：工作流成功终态 → 后台在线采样（同一 execution 幂等）。"""
+    data = payload if isinstance(payload, dict) else {}
+    answer = data.get("output")
+    if not answer:
+        answer = data.get("node_outputs") or ""
+    eval_online_loop_service.schedule_production_sample(
+        organization_id=organization_id,
+        source="workflow",
+        run_ref=f"workflow:{execution_id}",
+        source_ref=str(execution_id),
+        user_id=user_id,
+        payload=eval_online_loop_service.sanitize_sample_payload(
+            input_text=input_data if input_data is not None else {},
+            answer=answer,
+            context=_workflow_sample_context(data),
+        ),
+    )
 
 
 def _workspace_session_from_input(input_data: Any) -> str | None:
@@ -1840,6 +1896,14 @@ async def execute_workflow(
                             }
                             # 成功/节点失败都真实消耗了 LLM token：落账一次。
                             await record_usage_once()
+                            if result_ok:
+                                _schedule_workflow_sample(
+                                    organization_id=effective_org_id,
+                                    user_id=current_user.id,
+                                    execution_id=stream_execution_id,
+                                    input_data=input_data,
+                                    payload=event_data,
+                                )
 
                             # 发送节点结果
                             for node_result in engine.get_node_results():
@@ -2053,6 +2117,14 @@ async def execute_workflow(
         )
         await db.refresh(execution)
         result_ok = execution.status == "completed"
+        if result_ok:
+            _schedule_workflow_sample(
+                organization_id=effective_org_id,
+                user_id=current_user.id,
+                execution_id=execution.id,
+                input_data=input_data,
+                payload=result if isinstance(result, dict) else {},
+            )
 
         return {
             "success": result_ok,
