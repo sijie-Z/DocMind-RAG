@@ -55,7 +55,7 @@ FINAL_SYSTEM_PROMPT = (
 只返回最终正文，不输出质量审查、预算账目或这些指令。
 
 """
-    + untrusted.INSTRUCTION_HIERARCHY
+    + untrusted.CANONICAL_POLICY_BLOCK
 )
 
 
@@ -183,13 +183,31 @@ class _EvidenceEntry:
     status: str = ""
     source: dict[str, Any] | None = None
 
+    def _spotlight_source(self) -> str:
+        """H-09：证据内容一律作为不可信数据进入综合提示词。
+
+        - ``source_evidence`` 来自检索文档 → ``document``；
+        - 普通工具输出 → ``tool``；
+        - 步骤局部结论 → ``step``（仍可能转述不可信文档/工具内容）。
+        """
+        return {
+            "source_evidence": "document",
+            "tool_result": "tool",
+            "step_result": "step",
+        }.get(self.kind, "tool")
+
     def payload(self, content: str | None = None) -> dict[str, Any]:
+        raw_content = self.content if content is None else content
         payload: dict[str, Any] = {
             "step_id": self.step_id,
             "kind": self.kind,
             "key": self.key,
             "status": self.status,
-            "content": self.content if content is None else content,
+            # H-09：截断/trim 之后仍在数据边界内；伪造的闭合标签由
+            # wrap_untrusted 中性化，不能越界成指令。这里刻意用强制包裹而
+            # 不是 ensure_spotlighted：证据内容即使以伪造的 <untrusted>
+            # 开头也不能被当作“已包裹”而逃逸出数据边界。
+            "content": untrusted.wrap_untrusted(raw_content, self._spotlight_source()),
         }
         if self.tool_call_id:
             payload["tool_call_id"] = self.tool_call_id
