@@ -34,6 +34,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import (
     coerce_org_id,
+    get_bound_api_key_org_id,
     get_current_user,
     get_user_org_id,
     is_platform_admin,
@@ -179,6 +180,10 @@ async def _load_rule_for_admin(db: AsyncSession, current_user: User, rule_id: st
     """按 id 加载规则并做管理权限校验；跨组织一律 404（不泄露存在性）。"""
     rule = await db.get(WebhookRule, rule_id)
     if rule is None:
+        raise NotFoundError("Webhook 规则不存在")
+    # 批次八十复审 H02：绑定 key 的组织边界先于超管旁路。
+    bound_key_org_id = get_bound_api_key_org_id(current_user)
+    if bound_key_org_id is not None and rule.org_id != bound_key_org_id:
         raise NotFoundError("Webhook 规则不存在")
     if is_platform_admin(current_user):
         return rule

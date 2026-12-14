@@ -2042,13 +2042,17 @@ async def list_paused_executions(
     items: list[dict[str, Any]] = []
     for execution, workflow_name in rows:
         creator_id = trigger_creators.get(execution.id)
-        if (
-            not current_user.is_superuser
-            and creator_id is not None
-            and creator_id != current_user.id
-            and not paused_admin
-        ):
-            continue
+        if not current_user.is_superuser and not paused_admin:
+            if creator_id is not None:
+                if creator_id != current_user.id:
+                    continue
+            else:
+                # 批次八十复审 H04：手工（含管理员代执行）的暂停运行只对
+                # 执行主体本人或组织管理员可见，不能把 resume_token 暴露给
+                # 仅仅是工作流作者的成员。
+                executed_by = getattr(execution, "executed_by", None)
+                if executed_by is None or int(executed_by) != int(current_user.id):
+                    continue
         if await expire_overdue_paused(db, execution):
             await audit_service.log_activity(
                 current_user.id,

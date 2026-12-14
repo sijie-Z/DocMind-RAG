@@ -22,7 +22,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401
-from app.api.v1.endpoints.organization_settings import _ensure_membership
+from app.api.v1.endpoints.im_gateway import _load_channel_for_admin
+from app.api.v1.endpoints.organization_settings import _ensure_membership, _ensure_scim_admin
 from app.api.v1.endpoints.organizations import _ensure_org_membership
 from app.api.v1.endpoints.outbound_webhooks import _ensure_outbound_admin
 from app.core.config import settings
@@ -30,7 +31,13 @@ from app.core.database import Base, get_db
 from app.core.security import get_current_user, is_org_admin, permission_required
 from app.exceptions import AuthorizationError, NotFoundError
 from app.main import app
-from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
+from app.models.document import (
+    Document,
+    DocumentChunk,
+    DocumentStatus,
+    DocumentType,
+    DocumentVisibility,
+)
 from app.models.rbac import PermissionType
 from app.models.user import User
 from app.models.user_audit import UserLoginSession
@@ -104,6 +111,36 @@ async def test_bound_api_key_superuser_cannot_manage_other_org(monkeypatch):
         await _ensure_outbound_admin(
             _FakeDb(), user, ORG_B, permission=PermissionType.UPDATE_ORGANIZATION
         )
+
+
+@pytest.mark.asyncio
+async def test_bound_key_superuser_cannot_manage_other_org_scim_or_im(monkeypatch):
+    """H02 residual: SCIM token admin and IM channel admin must honor key org."""
+    monkeypatch.setattr(settings, "SCIM_ENABLED", True)
+    user = _bound_superuser(ORG_A)
+
+    class _ScimDb:
+        async def get(self, _model, org_id):
+            return SimpleNamespace(id=org_id)
+
+    with pytest.raises(NotFoundError):
+        await _ensure_scim_admin(_ScimDb(), user, ORG_B)
+    # 绑定组织本身仍可由平台超管 key 管理（不放宽也不误伤）。
+    assert await _ensure_scim_admin(_ScimDb(), user, ORG_A) is None
+
+    class _ImDb:
+        async def get(self, _model, channel_id):
+            return SimpleNamespace(id=channel_id, organization_id=ORG_B)
+
+    with pytest.raises(NotFoundError):
+        await _load_channel_for_admin(_ImDb(), user, "channel-b")
+
+    class _ImDbOwn:
+        async def get(self, _model, channel_id):
+            return SimpleNamespace(id=channel_id, organization_id=ORG_A)
+
+    channel = await _load_channel_for_admin(_ImDbOwn(), user, "channel-a")
+    assert channel.organization_id == ORG_A
 
 
 def _chunk(document_id: str, chunk_id: str, org_id: int):
@@ -192,6 +229,106 @@ async def test_citation_verification_is_tenant_scoped_and_requires_identity(db_f
         )
         assert len(verified) == 1 and verified[0]["citation_verification"] == "verified"
 
+        # 版本 / chunk hash / 指纹任一缺失都不得「用存储行补全」后 verified。
+        for field in ("document_version", "chunk_sha256", "document_process_fingerprint"):
+            incomplete = _forged_result(DOC_A, CHUNK_A)
+            incomplete.pop(field)
+            assert (
+                await verify_retrieval_results(
+                    [incomplete],
+                    query="核验",
+                    mode=STRICT,
+                    organization_id=ORG_A,
+                    db=session,
+                    surface=f"test_missing_{field}",
+                )
+                == []
+            ), f"缺 {field} 的引用必须拒绝"
+
+
+@pytest.mark.asyncio
+async def test_citation_verification_enforces_document_status_and_acl(db_factory):
+    """非 INDEXED/停用/私有未授权文档不得作为可核验证据。"""
+    factory, _engine = db_factory
+    async with factory() as session:
+        doc = Document(
+            id="doc-acl",
+            filename="acl.md",
+            file_path="acl.md",
+            file_size=1,
+            file_type=DocumentType.TXT,
+            status=DocumentStatus.INDEXED,
+            organization_id=ORG_A,
+            uploaded_by=2,
+            visibility=DocumentVisibility.PRIVATE,
+            version_seq=1,
+            content_sha256=CONTENT_SHA,
+        )
+        chunk = DocumentChunk(
+            id="chunk-acl",
+            document_id="doc-acl",
+            document_version=1,
+            chunk_sha256=chunk_text_sha256(TEXT),
+            chunk_index=0,
+            chunk_text=TEXT,
+            original_text=TEXT,
+            chunk_length=len(TEXT),
+        )
+        session.add_all([doc, chunk])
+        await session.commit()
+
+        # 私有文档：非上传者且无 grant 的 viewer 不能核验。
+        denied = await verify_retrieval_results(
+            [_forged_result("doc-acl", "chunk-acl")],
+            query="核验",
+            mode=STRICT,
+            organization_id=ORG_A,
+            viewer_user_id=1,
+            db=session,
+            surface="test_private_denied",
+        )
+        assert denied == []
+        # 上传者本人可以核验。
+        owner = await verify_retrieval_results(
+            [_forged_result("doc-acl", "chunk-acl")],
+            query="核验",
+            mode=STRICT,
+            organization_id=ORG_A,
+            viewer_user_id=2,
+            db=session,
+            surface="test_private_owner",
+        )
+        assert owner and owner[0]["citation_verification"] == "verified"
+
+        # 停用文档立即失去证据资格。
+        doc.is_enabled = False
+        await session.commit()
+        disabled = await verify_retrieval_results(
+            [_forged_result("doc-acl", "chunk-acl")],
+            query="核验",
+            mode=STRICT,
+            organization_id=ORG_A,
+            viewer_user_id=2,
+            db=session,
+            surface="test_disabled",
+        )
+        assert disabled == []
+
+        # 非 INDEXED 状态同样拒绝。
+        doc.is_enabled = True
+        doc.status = DocumentStatus.PENDING
+        await session.commit()
+        not_indexed = await verify_retrieval_results(
+            [_forged_result("doc-acl", "chunk-acl")],
+            query="核验",
+            mode=STRICT,
+            organization_id=ORG_A,
+            viewer_user_id=2,
+            db=session,
+            surface="test_not_indexed",
+        )
+        assert not_indexed == []
+
 
 @pytest.mark.asyncio
 async def test_workflow_author_cannot_read_admin_execution_detail(db_factory):
@@ -251,7 +388,12 @@ async def test_workflow_author_cannot_read_admin_execution_detail(db_factory):
         transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             denied = await client.get("/api/v1/workflows/executions/1")
+            paused_list = await client.get("/api/v1/workflows/executions/paused")
         assert denied.status_code == 404, "工作流作者不得读取管理员代执行的详情"
+        assert paused_list.status_code == 200, paused_list.text
+        assert paused_list.json()["data"]["items"] == [], (
+            "暂停列表也不得向工作流作者暴露他人执行的 resume_token"
+        )
 
         root = SimpleNamespace(
             id=2, organization_id=ORG_A, is_superuser=True, is_active=True, role="admin"
@@ -260,10 +402,15 @@ async def test_workflow_author_cannot_read_admin_execution_detail(db_factory):
         transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             allowed = await client.get("/api/v1/workflows/executions/1")
+            paused_admin = await client.get("/api/v1/workflows/executions/paused")
         assert allowed.status_code == 200, allowed.text
         data = allowed.json()["data"]
         assert data["output_data"] == {"private": "admin-only"}
         assert data["resume_token"] == "secret-resume-token"
+        assert paused_admin.status_code == 200
+        admin_items = paused_admin.json()["data"]["items"]
+        assert [item["id"] for item in admin_items] == [1]
+        assert admin_items[0]["resume_token"] == "secret-resume-token"
     finally:
         app.dependency_overrides.clear()
 
@@ -360,6 +507,24 @@ async def test_ws_handshake_enforces_password_anchor_and_session_revocation(
         assert ws_session.closed == (4001, ws_auth.WS_REASON_TOKEN_REVOKED)
     finally:
         redis_module._holder._client = None
+
+
+@pytest.mark.asyncio
+async def test_upload_chunk_cleans_temp_on_processing_failure(tmp_path, monkeypatch):
+    """合并/处理失败不得永久占用 UPLOAD_TEMP_DIR（H10 临时文件清理）。"""
+    from app.services.file_service import FileUploadService
+
+    monkeypatch.setattr(settings, "UPLOAD_TEMP_DIR", str(tmp_path))
+    service = FileUploadService()
+
+    async def _boom(*_args, **_kwargs):
+        raise RuntimeError("parse failed")
+
+    monkeypatch.setattr(service, "_process_merged_file", _boom)
+    file_hash = "a" * 64
+    with pytest.raises(HTTPException):
+        await service.upload_chunk(b"x", 0, 1, "a.txt", file_hash, "1", "1")
+    assert not (tmp_path / file_hash).exists(), "失败路径残留分块临时目录"
 
 
 @pytest.mark.asyncio

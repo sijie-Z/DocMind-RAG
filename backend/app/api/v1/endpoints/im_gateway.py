@@ -45,6 +45,7 @@ from app.core.error_mapping import resolve_request_id
 from app.core.log_safety import log_safe
 from app.core.security import (
     coerce_org_id,
+    get_bound_api_key_org_id,
     get_current_user,
     get_user_org_id,
     is_platform_admin,
@@ -210,6 +211,10 @@ async def _load_channel_for_admin(
 ) -> IMChannelConfig:
     channel = await db.get(IMChannelConfig, channel_id)
     if channel is None:
+        raise NotFoundError("IM 渠道不存在")
+    # 批次八十复审 H02：绑定 key 的组织边界先于超管旁路。
+    bound_key_org_id = get_bound_api_key_org_id(current_user)
+    if bound_key_org_id is not None and channel.organization_id != bound_key_org_id:
         raise NotFoundError("IM 渠道不存在")
     if is_platform_admin(current_user):
         return channel
@@ -657,7 +662,11 @@ async def list_channels(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    if organization_id is None and is_platform_admin(current_user):
+    if (
+        organization_id is None
+        and is_platform_admin(current_user)
+        and (get_bound_api_key_org_id(current_user) is None)
+    ):
         # 平台管理员全局健康视图：跨组织列表，仍只回掩码/配置状态，不读密钥。
         _ensure_admin_runtime()
         rows = (
