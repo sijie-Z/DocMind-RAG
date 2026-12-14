@@ -702,6 +702,8 @@ class KnowledgeSearchNodeExecutor(NodeExecutor):
     # （见 WorkflowEngine.get_executor），绝不从请求体（state["input"]）读取，
     # 防止任意用户通过 input.organization_id 跨租户读取知识库。
     organization_id: int | None = None
+    # 批次八十 P1：独立引用核验的 DB 会话工厂（由引擎注入）。
+    citation_session_factory: Any = None
 
     async def execute(self, state: WorkflowState) -> dict[str, Any]:
         from app.core.config import settings
@@ -750,6 +752,24 @@ class KnowledgeSearchNodeExecutor(NodeExecutor):
         docs, _ = await rag_service.search_knowledge_base(
             query, organization_id=organization_id, top_k=top_k, **retrieval_kwargs
         )
+
+        # 批次八十 P1：工作流知识面与 chat/search 同一独立核验。API/触发器
+        # 执行构造引擎时注入短会话工厂；strict 下回读存储原文失败的来源被
+        # 丢弃，compat 下显式降级 legacy。没有 DB 接缝的直接引擎构造（单测/
+        # 嵌入式调用）保持既有 provenance 过滤，不伪造 "verified"。
+        citation_factory = getattr(self, "citation_session_factory", None)
+        if citation_factory is not None and docs:
+            from app.services.citation_verification_service import verify_retrieval_results
+
+            async with citation_factory() as citation_db:
+                docs = await verify_retrieval_results(
+                    list(docs),
+                    query=query,
+                    mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+                    organization_id=organization_id,
+                    db=citation_db,
+                    surface="workflow_knowledge",
+                )
 
         # 过滤低相关性结果
         filtered_docs = [d for d in docs if d.get("score", 0) >= score_threshold]
@@ -1469,6 +1489,7 @@ class WorkflowEngine:
         checkpoint_callback: Callable[[dict[str, Any]], Any] | None = None,
         node_run_callback: Callable[[dict[str, Any]], Any] | None = None,
         cancel_check: Callable[[], Any] | None = None,
+        citation_session_factory: Callable[[], Any] | None = None,
         failure_strategy: str | None = None,
         max_concurrency: int | None = None,
         timeout_seconds: int | None = None,
@@ -1543,6 +1564,10 @@ class WorkflowEngine:
         self._nodes_since_checkpoint = 0
         self.heartbeat_callback: Callable[[], Any] | None = None
         self.cancel_check = cancel_check
+        # 批次八十 P1：知识库节点的独立引用核验会话工厂。由 API/触发器执行
+        # 注入（短会话），节点执行时回读 document_chunks.original_text；None
+        # 表示该引擎没有 DB 接缝（单元测试/嵌入式调用），不伪造核验结果。
+        self.citation_session_factory = citation_session_factory
         strategy = failure_strategy or getattr(workflow_config, "failure_strategy", "continue")
         self.failure_strategy = "fail_fast" if str(strategy).lower() == "fail_fast" else "continue"
         # 并发上限：作者 max_concurrency 只能收紧服务端上限。
@@ -1788,6 +1813,8 @@ class WorkflowEngine:
         if isinstance(executor, KnowledgeSearchNodeExecutor):
             executor.organization_id = self.organization_id
             executor.user_id = self.user_id
+            # 批次八十 P1：把独立核验的 DB 会话工厂下发给知识检索节点。
+            executor.citation_session_factory = self.citation_session_factory
         # 安全修复（A1）：记忆节点的租户上下文由引擎注入，节点配置不可控，
         # 命名空间由 memory_service 按 (org, user, agent) 拼装。
         if isinstance(executor, MemoryNodeExecutor):
@@ -2445,12 +2472,20 @@ class WorkflowEngine:
         if self.cancel_check is None:
             return
         try:
-            await self.cancel_check()
+            decision = await self.cancel_check()
         except WorkflowCancelledError:
             self.cancelled = True
             raise
         except Exception:  # noqa: BLE001 — 取消检查旁路，DB 抖动不打断执行
             logger.warning("工作流取消检查失败（按未取消继续）", exc_info=True)
+            return
+        # 批次八十 P1：手动执行的 cancel_check 通过抛 WorkflowCancelledError 表达
+        # 取消；触发器执行的 cancel_check 读取 workflow_executions.status 并返回
+        # bool。此前这里丢弃返回值，触发器取消后引擎继续执行副作用，调度器再把
+        # 迟到的 success 写回 trigger run。两种契约都必须生效。
+        if decision:
+            self.cancelled = True
+            raise WorkflowCancelledError("工作流执行已取消")
 
     def _propagate_skips(self) -> None:
         """条件/失败分支未选中的边向下游传播 skip，避免 join 永等已死分支。"""

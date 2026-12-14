@@ -418,9 +418,21 @@ class WorkflowTriggerScheduler:
         积压会占满扫描窗口，其它组织永远进不了本 tick（队头阻塞）。用窗口
         函数给每个组织内部按 (next_run_at, id) 编号，再按 (org_rank, time)
         取前 N：每个组织先出第一条，再出第二条……，扫描有界且跨组织公平。
+
+        批次八十：窗口函数此前覆盖**全部**到点行（``WHERE next_run_at <= now``
+        再全量排序）。积压上千行时每个 tick 都要物化/排序所有到点行。现在
+        先用 ``(enabled, next_run_at)`` 索引做**有界候选扫描**（LIMIT
+        ``batch * 4``），再只在候选窗口内做组织轮转。窗口外的组织最多被
+        积压组织延迟几个 tick；每次领取都会把 ``next_run_at`` 推进到未来，
+        队列会持续收敛，且单次 DB 工作量恒有上界。
         """
         batch = max(1, int(settings.WORKFLOW_TRIGGER_SCAN_BATCH))
-        ranked = (
+        # 候选窗口至少覆盖 batch 行，再乘 4 留出跨组织轮转空间；上限防止
+        # 配置异常把内存/排序放大到无界。刻意不在 SQL 里用 row_number()：
+        # 窗口函数会在 LIMIT 之前对**全部**到点行计算，仍是无界排序；候选
+        # 扫描只按索引序取有界行，轮转在 Python 内完成。
+        candidate_limit = max(batch, min(batch * 4, 10_000))
+        candidates = (
             select(
                 WorkflowTrigger.id.label("id"),
                 WorkflowTrigger.organization_id.label("organization_id"),
@@ -429,12 +441,6 @@ class WorkflowTriggerScheduler:
                 WorkflowTrigger.timezone.label("timezone"),
                 WorkflowTrigger.next_run_at.label("next_run_at"),
                 WorkflowTrigger.input_mapping_json.label("input_mapping_json"),
-                func.row_number()
-                .over(
-                    partition_by=WorkflowTrigger.organization_id,
-                    order_by=(WorkflowTrigger.next_run_at, WorkflowTrigger.id),
-                )
-                .label("org_rank"),
             )
             .join(Workflow, Workflow.id == WorkflowTrigger.workflow_id)
             .join(User, User.id == WorkflowTrigger.created_by)
@@ -446,23 +452,36 @@ class WorkflowTriggerScheduler:
                 Workflow.is_active.is_(True),
                 User.is_active.is_(True),
             )
-            .subquery("due_triggers")
+            .order_by(WorkflowTrigger.next_run_at, WorkflowTrigger.id)
+            .limit(candidate_limit)
         )
         async with self._session() as db:
-            result = await db.execute(
-                select(
-                    ranked.c.id,
-                    ranked.c.organization_id,
-                    ranked.c.workflow_id,
-                    ranked.c.cron,
-                    ranked.c.timezone,
-                    ranked.c.next_run_at,
-                    ranked.c.input_mapping_json,
-                )
-                .order_by(ranked.c.org_rank, ranked.c.next_run_at, ranked.c.id)
-                .limit(batch)
-            )
-            return list(result.all())
+            result = await db.execute(candidates)
+            rows = list(result.all())
+        # 组织轮转：每个组织先出最早一条，再出第二条……。候选已按
+        # (next_run_at, id) 有界截断，因此本次排序/内存上界 = candidate_limit。
+        buckets: dict[int, list] = {}
+        org_order: list[int] = []
+        for row in rows:
+            org_key = int(row.organization_id)
+            if org_key not in buckets:
+                buckets[org_key] = []
+                org_order.append(org_key)
+            buckets[org_key].append(row)
+        selected: list = []
+        while len(selected) < batch:
+            progressed = False
+            for org_key in org_order:
+                bucket = buckets.get(org_key)
+                if not bucket:
+                    continue
+                selected.append(bucket.pop(0))
+                progressed = True
+                if len(selected) >= batch:
+                    break
+            if not progressed:
+                break
+        return selected
 
     # ── 原子领取 ────────────────────────────────────────────────────
 
@@ -588,17 +607,37 @@ class WorkflowTriggerScheduler:
         finished_at = None if outcome.status == "paused" else self.now()
         try:
             async with self._session() as db:
-                run = await db.get(WorkflowTriggerRun, claim.run_id)
-                if run is not None:
-                    run.status = outcome.status
-                    run.execution_id = outcome.execution_id
-                    run.attempts = attempts
-                    run.error = error_text
-                    run.finished_at = finished_at
-                trigger = await db.get(WorkflowTrigger, claim.trigger_id)
-                if trigger is not None:
-                    trigger.last_run_at = claim.fired_at
-                    trigger.last_status = outcome.status
+                # 批次八十 P1：终态 CAS。人工取消/拒绝经
+                # ``sync_trigger_run_status`` 可能已把运行记录置为 cancelled/
+                # failed；调度器不得用迟到的成功结果覆盖，也不得改写
+                # trigger.last_status。只有仍处于 running 的运行记录才能被本次
+                # 执行收口。
+                run_updated = await db.execute(
+                    update(WorkflowTriggerRun)
+                    .where(
+                        WorkflowTriggerRun.id == claim.run_id,
+                        WorkflowTriggerRun.status == "running",
+                    )
+                    .values(
+                        status=outcome.status,
+                        execution_id=outcome.execution_id,
+                        attempts=attempts,
+                        error=error_text,
+                        finished_at=finished_at,
+                    )
+                )
+                if run_updated.rowcount:
+                    trigger = await db.get(WorkflowTrigger, claim.trigger_id)
+                    if trigger is not None:
+                        trigger.last_run_at = claim.fired_at
+                        trigger.last_status = outcome.status
+                else:
+                    logger.info(
+                        "工作流触发器 %s 运行记录已终态（非 running），保留既有状态，"
+                        "丢弃本次 outcome=%s",
+                        claim.trigger_id,
+                        outcome.status,
+                    )
                 await db.commit()
         except Exception:  # noqa: BLE001 — 结果落库失败不能吞掉日志
             logger.exception("工作流触发器 %s 运行结果落库失败", claim.trigger_id)

@@ -549,7 +549,13 @@ async def execute_trigger(
             await s.commit()
 
     async def cancel_check() -> bool:
-        """取消/拒绝后尽快停止执行（与手动执行同一 cancel check 语义）。"""
+        """取消/拒绝后尽快停止执行（与手动执行同一 cancel check 语义）。
+
+        契约（批次八十）：返回 ``True`` 表示已取消。引擎两种契约都支持——
+        手动路径抛 ``WorkflowCancelledError``，触发器路径返回 bool；引擎在
+        每个超步前检查，返回 True 即抛取消错误并在 result 中给出
+        ``status=cancelled``。
+        """
         async with factory() as s:
             status = (
                 await s.execute(
@@ -590,6 +596,8 @@ async def execute_trigger(
         checkpoint_callback=checkpoint_cb,
         node_run_callback=node_run_cb,
         cancel_check=cancel_check,
+        # 批次八十 P1：知识库节点独立引用核验使用短会话（运行期间不占连接）。
+        citation_session_factory=factory,
     )
     if hasattr(engine, "set_heartbeat_callback"):
         engine.set_heartbeat_callback(heartbeat_cb)
