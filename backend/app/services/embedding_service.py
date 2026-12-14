@@ -149,6 +149,12 @@ class EmbeddingService:
             # 「VECTOR_DIMENSION 已过期」的漂移，维度校验才是数据正确性防线）。
             params["dimensions"] = self.dimension
         response = await self.client.embeddings.create(**params)
+        # H-05/M-17：在线 embedding 的 provider usage 此前被丢弃。归因上下文
+        # 存在时（用户检索 / 公开 KB 匿名检索）按 org/user 记账；索引期无归因
+        # 时 record_response_usage 自动 no-op，行为与旧版一致。
+        from app.core.llm_usage import record_response_usage
+
+        await record_response_usage(response, model=self.model)
         vectors = [data.embedding for data in response.data]
         self._ensure_dimensions(vectors)
         return vectors

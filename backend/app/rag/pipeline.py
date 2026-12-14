@@ -208,6 +208,7 @@ class RAGPipeline:
         degradation_sink: dict | None = None,
         rerank_status_sink: dict | None = None,
         enable_llm_rewrite: bool = True,
+        usage_attribution: LLMUsageAttribution | None = None,
     ) -> tuple[list[dict[str, Any]], dict | None]:
         """检索入口：统一记录「每次检索返回条数」指标（含失败=0 次）。
 
@@ -223,6 +224,15 @@ class RAGPipeline:
         LLM 查询改写——没有真实用户可归因，也不能让匿名流量免费消耗服务端
         token；用户面检索保持默认 True。
 
+        usage_attribution（批次八十一 H-05）：显式指定本次检索的 provider
+        usage 归属。匿名公开 KB 没有 viewer_user_id，但仍会触发在线 query
+        embedding 与付费 rerank；调用方传入
+        ``LLMUsageAttribution(organization_id=...,
+        user_id=publication.created_by, source="public_kb_search", ...)``
+        让这些成本进入 ``token_usage_records``，组织月度硬停才能感知。
+        显式归因优先于 viewer_user_id 推导；两者都缺省时保持旧行为（内部
+        任务不记账）。
+
         degradation_sink（批次五十九）：可选可变字典；本次检索发生**部分降级**
         （重排全链失败回退原序 / 部分子查询或检索臂失败但仍有结果）时，写入
         只含机器码的结构化降级信息。正常路径与故障上抛路径不写，调用方可据
@@ -231,10 +241,12 @@ class RAGPipeline:
         记录放在 pipeline 最低层而不是 facade：Agent 工作流等路径直接调用本方法，
         若只在 facade 记录，avg_docs_per_query 的人群会小于 retrieval_total。
         """
-        # H-05：检索期查询分解 / HyDE / LLM rerank 的 provider usage 统一归因到
-        # 发起检索的组织与用户（viewer_user_id；请求编号由请求 contextvar 补齐）。
-        # 无 viewer 的内部任务不写 usage（token_usage_records.user_id 非空），
-        # 不能把成本记到任意用户或 0 号用户上。
+        # H-05：检索期查询分解 / HyDE / LLM rerank / 在线 query embedding 的
+        # provider usage 统一归因到发起检索的组织与用户（viewer_user_id；请求
+        # 编号由请求 contextvar 补齐）。匿名公开 KB 没有 viewer，由调用方通过
+        # usage_attribution 显式归属到发布创建人；两者都缺省的内部任务不写
+        # usage（token_usage_records.user_id 非空），不能把成本记到任意用户
+        # 或 0 号用户上。
         attribution_user_id: int | None = None
         if viewer_user_id is not None:
             try:
@@ -246,16 +258,17 @@ class RAGPipeline:
         except (TypeError, ValueError):
             attribution_org_id = None
 
-        usage_ctx = (
-            llm_usage_attribution(
-                LLMUsageAttribution(
-                    organization_id=attribution_org_id,
-                    user_id=attribution_user_id,
-                    source="rag_retrieval",
-                    feature="rag_retrieval",
-                )
+        effective_attribution: LLMUsageAttribution | None = usage_attribution
+        if effective_attribution is None and attribution_user_id is not None:
+            effective_attribution = LLMUsageAttribution(
+                organization_id=attribution_org_id,
+                user_id=attribution_user_id,
+                source="rag_retrieval",
+                feature="rag_retrieval",
             )
-            if attribution_user_id is not None
+        usage_ctx = (
+            llm_usage_attribution(effective_attribution)
+            if effective_attribution is not None
             else nullcontext()
         )
         # F5 兼容：默认 True 的既有调用保持原签名（不向测试替身/子类传新关键字）。

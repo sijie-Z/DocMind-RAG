@@ -199,7 +199,7 @@ async def test_public_kb_search_wiring_drops_tampered_snapshot(monkeypatch):
 
     results = await public_kb_service.public_search(
         _VerificationOnlySession(),
-        publication=SimpleNamespace(organization_id=1),
+        publication=SimpleNamespace(id="pub-wire", organization_id=1, created_by=1),
         query="引用",
         top_k=5,
     )
@@ -275,7 +275,7 @@ async def test_public_kb_chat_wiring_drops_tampered_snapshot(monkeypatch):
 
     context, citations = await public_kb_service.public_chat_context(
         _VerificationOnlySession(),
-        publication=SimpleNamespace(organization_id=1),
+        publication=SimpleNamespace(id="pub-wire", organization_id=1, created_by=1),
         query="引用",
         top_k=5,
     )
