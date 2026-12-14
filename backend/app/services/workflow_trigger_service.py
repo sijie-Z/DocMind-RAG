@@ -355,6 +355,47 @@ async def _finalize_execution(
         await db.commit()
 
 
+async def _claim_execution_start(
+    factory: async_sessionmaker[AsyncSession],
+    execution_id: int,
+    *,
+    workflow_id: int,
+    lease_token: str,
+) -> str | None:
+    """CAS pending -> running；返回 None 表示领取成功，否则返回当前状态。
+
+    批次八十复审：执行记录创建后、首跑租约落地前可能已被人工取消/拒绝。
+    无条件 UPDATE 会把 cancelled 覆盖回 running 并继续执行副作用。
+    """
+    async with factory() as db:
+        result = await db.execute(
+            update(WorkflowExecution)
+            .where(
+                WorkflowExecution.id == execution_id,
+                WorkflowExecution.status == "pending",
+            )
+            .values(
+                status="running",
+                started_at=utcnow(),
+                resume_token=lease_token,
+                checkpoint_json={
+                    "status": "running",
+                    "workflow_id": workflow_id,
+                    "saved_at": datetime.now(UTC).isoformat(),
+                },
+            )
+        )
+        await db.commit()
+        if result.rowcount:
+            return None
+        current_status = (
+            await db.execute(
+                select(WorkflowExecution.status).where(WorkflowExecution.id == execution_id)
+            )
+        ).scalar_one_or_none()
+        return str(current_status) if current_status is not None else "missing"
+
+
 async def _record_usage(
     engine: Any, factory: async_sessionmaker[AsyncSession], *, org_id: int | None, user_id: int
 ) -> None:
@@ -549,7 +590,13 @@ async def execute_trigger(
             await s.commit()
 
     async def cancel_check() -> bool:
-        """取消/拒绝后尽快停止执行（与手动执行同一 cancel check 语义）。"""
+        """取消/拒绝后尽快停止执行（与手动执行同一 cancel check 语义）。
+
+        契约（批次八十）：返回 ``True`` 表示已取消。引擎两种契约都支持——
+        手动路径抛 ``WorkflowCancelledError``，触发器路径返回 bool；引擎在
+        每个超步前检查，返回 True 即抛取消错误并在 result 中给出
+        ``status=cancelled``。
+        """
         async with factory() as s:
             status = (
                 await s.execute(
@@ -560,22 +607,24 @@ async def execute_trigger(
 
     # 首跑租约：暂停/恢复端点按既有语义识别 running 租约。
     lease_token = f"lease:{secrets.token_urlsafe(16)}"
-    async with factory() as db:
-        await db.execute(
-            update(WorkflowExecution)
-            .where(WorkflowExecution.id == execution_id)
-            .values(
-                status="running",
-                started_at=utcnow(),
-                resume_token=lease_token,
-                checkpoint_json={
-                    "status": "running",
-                    "workflow_id": workflow_id,
-                    "saved_at": datetime.now(UTC).isoformat(),
-                },
+    start_status = await _claim_execution_start(
+        factory,
+        execution_id,
+        workflow_id=workflow_id,
+        lease_token=lease_token,
+    )
+    if start_status is not None:
+        if start_status in {"cancelled", "rejected"}:
+            return TriggerExecutionOutcome(
+                "cancelled",
+                execution_id,
+                error="执行在启动前已被取消",
             )
+        return TriggerExecutionOutcome(
+            "failed",
+            execution_id,
+            error=f"执行状态不可启动（{start_status}）",
         )
-        await db.commit()
 
     from app.services.workflow_engine import WorkflowEngine
 
@@ -590,6 +639,8 @@ async def execute_trigger(
         checkpoint_callback=checkpoint_cb,
         node_run_callback=node_run_cb,
         cancel_check=cancel_check,
+        # 批次八十 P1：知识库节点独立引用核验使用短会话（运行期间不占连接）。
+        citation_session_factory=factory,
     )
     if hasattr(engine, "set_heartbeat_callback"):
         engine.set_heartbeat_callback(heartbeat_cb)

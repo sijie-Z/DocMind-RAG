@@ -329,17 +329,20 @@ class AuthService:
                 )
         user.token_organization_id = token_org_id
 
-        # 批次七十八：组织强制 MFA 的受限会话。token 带 claim 时只放行 MFA
-        # 绑定/登出/读身份端点；限制按 **DB 实时策略** 重算（F4/F5）：
+        # 批次七十八：组织强制 MFA 的受限会话。
+        # 批次八十 P1：不再以 token 是否携带 ``mfa_enrollment_required`` claim
+        # 作为门禁前提。策略上线前签发或经刷新/SSO 路径产生的旧 token 可能没有
+        # 该 claim，此前会绕过 HTTP 业务门禁直到过期。现在所有 JWT 业务请求都按
+        # **DB 实时策略**重算：
         # - 用户完成绑定 → 解除；
         # - 组织关闭 require_mfa → 解除（即使 token 仍带旧 claim）；
         # - 多组织用户任一成员组织强制 → 继续限制。
-        if bool(payload.get("mfa_enrollment_required")):
+        # 允许路径（MFA 绑定/登出/读身份）与直接调用（无 Request）先短路，避免
+        # 对每个请求做无谓的身份策略查询。
+        if not _mfa_enrollment_path_allowed(request):
             from app.services.mfa_service import mfa_service
 
-            if await mfa_service.is_enrollment_required(
-                db, user
-            ) and not _mfa_enrollment_path_allowed(request):
+            if await mfa_service.is_enrollment_required(db, user):
                 raise MFAEnrollmentRequiredError(
                     detail={
                         "mfa_enrollment_required": True,

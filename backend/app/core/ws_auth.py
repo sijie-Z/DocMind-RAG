@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 
 from fastapi import WebSocket
 from sqlalchemy import select
@@ -25,7 +26,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.organization import user_organization
 from app.models.user import User
-from app.services.auth_service import auth_service
+from app.models.user_audit import UserLoginSession
+from app.services.auth_service import auth_service, token_predates_password_change
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,8 @@ class WsUserState:
     # 批次十四 C4：配额超管旁路按**每条消息**的实时角色判定（握手后降权
     # 不应继续旁路）。默认 False 保持既有构造点/测试替身的安全默认。
     is_superuser: bool = False
+    # 批次八十 H08：改密/重置后的令牌锚点；WS 握手与 HTTP 同口径校验。
+    password_changed_at: datetime | None = None
 
 
 def _clean_token(raw: str) -> str:
@@ -114,9 +118,13 @@ async def _load_user_state(db: AsyncSession, user_id: int) -> WsUserState | None
     """
     row = (
         await db.execute(
-            select(User.id, User.is_active, User.organization_id, User.is_superuser).where(
-                User.id == user_id
-            )
+            select(
+                User.id,
+                User.is_active,
+                User.organization_id,
+                User.is_superuser,
+                User.password_changed_at,
+            ).where(User.id == user_id)
         )
     ).first()
     if row is None:
@@ -126,6 +134,7 @@ async def _load_user_state(db: AsyncSession, user_id: int) -> WsUserState | None
         is_active=bool(row.is_active),
         organization_id=row.organization_id,
         is_superuser=bool(getattr(row, "is_superuser", False)),
+        password_changed_at=getattr(row, "password_changed_at", None),
     )
 
 
@@ -205,6 +214,33 @@ async def _authenticate_ws(websocket: WebSocket, db: AsyncSession) -> WsUserStat
                 token_org_id,
             )
             await close_ws(websocket, WS_CLOSE_AUTH_FAILED, WS_REASON_ORG_MEMBERSHIP)
+            return None
+
+    # 批次八十 H08：WS 握手补齐 HTTP 侧的令牌生命周期校验，避免长连接
+    # 成为改密/重置/下线设备后的旁路：
+    # - iat 早于 password_changed_at 的 access token 立即失效；
+    # - 绑定登录会话的 token 必须对应仍 active 的 UserLoginSession。
+    if token_predates_password_change(payload, user):
+        logger.warning("WebSocket 认证失败：用户 %s 的令牌早于密码变更", user_id)
+        await close_ws(websocket, WS_CLOSE_AUTH_FAILED, WS_REASON_TOKEN_REVOKED)
+        return None
+    session_id = payload.get("session_id")
+    if session_id is not None:
+        try:
+            sid = int(session_id)
+        except (TypeError, ValueError):
+            await close_ws(websocket, WS_CLOSE_AUTH_FAILED, WS_REASON_INVALID_TOKEN)
+            return None
+        session_row = (
+            await db.execute(select(UserLoginSession).where(UserLoginSession.id == sid))
+        ).scalar_one_or_none()
+        if (
+            session_row is None
+            or not session_row.is_active
+            or int(session_row.user_id) != int(user.id)
+        ):
+            logger.warning("WebSocket 认证失败：用户 %s 的登录会话 %s 已失效", user_id, sid)
+            await close_ws(websocket, WS_CLOSE_AUTH_FAILED, WS_REASON_TOKEN_REVOKED)
             return None
 
     # 批次七十八 F2：组织强制 MFA 的受限会话不得经 WS 聊天/通知绕过 HTTP

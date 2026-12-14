@@ -1,7 +1,7 @@
 <template>
   <footer class="absolute bottom-0 left-0 right-0 p-4 md:p-6 bg-gradient-to-t from-gray-50 via-gray-50 to-transparent dark:from-gray-950 dark:via-gray-950 transition-colors duration-300">
     <div class="max-w-3xl mx-auto relative">
-      <!-- Stop generation button -->
+      <!-- Stop generation button（仅流式期间渲染；E2E 以 count=0 判定已结束） -->
       <div v-if="isLoading" class="absolute -top-12 left-1/2 -translate-x-1/2">
         <n-button
           round

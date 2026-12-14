@@ -52,9 +52,24 @@ def parse_message_meta(raw: Any) -> dict[str, Any]:
 
 
 async def load_current_chunk_state(
-    db: AsyncSession, chunk_ids: list[str]
+    db: AsyncSession,
+    chunk_ids: list[str],
+    *,
+    organization_id: int | None = None,
+    viewer_user_id: int | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Return ``{chunk_id: {chunk_sha256, document_version, text}}``.
+
+    ``organization_id`` adds the tenant predicate used by citation
+    verification (批次八十 H03): a retrieval snapshot from another tenant must
+    never be able to "verify" itself against a chunk id it does not own.
+    Read-path stale enrichment omits it for compatibility with stored
+    citations that were already ACL-filtered at write time.
+
+    批次八十复审 additionally requires the current document to be INDEXED +
+    enabled and (when ``viewer_user_id`` is given) visible to that viewer:
+    organization-visible, uploader, or explicit ``document_acl`` grant.
+    A revoked/disabled/private document can no longer verify a citation.
 
     ``chunk_ids`` may exceed one SQL ``IN`` list: process all unique ids in
     batches. Truncating here would make every citation past the cap look like
@@ -63,9 +78,42 @@ async def load_current_chunk_state(
     ids = [chunk_id for chunk_id in dict.fromkeys(chunk_ids) if chunk_id]
     if not ids:
         return {}
+    from sqlalchemy import or_
+
+    from app.models.document import (
+        DocumentAcl,
+        DocumentStatus,
+        DocumentVisibility,
+    )
+
     state: dict[str, dict[str, Any]] = {}
     for start in range(0, len(ids), MAX_ENRICH_CHUNKS):
         batch = ids[start : start + MAX_ENRICH_CHUNKS]
+        conditions = [
+            DocumentChunk.id.in_(batch),
+            Document.status == DocumentStatus.INDEXED,
+            Document.is_enabled.is_(True),
+        ]
+        if organization_id is not None:
+            conditions.append(Document.organization_id == int(organization_id))
+        if viewer_user_id is not None:
+            viewer_id = int(viewer_user_id)
+            granted = (
+                select(DocumentAcl.document_id)
+                .where(
+                    DocumentAcl.subject_type == "user",
+                    DocumentAcl.subject_id == viewer_id,
+                )
+                .scalar_subquery()
+            )
+            conditions.append(
+                or_(
+                    Document.visibility.is_(None),
+                    Document.visibility != DocumentVisibility.PRIVATE,
+                    Document.uploaded_by == viewer_id,
+                    Document.id.in_(granted),
+                )
+            )
         rows = (
             await db.execute(
                 select(
@@ -79,7 +127,7 @@ async def load_current_chunk_state(
                     Document.content_sha256,
                 )
                 .join(Document, Document.id == DocumentChunk.document_id)
-                .where(DocumentChunk.id.in_(batch))
+                .where(*conditions)
             )
         ).all()
         for row in rows:

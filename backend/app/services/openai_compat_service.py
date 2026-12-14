@@ -282,8 +282,15 @@ async def retrieve_context(
     user_id: int,
     knowledge_base_id: str | None,
     top_k: int,
+    db: AsyncSession | None = None,
 ) -> list[dict[str, Any]]:
-    """检索；KB 范围与私有文档 ACL 都由既有 pipeline 统一执行。"""
+    """检索；KB 范围与私有文档 ACL 都由既有 pipeline 统一执行。
+
+    批次八十 P1：OpenAI 兼容面此前直接消费检索快照，绕过独立引用核验。
+    传入 ``db`` 时按 strict/compat 语义回读 ``document_chunks.original_text``
+    核验；strict 下无法证明的来源被丢弃，compat 下显式降级为 legacy。
+    不传 ``db`` 的旧调用（测试/内部）保持既有 best-effort 行为。
+    """
     results, _debug = await rag_service.search_knowledge_base(
         query,
         organization_id,
@@ -291,6 +298,18 @@ async def retrieve_context(
         knowledge_base_id=knowledge_base_id,
         viewer_user_id=user_id,
     )
+    if db is not None and results:
+        from app.services.citation_verification_service import verify_retrieval_results
+
+        results = await verify_retrieval_results(
+            list(results),
+            query=query,
+            mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+            organization_id=organization_id,
+            db=db,
+            viewer_user_id=user_id,
+            surface="openai_compat",
+        )
     return results or []
 
 

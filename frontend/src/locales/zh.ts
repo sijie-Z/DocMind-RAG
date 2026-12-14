@@ -4195,7 +4195,7 @@ export default {
       },
       loadFailed: '在线样本加载失败',
       empty: '还没有在线样本',
-      emptyHint: '启用采样并产生符合条件的运行 / 对话 / Agent / 工作流请求后，脱敏样本会出现在这里。',
+      emptyHint: '采样只处理管理员通过 POST /evaluation/sampling/capture 提交的样本；聊天 / Agent / 工作流的生产捕获尚未接入。',
       columns: {
         select: '选择',
         preview: '脱敏内容预览',

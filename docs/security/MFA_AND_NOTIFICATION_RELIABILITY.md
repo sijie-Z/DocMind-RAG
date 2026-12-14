@@ -22,6 +22,10 @@
   可用），无需重新登录；未完成前刷新 token 仍保持受限。
 - **关闭开关同样实时解除**：门禁不只看 token claim，而是重读当前组织策略；
   关闭 `require_mfa` 后，已签发的受限 token 立即恢复业务访问。
+- **策略上线前的旧 token 同样受门禁约束**：HTTP 业务请求不再以 token 是否
+  携带 `mfa_enrollment_required` claim 为前提，而是对**所有** JWT 业务请求
+  按 DB 实时策略重新判定；因此策略开启前签发、无 claim 的 access token
+  也会在下一个请求被 403 `MFA_ENROLLMENT_REQUIRED`（不再存在 claim 窗口）。
 - **多组织**：判定覆盖主组织 + `user_organization` 成员关系 + 组织角色关联；
   任一关联组织强制 MFA，即约束该用户（不只 primary org）。
 - **所有认证面同口径**：HTTP 业务 API、WebSocket 握手
@@ -102,6 +106,7 @@
   （NULL/True=接收；`PUT /user/settings` 变更写审计
   `update_notification_preferences`）。
 - 生效值 = 组织允许 **AND** 用户允许；默认全部开启。
-- 关闭只停止对应邮件；**站内通知保留**。预算告警还受既有
-  `budget_alert_enabled` 总开关约束。
+- 关闭只停止对应邮件；预算告警等既有站内通知保留，且预算告警还受既有
+  `budget_alert_enabled` 总开关约束。**审批（WAITING_APPROVAL）目前只有邮件
+  通道，不会创建站内通知**；计划审批/连接器失败/Agent 终态也未接入邮件。
 - 四语（zh/en/ja/fr）界面文案见前端 locales。

@@ -922,7 +922,9 @@ async def run_rag_pipeline(
         context_results,
         query=user_content,
         mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+        organization_id=search_org_id,
         db=session,
+        viewer_user_id=user_id,
         surface="chat",
     )
 

@@ -987,6 +987,9 @@ async function openVersionHistory() {
     message.warning(t('workflow.versions.saveFirst'))
     return
   }
+  // 批次八十 E2E 稳定性：发布确认对话框若仍在关闭动画中，会盖住版本历史
+  // 弹窗、使 history 的点击目标不稳定；先显式销毁所有确认对话框。
+  dialog.destroyAll()
   showVersionHistory.value = true
   await loadVersions()
 }

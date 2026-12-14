@@ -276,14 +276,18 @@ def coerce_org_id(value: object) -> int | None:
 async def is_org_admin(db: AsyncSession, user: User, organization_id: object) -> bool:
     """调用者是否为 ``organization_id`` 的组织管理员（统一判定入口）。
 
-    - 平台超管旁路（``is_platform_admin``）；
+    - 平台超管旁路（``is_platform_admin``），但组织绑定 API Key 先校验
+      绑定组织（批次八十 H02）：key 只能管理其绑定组织；
     - 其余用户只认 ``user_organization_role_association`` 中该组织的
       ``OrgAdmin`` 角色；``users.role`` 不参与判定；
     - ``organization_id`` 非法/缺失 → False（fail closed）。
     """
+    org_id = coerce_org_id(organization_id)
+    bound_key_org_id = get_bound_api_key_org_id(user)
+    if bound_key_org_id is not None:
+        return org_id is not None and int(org_id) == int(bound_key_org_id)
     if is_platform_admin(user):
         return True
-    org_id = coerce_org_id(organization_id)
     user_id = getattr(user, "id", None)
     if org_id is None or user_id is None:
         return False
@@ -316,21 +320,10 @@ def permission_required(
         current_user: User = Depends(get_current_user),
         db: AsyncSession = Depends(get_db),
     ):
-        # 1. 上帝模式（优先判断超管）
-        # `current_user` 由 `auth_service.get_current_user` 每次请求回源 DB 得到，
-        # 本身就是最新状态 —— 不必、也不该在这里再查一次。那次二次查询是
-        # 「缓存快照 vs DB」两套真相的来源之一：它只补救了超管位，其余字段
-        # （is_active / role / organization_id）仍然可能是快照里的旧值。
-        if current_user.is_superuser:
-            return True
-
-        # 2. 提取组织 ID
-        # W0-1：组织角色权限只对「该组织」生效——参数来自 path/query/form/JSON
-        # 时先归一化为 int；未显式给出组织上下文（如组织列表、用户管理）时，
-        # 回退到调用者已校验过的有效组织，让 per-org 角色在其本组织内生效。
-        # 非法值（如把 document_id 当组织参数）按「缺失」处理并同样回退到
-        # 调用者本组织——绝不把任意字符串当组织 ID 查库；资源归属仍由端点
-        # 自身的 get_document_for_user / _ensure_org_membership 二次校验。
+        # 1. 组织上下文先从请求中提取（超管旁路也要先做 key 绑定校验）。
+        # 批次八十 H02：组织绑定的 API Key 是**不可漂移**的租户边界；即使
+        # owner 是平台超管，也不能用绑定 A 的 key 管理 B 的 SSO/SMTP/SCIM/
+        # Webhook。bound-key 校验必须发生在超管旁路之前。
         organization_id = None
         if organization_id_param:
             raw_org = request.path_params.get(organization_id_param)
@@ -361,6 +354,20 @@ def permission_required(
 
         if organization_id is None:
             organization_id = coerce_org_id(get_user_org_id(current_user))
+
+        bound_key_org_id = get_bound_api_key_org_id(current_user)
+        if bound_key_org_id is not None and organization_id is not None:
+            if int(organization_id) != int(bound_key_org_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="API Key 绑定组织与目标组织不一致",
+                )
+
+        # 2. 上帝模式（在 bound-key 校验之后）
+        # `current_user` 由 `auth_service.get_current_user` 每次请求回源 DB 得到，
+        # 本身就是最新状态 —— 不必、也不该在这里再查一次。
+        if current_user.is_superuser:
+            return True
 
         # 3. 获取用户权限集合
         # ✅ 修正：传递 user 对象，而不是 user.id

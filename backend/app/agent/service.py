@@ -1302,6 +1302,8 @@ class AgentService:
                 normalized_sources,
                 query=query,
                 mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+                organization_id=organization_id,
+                viewer_user_id=user_id or None,
                 surface="agent_context",
             )
             if normalized_sources and not verified_sources:

@@ -252,6 +252,7 @@ async def _retrieve(
     user_id: int,
     knowledge_base_id: str | None,
     top_k: int,
+    db: AsyncSession,
 ) -> list[dict]:
     try:
         return await compat.retrieve_context(
@@ -260,6 +261,8 @@ async def _retrieve(
             user_id=user_id,
             knowledge_base_id=knowledge_base_id,
             top_k=top_k,
+            # 批次八十：OpenAI 兼容面必须与 chat/search 同一独立核验。
+            db=db,
         )
     except RetrievalUnavailableError as exc:
         logger.warning("openai_compat retrieval unavailable: %s", type(exc).__name__)
@@ -361,6 +364,7 @@ async def _stream_response(
                 user_id=current_user.id,
                 knowledge_base_id=target.knowledge_base_id,
                 top_k=top_k,
+                db=db,
             )
         except AppError as exc:
             yield _sse(
@@ -460,6 +464,7 @@ async def _non_stream_response(
         user_id=current_user.id,
         knowledge_base_id=target.knowledge_base_id,
         top_k=top_k,
+        db=db,
     )
     citations = compat.build_public_citations(context_results)
     try:

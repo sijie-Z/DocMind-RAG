@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **可靠性与引用面收口（竞品批次八十）**：触发器执行的 `cancel_check` 返回
+  bool 不再被引擎忽略（取消后在下个超步停止，结果如实 `cancelled`）；调度器
+  收口改为 `status=running` 条件 CAS，迟到的成功结果不会覆盖人工取消/拒绝，
+  `trigger.last_status` 也只在赢得状态迁移时更新；到点扫描改为
+  `(enabled, next_run_at)` 索引有界候选 + 应用层组织轮转，不再对全部到点行
+  做窗口排序。多 Agent：启动即持久化完整计划全部节点（pending + 角色/模型/
+  上下文/预算快照），恢复可重建从未领取节点；outcome 对完整计划求值（缺节点
+  不报 completed）；终态写入要求具体 `lease_owner` 且拒绝覆盖已终态行；
+  节点 `budget_tokens` 传入子循环并复核实际用量。引用核验接入 OpenAI 兼容、
+  工作流知识节点与 MCP 检索/问答；Markdown 导出补齐 document/chunk id 与
+  quote/chunk hash。组织 MFA 的 HTTP 门禁改为对所有 JWT 业务请求按 DB 实时
+  策略判定（策略上线前的旧 token 不再有 claim 窗口）；refresh 同样按实时策略
+  重新计算受限标记。MFA 登录审计移到登录事务提交/回滚之后写入，避免
+  `user_activity_logs.user_id` 外键等待 users 行锁（实测 ~50s 且丢审计行）。
+  worker 入口改走 `supervise`，单个损坏 PDF 的 `RedeliveryHalt` 不再让 demo
+  队列停摆。文档更正 `SECRET_KEY` 实际消费、AGENTS 基线/迁移 head/计数、
+  在线采样仍为管理员端点捕获、多 Agent 恢复边界与引用 runbook 迁移 head。
+
 ### Added
 
 - **通用评测平台：数据集 / 人工标注队列 / 在线采样 / A-B 实验（竞品批次七十三）**：
@@ -21,7 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   用例数/字段/秘密扫描（疑似凭据拒绝保存，导出兜底脱敏）。标注队列支持分页
   认领、完成/跳过、标签/1–5 分/备注与统计；组织管理员看全组织，成员看未认领
   与自己认领项，跨组织/他人已认领项一律 404。在线采样按比例（确定性哈希）与
-  条件（来源/长度）采集真实 run，递归脱敏 PII/密钥，强制每日上限与保留期
+  条件（来源/长度）处理管理员通过 `POST /evaluation/sampling/capture` 提交的
+  样本（当前**没有** chat/agent/workflow/worker 的生产捕获 hook；不调用采样
+  端点就不会产生样本），递归脱敏 PII/密钥，强制每日上限与保留期
   （过期标记 discarded），可推进到数据集并自动建标注项。A/B 实验选择数据集与
   两个配置（retriever/rerank/prompt/model），逐用例记录完成/失败/预算终止、
   指标/成本/延迟，单条失败隔离不中断整批；入口复用组织月度预算闸门（超限 429

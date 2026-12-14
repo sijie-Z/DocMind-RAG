@@ -84,14 +84,18 @@ AUDIT_TARGET_TYPE = "organization_settings"
 
 
 async def _ensure_membership(db: AsyncSession, current_user: User, organization_id: int) -> None:
-    """超管旁路；其余用户必须是该组织成员（当前组织或成员关系）。"""
+    """超管旁路；其余用户必须是该组织成员（当前组织或成员关系）。
+
+    批次八十 H02：绑定 API Key 的租户边界先于超管旁路——即使 owner 是平台
+    超管，绑定 A 的 key 也不能管理 B 的 SSO/SMTP/SCIM 设置。
+    """
+    bound_key_org_id = get_bound_api_key_org_id(current_user)
+    if bound_key_org_id is not None and organization_id != bound_key_org_id:
+        raise AuthorizationError("无权访问该组织的设置")
     if getattr(current_user, "is_superuser", False):
         return
     # 与 core.security 共用严格 bound-key 识别，MagicMock 不得触发硬绑定；
     # JWT/unbound key 继续走原多组织成员语义。
-    bound_key_org_id = get_bound_api_key_org_id(current_user)
-    if bound_key_org_id is not None and organization_id != bound_key_org_id:
-        raise AuthorizationError("无权访问该组织的设置")
     if current_user.organization_id == organization_id:
         return
     membership = await db.execute(
@@ -117,11 +121,11 @@ async def _ensure_membership_or_404(
     与 ``_ensure_membership``（403）分开：审计/告警历史等跨租户读路径使用
     404 语义；成员但非管理员仍由后续 ``_ensure_org_admin`` 返回 403。
     """
-    if getattr(current_user, "is_superuser", False):
-        return
     bound_key_org_id = get_bound_api_key_org_id(current_user)
     if bound_key_org_id is not None and organization_id != bound_key_org_id:
         raise NotFoundError("组织不存在")
+    if getattr(current_user, "is_superuser", False):
+        return
     if current_user.organization_id == organization_id:
         return
     membership = await db.execute(
@@ -623,16 +627,20 @@ async def _require_scim_enabled_dep() -> None:
 
 
 async def _ensure_scim_admin(db: AsyncSession, current_user: User, organization_id: int) -> None:
-    """组织管理员 + UPDATE_ORGANIZATION；跨组织非成员 404，成员非管理员 403。"""
+    """组织管理员 + UPDATE_ORGANIZATION；跨组织非成员 404，成员非管理员 403。
+
+    批次八十复审：bound-key 组织校验先于超管旁路（平台超管用绑定 A 的 key
+    也不能管理 B 的 SCIM 令牌）。
+    """
     _require_scim_enabled()
     org = await db.get(Organization, organization_id)
     if org is None:
         raise NotFoundError("组织不存在")
-    if is_platform_admin(current_user):
-        return
     bound_key_org_id = get_bound_api_key_org_id(current_user)
     if bound_key_org_id is not None and organization_id != bound_key_org_id:
         raise NotFoundError("组织不存在")
+    if is_platform_admin(current_user):
+        return
     is_member = current_user.organization_id == organization_id
     if not is_member:
         membership = await db.execute(

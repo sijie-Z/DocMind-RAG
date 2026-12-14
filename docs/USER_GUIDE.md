@@ -252,7 +252,7 @@ ADMIN_PASSWORD='<至少 8 位>' python reset_admin.py     # Windows PowerShell: 
 
 | 变量 | 默认 | 说明 |
 |------|------|------|
-| `SECRET_KEY` / `JWT_SECRET_KEY` | 空（启动失败） | 必须自行生成；`SECRET_KEY` 目前只承担「非空启动校验」的部署契约，JWT 实际使用 `JWT_SECRET_KEY`（`backend/app/core/config/security.py`） |
+| `SECRET_KEY` / `JWT_SECRET_KEY` | 空（启动失败） | 必须自行生成；JWT 使用 `JWT_SECRET_KEY`；`SECRET_KEY` 同时是 MFA/SMTP/工作流触发器 secret 的**回退加密密钥来源**（未配置各自专用密钥时域分离派生），个人 LLM key 始终由它派生；轮换会使既有密文不可解密 |
 | `DEEPSEEK_API_KEY` | 空 | Chat 模型凭据（必填） |
 | `EMBEDDING_API_KEY` | 空 | 留空时复用 `DEEPSEEK_API_KEY`（本机 Ollama 不校验 Key） |
 | `MYSQL_ROOT_PASSWORD` / `MYSQL_PASSWORD` | 空（compose 失败） | 数据库口令 |

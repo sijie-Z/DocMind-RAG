@@ -28,10 +28,10 @@ verified, text_provenance
 
 ## 2. 上线前检查
 
-1. 迁移与索引 mapping（无新迁移；迁移 head 保持 `085_approval_ledger`）：
+1. 迁移与索引 mapping（无新迁移；迁移 head 保持 `086_identity_reliability`）：
    ```bash
    cd backend
-   python -m alembic current        # 期望 085
+   python -m alembic current        # 期望 086
    python scripts/add_rag_source_provenance_mapping.py
    ```
    该脚本对既有索引做 additive `put_mapping`：补齐 `original_text`、

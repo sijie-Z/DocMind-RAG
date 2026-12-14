@@ -138,7 +138,12 @@ async def upload_avatar(
         raise AppError(f"头像上传失败: {str(e)}")
 
 
-@router.post("/upload-chunk", response_model=FileChunkUploadResponse, deprecated=True)
+@router.post(
+    "/upload-chunk",
+    response_model=FileChunkUploadResponse,
+    dependencies=[Depends(permission_required([PermissionType.DOCUMENT_UPLOAD]))],
+    deprecated=True,
+)
 async def upload_file_chunk(
     chunk_data: bytes = File(...),
     chunk_index: int = Form(...),

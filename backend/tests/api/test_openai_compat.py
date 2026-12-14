@@ -36,12 +36,15 @@ from sqlalchemy.pool import StaticPool
 import app.models  # noqa: F401 — 注册全部表，供 create_all
 from app.core.database import Base, get_db
 from app.core.llm_failures import UserLLMRequestError
+from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
 from app.models.knowledge_base import KnowledgeBase
 from app.models.organization import Organization, user_organization
 from app.models.organization_settings import OrganizationSettings
 from app.models.token_usage import TokenUsageRecord
 from app.models.user import User
+from app.rag.citation_integrity import chunk_text_sha256, document_process_fingerprint
 from app.rag.errors import LLMNotConfiguredError, RetrievalUnavailableError
+from app.rag.source_provenance import PARSER_ORIGINAL
 from app.services import openai_compat_service
 from app.services.api_key_service import api_key_service
 
@@ -54,16 +57,23 @@ OTHER_KB = "kb-other"
 URL = "/api/v1/chat/completions"
 
 ANSWER_CHUNKS = ["知识库", "答案"]
+DOC_TEXT = "内部正文片段"
+CONTENT_SHA = "a" * 64
 CONTEXT = [
     {
         "document_id": "doc-public-1",
         "chunk_id": "chunk-internal-1",
+        "document_version": 1,
+        "chunk_sha256": chunk_text_sha256(DOC_TEXT),
+        "document_process_fingerprint": document_process_fingerprint(1, CONTENT_SHA),
+        "original_text": DOC_TEXT,
         "filename": "合同.pdf",
         "relevance_score": 0.91,
-        "snippet": "内部正文片段",
+        "snippet": DOC_TEXT,
         "file_path": "42/secret/合同.pdf",
         "organization_id": ORG_ID,
         "uploaded_by": USER_ID,
+        "text_provenance": PARSER_ORIGINAL,
     }
 ]
 
@@ -178,6 +188,29 @@ async def env(monkeypatch):
                     hashed_password="x",
                     is_active=True,
                     organization_id=None,
+                ),
+                # 批次八十：引用核验必须回读真实存储行（身份/版本/hash/指纹）。
+                Document(
+                    id="doc-public-1",
+                    filename="合同.pdf",
+                    file_path="42/secret/合同.pdf",
+                    file_size=1,
+                    file_type=DocumentType.TXT,
+                    status=DocumentStatus.INDEXED,
+                    organization_id=ORG_ID,
+                    uploaded_by=USER_ID,
+                    version_seq=1,
+                    content_sha256=CONTENT_SHA,
+                ),
+                DocumentChunk(
+                    id="chunk-internal-1",
+                    document_id="doc-public-1",
+                    document_version=1,
+                    chunk_sha256=chunk_text_sha256(DOC_TEXT),
+                    chunk_index=0,
+                    chunk_text=DOC_TEXT,
+                    original_text=DOC_TEXT,
+                    chunk_length=len(DOC_TEXT),
                 ),
                 KnowledgeBase(id=OWN_KB, organization_id=ORG_ID, name="自有库"),
                 KnowledgeBase(id=OTHER_KB, organization_id=OTHER_ORG_ID, name="他组织库"),

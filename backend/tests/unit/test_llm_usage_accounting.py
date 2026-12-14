@@ -383,10 +383,11 @@ async def test_composite_skill_inner_calls_counted_into_ctx(monkeypatch):
     search_modes = []
     # 批次 79：strict 引用核验回读 document_chunks 的 parser 原文；合成检索结果
     # 必须提供真实存储源（fake DB state），不得为测试放宽核验。
-    from app.rag.citation_integrity import chunk_text_sha256
+    from app.rag.citation_integrity import chunk_text_sha256, document_process_fingerprint
 
     stored_text = "ID: doc1 | 文件名: f.md"
     stored_hash = chunk_text_sha256(stored_text)
+    stored_fingerprint = document_process_fingerprint(1, "a" * 64)
 
     class _StoredRows:
         def all(self):
@@ -427,6 +428,7 @@ async def test_composite_skill_inner_calls_counted_into_ctx(monkeypatch):
                     "chunk_id": "chunk-doc1",
                     "document_version": 1,
                     "chunk_sha256": stored_hash,
+                    "document_process_fingerprint": stored_fingerprint,
                     "original_text": stored_text,
                     "text": stored_text,
                     "text_provenance": "parser_original",
@@ -441,8 +443,14 @@ async def test_composite_skill_inner_calls_counted_into_ctx(monkeypatch):
             "hits": [
                 {
                     "_source": {
-                        "content": "全文内容",
-                        "original_text": "全文内容",
+                        "content": stored_text,
+                        "original_text": stored_text,
+                        "text": stored_text,
+                        "document_id": "doc1",
+                        "chunk_id": "chunk-doc1",
+                        "document_version": 1,
+                        "chunk_sha256": stored_hash,
+                        "document_process_fingerprint": stored_fingerprint,
                         "text_provenance": "parser_original",
                         "filename": "f.md",
                     }

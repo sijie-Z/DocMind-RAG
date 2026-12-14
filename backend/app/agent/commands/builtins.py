@@ -397,9 +397,24 @@ async def _message_sources_map(
 
 
 def _citation_export_line(source: dict[str, Any], index: int) -> str:
-    """Compact, human-readable citation line (never fabricates missing locators)."""
+    """Compact citation line carrying the full canonical DTO (never fabricates).
+
+    批次八十 P1：Markdown 导出此前只写页码/条款/字符范围/指纹，遗漏
+    document_id / document_version / chunk_id / quote_sha256 / chunk_sha256。
+    Markdown 与 JSON/CSV 必须携带同一引用字段集，否则离线复核无法把
+    引用回链到具体文档版本与分块。
+    """
     rank = source.get("rank", index)
     parts = [f"[{rank}]"]
+    document_id = source.get("documentId")
+    if document_id:
+        parts.append(f"文档 {document_id}")
+    version = source.get("documentVersion")
+    if version is not None:
+        parts.append(f"版本 {version}")
+    chunk_id = source.get("chunkId")
+    if chunk_id:
+        parts.append(f"分块 {chunk_id}")
     page = source.get("pageNumber")
     if page is not None:
         parts.append(f"第 {page} 页")
@@ -417,6 +432,12 @@ def _citation_export_line(source: dict[str, Any], index: int) -> str:
     fingerprint = source.get("documentProcessFingerprint")
     if fingerprint:
         parts.append(f"处理指纹 {str(fingerprint)[:12]}")
+    quote_hash = source.get("quoteSha256")
+    if quote_hash:
+        parts.append(f"quote_sha256 {quote_hash}")
+    chunk_hash = source.get("chunkSha256")
+    if chunk_hash:
+        parts.append(f"chunk_sha256 {chunk_hash}")
     if source.get("textProvenance") != "parser_original":
         parts.append("legacy_unverified")
     elif source.get("verified") is False:
