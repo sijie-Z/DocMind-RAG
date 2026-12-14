@@ -271,6 +271,92 @@ async def test_trigger_stale_engine_cannot_write_checkpoint_or_heartbeat(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_trigger_node_run_write_is_atomic_against_takeover_between_check_and_insert(
+    monkeypatch,
+):
+    """批次八十二复审：触发节点运行插入与租约谓词必须原子（无先读后写窗口）。"""
+    from sqlalchemy import update
+
+    import app.services.workflow_trigger_service as trigger_mod
+    from app.services.workflow_trigger_service import _execution_callbacks
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as s:
+            s.add(
+                Workflow(
+                    id=1,
+                    name="wf",
+                    flow_data=CHILD_FLOW,
+                    is_active=True,
+                    organization_id=1,
+                    created_by=1,
+                )
+            )
+            await s.flush()
+            execution = WorkflowExecution(
+                workflow_id=1,
+                status="running",
+                resume_token="lease:old",
+                checkpoint_json={"status": "running", "owner": "old-lease"},
+            )
+            s.add(execution)
+            await s.commit()
+            execution_id = execution.id
+
+        _checkpoint_cb, node_run_cb, _heartbeat_cb = _execution_callbacks(
+            factory,
+            execution_id=execution_id,
+            workflow_id=1,
+            lease_token="lease:old",
+        )
+        original_insert = trigger_mod.record_node_run_on_session
+
+        async def takeover_then_insert(db, payload, **kwargs):
+            await db.execute(
+                update(WorkflowExecution)
+                .where(WorkflowExecution.id == execution_id)
+                .values(status="running", resume_token="lease:new")
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+            return await original_insert(db, payload, **kwargs)
+
+        monkeypatch.setattr(trigger_mod, "record_node_run_on_session", takeover_then_insert)
+        await node_run_cb(
+            {
+                "node_id": "stale-race-trigger-node",
+                "node_type": "input",
+                "status": "completed",
+                "attempt": 1,
+            }
+        )
+
+        async with factory() as s:
+            stale_rows = (
+                (
+                    await s.execute(
+                        select(WorkflowNodeRun).where(
+                            WorkflowNodeRun.node_id == "stale-race-trigger-node"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert stale_rows == [], "接管后旧触发引擎不得插入节点运行行"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_trigger_terminal_write_is_fenced_by_lease():
     """批次八十二：触发执行终态写入必须绑定本 worker 租约。
 

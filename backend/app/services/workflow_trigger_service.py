@@ -436,10 +436,8 @@ def _execution_callbacks(
         merged["execution_id"] = execution_id
         merged["workflow_id"] = workflow_id
         async with factory() as s:
-            row = await s.get(WorkflowExecution, execution_id)
-            if row is None or (row.resume_token or "") != lease_token:
-                return
-            await record_node_run_on_session(s, merged)
+            # 原子条件插入（lease token 与插入同一条 SQL）：无先读后写窗口。
+            await record_node_run_on_session(s, merged, lease_token=lease_token)
 
     async def heartbeat_cb() -> None:
         async with factory() as s:

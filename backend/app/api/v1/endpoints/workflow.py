@@ -534,13 +534,9 @@ def _execution_db_callbacks(
         merged["execution_id"] = execution_id
         merged["workflow_id"] = workflow_id
         async with write_lock:
-            # 批次八十二：节点运行同样是执行状态写入；租约被接管后，旧引擎
-            # 不得再为新租约追加/更新节点运行行。
-            if lease_token is not None:
-                row = await db.get(WorkflowExecution, execution_id)
-                if row is None or (row.resume_token or "") != lease_token:
-                    return
-            await record_node_run_on_session(db, merged)
+            # 批次八十二：原子条件插入（lease token 与插入同一条 SQL），不存在
+            # 「先读租约再写」的 TOCTOU 窗口；接管后的旧引擎写入 rowcount=0。
+            await record_node_run_on_session(db, merged, lease_token=lease_token)
 
     async def heartbeat_callback() -> None:
         """长节点执行期间的租约心跳：只刷新 running + 本租约行的 saved_at。

@@ -15,7 +15,7 @@ import logging
 from datetime import UTC, date, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import insert, literal, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -116,24 +116,74 @@ def _node_run_row(payload: dict[str, Any]) -> WorkflowNodeRun | None:
     )
 
 
-async def record_node_run_on_session(db: AsyncSession, payload: dict[str, Any]) -> None:
-    """在调用方会话内插入节点运行（流式请求复用同一连接，避免 SQLite 抢连接）。"""
+async def _insert_node_run_lease_guarded(
+    db: AsyncSession, row: WorkflowNodeRun, lease_token: str
+) -> bool:
+    """原子条件插入：仅当执行行仍由 ``lease_token`` 持有且 running 时写入。
+
+    单条 ``INSERT ... SELECT ... FROM workflow_executions WHERE id=? AND
+    status='running' AND resume_token=?``：租约判定与插入在同一 SQL 语句内
+    完成，不存在「先读后写」的 TOCTOU 窗口。rowcount=0 表示租约已易主（或
+    执行已终态），旧引擎的节点运行写入被拒绝。
+    """
+    table = WorkflowNodeRun.__table__
+    columns = [col for col in table.columns if col.name != "id"]
+    values: list[Any] = []
+    for col in columns:
+        value = getattr(row, col.key)
+        if col.name == "created_at" and value is None:
+            value = utcnow()
+        values.append(literal(value, type_=col.type))
+    stmt = insert(WorkflowNodeRun).from_select(
+        columns,
+        select(*values)
+        .select_from(WorkflowExecution)
+        .where(
+            WorkflowExecution.id == row.execution_id,
+            WorkflowExecution.status == "running",
+            WorkflowExecution.resume_token == lease_token,
+        ),
+    )
+    try:
+        result = await db.execute(stmt)
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        return False
+    except Exception:
+        await db.rollback()
+        raise
+    return result.rowcount == 1
+
+
+async def record_node_run_on_session(
+    db: AsyncSession, payload: dict[str, Any], *, lease_token: str | None = None
+) -> bool:
+    """在调用方会话内插入节点运行（流式请求复用同一连接，避免 SQLite 抢连接）。
+
+    ``lease_token`` 非空时走原子条件插入（见 ``_insert_node_run_lease_guarded``）：
+    租约被新 resume 接管后，旧引擎的迟到节点运行写入 rowcount=0，不会污染新执行。
+    """
     if not is_jsonable(payload):
         logger.warning("节点运行载荷不可 JSON 化，跳过持久化（不影响执行）")
-        return
+        return False
     row = _node_run_row(payload)
     if row is None:
-        return
+        return False
+    if lease_token is not None:
+        return await _insert_node_run_lease_guarded(db, row, lease_token)
     db.add(row)
     try:
         await db.commit()
     except IntegrityError:
         # 唯一 (execution,node,attempt) 已存在：恢复/重放路径，幂等。
         await db.rollback()
+        return False
     except Exception:
         # 任何落库失败都必须回滚，避免污染请求会话（终态收口依赖它）。
         await db.rollback()
         raise
+    return True
 
 
 async def load_completed_node_outputs(db: AsyncSession, execution_id: int) -> dict[str, Any]:

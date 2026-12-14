@@ -821,6 +821,82 @@ async def test_stale_engine_cannot_write_checkpoint_or_heartbeat(audit_calls):
 
 
 @pytest.mark.asyncio
+async def test_node_run_write_is_atomic_against_takeover_between_check_and_insert(
+    monkeypatch, audit_calls
+):
+    """批次八十二复审：租约判定与节点运行插入必须原子（无先读后写 TOCTOU 窗口）。
+
+    在 node_run 写入前一刻把执行行切到 ``lease:new``：原子 INSERT...SELECT 的
+    租约谓词不命中（0 行）；旧的「db.get 验 token → 再插入」实现会插入脏行 → 本用例红。
+    """
+    from sqlalchemy import update
+
+    from app.api.v1.endpoints import workflow as workflow_mod
+    from app.api.v1.endpoints.workflow import _execution_db_callbacks
+    from app.models.workflow import WorkflowExecution
+
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        paused = await _execute_paused(factory, workflow_id)
+        execution_id = paused["execution_id"]
+        takeover_checkpoint = {
+            "status": "running",
+            "workflow_id": workflow_id,
+            "saved_at": "2020-01-01T00:00:00+00:00",
+            "owner": "new-lease",
+        }
+        async with factory() as session:
+            row = await session.get(WorkflowExecution, execution_id)
+            row.status = "running"
+            row.resume_token = "lease:old"
+            row.checkpoint_json = {"status": "running", "owner": "old-lease"}
+            await session.commit()
+
+        async with factory() as session:
+            _checkpoint_cb, node_run_cb, _heartbeat_cb, _lock = _execution_db_callbacks(
+                session,
+                execution_id=execution_id,
+                workflow_id=workflow_id,
+                lease_token="lease:old",
+            )
+            original_insert = workflow_mod.record_node_run_on_session
+
+            async def takeover_then_insert(db, payload, **kwargs):
+                # 复现竞态：旧引擎验租约通过后、插入提交前，新 resume 接管。
+                await db.execute(
+                    update(WorkflowExecution)
+                    .where(WorkflowExecution.id == execution_id)
+                    .values(
+                        status="running",
+                        resume_token="lease:new",
+                        checkpoint_json=dict(takeover_checkpoint),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                await db.commit()
+                return await original_insert(db, payload, **kwargs)
+
+            monkeypatch.setattr(workflow_mod, "record_node_run_on_session", takeover_then_insert)
+            await node_run_cb(
+                {
+                    "node_id": "stale-race-node",
+                    "node_type": "input",
+                    "status": "completed",
+                    "attempt": 1,
+                }
+            )
+
+        row = await _execution_row(factory, execution_id)
+        assert row.resume_token == "lease:new"
+        stale_rows = [
+            r for r in await _node_run_rows(factory, execution_id) if r.node_id == "stale-race-node"
+        ]
+        assert stale_rows == [], "接管后旧引擎不得插入节点运行行（原子谓词必须拦截）"
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_heartbeat_toctou_cannot_override_new_lease(monkeypatch, audit_calls):
     """批次八十二 M7b：心跳读行后、提交前被接管，原子条件 UPDATE 必须拒绝写入。
 
