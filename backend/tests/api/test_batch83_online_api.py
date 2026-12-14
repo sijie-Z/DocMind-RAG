@@ -225,6 +225,13 @@ async def test_dashboard_settings_regression_api_and_admin_gates(factory, monkey
         )
         assert cross.status_code == 404, cross.text
 
+        # 回归检查同样校验 dataset 归属（跨组织 → 404）。
+        cross_check = await ac.post(
+            "/api/v1/evaluation/sampling/regression/check",
+            json={"dataset_id": other_ds.id},
+        )
+        assert cross_check.status_code == 404, cross_check.text
+
         check = await ac.post("/api/v1/evaluation/sampling/regression/check", json={})
         assert check.status_code == 200, check.text
         check_data = check.json()["data"]

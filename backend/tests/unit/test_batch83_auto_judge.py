@@ -21,7 +21,9 @@ from app.models.eval_platform import (
     EvalOnlineSample,
 )
 from app.models.organization import Organization
+from app.models.organization_settings import OrganizationSettings
 from app.models.user import User
+from app.models.user_settings import UserSettings
 from app.rag.errors import EvalJudgeContractError, EvalJudgeUnavailableError
 from app.services import eval_online_loop_service as loop_service
 from app.services import eval_platform_service as eval_service
@@ -55,11 +57,13 @@ async def _make_factory(tmp_path):
     return engine, factory
 
 
-async def _seed_sample(factory, *, ref: str, payload: dict, status: str = "pending") -> int:
+async def _seed_sample(
+    factory, *, ref: str, payload: dict, status: str = "pending", source: str = "chat"
+) -> int:
     async with factory() as db:
         row = EvalOnlineSample(
             organization_id=ORG,
-            source="chat",
+            source=source,
             run_ref=ref,
             source_ref=ref,
             sample_rate=1.0,
@@ -96,7 +100,13 @@ async def test_judge_success_records_auto_fields_cost_and_usage(tmp_path, monkey
     async def _record(**kwargs):
         recorded.append(kwargs)
 
+    alert_checks: list[dict] = []
+
+    async def _alert_check(_db, **kwargs):
+        alert_checks.append(kwargs)
+
     monkeypatch.setattr(loop_service, "record_token_usage", _record)
+    monkeypatch.setattr(loop_service, "evaluate_regression_alert", _alert_check)
     try:
         sample_id = await _seed_sample(
             factory,
@@ -143,6 +153,8 @@ async def test_judge_success_records_auto_fields_cost_and_usage(tmp_path, monkey
         assert recorded[0]["input_tokens"] == 1000
         assert recorded[0]["output_tokens"] == 200
         assert recorded[0]["user_id"] == USER
+        # 自动评委成功后旁路检查回归告警（删除该调用 → 本断言 RED）。
+        assert alert_checks == [{"organization_id": ORG}]
     finally:
         await engine.dispose()
 
@@ -476,5 +488,98 @@ async def test_judge_idempotent_missing_input_and_missing_answer(tmp_path):
                     evaluator=exploding,
                     user_id=USER,
                 )
+    finally:
+        await engine.dispose()
+
+
+async def test_judge_public_kb_sample_uses_service_llm_and_org_only_usage(tmp_path, monkeypatch):
+    """公开 KB 自动评委：不用创建人个人 LLM key，用量只归属组织（user_id=NULL）。"""
+    from app.services.llm_settings_service import LLMResolution
+
+    engine, factory = await _make_factory(tmp_path)
+    usage_recorded: list[dict] = []
+    evaluator_inits: list[dict] = []
+
+    async def _record_usage(**kwargs):
+        usage_recorded.append(kwargs)
+
+    async def _alert_check(_db, **kwargs):
+        return None
+
+    monkeypatch.setattr(loop_service, "record_token_usage", _record_usage)
+    monkeypatch.setattr(loop_service, "evaluate_regression_alert", _alert_check)
+
+    service_client = object()
+    platform_model = "platform-judge"
+    org_model = "org-judge-model"
+
+    def _personal_key_used(*_args, **_kwargs):
+        raise AssertionError("public_kb auto judge must not read personal LLM key")
+
+    monkeypatch.setattr(
+        "app.services.llm_settings_service.build_user_llm_client", _personal_key_used
+    )
+    monkeypatch.setattr(
+        "app.services.llm_settings_service._server_default_resolution",
+        lambda: LLMResolution(client=service_client, model=platform_model, source="server"),
+    )
+
+    class _FakeRAGEvaluator:
+        def __init__(self, *, client=None, model=None):
+            evaluator_inits.append({"client": client, "model": model})
+            self.model = model
+            self.usage_by_model = {model: (120, 30)}
+
+        async def evaluate(self, *, question, answer, context):
+            return SimpleNamespace(
+                faithfulness=0.8, relevancy=0.9, context_precision=0.7, details={}
+            )
+
+    monkeypatch.setattr(loop_service.rag_evaluator, "RAGEvaluator", _FakeRAGEvaluator)
+    try:
+        sample_id = await _seed_sample(
+            factory,
+            ref="public_kb:pub-83:req-1",
+            source="public_kb",
+            payload={"input": "公开问题", "answer": "公开回答", "context": []},
+        )
+        async with factory() as db:
+            # 个人 key 配置真实存在；组织配置了 default_model。
+            db.add(
+                UserSettings(
+                    user_id=USER,
+                    preferences={
+                        "ai_provider": {
+                            "provider": "deepseek",
+                            "model": "personal-model",
+                            "api_key": "sk-personal-secret",
+                            "base_url": "https://api.deepseek.com/v1",
+                        }
+                    },
+                )
+            )
+            db.add(OrganizationSettings(organization_id=ORG, default_model=org_model))
+            await db.commit()
+
+        async with factory() as db:
+            out = await loop_service.judge_sample(
+                db,
+                organization_id=ORG,
+                sample_id=sample_id,
+                evaluator=None,  # 生产路径
+                user_id=USER,  # 即便调用方传入创建人 id，public_kb 也强制系统归属
+            )
+        assert out["status"] == "judged"
+        assert out["sample"]["judge_model"] == org_model
+        assert out["sample"]["judged_score"] == pytest.approx(0.8)
+        assert out["sample"]["judge_cost_usd"] > 0
+        assert evaluator_inits == [{"client": service_client, "model": org_model}]
+        assert len(usage_recorded) == 1
+        usage = usage_recorded[0]
+        assert usage["user_id"] is None
+        assert usage["organization_id"] == ORG
+        assert usage["source"] == "eval_online_judge"
+        assert usage["feature"] == f"eval_online_judge:{sample_id}"
+        assert usage["input_tokens"] == 120 and usage["output_tokens"] == 30
     finally:
         await engine.dispose()

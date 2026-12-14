@@ -28,6 +28,7 @@ from app.models.eval_platform import (
 from app.models.notification import Notification
 from app.models.notification_outbox import NotificationOutbox
 from app.models.organization import Organization
+from app.models.organization_settings import OrganizationSettings
 from app.models.rbac import (
     ORG_ADMIN_ROLE_NAME,
     Role,
@@ -192,6 +193,17 @@ async def test_dashboard_aggregates_counts_scores_cost_and_filters(tmp_path):
                     judge_status="judged",
                     judge_model="fake-judge",
                 ),
+                # discarded 样本不计入任何看板指标（采样量/完成率/分数/成本）。
+                _sample(
+                    ref="s-discarded",
+                    source="chat",
+                    captured_at=now - timedelta(hours=2),
+                    judged_score=0.1,
+                    judge_status="judged",
+                    judge_cost_usd=9.0,
+                    judge_model="fake-judge",
+                    status="discarded",
+                ),
             ]
             db.add_all(rows)
             await db.flush()
@@ -228,6 +240,7 @@ async def test_dashboard_aggregates_counts_scores_cost_and_filters(tmp_path):
                 db, organization_id=ORG, window_days=7, now=now
             )
         assert dash["sampling"]["total"] == 5
+        assert dash["sampling"]["discarded"] == 1
         assert dash["sampling"]["by_source"] == {
             "run": 0,
             "chat": 2,
@@ -336,18 +349,27 @@ async def _enable_alerts(
         )
 
 
-async def _seed_judged(factory, *, refs: list[str], captured_at: datetime, score: float):
+async def _seed_judged(
+    factory,
+    *,
+    refs: list[str],
+    captured_at: datetime,
+    score: float,
+    source: str = "chat",
+    status: str = "pending",
+):
     async with factory() as db:
         for ref in refs:
             db.add(
                 _sample(
                     ref=ref,
-                    source="chat",
+                    source=source,
                     captured_at=captured_at,
                     judged_score=score,
                     judge_status="judged",
                     judge_cost_usd=0.001,
                     judge_model="fake-judge",
+                    status=status,
                 )
             )
         await db.commit()
@@ -377,6 +399,25 @@ async def test_regression_alert_default_off_and_thresholds(tmp_path, monkeypatch
         await _seed_judged(
             factory, refs=["cur-1", "cur-2"], captured_at=now - timedelta(hours=3), score=0.5
         )
+
+        # 回归检查的 dataset 过滤必须校验组织归属（跨组织 404）。
+        async with factory() as db:
+            foreign = EvalDataset(
+                organization_id=2,
+                name="foreign",
+                scope="org",
+                owner_key="org",
+                created_by=USER,
+            )
+            db.add(foreign)
+            await db.commit()
+            await db.refresh(foreign)
+            foreign_id = foreign.id
+        async with factory() as db:
+            with pytest.raises(NotFoundError):
+                await loop_service.evaluate_regression_alert(
+                    db, organization_id=ORG, now=now, dataset_id=foreign_id
+                )
 
         # 默认关闭：不告警、不写任何行。
         async with factory() as db:
@@ -478,6 +519,14 @@ async def test_regression_alert_triggers_dedupes_channels_and_audit_no_body(tmp_
         await _seed_judged(
             factory, refs=["cur-1", "cur-2"], captured_at=now - timedelta(hours=3), score=0.5
         )
+        # discarded 低分样本必须被排除在告警指标之外（否则 current 会被拉低）。
+        await _seed_judged(
+            factory,
+            refs=["cur-discarded"],
+            captured_at=now - timedelta(hours=2),
+            score=0.0,
+            status="discarded",
+        )
 
         async with factory() as db:
             result = await loop_service.evaluate_regression_alert(db, organization_id=ORG, now=now)
@@ -544,5 +593,110 @@ async def test_regression_alert_triggers_dedupes_channels_and_audit_no_body(tmp_
             listed = await loop_service.list_regression_alerts(db, organization_id=ORG)
         assert listed["total"] == 2
         assert SECRET_BODY not in json.dumps(listed, ensure_ascii=False)
+    finally:
+        await engine.dispose()
+
+
+async def test_regression_alert_scope_titles_email_pref_and_uncapped_total(tmp_path, monkeypatch):
+    """作用域进入标题防 1 分钟去重吞并；预算邮件偏好生效；列表 total 不被 limit 截断。"""
+    engine, factory = await _make_factory(tmp_path)
+    audit_calls: list[dict] = []
+
+    async def _audit(**kwargs):
+        audit_calls.append(kwargs)
+
+    monkeypatch.setattr(loop_service.audit_service_module.audit_service, "log_activity", _audit)
+
+    async def _no_delivery(db, row):
+        return False
+
+    monkeypatch.setattr(email_service, "_attempt_delivery", _no_delivery)
+    try:
+        now = datetime(2026, 2, 10, 12, 0, 0)
+        await _enable_alerts(factory, threshold=0.1, min_samples=1)
+        async with factory() as db:
+            # 组织预算邮件偏好关闭 → 评测告警邮件也抑制（站内通知照常）。
+            db.add(OrganizationSettings(organization_id=ORG, email_notify_budget=False))
+            await db.commit()
+        await _seed_judged(
+            factory,
+            refs=["chat-base"],
+            captured_at=now - timedelta(days=4),
+            score=0.9,
+            source="chat",
+        )
+        await _seed_judged(
+            factory,
+            refs=["agent-base"],
+            captured_at=now - timedelta(days=4),
+            score=0.9,
+            source="agent",
+        )
+        await _seed_judged(
+            factory,
+            refs=["chat-cur"],
+            captured_at=now - timedelta(hours=3),
+            score=0.4,
+            source="chat",
+        )
+        await _seed_judged(
+            factory,
+            refs=["agent-cur"],
+            captured_at=now - timedelta(hours=3),
+            score=0.4,
+            source="agent",
+        )
+
+        async with factory() as db:
+            first = await loop_service.evaluate_regression_alert(
+                db, organization_id=ORG, now=now, source="chat"
+            )
+        assert first["status"] == "alerted"
+        assert first["notified"] == 1 and first["emailed"] == 0
+        async with factory() as db:
+            second = await loop_service.evaluate_regression_alert(
+                db, organization_id=ORG, now=now, source="agent"
+            )
+        assert second["status"] == "alerted"
+        assert second["notified"] == 1 and second["emailed"] == 0
+        # 同一分钟内两条告警都写通知（标题含来源作用域，互不吞并）；邮件被偏好抑制。
+        assert await _counts(factory) == (2, 2, 0)
+        async with factory() as db:
+            rows = (
+                (await db.execute(select(Notification).order_by(Notification.id))).scalars().all()
+            )
+            listed = await loop_service.list_regression_alerts(db, organization_id=ORG, limit=1)
+        titles = [row.title for row in rows]
+        assert len(titles) == 2 and titles[0] != titles[1]
+        assert any("对话" in title for title in titles)
+        assert any("Agent" in title for title in titles)
+        assert all(SECRET_BODY not in title for title in titles)
+        # 列表 items 受 limit 限制，但 total 为真实总数（不被 limit 截断）。
+        assert len(listed["items"]) == 1
+        assert listed["total"] == 2
+
+        dataset_alert = EvalRegressionAlert(
+            organization_id=ORG,
+            metric="auto_score",
+            source=None,
+            dataset_id=5,
+            window_start=now,
+            window_end=now + timedelta(days=1),
+            baseline_start=now - timedelta(days=1),
+            baseline_end=now,
+            current_value=0.4,
+            baseline_value=0.9,
+            drop_ratio=0.5,
+            threshold=0.1,
+            sample_count=2,
+            baseline_count=2,
+            dedupe_key="dataset-scope",
+            status="created",
+            created_at=now,
+        )
+        title, content = loop_service._alert_text(dataset_alert)
+        assert "数据集 #5" in title and "全部来源" not in title
+        assert SECRET_BODY not in title and SECRET_BODY not in content
+        assert audit_calls
     finally:
         await engine.dispose()

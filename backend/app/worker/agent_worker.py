@@ -253,6 +253,34 @@ async def _seal_paused(
     return True
 
 
+def _schedule_queue_agent_sample(
+    *,
+    cfg: dict[str, Any],
+    task_id: str,
+    acc: FinalAnswerAccumulator,
+) -> None:
+    """批次八十三：queue 模式成功终态 → 后台在线采样（与 inline 同一 run_ref）。"""
+    try:
+        from app.services import eval_online_loop_service
+
+        raw_org = cfg.get("organization_id")
+        raw_user = cfg.get("user_id")
+        eval_online_loop_service.schedule_production_sample(
+            organization_id=int(raw_org) if raw_org is not None else None,
+            source="agent",
+            run_ref=f"agent:{task_id}",
+            source_ref=task_id,
+            user_id=int(raw_user) if raw_user is not None else None,
+            payload=eval_online_loop_service.sanitize_sample_payload(
+                input_text=cfg.get("query") or "",
+                answer=acc.answer,
+                context=None,
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 — 采样旁路绝不影响运行结果
+        logger.warning("队列 Agent 样本调度失败（不影响运行）: %s", log_safe(exc))
+
+
 async def _seal_if_terminal(
     task_id: str,
     state: str | None,
@@ -754,6 +782,8 @@ async def execute_run(
             # Lease stolen before the terminal frame: report honestly, never
             # claim "sealed".
             return ExecuteResult("seal_refused", state or "")
+        if state == "completed" and acc.answer.strip():
+            _schedule_queue_agent_sample(cfg=cfg, task_id=task_id, acc=acc)
         return ExecuteResult("sealed", state or "")
 
     except LeaseLost:

@@ -11,6 +11,8 @@
   ``regression_min_samples`` / ``regression_window_hours`` / ``regression_baseline_hours``。
 - 新表 ``eval_regression_alerts``：回归告警去重与聚合指标（
   ``(organization_id, dedupe_key)`` 唯一）。行内不含任何样本正文。
+- ``token_usage_records.user_id`` 放宽为可空：系统级用量（公开 KB 自动评委）
+  只归属组织、不归属任何个人用户（连带评审修复）。
 - 索引：``ix_eval_online_samples_org_source_captured``、
   ``ix_eval_online_samples_org_judge_status``、
   ``ix_eval_regression_alerts_org_created`` 与唯一索引
@@ -34,6 +36,7 @@ depends_on = None
 SAMPLES = "eval_online_samples"
 SETTINGS = "eval_sampling_settings"
 ALERTS = "eval_regression_alerts"
+USAGE = "token_usage_records"
 
 SAMPLE_COLUMNS: tuple[sa.Column, ...] = (
     sa.Column(
@@ -192,10 +195,52 @@ def _create_alerts_table(tables: set[str]) -> None:
     )
 
 
+def _usage_user_nullable() -> bool | None:
+    if USAGE not in _tables():
+        return None
+    for column in sa.inspect(op.get_bind()).get_columns(USAGE):
+        if column["name"] == "user_id":
+            return bool(column["nullable"])
+    return None
+
+
+def _ensure_usage_user_nullable() -> None:
+    """系统级用量只归属组织：token_usage_records.user_id 放宽为可空（幂等）。"""
+    nullable = _usage_user_nullable()
+    if nullable is None or nullable:
+        return
+    if op.get_bind().dialect.name == "sqlite":
+        with op.batch_alter_table(USAGE) as batch_op:
+            batch_op.alter_column("user_id", existing_type=sa.Integer(), nullable=True)
+    else:
+        op.alter_column(USAGE, "user_id", existing_type=sa.Integer(), nullable=True)
+
+
+def _restore_usage_user_not_null() -> None:
+    """downgrade：仅在不存在 NULL 归属行时恢复 NOT NULL（数据安全优先）。"""
+    nullable = _usage_user_nullable()
+    if nullable is None or not nullable:
+        return
+    null_count = int(
+        op.get_bind()
+        .execute(sa.text(f"SELECT COUNT(*) FROM {USAGE} WHERE user_id IS NULL"))
+        .scalar()
+        or 0
+    )
+    if null_count:
+        return
+    if op.get_bind().dialect.name == "sqlite":
+        with op.batch_alter_table(USAGE) as batch_op:
+            batch_op.alter_column("user_id", existing_type=sa.Integer(), nullable=False)
+    else:
+        op.alter_column(USAGE, "user_id", existing_type=sa.Integer(), nullable=False)
+
+
 def upgrade() -> None:
     _add_columns(SAMPLES, SAMPLE_COLUMNS)
     _add_columns(SETTINGS, SETTINGS_COLUMNS)
     _create_alerts_table(_tables())
+    _ensure_usage_user_nullable()
 
     if SAMPLES in _tables():
         existing = _index_names(SAMPLES)
@@ -210,6 +255,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    _restore_usage_user_not_null()
     if ALERTS in _tables():
         existing = _index_names(ALERTS)
         for name, _columns_spec in reversed(ALERT_INDEXES):

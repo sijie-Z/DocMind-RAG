@@ -779,12 +779,15 @@ async def _stream_chat(
         sample_answer = "".join(answer_parts).strip()
         if generated and sample_answer:
             # 批次八十三：公开 KB 成功完成 → 后台在线采样（同一请求幂等）。
+            # 批次八十三复审：公开 KB 样本是系统级归属——user_id=None 使自动评委
+            # 只用服务端/组织默认 LLM 配置（绝不用发布创建人的个人 key），用量
+            # 只归属组织（user_id=NULL），不记到创建人名下。
             eval_online_loop_service.schedule_production_sample(
                 organization_id=publication.organization_id,
                 source="public_kb",
                 run_ref=f"public_kb:{publication.id}:{run_id or uuid.uuid4().hex}",
                 source_ref=publication.id,
-                user_id=publication.created_by,
+                user_id=None,
                 payload=eval_online_loop_service.sanitize_sample_payload(
                     input_text=message,
                     answer=sample_answer,
@@ -869,12 +872,13 @@ async def _non_stream_chat(
     sample_answer = answer.strip() if isinstance(answer, str) else ""
     if sample_answer:
         # 批次八十三：公开 KB 成功完成 → 后台在线采样（同一请求幂等）。
+        # 批次八十三复审：系统级归属（同上）——不用创建人个人 key，用量不记到创建人。
         eval_online_loop_service.schedule_production_sample(
             organization_id=publication.organization_id,
             source="public_kb",
             run_ref=f"public_kb:{publication.id}:{run_id or uuid.uuid4().hex}",
             source_ref=publication.id,
-            user_id=publication.created_by,
+            user_id=None,
             payload=eval_online_loop_service.sanitize_sample_payload(
                 input_text=message,
                 answer=sample_answer,

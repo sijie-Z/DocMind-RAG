@@ -21,7 +21,7 @@ router = APIRouter()
 # ── Record token usage (internal) ──────────────────────────────────
 async def record_token_usage(
     db: AsyncSession,
-    user_id: int,
+    user_id: int | None,
     organization_id: int | None,
     model: str,
     source: str,
@@ -36,6 +36,7 @@ async def record_token_usage(
     """Record a token usage entry. Called internally by pipeline/agent.
 
     维度参数均为可选关键字：旧调用点不传时落库行为完全不变（新列保持 NULL）。
+    ``user_id=None`` 表示系统/组织归属（例如公开 KB 自动评委，不归属任何个人）。
     """
     if input_tokens <= 0 and output_tokens <= 0:
         return

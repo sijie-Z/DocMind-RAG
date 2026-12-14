@@ -17,7 +17,7 @@ class TokenUsageCreate(BaseModel):
 
 class TokenUsageResponse(BaseModel):
     id: int
-    user_id: int
+    user_id: int | None = None
     organization_id: int | None = None
     model: str
     source: str

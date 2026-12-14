@@ -7,6 +7,7 @@ source/run_ref/payload（删除 hook → 用例 RED），并验证失败/错误�
 from __future__ import annotations
 
 import time
+import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -93,7 +94,8 @@ async def test_public_kb_success_schedules_and_failure_does_not(monkeypatch):
     assert call["source"] == "public_kb"
     assert call["run_ref"] == "public_kb:pub-83:req-1"
     assert call["source_ref"] == "pub-83"
-    assert call["user_id"] == 7
+    # 公开 KB 为系统级归属：不传发布创建人 user_id（不用其个人 LLM key / 不记其用量）。
+    assert call["user_id"] is None
     assert call["payload"]["input"] == "公开问题"
     assert call["payload"]["answer"] == "公开回答"
     assert call["payload"]["context"][0]["prompt_text"] == "制度原文"
@@ -630,4 +632,82 @@ async def test_workflow_stream_success_wiring(tmp_path, monkeypatch):
     finally:
         app.dependency_overrides.pop(get_current_user, None)
         app.dependency_overrides.pop(get_db, None)
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_agent_queue_worker_success_schedules_sample(tmp_path, monkeypatch):
+    """queue 模式 worker 成功终态同样触发在线采样（run_ref=agent:<task_id>）。"""
+    from app.agent import checkpoint
+    from app.agent.runtime import store
+    from app.core.config import settings
+    from app.models.agent_task import AgentTask, TaskStatus
+    from app.worker import agent_worker
+    from tests.unit.agent_runtime_fakes import install_runtime_fakes, make_runtime_db
+
+    calls = _calls(monkeypatch)
+    await install_runtime_fakes(monkeypatch)
+    factory, engine = await make_runtime_db(monkeypatch, tmp_path / "queue-wire.db")
+    monkeypatch.setattr(
+        settings, "AGENT_WORKER_HEARTBEAT_FILE", str(tmp_path / "agent_worker.heartbeat")
+    )
+    try:
+        task_id = uuid.uuid4().hex[:12]
+        cfg = {
+            "query": "队列问题",
+            "history": [],
+            "session_id": None,
+            "config": {"enable_thinking": False},
+            "referenced_document_ids": [],
+            "request_id": "req-queue-83",
+            "user_id": 7,
+            "organization_id": 1,
+        }
+        async with factory() as db:
+            db.add(
+                AgentTask(
+                    id=task_id,
+                    user_id=7,
+                    organization_id=1,
+                    query="队列问题",
+                    status=TaskStatus.PENDING,
+                )
+            )
+            await db.commit()
+        await store.mark_queue_owned(task_id)
+        await store.store_run_config(task_id, cfg)
+
+        async def _run_agent(
+            *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+        ):
+            yield AgentEvent(type="chunk", content="队列回答", task_id=task_id)
+            await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+            yield AgentEvent(
+                type="done",
+                task_state="completed",
+                final_answer="队列回答",
+                task_id=task_id,
+            )
+
+        async def _no_llm(_cfg):
+            return None, None
+
+        result = await agent_worker.execute_run(
+            task_id,
+            worker_id="w83",
+            run_agent=_run_agent,
+            resolve_llm=_no_llm,
+        )
+        assert result.outcome == "sealed"
+        assert result.task_state == "completed"
+        assert len(calls) == 1
+        call = calls[0]
+        assert call["organization_id"] == 1
+        assert call["source"] == "agent"
+        assert call["run_ref"] == f"agent:{task_id}"
+        assert call["source_ref"] == task_id
+        assert call["user_id"] == 7
+        assert call["payload"]["input"] == "队列问题"
+        assert call["payload"]["answer"] == "队列回答"
+    finally:
         await engine.dispose()

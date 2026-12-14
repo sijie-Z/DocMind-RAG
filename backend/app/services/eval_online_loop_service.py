@@ -426,6 +426,8 @@ async def judge_sample(
     数值与 prompt 版本、judge_annotator=auto、judge_model、judge_cost_usd。
     失败/契约违规/未配置 LLM：judge_status=failed，judged_score/score_json=NULL。
     预算 429：judge_status=skipped_budget，不调用评委，同样不写分数。
+    系统级归属：``public_kb`` 样本或未提供 ``user_id`` 时只用服务端/组织默认 LLM
+    配置（绝不读取任何个人 key），用量只归属组织（``user_id=NULL``）。
     """
     sample = (
         await db.execute(
@@ -440,6 +442,9 @@ async def judge_sample(
     if not force and sample.judge_status == JUDGE_STATUS_JUDGED and sample.judged_score is not None:
         return {"status": "already_judged", "sample": eval_platform_service._sample_to_dict(sample)}
 
+    # 公开 KB 样本与无用户后台评委属于系统级归属：不碰个人 LLM key，不把用量
+    # 记到任何个人（包括发布创建人）名下。
+    system_actor = user_id is None or sample.source == "public_kb"
     now = utcnow()
     payload = sample.payload_json
     question = _payload_input(payload)
@@ -506,9 +511,23 @@ async def judge_sample(
                 "sample": eval_platform_service._sample_to_dict(sample),
             }
         try:
-            from app.services.llm_settings_service import resolve_for_user
+            from app.services.llm_settings_service import LLMResolution, resolve_for_user
 
-            resolution = await resolve_for_user(db, user_id=user_id)
+            if system_actor:
+                # 只用服务端/组织默认 LLM 配置：user_id=None 使个人配置解析短路，
+                # 再叠加组织 default_model（服务端客户端仍为平台配置）。
+                resolution = await resolve_for_user(db, user=None, user_id=None)
+                effective_model = await organization_settings_service.get_effective_model(
+                    db, organization_id
+                )
+                if resolution is not None and effective_model:
+                    resolution = LLMResolution(
+                        client=resolution.client,
+                        model=effective_model,
+                        source="server",
+                    )
+            else:
+                resolution = await resolve_for_user(db, user_id=user_id)
         except Exception as exc:  # noqa: BLE001 — 解析失败按未配置处理，不假装评分
             logger.warning("online eval judge LLM resolve failed: %s", type(exc).__name__)
             resolution = None
@@ -551,11 +570,12 @@ async def judge_sample(
         error_code = ERROR_JUDGE_FAILED
 
     tokens_in, tokens_out, cost = _evaluator_usage(evaluator, model_label)
-    if (tokens_in > 0 or tokens_out > 0) and user_id:
+    usage_user_id = None if system_actor else (int(user_id) if user_id else None)
+    if tokens_in > 0 or tokens_out > 0:
         try:
             await record_token_usage(
                 db=None,  # type: ignore[arg-type] — 独立 session（旁路）
-                user_id=int(user_id),
+                user_id=usage_user_id,
                 organization_id=organization_id,
                 model=model_label,
                 source=EVAL_JUDGE_USAGE_SOURCE,
@@ -656,6 +676,24 @@ def _sample_filter_conditions(
     return conditions
 
 
+async def _ensure_dataset_owned(
+    db: AsyncSession, *, organization_id: int, dataset_id: int | None
+) -> None:
+    """数据集过滤必须属于当前组织（跨组织/不存在一律 404）。"""
+    if dataset_id is None:
+        return
+    owned = (
+        await db.execute(
+            select(EvalDataset.id).where(
+                EvalDataset.id == dataset_id,
+                EvalDataset.organization_id == organization_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if owned is None:
+        raise NotFoundError("数据集不存在", error_code="EVAL_DATASET_NOT_FOUND")
+
+
 async def _manual_scores(
     db: AsyncSession,
     *,
@@ -692,27 +730,28 @@ async def online_dashboard(
         raise ValidationError("window_days 必须在 1-90 之间")
     if source is not None and source not in SAMPLE_SOURCES:
         raise ValidationError("source 非法")
-    if dataset_id is not None:
-        # 数据集必须属于本组织（跨组织/不存在一律 404）。
-        owned = (
-            await db.execute(
-                select(EvalDataset.id).where(
-                    EvalDataset.id == dataset_id,
-                    EvalDataset.organization_id == organization_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if owned is None:
-            raise NotFoundError("数据集不存在", error_code="EVAL_DATASET_NOT_FOUND")
+    await _ensure_dataset_owned(db, organization_id=organization_id, dataset_id=dataset_id)
     until = now or utcnow()
     since = until - timedelta(days=int(window_days))
-    conditions = _sample_filter_conditions(
+    raw_conditions = _sample_filter_conditions(
         organization_id=organization_id,
         start=since,
         end=until,
         source=source,
         dataset_id=dataset_id,
         end_inclusive=True,
+    )
+    # 批次八十三复审：discarded 样本不计入任何评测指标（采样量/完成率/分数/成本）。
+    conditions = [*raw_conditions, EvalOnlineSample.status != "discarded"]
+    discarded = int(
+        (
+            await db.execute(
+                select(func.count(EvalOnlineSample.id)).where(
+                    *raw_conditions, EvalOnlineSample.status == "discarded"
+                )
+            )
+        ).scalar_one()
+        or 0
     )
 
     by_source_rows = (
@@ -853,7 +892,12 @@ async def online_dashboard(
     return {
         "window": {"days": int(window_days), "since": _iso(since), "until": _iso(until)},
         "filters": {"source": source, "dataset_id": dataset_id},
-        "sampling": {"total": total, "by_source": by_source, "by_status": by_status},
+        "sampling": {
+            "total": total,
+            "discarded": discarded,
+            "by_source": by_source,
+            "by_status": by_status,
+        },
         "completion": {
             "total": total,
             "completed": completed,
@@ -899,13 +943,17 @@ async def _compute_window_metric(
     source: str | None,
     dataset_id: int | None,
 ) -> tuple[float | None, int]:
-    conditions = _sample_filter_conditions(
-        organization_id=organization_id,
-        start=start,
-        end=end,
-        source=source,
-        dataset_id=dataset_id,
-    )
+    conditions = [
+        *_sample_filter_conditions(
+            organization_id=organization_id,
+            start=start,
+            end=end,
+            source=source,
+            dataset_id=dataset_id,
+        ),
+        # discarded 样本（保留期过期/人工跳过）不进入任何告警指标。
+        EvalOnlineSample.status != "discarded",
+    ]
     if metric == "auto_score":
         count, avg = (
             await db.execute(
@@ -1028,6 +1076,7 @@ async def evaluate_regression_alert(
     """
     if source is not None and source not in SAMPLE_SOURCES:
         raise ValidationError("source 非法")
+    await _ensure_dataset_owned(db, organization_id=organization_id, dataset_id=dataset_id)
     row = (
         await db.execute(
             select(EvalSamplingSettings).where(
@@ -1228,13 +1277,36 @@ async def evaluate_regression_alert(
     }
 
 
+_SOURCE_LABELS = {
+    "run": "运行",
+    "chat": "对话",
+    "agent": "Agent",
+    "workflow": "工作流",
+    "public_kb": "公开知识库",
+}
+
+
+def _alert_scope(alert: EvalRegressionAlert) -> str:
+    parts: list[str] = []
+    if alert.source:
+        parts.append(f"来源 {_SOURCE_LABELS.get(alert.source, alert.source)}")
+    if alert.dataset_id is not None:
+        parts.append(f"数据集 #{alert.dataset_id}")
+    return " · ".join(parts) if parts else "全部来源 · 全部数据集"
+
+
 def _alert_text(alert: EvalRegressionAlert) -> tuple[str, str]:
-    """告警站内通知/邮件文案：只含聚合指标，绝不含任何样本正文。"""
+    """告警站内通知/邮件文案：只含聚合指标，绝不含任何样本正文。
+
+    标题包含 source/dataset 作用域：同一分钟不同过滤组合的告警不会因
+    ``create_notification`` 的 title+user 1 分钟去重而互相吞并。
+    """
     label = _METRIC_LABELS.get(alert.metric, alert.metric)
     window = alert.window_start.strftime("%Y-%m-%d %H:%M")
-    title = f"评测回归告警：{label} {window} UTC 低于基线"
+    scope = _alert_scope(alert)
+    title = f"评测回归告警：{label}（{scope}）{window} UTC 低于基线"
     content = (
-        f"组织 {alert.organization_id} 在线评测{label}在新窗口（{window} UTC 起，"
+        f"组织 {alert.organization_id} 在线评测{label}（{scope}）在新窗口（{window} UTC 起，"
         f"{alert.sample_count} 条样本）为 {alert.current_value:.4f}，基线为 "
         f"{alert.baseline_value:.4f}（{alert.baseline_count} 条），相对下降 "
         f"{alert.drop_ratio * 100:.1f}%，达到阈值 {alert.threshold * 100:.1f}%。"
@@ -1248,7 +1320,12 @@ async def _dispatch_regression_alert(
     *,
     alert: EvalRegressionAlert,
 ) -> tuple[int, int]:
-    """写入站内通知 + 邮件 outbox（复用审批/预算通道）；失败只 warning。"""
+    """写入站内通知 + 邮件 outbox（复用审批/预算通道）；失败只 warning。
+
+    评测告警邮件复用既有的预算邮件偏好（``email_notify_budget``：组织 AND 用户，
+    NULL/True=允许）作为开关；关闭时只抑制邮件，站内通知照常投递。``email``
+    outbox 写入与通知去重均只依赖聚合指标与作用域，不含样本正文。
+    """
     title, content = _alert_text(alert)
     notified = 0
     emailed = 0
@@ -1301,13 +1378,15 @@ async def _dispatch_regression_alert(
             "window_start": alert.window_start.strftime("%Y-%m-%d %H:%M UTC"),
             "sample_count": alert.sample_count,
             "baseline_count": alert.baseline_count,
+            "scope": _alert_scope(alert),
         }
         for recipient_id, recipient_email in user_rows:
             if not recipient_email:
                 continue
             try:
+                # 复用预算邮件偏好（email_notify_budget）作为评测告警邮件开关。
                 if not await email_service.email_notifications_allowed(
-                    db, int(recipient_id), "eval_alert", int(alert.organization_id)
+                    db, int(recipient_id), "budget", int(alert.organization_id)
                 ):
                     continue
                 locale = await email_service.user_locale(db, int(recipient_id))
@@ -1375,11 +1454,18 @@ async def list_regression_alerts(
     db: AsyncSession, *, organization_id: int, limit: int = 20
 ) -> dict[str, Any]:
     limit = max(1, min(int(limit), 100))
+    conditions = [EvalRegressionAlert.organization_id == organization_id]
+    total = int(
+        (
+            await db.execute(select(func.count(EvalRegressionAlert.id)).where(*conditions))
+        ).scalar_one()
+        or 0
+    )
     rows = (
         (
             await db.execute(
                 select(EvalRegressionAlert)
-                .where(EvalRegressionAlert.organization_id == organization_id)
+                .where(*conditions)
                 .order_by(EvalRegressionAlert.created_at.desc(), EvalRegressionAlert.id.desc())
                 .limit(limit)
             )
@@ -1387,7 +1473,7 @@ async def list_regression_alerts(
         .scalars()
         .all()
     )
-    return {"items": [_alert_to_dict(row) for row in rows], "total": len(rows)}
+    return {"items": [_alert_to_dict(row) for row in rows], "total": total}
 
 
 __all__ = [

@@ -26,6 +26,7 @@ NEW_REV = "087_eval_online_loop"
 SAMPLES = "eval_online_samples"
 SETTINGS = "eval_sampling_settings"
 ALERTS = "eval_regression_alerts"
+USAGE = "token_usage_records"
 
 SAMPLE_NEW_COLUMNS = {
     "run_ref",
@@ -137,6 +138,8 @@ def _assert_upgraded(db_path: Path) -> None:
     assert _index_names(db_path, SAMPLES) >= SAMPLE_INDEXES
     assert "ix_eval_regression_alerts_org_created" in _index_names(db_path, ALERTS)
     assert set(_columns(db_path, ALERTS)) == ALERT_COLUMNS
+    # 系统级用量可无用户：token_usage_records.user_id 可空（NULL=仅组织归属）。
+    assert _columns(db_path, USAGE)["user_id"][1] == 0
 
     with sqlite3.connect(str(db_path)) as conn:
         legacy = conn.execute(
@@ -199,6 +202,17 @@ def _assert_upgraded(db_path: Path) -> None:
             pass
         else:  # pragma: no cover
             raise AssertionError("uq_eval_regression_alerts_org_dedupe 未生效")
+        # user_id=NULL 的系统/组织归属用量可写入。
+        conn.execute(
+            "INSERT INTO token_usage_records "
+            "(user_id, organization_id, model, source, input_tokens, output_tokens, "
+            "cost_usd, created_at) "
+            "VALUES (NULL, 1, 'judge-model', 'eval_online_judge', 10, 5, 0.001, "
+            "CURRENT_TIMESTAMP)"
+        )
+        assert conn.execute(
+            "SELECT COUNT(*) FROM token_usage_records WHERE user_id IS NULL"
+        ).fetchone() == (1,)
         conn.rollback()
 
 
@@ -207,6 +221,8 @@ def _assert_downgraded(db_path: Path) -> None:
     assert not (SAMPLE_NEW_COLUMNS & set(_columns(db_path, SAMPLES)))
     assert not (SETTINGS_NEW_COLUMNS & set(_columns(db_path, SETTINGS)))
     assert not (SAMPLE_INDEXES & _index_names(db_path, SAMPLES))
+    # 无 NULL 归属行时 downgrade 恢复 NOT NULL（数据安全可逆）。
+    assert _columns(db_path, USAGE)["user_id"][1] == 1
     with sqlite3.connect(str(db_path)) as conn:
         assert conn.execute(
             "SELECT id, source FROM eval_online_samples WHERE id=8701"
@@ -283,6 +299,20 @@ def test_migration_087_orm_parity_with_models(tmp_path, monkeypatch):
         if new_only:
             # 模型上 083 列 + 087 列都必须存在（允许后续迁移继续扩展）。
             assert set(model_table.c.keys()) >= names
+
+    usage_cols = migrated.get(USAGE)
+    if usage_cols is None:
+        engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+        try:
+            usage_cols = {col["name"]: col for col in inspect(engine).get_columns(USAGE)}
+        finally:
+            engine.dispose()
+    assert bool(usage_cols["user_id"]["nullable"]) is True
+    assert bool(Base.metadata.tables[USAGE].c.user_id.nullable) is True
+    assert (
+        str(usage_cols["user_id"]["type"]).upper()
+        == str(Base.metadata.tables[USAGE].c.user_id.type).upper()
+    )
 
     sample_unique = {
         c.name

@@ -19,8 +19,14 @@ class TokenUsageRecord(Base):
     __table_args__ = (Index("ix_token_usage_records_org_created", "organization_id", "created_at"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    user_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("users.id"), index=True, comment="用户ID"
+    # 批次八十三复审：系统级用量（如公开 KB 自动评委）只归属组织，不归属任何
+    # 个人用户；user_id 允许 NULL（迁移 087 放宽 NOT NULL）。
+    user_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("users.id"),
+        nullable=True,
+        index=True,
+        comment="用户ID；NULL=系统/组织归属",
     )
     organization_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("organizations.id"), index=True, comment="组织ID"
