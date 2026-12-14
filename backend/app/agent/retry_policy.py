@@ -134,8 +134,8 @@ RETRY_POLICIES: dict[str, RetryPolicy] = {
         retryable=False,
         action="fatal",
     ),
-    # 批次八十二：入参不符合声明 schema —— 确定性失败；只读工具允许模型改参数
-    # 恢复（见 tool_observation._ARGUMENT_CODES），非只读工具按 fatal 处理。
+    # 批次八十二：入参不符合声明 schema —— 确定性失败；与 tool_observation 的
+    # _NON_RECOVERABLE_CODES 一致，不进入模型恢复轮、不自动重试。
     "invalid_arguments": RetryPolicy(
         retryable=False,
         action="fatal",

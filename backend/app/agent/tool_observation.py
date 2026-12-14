@@ -54,13 +54,14 @@ _NON_RECOVERABLE_CODES = frozenset(
         "doom_loop_detected",
         "circuit_open",
         "invalid_configuration",
+        # 批次八十二复审：invalid_arguments 与 retry_policy fatal 保持一致——
+        # 确定性失败，不进入模型恢复轮（否则 recoverable=True 但 fatal 永不重试）。
+        "invalid_arguments",
     }
 )
 
 # 参数类失败：只读工具可让模型改参数；mutating 工具不自动重试。
-_ARGUMENT_CODES = frozenset(
-    {"validation_error", "serialization_error", "ambiguous_input", "invalid_arguments"}
-)
+_ARGUMENT_CODES = frozenset({"validation_error", "serialization_error", "ambiguous_input"})
 
 # 瞬时可重试码：只读工具允许一次恢复；mutating 由重放门禁阻断。
 _TRANSIENT_CODES = frozenset(

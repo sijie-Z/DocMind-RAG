@@ -421,16 +421,17 @@ def test_mutating_tool_semantics_match_recovery_and_approval():
 
 
 def test_invalid_arguments_classification_matches_tool_risk():
-    """入参错误对只读工具可由模型改参数恢复；mutating 工具一律不自动恢复。"""
+    """复审：invalid_arguments 与 fatal policy 一致——确定性失败，不声称可恢复。"""
     import app.agent.service  # noqa: F401 — 注册 core tools
+    from app.agent.retry_policy import get_policy
     from app.agent.tool_observation import classify_tool_failure
 
-    safe = classify_tool_failure("search_knowledge_base", "invalid_arguments")
-    assert safe.recoverable_by_model is True
-    assert safe.runner_retry_type == "invalid_arguments"
-
-    unsafe = classify_tool_failure("execute_python", "invalid_arguments")
-    assert unsafe.recoverable_by_model is False
+    for tool_name in ("search_knowledge_base", "execute_python"):
+        failure = classify_tool_failure(tool_name, "invalid_arguments")
+        assert failure.recoverable_by_model is False, tool_name
+        assert failure.runner_retry_type == "invalid_arguments"
+        assert failure.recommended_next_action == "do_not_retry"
+    assert get_policy("invalid_arguments").retryable is False
 
 
 # ── 批次八十二复审：validator 边界 / 硬超时 ────────────────────────────────
