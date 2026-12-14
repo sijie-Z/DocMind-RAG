@@ -417,9 +417,6 @@ class Executor:
         self.session_id: str | None = None
         # 工作区访问策略（rw/ro/none），由 loop 从运行配置注入、子代理继承。
         self.workspace_access: str = "rw"
-        # 批次八十二：本回合入参未通过 schema 校验的调用（key=id(tool_call)）。
-        # 这些调用不进入审批预检/账本/派发，只物化为 invalid_arguments 失败。
-        self._invalid_argument_calls: dict[int, dict[str, Any]] = {}
 
     def reset_for_request(self) -> None:
         """Clear per-request state so a reused Executor doesn't leak across calls."""
@@ -440,7 +437,6 @@ class Executor:
         self.pending_control = ""
         self.tool_ledger_task_id = None
         self._hook_turn_denied = False
-        self._invalid_argument_calls = {}
 
     # ── Hooks（issue #474）────────────────────────────────────────────────────
 
@@ -593,7 +589,7 @@ class Executor:
         self,
         tool_calls: list[Any],
         allowed_tool_names: set[str] | None,
-    ) -> list[tuple[Any, dict[str, Any]]]:
+    ) -> tuple[list[tuple[Any, dict[str, Any]]], dict[int, dict[str, Any]]]:
         """本回合**将实际执行**的调用（白名单通过 + 参数合法）——审批预检扫描域。
 
         与主循环的过滤条件保持一致：不在白名单 / 在配置禁用清单 / JSON 非法 /
@@ -602,11 +598,12 @@ class Executor:
 
         批次八十二：这里同时是审批前唯一的入参规范化点——通过校验的调用返回
         **已应用 schema default 的参数**，审批预检与真实派发共享同一份参数。
-        校验失败的调用记入 ``_invalid_argument_calls``（key=id(tool_call)），
-        主循环物化为 ``invalid_arguments``，绝不询问人类是否批准一份注定失败的
-        调用，也绝不把原始参数写进事件。
+        名校验失败的调用作为**本步局部**第二个返回值返回（key=id(tool_call)），
+        主循环物化为 ``invalid_arguments``；绝不使用实例状态——并行步骤共享同一
+        Executor 时，某一步的重置不得清掉另一步的失败集合。
         """
         executable: list[tuple[Any, dict[str, Any]]] = []
+        invalid_calls: dict[int, dict[str, Any]] = {}
         # issue #206：配置禁用清单里的工具在主循环会被结构化拒绝（tool_disabled），
         # 不参与审批预检/账本登记——否则会为一个注定不执行的调用暂停审批。
         # issue #509：禁用/门控判定与执行层同源（_call_disabled / _call_gated）。
@@ -624,14 +621,14 @@ class Executor:
                 continue
             prepared = tool_registry.prepare_tool_call(name, args)
             if prepared.errors:
-                self._invalid_argument_calls[id(tc)] = {
+                invalid_calls[id(tc)] = {
                     "tool": name,
                     "arguments": args,
                     "errors": prepared.error_dicts(),
                 }
                 continue
             executable.append((tc, prepared.arguments))
-        return executable
+        return executable, invalid_calls
 
     # ── 批次七十：不可信内容影响判定与工具输出来源登记 ─────────────────────
 
@@ -2528,12 +2525,13 @@ class Executor:
         if await self._cancel_requested():
             self.pending_control = "cancel"
             raise approval.RunCancelled()
-        # 批次八十二：本回合入参校验失败集合（每回合重新收集）。
-        self._invalid_argument_calls = {}
-        gated_calls = self._filter_executable_calls(
+        gated_calls, invalid_calls = self._filter_executable_calls(
             turn_calls,
             allowed_tool_names,
         )
+        # 批次八十二：按**本步**局部字典收集 hook 改写后仍非法的调用；并行步骤
+        # 各自持有自己的集合（不得用实例属性，否则互相重置）。
+        invalid_argument_calls = dict(invalid_calls)
         # ── Hooks（issue #474）：tools/pre_execute —— 审批预检之前 ─────────────
         # 关键顺序（issue §5.5 "关键修正"）：审批预检必须看到 hook 的决策——
         #   deny   → 不进入审批、不执行（per-call 循环物化为 hook_denied）；
@@ -2597,7 +2595,7 @@ class Executor:
                 # 未知/越界参数时不得进入审批，更不得派发）。
                 prepared = tool_registry.prepare_tool_call(tc.function.name, args)
                 if prepared.errors:
-                    self._invalid_argument_calls[id(tc)] = {
+                    invalid_argument_calls[id(tc)] = {
                         "tool": tc.function.name,
                         "arguments": dict(args),
                         "errors": prepared.error_dicts(),
@@ -2748,7 +2746,7 @@ class Executor:
             # 批次八十二：参数 schema 校验失败的调用——确定性失败，不审批、
             # 不派发、不写工具账本（未 REGISTERED，避免孤儿 result）。错误只
             # 带 path/reason，不回显参数值。
-            invalid_info = self._invalid_argument_calls.get(id(tc))
+            invalid_info = invalid_argument_calls.get(id(tc))
             if invalid_info is not None:
                 issue_text = "; ".join(
                     f"{issue.get('path')}: {issue.get('reason')}"

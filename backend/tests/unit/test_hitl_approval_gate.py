@@ -15,6 +15,7 @@ _approval_precheck / _gate_materialization）：
 用 AsyncMock 替身（审批测试不碰真实工具）。
 """
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -616,6 +617,104 @@ class TestExecutorArgumentValidation:
             assert "minimum" in errors[0].content
         finally:
             tool_registry.unregister(name)
+
+
+class TestExecutorParallelInvalidArguments:
+    """批次八十二复审：并行步骤的 invalid_arguments 状态必须按步隔离。
+
+    旧实现把失败集合放在 ``self._invalid_argument_calls``：并行步骤 B 的回合
+    初始化会清掉步骤 A 刚收集的失败，导致 A 的非法调用被静默派发。
+    """
+
+    @pytest.mark.asyncio
+    async def test_parallel_steps_keep_invalid_argument_state_isolated(self):
+        a_filtered = asyncio.Event()
+        b_done = asyncio.Event()
+        counts = {"a": 0, "b": 0}
+
+        def _response(tool_name: str | None, args_json: str):
+            resp = MagicMock()
+            choice = MagicMock()
+            msg = MagicMock()
+            if tool_name is None:
+                msg.tool_calls = None
+                msg.content = "步骤结论"
+            else:
+                tc = MagicMock()
+                tc.id = f"tc-{tool_name}"
+                tc.function.name = tool_name
+                tc.function.arguments = args_json
+                msg.tool_calls = [tc]
+                msg.content = ""
+            msg.role = "assistant"
+            choice.message = msg
+            resp.choices = [choice]
+            return resp
+
+        client = MagicMock()
+
+        async def _create(*, messages, tools=None, **kwargs):
+            text = str(messages)
+            if "并行步骤A非法" in text and counts["a"] == 0:
+                counts["a"] = 1
+                return _response("search_knowledge_base", '{"q": "x"}')
+            if "并行步骤B合法" in text and counts["b"] == 0:
+                counts["b"] = 1
+                await a_filtered.wait()
+                return _response("search_knowledge_base", '{"query": "ok"}')
+            return _response(None, "")
+
+        client.chat.completions.create = _create
+
+        class _GateExecutor(Executor):
+            async def _approval_precheck(self, calls, plan, step, **kwargs):
+                if step.id == "a":
+                    # A 已收集完本步失败集合；给 B 一个完整的回合初始化窗口。
+                    a_filtered.set()
+                    await b_done.wait()
+                else:
+                    b_done.set()
+                if False:  # pragma: no cover — 保持 async generator 形态
+                    yield None
+
+        executor = _GateExecutor(
+            client,
+            _cfg(approval_mode="never"),
+            AgentMemoryBridge(agent_id="t", organization_id=1, user_id=0),
+        )
+        plan = Plan(id="p1", goal="g", steps=[])
+        step_a = PlanStep(id="a", description="并行步骤A非法")
+        step_b = PlanStep(id="b", description="并行步骤B合法")
+        plan.steps = [step_a, step_b]
+
+        async def _run(step):
+            events = []
+            async for event in executor._execute_step_once(
+                step=step,
+                plan=plan,
+                history=None,
+                organization_id=2,
+                user_id=0,
+                enable_thinking=False,
+            ):
+                events.append(event)
+            return events
+
+        spy = AsyncMock(return_value=ToolResult.ok(data="ok"))
+        with patch.object(tool_registry, "execute_detailed", new=spy):
+            events_a, events_b = await asyncio.gather(_run(step_a), _run(step_b))
+
+        assert spy.await_count == 1, "非法步骤不得派发；合法步骤仍须执行"
+        assert spy.await_args.args[1] == {"query": "ok", "mode": "hybrid", "top_k": 5}
+        invalid_errors = [
+            event
+            for event in events_a
+            if event.type == "tool_error" and event.error_type == "invalid_arguments"
+        ]
+        assert invalid_errors, (
+            f"非法步骤必须物化 invalid_arguments，实际: {[e.type for e in events_a]}"
+        )
+        assert any(event.type == "tool_result" for event in events_b)
 
 
 class TestExecutorCancelChecks:

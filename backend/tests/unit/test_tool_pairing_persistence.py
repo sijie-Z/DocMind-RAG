@@ -499,7 +499,7 @@ class _OkResult:
 async def test_executor_persists_call_before_dispatch_and_result(db_factory):
     task_id = await _new_task(db_factory)
     cfg = AgentConfig(enable_planning=False, enable_reflection=False)
-    executor = _mk_executor(cfg, _client_with_tool_call("search_knowledge_base"))
+    executor = _mk_executor(cfg, _client_with_tool_call("search_knowledge_base", '{"query": "q"}'))
     executor.tool_ledger_task_id = task_id
 
     observed: dict = {}
@@ -539,13 +539,30 @@ async def test_executor_persists_call_before_dispatch_and_result(db_factory):
     assert len(results) == 1 and results[0].call_id == "tc-exec-1"
 
 
+async def test_executor_invalid_arguments_not_registered_in_ledger(db_factory):
+    """批次八十二：schema 校验失败的调用不派发，也不得留下账本行/结果行。"""
+    task_id = await _new_task(db_factory)
+    cfg = AgentConfig(enable_planning=False, enable_reflection=False)
+    executor = _mk_executor(cfg, _client_with_tool_call("search_knowledge_base", '{"q": "x"}'))
+    executor.tool_ledger_task_id = task_id
+
+    with patch.object(tool_registry, "execute_detailed", new=AsyncMock()) as spy:
+        events = await _run_step(executor)
+
+    assert spy.await_count == 0, "非法参数不得派发"
+    errors = [e for e in events if e.type == "tool_error"]
+    assert errors and errors[0].error_type == "invalid_arguments"
+    assert await _calls(db_factory, task_id) == [], "非法调用不得登记为 REGISTERED"
+    assert await _results(db_factory, task_id) == []
+
+
 async def test_executor_cancel_before_dispatch_leaves_registered_until_sweep(db_factory):
     """取消点在派发前：call 已登记（先落库），终态由取消收尾补写。"""
     from app.agent import approval
 
     task_id = await _new_task(db_factory)
     cfg = AgentConfig(enable_planning=False, enable_reflection=False)
-    executor = _mk_executor(cfg, _client_with_tool_call("search_knowledge_base"))
+    executor = _mk_executor(cfg, _client_with_tool_call("search_knowledge_base", '{"query": "q"}'))
     executor.tool_ledger_task_id = task_id
 
     checks = {"n": 0}

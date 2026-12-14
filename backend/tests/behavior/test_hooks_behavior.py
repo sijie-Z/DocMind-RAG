@@ -229,7 +229,9 @@ async def test_disabled_bus_zero_hook_calls_and_tool_still_runs(monkeypatch):
 
     disabled_bus.register(_spec("counter", "tools/pre_execute"), pre)
     execute_mock = _patch_registry(monkeypatch)
-    executor = _executor(_client_with_tool_calls([("search_knowledge_base", '{"q":"x"}', "c1")]))
+    executor = _executor(
+        _client_with_tool_calls([("search_knowledge_base", '{"query":"x"}', "c1")])
+    )
 
     events, exc, _, _ = await _run_step_once(executor)
 
@@ -252,7 +254,9 @@ async def test_pre_execute_deny_blocks_handler_and_reports_hook_denied(monkeypat
 
     bus.register(_spec("deny_all", "tools/pre_execute"), deny_hook)
     execute_mock = _patch_registry(monkeypatch)
-    executor = _executor(_client_with_tool_calls([("search_knowledge_base", '{"q":"x"}', "c1")]))
+    executor = _executor(
+        _client_with_tool_calls([("search_knowledge_base", '{"query":"x"}', "c1")])
+    )
 
     events, exc, _, _ = await _run_step_once(executor)
 
@@ -268,12 +272,14 @@ async def test_pre_execute_deny_blocks_handler_and_reports_hook_denied(monkeypat
 async def test_pre_execute_modify_rewrites_arguments(monkeypatch, bus):
     async def modify_hook(ctx, nxt):
         payload = dict(ctx.payload)
-        payload["arguments"] = {"q": "改写后的查询"}
+        payload["arguments"] = {"query": "改写后的查询"}
         return await nxt(payload)
 
     bus.register(_spec("rewrite", "tools/pre_execute"), modify_hook)
     execute_mock = _patch_registry(monkeypatch)
-    executor = _executor(_client_with_tool_calls([("search_knowledge_base", '{"q":"原始"}', "c1")]))
+    executor = _executor(
+        _client_with_tool_calls([("search_knowledge_base", '{"query":"原始"}', "c1")])
+    )
 
     events, exc, _, _ = await _run_step_once(executor)
 
@@ -281,7 +287,11 @@ async def test_pre_execute_modify_rewrites_arguments(monkeypatch, bus):
     assert execute_mock.await_count == 1
     # execute_detailed(name, arguments, **context) —— arguments 是第二个位置参数
     call_args = execute_mock.await_args.args
-    assert call_args[1] == {"q": "改写后的查询"}, "handler 必须收到修改后的参数"
+    assert call_args[1] == {
+        "query": "改写后的查询",
+        "mode": "hybrid",
+        "top_k": 5,
+    }, "handler 必须收到修改后的参数（含 schema defaults）"
     assert any(e.type == "tool_result" for e in events)
 
 
@@ -373,7 +383,7 @@ async def test_pre_execute_ask_sticky_deny_is_not_bypassed_by_mode_never(monkeyp
         cfg=_cfg(approval_mode="never"),
     )
     executor.approval_check = AsyncMock(return_value="paused")
-    args = {"action": "fetch", "url": "https://x"}
+    args = {"action": "fetch", "url": "https://x", "max_results": 5}
     executor.approval_decisions = [
         {
             "tool_name": "web_search",
@@ -430,7 +440,7 @@ async def test_pre_execute_ask_approved_executes(monkeypatch, bus):
     )
     approval_check = AsyncMock(return_value="paused")
     executor.approval_check = approval_check
-    args = {"action": "fetch", "url": "https://x"}
+    args = {"action": "fetch", "url": "https://x", "max_results": 5}
 
     # 第一次：无粘滞决定 → 必须暂停（证明 forced 接线真实生效）。
     _, first_exc, _, _ = await _run_step_once(executor)
@@ -492,7 +502,9 @@ async def test_post_execute_modify_replaces_result_and_ledger(monkeypatch, bus):
     bus.register(_spec("post_rewrite", "tools/post_execute"), modify_hook)
     _patch_registry(monkeypatch, fn=_fake_tool_result)
     record = _patch_ledger(monkeypatch)
-    executor = _executor(_client_with_tool_calls([("search_knowledge_base", '{"q":"x"}', "c1")]))
+    executor = _executor(
+        _client_with_tool_calls([("search_knowledge_base", '{"query":"x"}', "c1")])
+    )
     executor.tool_ledger_task_id = "task-h"
 
     events, exc, _, _ = await _run_step_once(executor)
@@ -514,7 +526,9 @@ async def test_post_execute_deny_replaces_with_refusal(monkeypatch, bus):
     bus.register(_spec("post_deny", "tools/post_execute"), deny_hook)
     _patch_registry(monkeypatch, fn=_fake_tool_result)
     record = _patch_ledger(monkeypatch)
-    executor = _executor(_client_with_tool_calls([("search_knowledge_base", '{"q":"x"}', "c1")]))
+    executor = _executor(
+        _client_with_tool_calls([("search_knowledge_base", '{"query":"x"}', "c1")])
+    )
     executor.tool_ledger_task_id = "task-h"
 
     events, exc, _, _ = await _run_step_once(executor)
@@ -536,7 +550,9 @@ async def test_hook_timeout_fail_open_tool_succeeds_with_hook_error_event(monkey
 
     bus.register(_spec("slow", "tools/pre_execute", timeout_seconds=0.5), slow)
     execute_mock = _patch_registry(monkeypatch)
-    executor = _executor(_client_with_tool_calls([("search_knowledge_base", '{"q":"x"}', "c1")]))
+    executor = _executor(
+        _client_with_tool_calls([("search_knowledge_base", '{"query":"x"}', "c1")])
+    )
 
     start = time.perf_counter()
     events, exc, _, _ = await _run_step_once(executor)
@@ -648,17 +664,19 @@ async def test_post_execute_runs_on_tool_exception(monkeypatch, bus):
         AsyncMock(side_effect=TimeoutError("tool timed out")),
     )
     record = _patch_ledger(monkeypatch)
-    executor = _executor(_client_with_tool_calls([("search_knowledge_base", '{"q":"x"}', "c1")]))
+    executor = _executor(
+        _client_with_tool_calls([("search_knowledge_base", '{"query":"x"}', "c1")])
+    )
     executor.tool_ledger_task_id = "task-h"
 
     events, exc, _, _ = await _run_step_once(executor)
 
     assert exc is None
     assert observed and observed[0]["success"] is False
-    assert observed[0]["error_type"] == "TimeoutError"
+    assert observed[0]["error_type"] == "timeout"
     errs = [e for e in events if e.type == "tool_error"]
-    assert errs and errs[0].error_type == "TimeoutError"
-    assert record.await_args.kwargs["error_type"] == "TimeoutError"
+    assert errs and errs[0].error_type == "timeout"
+    assert record.await_args.kwargs["error_type"] == "timeout"
 
 
 @pytest.mark.asyncio
@@ -675,7 +693,9 @@ async def test_post_execute_deny_on_tool_exception_marks_hook_denied(monkeypatch
         AsyncMock(side_effect=TimeoutError("tool timed out")),
     )
     record = _patch_ledger(monkeypatch)
-    executor = _executor(_client_with_tool_calls([("search_knowledge_base", '{"q":"x"}', "c1")]))
+    executor = _executor(
+        _client_with_tool_calls([("search_knowledge_base", '{"query":"x"}', "c1")])
+    )
     executor.tool_ledger_task_id = "task-h"
 
     events, exc, _, _ = await _run_step_once(executor)

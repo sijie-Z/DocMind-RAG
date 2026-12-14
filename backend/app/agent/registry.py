@@ -50,6 +50,48 @@ from app.agent.schema_validation import (
 
 logger = logging.getLogger(__name__)
 
+# 批次八十二：超时后被放弃的 handler 任务。硬超时不能再 await 取消完成
+# （恶意/顽固 handler 吞掉 CancelledError 会拖住调用方）；保留引用并消费
+# 最终异常，避免 "Task was destroyed but it is pending" 与未取异常告警。
+_ABANDONED_HANDLER_TASKS: set[asyncio.Task] = set()
+
+
+def _abandon_handler_task(task: asyncio.Task) -> None:
+    _ABANDONED_HANDLER_TASKS.add(task)
+
+    def _consume(done: asyncio.Task) -> None:
+        _ABANDONED_HANDLER_TASKS.discard(done)
+        try:
+            done.exception()
+        except BaseException:  # noqa: BLE001 — CancelledError / handler 异常都要消费
+            pass
+
+    task.add_done_callback(_consume)
+
+
+async def _run_handler_with_hard_timeout(coro: Any, timeout: float) -> Any:
+    """Run one handler coroutine with a hard wall-clock bound.
+
+    ``asyncio.wait_for`` waits for cancellation to complete, so a handler that
+    swallows ``CancelledError`` can exceed its timeout indefinitely. This helper
+    cancels the handler and raises ``TimeoutError`` immediately at the deadline;
+    the abandoned task is detached and its outcome consumed by a callback.
+    """
+
+    task = asyncio.ensure_future(coro)
+    try:
+        done, _pending = await asyncio.wait({task}, timeout=timeout)
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+            _abandon_handler_task(task)
+        raise
+    if task in done:
+        return task.result()
+    task.cancel()
+    _abandon_handler_task(task)
+    raise TimeoutError(f"handler exceeded hard timeout ({timeout}s)")
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # 1.  Unified Return Types
@@ -907,7 +949,7 @@ class ToolRegistry:
                         span.end(output=result.to_dict()["error"], level="WARNING")
                     return result
 
-            raw_result = await asyncio.wait_for(
+            raw_result = await _run_handler_with_hard_timeout(
                 entry.handler(**arguments, **ctx_kwargs),
                 timeout=max(1.0, float(entry.timeout or 30.0)),
             )

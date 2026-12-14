@@ -360,8 +360,42 @@ async def test_registry_timeout_cancels_handler_without_background_leak():
     result = await registry.execute_detailed("slow_tool", {})
     assert result.success is False
     assert result.error is not None and result.error.code == "timeout"
-    assert cancelled.is_set(), "超时必须取消 handler 协程，不得留下后台任务"
+    # 硬超时路径不再等待取消完成；取消信号会在下一次事件循环被投递。
+    await asyncio.wait_for(cancelled.wait(), timeout=1.0)
     assert "Traceback" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_registry_timeout_is_hard_bound_when_handler_swallows_cancel():
+    """handler 吞掉 CancelledError 也不得越过超时上限（硬超时，不无限等待）。"""
+    registry = ToolRegistry()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def stubborn(**_ctx):
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            # 吞掉取消：旧实现会在 wait_for 里一直等这个协程结束。
+            await release.wait()
+        finished.set()
+        return "late"
+
+    registry.register(
+        name="stubborn_tool",
+        description="stubborn",
+        parameters={"type": "object", "properties": {}},
+        handler=stubborn,
+        timeout=1.0,
+    )
+    start = asyncio.get_running_loop().time()
+    result = await registry.execute_detailed("stubborn_tool", {})
+    elapsed = asyncio.get_running_loop().time() - start
+    assert result.success is False
+    assert result.error is not None and result.error.code == "timeout"
+    assert elapsed < 2.5, f"硬超时未生效，耗时 {elapsed:.2f}s"
+    release.set()
+    await asyncio.wait_for(finished.wait(), timeout=1.0)
 
 
 def test_mutating_tool_semantics_match_recovery_and_approval():
@@ -397,3 +431,73 @@ def test_invalid_arguments_classification_matches_tool_risk():
 
     unsafe = classify_tool_failure("execute_python", "invalid_arguments")
     assert unsafe.recoverable_by_model is False
+
+
+# ── 批次八十二复审：validator 边界 / 硬超时 ────────────────────────────────
+
+
+def test_deep_recursive_ref_arguments_fail_closed():
+    """深递归 $ref + 深参数：必须返回 invalid_arguments，不得 RecursionError 逃逸。"""
+    schema = {
+        "type": "object",
+        "properties": {"node": {"$ref": "#/$defs/node"}},
+        "$defs": {
+            "node": {
+                "type": "object",
+                "properties": {"child": {"$ref": "#/$defs/node"}},
+            }
+        },
+    }
+    deep: dict = {}
+    cursor = deep
+    for _ in range(200):
+        cursor["child"] = {}
+        cursor = cursor["child"]
+    prepared = prepare_arguments({"node": deep}, schema)
+    assert not prepared.ok
+    assert any(issue.code == "max_depth_exceeded" for issue in prepared.errors), (
+        prepared.error_dicts()
+    )
+
+
+def test_cyclic_and_unresolvable_refs_fail_closed():
+    cyclic = {
+        "$ref": "#/$defs/a",
+        "$defs": {"a": {"$ref": "#/$defs/a"}},
+    }
+    prepared = prepare_arguments({}, cyclic)
+    assert not prepared.ok
+    assert prepared.errors[0].code == "schema_error"
+
+    missing = {"type": "object", "properties": {"x": {"$ref": "#/$defs/nope"}}}
+    prepared_missing = prepare_arguments({"x": 1}, missing)
+    assert not prepared_missing.ok
+    assert any(issue.code == "schema_error" for issue in prepared_missing.errors)
+
+
+def test_enum_is_type_aware_for_bool_vs_int():
+    schema = {"type": "object", "properties": {"n": {"enum": [0, 1]}}}
+    bad = prepare_arguments({"n": True}, schema)
+    assert not bad.ok and bad.errors[0].code == "enum_mismatch"
+    assert prepare_arguments({"n": 1}, schema).ok
+
+
+def test_defaults_apply_through_combinators():
+    all_of = {
+        "type": "object",
+        "allOf": [{"properties": {"a": {"type": "integer", "default": 1}}}],
+    }
+    prepared_all = prepare_arguments({}, all_of)
+    assert prepared_all.ok, prepared_all.error_dicts()
+    assert prepared_all.value == {"a": 1}
+
+    one_of = {
+        "type": "object",
+        "oneOf": [
+            {"type": "object", "properties": {"s": {"type": "string", "default": "x"}}},
+            {"type": "array", "items": {"type": "string"}},
+        ],
+    }
+    prepared_one = prepare_arguments({}, one_of)
+    assert prepared_one.ok, prepared_one.error_dicts()
+    assert prepared_one.value == {"s": "x"}
