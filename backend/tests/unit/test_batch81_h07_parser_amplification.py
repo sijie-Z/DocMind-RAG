@@ -193,3 +193,73 @@ async def test_pptx_per_shape_char_budget(parser, tmp_path, monkeypatch):
     with pytest.raises(DocumentResourceLimitError) as exc:
         await parser._parse_pptx(str(path))
     assert exc.value.limit_type == "max_extracted_chars"
+
+
+def _eocd(entries: int, comment_len: int = 0) -> bytes:
+    return struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, entries, entries, 0, 0, comment_len)
+
+
+def test_layout_char_cap_is_memory_estimated():
+    """复审：2M LTChar 对象可能到 GB 级；上限必须按估算内存收紧。"""
+    assert parser_mod._PDF_MAX_LAYOUT_CHARS <= 800_000
+    assert (
+        parser_mod._PDF_MAX_LAYOUT_CHARS * parser_mod._PDF_LAYOUT_CHAR_ESTIMATED_BYTES
+        <= parser_mod._PDF_MAX_LAYOUT_BYTES
+    )
+
+
+def test_xlsx_namespace_prefix_and_newlines_cannot_bypass_cell_cap(tmp_path, monkeypatch):
+    """复审：<x:row>/<x:c> 与标签内换行必须同样被计入（旧正则只看 <row/<c）。"""
+    import zipfile
+
+    sheet = (
+        b'<?xml version="1.0"?>'
+        b'<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<x:sheetData><x:row\n r="1"><x:c\n r="A1"/><x:c r="B1"/>'
+        b"</x:row></x:sheetData></x:worksheet>"
+    )
+    path = tmp_path / "prefixed.xlsx"
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/worksheets/sheet1.xml", sheet)
+    monkeypatch.setattr(parser_mod, "_XLSX_MAX_CELLS_PER_ROW", 1)
+
+    with pytest.raises(DocumentResourceLimitError) as exc:
+        _preflight_ooxml_zip(str(path))
+    assert exc.value.limit_type == "xlsx_max_cells_per_row"
+
+
+def test_zip_fake_eocd_in_comment_does_not_hide_real_entry_count(tmp_path, monkeypatch):
+    """复审：注释里的伪 EOCD（comment_len 不到 EOF）必须被跳过。"""
+    fake = _eocd(entries=0, comment_len=0)
+    comment = b"prefix" + fake + b"tail"
+    real = _eocd(entries=100, comment_len=len(comment))
+    path = tmp_path / "fake-comment.zip"
+    path.write_bytes(b"not-a-real-central-directory" + real + comment)
+    monkeypatch.setattr(parser_mod, "_OOXML_MAX_ENTRIES", 10)
+
+    with pytest.raises(DocumentResourceLimitError) as exc:
+        _preflight_ooxml_zip(str(path))
+    assert exc.value.limit_type == "ooxml_max_entries"
+
+
+def test_zip_16bit_entry_sentinel_without_zip64_is_rejected(tmp_path, monkeypatch):
+    """复审：0xFFFF 16 位回绕哨兵不得被当作“条目未知”放行。"""
+    path = tmp_path / "sentinel.zip"
+    path.write_bytes(b"not-a-real-central-directory" + _eocd(entries=0xFFFF, comment_len=0))
+    monkeypatch.setattr(parser_mod, "_OOXML_MAX_ENTRIES", 10)
+
+    with pytest.raises(DocumentResourceLimitError) as exc:
+        _preflight_ooxml_zip(str(path))
+    assert exc.value.limit_type == "ooxml_max_entries"
+
+
+@pytest.mark.asyncio
+async def test_image_loader_does_not_mutate_pillow_global(parser, tmp_path):
+    """复审：不得改写进程级 Image.MAX_IMAGE_PIXELS（并发/其它格式泄漏）。"""
+    from PIL import Image
+
+    path = tmp_path / "small.png"
+    Image.new("RGB", (80, 60), "white").save(str(path))
+    before = Image.MAX_IMAGE_PIXELS
+    parser._load_prepared_image(str(path))
+    assert before == Image.MAX_IMAGE_PIXELS

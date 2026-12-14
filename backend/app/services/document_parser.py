@@ -121,8 +121,13 @@ _PDF_MAX_CCITT_COLUMNS = 100_000
 # document 层，在任何大对象结构构造前 fail-closed（413）。
 _PDF_MAX_OBJECTS = 200_000  # 文档级间接对象/ObjStm 对象数上限
 _PDF_MAX_TOKENS = 2_000_000  # pdfminer tokenizer 累计 token 上限
-_PDF_MAX_LAYOUT_CHARS = _MAX_EXTRACTED_CHARS  # LTChar 字符对象上限
-_PDF_MAX_PATH_SEGMENTS = 1_000_000  # 路径段/LTCurve 累计上限
+# LTChar/LTCurve 的 Python 对象远大于源字符：按对象估算内存（约 384 字节/
+# glyph，含矩阵/字体/图形状态引用）而不是 2M 字符硬上限；256MB 预算把峰值
+# 控制在容器余量内（2M glyph 估算会到 ~750MB+）。
+_PDF_MAX_LAYOUT_BYTES = 256 * 1024 * 1024
+_PDF_LAYOUT_CHAR_ESTIMATED_BYTES = 384
+_PDF_MAX_LAYOUT_CHARS = _PDF_MAX_LAYOUT_BYTES // _PDF_LAYOUT_CHAR_ESTIMATED_BYTES
+_PDF_MAX_PATH_SEGMENTS = 400_000  # 路径段/LTCurve 累计上限（~200MB 估算）
 _PDF_MAX_OBJSTM_STREAM_BYTES = 16 * 1024 * 1024  # 单条 ObjStm 解码后字节上限
 _PDF_OBJECT_KW_RE = re.compile(
     rb"(?<![A-Za-z0-9_])[0-9]{1,10}[ \t\r\n\f\x00]+[0-9]{1,5}[ \t\r\n\f\x00]+obj(?![A-Za-z0-9_])"
@@ -139,7 +144,9 @@ _IMAGE_MAX_PIXELS = 40_000_000
 # yield 该行时构造巨型 tuple；在 load_workbook 前按工作表 XML 预扫。
 _XLSX_MAX_CELLS_PER_ROW = 20_000
 _XLSX_MAX_TOTAL_CELLS = 2_000_000
-_XLSX_ROW_TAG_RE = re.compile(rb"<row(?=[\s/>])")
+# 兼容 namespace 前缀（<x:row>/<x:c>）；XML 标签名本身不含空白，lookahead
+# 覆盖属性前的空白/自闭合/换行。openpyxl 按命名空间解析，前缀文件同样有效。
+_XLSX_TAG_RE = re.compile(rb"<(?:[A-Za-z_][A-Za-z0-9_.-]*:)?(?P<tag>row|c)(?=[\s/>])")
 
 _PDF_WS_BYTES = frozenset(b" \t\r\n\f\x00")
 # PDF 空白包括 \f；部分生成器在 stream 关键字与 EOL 之间带 \f/空格。
@@ -678,7 +685,7 @@ def _pdf_decode_budget(total: int | None = None):
         [
             int(total if total is not None else _PDF_MAX_DECODED_STREAM_BYTES),
             int(_PDF_MAX_TOKENS),
-            int(_PDF_MAX_LAYOUT_CHARS),
+            int(_PDF_MAX_LAYOUT_CHARS) * int(_PDF_LAYOUT_CHAR_ESTIMATED_BYTES),
             int(_PDF_MAX_OBJECTS),
             int(_PDF_MAX_PATH_SEGMENTS),
         ]
@@ -731,16 +738,17 @@ def _pdf_consume_token() -> None:
 
 
 def _pdf_consume_layout_chars(count: int = 1) -> None:
-    """登记 LTChar 布局字符；在 pdfminer 创建对象前 fail-closed。"""
+    """登记 LTChar 布局字符（按估算对象内存扣减预算）。"""
     if count <= 0:
         return
     state = _PDF_DECODE_BUDGET.get()
     if state is None:
         return
-    state[2] -= count
+    state[2] -= count * int(_PDF_LAYOUT_CHAR_ESTIMATED_BYTES)
     if state[2] < 0:
         raise _limit_error(
-            f"PDF 布局字符数量超过上限（>{_PDF_MAX_LAYOUT_CHARS}）",
+            f"PDF 布局对象估算内存超过上限（约 >{_PDF_MAX_LAYOUT_CHARS} 字符 / "
+            f"{_PDF_MAX_LAYOUT_BYTES} 字节）",
             limit_type="pdf_max_layout_chars",
             limit=_PDF_MAX_LAYOUT_CHARS,
         )
@@ -1277,7 +1285,13 @@ def _preflight_zip_entry_count(file_path: str) -> None:
     ``ZipFile`` 会先完整解析中央目录再返回 ``infolist()``；一个伪造了百万
     条目的中央目录可在条目数检查之前就吃掉大量内存。这里只读文件尾部
     （EOCD 最大注释 64KB + 固定 22 字节）和 Zip64 记录，超过上限立即 413。
-    读不到合法 EOCD 时交给后续 ZipFile 的 BadZipFile 语义。
+
+    强化校验（复审）：
+    - EOCD 的 comment_len 必须精确到达文件末尾；注释里嵌入的伪 EOCD 会被
+      跳过并继续向前找真实记录，避免“预检看小值、ZipFile 读大目录”；
+    - 任一条目数字段为 16 位/32 位哨兵（0xFFFF/0xFFFFFFFF）时必须存在合法
+      Zip64 locator + record；缺失即 413（无法证明条目数在预算内）；
+    - 读不到合法 EOCD 时交给后续 ZipFile 的 BadZipFile 语义。
     """
     try:
         size = os.path.getsize(file_path)
@@ -1288,12 +1302,22 @@ def _preflight_zip_entry_count(file_path: str) -> None:
     try:
         with open(file_path, "rb") as fh:
             tail_len = min(size, 65_557)
-            fh.seek(size - tail_len)
+            tail_base = size - tail_len
+            fh.seek(tail_base)
             tail = fh.read()
-            idx = tail.rfind(b"PK\x05\x06")
-            if idx < 0 or len(tail) - idx < 22:
-                return
-            eocd = tail[idx : idx + 22]
+            search_end = len(tail)
+            eocd_pos = -1
+            eocd = b""
+            while True:
+                idx = tail.rfind(b"PK\x05\x06", 0, search_end)
+                if idx < 0 or idx + 22 > len(tail):
+                    return
+                comment_len = int.from_bytes(tail[idx + 20 : idx + 22], "little")
+                if tail_base + idx + 22 + comment_len == size:
+                    eocd_pos = tail_base + idx
+                    eocd = tail[idx : idx + 22]
+                    break
+                search_end = idx
             entries = int.from_bytes(eocd[10:12], "little")
             cd_size = int.from_bytes(eocd[12:16], "little")
             cd_offset = int.from_bytes(eocd[16:20], "little")
@@ -1306,20 +1330,36 @@ def _preflight_zip_entry_count(file_path: str) -> None:
                     )
                 return
             # Zip64：locator 紧邻 EOCD 之前（20 字节），指向 Zip64 EOCD record。
-            locator_pos = size - tail_len + idx - 20
+            locator_pos = eocd_pos - 20
             if locator_pos < 0:
-                return
+                raise _limit_error(
+                    "OOXML 使用 Zip64 哨兵但缺少 locator，拒绝解析",
+                    limit_type="ooxml_max_entries",
+                    limit=_OOXML_MAX_ENTRIES,
+                )
             fh.seek(locator_pos)
             locator = fh.read(20)
             if len(locator) < 20 or not locator.startswith(b"PK\x06\x07"):
-                return
+                raise _limit_error(
+                    "OOXML 使用 Zip64 哨兵但缺少合法 locator，拒绝解析",
+                    limit_type="ooxml_max_entries",
+                    limit=_OOXML_MAX_ENTRIES,
+                )
             z64_offset = int.from_bytes(locator[8:16], "little")
-            if z64_offset <= 0 or z64_offset >= size:
-                return
+            if z64_offset <= 0 or z64_offset + 40 > eocd_pos:
+                raise _limit_error(
+                    "OOXML Zip64 record 偏移非法，拒绝解析",
+                    limit_type="ooxml_max_entries",
+                    limit=_OOXML_MAX_ENTRIES,
+                )
             fh.seek(z64_offset)
             record = fh.read(56)
             if len(record) < 40 or not record.startswith(b"PK\x06\x06"):
-                return
+                raise _limit_error(
+                    "OOXML Zip64 record 缺失或损坏，拒绝解析",
+                    limit_type="ooxml_max_entries",
+                    limit=_OOXML_MAX_ENTRIES,
+                )
             total_entries = int.from_bytes(record[32:40], "little")
             if total_entries > _OOXML_MAX_ENTRIES:
                 raise _limit_error(
@@ -1463,37 +1503,35 @@ def _preflight_xlsx_sheet_cells(zf: zipfile.ZipFile, sheet_names: list[str]) -> 
     """H-07：在 openpyxl 之前按工作表 XML 预扫行/单元格放大。
 
     单行百万 ``<c>`` 会让 ``iter_rows(values_only=True)`` 在 yield 时构造巨型
-    tuple；行数/总字符检查都发生在 tuple 构造之后。这里按 ``<row>`` 边界
-    分段（每段只扫一次，O(n)），超限在校验阶段直接 413。
+    tuple；行数/总字符检查都发生在 tuple 构造之后。这里用单个命名空间感知的
+    正则**流式**遍历标签（不构建位置列表），在命中上限时立即 413；``<x:row>``
+    与标签内换行同样被识别，不能通过前缀变体绕过。
     """
     total_cells = 0
     total_rows = 0
+    row_cells = 0
     for name in sheet_names:
+        row_cells = 0
         data = _read_zip_member_bounded(zf, name, max_bytes=_OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES)
-        row_starts = [match.start() for match in _XLSX_ROW_TAG_RE.finditer(data)]
-        total_rows += len(row_starts)
-        if total_rows > _XLSX_MAX_ROWS:
-            raise _limit_error(
-                f"XLSX 行数超过上限（>{_XLSX_MAX_ROWS}）",
-                limit_type="xlsx_max_rows",
-                limit=_XLSX_MAX_ROWS,
-            )
-        if not row_starts:
-            continue
-        boundaries = row_starts[1:] + [len(data)]
-        for start, end in zip(row_starts, boundaries, strict=True):
-            cells = (
-                data.count(b"<c ", start, end)
-                + data.count(b"<c>", start, end)
-                + data.count(b"<c/", start, end)
-            )
-            if cells > _XLSX_MAX_CELLS_PER_ROW:
+        for match in _XLSX_TAG_RE.finditer(data):
+            if match.group("tag") == b"row":
+                total_rows += 1
+                if total_rows > _XLSX_MAX_ROWS:
+                    raise _limit_error(
+                        f"XLSX 行数超过上限（>{_XLSX_MAX_ROWS}）",
+                        limit_type="xlsx_max_rows",
+                        limit=_XLSX_MAX_ROWS,
+                    )
+                row_cells = 0
+                continue
+            row_cells += 1
+            total_cells += 1
+            if row_cells > _XLSX_MAX_CELLS_PER_ROW:
                 raise _limit_error(
-                    f"XLSX 单行单元格数超过上限（{cells} > {_XLSX_MAX_CELLS_PER_ROW}）",
+                    f"XLSX 单行单元格数超过上限（{row_cells} > {_XLSX_MAX_CELLS_PER_ROW}）",
                     limit_type="xlsx_max_cells_per_row",
                     limit=_XLSX_MAX_CELLS_PER_ROW,
                 )
-            total_cells += cells
             if total_cells > _XLSX_MAX_TOTAL_CELLS:
                 raise _limit_error(
                     f"XLSX 单元格总数超过上限（>{_XLSX_MAX_TOTAL_CELLS}）",
@@ -2796,14 +2834,14 @@ class DocumentParser:
         活在文件句柄关闭前全部完成（返回的图像已 load，与文件解耦）。
 
         H-07：``Image.open`` 只读头，但 ``exif_transpose`` / ``convert`` 会先
-        完整解码。必须在任何转换前按 ``width*height`` 拒绝超预算图片；同时把
-        Pillow 的 ``MAX_IMAGE_PIXELS`` 对齐到同一预算，避免其默认 89MP 阈值
-        只发警告。
+        完整解码。必须在任何转换前按 ``width*height`` 拒绝超预算图片。刻意
+        不再改写 Pillow 进程级 ``MAX_IMAGE_PIXELS``：显式尺寸检查先于解码，
+        Pillow 的 DecompressionBombError 仍作为第二道防线捕获；避免全局阈值
+        在并发解析/其它格式之间泄漏。
         """
         from PIL import Image
 
         max_pixels = max(1, int(_IMAGE_MAX_PIXELS))
-        Image.MAX_IMAGE_PIXELS = max_pixels
         try:
             with Image.open(file_path) as img:
                 width, height = img.size
