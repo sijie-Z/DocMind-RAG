@@ -52,10 +52,15 @@ def parse_message_meta(raw: Any) -> dict[str, Any]:
 
 
 async def load_current_chunk_state(
-    db: AsyncSession, chunk_ids: list[str]
+    db: AsyncSession, chunk_ids: list[str], *, organization_id: int | None = None
 ) -> dict[str, dict[str, Any]]:
     """Return ``{chunk_id: {chunk_sha256, document_version, text}}``.
 
+    ``organization_id`` adds the tenant predicate used by citation
+    verification (批次八十 H03): a retrieval snapshot from another tenant must
+    never be able to "verify" itself against a chunk id it does not own.
+    Read-path stale enrichment omits it for compatibility with stored
+    citations that were already ACL-filtered at write time.
     ``chunk_ids`` may exceed one SQL ``IN`` list: process all unique ids in
     batches. Truncating here would make every citation past the cap look like
     a missing chunk (false ``stale``), silently invalidating valid evidence.
@@ -66,6 +71,9 @@ async def load_current_chunk_state(
     state: dict[str, dict[str, Any]] = {}
     for start in range(0, len(ids), MAX_ENRICH_CHUNKS):
         batch = ids[start : start + MAX_ENRICH_CHUNKS]
+        conditions = [DocumentChunk.id.in_(batch)]
+        if organization_id is not None:
+            conditions.append(Document.organization_id == int(organization_id))
         rows = (
             await db.execute(
                 select(
@@ -79,7 +87,7 @@ async def load_current_chunk_state(
                     Document.content_sha256,
                 )
                 .join(Document, Document.id == DocumentChunk.document_id)
-                .where(DocumentChunk.id.in_(batch))
+                .where(*conditions)
             )
         ).all()
         for row in rows:

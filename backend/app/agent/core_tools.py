@@ -79,7 +79,9 @@ def _provenance_failure(error: SourceProvenanceUnavailableError) -> ToolResult:
     )
 
 
-async def _verify_agent_sources(results: list[dict], *, query: str, surface: str) -> list[dict]:
+async def _verify_agent_sources(
+    results: list[dict], *, query: str, organization_id: int | None, surface: str
+) -> list[dict]:
     """Read stored parser originals before an Agent citation becomes evidence.
 
     Kept as a module-level seam so payload tests can isolate source-card shaping
@@ -89,6 +91,7 @@ async def _verify_agent_sources(results: list[dict], *, query: str, surface: str
         results,
         query=query,
         mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+        organization_id=organization_id,
         surface=surface,
     )
 
@@ -299,6 +302,7 @@ async def search_knowledge_base(
     results = await _verify_agent_sources(
         list(hit_results),
         query=query,
+        organization_id=organization_id,
         surface="agent_tool",
     )
     if hit_results and not results:
@@ -493,6 +497,7 @@ async def _vector_search_impl(
     verified_hits = await _verify_agent_sources(
         list(original_hits),
         query=query,
+        organization_id=organization_id,
         surface="agent_vector",
     )
     if original_hits and not verified_hits:

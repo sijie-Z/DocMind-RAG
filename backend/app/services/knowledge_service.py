@@ -230,6 +230,7 @@ class KnowledgeService:
                     list(results),
                     query=query,
                     mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+                    organization_id=org_id,
                     db=db,
                     surface="knowledge_search",
                 )

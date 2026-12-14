@@ -63,6 +63,7 @@ from app.services.workflow_run_service import (
     is_jsonable,
     load_completed_node_outputs,
     record_node_run_on_session,
+    session_factory_for,
 )
 from app.services.workflow_version_service import (
     create_version,
@@ -234,22 +235,37 @@ async def _version_pointer_payload(db: AsyncSession, workflow: Workflow) -> dict
     }
 
 
+def _workflow_citation_session_factory(db_or_factory: Any) -> Any:
+    """知识库节点独立核验的短会话工厂（请求 session → 绑定 engine 的 factory）。"""
+    if isinstance(db_or_factory, AsyncSession):
+        try:
+            return session_factory_for(db_or_factory)
+        except RuntimeError:
+            return None
+    return db_or_factory
+
+
 def _build_workflow_engine(workflow_config: Any, **kwargs: Any) -> WorkflowEngine:
     """构造工作流引擎（M-11 兼容层）。
 
-    测试替身/外部引擎实现可能不接受新增的 ``quota_check`` 关键字；按实际
-    ``__init__`` 签名决定是否传参，避免新增安全钩子变成破坏性签名变更。
+    测试替身/外部引擎实现可能不接受新增的 ``quota_check`` /
+    ``citation_session_factory`` 关键字；按实际 ``__init__`` 签名决定是否
+    传参，避免新增安全钩子变成破坏性签名变更。
     """
-    quota_check = kwargs.pop("quota_check", None)
+    optional_kwargs = {
+        name: kwargs.pop(name, None) for name in ("quota_check", "citation_session_factory")
+    }
     try:
         parameters = inspect.signature(WorkflowEngine).parameters
-        accepts_quota_check = "quota_check" in parameters or any(
+        accepts_extra = any(
             parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
         )
     except (TypeError, ValueError):
-        accepts_quota_check = False
-    if accepts_quota_check and quota_check is not None:
-        kwargs["quota_check"] = quota_check
+        parameters = {}
+        accepts_extra = False
+    for name, value in optional_kwargs.items():
+        if value is not None and (name in parameters or accepts_extra):
+            kwargs[name] = value
     return WorkflowEngine(workflow_config, **kwargs)
 
 
@@ -366,6 +382,32 @@ async def _assert_trigger_execution_visible(
     raise NotFoundError(detail="执行记录不存在")
 
 
+async def _execution_visible_to_actor(
+    db: AsyncSession,
+    execution: WorkflowExecution,
+    current_user: User,
+    *,
+    is_admin: bool,
+) -> bool:
+    """批次八十 H04：执行详情/续跑能力只对**执行主体本人**或组织管理员可见。
+
+    工作流作者不再自动看到他人（如管理员）代为执行的 output_data 与
+    resume_token：执行以实际发起人的 ACL 运行，输出可能包含发起人私有文档
+    内容，续跑令牌更不能转交。触发器执行保留既有 H-04 语义（触发器创建者
+    可见），因为它以工作流所有者身份运行且创建者即自动化责任人。
+    """
+    if is_admin:
+        return True
+    creators = await _trigger_execution_creators(db, [execution])
+    if execution.id in creators:
+        # 触发器执行以工作流所有者身份运行；「执行主体=作者」不代表作者
+        # 应看到自动化创建者（可能是管理员）的输入/输出。沿用 H-04：
+        # 仅触发器创建者或组织管理员可见。
+        return creators.get(execution.id) == current_user.id
+    executed_by = getattr(execution, "executed_by", None)
+    return executed_by is not None and int(executed_by) == int(current_user.id)
+
+
 async def _resolve_execution_actor(
     db: AsyncSession,
     *,
@@ -425,10 +467,11 @@ async def _get_visible_execution(
     workflow = (await db.execute(workflow_stmt)).scalar_one_or_none()
     if not workflow:
         raise NotFoundError(detail="执行记录不存在")
-    if not await is_org_admin(db, current_user, org_id) and workflow.created_by != current_user.id:
+    # 批次八十 H04：非管理员只对**自己发起**的执行（或自己创建的触发器运行）
+    # 可见；工作流作者身份本身不再放行他人执行的 output/resume_token。
+    is_admin = await is_org_admin(db, current_user, org_id)
+    if not await _execution_visible_to_actor(db, execution, current_user, is_admin=is_admin):
         raise NotFoundError(detail="执行记录不存在")
-    # H-04：触发器发起的执行额外限制为触发器创建者/组织管理员可见。
-    await _assert_trigger_execution_visible(db, execution, current_user, org_id)
     return execution, workflow
 
 
@@ -673,6 +716,7 @@ def _make_subworkflow_runner(
                 workflow_chain=list(chain),
                 deadline=deadline,
                 quota_check=_workflow_quota_check(effective_org_id, current_user.id),
+                citation_session_factory=_workflow_citation_session_factory(db),
             )
             if remaining_tokens is not None:
                 child_engine.max_tokens = (
@@ -981,17 +1025,28 @@ async def list_executions(
         )
     ).all()
 
-    # H-04：触发器发起、但调用者既非触发器创建者、也非组织管理员时，
-    # 列表里不展示（与执行详情同一可见性口径）。total 是 SQL 计数，
-    # 可能包含被隐藏的行——仅用于分页提示，不承载内容。
+    # 批次八十 H04：非管理员列表只展示自己发起的执行 / 自己创建的触发器
+    # 运行（与详情同一主体口径）。total 仍是 SQL 计数，仅用于分页提示。
     if not current_user.is_superuser:
         creators = await _trigger_execution_creators(db, [e for e, _ in rows])
         admin = await is_org_admin(db, current_user, org_id)
-        rows = [
-            (e, version_number)
-            for e, version_number in rows
-            if creators.get(e.id) in (None, current_user.id) or admin
-        ]
+        original_rows = rows
+        rows = []
+        for execution_row, version_number in original_rows:
+            if admin:
+                rows.append((execution_row, version_number))
+                continue
+            trigger_creator = creators.get(execution_row.id)
+            if trigger_creator is not None:
+                # 触发器运行：只对触发器创建者/管理员可见（H-04）。
+                if trigger_creator == current_user.id:
+                    rows.append((execution_row, version_number))
+                continue
+            # 手工执行：只对执行主体本人/管理员可见（H04）。
+            if execution_row.executed_by is not None and int(execution_row.executed_by) == int(
+                current_user.id
+            ):
+                rows.append((execution_row, version_number))
 
     return {
         "success": True,
@@ -1534,6 +1589,7 @@ async def execute_workflow(
                     user_id=current_user.id,
                     session_id=_workspace_session_from_input(input_data),
                     quota_check=_workflow_quota_check(effective_org_id, current_user.id),
+                    citation_session_factory=_workflow_citation_session_factory(db),
                 )
                 checkpoint_cb, node_run_cb, heartbeat_cb, write_lock = _execution_db_callbacks(
                     db, execution_id=stream_execution_id, workflow_id=workflow_id
@@ -1805,6 +1861,7 @@ async def execute_workflow(
             user_id=current_user.id,
             session_id=_workspace_session_from_input(input_data),
             quota_check=_workflow_quota_check(effective_org_id, current_user.id),
+            citation_session_factory=_workflow_citation_session_factory(db),
         )
         if hasattr(engine, "workflow_id"):
             engine.workflow_id = workflow_id
@@ -2197,6 +2254,7 @@ async def _resume_or_reject(
         approval_decision="approved" if decision == "approve" else "rejected",
         approval_comment=comment or "",
         quota_check=_workflow_quota_check(execution_org_id, actor.id),
+        citation_session_factory=_workflow_citation_session_factory(db),
     )
     checkpoint_cb, node_run_cb, heartbeat_cb, write_lock = _execution_db_callbacks(
         db, execution_id=execution_id, workflow_id=execution_workflow_id
@@ -2427,15 +2485,12 @@ async def get_execution(
         workflow = workflow_result.scalar_one_or_none()
         if not workflow:
             raise NotFoundError(detail="执行记录不存在")
-        # SQL 作用域之外再做一次显式属主校验（防御纵深）：非管理员不得查看
-        # 同组织他人工作流的执行记录。
-        if (
-            not await is_org_admin(db, current_user, org_id)
-            and workflow.created_by != current_user.id
-        ):
+        # SQL 作用域之外再做一次显式主体校验（防御纵深，批次八十 H04）：
+        # 非管理员只能查看自己发起的执行 / 自己创建的触发器运行，工作流作者
+        # 不能读取他人执行（管理员代执行）的 output_data 与 resume_token。
+        is_admin = await is_org_admin(db, current_user, org_id)
+        if not await _execution_visible_to_actor(db, execution, current_user, is_admin=is_admin):
             raise NotFoundError(detail="执行记录不存在")
-        # H-04：触发器发起的执行只对触发器创建者/组织管理员可见。
-        await _assert_trigger_execution_visible(db, execution, current_user, org_id)
 
     # 批次五十一：执行绑定版本号；历史执行（version_id NULL）如实返回 None，
     # 前端显示「未知版本」，绝不按当前草稿猜测。

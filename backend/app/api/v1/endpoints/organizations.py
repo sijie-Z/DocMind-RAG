@@ -115,7 +115,13 @@ def _ensure_org_membership(current_user: User, org_id: int) -> None:
 
     W0-1（ADR-001 D3）：权限依赖按 per-org 角色判定（权限只在该组织内成立），
     成员资格仍需在这里显式校验，二者缺一不可。
+
+    批次八十 H02：组织绑定 API Key 的目标组织必须等于绑定组织，该校验先于
+    超管旁路（平台超管也不能用绑定 A 的 key 管理 B）。
     """
+    bound_key_org_id = get_bound_api_key_org_id(current_user)
+    if bound_key_org_id is not None and bound_key_org_id != org_id:
+        raise AuthorizationError("无权访问该组织的数据")
     if getattr(current_user, "is_superuser", False):
         return
     if get_user_org_id(current_user) != org_id:
@@ -1959,6 +1965,8 @@ async def start_agent_subagents(
     description=(
         "批次七十四：从 agent_subagent_runs 的 role_json/depends_on_json 快照重建"
         "DAG；completed 行直接复用（不重复副作用），pending/running 行重新执行。"
+        "批次八十起启动即持久化完整计划的全部节点（含从未领取的 pending 行），"
+        "恢复不会丢失节点；批次八十前创建、缺少未领取节点行的旧运行无法补造。"
         "组织管理员 + VIEW_ORGANIZATION；跨组织 404；API Key 需 chat:write。"
     ),
     dependencies=[

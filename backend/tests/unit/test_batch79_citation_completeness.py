@@ -229,7 +229,7 @@ def test_quote_verification_is_independent_not_self_referential():
 @pytest.mark.asyncio
 async def test_generation_verification_reads_stored_source(session):
     results = await verify_retrieval_results(
-        [_result()], query=QUERY, mode=STRICT, db=session, surface="test"
+        [_result()], query=QUERY, mode=STRICT, organization_id=1, db=session, surface="test"
     )
     assert len(results) == 1
     verified = results[0]
@@ -250,12 +250,12 @@ async def test_generation_verification_fails_closed_on_snapshot_drift(session):
     # ES 快照谎称 parser_original，但正文与存储 chunk hash 不一致。
     tampered = _result(original_text="被篡改的检索快照")
     strict_out = await verify_retrieval_results(
-        [tampered], query=QUERY, mode=STRICT, db=session, surface="test"
+        [tampered], query=QUERY, mode=STRICT, organization_id=1, db=session, surface="test"
     )
     assert strict_out == [], "strict 不得把漂移快照当证据"
 
     compat_out = await verify_retrieval_results(
-        [tampered], query=QUERY, mode=COMPAT, db=session, surface="test"
+        [tampered], query=QUERY, mode=COMPAT, organization_id=1, db=session, surface="test"
     )
     assert len(compat_out) == 1
     assert compat_out[0]["verified"] is False
@@ -264,7 +264,7 @@ async def test_generation_verification_fails_closed_on_snapshot_drift(session):
     missing = _result(chunk_id="chunk-deleted")
     assert (
         await verify_retrieval_results(
-            [missing], query=QUERY, mode=STRICT, db=session, surface="test"
+            [missing], query=QUERY, mode=STRICT, organization_id=1, db=session, surface="test"
         )
         == []
     )
@@ -272,7 +272,12 @@ async def test_generation_verification_fails_closed_on_snapshot_drift(session):
     version_changed = _result(document_version=VERSION + 1)
     assert (
         await verify_retrieval_results(
-            [version_changed], query=QUERY, mode=STRICT, db=session, surface="test"
+            [version_changed],
+            query=QUERY,
+            mode=STRICT,
+            organization_id=1,
+            db=session,
+            surface="test",
         )
         == []
     )
@@ -280,7 +285,12 @@ async def test_generation_verification_fails_closed_on_snapshot_drift(session):
     fingerprint_changed = _result(document_process_fingerprint="f" * 64)
     assert (
         await verify_retrieval_results(
-            [fingerprint_changed], query=QUERY, mode=STRICT, db=session, surface="test"
+            [fingerprint_changed],
+            query=QUERY,
+            mode=STRICT,
+            organization_id=1,
+            db=session,
+            surface="test",
         )
         == []
     )
@@ -288,7 +298,12 @@ async def test_generation_verification_fails_closed_on_snapshot_drift(session):
     document_changed = _result(document_id="doc-other")
     assert (
         await verify_retrieval_results(
-            [document_changed], query=QUERY, mode=STRICT, db=session, surface="test"
+            [document_changed],
+            query=QUERY,
+            mode=STRICT,
+            organization_id=1,
+            db=session,
+            surface="test",
         )
         == []
     )
@@ -297,12 +312,22 @@ async def test_generation_verification_fails_closed_on_snapshot_drift(session):
     chunk_hash_changed = _result(chunk_sha256="f" * 64)
     assert (
         await verify_retrieval_results(
-            [chunk_hash_changed], query=QUERY, mode=STRICT, db=session, surface="test"
+            [chunk_hash_changed],
+            query=QUERY,
+            mode=STRICT,
+            organization_id=1,
+            db=session,
+            surface="test",
         )
         == []
     )
     demoted = await verify_retrieval_results(
-        [chunk_hash_changed], query=QUERY, mode=COMPAT, db=session, surface="test"
+        [chunk_hash_changed],
+        query=QUERY,
+        mode=COMPAT,
+        organization_id=1,
+        db=session,
+        surface="test",
     )
     assert demoted[0]["verified"] is False
     assert demoted[0]["citation_verification"] == "source_unavailable"
@@ -317,12 +342,12 @@ async def test_generation_verification_rejects_precomputed_quote_drift(session):
     )
     assert (
         await verify_retrieval_results(
-            [precomputed], query=QUERY, mode=STRICT, db=session, surface="test"
+            [precomputed], query=QUERY, mode=STRICT, organization_id=1, db=session, surface="test"
         )
         == []
     )
     compat_out = await verify_retrieval_results(
-        [precomputed], query=QUERY, mode=COMPAT, db=session, surface="test"
+        [precomputed], query=QUERY, mode=COMPAT, organization_id=1, db=session, surface="test"
     )
     assert compat_out[0]["verified"] is False
 
@@ -335,12 +360,22 @@ async def test_generation_verification_store_unavailable_fails_closed():
 
     assert (
         await verify_retrieval_results(
-            [_result()], query=QUERY, mode=STRICT, db=_BrokenSession(), surface="test"
+            [_result()],
+            query=QUERY,
+            mode=STRICT,
+            organization_id=1,
+            db=_BrokenSession(),
+            surface="test",
         )
         == []
     )
     compat_out = await verify_retrieval_results(
-        [_result()], query=QUERY, mode=COMPAT, db=_BrokenSession(), surface="test"
+        [_result()],
+        query=QUERY,
+        mode=COMPAT,
+        organization_id=1,
+        db=_BrokenSession(),
+        surface="test",
     )
     assert compat_out[0]["verified"] is False
 
@@ -368,14 +403,14 @@ async def test_compat_legacy_citations_are_counted(monkeypatch):
         "text_provenance": "legacy_unverified",
     }
     compat_out = await verify_retrieval_results(
-        [legacy], query=QUERY, mode=COMPAT, db=object(), surface="compat_surface"
+        [legacy], query=QUERY, mode=COMPAT, organization_id=1, db=object(), surface="compat_surface"
     )
     assert len(compat_out) == 1
     assert {"surface": "compat_surface", "reason": "legacy_marker"} in calls
 
     calls.clear()
     strict_out = await verify_retrieval_results(
-        [legacy], query=QUERY, mode=STRICT, db=object(), surface="strict_surface"
+        [legacy], query=QUERY, mode=STRICT, organization_id=1, db=object(), surface="strict_surface"
     )
     assert strict_out == []
     assert {"surface": "strict_surface", "reason": "legacy_marker"} in calls

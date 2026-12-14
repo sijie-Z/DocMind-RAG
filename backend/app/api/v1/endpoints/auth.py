@@ -8,6 +8,7 @@ import json
 import logging
 import secrets
 import time as time_module
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -229,6 +230,21 @@ async def _issue_login_tokens(
     }
 
 
+@dataclass(frozen=True)
+class _MfaChallengeResult:
+    """MFA 第二步结果（审计写入由调用方在事务提交后执行）。
+
+    批次八十 HIGH：登录事务在 ``authenticate_user`` 写 ``last_login_at`` 时
+    已对 ``users`` 行持有 InnoDB X 锁；审计写独立 session 的 FK 校验需要该行
+    S 锁，若在提交前写会等待 ``innodb_lock_wait_timeout``（实测 50s）并丢行。
+    ``recovery_used`` 非 None 表示本次使用了第二因子、需要在提交后补写
+    ``mfa_login`` 审计。
+    """
+
+    enrollment_required: bool
+    recovery_used: bool | None = None
+
+
 async def _enforce_mfa_challenge(
     request: Request,
     db: AsyncSession,
@@ -236,11 +252,14 @@ async def _enforce_mfa_challenge(
     *,
     totp_code: str | None,
     recovery_code: str | None,
-) -> bool:
+) -> _MfaChallengeResult:
     """密码正确后的第二步验证（批次六十八；批次七十八补组织强制）。
 
-    返回 ``enrollment_required``：为 True 时本次登录只能拿到**受限会话**
-    （仅 MFA 绑定端点可用），调用方据此给 token 加 claim。
+    返回 ``_MfaChallengeResult``：``enrollment_required`` 为 True 时本次登录
+    只能拿到**受限会话**（仅 MFA 绑定端点可用），调用方据此给 token 加 claim；
+    ``recovery_used`` 非 None 时调用方必须在事务提交后写 ``mfa_login`` 审计。
+    审计刻意不在本函数内写成功行：提交前的独立 session 会与登录事务的
+    users 行 X 锁发生 FK 等待（批次八十 HIGH）。
 
     - 全局功能关闭 → 放行（平台 kill switch 优先）；
     - 已启用 MFA 但未提供任何验证码 → ``MFA_REQUIRED`` 挑战（401，客户端
@@ -248,19 +267,19 @@ async def _enforce_mfa_challenge(
     - 验证码错误 → 记一次登录失败（沿用账号锁定）+ 统一认证失败；
     - TOTP 重放（步进 <= last_used_step）→ 拒绝；
     - 恢复码一次性消费；
-    - 未启用 MFA 且组织 ``require_mfa`` → 返回 True（受限会话，前端跳强制
-      绑定引导；绑定完成后限制由请求门禁按 DB 实时状态解除）。
+    - 未启用 MFA 且组织 ``require_mfa`` → 返回 enrollment_required=True
+      （受限会话，前端跳强制绑定引导）。
 
     任何分支都**不**记录 secret/恢复码原文。
     """
     if not mfa_service.feature_enabled():
         # 密码是唯一因子：auth_service.authenticate_user 已清除失败计数。
-        return False
+        return _MfaChallengeResult(False)
     row = await mfa_service.get_enabled_row(db, user.id)
     if row is None:
         # 组织强制 MFA：该账号尚未绑定 → 受限会话（不是 401 挑战，因为
         # 用户此时没有可输入的验证码，必须先完成绑定）。
-        return await mfa_service.is_enrollment_required(db, user)
+        return _MfaChallengeResult(await mfa_service.is_enrollment_required(db, user))
     if not totp_code and not recovery_code:
         raise MFARequiredError(detail={"mfa_required": True})
 
@@ -279,30 +298,45 @@ async def _enforce_mfa_challenge(
         verified = await mfa_service.verify_login_code(db, user.id, totp_code)
 
     if not verified:
-        await auth_service.record_login_failure(user.username)
+        # 失败审计必须持久化，但提交前的 FK 会等待 users 行 X 锁。先回滚
+        # 释放登录事务（也丢弃尚未成功的 last_login_at），再独立写审计。
+        user_id = int(user.id)
+        username = user.username
+        await auth_service.record_login_failure(username)
+        await db.rollback()
         await audit_service.log_activity(
-            user_id=user.id,
+            user_id=user_id,
             action="mfa_login_failed",
             target_type="auth",
-            target_id=str(user.id),
+            target_id=str(user_id),
             detail="两步验证失败",
             request=request,
         )
-        logger.warning("mfa_login_failed user_id=%s", user.id)
+        logger.warning("mfa_login_failed user_id=%s", user_id)
         raise AuthenticationError("两步验证码无效")
 
-    await audit_service.log_activity(
-        user_id=user.id,
-        action="mfa_login",
-        target_type="auth",
-        target_id=str(user.id),
-        detail='{"recovery_code": true}' if used_recovery else '{"recovery_code": false}',
-        request=request,
-    )
     # 密码步已清过一次；MFA 步也成功才算完整登录，再清一次防止上一步的
     # 失败计数残留（例如先输错一次 TOTP 再输对）。
     await auth_service.clear_login_failures(user.username)
-    return False
+    return _MfaChallengeResult(False, used_recovery)
+
+
+async def _audit_mfa_login_after_commit(
+    request: Request,
+    user_id: int,
+    recovery_used: bool | None,
+) -> None:
+    """在登录事务提交后写 mfa_login 审计（独立 session，无 FK 锁等待）。"""
+    if recovery_used is None:
+        return
+    await audit_service.log_activity(
+        user_id=user_id,
+        action="mfa_login",
+        target_type="auth",
+        target_id=str(user_id),
+        detail='{"recovery_code": true}' if recovery_used else '{"recovery_code": false}',
+        request=request,
+    )
 
 
 @router.post("/login", response_model=TokenResponse)
@@ -323,7 +357,7 @@ async def login(
         if not user:
             raise AuthenticationError("用户名或密码错误")
 
-        enrollment_required = await _enforce_mfa_challenge(
+        mfa_result = await _enforce_mfa_challenge(
             request,
             db,
             user,
@@ -332,24 +366,27 @@ async def login(
         )
 
         logger.info("Authentication successful. Proceeding to token generation.")
-        data = await _issue_login_tokens(db, user, request, enrollment_required=enrollment_required)
+        data = await _issue_login_tokens(
+            db, user, request, enrollment_required=mfa_result.enrollment_required
+        )
 
-        # 审计登录成功（登录会话已随 token 一起 flush；此处统一提交）
+        # 先提交登录事务（释放 users 行 X 锁），再写审计独立 session。
+        # 批次八十 HIGH：提交前写审计会因 user_activity_logs.user_id 外键
+        # 等待 users 行锁，50s 超时后审计行丢失。
         try:
-            await audit_service.log_activity(
-                user_id=user.id,
-                action="login",
-                target_type="auth",
-                target_id=str(user.id),
-                detail="用户登录成功",
-                request=request,
-                db=db,
-            )
             await db.commit()
         except Exception as db_err:
-            # 审计失败不影响登录成功，仅记录日志
-            logger.warning(f"Failed to record login audit (non-critical): {db_err}")
+            logger.warning(f"Failed to commit login session (non-critical): {db_err}")
             await db.rollback()
+        await _audit_mfa_login_after_commit(request, int(user.id), mfa_result.recovery_used)
+        await audit_service.log_activity(
+            user_id=user.id,
+            action="login",
+            target_type="auth",
+            target_id=str(user.id),
+            detail="用户登录成功",
+            request=request,
+        )
 
         logger.info("Preparing final successful login response.")
         return {"success": True, "message": "登录成功", "data": data}
@@ -376,14 +413,16 @@ async def login_json(
         user = await auth_service.authenticate_user(db, body.username, body.password)
         if not user:
             raise AuthenticationError("用户名或密码错误")
-        enrollment_required = await _enforce_mfa_challenge(
+        mfa_result = await _enforce_mfa_challenge(
             request,
             db,
             user,
             totp_code=body.totp_code,
             recovery_code=body.recovery_code,
         )
-        data = await _issue_login_tokens(db, user, request, enrollment_required=enrollment_required)
+        data = await _issue_login_tokens(
+            db, user, request, enrollment_required=mfa_result.enrollment_required
+        )
         # 提交登录会话：refresh token 绑定了 session_id，会话行必须在返回前落库——
         # 否则 get_db 关闭时未提交事务被回滚，/auth/refresh 会对刚签发的 token 恒定 401。
         try:
@@ -391,6 +430,8 @@ async def login_json(
         except Exception as db_err:
             logger.warning(f"Failed to commit login session (non-critical): {db_err}")
             await db.rollback()
+        # 提交后再写 MFA 审计（独立 session，避免 users 行 FK 锁等待）。
+        await _audit_mfa_login_after_commit(request, int(user.id), mfa_result.recovery_used)
         return {"success": True, "message": "登录成功", "data": data}
     except (AuthenticationError, RateLimitError, ServiceUnavailableError):
         raise
@@ -559,11 +600,11 @@ async def refresh_token(body: RefreshRequest, db: AsyncSession = Depends(get_db)
             raise AuthenticationError("密码已变更，请重新登录")
 
         # 生成新的访问令牌（与登录 token 的 claims 保持一致）
-        # 批次七十八：受限会话（组织强制 MFA 未绑定）刷新时必须保持限制；
-        # 若用户已完成绑定，按 DB 实时状态解除，不再把旧 claim 带进新 token。
-        enrollment_required = bool(payload.get("mfa_enrollment_required"))
-        if enrollment_required:
-            enrollment_required = await mfa_service.is_enrollment_required(db, user)
+        # 批次七十八/八十：受限会话按 **DB 实时策略** 重新判定，而不是复制
+        # 旧 token 的 claim。策略上线前签发、无 claim 的 refresh token 在
+        # 组织已开启 require_mfa 时也会得到受限标记；完成绑定/关闭策略后
+        # 立即解除。
+        enrollment_required = await mfa_service.is_enrollment_required(db, user)
         access_data: dict[str, Any] = {
             "sub": username,
             "user_id": user_id,
@@ -1427,7 +1468,7 @@ async def sso_exchange(
     # 与密码登录同口径：启用 MFA 的账号必须提供 TOTP/恢复码。未提供时
     # MFARequiredError(401, mfa_required=true) 先行返回，code 未被消费，
     # 客户端可带验证码重试同一 code。组织强制 MFA 时未绑定账号进入受限会话。
-    enrollment_required = await _enforce_mfa_challenge(
+    mfa_result = await _enforce_mfa_challenge(
         request,
         db,
         user,
@@ -1452,13 +1493,16 @@ async def sso_exchange(
 
     # 与密码登录同口径：成功登录写 last_login_at（管理端活跃用户真值来源）。
     user.last_login_at = utcnow()
-    data = await _issue_login_tokens(db, user, request, enrollment_required=enrollment_required)
+    data = await _issue_login_tokens(
+        db, user, request, enrollment_required=mfa_result.enrollment_required
+    )
     try:
         await db.commit()
     except Exception as db_err:
         logger.warning(f"Failed to commit SSO login session (non-critical): {db_err}")
         await db.rollback()
 
+    await _audit_mfa_login_after_commit(request, int(user.id), mfa_result.recovery_used)
     await audit_service.log_activity(
         user_id=user.id,
         action="sso_token_exchange",

@@ -399,16 +399,20 @@ def register_readonly_tools(server: MCPServer) -> None:
             raise ToolError("Organization monthly quota exceeded") from None
 
         try:
-            results, _ = await knowledge_service.search_knowledge_with_meta(
-                query=effective_query,
-                organization_id=identity.organization_id,
-                top_k=effective_top_k,
-                search_mode=mode,
-                document_ids=scoped_document_ids,
-                # 必传：私有文档 ACL 与检索缓存都依赖真实 viewer。
-                viewer_user_id=identity.user_id,
-                strict=True,
-            )
+            # 批次八十 P1：MCP 机器入口同样必须独立回读存储原文核验引用；
+            # 此前未传 db，knowledge_service 跳过核验，检索快照直接成为证据。
+            async with identity.session_factory() as verification_db:
+                results, _ = await knowledge_service.search_knowledge_with_meta(
+                    query=effective_query,
+                    organization_id=identity.organization_id,
+                    top_k=effective_top_k,
+                    search_mode=mode,
+                    document_ids=scoped_document_ids,
+                    # 必传：私有文档 ACL 与检索缓存都依赖真实 viewer。
+                    viewer_user_id=identity.user_id,
+                    strict=True,
+                    db=verification_db,
+                )
             projected = _project_search_results(results)
         except RetrievalUnavailableError:
             await _audit_tool_call(
@@ -871,13 +875,17 @@ def register_readonly_tools(server: MCPServer) -> None:
         effective_top_k = max(1, min(int(top_k), _configured_max_top_k(), runtime_top_k))
 
         try:
-            context_results = await compat.retrieve_context(
-                organization_id=identity.organization_id,
-                query=effective_query,
-                user_id=identity.user_id,
-                knowledge_base_id=target.knowledge_base_id,
-                top_k=effective_top_k,
-            )
+            # 批次八十 P1：MCP ask 与 OpenAI 兼容面共用同一检索编排；传 db
+            # 触发独立引用核验（strict 丢弃无法证明的来源）。
+            async with identity.session_factory() as verification_db:
+                context_results = await compat.retrieve_context(
+                    organization_id=identity.organization_id,
+                    query=effective_query,
+                    user_id=identity.user_id,
+                    knowledge_base_id=target.knowledge_base_id,
+                    top_k=effective_top_k,
+                    db=verification_db,
+                )
         except (RetrievalUnavailableError, SourceProvenanceUnavailableError):
             await _audit_ask_call(
                 identity,

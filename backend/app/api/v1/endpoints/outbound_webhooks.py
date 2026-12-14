@@ -94,11 +94,12 @@ async def _ensure_outbound_admin(
     org = await db.get(Organization, organization_id)
     if org is None:
         raise NotFoundError("组织不存在")
-    if is_platform_admin(current_user):
-        return
+    # 批次八十 H02：绑定 key 的租户边界先于超管旁路。
     bound_key_org_id = get_bound_api_key_org_id(current_user)
     if bound_key_org_id is not None and organization_id != bound_key_org_id:
         raise NotFoundError("组织不存在")
+    if is_platform_admin(current_user):
+        return
     is_member = current_user.organization_id == organization_id
     if not is_member:
         membership = await db.execute(

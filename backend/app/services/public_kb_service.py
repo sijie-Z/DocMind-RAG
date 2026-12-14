@@ -899,6 +899,7 @@ async def public_search(
         results,
         query=cleaned,
         mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+        organization_id=publication.organization_id,
         db=db,
         surface="public_kb",
     )
@@ -1001,6 +1002,7 @@ async def public_chat_context(
         results,
         query=cleaned,
         mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+        organization_id=publication.organization_id,
         db=db,
         surface="public_kb_chat",
     )

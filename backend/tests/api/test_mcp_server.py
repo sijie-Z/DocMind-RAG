@@ -123,6 +123,7 @@ class FakeKnowledge:
         document_ids=None,
         viewer_user_id=None,
         strict=False,
+        db=None,
     ):
         self.calls.append(
             {
@@ -133,6 +134,8 @@ class FakeKnowledge:
                 "document_ids": document_ids,
                 "viewer_user_id": viewer_user_id,
                 "strict": strict,
+                # 批次八十：MCP 检索必须传入独立核验会话。
+                "db": db,
             }
         )
         if self.error is not None:
@@ -525,6 +528,7 @@ async def test_sdk_search_passes_viewer_and_clamps_top_k(env, monkeypatch):
     assert call["viewer_user_id"] == USER_ID
     assert call["search_mode"] == "hybrid"
     assert call["strict"] is True
+    assert call["db"] is not None, "MCP search 未传独立核验会话（引用核验被绕过）"
 
 
 async def test_search_excludes_private_peer_docs_and_other_org(env):

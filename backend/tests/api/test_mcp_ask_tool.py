@@ -347,6 +347,7 @@ async def test_ask_success_passes_viewer_acl_and_records_usage_and_audit(env):
     assert call["user_id"] == USER_ID
     assert call["knowledge_base_id"] is None
     assert call["top_k"] == 5
+    assert call.get("db") is not None, "MCP ask 未传独立核验会话（引用核验被绕过）"
 
     completion = env.fake.completion_calls[-1]
     assert completion["history"] == []
