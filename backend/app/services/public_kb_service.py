@@ -32,6 +32,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.llm_usage import LLMUsageAttribution
 from app.dependencies import get_rag_pipeline
 from app.exceptions import (
     NotFoundError,
@@ -72,6 +73,10 @@ PUBLICATION_INVALID = "发布不存在或已失效"
 DOCUMENT_NOT_PUBLISHABLE = "文档不存在或不可公开"
 CHAT_SOURCE = "public_kb_chat"
 CHAT_FEATURE_PREFIX = "public_kb_chat:"
+# 批次八十一 H-05：匿名公开检索的 provider 用量（在线 query embedding /
+# 付费 rerank）归属到发布创建人 + 组织，feature 同时可用于按发布对账。
+SEARCH_SOURCE = "public_kb_search"
+SEARCH_FEATURE_PREFIX = "public_kb_search:"
 # 单条历史正文上限（与任务书一致：<=2000 字符）。
 CHAT_HISTORY_CONTENT_MAX_CHARS = 2000
 # 历史 PII 占位符编号起点：避开 pipeline 对 context/query 从 0 开始的编号，
@@ -893,6 +898,15 @@ async def public_search(
         # F5：匿名检索没有可归因用户，连关键词臂的 LLM 查询改写也关闭——
         # 否则匿名流量可持续消耗服务端 token 而不入账。
         enable_llm_rewrite=False,
+        # H-05：付费 rerank / 在线 query embedding 归因到发布创建人 + 组织；
+        # 没有这条归因时 provider 用量是免费的（record_response_usage 无归因
+        # 直接跳过），组织月度硬停永远不会被公开流量触发。
+        usage_attribution=LLMUsageAttribution(
+            organization_id=publication.organization_id,
+            user_id=publication.created_by,
+            source=SEARCH_SOURCE,
+            feature=f"{SEARCH_FEATURE_PREFIX}{publication.id}",
+        ),
     )
     # 批次 79：公开面同样回读存储原文；核验失败（strict）不进入公开引用。
     results = await verify_retrieval_results(
@@ -996,6 +1010,14 @@ async def public_chat_context(
         # 并关闭关键词臂的 LLM 改写（F5：匿名流量不得消耗未归因 token）。
         search_mode="hybrid",
         enable_llm_rewrite=False,
+        # H-05：公开聊天同样会触发付费 rerank / 在线 query embedding；归属
+        # 发布创建人 + 组织，避免“聊天回答记账、检索成本免费”的缺口。
+        usage_attribution=LLMUsageAttribution(
+            organization_id=publication.organization_id,
+            user_id=publication.created_by,
+            source=CHAT_SOURCE,
+            feature=f"{CHAT_FEATURE_PREFIX}{publication.id}",
+        ),
     )
     # 批次 79：匿名聊天生成前同样回读存储原文并核验引用。
     results = await verify_retrieval_results(
