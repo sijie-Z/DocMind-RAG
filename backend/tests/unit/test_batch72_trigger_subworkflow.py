@@ -139,6 +139,115 @@ async def test_trigger_execution_wires_subworkflow_runner():
 
 
 @pytest.mark.asyncio
+async def test_trigger_stale_engine_cannot_write_checkpoint_or_heartbeat(monkeypatch):
+    """批次八十二 M7b：触发执行被新 resume 接管后，旧引擎回调必须被租约 fence。
+
+    变异判别：删除 trigger checkpoint WHERE 的 resume_token 条件 / 删除
+    heartbeat 的 token 比较 → 旧引擎覆盖新租约 checkpoint/saved_at → 本用例红。
+    """
+    engine = create_async_engine(
+        "sqlite+aiosqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as s:
+            s.add_all(
+                [
+                    Organization(id=1, name="OrgA", owner_id=1),
+                    User(
+                        id=1,
+                        username="u1",
+                        email="u1@example.com",
+                        hashed_password="x",
+                        role="user",
+                        organization_id=1,
+                        is_active=True,
+                    ),
+                    Workflow(
+                        id=1,
+                        name="wf",
+                        flow_data=CHILD_FLOW,
+                        is_active=True,
+                        organization_id=1,
+                        created_by=1,
+                    ),
+                ]
+            )
+            await s.flush()
+            trigger = WorkflowTrigger(
+                organization_id=1,
+                workflow_id=1,
+                trigger_type="schedule",
+                cron="*/5 * * * *",
+                timezone="UTC",
+                enabled=True,
+                next_run_at=NOW,
+                created_by=1,
+            )
+            s.add(trigger)
+            await s.commit()
+            trigger_id = trigger.id
+
+        takeover_checkpoint = {
+            "status": "running",
+            "workflow_id": 1,
+            "saved_at": "2020-01-01T00:00:00+00:00",
+            "owner": "new-lease",
+        }
+        captured: dict = {}
+
+        class _FakeEngine:
+            def __init__(self, config, **kwargs):
+                self.execution_id = kwargs["execution_id"]
+                captured["checkpoint"] = kwargs["checkpoint_callback"]
+
+            def set_heartbeat_callback(self, callback) -> None:
+                captured["heartbeat"] = callback
+
+            def set_subworkflow_runner(self, runner) -> None:
+                captured["runner"] = runner
+
+            async def execute(self, input_data):
+                # 模拟：租约过期，新 resume 接管了同一执行行。
+                async with factory() as s:
+                    row = await s.get(WorkflowExecution, self.execution_id)
+                    row.status = "running"
+                    row.resume_token = "lease:new"
+                    row.checkpoint_json = dict(takeover_checkpoint)
+                    await s.commit()
+                await captured["checkpoint"]({"status": "stale-write", "owner": "old-lease"})
+                await captured["heartbeat"]()
+                return {"status": "completed", "success": True}
+
+            def get_node_results(self):
+                return []
+
+        monkeypatch.setattr("app.services.workflow_engine.WorkflowEngine", _FakeEngine)
+        await execute_trigger(
+            trigger_id,
+            input_data={"text": "takeover"},
+            session_factory=factory,
+        )
+
+        async with factory() as s:
+            row = (
+                await s.execute(select(WorkflowExecution).where(WorkflowExecution.workflow_id == 1))
+            ).scalar_one()
+        assert row.resume_token == "lease:new", "旧触发引擎不得改写租约归属"
+        assert row.status == "running", "旧触发引擎的终态写入必须被 fence"
+        assert row.checkpoint_json == takeover_checkpoint, (
+            "旧触发引擎的 checkpoint/心跳不得覆盖新租约行: "
+            f"{row.checkpoint_json} != {takeover_checkpoint}"
+        )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_sync_trigger_run_status_after_hitl_resume_reject():
     """审批恢复/拒绝/取消必须把终态写回触发器运行记录（不再永久 paused）。"""
     engine = create_async_engine(

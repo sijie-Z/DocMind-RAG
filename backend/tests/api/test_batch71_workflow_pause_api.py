@@ -761,6 +761,54 @@ async def test_crashed_resume_lease_can_be_taken_over_after_expiry(monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_stale_engine_cannot_write_checkpoint_or_heartbeat(audit_calls):
+    """批次八十二 M7b：租约被接管后，旧引擎的 checkpoint/心跳写入必须被拒。
+
+    变异判别：删除 ``_execution_db_callbacks`` 的 lease WHERE（checkpoint）或
+    heartbeat 的 token 比较 → 旧引擎覆盖新租约的 checkpoint/saved_at → 本用例红。
+    """
+    from app.api.v1.endpoints.workflow import _execution_db_callbacks
+
+    db_engine, factory, workflow_id, _ = await _seed(_flow_with_approval())
+    try:
+        paused = await _execute_paused(factory, workflow_id)
+        execution_id = paused["execution_id"]
+        takeover_checkpoint = {
+            "status": "running",
+            "workflow_id": workflow_id,
+            "saved_at": "2020-01-01T00:00:00+00:00",
+            "owner": "new-lease",
+        }
+        from app.models.workflow import WorkflowExecution
+
+        async with factory() as session:
+            row = await session.get(WorkflowExecution, execution_id)
+            row.status = "running"
+            row.resume_token = "lease:new"
+            row.checkpoint_json = takeover_checkpoint
+            await session.commit()
+
+        async with factory() as session:
+            checkpoint_cb, _node_cb, heartbeat_cb, _lock = _execution_db_callbacks(
+                session,
+                execution_id=execution_id,
+                workflow_id=workflow_id,
+                lease_token="lease:old",
+            )
+            await checkpoint_cb({"status": "stale-write", "owner": "old-lease"})
+            await heartbeat_cb()
+
+        row = await _execution_row(factory, execution_id)
+        assert row.resume_token == "lease:new", "旧引擎不得改写租约归属"
+        assert row.checkpoint_json == takeover_checkpoint, (
+            "旧引擎的 checkpoint/心跳不得覆盖新租约行: "
+            f"{row.checkpoint_json} != {takeover_checkpoint}"
+        )
+    finally:
+        await db_engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_terminal_write_is_fenced_by_lease_token(audit_calls):
     """迟到引擎的终态写入必须绑定自己的 lease token（不能覆盖新接管者）。"""
     from app.api.v1.endpoints.workflow import _conditional_execution_update
