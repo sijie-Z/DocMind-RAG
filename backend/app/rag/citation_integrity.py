@@ -57,6 +57,11 @@ CITATION_FIELDS: tuple[str, ...] = (
     "clause_no",
     "start_pos",
     "end_pos",
+    # 批次八十四：parent_child 命中子块时提供的父块身份/范围（quote/位置仍
+    # 指向子块；strict 核验仍针对子块 DB 原文）。
+    "parent_chunk_id",
+    "parent_start_pos",
+    "parent_end_pos",
     "quote",
     "quote_sha256",
     "chunk_sha256",
@@ -252,6 +257,9 @@ def _citation_payload(
         "clause_no": _clause_of(source),
         "start_pos": start,
         "end_pos": end,
+        "parent_chunk_id": _first_present(source, "parent_chunk_id", "parentChunkId"),
+        "parent_start_pos": _first_present(source, "parent_start_pos", "parentStartPos"),
+        "parent_end_pos": _first_present(source, "parent_end_pos", "parentEndPos"),
         "quote": quote,
         "quote_sha256": quote_hash,
         "chunk_sha256": chunk_hash,
@@ -436,6 +444,9 @@ def citation_view_camel(citation: dict[str, Any]) -> dict[str, Any]:
         "clauseNo": list(citation.get("clause_no") or []),
         "startPos": citation.get("start_pos"),
         "endPos": citation.get("end_pos"),
+        "parentChunkId": citation.get("parent_chunk_id"),
+        "parentStartPos": citation.get("parent_start_pos"),
+        "parentEndPos": citation.get("parent_end_pos"),
         "quote": citation.get("quote") or "",
         "quoteSha256": citation.get("quote_sha256"),
         "chunkSha256": citation.get("chunk_sha256"),
@@ -489,6 +500,14 @@ def normalize_stored_citation(source: dict[str, Any]) -> dict[str, Any]:
     citation.setdefault("documentProcessFingerprint", None)
     citation.setdefault("liveSourceStale", False)
     citation.setdefault("live_source_stale", bool(citation.get("liveSourceStale")))
+    for snake, camel in (
+        ("parent_chunk_id", "parentChunkId"),
+        ("parent_start_pos", "parentStartPos"),
+        ("parent_end_pos", "parentEndPos"),
+    ):
+        value = _read(citation, snake, camel)
+        citation.setdefault(snake, value)
+        citation.setdefault(camel, value)
     # 批次 79：stale 引用绝不能再冒充 verified=true——历史记录可能带着旧的
     # verified 标记，读路径必须收敛为「已变化，不可作为当前证据」。
     if (

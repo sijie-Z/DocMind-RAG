@@ -123,6 +123,11 @@ async def load_current_chunk_state(
                     DocumentChunk.chunk_sha256,
                     DocumentChunk.chunk_text,
                     DocumentChunk.original_text,
+                    DocumentChunk.chunk_index,
+                    DocumentChunk.role,
+                    DocumentChunk.parent_id,
+                    DocumentChunk.start_pos,
+                    DocumentChunk.end_pos,
                     Document.version_seq,
                     Document.content_sha256,
                 )
@@ -150,6 +155,12 @@ async def load_current_chunk_state(
                 "document_process_fingerprint": document_process_fingerprint(
                     version, row.content_sha256
                 ),
+                # 批次八十四：parent_child 身份/范围（旧行/测试替身缺列时安全回退）。
+                "role": getattr(row, "role", None) or "child",
+                "parent_id": getattr(row, "parent_id", None),
+                "chunk_index": getattr(row, "chunk_index", None),
+                "start_pos": getattr(row, "start_pos", None),
+                "end_pos": getattr(row, "end_pos", None),
             }
     return state
 

@@ -20,6 +20,12 @@ def get_prompt_text(item: dict[str, Any]) -> str:
     PR2/R3：prompt 本地副本里的 original_text 可以是压缩/掩码后的 O 派生值；
     原始来源对象仍保留完整 O，不由本 getter 或处理链就地改写。
     """
+    if item.get("context_source") == "parent_chunk":
+        # 批次八十四：parent_child 命中子块时，提示词上下文使用（有界的）父块，
+        # 引用仍指向子块 original_text（不被本函数改写）。
+        context_text = item.get("context_text")
+        if isinstance(context_text, str) and context_text:
+            return context_text
     original = original_text_of(item)
     if original is not None:
         return original
@@ -120,7 +126,10 @@ def compress_context_list(
         ctx_copy = dict(ctx)
         ctx_copy["original_length"] = original_len
         ctx_copy["prompt_text"] = compressed_text
-        if original_text_of(ctx) is not None:
+        if ctx.get("context_source") == "parent_chunk":
+            # 父块上下文：压缩结果写回 context_text，子块 original_text 保持不动。
+            ctx_copy["context_text"] = compressed_text
+        elif original_text_of(ctx) is not None:
             # 只更新本次 prompt 的本地 O 副本；原始来源对象仍保留完整 O。
             # 后续 get_prompt_text 因而读到压缩后的 O，而非重新膨胀成全文。
             ctx_copy["original_text"] = compressed_text

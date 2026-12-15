@@ -280,6 +280,9 @@ class AISettings(BaseSettings):
     # （3000 / 260）一致，行为只在「超限且关键句不在头部」时改善。
     RAG_PROMPT_TEXT_MAX_CHARS: int = Field(default=3000, ge=1)
     RAG_SNIPPET_MAX_CHARS: int = Field(default=260, ge=1)
+    # 批次八十四：parent_child 命中子块时，展开父块作为提示词上下文的最大字符数
+    # （有界：无论父块行多长，上下文最多截断到此上限）。
+    RAG_PARENT_CONTEXT_MAX_CHARS: int = Field(default=8000, ge=1)
 
     # 引用完整性（批次六十六）：strict 只允许本次检索的 parser_original 证据，
     # legacy 检索文本永不作为证据展示/导出。compat 仅为显式迁移开关——它仍会

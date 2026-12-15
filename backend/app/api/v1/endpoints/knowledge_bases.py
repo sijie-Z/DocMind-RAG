@@ -80,6 +80,10 @@ async def create_knowledge_base(
         name=payload.name,
         description=payload.description,
         created_by=current_user.id,
+        chunk_strategy=payload.chunk_strategy,
+        chunk_size=payload.chunk_size,
+        chunk_overlap=payload.chunk_overlap,
+        parent_chunk_size=payload.parent_chunk_size,
     )
     await audit_service.log_activity(
         user_id=current_user.id,
@@ -132,6 +136,10 @@ async def update_knowledge_base(
         knowledge_base_id,
         name=payload.name,
         description=payload.description,
+        chunk_strategy=payload.chunk_strategy,
+        chunk_size=payload.chunk_size,
+        chunk_overlap=payload.chunk_overlap,
+        parent_chunk_size=payload.parent_chunk_size,
     )
     await audit_service.log_activity(
         user_id=current_user.id,

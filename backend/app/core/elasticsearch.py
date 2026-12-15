@@ -216,6 +216,10 @@ def _knowledge_index_mapping() -> dict:
                 # section_no 为 X.Y 章节编号（keyword，精确 term 查询用）。
                 "clause_no": {"type": "integer"},
                 "section_no": {"type": "keyword"},
+                # 批次八十四：parent_child 切块角色与父块引用（普通块 role=child）。
+                # 旧索引缺这两个字段时按 child / NULL 处理，不阻断写入。
+                "role": {"type": "keyword"},
+                "parent_id": {"type": "keyword"},
                 "document_id": {"type": "keyword"},
                 "filename": {"type": "text", "fields": {"keyword": {"type": "keyword"}}},
                 "file_type": {"type": "keyword"},

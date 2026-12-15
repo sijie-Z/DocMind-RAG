@@ -12,6 +12,12 @@ from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
 
 from app.core.database import Base
+from app.rag.chunk_config import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_CHUNK_STRATEGY,
+    DEFAULT_PARENT_CHUNK_SIZE,
+)
 
 
 class KnowledgeBase(Base):
@@ -27,6 +33,35 @@ class KnowledgeBase(Base):
     )
     name: Mapped[str] = mapped_column(String(200), comment="知识库名称")
     description: Mapped[str | None] = mapped_column(Text, comment="知识库描述")
+    # 批次八十四：per-KB 切块配置。默认值保持既有行为（lexical_hash/1200/0/2400）。
+    chunk_strategy: Mapped[str] = mapped_column(
+        String(20),
+        default=DEFAULT_CHUNK_STRATEGY,
+        server_default=DEFAULT_CHUNK_STRATEGY,
+        nullable=False,
+        comment="切块策略: fixed/clause/lexical_hash/qa/parent_child",
+    )
+    chunk_size: Mapped[int] = mapped_column(
+        Integer,
+        default=DEFAULT_CHUNK_SIZE,
+        server_default=str(DEFAULT_CHUNK_SIZE),
+        nullable=False,
+        comment="子块/普通块目标字符数",
+    )
+    chunk_overlap: Mapped[int] = mapped_column(
+        Integer,
+        default=DEFAULT_CHUNK_OVERLAP,
+        server_default=str(DEFAULT_CHUNK_OVERLAP),
+        nullable=False,
+        comment="相邻块重叠字符数（必须小于 chunk_size）",
+    )
+    parent_chunk_size: Mapped[int] = mapped_column(
+        Integer,
+        default=DEFAULT_PARENT_CHUNK_SIZE,
+        server_default=str(DEFAULT_PARENT_CHUNK_SIZE),
+        nullable=False,
+        comment="parent_child 父块目标字符数",
+    )
     created_by: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("users.id"), nullable=True, comment="创建者用户ID"
     )
