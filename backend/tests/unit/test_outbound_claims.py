@@ -396,8 +396,8 @@ def test_readme_module_counts_match_code():
         "services": 86,
         "models": 47,
         "views": 29,
-        "route_records": 59,
-        "route_names": 54,
+        "route_records": 60,
+        "route_names": 55,
     }, f"代码侧计数已漂移: {counts}；请同步 README 与本测试"
 
     def _api_table_data_rows(rel: str, start: str) -> int:
@@ -559,6 +559,10 @@ def test_readme_module_counts_match_code():
             "28 个页面模块，53 条路由记录 / 48 条具名路由",
             "29 个页面模块，54 条路由记录 / 49 条具名路由",
             "53 条路由记录（48 条具名路由",
+            "29 个页面模块，59 条路由记录 / 54 条具名路由",
+            "59 条路由记录（54 条具名路由",
+            "29 个页面模块，60 条路由记录 / 54 条具名路由",
+            "60 条路由记录（54 条具名路由",
         ],
     )
     _assert_present(
@@ -569,8 +573,8 @@ def test_readme_module_counts_match_code():
             "45 个文件",
             "86 个服务",
             "47 个模型文件",
-            "29 个页面模块，59 条路由记录 / 54 条具名路由",
-            "59 条路由记录（54 条具名路由",
+            "29 个页面模块，60 条路由记录 / 55 条具名路由",
+            "60 条路由记录（55 条具名路由",
         ],
     )
     _assert_absent(
@@ -696,6 +700,10 @@ def test_readme_module_counts_match_code():
             "28 page modules, 53 route records / 48 named routes",
             "29 page modules, 54 route records / 49 named routes",
             "53 route records (48 named routes",
+            "29 page modules, 59 route records / 54 named routes",
+            "59 route records (54 named routes",
+            "29 page modules, 60 route records / 54 named routes",
+            "60 route records (54 named routes",
         ],
     )
     _assert_present(
@@ -706,8 +714,8 @@ def test_readme_module_counts_match_code():
             "45 files",
             "86 services",
             "47 model files",
-            "29 page modules, 59 route records / 54 named routes",
-            "59 route records (54 named routes",
+            "29 page modules, 60 route records / 55 named routes",
+            "60 route records (55 named routes",
         ],
     )
 
