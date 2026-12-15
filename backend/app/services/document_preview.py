@@ -119,6 +119,7 @@ async def load_document_chunk(
             select(*columns).where(
                 DocumentChunk.document_id == document_id,
                 DocumentChunk.id == normalized,
+                DocumentChunk.role != "parent",
             )
         )
     ).first()
@@ -129,6 +130,7 @@ async def load_document_chunk(
                 .where(
                     DocumentChunk.document_id == document_id,
                     DocumentChunk.chunk_index == int(normalized),
+                    DocumentChunk.role != "parent",
                 )
                 .order_by(DocumentChunk.id.asc())
                 .limit(1)
@@ -165,7 +167,12 @@ async def load_document_preview_text(db: AsyncSession, document_id: str) -> Docu
     """读取文档预览正文；先 DB（权威分块行），DB 无行时才回退 ES。"""
     total = (
         await db.execute(
-            select(func.count(DocumentChunk.id)).where(DocumentChunk.document_id == document_id)
+            select(func.count(DocumentChunk.id)).where(
+                DocumentChunk.document_id == document_id,
+                # 批次八十四：parent_child 父块仅用于检索上下文展开，不进入预览
+                # 正文（否则同一段原文会以父块+子块重复出现）。
+                DocumentChunk.role != "parent",
+            )
         )
     ).scalar()
     total_chunks = int(total or 0)
@@ -192,7 +199,10 @@ async def _load_from_db(
                     DocumentChunk.chunk_text,
                     DocumentChunk.meta_data,
                 )
-                .where(DocumentChunk.document_id == document_id)
+                .where(
+                    DocumentChunk.document_id == document_id,
+                    DocumentChunk.role != "parent",
+                )
                 .order_by(DocumentChunk.chunk_index.asc(), DocumentChunk.id.asc())
                 .offset(offset)
                 .limit(PREVIEW_PAGE_SIZE)

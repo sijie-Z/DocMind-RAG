@@ -624,6 +624,40 @@ async def test_parent_expansion_fails_closed_cross_doc_forged_and_acl(pc_db):
         assert "ORG2-PARENT-CONTEXT" not in str(out)
 
 
+@pytest.mark.asyncio
+async def test_preview_and_chunk_browser_exclude_parent_rows(pc_db, monkeypatch):
+    from app.services import chunk_override_service
+    from app.services.document_preview import load_document_chunk, load_document_preview_text
+
+    doc = _doc("doc-prev")
+    parent = _parent_row("doc-prev", "p-prev", text="PARENT-DUPLICATE", chunk_index=0)
+    child = _child_row("doc-prev", "c-prev", text="CHILD-ONLY", parent_id="p-prev", chunk_index=1)
+    async with pc_db() as session:
+        session.add_all([doc, parent, child])
+        await session.commit()
+
+    async with pc_db() as session:
+        preview = await load_document_preview_text(session, "doc-prev")
+        assert preview.content == "CHILD-ONLY"
+        assert preview.total_chunks == 1
+        assert await load_document_chunk(session, "doc-prev", "p-prev") is None
+        child_preview = await load_document_chunk(session, "doc-prev", "c-prev")
+        assert child_preview is not None and child_preview.text == "CHILD-ONLY"
+
+        monkeypatch.setattr(
+            chunk_override_service, "get_document_for_user", AsyncMock(return_value=doc)
+        )
+        browsed = await chunk_override_service.browse_chunks(
+            session,
+            SimpleNamespace(id=7),
+            "doc-prev",
+            page=1,
+            page_size=10,
+        )
+        assert browsed["data"]["total"] == 1
+        assert [item["chunk_id"] for item in browsed["data"]["items"]] == ["c-prev"]
+
+
 def test_es_mapping_and_source_fields_include_parent_child_columns():
     props = _knowledge_index_mapping()["mappings"]["properties"]
     assert props["role"]["type"] == "keyword"
