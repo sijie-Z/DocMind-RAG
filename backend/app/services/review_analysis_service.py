@@ -2326,7 +2326,10 @@ async def _load_clauses(
     total = int(
         (
             await session.execute(
-                select(func.count(DocumentChunk.id)).where(DocumentChunk.document_id == document.id)
+                select(func.count(DocumentChunk.id)).where(
+                    DocumentChunk.document_id == document.id,
+                    DocumentChunk.role != "parent",
+                )
             )
         ).scalar()
         or 0

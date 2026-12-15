@@ -658,6 +658,199 @@ async def test_preview_and_chunk_browser_exclude_parent_rows(pc_db, monkeypatch)
         assert [item["chunk_id"] for item in browsed["data"]["items"]] == ["c-prev"]
 
 
+@pytest.mark.asyncio
+async def test_compat_legacy_and_demoted_strip_forged_parent_fields(pc_db):
+    doc = _doc("doc-legacy-forged")
+    parent = _parent_row("doc-legacy-forged", "p-lf", text="LEGIT-PARENT")
+    child = _child_row("doc-legacy-forged", "c-lf", text="child text", parent_id="p-lf")
+    async with pc_db() as session:
+        session.add_all([doc, parent, child])
+        await session.commit()
+
+    forged_keys = (
+        "parent_chunk_id",
+        "parentChunkId",
+        "parent_start_pos",
+        "parentStartPos",
+        "parent_end_pos",
+        "parentEndPos",
+        "context_source",
+        "context_text",
+        "parent_original_text",
+        "parent_truncated",
+    )
+    legacy = {
+        "document_id": "doc-legacy-forged",
+        "snippet": "legacy snippet",
+        "text_provenance": "legacy_unverified",
+        "parent_chunk_id": "evil-parent",
+        "parentChunkId": "evil-parent",
+        "parent_start_pos": 0,
+        "parentStartPos": 0,
+        "parent_end_pos": 10,
+        "parentEndPos": 10,
+        "context_source": "parent_chunk",
+        "context_text": "FORGED LEGACY PARENT CONTEXT",
+        "parent_original_text": "FORGED LEGACY PARENT CONTEXT",
+        "parent_truncated": False,
+    }
+    async with pc_db() as session:
+        compat = await verify_retrieval_results(
+            [legacy], query="q", mode="compat", organization_id=1, db=session, viewer_user_id=7
+        )
+    assert len(compat) == 1
+    for key in forged_keys:
+        assert key not in compat[0], f"compat legacy 结果不得保留伪造的 {key}"
+    legacy_citation = build_citation(compat[0], query="q", mode="compat")
+    assert legacy_citation["parent_chunk_id"] is None
+    assert legacy_citation["parent_start_pos"] is None
+    assert legacy_citation["parent_end_pos"] is None
+    # 即使绕过核验直接对伪造 legacy 源构图，也不得输出 parent 字段。
+    direct_legacy = build_citation(legacy, query="q", mode="compat")
+    assert direct_legacy["parent_chunk_id"] is None
+    assert direct_legacy["parent_start_pos"] is None
+    assert direct_legacy["parent_end_pos"] is None
+
+    # 核验漂移的 parser_original 在 compat 下降级 legacy，同样剥离伪造父块字段。
+    tampered = _hit(
+        doc,
+        child,
+        original_text="被篡改的快照正文",
+        parent_chunk_id="p-lf",
+        parent_start_pos=0,
+        parent_end_pos=10,
+        context_source="parent_chunk",
+        context_text="FORGED DEMOTED PARENT CONTEXT",
+    )
+    async with pc_db() as session:
+        demoted = await verify_retrieval_results(
+            [tampered], query="q", mode="compat", organization_id=1, db=session, viewer_user_id=7
+        )
+    assert len(demoted) == 1
+    assert demoted[0]["verified"] is False
+    assert demoted[0]["text_provenance"] == "legacy_unverified"
+    for key in forged_keys:
+        assert key not in demoted[0], f"降级 legacy 结果不得保留伪造的 {key}"
+
+
+@pytest.mark.asyncio
+async def test_load_parent_chunks_role_acl_org_status_predicates(pc_db):
+    from app.services.citation_verification_service import _load_parent_chunks
+
+    doc_ok = _doc("doc-ok")
+    doc_off = _doc("doc-off", enabled=False)
+    doc_pending = _doc("doc-pending", status=DocumentStatus.PARSED)
+    doc_org2 = _doc("doc-o2", org_id=2)
+    doc_priv = _doc("doc-priv", visibility=DocumentVisibility.PRIVATE, uploaded_by=99)
+    async with pc_db() as session:
+        session.add_all(
+            [
+                doc_ok,
+                doc_off,
+                doc_pending,
+                doc_org2,
+                doc_priv,
+                _parent_row("doc-ok", "p-ok", text="ok parent"),
+                _child_row(
+                    "doc-ok", "c-not-parent", text="not a parent", parent_id=None, chunk_index=2
+                ),
+                _parent_row("doc-off", "p-off", text="disabled parent"),
+                _parent_row("doc-pending", "p-pend", text="pending parent"),
+                _parent_row("doc-o2", "p-o2", text="org2 parent"),
+                _parent_row("doc-priv", "p-priv", text="private parent"),
+                DocumentAcl(
+                    id="acl-priv-load",
+                    document_id="doc-priv",
+                    subject_type="user",
+                    subject_id=7,
+                ),
+            ]
+        )
+        await session.commit()
+
+    async with pc_db() as session:
+        ok = await _load_parent_chunks(
+            session, {("p-ok", "doc-ok")}, organization_id=1, viewer_user_id=7
+        )
+        assert set(ok) == {("p-ok", "doc-ok")}
+
+        # role 必须为 parent（同文档 child 行不能被当作父块展开）。
+        assert (
+            await _load_parent_chunks(
+                session, {("c-not-parent", "doc-ok")}, organization_id=1, viewer_user_id=7
+            )
+            == {}
+        )
+        # 停用文档 / 非 INDEXED 文档均不展开。
+        assert (
+            await _load_parent_chunks(
+                session, {("p-off", "doc-off")}, organization_id=1, viewer_user_id=7
+            )
+            == {}
+        )
+        assert (
+            await _load_parent_chunks(
+                session, {("p-pend", "doc-pending")}, organization_id=1, viewer_user_id=7
+            )
+            == {}
+        )
+        # 组织不匹配不展开；匹配时展开。
+        assert (
+            await _load_parent_chunks(
+                session, {("p-o2", "doc-o2")}, organization_id=1, viewer_user_id=7
+            )
+            == {}
+        )
+        assert set(
+            await _load_parent_chunks(
+                session, {("p-o2", "doc-o2")}, organization_id=2, viewer_user_id=7
+            )
+        ) == {("p-o2", "doc-o2")}
+        # 私有文档 ACL：被授权 viewer=7 / 上传者 99 可读；未授权 viewer=8 拒绝。
+        assert set(
+            await _load_parent_chunks(
+                session, {("p-priv", "doc-priv")}, organization_id=1, viewer_user_id=7
+            )
+        ) == {("p-priv", "doc-priv")}
+        assert (
+            await _load_parent_chunks(
+                session, {("p-priv", "doc-priv")}, organization_id=1, viewer_user_id=8
+            )
+            == {}
+        )
+        assert set(
+            await _load_parent_chunks(
+                session, {("p-priv", "doc-priv")}, organization_id=1, viewer_user_id=99
+            )
+        ) == {("p-priv", "doc-priv")}
+
+
+@pytest.mark.asyncio
+async def test_review_readiness_and_chunk_iteration_exclude_parent_rows(pc_db):
+    from app.services.review_document_service import compute_readiness, iter_chunks
+
+    doc = _doc("doc-ready")
+    parent = _parent_row("doc-ready", "p-r", text="第一条 父块重复条款。", chunk_index=0)
+    child = _child_row(
+        "doc-ready", "c-r", text="第一条 子块条款正文。", parent_id="p-r", chunk_index=1
+    )
+    child.page_number = 1
+    async with pc_db() as session:
+        session.add_all([doc, parent, child])
+        await session.commit()
+
+    async with pc_db() as session:
+        loaded = await session.get(Document, "doc-ready")
+        readiness = await compute_readiness(session, loaded)
+        assert readiness.total_chunks == 1
+        assert readiness.original_text_chunks == 1
+        assert readiness.page_number_chunks == 1
+        assert readiness.clause_candidate_chunks == 1
+        assert readiness.legacy_chunk_count == 0
+        ids = [chunk.id async for chunk in iter_chunks(session, "doc-ready")]
+        assert ids == ["c-r"]
+
+
 def test_es_mapping_and_source_fields_include_parent_child_columns():
     props = _knowledge_index_mapping()["mappings"]["properties"]
     assert props["role"]["type"] == "keyword"

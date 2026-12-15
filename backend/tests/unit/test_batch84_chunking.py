@@ -68,6 +68,21 @@ class TestFixedChunking:
         with pytest.raises(ValueError):
             validate_chunk_config(strategy="fixed", chunk_size=300, chunk_overlap=301)
 
+    def test_fixed_whitespace_only_slices_skip_without_partial_overlap(self):
+        text = "A" * 100 + " " * 120 + "B" * 100
+        cfg = ChunkConfig("fixed", 100, 60, 2400)
+        chunks = split_fixed(text, cfg)
+        assert chunks and all(c["text"].strip() for c in chunks)
+        assert all(len(c["text"]) <= 100 for c in chunks)
+        for prev, nxt in zip(chunks, chunks[1:], strict=False):
+            if nxt["metadata"]["start_pos"] < prev["metadata"]["end_pos"]:
+                # 重叠时必须是精确配置的 overlap，不允许"部分重叠"。
+                assert nxt["metadata"]["start_pos"] == prev["metadata"]["end_pos"] - 60
+                assert prev["text"][-60:] == nxt["text"][:60]
+            else:
+                assert nxt["metadata"]["start_pos"] >= prev["metadata"]["end_pos"]
+        assert split_fixed(" " * 500, cfg) == []
+
     def test_short_text_single_chunk(self):
         cfg = ChunkConfig("fixed", 300, 60, 2400)
         chunks = split_fixed("短文本。", cfg)
@@ -167,6 +182,30 @@ class TestQaChunking:
         assert len(pairs) == 2
         assert "什么是数据分级" in pairs[0]["text"] and "三级" in pairs[0]["text"]
         assert "多久备份" in pairs[1]["text"] and "增量备份" in pairs[1]["text"]
+
+    def test_qa_compact_single_line_inline_pairs(self):
+        text = "Q1: 问题一？ A1: 答案一。 Q2: 问题二？ A2: 答案二。"
+        cfg = ChunkConfig("qa", 600, 0, 2400)
+        chunks = split_qa(text, cfg)
+        pairs = [c for c in chunks if c["metadata"]["type"] == "qa_pair"]
+        assert len(pairs) == 2
+        assert "Q1" in pairs[0]["text"] and "A1" in pairs[0]["text"]
+        assert "Q2" not in pairs[0]["text"]
+        assert "Q2" in pairs[1]["text"] and "A2" in pairs[1]["text"]
+        assert "Q1" not in pairs[1]["text"]
+        assert pairs[0]["metadata"]["end_pos"] <= pairs[1]["metadata"]["start_pos"]
+        for ch in pairs:
+            s, e = ch["metadata"]["start_pos"], ch["metadata"]["end_pos"]
+            assert text[s:e] == ch["text"]
+
+    def test_qa_compact_chinese_single_line_without_spaces(self):
+        text = "问：什么是数据分级？答：数据分为公开、内部、机密三级。"
+        cfg = ChunkConfig("qa", 600, 0, 2400)
+        chunks = split_qa(text, cfg)
+        pairs = [c for c in chunks if c["metadata"]["type"] == "qa_pair"]
+        assert len(pairs) == 1
+        assert pairs[0]["text"] == text
+        assert pairs[0]["metadata"]["type"] == "qa_pair"
 
     def test_qa_falls_back_to_clause_without_pattern(self):
         text = "第一条 总则\n本制度适用于公司全体员工。\n第二条 附则\n本制度自发布之日起施行。"
@@ -276,6 +315,29 @@ class TestDefaultCompatibility:
 
     def test_chunk_text_with_config_returns_none_for_lexical_hash(self):
         assert chunk_text_with_config("文本", ChunkConfig("lexical_hash", 1200, 0, 2400)) is None
+
+    @pytest.mark.asyncio
+    async def test_lexical_hash_honors_configured_overlap(self, monkeypatch):
+        parser = DocumentParser()
+        monkeypatch.setattr(parser, "_generate_summary", AsyncMock(return_value=""))
+        text = "".join(
+            f"第{i}条 数据安全规定内容，本条包含若干要求与说明，适用于全体员工及部门。"
+            f"各部门应按期完成自查并提交报告。\n"
+            for i in range(12)
+        )
+        cfg = ChunkConfig("lexical_hash", 220, 40, 2400)
+        chunks = await parser._create_contextual_chunks(text, chunk_config=cfg)
+        assert len(chunks) >= 2
+        assert all(len(c["original_text"]) <= 220 for c in chunks)
+        assert all(c["metadata"]["chunk_strategy"] == "lexical_hash" for c in chunks)
+        overlaps = []
+        for prev, nxt in zip(chunks, chunks[1:], strict=False):
+            k = prev["end_pos"] - nxt["start_pos"]
+            overlaps.append(k)
+            if k > 0:
+                assert k <= 40
+                assert prev["original_text"][-k:] == nxt["original_text"][:k]
+        assert any(k > 0 for k in overlaps), "lexical_hash 配置的 chunk_overlap 不得被忽略"
 
 
 class TestPerformance:

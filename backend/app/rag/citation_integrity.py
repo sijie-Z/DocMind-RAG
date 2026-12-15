@@ -249,6 +249,9 @@ def _citation_payload(
     live_source_stale: bool = False,
 ) -> dict[str, Any]:
     start, end = _start_end(source)
+    # 批次八十四：parent_child 身份/范围只对 parser_original 证据输出；
+    # legacy/compat 快照里的 parent 字段不可信，一律置 None。
+    original_provenance = provenance == PARSER_ORIGINAL
     return {
         "document_id": _first_present(source, "document_id", "documentId"),
         "document_version": document_version,
@@ -257,9 +260,21 @@ def _citation_payload(
         "clause_no": _clause_of(source),
         "start_pos": start,
         "end_pos": end,
-        "parent_chunk_id": _first_present(source, "parent_chunk_id", "parentChunkId"),
-        "parent_start_pos": _first_present(source, "parent_start_pos", "parentStartPos"),
-        "parent_end_pos": _first_present(source, "parent_end_pos", "parentEndPos"),
+        "parent_chunk_id": (
+            _first_present(source, "parent_chunk_id", "parentChunkId")
+            if original_provenance
+            else None
+        ),
+        "parent_start_pos": (
+            _first_present(source, "parent_start_pos", "parentStartPos")
+            if original_provenance
+            else None
+        ),
+        "parent_end_pos": (
+            _first_present(source, "parent_end_pos", "parentEndPos")
+            if original_provenance
+            else None
+        ),
         "quote": quote,
         "quote_sha256": quote_hash,
         "chunk_sha256": chunk_hash,

@@ -56,9 +56,14 @@ def _document_id_of(source: dict[str, Any]) -> str | None:
     return str(value) if value else None
 
 
+def _strip_parent_fields(source: dict[str, Any]) -> dict[str, Any]:
+    """Drop snapshot-provided parent/context fields (never trusted from ES)."""
+    return {key: value for key, value in source.items() if key not in _PARENT_KEYS}
+
+
 def _demote_to_legacy(source: dict[str, Any]) -> dict[str, Any]:
     """Keep the row for explicit compat mode, but strip its evidence claim."""
-    demoted = dict(source)
+    demoted = _strip_parent_fields(source)
     demoted["text_provenance"] = LEGACY_UNVERIFIED
     demoted["textProvenance"] = LEGACY_UNVERIFIED
     demoted["original_text"] = None
@@ -303,7 +308,7 @@ async def verify_retrieval_results(
                 CITATION_LEGACY_SOURCES.labels(surface=surface, reason="legacy_marker").inc()
                 if strict:
                     continue
-                verified_results.append(dict(result))
+                verified_results.append(_strip_parent_fields(result))
                 continue
 
             chunk_id = _chunk_id_of(result)

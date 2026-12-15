@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -131,6 +132,12 @@ class TestKnowledgeBaseSchemaAndService:
             KnowledgeBaseCreate(name="kb", chunk_overlap=-1)
         with pytest.raises(ValidationError):
             KnowledgeBaseCreate(name="kb", parent_chunk_size=10)
+        # bool 不得被宽松强转为 1/0（chunk_overlap=true -> 1 必须拒绝）。
+        for field in ("chunk_size", "chunk_overlap", "parent_chunk_size"):
+            with pytest.raises(ValidationError):
+                KnowledgeBaseCreate(name="kb", **{field: True})
+            with pytest.raises(ValidationError):
+                KnowledgeBaseUpdate(**{field: False})
         payload = KnowledgeBaseCreate(
             name="kb",
             chunk_strategy="parent_child",
@@ -414,3 +421,101 @@ class TestIngestionWiring:
         default_chunks = await parser._create_contextual_chunks(text)
         assert all(c["metadata"]["type"] == "contextual_semantic_split" for c in default_chunks)
         assert all(c["metadata"]["chunk_strategy"] == "lexical_hash" for c in default_chunks)
+
+    def test_worker_run_payload_applies_chunk_config_scope(self, monkeypatch):
+        from app.services import document_parser as parser_mod
+        from app.services import document_parser_worker as worker
+
+        captured: dict = {}
+
+        async def fake_parse_pdf(self, _path, _profile):
+            captured["config"] = parser_mod._CURRENT_CHUNK_CONFIG.get()
+            return {"content": "ok", "content_length": 2, "metadata": {}, "chunks": []}
+
+        monkeypatch.setattr(DocumentParser, "_parse_pdf", fake_parse_pdf)
+        results: list[dict] = []
+        worker.run_payload(
+            {
+                "file_path": "ignored.pdf",
+                "profile": "auto",
+                "chunk_config": {
+                    "strategy": "parent_child",
+                    "chunk_size": 600,
+                    "chunk_overlap": 50,
+                    "parent_chunk_size": 2400,
+                },
+            },
+            write_result=results.append,
+        )
+        assert results and results[0]["kind"] == "ok"
+        assert captured["config"] == ChunkConfig("parent_child", 600, 50, 2400)
+        # worker 结束后 contextvar 已复位，不污染后续解析。
+        assert parser_mod._CURRENT_CHUNK_CONFIG.get() is None
+
+    @pytest.mark.asyncio
+    async def test_isolation_enabled_passes_chunk_config_into_isolated_worker(
+        self, tmp_path, monkeypatch
+    ):
+        import app.services.document_parser as parser_mod
+        from app.core.config import settings
+
+        captured: dict = {}
+
+        async def fake_isolated(
+            file_path, profile="auto", *, attribution=None, chunk_config=None, **_kwargs
+        ):
+            captured["chunk_config"] = chunk_config
+            return {
+                "content": "text",
+                "content_length": 4,
+                "metadata": {},
+                "chunks": [
+                    {
+                        "chunk_index": 0,
+                        "chunk_text": "text",
+                        "original_text": "text",
+                        "text_provenance": "parser_original",
+                        "chunk_length": 4,
+                        "role": "child",
+                        "metadata": {"type": "parent_child_child"},
+                    }
+                ],
+            }
+
+        monkeypatch.setattr(parser_mod, "parse_pdf_isolated", fake_isolated)
+        monkeypatch.setattr(settings, "DOCUMENT_PDF_ISOLATION_ENABLED", True)
+        path = tmp_path / "isolated.pdf"
+        path.write_bytes(b"%PDF-1.4 stub")
+        cfg = ChunkConfig("parent_child", 600, 50, 2400)
+        result = await DocumentParser().parse_document(str(path), "1", chunk_config=cfg.as_dict())
+        assert captured["chunk_config"] == cfg
+        assert result["chunks"][0]["role"] == "child"
+
+    @pytest.mark.asyncio
+    async def test_isolation_enabled_real_worker_applies_parent_child_config(self, monkeypatch):
+        """DOCUMENT_PDF_ISOLATION_ENABLED=true 时真实子进程 worker 仍按 KB 配置切块。"""
+        from app.core.config import settings
+
+        pdf = Path(__file__).resolve().parents[3] / "docs" / "evidence" / "QUALITY-1page.pdf"
+        if not pdf.exists():
+            pytest.skip("仓库内缺少 docs/evidence/QUALITY-1page.pdf")
+        monkeypatch.setattr(settings, "DOCUMENT_PDF_ISOLATION_ENABLED", True)
+        result = await DocumentParser().parse_document(
+            str(pdf),
+            "1",
+            chunk_config={
+                "strategy": "parent_child",
+                "chunk_size": 120,
+                "chunk_overlap": 20,
+                "parent_chunk_size": 400,
+            },
+        )
+        chunks = result["chunks"]
+        assert chunks, "隔离子进程必须返回 chunks"
+        roles = {c.get("role") for c in chunks}
+        assert roles == {"parent", "child"}, (
+            f"隔离 ON 时 worker 丢失 KB 配置（roles={roles}）：应产出 parent_child 分块"
+        )
+        assert all(c["metadata"]["chunk_strategy"] == "parent_child" for c in chunks)
+        assert any(c["metadata"]["type"] == "parent_child_parent" for c in chunks)
+        assert any(c["metadata"]["type"] == "parent_child_child" for c in chunks)

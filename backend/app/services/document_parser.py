@@ -53,6 +53,18 @@ _CURRENT_CHUNK_CONFIG: ContextVar[ChunkConfig | None] = ContextVar(
     "document_chunk_config", default=None
 )
 
+
+@contextlib.contextmanager
+def chunk_config_scope(chunk_config: Any = None):
+    """为一次解析建立 per-KB 切块配置作用域（含 PDF 隔离子进程 worker）。"""
+    config = resolve_chunk_config(chunk_config) if chunk_config is not None else None
+    token = _CURRENT_CHUNK_CONFIG.set(config)
+    try:
+        yield config
+    finally:
+        _CURRENT_CHUNK_CONFIG.reset(token)
+
+
 # ── 受限解析档位（竞品对标 P0：DeepDoc / Docling force_ocr + accurate table）──
 # 只允许三种值；默认 auto 与旧行为逐字一致。不新增依赖：OCR 复用 rapidocr，
 # 精细表格只用 pdfplumber 自带的 table_settings。
@@ -1189,6 +1201,7 @@ async def parse_pdf_isolated(
     *,
     timeout_seconds: float | None = None,
     attribution: LLMUsageAttribution | None = None,
+    chunk_config: Any = None,
 ) -> dict[str, Any]:
     """用独立 ``python -m`` worker 解析 PDF，硬超时 terminate/kill。
 
@@ -1211,6 +1224,11 @@ async def parse_pdf_isolated(
         "file_path": file_path,
         "profile": normalized_profile,
         "attribution": asdict(attribution) if attribution is not None else None,
+        # 批次八十四：per-KB 切块配置必须随 payload 进入隔离子进程，否则
+        # DOCUMENT_PDF_ISOLATION_ENABLED=true 时 worker 永远按默认 lexical_hash 切块。
+        "chunk_config": (
+            resolve_chunk_config(chunk_config).as_dict() if chunk_config is not None else None
+        ),
         "memory_mb": int(getattr(settings, "DOCUMENT_PDF_SUBPROCESS_MEMORY_MB", 2048)),
     }
     fd, result_path = tempfile.mkstemp(prefix="docmind_pdf_worker_", suffix=".json")
@@ -1725,6 +1743,7 @@ class DocumentParser:
                             current_file_path,
                             profile,
                             attribution=self._parse_attribution(organization_id, user_id),
+                            chunk_config=active_config,
                         )
                     elif profile != "auto":
                         result = await self._parse_pdf(current_file_path, profile)
@@ -1856,6 +1875,7 @@ class DocumentParser:
                             str(path),
                             profile,
                             attribution=self._parse_attribution(org_id, user_id),
+                            chunk_config=active_config,
                         )
                     elif profile != "auto":
                         result = await self._parse_pdf(str(path), profile)
@@ -3032,6 +3052,16 @@ class DocumentParser:
             else:
                 chunker = SemanticChunker(chunk_max_chars=config.chunk_size)
                 semantic_chunks = await chunker.split_text(text_content, page_ranges=page_ranges)
+            if config.chunk_overlap > 0:
+                from app.rag.chunking import add_overlap_to_semantic_chunks
+
+                semantic_chunks = add_overlap_to_semantic_chunks(
+                    text_content,
+                    semantic_chunks,
+                    config.chunk_size,
+                    config.chunk_overlap,
+                    page_ranges=page_ranges,
+                )
 
         chunks = []
         for i, ch in enumerate(semantic_chunks):

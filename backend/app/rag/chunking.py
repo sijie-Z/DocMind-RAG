@@ -75,7 +75,15 @@ def split_fixed_spans(
 
     pieces: list[tuple[str, int, int]] = []
     pos = 0
+    prev_end: int | None = None
     while pos < n:
+        # 跳过纯空白窗口后，下一块可能落在上一已输出块内部但重叠不足
+        # chunk_overlap（部分重叠）。吸附到上一块末尾（无缝但不部分重叠），
+        # 保证相邻输出块要么精确重叠 overlap 字符、要么不重叠且不回退。
+        if prev_end is not None and overlap > 0 and pos < prev_end and pos != prev_end - overlap:
+            pos = prev_end
+            if pos >= n:
+                break
         hard_end = min(n, pos + size)
         if hard_end >= n:
             end = n
@@ -89,6 +97,7 @@ def split_fixed_spans(
         piece = text[pos:end]
         if piece.strip():
             pieces.append((piece, base_offset + pos, base_offset + end))
+            prev_end = end
         if end >= n:
             break
         next_pos = end - overlap
@@ -214,6 +223,13 @@ _QA_ANSWER_RE = re.compile(
     r"^[ \t]*(?:A(?:nswer)?|答(?:案)?)[ \t]*[0-9０-９]*[ \t]*[:：.．、][ \t]*",
     re.IGNORECASE,
 )
+_QA_INLINE_BOUNDARY = r"(?:^|(?<=[ \t\r\n;；。，,？?！!]))"
+_QA_INLINE_MARKER_RE = re.compile(
+    rf"(?P<q>{_QA_INLINE_BOUNDARY}(?:FAQ|Q(?:uestion)?|问(?:题)?)\s*[0-9０-９]*\s*[:：.．、])"
+    rf"|(?P<a>{_QA_INLINE_BOUNDARY}(?:A(?:nswer)?|答(?:案)?)\s*[0-9０-９]*\s*[:：.．、])",
+    re.IGNORECASE | re.MULTILINE,
+)
+
 _FAQ_HEADER_RE = re.compile(
     r"^[ \t]*(?:FAQ|FAQs|常见问题|问答)[ \t]*[0-9０-９]*[ \t]*[:：]?[ \t]*$",
     re.IGNORECASE,
@@ -293,42 +309,30 @@ def _prefix_chunks(text: str, end: int, config: ChunkConfig) -> list[dict[str, A
 
 
 def _parse_marked_qa(text: str, config: ChunkConfig) -> list[dict[str, Any]] | None:
-    """Parse ``Q:/A:`` and ``问：/答：`` blocks; ``None`` when no marker exists."""
-    lines = _line_spans(text)
-    has_q = any(_QA_QUESTION_RE.match(line) for line, _s, _e in lines)
-    has_a = any(_QA_ANSWER_RE.match(line) for line, _s, _e in lines)
-    if not (has_q and has_a):
+    """Parse ``Q:/A:`` and ``问：/答：`` blocks (line-based or compact inline).
+
+    Markers are scanned anywhere a marker token is delimitable (start / line
+    start / punctuation / whitespace), so compact single-line forms such as
+    ``Q: 问题 A: 答案`` and ``Q1: … A1: … Q2: … A2: …`` split into one chunk per
+    question. Returns ``None`` (→ clause fallback) when no Q+A pattern exists.
+    """
+    q_markers = [m for m in _QA_INLINE_MARKER_RE.finditer(text) if m.lastgroup == "q"]
+    a_markers = [m for m in _QA_INLINE_MARKER_RE.finditer(text) if m.lastgroup == "a"]
+    if not q_markers or not a_markers:
         return None
 
     spans: list[tuple[int, int]] = []
-    current_start: int | None = None
-    current_end: int | None = None
-    answered = False
-    for line, line_start, line_end in lines:
-        q_match = _QA_QUESTION_RE.match(line)
-        if q_match is not None:
-            if current_start is not None and answered and current_end is not None:
-                spans.append((current_start, current_end))
-            current_start = line_start
-            current_end = line_end
-            # Compact "Q: ... A: ..." on one line counts as answered.
-            rest = line[q_match.end() :]
-            answered = bool(
-                re.search(
-                    r"[ \t]+(?:A(?:nswer)?|答(?:案)?)[ \t]*[0-9０-９]*[ \t]*[:：.．、]",
-                    rest,
-                    re.IGNORECASE,
-                )
-            )
-            continue
-        if current_start is None:
-            continue
-        if _QA_ANSWER_RE.match(line) or line.strip():
-            answered = True
-        if line.strip():
-            current_end = line_end
-    if current_start is not None and answered and current_end is not None:
-        spans.append((current_start, current_end))
+    for idx, qm in enumerate(q_markers):
+        start = qm.start()
+        end = q_markers[idx + 1].start() if idx + 1 < len(q_markers) else len(text)
+        while end > start and text[end - 1].isspace():
+            end -= 1
+        has_answer_marker = any(start <= am.start() < end for am in a_markers)
+        # 兼容旧行为：Q 之后若还有非空行（无 A: 标记的普通行）也视为已回答。
+        q_line_end = text.find("\n", qm.end())
+        tail = text[(q_line_end + 1 if q_line_end != -1 else end) : end]
+        if has_answer_marker or tail.strip():
+            spans.append((start, end))
     if not spans:
         return None
 
@@ -448,6 +452,93 @@ def split_parent_child(text: str, config: ChunkConfig) -> list[dict[str, Any]]:
     return chunks
 
 
+def add_overlap_to_semantic_chunks(
+    text: str,
+    chunks: list[dict[str, Any]],
+    chunk_size: int,
+    chunk_overlap: int,
+    *,
+    page_ranges: list[tuple[int, int, int]] | None = None,
+) -> list[dict[str, Any]]:
+    """Apply ``chunk_overlap`` to lexical_hash semantic chunks.
+
+    The default ``overlap == 0`` path never calls this helper (legacy output is
+    byte-identical). With ``overlap > 0`` the semantic chunk boundaries are
+    used as preferred cut points for an overlapping sliding window: each next
+    chunk starts at ``end - chunk_overlap`` so consecutive chunks share exactly
+    ``chunk_overlap`` characters (and never exceed ``chunk_size``).
+    """
+    if chunk_overlap <= 0 or not chunks:
+        return chunks
+    size = max(1, int(chunk_size))
+    overlap = max(0, min(int(chunk_overlap), size - 1))
+    n = len(text)
+    cuts: list[int] = []
+    titles: list[tuple[int, int, str | None]] = []
+    for ch in chunks:
+        meta = ch.get("metadata") or {}
+        s, e = meta.get("start_pos"), meta.get("end_pos")
+        if isinstance(e, int) and 0 < e < n:
+            cuts.append(e)
+        if isinstance(s, int) and isinstance(e, int):
+            titles.append((s, e, meta.get("section_title")))
+    cuts = sorted(set(cuts))
+    if not cuts:
+        return chunks
+
+    def _title_at(pos: int) -> str | None:
+        for s, e, title in titles:
+            if s <= pos < e:
+                return title
+        return None
+
+    def _preferred_cut(pos: int, hard_end: int) -> int:
+        min_cut = max(overlap + 1, size // 2)
+        eligible = [c for c in cuts if pos + min_cut <= c <= hard_end]
+        if eligible:
+            return eligible[-1]
+        return hard_end
+
+    out: list[dict[str, Any]] = []
+    pos = 0
+    prev_end: int | None = None
+    while pos < n:
+        if prev_end is not None and pos < prev_end and pos != prev_end - overlap:
+            pos = prev_end
+            if pos >= n:
+                break
+        hard_end = min(n, pos + size)
+        if hard_end >= n:
+            end = n
+        else:
+            end = _preferred_cut(pos, hard_end)
+            if end - pos > size or end - overlap <= pos:
+                end = hard_end
+        piece = text[pos:end]
+        if piece.strip():
+            out.append(
+                {
+                    "text": piece,
+                    "metadata": {
+                        "type": "contextual_semantic_split",
+                        "start_pos": pos,
+                        "end_pos": end,
+                        "section_title": _title_at(pos),
+                    },
+                }
+            )
+            prev_end = end
+        if end >= n:
+            break
+        next_pos = end - overlap
+        if next_pos <= pos:
+            next_pos = pos + 1
+        pos = next_pos
+    if not out:
+        return chunks
+    return SemanticChunker._assign_page_numbers(out, page_ranges)
+
+
 def chunk_text_with_config(
     text: str,
     config: ChunkConfig,
@@ -477,6 +568,7 @@ def chunk_text_with_config(
 
 
 __all__ = [
+    "add_overlap_to_semantic_chunks",
     "chunk_text_with_config",
     "split_clause",
     "split_fixed",
