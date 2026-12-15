@@ -36,10 +36,10 @@ jobs:
   backend-tests:
     name: Backend Tests
     runs-on: ubuntu-latest
-    # 全量后端套件已增长到 ~38 分钟（3.12；审计 p95 约 41.6 分钟），
-    # 35/45 分钟上限会在负载抖动时整 job 被 cancel（PR #848 实测）。
-    # 放宽到 60 分钟，仍保留超时保护；不删除/不 deselect 任何测试。
-    timeout-minutes: 60
+    # 全量后端套件已增长到 ~8.4k 个测试（PR #860 实测超过 60 分钟 job 上限：
+    # 3.11 腿被 cancel 而 3.12 腿完成；此前 PR #848 审计 p95 约 41.6 分钟）。
+    # 放宽到 90 分钟，仍保留超时保护；不删除/不 deselect 任何测试。
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
