@@ -102,7 +102,7 @@ async def _run_handler_with_hard_timeout(coro: Any, timeout: float) -> Any:
 class ToolError:
     """Structured error information returned by a tool.
 
-    code: one of 27 ToolErrorType literals (§13.3 agent-reliability-design.md)
+    code: one of 28 ToolErrorType literals (§13.3 agent-reliability-design.md)
     """
 
     # ── Union of all known error types ──────────────────────────────────
@@ -499,6 +499,21 @@ class PreparedToolCall:
     def ok(self) -> bool:
         return not self.errors
 
+    @property
+    def argument_error_code(self) -> str:
+        """入参校验失败时的稳定错误码。
+
+        MCP 工具（动态注册的 ``category="mcp"`` 或静态 ``mcp_call``）保留
+        MCP 协议错误码 ``validation_error``；其余原生工具使用批次八十二的
+        ``invalid_arguments``。
+        """
+        entry = self.entry
+        if entry is not None and (
+            getattr(entry, "category", "") == "mcp" or "mcp" in (entry.tags or [])
+        ):
+            return "validation_error"
+        return "invalid_arguments"
+
     def error_dicts(self) -> list[dict[str, str]]:
         return [issue.to_dict() for issue in self.errors]
 
@@ -855,9 +870,10 @@ class ToolRegistry:
                 message=f"未知工具 '{name}'。可用工具: {available}",
             )
         if prepared.errors:
+            error_code = prepared.argument_error_code
             logger.warning("工具 %s 入参校验失败（未执行）: %s", name, prepared.summary())
             return ToolResult.fail(
-                code="invalid_arguments",
+                code=error_code,
                 message=f"工具 '{name}' 参数校验失败: {prepared.summary()}",
                 raw={"tool": name, "errors": prepared.error_dicts()},
                 meta=ToolMeta(tool_name=name),
@@ -1064,7 +1080,7 @@ class ToolRegistry:
             )
 
     async def _builtin_error_mapper_hook(self, result: ToolResult, ctx: HookContext) -> None:
-        """Post-hook: map raw exception types to 27 standardised ToolErrorType codes.
+        """Post-hook: map raw exception types to 28 standardised ToolErrorType codes.
 
         Classifies into retryable (timeout/rate/unreachable/interrupted),
         non-retryable (not_found/perm/validation/empty/payload...),

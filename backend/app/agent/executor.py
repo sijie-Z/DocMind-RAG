@@ -625,6 +625,7 @@ class Executor:
                     "tool": name,
                     "arguments": args,
                     "errors": prepared.error_dicts(),
+                    "error_type": prepared.argument_error_code,
                 }
                 continue
             executable.append((tc, prepared.arguments))
@@ -2599,6 +2600,7 @@ class Executor:
                         "tool": tc.function.name,
                         "arguments": dict(args),
                         "errors": prepared.error_dicts(),
+                        "error_type": prepared.argument_error_code,
                     }
                     continue
                 args = prepared.arguments
@@ -2753,6 +2755,7 @@ class Executor:
                     for issue in invalid_info.get("errors", [])[:3]
                 )
                 invalid_detail = f"工具 {func.name} 参数校验失败，未执行：{issue_text}"
+                invalid_error_type = invalid_info.get("error_type") or "invalid_arguments"
                 logger.warning(
                     "拒绝执行参数不合法的工具调用: %s (%s)",
                     func.name,
@@ -2764,7 +2767,7 @@ class Executor:
                     tool_call_id=tool_call_id,
                     arguments=invalid_info.get("arguments"),
                     arguments_text=func.arguments or "",
-                    error_type="invalid_arguments",
+                    error_type=invalid_error_type,
                     detail=invalid_detail,
                     recovery_sink=recovery_sink,
                 )
@@ -2776,13 +2779,13 @@ class Executor:
                     plan_id=plan.id,
                     plan_step_id=step.id,
                     retry_attempt=getattr(step, "retry_count", 0),
-                    error_type="invalid_arguments",
+                    error_type=invalid_error_type,
                 )
                 tool_results.append(
                     {
                         "tool": func.name,
                         "result": render_tool_observation(observation),
-                        "error_type": "invalid_arguments",
+                        "error_type": invalid_error_type,
                     }
                 )
                 attempt_error_detail = invalid_detail

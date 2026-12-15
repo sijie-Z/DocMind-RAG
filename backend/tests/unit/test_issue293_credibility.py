@@ -133,9 +133,9 @@ async def test_mcp_unknown_server_is_structured_failure():
         {"server": "nope", "tool": "t"},
     )
     assert result.success is False
-    # 批次八十二：server 不在声明 enum 中，在 handler 之前就被结构化拒绝
-    # （此前依赖 handler 内的未知 server 分支返回 validation_error）。
-    assert result.error is not None and result.error.code == "invalid_arguments"
+    # 批次八十二更正：MCP 工具（tag 含 mcp）的入参 schema 失败保留 MCP 协议
+    # 错误码 validation_error（仍在 handler 之前结构化拒绝）。
+    assert result.error is not None and result.error.code == "validation_error"
 
 
 @pytest.mark.asyncio

@@ -618,6 +618,42 @@ class TestExecutorArgumentValidation:
         finally:
             tool_registry.unregister(name)
 
+    @pytest.mark.asyncio
+    async def test_mcp_tool_invalid_arguments_preserves_validation_error_code(self):
+        """MCP 工具入参失败保留协议错误码 validation_error（执行器路径同样映射）。"""
+        name = "zz_batch82_mcp_protocol"
+
+        async def _handler(**_):
+            return "ok"
+
+        tool_registry.register(
+            name=name,
+            description="mcp-tagged test tool",
+            parameters={
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"],
+            },
+            handler=_handler,
+            tags=["mcp", "external"],
+            category="mcp",
+            semantic={"type": "mutating", "idempotent": False, "retry_safe": False},
+        )
+        try:
+            executor = _mk_executor(
+                _cfg(approval_mode="never"),
+                _client_with_tool_calls([(name, "{}", "c1")]),
+            )
+            spy = AsyncMock(return_value=ToolResult.ok(data="x"))
+            with patch.object(tool_registry, "execute_detailed", new=spy):
+                (events, exc), _, _ = await _run_step_once(executor)
+            assert exc is None
+            assert spy.await_count == 0
+            errors = [e for e in events if e.type == "tool_error"]
+            assert errors and errors[0].error_type == "validation_error"
+        finally:
+            tool_registry.unregister(name)
+
 
 class TestExecutorParallelInvalidArguments:
     """批次八十二复审：并行步骤的 invalid_arguments 状态必须按步隔离。
