@@ -393,7 +393,7 @@ def test_readme_module_counts_match_code():
     assert counts == {
         "endpoints": 45,
         "routers": 45,
-        "services": 85,
+        "services": 86,
         "models": 47,
         "views": 29,
         "route_records": 59,
@@ -541,6 +541,7 @@ def test_readme_module_counts_match_code():
             "44 个文件",
             "81 个服务",
             "84 个服务",
+            "85 个服务",
             "45 个模型文件",
             "28 个页面模块，58 条路由记录 / 53 条具名路由",
             "58 条路由记录（53 条具名路由",
@@ -551,6 +552,7 @@ def test_readme_module_counts_match_code():
             "44 files",
             "81 services",
             "84 services",
+            "85 services",
             "45 model files",
             "28 page modules, 57 route records / 52 named routes",
             "57 route records (52 named routes",
@@ -565,7 +567,7 @@ def test_readme_module_counts_match_code():
             "45 个端点模块",
             "注册 45 个模块",
             "45 个文件",
-            "85 个服务",
+            "86 个服务",
             "47 个模型文件",
             "29 个页面模块，59 条路由记录 / 54 条具名路由",
             "59 条路由记录（54 条具名路由",
@@ -702,7 +704,7 @@ def test_readme_module_counts_match_code():
             "45 endpoint modules",
             "45 modules registered",
             "45 files",
-            "85 services",
+            "86 services",
             "47 model files",
             "29 page modules, 59 route records / 54 named routes",
             "59 route records (54 named routes",
@@ -833,13 +835,15 @@ def test_batch80_truth_corrections():
         [
             "`5bb72971`",
             "`086_identity_reliability`",
-            "85 个",
+            "86 个",
             "47 个文件",
             "59 条路由记录/54 具名",
             "启动即持久化完整计划的全部节点",
         ],
     )
-    _assert_absent("AGENTS.md", ["`0c246544`", "`084_multi_agent_orchestration`"])
+    _assert_absent(
+        "AGENTS.md", ["`0c246544`", "`084_multi_agent_orchestration`", "业务服务（85 个）"]
+    )
 
     _assert_present(
         "CHANGELOG.md", ["POST /evaluation/sampling/capture", "没有** chat/agent/workflow/worker"]
