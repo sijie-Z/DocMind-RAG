@@ -217,6 +217,7 @@ async def test_public_sources_are_allowlisted(share_env):
         )
     ]
     filename, document_id, chunk_id, text, snippet = private_names
+    parent_chunk_id = "parent-chunk-locator-1"
     meta = {
         "sources": [
             {
@@ -224,6 +225,9 @@ async def test_public_sources_are_allowlisted(share_env):
                 "rank": 1,
                 "relevanceScore": 0.5,
                 "filename": filename,
+                "filePath": "/private/path/secret.pdf",
+                "organizationId": 42,
+                "uploadedBy": 7,
                 "documentId": document_id,
                 "chunkId": chunk_id,
                 "documentVersion": 2,
@@ -231,6 +235,9 @@ async def test_public_sources_are_allowlisted(share_env):
                 "clauseNo": [9],
                 "startPos": 100,
                 "endPos": 140,
+                "parentChunkId": parent_chunk_id,
+                "parentStartPos": 10,
+                "parentEndPos": 120,
                 "quote": "证据引用原文",
                 "quoteSha256": "a" * 64,
                 "chunkSha256": "b" * 64,
@@ -266,6 +273,10 @@ async def test_public_sources_are_allowlisted(share_env):
                 "clauseNo": [9],
                 "startPos": 100,
                 "endPos": 140,
+                # 批次 84：parent locator 字段属于引用定位白名单（无文件名/路径/组织）。
+                "parentChunkId": parent_chunk_id,
+                "parentStartPos": 10,
+                "parentEndPos": 120,
                 "quote": "证据引用原文",
                 "quoteSha256": "a" * 64,
                 "chunkSha256": "b" * 64,
@@ -277,8 +288,17 @@ async def test_public_sources_are_allowlisted(share_env):
             }
         ]
         serialized = json.dumps(resp.json())
-        # documentId/chunkId 是引用定位字段；文件名/正文/片段仍不得泄露。
-        for secret in (filename, text, snippet):
+        # documentId/chunkId/parentChunkId 是引用定位字段；文件名/路径/组织/正文/片段
+        # 仍不得泄露。
+        for secret in (
+            filename,
+            text,
+            snippet,
+            "filePath",
+            "/private/path/secret.pdf",
+            "organizationId",
+            "uploadedBy",
+        ):
             assert secret not in serialized
 
 

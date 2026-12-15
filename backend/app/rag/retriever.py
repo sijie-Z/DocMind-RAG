@@ -373,6 +373,10 @@ _HIT_SOURCE_FIELDS = [
     "clause_no",
     "section_no",
     "page_number",
+    # 批次八十四：parent_child 命中子块携带 parent_id（仅作展示/追踪；权威
+    # 展开在引用核验服务中按 DB 行重新解析并做同文档/ACL 校验）。
+    "role",
+    "parent_id",
 ]
 
 # kNN 臂失败后的进程内冷却（秒）：旧索引未启用 HNSW / mapping 缺 index=true 时，
@@ -1189,6 +1193,9 @@ class HybridRetriever:
                         "end_pos": source.get("end_pos"),
                         # #197：PDF 页码透传（非 PDF / 旧索引为 None）
                         "page_number": source.get("page_number"),
+                        # 批次八十四：parent_child 角色/父块引用（旧索引为 None/child）
+                        "role": source.get("role") or "child",
+                        "parent_id": source.get("parent_id"),
                         "mmr_score": float(hit.get("_mmr_score", 0)),
                         "overlap_score": overlap,
                         "has_keyword": has_kw,

@@ -448,6 +448,9 @@ def test_018_migration_single_head_nullable_data_and_constraints_roundtrip(tmp_p
         # 批次 66（迁移 079）：稳定 chunk 身份索引
         "ix_document_chunks_document_version",
         "ix_document_chunks_chunk_sha256",
+        # 批次 84（迁移 088）：parent_child 父块引用与文档角色索引
+        "ix_document_chunks_parent_id",
+        "ix_document_chunks_document_role",
     }
     assert after["foreign_keys"] == constraints["foreign_keys"]
     assert {
@@ -470,6 +473,9 @@ def test_018_migration_single_head_nullable_data_and_constraints_roundtrip(tmp_p
         # 批次 66（迁移 079）：稳定 chunk 身份索引
         "ix_document_chunks_document_version",
         "ix_document_chunks_chunk_sha256",
+        # 批次 84（迁移 088）：parent_child 父块引用与文档角色索引
+        "ix_document_chunks_parent_id",
+        "ix_document_chunks_document_role",
     }
     assert after["foreign_keys"] == constraints["foreign_keys"]
     assert {

@@ -234,6 +234,16 @@ export const routes: RouteRecordRaw[] = [
         }
       },
       {
+        path: 'knowledge/bases',
+        name: 'KnowledgeBases',
+        component: () => import('@/views/knowledge/bases.vue'),
+        meta: {
+          title: 'router.knowledgeBases',
+          activeMenu: 'Knowledge',
+          icon: 'database'
+        }
+      },
+      {
         path: 'knowledge/:documentId',
         name: 'KnowledgeDocument',
         component: () => import('@/views/knowledge/detail.vue'),

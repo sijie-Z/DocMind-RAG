@@ -5,26 +5,26 @@
     "sse_event_types": 25,
     "endpoint_modules": 45,
     "endpoint_files": 45,
-    "frontend_routes": 59,
+    "frontend_routes": 60,
     "registered_tools": 33,
     "default_tools": 10,
     "http_route_decorators": 495,
     "websocket_route_decorators": 3,
-    "backend_test_files": 665,
+    "backend_test_files": 669,
     "frontend_test_files": 332,
-    "test_files_total": 997
+    "test_files_total": 1001
   },
   "sources": {
     "sse_event_types": "backend/app/agent/events.py — EventType = Literal[...] 的字符串成员数（闭集）",
     "endpoint_modules": "backend/app/api/v1/router.py — ROUTER_SPECS 字典键（声明顺序）；无 ROUTER_SPECS 时回退 api_router.include_router(...) 调用数（批次五十七新增 im_gateway；批次五十八新增 workspaces；批次六十新增 skill_drafts；批次六十三新增 prompt_playground；批次七十二新增 workflow_triggers / workflow_hooks）；批次七十三新增 evaluation",
-    "frontend_routes": "frontend/src/router/index.ts — routes 数组中的路由记录 path: 字符串字面量数（含 children；注释与 redirect 回调内的 path 对象不计；当前 59 条，54 条具名路由是另一口径；批次五十六新增 /approvals；批次六十三新增 /prompt-playground/:id?；批次六十八新增 /forgot-password、/reset-password、/accept-invitation）；批次七十三新增 /evaluation；批次七十八新增 /mfa-setup",
+    "frontend_routes": "frontend/src/router/index.ts — routes 数组中的路由记录 path: 字符串字面量数（含 children；注释与 redirect 回调内的 path 对象不计；当前 60 条，55 条具名路由是另一口径；批次十新增 /organization-skills；批次十三新增 /public/kb/:token；批次十九新增 /auth/sso/callback；批次二十新增 /knowledge/sources；批次五十新增 /agent/runs；批次五十六新增 /approvals；批次六十三新增 /prompt-playground/:id?；批次六十八新增 /forgot-password、/reset-password、/accept-invitation；批次七十三新增 /evaluation；批次七十八新增 /mfa-setup；批次八十四新增 /knowledge/bases）",
     "registered_tools": "backend/app/agent — core_tools.py 与 tools/ 包经 @register_tool(name=...) 注册且未隐藏（hidden=False）的工具数（批次五十八新增 1 个统一 workspace 工具（action=list/read/write/delete/rename，扩展面 enabled_predicate））；issue #509 合并/降级的旧名以 hidden=True 保留注册但不计入对外内置工具口径",
     "default_tools": "backend/app/agent — 默认 AgentConfig + 默认环境（TERMINAL_ENABLED=false、未配置飞书凭据、MCP 未连接）下实际注入 schema 的工具数：非 hidden、未声明 enabled_predicate（= 需显式 opt-in）、且不在 config.DEFAULT_DISABLED_TOOLS 中的 @register_tool 数（issue #509 目标常驻档 10–12；运行时 cl100k 实测 1,464 tokens）",
     "http_route_decorators": "backend/app/api/v1/endpoints — @router.get/post/put/patch/delete 等 HTTP 装饰器总数（批次五十六新增 3 个组织审批收件箱端点装饰器：list/counts/detail；批次五十七新增 15 个 IM 网关端点装饰器；批次五十八新增 7 个会话工作区端点装饰器：files list/write/upload/content/rename/delete + usage；批次六十新增 12 个技能创作/导入导出/脚本端点装饰器：effective/export/import/clone/script run + 个人草稿 6 个（list/create/get/update/submit/discard）；批次六十一新增 1 个组织预算告警历史端点装饰器；批次六十三新增 13 个 Prompt Playground 端点装饰器：datasets + experiments list/create/detail/runs/compare/run/reset/archive/score/auto-score/promote/export；批次六十八新增 16 个身份/通知端点装饰器：MFA 5（status/enroll/verify/disable/recovery regenerate）、密码重置 2（forgot/reset）、邀请 4（create/list/revoke + accept）、SMTP/outbox 5（get/put/test/outbox list/retry）；批次七十一新增 5 个工作流深度端点装饰器：validate/paused list/resume/reject/cancel；批次七十二新增 12 个工作流触发器/Webhook 装饰器：triggers list/create/get/update(PATCH+PUT)/delete/rotate(+别名)/test(+别名)/runs + workflow-hooks 入站 1）；批次七十三新增 28 个通用评测平台端点装饰器；批次七十四新增 8 个多 Agent 编排端点装饰器（团队模板 5 + 子代理树 2 + 恢复 1）；批次七十七新增 1 个 Prompt Playground 进度端点装饰器（progress）（datasets 5 + cases 4 + import/export/source/queue 4 + annotations 5 + sampling 5 + experiments 5）；批次七十八新增 1 个管理员 MFA 重置端点装饰器（POST /users/{user_id}/mfa/reset）；批次八十三新增 4 个在线评测闭环端点装饰器：采样看板 dashboard + 单样本自动评委 judge + 回归告警检查 regression/check + 回归告警列表 regression/alerts",
     "websocket_route_decorators": "backend/app/api/v1/endpoints — @router.websocket 装饰器数（与 HTTP 分开计）",
     "endpoint_files": "backend/app/api/v1/endpoints — 目录下 *.py 文件数（含 __init__.py；批次五十七新增 im_gateway.py；批次五十八新增 workspaces.py；批次六十新增 skill_drafts.py；批次六十三新增 prompt_playground.py；批次七十二新增 workflow_triggers.py / workflow_hooks.py；与 endpoint_modules 的 ROUTER_SPECS 口径不同）；批次七十三新增 evaluation.py",
-    "backend_test_files": "backend/tests — 递归 test_*.py 文件数（静态派生；不是 passed/skipped 运行结果（批次七十四新增 6 个多 Agent 测试文件；批次七十七新增 8 个性能/迁移测试文件），后者只由 CI 证明）；批次七十八新增 7 个身份/通知可靠性测试文件；批次七十九新增 2 个引用完整性测试文件；批次八十新增 7 个可靠性/引用/多 Agent/MFA/安全加固/worker 稳定性测试文件；批次八十一新增 4 个匿名用量/评测用量/解析放大/最终综合注入测试文件；批次八十三新增 6 个在线采样 hook/自动评委/看板与回归告警/迁移 087/API/生产接线测试文件",
-    "frontend_test_files": "frontend/src — 递归 *.spec.ts / *.test.ts / *.spec.tsx / *.test.tsx 文件数（静态派生；不是 passed 运行结果）；批次七十八新增 1 个通知偏好组件测试文件；批次八十仅更新四语 locale 文案，未新增测试文件",
-    "test_files_total": "backend_test_files + frontend_test_files（静态测试文件合计；通过/失败数以 CI 为唯一真源；批次八十三为 665 + 332）"
+    "backend_test_files": "backend/tests — 递归 test_*.py 文件数（静态派生；不是 passed/skipped 运行结果（批次七十四新增 6 个多 Agent 测试文件；批次七十七新增 8 个性能/迁移测试文件），后者只由 CI 证明）；批次七十八新增 7 个身份/通知可靠性测试文件；批次七十九新增 2 个引用完整性测试文件；批次八十新增 7 个可靠性/引用/多 Agent/MFA/安全加固/worker 稳定性测试文件；批次八十一新增 4 个匿名用量/评测用量/解析放大/最终综合注入测试文件；批次八十三新增 6 个在线采样 hook/自动评委/看板与回归告警/迁移 087/API/生产接线测试文件；批次八十四新增 4 个切块配置/切块策略/parent-child 检索/迁移 088 测试文件",
+    "frontend_test_files": "frontend/src — 递归 *.spec.ts / *.test.ts / *.spec.tsx / *.test.tsx 文件数（静态派生；不是 passed 运行结果）；批次七十八新增 1 个通知偏好组件测试文件；批次八十仅更新四语 locale 文案，未新增测试文件；批次八十四在既有 knowledgeBasesApi 测试内追加用例，未新增测试文件",
+    "test_files_total": "backend_test_files + frontend_test_files（静态测试文件合计；通过/失败数以 CI 为唯一真源；批次八十三为 665 + 332；批次八十四为 669 + 332）"
   }
 }

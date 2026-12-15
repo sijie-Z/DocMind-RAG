@@ -643,6 +643,7 @@ export default {
   },
   knowledge: {
     subtitle: 'Upload and manage your enterprise knowledge documents',
+    knowledgeBasesManage: 'KB settings',
     uploadSource: 'Upload Source',
     fileSize: 'File Size',
     processingStatus: 'Processing Status',
@@ -1218,6 +1219,61 @@ export default {
     footer: {
       copy: '© {year} DocMind · Document Q&A and contract review',
     },
+  },
+  knowledgeBases: {
+    title: 'Knowledge base settings',
+    subtitle: 'Create and edit knowledge bases and configure their chunking strategy and sizes (applies after rebuild)',
+    refresh: 'Refresh',
+    create: 'New knowledge base',
+    edit: 'Edit',
+    delete: 'Delete',
+    deleteConfirm: 'Delete knowledge base "{name}"? Its documents will return to the organization default library.',
+    cancel: 'Cancel',
+    save: 'Save',
+    loadFailed: 'Failed to load knowledge bases',
+    retry: 'Retry',
+    operationFailed: 'Operation failed, please try again',
+    saved: 'Knowledge base saved',
+    deleted: 'Knowledge base deleted',
+    createTitle: 'New knowledge base',
+    editTitle: 'Edit knowledge base',
+    emptyTitle: 'No knowledge bases yet',
+    emptyDesc: 'Click "New knowledge base" to create one and configure its chunking strategy.',
+    chunkSummary: 'Chunk {size} · Overlap {overlap} · Parent {parent}',
+    fields: {
+      name: 'Name',
+      namePlaceholder: 'Enter knowledge base name',
+      description: 'Description',
+      descriptionPlaceholder: 'Optional: describe what this knowledge base is for',
+      strategy: 'Chunking strategy',
+      chunkSize: 'Chunk size (chars)',
+      chunkOverlap: 'Chunk overlap (chars)',
+      parentChunkSize: 'Parent chunk size (chars)',
+      overlapHint: 'Overlap must be smaller than chunk size; overlapping characters are shared between adjacent chunks.',
+      parentHint: 'Parent chunk size only applies to the parent_child strategy and must be larger than chunk size.'
+    },
+    strategies: {
+      fixed: 'Fixed size',
+      clause: 'Clause-aware',
+      lexical_hash: 'Semantic hash (default)',
+      qa: 'Q&A pairs',
+      parent_child: 'Parent-child'
+    },
+    strategyHints: {
+      fixed: 'Slide over the text by chunk size with the configured overlap.',
+      clause: 'Split on clause/section markers, then split oversized clauses by chunk size and overlap.',
+      lexical_hash: 'Keep the existing clause-aware + local hashing-vector semantic splitter (current behavior).',
+      qa: 'Detect Q:/A:, 问/答 and FAQ blocks; falls back to clause splitting when no pattern is found.',
+      parent_child: 'Children are indexed and retrieved; a child hit expands its bounded parent context while citations stay on the child.'
+    },
+    errors: {
+      nameRequired: 'Please enter a knowledge base name',
+      chunkSizeRange: 'Chunk size must be between 100 and 4000',
+      overlapNegative: 'Chunk overlap cannot be negative',
+      overlapTooLarge: 'Chunk overlap must be smaller than chunk size',
+      parentSizeRange: 'Parent chunk size must be between 200 and 8000',
+      parentTooSmall: 'parent_child requires the parent chunk size to be larger than the chunk size'
+    }
   },
   knowledgeSources: {
     title: 'Data sources',
@@ -2978,6 +3034,7 @@ export default {
     knowledgeGraph: 'Knowledge Graph',
     knowledgeEvalRuns: 'Eval run history',
     knowledgeSources: 'Data sources',
+    knowledgeBases: 'KB settings',
     evalRubrics: 'Answer rubrics',
     evalRubricRun: 'Rubric evaluation run',
     answerQualityRuns: 'Answer quality eval runs',

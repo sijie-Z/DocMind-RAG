@@ -1145,7 +1145,11 @@ class RAGPipeline:
                 )
                 context_mask_mapping.update(m)
                 item["prompt_text"] = masked
-                if original_text_of(item) is not None:
+                if item.get("context_source") == "parent_chunk":
+                    # 父块上下文掩码写回 context_text；子块 original_text 保留
+                    # 原始证据（来源卡片/引用仍基于子块）。
+                    item["context_text"] = masked
+                elif original_text_of(item) is not None:
                     # 与压缩同契约：仅本次 prompt 的本地 O 副本接受掩码派生值，
                     # 最终 getter 不得重新读回未掩码的原始 O。
                     item["original_text"] = masked

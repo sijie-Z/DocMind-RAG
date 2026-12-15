@@ -45,6 +45,38 @@ def _lifespan_infra(monkeypatch):
     monkeypatch.setattr("app.dependencies.wire_memory_embedding_provider", AsyncMock())
     monkeypatch.setattr(main_mod.settings, "ENABLE_DEMO_ACCOUNT", False)
 
+    # 隔离 lifespan 的其它启动/关闭依赖与后台循环：本套件只验证监控快照开关，
+    # 不让 DB 对账、embedding 探测、MCP shutdown、终端/工作区 reaper、hooks 排空
+    # 或默认开启的邮件 outbox 循环在事件循环里真实等待。
+    from app.agent.mcp import store as mcp_store
+    from app.agent.mcp.manager import mcp_manager
+    from app.services.terminal_service import terminal_service
+
+    monkeypatch.setattr(
+        "app.services.embedding_service.verify_embedding_consistency",
+        AsyncMock(return_value={"skipped": True}),
+    )
+    monkeypatch.setattr(
+        "app.services.local_processing.reconcile_local_jobs",
+        AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(
+        "app.services.prompt_playground_service.reconcile_interrupted_experiments",
+        AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(mcp_store, "import_legacy_json", AsyncMock())
+    monkeypatch.setattr(mcp_store, "delete_audit_older_than", AsyncMock())
+    monkeypatch.setattr(mcp_store, "load_runtime_configs", AsyncMock(return_value=([], {})))
+    monkeypatch.setattr(mcp_manager, "initialize", AsyncMock())
+    monkeypatch.setattr(mcp_manager, "shutdown", AsyncMock())
+    monkeypatch.setattr(terminal_service, "startup", AsyncMock())
+    monkeypatch.setattr(terminal_service, "stop", AsyncMock())
+    monkeypatch.setattr("app.services.eval_online_loop_service.drain_pending_hooks", AsyncMock())
+    monkeypatch.setattr("app.services.email_service.outbox_drain_loop", AsyncMock())
+    monkeypatch.setattr("app.services.workspace_service.reaper_loop", AsyncMock())
+    monkeypatch.setattr(main_mod, "scheduled_tasks_loop", AsyncMock())
+    monkeypatch.setattr(main_mod, "workflow_triggers_loop", AsyncMock())
+
     # lifespan 启动时会把「实际端口」写进 backend/.backend-port（前端代理读的契约
     # 文件）——用例结束后恢复原值，不给开发者本地留下副作用（同 test_backend_port_file）。
     port_file = Path(main_mod.__file__).resolve().parent.parent / ".backend-port"

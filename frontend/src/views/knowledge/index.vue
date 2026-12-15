@@ -56,6 +56,9 @@
             <n-button secondary circle size="medium" :aria-label="t('knowledge.actionRefresh')" data-testid="knowledge-refresh" @click="loadKnowledgeBases">
               <template #icon><n-icon><RefreshOutline /></n-icon></template>
             </n-button>
+            <n-button secondary size="medium" data-testid="knowledge-bases-manage" @click="router.push('/knowledge/bases')">
+              {{ t('knowledge.knowledgeBasesManage') }}
+            </n-button>
             <n-button secondary size="medium" @click="$router.push('/knowledge/graph')">
               <template #icon><n-icon><GitNetworkOutline /></n-icon></template>
               {{ t('router.knowledgeGraph') }}

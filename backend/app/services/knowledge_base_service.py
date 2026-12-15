@@ -18,11 +18,49 @@ from app.exceptions import AppError, NotFoundError, ValidationError
 from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
 from app.models.public_kb import DocumentPublication, KbPublication
+from app.rag.chunk_config import resolve_kb_chunk_config, validate_chunk_config
 
 logger = logging.getLogger(__name__)
 
 MAX_PAGE_SIZE = 100
 MAX_NAME_LENGTH = 200
+
+
+def _validate_chunk_config_values(
+    *,
+    chunk_strategy: str | None = None,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
+    parent_chunk_size: int | None = None,
+):
+    try:
+        return validate_chunk_config(
+            chunk_strategy,
+            chunk_size,
+            chunk_overlap,
+            parent_chunk_size,
+        )
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+
+
+def _updated_chunk_config(
+    kb: KnowledgeBase,
+    *,
+    chunk_strategy: str | None,
+    chunk_size: int | None,
+    chunk_overlap: int | None,
+    parent_chunk_size: int | None,
+):
+    current = resolve_kb_chunk_config(kb)
+    return _validate_chunk_config_values(
+        chunk_strategy=chunk_strategy if chunk_strategy is not None else current.strategy,
+        chunk_size=chunk_size if chunk_size is not None else current.chunk_size,
+        chunk_overlap=chunk_overlap if chunk_overlap is not None else current.chunk_overlap,
+        parent_chunk_size=(
+            parent_chunk_size if parent_chunk_size is not None else current.parent_chunk_size
+        ),
+    )
 
 
 def _validate_name(name: str) -> str:
@@ -53,14 +91,28 @@ class KnowledgeBaseService:
         name: str,
         description: str | None = None,
         created_by: int | None = None,
+        chunk_strategy: str | None = None,
+        chunk_size: int | None = None,
+        chunk_overlap: int | None = None,
+        parent_chunk_size: int | None = None,
     ) -> KnowledgeBase:
         org_id = _validate_org_id(organization_id)
+        config = _validate_chunk_config_values(
+            chunk_strategy=chunk_strategy,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            parent_chunk_size=parent_chunk_size,
+        )
         kb = KnowledgeBase(
             id=str(uuid.uuid4()),
             organization_id=org_id,
             name=_validate_name(name),
             description=description,
             created_by=created_by,
+            chunk_strategy=config.strategy,
+            chunk_size=config.chunk_size,
+            chunk_overlap=config.chunk_overlap,
+            parent_chunk_size=config.parent_chunk_size,
         )
         db.add(kb)
         try:
@@ -135,14 +187,30 @@ class KnowledgeBaseService:
         *,
         name: str | None = None,
         description: str | None = None,
+        chunk_strategy: str | None = None,
+        chunk_size: int | None = None,
+        chunk_overlap: int | None = None,
+        parent_chunk_size: int | None = None,
     ) -> KnowledgeBase:
         # 先按 org 取行，再改字段：任何跨组织更新都在 get 处 404，
         # 不会以 id 直接 UPDATE 命中别的租户。
         kb = await self.get(db, organization_id, knowledge_base_id)
+        # 局部更新：先合并现有配置再整体校验（如只改 overlap 也要与现有 size 比较）。
+        config = _updated_chunk_config(
+            kb,
+            chunk_strategy=chunk_strategy,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            parent_chunk_size=parent_chunk_size,
+        )
         if name is not None:
             kb.name = _validate_name(name)
         if description is not None:
             kb.description = description
+        kb.chunk_strategy = config.strategy
+        kb.chunk_size = config.chunk_size
+        kb.chunk_overlap = config.chunk_overlap
+        kb.parent_chunk_size = config.parent_chunk_size
         kb.updated_at = datetime.utcnow()
         try:
             await db.commit()

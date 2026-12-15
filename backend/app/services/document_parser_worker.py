@@ -40,7 +40,11 @@ def run_payload(payload: dict, *, write_result) -> None:
         collect_usage_records,
         llm_usage_attribution,
     )
-    from app.services.document_parser import DocumentParser, DocumentResourceLimitError
+    from app.services.document_parser import (
+        DocumentParser,
+        DocumentResourceLimitError,
+        chunk_config_scope,
+    )
 
     attribution_data = payload.get("attribution")
     attribution = (
@@ -57,7 +61,14 @@ def run_payload(payload: dict, *, write_result) -> None:
             if attribution is not None
             else contextlib.nullcontext()
         )
-        with attribution_ctx, collect_usage_records() as usage_records:
+        # 批次八十四：在子进程内恢复父进程传入的 per-KB 切块配置。
+        chunk_config = payload.get("chunk_config")
+        config_ctx = (
+            chunk_config_scope(chunk_config)
+            if chunk_config is not None
+            else contextlib.nullcontext()
+        )
+        with attribution_ctx, collect_usage_records() as usage_records, config_ctx:
             result = asyncio.run(
                 DocumentParser()._parse_pdf(
                     str(payload.get("file_path") or ""),

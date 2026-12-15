@@ -243,7 +243,12 @@ async def browse_chunks(
 ) -> dict[str, Any]:
     """分页浏览**单篇已授权文档**的 chunk；viewer 上下文完全服务端派生。"""
     doc = await get_document_for_user(db, current_user, document_id)
-    conditions = [DocumentChunk.document_id == doc.id]
+    # 批次八十四：parent_child 父块仅落库作上下文展开，不在分块浏览器中展示
+    # （与 document.chunk_count / 检索子块口径一致）。
+    conditions = [
+        DocumentChunk.document_id == doc.id,
+        DocumentChunk.role != "parent",
+    ]
     if enabled is not None:
         enabled_expr = case(
             (DocumentChunkOverride.is_enabled.is_(None), True),

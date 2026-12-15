@@ -23,9 +23,12 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.prometheus import CITATION_LEGACY_SOURCES, CITATION_VERIFICATION_TOTAL
+from app.rag.chunk_config import PARENT_CONTEXT_DEFAULT_MAX_CHARS
 from app.rag.citation_integrity import (
     chunk_text_sha256,
     locate_quote,
@@ -53,9 +56,14 @@ def _document_id_of(source: dict[str, Any]) -> str | None:
     return str(value) if value else None
 
 
+def _strip_parent_fields(source: dict[str, Any]) -> dict[str, Any]:
+    """Drop snapshot-provided parent/context fields (never trusted from ES)."""
+    return {key: value for key, value in source.items() if key not in _PARENT_KEYS}
+
+
 def _demote_to_legacy(source: dict[str, Any]) -> dict[str, Any]:
     """Keep the row for explicit compat mode, but strip its evidence claim."""
-    demoted = dict(source)
+    demoted = _strip_parent_fields(source)
     demoted["text_provenance"] = LEGACY_UNVERIFIED
     demoted["textProvenance"] = LEGACY_UNVERIFIED
     demoted["original_text"] = None
@@ -125,6 +133,102 @@ def _verify_one(
     return "verified", None
 
 
+_PARENT_KEYS = (
+    "parent_chunk_id",
+    "parent_start_pos",
+    "parent_end_pos",
+    "parentChunkId",
+    "parentStartPos",
+    "parentEndPos",
+    "context_text",
+    "context_source",
+    "parent_original_text",
+    "parent_truncated",
+)
+
+
+async def _load_parent_chunks(
+    session: AsyncSession,
+    pending: set[tuple[str, str]],
+    *,
+    organization_id: int | None,
+    viewer_user_id: int | None,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Load authoritative parent rows for verified child hits (fail-closed).
+
+    Every predicate mirrors :func:`load_current_chunk_state`: same tenant,
+    INDEXED + enabled document, and the viewer ACL when provided. The row must
+    also be role=parent and belong to the *same document* as the child hit, so
+    a forged/altered ``parent_id`` can never expand across documents or
+    leak a private/disabled document's text.
+    """
+    parent_ids = sorted({parent_id for parent_id, _doc_id in pending})
+    if not parent_ids:
+        return {}
+    from app.models.document import (
+        Document,
+        DocumentAcl,
+        DocumentChunk,
+        DocumentStatus,
+        DocumentVisibility,
+    )
+
+    conditions = [
+        DocumentChunk.id.in_(parent_ids),
+        DocumentChunk.role == "parent",
+        Document.status == DocumentStatus.INDEXED,
+        Document.is_enabled.is_(True),
+    ]
+    if organization_id is not None:
+        conditions.append(Document.organization_id == int(organization_id))
+    if viewer_user_id is not None:
+        viewer_id = int(viewer_user_id)
+        granted = (
+            select(DocumentAcl.document_id)
+            .where(
+                DocumentAcl.subject_type == "user",
+                DocumentAcl.subject_id == viewer_id,
+            )
+            .scalar_subquery()
+        )
+        conditions.append(
+            or_(
+                Document.visibility.is_(None),
+                Document.visibility != DocumentVisibility.PRIVATE,
+                Document.uploaded_by == viewer_id,
+                Document.id.in_(granted),
+            )
+        )
+    rows = (
+        await session.execute(
+            select(
+                DocumentChunk.id,
+                DocumentChunk.document_id,
+                DocumentChunk.chunk_text,
+                DocumentChunk.original_text,
+                DocumentChunk.start_pos,
+                DocumentChunk.end_pos,
+                DocumentChunk.chunk_index,
+            )
+            .join(Document, Document.id == DocumentChunk.document_id)
+            .where(*conditions)
+        )
+    ).all()
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (str(row.id), str(row.document_id))
+        if key not in pending:
+            continue
+        found[key] = {
+            "chunk_text": row.chunk_text,
+            "original_text": row.original_text,
+            "start_pos": row.start_pos,
+            "end_pos": row.end_pos,
+            "chunk_index": row.chunk_index,
+        }
+    return found
+
+
 async def verify_retrieval_results(
     results: list[dict[str, Any]] | None,
     *,
@@ -174,92 +278,164 @@ async def verify_retrieval_results(
 
             session = AsyncSessionLocal()
             close_db = True
-        state = await load_current_chunk_state(
-            session,
-            chunk_ids,
-            organization_id=organization_id,
-            viewer_user_id=viewer_user_id,
-        )
-    except Exception:
-        # Cannot re-read the authoritative source: never treat retrieval text as
-        # verified evidence. Compat keeps an explicitly unverified row.
-        logger.exception("citation verification store unavailable (surface=%s)", surface)
-        CITATION_VERIFICATION_TOTAL.labels(surface=surface, result="store_unavailable").inc()
-        if strict:
-            return []
-        return [_demote_to_legacy(result) for result in results if isinstance(result, dict)]
+        try:
+            state = await load_current_chunk_state(
+                session,
+                chunk_ids,
+                organization_id=organization_id,
+                viewer_user_id=viewer_user_id,
+            )
+        except Exception:
+            # Cannot re-read the authoritative source: never treat retrieval text as
+            # verified evidence. Compat keeps an explicitly unverified row.
+            logger.exception("citation verification store unavailable (surface=%s)", surface)
+            CITATION_VERIFICATION_TOTAL.labels(surface=surface, result="store_unavailable").inc()
+            if strict:
+                return []
+            return [_demote_to_legacy(result) for result in results if isinstance(result, dict)]
+
+        verified_results: list[dict[str, Any]] = []
+        # (verified_result_dict, parent_id, child_document_id) — filled only from
+        # the authoritative DB child row (never from the ES snapshot).
+        pending_parents: list[tuple[dict[str, Any], str, str]] = []
+        for result in results:
+            if not isinstance(result, dict):
+                continue
+            provenance = provenance_of(result)
+            if provenance != PARSER_ORIGINAL:
+                # Compat 保留 legacy 行，但它同样是「仍在流通的 legacy 引用」：
+                # 严格迁移口径必须计数，否则兼容窗口会被伪装成 0 legacy。
+                CITATION_LEGACY_SOURCES.labels(surface=surface, reason="legacy_marker").inc()
+                if strict:
+                    continue
+                verified_results.append(_strip_parent_fields(result))
+                continue
+
+            chunk_id = _chunk_id_of(result)
+            document_id = _document_id_of(result)
+            document_version = result.get("document_version") or result.get("documentVersion")
+            chunk_sha = result.get("chunk_sha256") or result.get("chunkSha256")
+            fingerprint = result.get("document_process_fingerprint") or result.get(
+                "documentProcessFingerprint"
+            )
+            if (
+                not chunk_id
+                or not document_id
+                or document_version is None
+                or not isinstance(chunk_sha, str)
+                or not chunk_sha
+                or not isinstance(fingerprint, str)
+                or not fingerprint
+            ):
+                # 批次八十复审：核验必须有完整身份（chunk_id + document_id +
+                # document_version + chunk_sha256 + process fingerprint）。缺任一
+                # 字段时不得用存储行「补全」后再宣称 verified。
+                state_for_result = None
+                outcome, reason = "source_unavailable", "missing_identity"
+            else:
+                state_for_result = state.get(chunk_id)
+                outcome, reason = _verify_one(result, state_for_result)
+            CITATION_VERIFICATION_TOTAL.labels(surface=surface, result=outcome).inc()
+            if outcome != "verified":
+                CITATION_LEGACY_SOURCES.labels(
+                    surface=surface, reason=reason or "source_unavailable"
+                ).inc()
+                if strict:
+                    continue
+                verified_results.append(_demote_to_legacy(result))
+                continue
+
+            assert state_for_result is not None
+            stored_text = state_for_result["original_text"]
+            stored_hash = state_for_result.get("chunk_sha256") or chunk_text_sha256(stored_text)
+            stored_version = state_for_result.get("document_version")
+            verified_result = dict(result)
+            # Replace retrieval-derived evidence with the authoritative stored
+            # original; every downstream citation is built from this text.
+            verified_result["original_text"] = stored_text
+            verified_result["text_provenance"] = PARSER_ORIGINAL
+            if not _document_id_of(verified_result):
+                verified_result["document_id"] = state_for_result.get("document_id")
+            verified_result["chunk_sha256"] = stored_hash
+            verified_result["document_version"] = stored_version
+            verified_result["document_process_fingerprint"] = state_for_result.get(
+                "document_process_fingerprint"
+            )
+            verified_result["document_content_sha256"] = state_for_result.get(
+                "document_content_sha256"
+            )
+            # Child identity/range comes from the authoritative DB row as well.
+            verified_result["role"] = state_for_result.get("role") or "child"
+            verified_result["chunk_index"] = state_for_result.get("chunk_index")
+            if state_for_result.get("start_pos") is not None:
+                verified_result["start_pos"] = state_for_result.get("start_pos")
+            if state_for_result.get("end_pos") is not None:
+                verified_result["end_pos"] = state_for_result.get("end_pos")
+            # Never trust parent/context fields from the retrieval snapshot.
+            for key in _PARENT_KEYS:
+                verified_result.pop(key, None)
+            verified_result["citation_verification"] = "verified"
+            verified_results.append(verified_result)
+
+            parent_id = state_for_result.get("parent_id")
+            if parent_id and verified_result.get("role") != "parent":
+                pending_parents.append(
+                    (
+                        verified_result,
+                        str(parent_id),
+                        str(state_for_result.get("document_id") or ""),
+                    )
+                )
+
+        if pending_parents:
+            pairs = {(parent_id, doc_id) for _item, parent_id, doc_id in pending_parents}
+            try:
+                parents = await _load_parent_chunks(
+                    session,
+                    pairs,
+                    organization_id=organization_id,
+                    viewer_user_id=viewer_user_id,
+                )
+            except Exception:
+                # Parent expansion is fail-closed: missing DB/query failure simply
+                # leaves child-only context/citations (never leaks/expands blindly).
+                logger.warning(
+                    "parent chunk expansion unavailable (surface=%s)", surface, exc_info=True
+                )
+                parents = {}
+            max_chars = max(
+                1,
+                int(
+                    getattr(
+                        settings,
+                        "RAG_PARENT_CONTEXT_MAX_CHARS",
+                        PARENT_CONTEXT_DEFAULT_MAX_CHARS,
+                    )
+                    or PARENT_CONTEXT_DEFAULT_MAX_CHARS
+                ),
+            )
+            for item, parent_id, child_doc_id in pending_parents:
+                parent = parents.get((parent_id, child_doc_id))
+                if parent is None:
+                    continue
+                full_text = parent.get("original_text") or parent.get("chunk_text") or ""
+                if not isinstance(full_text, str) or not full_text.strip():
+                    continue
+                bounded = full_text[:max_chars]
+                item["parent_chunk_id"] = parent_id
+                item["parent_start_pos"] = parent.get("start_pos")
+                item["parent_end_pos"] = parent.get("end_pos")
+                item["parent_chunk_index"] = parent.get("chunk_index")
+                item["parent_original_text"] = bounded
+                item["parent_truncated"] = len(full_text) > len(bounded)
+                # Prompt context uses the bounded parent text; citation quote/range
+                # stays on the verified child original_text.
+                item["context_text"] = bounded
+                item["context_source"] = "parent_chunk"
+        return verified_results
     finally:
         if close_db and session is not None:
             await session.close()
-
-    verified_results: list[dict[str, Any]] = []
-    for result in results:
-        if not isinstance(result, dict):
-            continue
-        provenance = provenance_of(result)
-        if provenance != PARSER_ORIGINAL:
-            # Compat 保留 legacy 行，但它同样是「仍在流通的 legacy 引用」：
-            # 严格迁移口径必须计数，否则兼容窗口会被伪装成 0 legacy。
-            CITATION_LEGACY_SOURCES.labels(surface=surface, reason="legacy_marker").inc()
-            if strict:
-                continue
-            verified_results.append(dict(result))
-            continue
-
-        chunk_id = _chunk_id_of(result)
-        document_id = _document_id_of(result)
-        document_version = result.get("document_version") or result.get("documentVersion")
-        chunk_sha = result.get("chunk_sha256") or result.get("chunkSha256")
-        fingerprint = result.get("document_process_fingerprint") or result.get(
-            "documentProcessFingerprint"
-        )
-        if (
-            not chunk_id
-            or not document_id
-            or document_version is None
-            or not isinstance(chunk_sha, str)
-            or not chunk_sha
-            or not isinstance(fingerprint, str)
-            or not fingerprint
-        ):
-            # 批次八十复审：核验必须有完整身份（chunk_id + document_id +
-            # document_version + chunk_sha256 + process fingerprint）。缺任一
-            # 字段时不得用存储行「补全」后再宣称 verified。
-            state_for_result = None
-            outcome, reason = "source_unavailable", "missing_identity"
-        else:
-            state_for_result = state.get(chunk_id)
-            outcome, reason = _verify_one(result, state_for_result)
-        CITATION_VERIFICATION_TOTAL.labels(surface=surface, result=outcome).inc()
-        if outcome != "verified":
-            CITATION_LEGACY_SOURCES.labels(
-                surface=surface, reason=reason or "source_unavailable"
-            ).inc()
-            if strict:
-                continue
-            verified_results.append(_demote_to_legacy(result))
-            continue
-
-        assert state_for_result is not None
-        stored_text = state_for_result["original_text"]
-        stored_hash = state_for_result.get("chunk_sha256") or chunk_text_sha256(stored_text)
-        stored_version = state_for_result.get("document_version")
-        verified_result = dict(result)
-        # Replace retrieval-derived evidence with the authoritative stored
-        # original; every downstream citation is built from this text.
-        verified_result["original_text"] = stored_text
-        verified_result["text_provenance"] = PARSER_ORIGINAL
-        if not _document_id_of(verified_result):
-            verified_result["document_id"] = state_for_result.get("document_id")
-        verified_result["chunk_sha256"] = stored_hash
-        verified_result["document_version"] = stored_version
-        verified_result["document_process_fingerprint"] = state_for_result.get(
-            "document_process_fingerprint"
-        )
-        verified_result["document_content_sha256"] = state_for_result.get("document_content_sha256")
-        verified_result["citation_verification"] = "verified"
-        verified_results.append(verified_result)
-    return verified_results
 
 
 __all__ = ["verify_retrieval_results"]

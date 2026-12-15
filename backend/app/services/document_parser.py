@@ -36,6 +36,7 @@ from app.core.llm_usage import (
 )
 from app.core.time_utils import utcnow
 from app.models.document import Document, DocumentChunk, DocumentStatus
+from app.rag.chunk_config import ChunkConfig, resolve_chunk_config
 from app.rag.citation_integrity import (
     chunk_text_sha256,
     deterministic_chunk_id,
@@ -45,6 +46,24 @@ from app.rag.citation_integrity import (
 from app.rag.source_provenance import LEGACY_UNVERIFIED, PARSER_ORIGINAL
 
 logger = logging.getLogger(__name__)
+
+# 批次八十四：单次解析的 KB 切块配置（ContextVar 隔离并发任务；to_thread 自动
+# 继承上下文）。未设置 = 历史默认配置（lexical_hash/1200/0/2400）。
+_CURRENT_CHUNK_CONFIG: ContextVar[ChunkConfig | None] = ContextVar(
+    "document_chunk_config", default=None
+)
+
+
+@contextlib.contextmanager
+def chunk_config_scope(chunk_config: Any = None):
+    """为一次解析建立 per-KB 切块配置作用域（含 PDF 隔离子进程 worker）。"""
+    config = resolve_chunk_config(chunk_config) if chunk_config is not None else None
+    token = _CURRENT_CHUNK_CONFIG.set(config)
+    try:
+        yield config
+    finally:
+        _CURRENT_CHUNK_CONFIG.reset(token)
+
 
 # ── 受限解析档位（竞品对标 P0：DeepDoc / Docling force_ocr + accurate table）──
 # 只允许三种值；默认 auto 与旧行为逐字一致。不新增依赖：OCR 复用 rapidocr，
@@ -1182,6 +1201,7 @@ async def parse_pdf_isolated(
     *,
     timeout_seconds: float | None = None,
     attribution: LLMUsageAttribution | None = None,
+    chunk_config: Any = None,
 ) -> dict[str, Any]:
     """用独立 ``python -m`` worker 解析 PDF，硬超时 terminate/kill。
 
@@ -1204,6 +1224,11 @@ async def parse_pdf_isolated(
         "file_path": file_path,
         "profile": normalized_profile,
         "attribution": asdict(attribution) if attribution is not None else None,
+        # 批次八十四：per-KB 切块配置必须随 payload 进入隔离子进程，否则
+        # DOCUMENT_PDF_ISOLATION_ENABLED=true 时 worker 永远按默认 lexical_hash 切块。
+        "chunk_config": (
+            resolve_chunk_config(chunk_config).as_dict() if chunk_config is not None else None
+        ),
         "memory_mb": int(getattr(settings, "DOCUMENT_PDF_SUBPROCESS_MEMORY_MB", 2048)),
     }
     fd, result_path = tempfile.mkstemp(prefix="docmind_pdf_worker_", suffix=".json")
@@ -1636,6 +1661,7 @@ class DocumentParser:
         parse_profile: str | None = None,
         *,
         user_id: int | None = None,
+        chunk_config: Any = None,
     ) -> dict[str, Any]:
         """
         解析文档
@@ -1646,11 +1672,15 @@ class DocumentParser:
             parse_profile: 可选档位（auto/ocr/table_accurate），默认 auto=旧行为
             user_id: 可选上传者；仅用于把文档背景摘要的 LLM usage 归因到
                 ``source=document_summary``（不传时行为与旧版逐字一致）
+            chunk_config: 可选 per-KB 切块配置（ChunkConfig / mapping / KB 行）。
+                None = 历史默认（lexical_hash/1200/0/2400，行为不变）。
 
         Returns:
             解析结果，包含内容 and 元数据
         """
         profile = normalize_parse_profile(parse_profile)
+        active_config = resolve_chunk_config(chunk_config) if chunk_config is not None else None
+        config_token = _CURRENT_CHUNK_CONFIG.set(active_config)
         import tempfile
 
         from app.core.minio_client import minio_client
@@ -1713,6 +1743,7 @@ class DocumentParser:
                             current_file_path,
                             profile,
                             attribution=self._parse_attribution(organization_id, user_id),
+                            chunk_config=active_config,
                         )
                     elif profile != "auto":
                         result = await self._parse_pdf(current_file_path, profile)
@@ -1735,6 +1766,7 @@ class DocumentParser:
             logger.error(f"文档解析失败: {file_path}, 错误: {str(e)}")
             raise
         finally:
+            _CURRENT_CHUNK_CONFIG.reset(config_token)
             # 清理临时文件
             if temp_file_path and os.path.exists(temp_file_path):
                 with contextlib.suppress(OSError):
@@ -1800,6 +1832,7 @@ class DocumentParser:
         parse_profile: str | None = None,
         *,
         user_id: int | None = None,
+        chunk_config: Any = None,
     ) -> dict[str, Any]:
         """解析本地文件，不经过 MinIO 下载逻辑（用于聊天即时解析）。
 
@@ -1808,49 +1841,57 @@ class DocumentParser:
         ``user_id`` 仅用于文档摘要 usage 归因（可选）。
         """
         profile = normalize_parse_profile(parse_profile)
+        active_config = resolve_chunk_config(chunk_config) if chunk_config is not None else None
+        config_token = _CURRENT_CHUNK_CONFIG.set(active_config)
         org_raw = "" if organization_id is None else str(organization_id).strip()
         try:
             org_id = int(org_raw)
         except (TypeError, ValueError):
+            _CURRENT_CHUNK_CONFIG.reset(config_token)
             raise ValueError(
                 f"parse_local_file 的 organization_id 非法: {organization_id!r}，拒绝解析"
             ) from None
         if org_id <= 0:
+            _CURRENT_CHUNK_CONFIG.reset(config_token)
             raise ValueError(
                 f"parse_local_file 的 organization_id={organization_id!r} 非法："
                 "必须是正整数组织 ID（0/-1 是历史 fail-open 哨兵，已禁用）"
             )
 
-        path = Path(file_path)
-        if not path.exists():
-            raise FileNotFoundError(f"文件不存在: {file_path}")
+        try:
+            path = Path(file_path)
+            if not path.exists():
+                raise FileNotFoundError(f"文件不存在: {file_path}")
 
-        extension = path.suffix.lower()
-        if extension not in self.supported_extensions:
-            raise ValueError(f"不支持的文件格式: {extension}")
+            extension = path.suffix.lower()
+            if extension not in self.supported_extensions:
+                raise ValueError(f"不支持的文件格式: {extension}")
 
-        parse_method = self.supported_extensions[extension]
-        with self._parse_usage_context(org_id, user_id):
-            if extension == ".pdf":
-                if _pdf_isolation_enabled():
-                    result = await parse_pdf_isolated(
-                        str(path),
-                        profile,
-                        attribution=self._parse_attribution(org_id, user_id),
-                    )
-                elif profile != "auto":
-                    result = await self._parse_pdf(str(path), profile)
+            parse_method = self.supported_extensions[extension]
+            with self._parse_usage_context(org_id, user_id):
+                if extension == ".pdf":
+                    if _pdf_isolation_enabled():
+                        result = await parse_pdf_isolated(
+                            str(path),
+                            profile,
+                            attribution=self._parse_attribution(org_id, user_id),
+                            chunk_config=active_config,
+                        )
+                    elif profile != "auto":
+                        result = await self._parse_pdf(str(path), profile)
+                    else:
+                        result = await parse_method(str(path))
                 else:
                     result = await parse_method(str(path))
-            else:
-                result = await parse_method(str(path))
-        result["file_name"] = path.name
-        result["file_size"] = path.stat().st_size
-        result["file_extension"] = extension
-        result["organization_id"] = str(org_id)
-        self._stamp_parse_profile(result, profile)
+            result["file_name"] = path.name
+            result["file_size"] = path.stat().st_size
+            result["file_extension"] = extension
+            result["organization_id"] = str(org_id)
+            self._stamp_parse_profile(result, profile)
 
-        return result
+            return result
+        finally:
+            _CURRENT_CHUNK_CONFIG.reset(config_token)
 
     # 扫描件 PDF 兜底：pypdfium2 渲染当前页 → RapidOCR 识别。
     _PDF_OCR_DPI = 200
@@ -2974,29 +3015,62 @@ class DocumentParser:
         self,
         text_content: str,
         page_ranges: list[tuple[int, int, int]] | None = None,
+        chunk_config: Any = None,
     ) -> list[dict[str, Any]]:
-        """实现上下文增强分块 (Contextual Retrieval)，融合条款感知切分。
+        """实现上下文增强分块 (Contextual Retrieval)，融合 per-KB 切块策略。
 
         #197：旧签名里的 ``metadata`` 形参从未被使用（页信息只停在文档级
         ``metadata["pages"]``，chunk 永远拿不到页码）——已删除；PDF 解析期
         记录的页偏移改由显式 ``page_ranges``（``(页码, 起偏移, 止偏移)``）
         传入，切分器据此为每个 chunk 产出 ``start_pos``/``end_pos`` 并映射
         ``page_number``。其它格式没有页概念 → 传 None（页码保持 None，不伪造）。
+
+        批次八十四：``chunk_config`` 显式传入优先，其次读取解析上下文（由
+        ``parse_document`` 注入的 KB 配置），否则使用历史默认配置
+        （lexical_hash/1200/0/2400）——默认路径与旧实现逐字一致。
         """
+        if chunk_config is not None:
+            config = resolve_chunk_config(chunk_config)
+        else:
+            config = resolve_chunk_config(_CURRENT_CHUNK_CONFIG.get())
+
         # 1. 生成文档级摘要
         summary = await self._generate_summary(text_content)
 
-        # 2. 执行语义分块（返回 list[dict]，每个含 text + metadata：
+        # 2. 执行切块（返回 list[dict]，每个含 text + metadata：
         #    section_title / start_pos / end_pos / page_number）
-        from app.services.semantic_chunker import semantic_chunker
+        from app.rag.chunking import chunk_text_with_config
+        from app.services.semantic_chunker import SemanticChunker, semantic_chunker
 
-        semantic_chunks = await semantic_chunker.split_text(text_content, page_ranges=page_ranges)
+        semantic_chunks = chunk_text_with_config(text_content, config, page_ranges=page_ranges)
+        if semantic_chunks is None:
+            # lexical_hash：沿用既有语义切分器（chunk_size 映射为 chunk_max_chars）。
+            if config.chunk_size == 1200:
+                semantic_chunks = await semantic_chunker.split_text(
+                    text_content, page_ranges=page_ranges
+                )
+            else:
+                chunker = SemanticChunker(chunk_max_chars=config.chunk_size)
+                semantic_chunks = await chunker.split_text(text_content, page_ranges=page_ranges)
+            if config.chunk_overlap > 0:
+                from app.rag.chunking import add_overlap_to_semantic_chunks
+
+                semantic_chunks = add_overlap_to_semantic_chunks(
+                    text_content,
+                    semantic_chunks,
+                    config.chunk_size,
+                    config.chunk_overlap,
+                    page_ranges=page_ranges,
+                )
 
         chunks = []
         for i, ch in enumerate(semantic_chunks):
             chunk_text = ch["text"]
             chunk_meta = ch.get("metadata", {})
             section_title = chunk_meta.get("section_title")
+            role = chunk_meta.get("role") or "child"
+            parent_chunk_index = chunk_meta.get("parent_chunk_index")
+            chunk_type = chunk_meta.get("type") or "contextual_semantic_split"
 
             # 3. 增强文本：[背景摘要] + 原文本
             if summary:
@@ -3004,28 +3078,37 @@ class DocumentParser:
             else:
                 enhanced_text = chunk_text
 
-            chunks.append(
-                {
-                    "chunk_index": i,
-                    "chunk_text": enhanced_text,
-                    "original_text": chunk_text,
-                    # 解析器即生产者：original_text 由本函数从解析文本直接产出，
-                    # 显式标记 provenance，下游（parse-upload 等）才能按统一口径
-                    # 确认「这是原文」而不是缺标记即 legacy。
-                    "text_provenance": PARSER_ORIGINAL,
-                    "chunk_length": len(enhanced_text),
-                    # #197：块在原文中的字符区间（document_chunks.start_pos/end_pos）
-                    "start_pos": chunk_meta.get("start_pos"),
-                    "end_pos": chunk_meta.get("end_pos"),
-                    "metadata": {
-                        "type": "contextual_semantic_split",
-                        "has_summary": bool(summary),
-                        "section_title": section_title or chunk_meta.get("section_title"),
-                        # #197：PDF 页码；非 PDF 为 None
-                        "page_number": chunk_meta.get("page_number"),
-                    },
-                }
-            )
+            chunk_metadata = {
+                "type": chunk_type,
+                "has_summary": bool(summary),
+                "section_title": section_title or chunk_meta.get("section_title"),
+                # #197：PDF 页码；非 PDF 为 None
+                "page_number": chunk_meta.get("page_number"),
+                "chunk_strategy": config.strategy,
+            }
+            if role == "parent":
+                chunk_metadata["role"] = "parent"
+            if parent_chunk_index is not None:
+                chunk_metadata["parent_chunk_index"] = parent_chunk_index
+
+            chunk_out: dict[str, Any] = {
+                "chunk_index": i,
+                "chunk_text": enhanced_text,
+                "original_text": chunk_text,
+                # 解析器即生产者：original_text 由本函数从解析文本直接产出，
+                # 显式标记 provenance，下游（parse-upload 等）才能按统一口径
+                # 确认「这是原文」而不是缺标记即 legacy。
+                "text_provenance": PARSER_ORIGINAL,
+                "chunk_length": len(enhanced_text),
+                # #197：块在原文中的字符区间（document_chunks.start_pos/end_pos）
+                "start_pos": chunk_meta.get("start_pos"),
+                "end_pos": chunk_meta.get("end_pos"),
+                "role": role,
+                "metadata": chunk_metadata,
+            }
+            if parent_chunk_index is not None:
+                chunk_out["parent_chunk_index"] = parent_chunk_index
+            chunks.append(chunk_out)
         return chunks
 
     async def process_document(self, document_id: str) -> bool:
@@ -3129,6 +3212,8 @@ class DocumentParser:
                                 original_text if provenance == PARSER_ORIGINAL else None
                             ),
                             chunk_length=chunk_data["chunk_length"],
+                            role=chunk_data.get("role") or "child",
+                            parent_id=None,
                             start_pos=chunk_data.get("start_pos"),
                             end_pos=chunk_data.get("end_pos"),
                             page_number=metadata.get("page_number"),

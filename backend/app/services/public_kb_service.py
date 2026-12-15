@@ -952,6 +952,9 @@ async def public_search(
                 "clause_no": hit.get("clause_no") or [],
                 "start_pos": hit.get("start_pos"),
                 "end_pos": hit.get("end_pos"),
+                "parent_chunk_id": hit.get("parent_chunk_id"),
+                "parent_start_pos": hit.get("parent_start_pos"),
+                "parent_end_pos": hit.get("parent_end_pos"),
                 "quote": "",
                 "quote_sha256": None,
                 "chunk_sha256": hit.get("chunk_sha256"),
@@ -1040,10 +1043,19 @@ async def public_chat_context(
         title = whitelist[document_id]["title"]
         original = hit.get("original_text")
         has_original = isinstance(original, str) and bool(original.strip())
+        # 批次八十四：parent_child 命中子块时提示词上下文使用（有界的）父块文本；
+        # 引用仍由子块 original_text 构建（quote/位置不变）。
+        parent_context = (
+            hit.get("context_text")
+            if hit.get("context_source") == "parent_chunk"
+            and isinstance(hit.get("context_text"), str)
+            and hit.get("context_text").strip()
+            else None
+        )
         prompt_text = (
-            original
-            if has_original
-            else (
+            parent_context
+            or (original if has_original else None)
+            or (
                 hit.get("prompt_text")
                 or hit.get("retrieval_text")
                 or hit.get("text")
@@ -1068,6 +1080,9 @@ async def public_chat_context(
                 "clause_no": hit.get("clause_no") or [],
                 "start_pos": hit.get("start_pos"),
                 "end_pos": hit.get("end_pos"),
+                "parent_chunk_id": hit.get("parent_chunk_id"),
+                "parent_start_pos": hit.get("parent_start_pos"),
+                "parent_end_pos": hit.get("parent_end_pos"),
                 "quote": "",
                 "quote_sha256": None,
                 "chunk_sha256": hit.get("chunk_sha256"),
@@ -1082,6 +1097,9 @@ async def public_chat_context(
             "title": title,
             "prompt_text": prompt_text,
         }
+        if parent_context:
+            item["context_source"] = "parent_chunk"
+            item["context_text"] = parent_context
         if has_original:
             item["original_text"] = original
         if isinstance(hit.get("text_provenance"), str):

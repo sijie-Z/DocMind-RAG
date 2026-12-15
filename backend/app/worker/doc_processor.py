@@ -29,7 +29,9 @@ from app.core.elasticsearch import (
 from app.core.log_safety import log_safe
 from app.core.time_utils import utcnow
 from app.models.document import Document, DocumentChunk, DocumentStatus
+from app.models.knowledge_base import KnowledgeBase
 from app.models.knowledge_job import KnowledgeJobStatus, KnowledgeProcessingJob
+from app.rag.chunk_config import ChunkConfig, resolve_kb_chunk_config
 from app.rag.citation_integrity import (
     chunk_text_sha256,
     deterministic_chunk_id,
@@ -523,23 +525,30 @@ class DocumentProcessor:
                 await self._mark_failed(document_id, exc.message, job_id)
                 return True
 
+            # 批次八十四：解析前解析本 KB 的切块配置（NULL KB = 历史默认，
+            # 行为与旧版逐字一致）。传入 parser 的 chunk_config 让入库按 KB
+            # 配置切块；重建/重解析会重新读取，因此配置修改在重建后生效。
+            chunk_config = await self._resolve_chunk_config(doc)
+
             # auto 走原有两参调用，兼容既有 parser 替身/自定义实现；
             # 非 auto 才传第三参（档位差异仅在 PDF 解析内部生效）。
             # M-10：只有解析器真的接受 user_id（或 **kwargs）时才传——旧替身
             # 不因新增的 usage 归因参数而报 unexpected keyword。
             parser_extra: dict[str, Any] = {}
             uploader_id = getattr(doc, "uploaded_by", None)
-            if uploader_id is not None:
-                try:
-                    parameters = inspect.signature(self.parser.parse_document).parameters
-                    accepts_user_id = "user_id" in parameters or any(
-                        parameter.kind == inspect.Parameter.VAR_KEYWORD
-                        for parameter in parameters.values()
-                    )
-                except (TypeError, ValueError):
-                    accepts_user_id = False
-                if accepts_user_id:
-                    parser_extra["user_id"] = uploader_id
+            try:
+                parameters = inspect.signature(self.parser.parse_document).parameters
+                accepts_kwargs = any(
+                    parameter.kind == inspect.Parameter.VAR_KEYWORD
+                    for parameter in parameters.values()
+                )
+            except (TypeError, ValueError):
+                parameters = {}
+                accepts_kwargs = False
+            if uploader_id is not None and ("user_id" in parameters or accepts_kwargs):
+                parser_extra["user_id"] = uploader_id
+            if "chunk_config" in parameters or accepts_kwargs:
+                parser_extra["chunk_config"] = chunk_config
             _enter_stage(IndexStage.PARSE)
             try:
                 if profile == "auto":
@@ -588,7 +597,10 @@ class DocumentProcessor:
                     document_id,
                 )
             chunks_data = non_empty
-            if not chunks_data:
+            # 批次八十四：parent_child 策略中父块只落 DB 供上下文展开，不参与
+            # 向量化/ES 检索；其余策略全部 chunk 均为可索引子块（行为不变）。
+            indexable_chunks = [c for c in chunks_data if (c.get("role") or "child") != "parent"]
+            if not chunks_data or not indexable_chunks:
                 _set_error_code(IndexErrorCode.CHUNK_EMPTY)
                 raise ValueError(
                     "文件解析后无有效文本内容：可能为空文件、扫描件（OCR 依赖不可用）或解析失败。"
@@ -596,12 +608,12 @@ class DocumentProcessor:
 
             # 嵌入阶段：向量化入口即进入 embed，任何失败都归 embed 阶段。
             _enter_stage(IndexStage.EMBED)
-            embeddings = await self._get_embeddings([c["chunk_text"] for c in chunks_data])
+            embeddings = await self._get_embeddings([c["chunk_text"] for c in indexable_chunks])
             self._checkpoint(document_id, notify)
-            if len(embeddings) != len(chunks_data):
+            if len(embeddings) != len(indexable_chunks):
                 _set_error_code(IndexErrorCode.EMBED_COUNT_MISMATCH)
                 raise ValueError(
-                    f"向量生成数量与文本块数量不匹配: {len(embeddings)} vs {len(chunks_data)}"
+                    f"向量生成数量与文本块数量不匹配: {len(embeddings)} vs {len(indexable_chunks)}"
                 )
 
             # 索引阶段：DB chunk 替换 + ES delete/bulk/回读校验都在此完成。
@@ -675,6 +687,37 @@ class DocumentProcessor:
                     await heartbeat_task
             if lock_acquired is True:
                 await self._release_processing_lock(document_id)
+
+    async def _resolve_chunk_config(self, doc: Any) -> ChunkConfig:
+        """Resolve the document's KB chunk config (NULL KB / legacy => defaults).
+
+        KB lookup is scoped to the document's own organization, so a foreign
+        knowledge_base_id can never change how a document is chunked.
+        """
+        kb_id = getattr(doc, "knowledge_base_id", None)
+        if not kb_id:
+            return resolve_kb_chunk_config(None)
+        try:
+            async with AsyncSessionLocal() as session:
+                kb = (
+                    await session.execute(
+                        select(KnowledgeBase).where(
+                            KnowledgeBase.id == kb_id,
+                            KnowledgeBase.organization_id == doc.organization_id,
+                        )
+                    )
+                ).scalar_one_or_none()
+            return resolve_kb_chunk_config(kb)
+        except ValueError:
+            # 非法持久化配置必须显式失败（不得静默回退默认切块）。
+            raise
+        except Exception as exc:  # noqa: BLE001 - DB 抖动按默认配置继续，解析后写库会再校验
+            logger.warning(
+                "[DOC_PROC] load KB chunk config failed document_id=%s: %s",
+                getattr(doc, "id", None),
+                type(exc).__name__,
+            )
+            return resolve_kb_chunk_config(None)
 
     async def _load_and_mark_parsing(
         self, document_id: str, job_id: int | None
@@ -820,6 +863,10 @@ class DocumentProcessor:
             "user_id": str(doc.uploaded_by),
             "chunk_id": chunk_id,
             "chunk_index": chunk_index,
+            # 批次八十四：parent_child 角色/父块引用（普通块 role=child、
+            # parent_id=None）。旧索引缺字段时按 child 处理。
+            "role": chunk_data.get("role") or "child",
+            "parent_id": chunk_data.get("parent_id"),
             # 批次 66：引用可核验的稳定身份。document_version 与 chunk_sha256
             # 随命中返回给 chat/search/share，旧索引缺字段时由引用层回退并
             # 显式标记。
@@ -843,6 +890,8 @@ class DocumentProcessor:
                 "chunk_id": chunk_id,
                 "page_number": metadata.get("page_number"),
                 "section_title": metadata.get("section_title"),
+                "role": chunk_data.get("role") or "child",
+                "parent_id": chunk_data.get("parent_id"),
             },
         }
         if original_text is not None:
@@ -858,6 +907,8 @@ class DocumentProcessor:
         # 批次 66：版本只在规范化证据文本真正变化时推进。先算整篇指纹，再决定
         # document_version；确定性 chunk id 依赖该版本，因此重建相同内容会得到
         # 完全相同的 id 集合（ES _id 也稳定）。
+        # 批次 84：parent_child 的父块也参与证据文本指纹与确定性 id，但只有
+        # child（可索引块）拿到 embedding / ES 文档；父块仅落 DB 供上下文展开。
         evidence_texts: list[str] = []
         for chunk_data in chunks_data:
             original_text, _provenance = _original_text_and_provenance(chunk_data)
@@ -872,7 +923,23 @@ class DocumentProcessor:
         )
         doc.content_sha256 = new_content_sha256
 
-        for i, (chunk_data, embedding) in enumerate(zip(chunks_data, embeddings, strict=False)):
+        indexable_positions = [
+            i
+            for i, chunk_data in enumerate(chunks_data)
+            if (chunk_data.get("role") or "child") != "parent"
+        ]
+        if len(embeddings) != len(indexable_positions):
+            raise ValueError(
+                f"向量生成数量与可索引文本块数量不匹配: {len(embeddings)} vs {len(indexable_positions)}"
+            )
+        embedding_by_position = dict(zip(indexable_positions, embeddings, strict=True))
+
+        # 第一遍：为所有块（含父块）计算确定性 id / 哈希；按 chunk_index 建索引。
+        chunk_ids: list[str] = []
+        chunk_hashes: list[str] = []
+        id_by_index: dict[int, str] = {}
+        role_by_index: dict[int, str] = {}
+        for i, chunk_data in enumerate(chunks_data):
             chunk_index = chunk_data.get("chunk_index", i)
             evidence_text = evidence_texts[i]
             chunk_sha256 = chunk_text_sha256(evidence_text)
@@ -882,9 +949,47 @@ class DocumentProcessor:
             chunk_data["chunk_id"] = chunk_id
             chunk_data["_chunk_sha256"] = chunk_sha256
             chunk_data["_document_version"] = doc.version_seq
+            chunk_ids.append(chunk_id)
+            chunk_hashes.append(chunk_sha256)
+            try:
+                id_by_index[int(chunk_index)] = chunk_id
+                role_by_index[int(chunk_index)] = chunk_data.get("role") or "child"
+            except (TypeError, ValueError):
+                pass
+
+        # 第二遍：解析 parent_id（只接受同一文档内 role=parent 的目标块；
+        # 非法/悬空 parent_chunk_index 一律置 None，绝不跨文档挂接）。
+        for chunk_data in chunks_data:
+            role = chunk_data.get("role") or "child"
+            if role == "parent":
+                chunk_data["parent_id"] = None
+                continue
+            meta = chunk_data.get("metadata", {}) or {}
+            parent_index = chunk_data.get("parent_chunk_index", meta.get("parent_chunk_index"))
+            parent_id = None
+            if parent_index is not None:
+                try:
+                    target_idx = int(parent_index)
+                except (TypeError, ValueError):
+                    target_idx = None
+                if (
+                    target_idx is not None
+                    and role_by_index.get(target_idx) == "parent"
+                    and id_by_index.get(target_idx)
+                ):
+                    parent_id = id_by_index[target_idx]
+            chunk_data["parent_id"] = parent_id
+
+        for i, chunk_data in enumerate(chunks_data):
+            chunk_index = chunk_data.get("chunk_index", i)
+            chunk_id = chunk_ids[i]
+            chunk_sha256 = chunk_hashes[i]
+            role = chunk_data.get("role") or "child"
             metadata = chunk_data.get("metadata", {}) or {}
             original_text, text_provenance = _original_text_and_provenance(chunk_data)
             row_metadata = {**metadata, "text_provenance": text_provenance}
+            if role == "parent":
+                row_metadata["role"] = "parent"
             chunk_rows.append(
                 DocumentChunk(
                     id=chunk_id,
@@ -895,6 +1000,8 @@ class DocumentProcessor:
                     chunk_text=chunk_data["chunk_text"],
                     original_text=original_text,
                     chunk_length=chunk_data["chunk_length"],
+                    role=role,
+                    parent_id=chunk_data.get("parent_id"),
                     start_pos=chunk_data.get("start_pos"),
                     end_pos=chunk_data.get("end_pos"),
                     page_number=metadata.get("page_number"),
@@ -902,15 +1009,16 @@ class DocumentProcessor:
                     meta_data=row_metadata,
                 )
             )
-            source = self._build_es_source(doc, chunk_id, chunk_index, chunk_data)
-            source["embedding"] = embedding
-            es_docs.append(
-                {
-                    "_index": settings.ELASTICSEARCH_INDEX_NAME,
-                    "_id": f"{doc.id}_{chunk_id}",
-                    "_source": source,
-                }
-            )
+            if i in embedding_by_position:
+                source = self._build_es_source(doc, chunk_id, chunk_index, chunk_data)
+                source["embedding"] = embedding_by_position[i]
+                es_docs.append(
+                    {
+                        "_index": settings.ELASTICSEARCH_INDEX_NAME,
+                        "_id": f"{doc.id}_{chunk_id}",
+                        "_source": source,
+                    }
+                )
 
         async with AsyncSessionLocal() as session:
             # 版本序/内容指纹必须与 chunk 替换同一事务提交：否则「新 chunk +
@@ -1019,6 +1127,7 @@ class DocumentProcessor:
         同事务写入，本函数不重复搬运。
         """
         now = utcnow()
+        indexed_chunks = [c for c in chunks_data if (c.get("role") or "child") != "parent"]
         async with AsyncSessionLocal() as session:
             result = await session.execute(
                 update(Document)
@@ -1028,10 +1137,10 @@ class DocumentProcessor:
                 )
                 .values(
                     status=DocumentStatus.INDEXED,
-                    chunk_count=len(chunks_data),
+                    chunk_count=len(indexed_chunks),
                     parsed_at=now,
                     indexed_at=now,
-                    content_length=sum(len(c["chunk_text"]) for c in chunks_data),
+                    content_length=sum(len(c["chunk_text"]) for c in indexed_chunks),
                     parse_error=None,
                     # 成功终态：结构化进度收敛到 100%，错误码/详情清空。
                     **_structured_fields(success=True),
@@ -1175,6 +1284,9 @@ class DocumentProcessor:
                     "text": _graph_chunk_text(chunk_data),
                 }
                 for chunk_data in chunks_data
+                # 父块只存 DB 供上下文展开、不进入检索索引；图谱提及不得指向
+                # 非检索块（否则证据回查会落到不可召回的 parent 行）。
+                if (chunk_data.get("role") or "child") != "parent"
             ]
             chunks = [chunk for chunk in chunks if chunk["chunk_id"] and chunk["text"].strip()]
             result = await graph_rag_service.ingest_document(

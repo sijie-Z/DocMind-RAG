@@ -651,6 +651,7 @@ export default {
   },
   knowledge: {
     subtitle: 'Téléchargez et gérez vos documents de connaissances d\'entreprise',
+    knowledgeBasesManage: 'Paramètres des bases',
     viewDetail: 'Voir les détails',
     uploadSource: 'Source du téléversement',
     fileSize: 'Taille du fichier',
@@ -1227,6 +1228,61 @@ export default {
     footer: {
       copy: '© {year} DocMind · Q&R documentaire et revue de contrat',
     },
+  },
+  knowledgeBases: {
+    title: 'Paramètres des bases de connaissances',
+    subtitle: 'Créez et modifiez les bases de connaissances et configurez leur stratégie et tailles de découpage (appliqué après reconstruction)',
+    refresh: 'Actualiser',
+    create: 'Nouvelle base de connaissances',
+    edit: 'Modifier',
+    delete: 'Supprimer',
+    deleteConfirm: 'Supprimer la base de connaissances « {name} » ? Ses documents reviendront à la bibliothèque par défaut de l\'organisation.',
+    cancel: 'Annuler',
+    save: 'Enregistrer',
+    loadFailed: 'Échec du chargement des bases de connaissances',
+    retry: 'Réessayer',
+    operationFailed: 'Échec de l\'opération, veuillez réessayer',
+    saved: 'Base de connaissances enregistrée',
+    deleted: 'Base de connaissances supprimée',
+    createTitle: 'Nouvelle base de connaissances',
+    editTitle: 'Modifier la base de connaissances',
+    emptyTitle: 'Aucune base de connaissances',
+    emptyDesc: 'Cliquez sur « Nouvelle base de connaissances » pour en créer une et configurer sa stratégie de découpage.',
+    chunkSummary: 'Bloc {size} · Chevauchement {overlap} · Parent {parent}',
+    fields: {
+      name: 'Nom',
+      namePlaceholder: 'Saisissez le nom de la base de connaissances',
+      description: 'Description',
+      descriptionPlaceholder: 'Facultatif : décrivez l\'usage de cette base de connaissances',
+      strategy: 'Stratégie de découpage',
+      chunkSize: 'Taille de bloc (caractères)',
+      chunkOverlap: 'Chevauchement des blocs (caractères)',
+      parentChunkSize: 'Taille du bloc parent (caractères)',
+      overlapHint: 'Le chevauchement doit être inférieur à la taille de bloc ; il partage le contexte entre blocs adjacents.',
+      parentHint: 'La taille du bloc parent ne s\'applique qu\'à la stratégie parent_child et doit être supérieure à la taille de bloc.'
+    },
+    strategies: {
+      fixed: 'Taille fixe',
+      clause: 'Conscient des clauses',
+      lexical_hash: 'Hachage sémantique (par défaut)',
+      qa: 'Paires Q/R',
+      parent_child: 'Parent-enfant'
+    },
+    strategyHints: {
+      fixed: 'Découpe par fenêtres glissantes selon la taille de bloc et le chevauchement.',
+      clause: 'Découpe sur les marqueurs de clause/section, puis subdivise les clauses trop longues selon la taille et le chevauchement.',
+      lexical_hash: 'Conserve le découpeur sémantique existant (conscient des clauses + vecteurs de hachage locaux).',
+      qa: 'Détecte Q:/A:, 问/答 et les blocs FAQ ; revient au découpage par clauses si aucun motif n\'est trouvé.',
+      parent_child: 'Les blocs enfants sont indexés et recherchés ; un résultat enfant étend le contexte parent borné, les citations restent sur l\'enfant.'
+    },
+    errors: {
+      nameRequired: 'Veuillez saisir un nom de base de connaissances',
+      chunkSizeRange: 'La taille de bloc doit être comprise entre 100 et 4000',
+      overlapNegative: 'Le chevauchement ne peut pas être négatif',
+      overlapTooLarge: 'Le chevauchement doit être inférieur à la taille de bloc',
+      parentSizeRange: 'La taille du bloc parent doit être comprise entre 200 et 8000',
+      parentTooSmall: 'parent_child exige une taille de bloc parent supérieure à la taille de bloc'
+    }
   },
   knowledgeSources: {
     title: 'Sources de données',
@@ -2973,6 +3029,7 @@ export default {
     knowledgeGraph: 'Graphe de connaissances',
     knowledgeEvalRuns: 'Historique des évaluations',
     knowledgeSources: 'Sources de données',
+    knowledgeBases: 'Paramètres des bases',
     evalRubrics: 'Rubriques de réponse',
     evalRubricRun: "Exécution d'évaluation de rubrique",
     answerQualityRuns: "Exécutions d'évaluation de la qualité des réponses",

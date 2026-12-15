@@ -6,13 +6,23 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
-const { getMock } = vi.hoisted(() => ({ getMock: vi.fn() }))
-
-vi.mock('@/utils/request', () => ({
-  default: { get: getMock, post: vi.fn() },
+const { getMock, postMock, putMock, deleteMock } = vi.hoisted(() => ({
+  getMock: vi.fn(),
+  postMock: vi.fn(),
+  putMock: vi.fn(),
+  deleteMock: vi.fn(),
 }))
 
-import { listKnowledgeBases } from '../knowledgeBases'
+vi.mock('@/utils/request', () => ({
+  default: { get: getMock, post: postMock, put: putMock, delete: deleteMock },
+}))
+
+import {
+  createKnowledgeBase,
+  deleteKnowledgeBase,
+  listKnowledgeBases,
+  updateKnowledgeBase,
+} from '../knowledgeBases'
 
 const body = {
   success: true,
@@ -28,6 +38,9 @@ const body = {
 
 beforeEach(() => {
   getMock.mockReset()
+  postMock.mockReset()
+  putMock.mockReset()
+  deleteMock.mockReset()
   getMock.mockResolvedValue({ data: body, status: 200, statusText: 'OK', headers: {}, config: {} })
 })
 
@@ -68,5 +81,51 @@ describe('knowledgeBases API', () => {
     expect(getMock.mock.calls[0][1].headers).toEqual({ 'X-Silent-Error': '1' })
     await listKnowledgeBases()
     expect(getMock.mock.calls[1][1].headers).toBeUndefined()
+  })
+
+  it('创建知识库透传切块配置（批次八十四）且解包响应', async () => {
+    const created = {
+      id: 'kb-2',
+      organization_id: 3,
+      name: '制度库',
+      description: null,
+      chunk_strategy: 'parent_child',
+      chunk_size: 600,
+      chunk_overlap: 50,
+      parent_chunk_size: 2400,
+      created_at: '2026-01-01T00:00:00Z',
+    }
+    postMock.mockResolvedValueOnce({ data: created, status: 200, statusText: 'OK', headers: {}, config: {} })
+    const payload = {
+      name: '制度库',
+      description: null,
+      chunk_strategy: 'parent_child' as const,
+      chunk_size: 600,
+      chunk_overlap: 50,
+      parent_chunk_size: 2400,
+    }
+    const result = await createKnowledgeBase(payload)
+    expect(postMock).toHaveBeenCalledWith('/knowledge-bases/', payload)
+    expect(result).toEqual(created)
+  })
+
+  it('编辑知识库走 PUT /knowledge-bases/{id} 且只发送提供的字段', async () => {
+    putMock.mockResolvedValueOnce({
+      data: { id: 'kb-1', organization_id: 3, name: '合同库', chunk_strategy: 'qa', chunk_size: 800, chunk_overlap: 40, parent_chunk_size: 2400, created_at: '2026-01-01T00:00:00Z' },
+      status: 200, statusText: 'OK', headers: {}, config: {},
+    })
+    const result = await updateKnowledgeBase('kb-1', { chunk_strategy: 'qa', chunk_size: 800, chunk_overlap: 40 })
+    expect(putMock).toHaveBeenCalledWith('/knowledge-bases/kb-1', {
+      chunk_strategy: 'qa',
+      chunk_size: 800,
+      chunk_overlap: 40,
+    })
+    expect(result.chunk_strategy).toBe('qa')
+  })
+
+  it('删除知识库走 DELETE /knowledge-bases/{id} 并对 id 编码', async () => {
+    deleteMock.mockResolvedValueOnce({ data: { success: true }, status: 200, statusText: 'OK', headers: {}, config: {} })
+    await deleteKnowledgeBase('kb/1')
+    expect(deleteMock).toHaveBeenCalledWith('/knowledge-bases/kb%2F1')
   })
 })

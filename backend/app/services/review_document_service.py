@@ -290,7 +290,12 @@ async def iter_chunks(session: AsyncSession, document_id: str, *, max_chunks: in
                     DocumentChunk.section_title,
                     DocumentChunk.meta_data,
                 )
-                .where(DocumentChunk.document_id == document_id)
+                .where(
+                    DocumentChunk.document_id == document_id,
+                    # 批次八十四：parent_child 父块只用于上下文展开；readiness /
+                    # 证据扫描只统计可检索子块（与 document.chunk_count 一致）。
+                    DocumentChunk.role != "parent",
+                )
                 .order_by(DocumentChunk.chunk_index.asc(), DocumentChunk.id.asc())
                 .offset(offset)
                 .limit(_CHUNK_PAGE_SIZE)
@@ -313,7 +318,10 @@ async def _scan_review_chunks(
     total = int(
         (
             await session.execute(
-                select(func.count(DocumentChunk.id)).where(DocumentChunk.document_id == document_id)
+                select(func.count(DocumentChunk.id)).where(
+                    DocumentChunk.document_id == document_id,
+                    DocumentChunk.role != "parent",
+                )
             )
         ).scalar()
         or 0
@@ -506,7 +514,10 @@ async def query_evidence(
     total_chunks = int(
         (
             await session.execute(
-                select(func.count(DocumentChunk.id)).where(DocumentChunk.document_id == document.id)
+                select(func.count(DocumentChunk.id)).where(
+                    DocumentChunk.document_id == document.id,
+                    DocumentChunk.role != "parent",
+                )
             )
         ).scalar()
         or 0

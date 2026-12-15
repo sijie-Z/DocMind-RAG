@@ -230,6 +230,10 @@ class DocumentChunk(Base):
             "document_version",
         ),
         Index("ix_document_chunks_chunk_sha256", "chunk_sha256"),
+        # 批次八十四：parent_child 策略的子块按 parent_id 回查父块；按文档+角色
+        # 过滤（只检索/展开 child，parent 仅存 DB 供上下文展开）。
+        Index("ix_document_chunks_parent_id", "parent_id"),
+        Index("ix_document_chunks_document_role", "document_id", "role"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -242,6 +246,19 @@ class DocumentChunk(Base):
     )
     chunk_sha256: Mapped[str | None] = mapped_column(
         String(64), comment="规范化证据文本 SHA-256；旧行为 NULL"
+    )
+    # 批次八十四：parent_child 切块角色。普通/旧行 = child；parent 只落库作上下文。
+    role: Mapped[str] = mapped_column(
+        String(16),
+        default="child",
+        server_default="child",
+        nullable=False,
+        comment="分块角色: child（默认，参与检索）/ parent（父块，仅上下文展开）",
+    )
+    parent_id: Mapped[str | None] = mapped_column(
+        String(36),
+        nullable=True,
+        comment="父块 chunk id（parent_child 子块；普通块为 NULL）",
     )
 
     # 分块信息
