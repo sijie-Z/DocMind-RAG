@@ -22,7 +22,9 @@ export type DatasetScope = 'org' | 'personal'
 export type CaseSource = 'golden' | 'custom' | 'online' | 'badcase'
 export type ImportFormat = 'json' | 'csv'
 export type AnnotationStatus = 'pending' | 'done' | 'skip'
-export type SampleSource = 'run' | 'chat' | 'agent' | 'workflow'
+export type SampleSource = 'run' | 'chat' | 'agent' | 'workflow' | 'public_kb'
+export type RegressionMetric = 'auto_score' | 'manual_score' | 'completion_rate'
+export type JudgeStatus = 'judged' | 'failed' | 'skipped_budget'
 export type SampleStatus = 'pending' | 'labeled' | 'discarded'
 export type SamplingSource = 'any' | SampleSource
 export type ExperimentMode = 'simulated' | 'live'
@@ -145,6 +147,12 @@ export interface EvalSamplingSettings {
   retention_days: number
   source: SamplingSource
   target_dataset_id: number | null
+  regression_alert_enabled: boolean
+  regression_metric: RegressionMetric
+  regression_threshold: number
+  regression_min_samples: number
+  regression_window_hours: number
+  regression_baseline_hours: number
   updated_by: number | null
   updated_at: string | null
 }
@@ -161,6 +169,7 @@ export interface EvalOnlineSample {
   organization_id: number
   source: SampleSource
   source_ref: string | null
+  run_ref?: string | null
   sample_rate: number
   payload_hash: string
   /** 详情/捕获接口返回完整（脱敏）payload；列表接口只返回预览。 */
@@ -171,6 +180,14 @@ export interface EvalOnlineSample {
   status: SampleStatus
   dataset_case_id: number | null
   annotation_id: number | null
+  judged_score?: number | null
+  score_json?: Record<string, unknown> | null
+  judge_status?: JudgeStatus | null
+  judge_annotator?: string | null
+  judge_model?: string | null
+  judge_cost_usd?: number | null
+  judge_error?: string | null
+  judged_at?: string | null
   captured_at: string | null
   created_at: string | null
 }
@@ -360,6 +377,102 @@ export interface EvalSamplingSettingsPayload {
   retention_days?: number
   source?: SamplingSource
   target_dataset_id?: number | null
+  regression_alert_enabled?: boolean
+  regression_metric?: RegressionMetric
+  regression_threshold?: number
+  regression_min_samples?: number
+  regression_window_hours?: number
+  regression_baseline_hours?: number
+}
+
+export interface EvalSamplingDashboardParams {
+  window_days?: number
+  source?: SampleSource
+  dataset_id?: number
+}
+
+export interface EvalSamplingDashboard {
+  window: { days: number; since: string | null; until: string | null }
+  filters: { source: SampleSource | null; dataset_id: number | null }
+  sampling: {
+    total: number
+    discarded?: number
+    by_source: Record<string, number>
+    by_status: Record<string, number>
+  }
+  completion: {
+    total: number
+    completed: number
+    completion_rate: number | null
+    judged: number
+    judged_rate: number | null
+    failed: number
+    skipped_budget: number
+    unjudged: number
+    labeled: number
+    promoted: number
+  }
+  auto_scores: {
+    count: number
+    avg: number | null
+    min: number | null
+    max: number | null
+    distribution: Record<string, number>
+  }
+  manual_scores: {
+    count: number
+    avg: number | null
+    distribution: Record<string, number>
+  }
+  cost: { total_usd: number; by_source: Record<string, number> }
+  judge: { by_status: Record<string, number>; by_model: Record<string, number> }
+}
+
+export interface EvalRegressionAlert {
+  id: number
+  organization_id: number
+  metric: RegressionMetric
+  source: SampleSource | null
+  dataset_id: number | null
+  window_start: string | null
+  window_end: string | null
+  baseline_start: string | null
+  baseline_end: string | null
+  current_value: number | null
+  baseline_value: number | null
+  drop_ratio: number | null
+  threshold: number
+  sample_count: number
+  baseline_count: number
+  status: string
+  created_at: string | null
+}
+
+export interface EvalRegressionAlertList {
+  items: EvalRegressionAlert[]
+  total: number
+}
+
+export interface EvalRegressionCheckResult {
+  status:
+    | 'disabled'
+    | 'insufficient_data'
+    | 'no_baseline'
+    | 'ok'
+    | 'alerted'
+    | 'deduped'
+  alert_created?: boolean
+  alert_id?: number
+  metric?: RegressionMetric
+  current?: number | null
+  baseline?: number | null
+  drop_ratio?: number | null
+  threshold?: number
+}
+
+export interface EvalSampleJudgeResult {
+  status: 'judged' | 'failed' | 'skipped_budget' | 'already_judged'
+  sample: EvalOnlineSample
 }
 
 export interface EvalSampleListParams {
@@ -518,6 +631,22 @@ export const evaluationApi = {
   },
   promoteSamples(payload: EvalPromoteSamplesPayload) {
     return request.post('/evaluation/sampling/promote', payload, SILENT_HEADERS)
+  },
+  getSamplingDashboard(params: EvalSamplingDashboardParams = {}) {
+    return request.get('/evaluation/sampling/dashboard', { params })
+  },
+  judgeSample(sampleId: number, payload: { force?: boolean } = {}) {
+    return request.post(
+      `/evaluation/sampling/samples/${pathId(sampleId)}/judge`,
+      payload,
+      SILENT_HEADERS
+    )
+  },
+  checkRegressionAlert(payload: { source?: SampleSource | null; dataset_id?: number | null } = {}) {
+    return request.post('/evaluation/sampling/regression/check', payload, SILENT_HEADERS)
+  },
+  listRegressionAlerts(limit = 20) {
+    return request.get('/evaluation/sampling/regression/alerts', { params: { limit } })
   },
 
   // ── 实验（A/B）──────────────────────────────────────────────────────────

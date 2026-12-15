@@ -76,6 +76,7 @@ from app.rag.source_provenance import (
     original_text_of,
 )
 from app.schemas.chat import ChatSessionCreate, ChatShareCreate, ChatStreamRequest, FeedbackRequest
+from app.services import eval_online_loop_service
 from app.services.audit_service import audit_service
 from app.services.chat_service import RAGEvent, run_rag_pipeline
 from app.services.citation_state_service import enrich_message_sources, parse_message_meta
@@ -1266,6 +1267,8 @@ async def websocket_endpoint(
 
                     # Use an asyncio.Queue to collect pipeline events
                     queue: asyncio.Queue = asyncio.Queue()
+                    ws_sample_message: RAGEvent | None = None
+                    ws_sample_had_error = False
 
                     # Run pipeline in background, collect events concurrently
                     pipeline_task = asyncio.create_task(
@@ -1309,6 +1312,7 @@ async def websocket_endpoint(
                                     websocket,
                                 )
                             elif event.type == "message":
+                                ws_sample_message = event
                                 await manager.send_personal_message(
                                     json.dumps(
                                         {
@@ -1338,6 +1342,7 @@ async def websocket_endpoint(
                                 # 只等到一个无回应的空转。
                                 # W0-5：RAG error 内容同样过白名单（与 SSE 同口径）；
                                 # 批次五十九：机器码/中断字符数由统一投影附加。
+                                ws_sample_had_error = True
                                 await manager.send_personal_message(
                                     json.dumps(
                                         {
@@ -1355,6 +1360,7 @@ async def websocket_endpoint(
                                 while not queue.empty():
                                     event = queue.get_nowait()
                                     if event.type == "message":
+                                        ws_sample_message = event
                                         await manager.send_personal_message(
                                             json.dumps(
                                                 {
@@ -1380,6 +1386,7 @@ async def websocket_endpoint(
                                             websocket,
                                         )
                                     elif event.type == "error":
+                                        ws_sample_had_error = True
                                         await manager.send_personal_message(
                                             json.dumps(
                                                 {
@@ -1394,6 +1401,24 @@ async def websocket_endpoint(
                                 break
 
                     await pipeline_task
+                    if (
+                        ws_sample_message is not None
+                        and not ws_sample_had_error
+                        and (ws_sample_message.content or "").strip()
+                    ):
+                        ws_ref = ws_sample_message.message_id or ws_sample_message.conversation_id
+                        eval_online_loop_service.schedule_production_sample(
+                            organization_id=org_id,
+                            source="chat",
+                            run_ref=f"chat:{ws_ref or uuid.uuid4().hex}",
+                            source_ref=ws_ref or None,
+                            user_id=user_id,
+                            payload=eval_online_loop_service.sanitize_sample_payload(
+                                input_text=user_content,
+                                answer=ws_sample_message.content,
+                                context=ws_sample_message.sources,
+                            ),
+                        )
 
             except json.JSONDecodeError:
                 await manager.send_personal_message(
@@ -1862,6 +1887,7 @@ async def chat_stream_endpoint(
                 last_event_type = ""
                 # done 事件盖的任务态：failed 的 run 不得把占位/半截回答落库。
                 terminal_task_state = ""
+                last_agent_task_id = ""
                 async for agent_event in agent_service.chat(
                     query=user_content,
                     history=agent_history,
@@ -1879,6 +1905,8 @@ async def chat_stream_endpoint(
                     db=db,
                 ):
                     last_event_type = agent_event.type
+                    if getattr(agent_event, "task_id", None):
+                        last_agent_task_id = str(agent_event.task_id)
                     if agent_event.type == "chunk":
                         full_response += agent_event.content
                         yield await emitter.emit(
@@ -2049,6 +2077,32 @@ async def chat_stream_endpoint(
                             content = public_diagnostic_content(content)
                         yield await emitter.emit(agent_event.type, {"content": content})
 
+                # 批次八十三：Agent 成功完成 → 后台在线采样（失败/暂停/取消不采）。
+                if (
+                    terminal_task_state != "failed"
+                    and last_event_type
+                    not in (
+                        "approval_required",
+                        "run_cancelled",
+                        "plan_approval_required",
+                        "error",
+                    )
+                    and full_response.strip()
+                ):
+                    agent_ref = last_agent_task_id or conversation_id
+                    eval_online_loop_service.schedule_production_sample(
+                        organization_id=persist_org_id,
+                        source="agent",
+                        run_ref=f"agent:{agent_ref}",
+                        source_ref=agent_ref,
+                        user_id=current_user.id,
+                        payload=eval_online_loop_service.sanitize_sample_payload(
+                            input_text=user_content,
+                            answer=full_response,
+                            context=agent_sources,
+                        ),
+                    )
+
                 # B2 / D3：统一会话落库（与 /agent/chat 同一实现）。HITL 暂停/取消
                 # 不是"完成"——不写半成品回答（真完成由审批/恢复流收尾时补写）。
                 # 落库失败不静默（issue #301 批 D 口径）：warning 事件如实告知，
@@ -2122,6 +2176,9 @@ async def chat_stream_endpoint(
                 llm_cache_scope = cache_scope(llm_resolution, current_user.id)
 
                 queue: asyncio.Queue = asyncio.Queue()
+                # 批次八十三：只在成功 message 事件且无 error 时后台采样一次。
+                sample_message: RAGEvent | None = None
+                sample_had_error = False
 
                 pipeline_task = asyncio.create_task(
                     run_rag_pipeline(
@@ -2169,6 +2226,7 @@ async def chat_stream_endpoint(
                                 sse_data["sources"] = event.sources
                             yield await emitter.emit("chunk", sse_data)
                         elif event.type == "message":
+                            sample_message = event
                             yield await emitter.emit(
                                 "message",
                                 {
@@ -2188,6 +2246,7 @@ async def chat_stream_endpoint(
                             # 转发（与 WS 路径同一语义）。此前无此 case，错误会被
                             # 静默丢弃。W0-5：内容过 RAG 白名单（白名单外通用文案）；
                             # 批次五十九：机器码/中断字符数由统一投影附加。
+                            sample_had_error = True
                             yield await emitter.emit("error", rag_error_sse_payload(event))
                     except TimeoutError:
                         if pipeline_task.done():
@@ -2195,6 +2254,7 @@ async def chat_stream_endpoint(
                             while not queue.empty():
                                 event = queue.get_nowait()
                                 if event.type == "message":
+                                    sample_message = event
                                     yield await emitter.emit(
                                         "message",
                                         {
@@ -2210,10 +2270,29 @@ async def chat_stream_endpoint(
                                         "warning", rag_warning_sse_payload(event)
                                     )
                                 elif event.type == "error":
+                                    sample_had_error = True
                                     yield await emitter.emit("error", rag_error_sse_payload(event))
                             break
 
                 await pipeline_task
+                if (
+                    sample_message is not None
+                    and not sample_had_error
+                    and (sample_message.content or "").strip()
+                ):
+                    chat_ref = sample_message.message_id or sample_message.conversation_id
+                    eval_online_loop_service.schedule_production_sample(
+                        organization_id=org_id,
+                        source="chat",
+                        run_ref=f"chat:{chat_ref or uuid.uuid4().hex}",
+                        source_ref=chat_ref or None,
+                        user_id=current_user.id,
+                        payload=eval_online_loop_service.sanitize_sample_payload(
+                            input_text=user_content,
+                            answer=sample_message.content,
+                            context=sample_message.sources,
+                        ),
+                    )
 
         except Exception as e:
             # W0-5：完整异常/堆栈只进服务端日志（带 request_id，供排障关联）；

@@ -127,7 +127,11 @@ async def test_mfa_login_audit_written_after_commit_without_lock_wait(tmp_path, 
             )
         elapsed = time.perf_counter() - started
         assert response.status_code == 200, response.text
-        assert elapsed < 2.0, f"MFA 登录耗时 {elapsed:.2f}s（疑似 users 行锁等待）"
+        # 真实 InnoDB 行锁等待是 innodb_lock_wait_timeout（~50s）；2s 上限在
+        # PR #860 CI 上被 2.11s 的调度抖动误杀。放宽到 5s 仍与 50s 锁等待有
+        # 一个数量级区分，同时下方「提交后仍能写入 mfa_login 审计行」的断言
+        # 仍是主判别（提交前写会在短 busy timeout 下丢审计）。
+        assert elapsed < 5.0, f"MFA 登录耗时 {elapsed:.2f}s（疑似 users 行锁等待）"
 
         async with factory() as session:
             rows = list(

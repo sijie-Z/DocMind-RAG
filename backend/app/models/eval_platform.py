@@ -10,7 +10,8 @@
   唯一去重）；
 - ``eval_experiments`` / ``eval_experiment_runs``：A/B 实验与逐
   ``(experiment, case, variant)`` 运行行，唯一约束保证幂等续跑；
-- ``eval_sampling_settings``：组织级采样开关/比例/条件/上限/保留期。
+- ``eval_sampling_settings``：组织级采样开关/比例/条件/上限/保留期/回归告警设定；
+- ``eval_regression_alerts``（批次八十三 / 迁移 087）：回归告警去重与聚合指标。
 
 约定（与批次七十二迁移 082 一致）：时间是 naive UTC，默认值只在 ORM 侧；
 状态/来源用 ``String`` + 模块常量，不用数据库 enum；所有租户表必带
@@ -42,8 +43,12 @@ from app.core.time_utils import utcnow
 DATASET_SCOPES = ("org", "personal")
 CASE_SOURCES = ("golden", "custom", "online", "badcase")
 ANNOTATION_STATUSES = ("pending", "done", "skip")
-SAMPLE_SOURCES = ("run", "chat", "agent", "workflow")
+SAMPLE_SOURCES = ("run", "chat", "agent", "workflow", "public_kb")
 SAMPLE_STATUSES = ("pending", "labeled", "discarded")
+# 批次八十三：在线样本自动评委状态与来源（人工评分仍在 EvalAnnotation.score，二者并存互不覆盖）。
+JUDGE_STATUSES = ("judged", "failed", "skipped_budget")
+JUDGE_ANNOTATORS = ("auto",)
+REGRESSION_METRICS = ("auto_score", "manual_score", "completion_rate")
 EXPERIMENT_STATUSES = ("draft", "running", "completed", "failed")
 EXPERIMENT_VARIANTS = ("a", "b")
 EXPERIMENT_RUN_STATUSES = ("completed", "failed", "budget_exceeded")
@@ -174,6 +179,8 @@ class EvalOnlineSample(Base):
     __tablename__ = "eval_online_samples"
     __table_args__ = (
         UniqueConstraint("organization_id", "payload_hash", name="uq_eval_online_samples_org_hash"),
+        # 批次八十三：同一运行/消息只采样一次（生产 hook 幂等）；NULL 可多行（admin 采样）。
+        UniqueConstraint("organization_id", "run_ref", name="uq_eval_online_samples_org_run_ref"),
         Index(
             "ix_eval_online_samples_org_status_captured",
             "organization_id",
@@ -188,6 +195,18 @@ class EvalOnlineSample(Base):
             "captured_at",
             "id",
         ),
+        # 批次八十三：看板按来源 + 时间窗口聚合 / 按评委状态聚合。
+        Index(
+            "ix_eval_online_samples_org_source_captured",
+            "organization_id",
+            "source",
+            "captured_at",
+        ),
+        Index(
+            "ix_eval_online_samples_org_judge_status",
+            "organization_id",
+            "judge_status",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -195,10 +214,15 @@ class EvalOnlineSample(Base):
         Integer, ForeignKey("organizations.id"), nullable=False, comment="所属组织（必填）"
     )
     source: Mapped[str] = mapped_column(
-        String(20), nullable=False, default="run", comment="来源: run/chat/agent/workflow"
+        String(20), nullable=False, default="run", comment="来源: run/chat/agent/workflow/public_kb"
     )
     source_ref: Mapped[str | None] = mapped_column(
         String(100), nullable=True, comment="来源引用（运行/会话 id）"
+    )
+    run_ref: Mapped[str | None] = mapped_column(
+        String(150),
+        nullable=True,
+        comment="批次八十三：运行/消息唯一引用（生产采样幂等；NULL 不受唯一约束）",
     )
     sample_rate: Mapped[float] = mapped_column(Float, nullable=False, comment="采样比例 0-1")
     payload_hash: Mapped[str] = mapped_column(
@@ -218,6 +242,32 @@ class EvalOnlineSample(Base):
     )
     annotation_id: Mapped[int | None] = mapped_column(
         Integer, nullable=True, comment="推进后关联的标注队列项 id（软引用）"
+    )
+    # 批次八十三：自动评委结果（与人工标注分并存；失败/跳过时 judged_score 保持 NULL，
+    # 绝不伪造 0 分）。score_json 只存逐维数值与版本，不存评委理由/正文。
+    judged_score: Mapped[float | None] = mapped_column(
+        Float, nullable=True, comment="自动评委综合分（0-1）；失败/跳过为 NULL"
+    )
+    score_json: Mapped[Any | None] = mapped_column(
+        JSON,
+        nullable=True,
+        comment="自动评委逐维分数 JSON（faithfulness/relevancy/context_precision）",
+    )
+    judge_status: Mapped[str | None] = mapped_column(
+        String(20), nullable=True, comment="自动评委状态: judged/failed/skipped_budget；NULL=未评"
+    )
+    judge_annotator: Mapped[str | None] = mapped_column(
+        String(20), nullable=True, comment="评委来源: auto（人工评分在 EvalAnnotation）"
+    )
+    judge_model: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="评委模型")
+    judge_cost_usd: Mapped[float | None] = mapped_column(
+        Float, nullable=True, comment="评委调用成本（USD）"
+    )
+    judge_error: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, comment="评委失败/跳过错误码（不含正文）"
+    )
+    judged_at: Mapped[datetime | None] = mapped_column(
+        DateTime, nullable=True, comment="评委完成/失败/跳过时间"
     )
     captured_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
@@ -257,10 +307,73 @@ class EvalSamplingSettings(Base):
     updated_by: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("users.id"), nullable=True, comment="最后修改人"
     )
+    # 批次八十三：回归告警设定（全部可空；NULL 表示关闭/默认，见
+    # eval_online_loop_service 默认值）。默认关闭，需显式开启。
+    regression_alert_enabled: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, comment="回归告警开关；NULL/False=关闭"
+    )
+    regression_metric: Mapped[str | None] = mapped_column(
+        String(30),
+        nullable=True,
+        comment="回归指标: auto_score/manual_score/completion_rate；NULL=auto_score",
+    )
+    regression_threshold: Mapped[float | None] = mapped_column(
+        Float, nullable=True, comment="相对基线允许下降比例 0-1；NULL=0.1"
+    )
+    regression_min_samples: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, comment="触发告警所需最少样本数；NULL=5"
+    )
+    regression_window_hours: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, comment="新窗口小时数；NULL=24"
+    )
+    regression_baseline_hours: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, comment="基线窗口小时数；NULL=168"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, default=utcnow, onupdate=utcnow
     )
+
+
+class EvalRegressionAlert(Base):
+    """批次八十三：线上评测回归告警（每个 org+去重键至多一条）。
+
+    去重键 = sha256(org|metric|window_start|source|dataset_id)，同一时间桶
+    重复检查只产生一条告警/通知/outbox。行内只存聚合指标，不含任何样本正文。
+    """
+
+    __tablename__ = "eval_regression_alerts"
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id", "dedupe_key", name="uq_eval_regression_alerts_org_dedupe"
+        ),
+        Index("ix_eval_regression_alerts_org_created", "organization_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    organization_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("organizations.id"), nullable=False, comment="所属组织（必填）"
+    )
+    metric: Mapped[str] = mapped_column(String(30), nullable=False, comment="回归指标")
+    source: Mapped[str | None] = mapped_column(String(20), nullable=True, comment="来源过滤")
+    dataset_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, comment="数据集过滤（软引用）"
+    )
+    window_start: Mapped[datetime] = mapped_column(DateTime, nullable=False, comment="新窗口起点")
+    window_end: Mapped[datetime] = mapped_column(DateTime, nullable=False, comment="新窗口终点")
+    baseline_start: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, comment="基线窗口起点"
+    )
+    baseline_end: Mapped[datetime] = mapped_column(DateTime, nullable=False, comment="基线窗口终点")
+    current_value: Mapped[float | None] = mapped_column(Float, nullable=True, comment="新窗口指标")
+    baseline_value: Mapped[float | None] = mapped_column(Float, nullable=True, comment="基线指标")
+    drop_ratio: Mapped[float | None] = mapped_column(Float, nullable=True, comment="相对下降比例")
+    threshold: Mapped[float] = mapped_column(Float, nullable=False, comment="触发阈值")
+    sample_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    baseline_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    dedupe_key: Mapped[str] = mapped_column(String(128), nullable=False, comment="去重键")
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="created")
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
 
 
 class EvalExperiment(Base):

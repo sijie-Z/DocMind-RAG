@@ -970,6 +970,15 @@ def build_lifespan(deps: LifespanDeps):
         except Exception as e:
             logger.warning(f"取消 IM 网关 outbox poll 失败: {e}")
 
+        # 批次八十三：关闭前有界排空在线评测采样/自动评委后台任务（避免丢样本；
+        # 任务自身吞异常，失败只告警，不阻断关机）。
+        try:
+            from app.services.eval_online_loop_service import drain_pending_hooks
+
+            await asyncio.wait_for(drain_pending_hooks(), timeout=5.0)
+        except Exception as e:
+            logger.warning(f"排空在线评测后台任务失败（不影响关闭）: {e}")
+
         # 持久终端收尾（issue #477）：停回收循环 + 关闭本地会话（尽力而为）
         try:
             await deps.terminal_service_stop()

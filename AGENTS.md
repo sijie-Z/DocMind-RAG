@@ -89,7 +89,7 @@ npm run check:no-purple
 ```
 backend/
   app/api/v1/endpoints/       # 路由（45 个路由模块 / 45 个端点文件，统一 /api/v1）
-  app/services/               # 业务服务（85 个）
+  app/services/               # 业务服务（86 个）
   app/models/                 # SQLAlchemy 模型（47 个文件）
   app/agent/                  # PER Agent、工具、子 Agent、HITL
   app/agent/runtime/          # 持久化 Agent Runtime（批次 48：队列/租约/事件重放）

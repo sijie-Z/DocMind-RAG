@@ -164,6 +164,30 @@ INDEX_MAP = {
     EXPERIMENT_RUNS: {"ix_eval_experiment_runs_experiment_variant_status"},
 }
 
+# 批次八十三（迁移 087）在 083 表上追加了在线闭环列；083 单迁移产物仍是
+# 精确列集（上面的 COLUMN_MAP 断言针对 083 版本），ORM/最新模型允许这些超集列。
+BATCH83_EXTRA_COLUMNS = {
+    SAMPLES: {
+        "run_ref",
+        "judged_score",
+        "score_json",
+        "judge_status",
+        "judge_annotator",
+        "judge_model",
+        "judge_cost_usd",
+        "judge_error",
+        "judged_at",
+    },
+    SAMPLING_SETTINGS: {
+        "regression_alert_enabled",
+        "regression_metric",
+        "regression_threshold",
+        "regression_min_samples",
+        "regression_window_hours",
+        "regression_baseline_hours",
+    },
+}
+
 UNIQUE_CONSTRAINTS = {
     DATASETS: "uq_eval_datasets_org_owner_name",
     CASES: "uq_eval_dataset_cases_dataset_key",
@@ -392,7 +416,11 @@ def test_orm_create_all_matches_migration_083(tmp_path):
     finally:
         engine.dispose()
     for table, expected in COLUMN_MAP.items():
-        assert _columns(db_path, table) == expected, f"{table} ORM/migration 列不一致"
+        actual = _columns(db_path, table)
+        for name, spec in expected.items():
+            assert actual.get(name) == spec, f"{table}.{name} ORM/migration 列不一致"
+        extra = set(actual) - set(expected)
+        assert extra <= BATCH83_EXTRA_COLUMNS.get(table, set()), f"{table} 出现未知额外列 {extra}"
     for table, indexes in INDEX_MAP.items():
         assert _index_names(db_path, table) >= indexes
 
@@ -419,8 +447,14 @@ def test_eval_platform_models_match_migration_083():
     }
     for table_name, model in model_map.items():
         table = model.__table__
-        assert set(table.columns.keys()) == set(COLUMN_MAP[table_name]), (
-            f"{table_name} ORM 与迁移列不一致"
+        expected_columns = set(COLUMN_MAP[table_name])
+        actual_columns = set(table.columns.keys())
+        assert expected_columns <= actual_columns, (
+            f"{table_name} ORM 缺少 083 迁移列：{expected_columns - actual_columns}"
+        )
+        extra = actual_columns - expected_columns
+        assert extra <= BATCH83_EXTRA_COLUMNS.get(table_name, set()), (
+            f"{table_name} ORM 出现未登记额外列：{extra}"
         )
         assert {index.name for index in table.indexes} >= INDEX_MAP.get(table_name, set())
         assert table.c.created_at.server_default is None

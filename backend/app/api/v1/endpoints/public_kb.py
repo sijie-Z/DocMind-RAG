@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -61,6 +62,7 @@ from app.schemas.public_kb import (
     PublicKbChatRequest,
     PublicKbSearchRequest,
 )
+from app.services import eval_online_loop_service
 from app.services import openai_compat_service as compat
 from app.services import public_kb_analytics_service as analytics
 from app.services import public_kb_service as service
@@ -730,6 +732,7 @@ async def _stream_chat(
     history_mask_mapping: dict[str, str],
     context: list[dict[str, Any]],
     citations: list[dict[str, Any]],
+    run_id: str = "",
 ) -> AsyncGenerator[str, None]:
     """SSE：sources → delta* → done / error。
 
@@ -743,6 +746,7 @@ async def _stream_chat(
     # （token 成本仍按既有口径记账）。零上下文同样是一次成功响应，但 tokens=0。
     completed = False
     generated = False
+    answer_parts: list[str] = []
     try:
         yield _sse_event("sources", {"sources": citations})
         if not context:
@@ -762,6 +766,7 @@ async def _stream_chat(
             )
             async for text in completion:
                 if text:
+                    answer_parts.append(text)
                     yield _sse_event("delta", {"delta": text})
             usage = compat.current_token_usage()
             generated = True
@@ -771,6 +776,24 @@ async def _stream_chat(
             yield _sse_event("error", {"error_code": code, "message": message_text})
             return
         completed = True
+        sample_answer = "".join(answer_parts).strip()
+        if generated and sample_answer:
+            # 批次八十三：公开 KB 成功完成 → 后台在线采样（同一请求幂等）。
+            # 批次八十三复审：公开 KB 样本是系统级归属——user_id=None 使自动评委
+            # 只用服务端/组织默认 LLM 配置（绝不用发布创建人的个人 key），用量
+            # 只归属组织（user_id=NULL），不记到创建人名下。
+            eval_online_loop_service.schedule_production_sample(
+                organization_id=publication.organization_id,
+                source="public_kb",
+                run_ref=f"public_kb:{publication.id}:{run_id or uuid.uuid4().hex}",
+                source_ref=publication.id,
+                user_id=None,
+                payload=eval_online_loop_service.sanitize_sample_payload(
+                    input_text=message,
+                    answer=sample_answer,
+                    context=context,
+                ),
+            )
         yield _sse_event("done", {"done": True, "source_count": len(citations)})
     finally:
         with anyio.CancelScope(shield=True):
@@ -801,6 +824,7 @@ async def _non_stream_chat(
     history_mask_mapping: dict[str, str],
     context: list[dict[str, Any]],
     citations: list[dict[str, Any]],
+    run_id: str = "",
 ) -> dict[str, Any]:
     """非流式：完整生成后返回 ``{answer, sources}``；空上下文不调用 LLM。"""
     if not context:
@@ -845,6 +869,22 @@ async def _non_stream_chat(
     )
     # 只有完整生成（200）才计聊天分析；失败路径已在上面提前 raise。
     await _record_chat_analytics(publication, usage)
+    sample_answer = answer.strip() if isinstance(answer, str) else ""
+    if sample_answer:
+        # 批次八十三：公开 KB 成功完成 → 后台在线采样（同一请求幂等）。
+        # 批次八十三复审：系统级归属（同上）——不用创建人个人 key，用量不记到创建人。
+        eval_online_loop_service.schedule_production_sample(
+            organization_id=publication.organization_id,
+            source="public_kb",
+            run_ref=f"public_kb:{publication.id}:{run_id or uuid.uuid4().hex}",
+            source_ref=publication.id,
+            user_id=None,
+            payload=eval_online_loop_service.sanitize_sample_payload(
+                input_text=message,
+                answer=sample_answer,
+                context=context,
+            ),
+        )
     return {"answer": answer, "sources": citations}
 
 
@@ -915,6 +955,7 @@ async def chat_public_kb(
         logger.error("Public kb chat failed: %s", type(e).__name__)
         raise AppError("公开知识库聊天失败") from e
 
+    sample_run_id = uuid.uuid4().hex
     if payload.stream:
         # 匿名长连接不占用 DB 连接：预检/检索已完成，流式生成器只读已加载的
         # publication 快照，记账/审计各用独立 session（record_token_usage 忽略
@@ -929,6 +970,7 @@ async def chat_public_kb(
                 history_mask_mapping=history_mask_mapping,
                 context=context,
                 citations=citations,
+                run_id=sample_run_id,
             ),
             media_type="text/event-stream",
             headers=_public_headers(stream=True),
@@ -947,5 +989,6 @@ async def chat_public_kb(
         history_mask_mapping=history_mask_mapping,
         context=context,
         citations=citations,
+        run_id=sample_run_id,
     )
     return {"success": True, "data": data}

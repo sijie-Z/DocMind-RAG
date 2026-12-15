@@ -42,6 +42,10 @@ const apiMocks = vi.hoisted(() => ({
   captureSample: vi.fn(),
   listSamples: vi.fn(),
   promoteSamples: vi.fn(),
+  getSamplingDashboard: vi.fn(),
+  judgeSample: vi.fn(),
+  checkRegressionAlert: vi.fn(),
+  listRegressionAlerts: vi.fn(),
   createExperiment: vi.fn(),
   listExperiments: vi.fn(),
   getExperiment: vi.fn(),
@@ -120,8 +124,69 @@ const SETTINGS = {
   retention_days: 30,
   source: 'any' as const,
   target_dataset_id: 1,
+  regression_alert_enabled: false,
+  regression_metric: 'auto_score' as const,
+  regression_threshold: 0.1,
+  regression_min_samples: 5,
+  regression_window_hours: 24,
+  regression_baseline_hours: 168,
   updated_by: 1,
   updated_at: '2026-12-01T10:00:00Z'
+}
+
+const DASHBOARD = {
+  window: { days: 7, since: '2026-12-01T10:00:00', until: '2026-12-08T10:00:00' },
+  filters: { source: null, dataset_id: null },
+  sampling: {
+    total: 4,
+    by_source: { run: 0, chat: 2, agent: 1, workflow: 0, public_kb: 1 },
+    by_status: { pending: 2, labeled: 1, discarded: 1 }
+  },
+  completion: {
+    total: 4,
+    completed: 3,
+    completion_rate: 0.75,
+    judged: 2,
+    judged_rate: 0.5,
+    failed: 1,
+    skipped_budget: 0,
+    unjudged: 1,
+    labeled: 1,
+    promoted: 1
+  },
+  auto_scores: {
+    count: 2,
+    avg: 0.8,
+    min: 0.7,
+    max: 0.9,
+    distribution: { '0.0-0.2': 0, '0.2-0.4': 0, '0.4-0.6': 0, '0.6-0.8': 1, '0.8-1.0': 1 }
+  },
+  manual_scores: { count: 1, avg: 4, distribution: { '1': 0, '2': 0, '3': 0, '4': 1, '5': 0 } },
+  cost: { total_usd: 0.002, by_source: { chat: 0.002 } },
+  judge: {
+    by_status: { judged: 2, failed: 1, skipped_budget: 0, unjudged: 1 },
+    by_model: { 'deepseek-v4-flash': 3 }
+  }
+}
+
+const ALERT = {
+  id: 5,
+  organization_id: 1,
+  metric: 'auto_score' as const,
+  source: null,
+  dataset_id: null,
+  window_start: '2026-12-08T00:00:00',
+  window_end: '2026-12-09T00:00:00',
+  baseline_start: '2026-12-01T00:00:00',
+  baseline_end: '2026-12-08T00:00:00',
+  current_value: 0.5,
+  baseline_value: 0.8,
+  drop_ratio: 0.375,
+  threshold: 0.1,
+  sample_count: 10,
+  baseline_count: 20,
+  status: 'created',
+  created_at: '2026-12-08T12:00:00'
 }
 
 const SAMPLE = {
@@ -136,6 +201,12 @@ const SAMPLE = {
   status: 'pending' as const,
   dataset_case_id: null,
   annotation_id: null,
+  judged_score: 0.8,
+  judge_status: 'judged' as const,
+  judge_annotator: 'auto',
+  judge_model: 'deepseek-v4-flash',
+  judge_cost_usd: 0.001,
+  judge_error: null,
   captured_at: '2026-12-02T10:00:00Z',
   created_at: '2026-12-02T10:00:00Z'
 }
@@ -423,6 +494,10 @@ beforeEach(() => {
   apiMocks.listSamples.mockResolvedValue(
     ok({ items: [SAMPLE], total: 1, page: 1, page_size: 20 })
   )
+  apiMocks.getSamplingDashboard.mockResolvedValue(ok(DASHBOARD))
+  apiMocks.listRegressionAlerts.mockResolvedValue(ok({ items: [], total: 0 }))
+  apiMocks.checkRegressionAlert.mockResolvedValue(ok({ status: 'ok', alert_created: false }))
+  apiMocks.judgeSample.mockResolvedValue(ok({ status: 'already_judged', sample: SAMPLE }))
   apiMocks.listExperiments.mockResolvedValue(
     ok({ items: [EXPERIMENT], total: 1, page: 1, page_size: 20 })
   )
@@ -543,6 +618,8 @@ describe('evaluation platform · online sampling', () => {
 
     expect(apiMocks.getSamplingSettings).toHaveBeenCalled()
     expect(apiMocks.listSamples).toHaveBeenCalledWith({ page: 1, page_size: 20 })
+    expect(apiMocks.getSamplingDashboard).toHaveBeenCalledWith({ window_days: 7 })
+    expect(apiMocks.listRegressionAlerts).toHaveBeenCalledWith(20)
     expect(wrapper.get('[data-testid="evaluation-sample-row-30"]').text()).toContain(
       '脱敏后的对话内容'
     )
@@ -564,9 +641,58 @@ describe('evaluation platform · online sampling', () => {
       max_per_day: 50,
       retention_days: 14,
       source: 'chat',
-      target_dataset_id: 1
+      target_dataset_id: 1,
+      regression_alert_enabled: false,
+      regression_metric: 'auto_score',
+      regression_threshold: 0.1,
+      regression_min_samples: 5,
+      regression_window_hours: 24,
+      regression_baseline_hours: 168
     })
     expect(wrapper.find('[data-testid="evaluation-sampling-settings-notice"]').exists()).toBe(true)
+  })
+
+  it('渲染在线看板卡片/分布，筛选与检查回归告警按当前过滤提交', async () => {
+    apiMocks.listRegressionAlerts.mockResolvedValue(ok({ items: [ALERT], total: 1 }))
+    apiMocks.checkRegressionAlert.mockResolvedValue(ok({ status: 'alerted', alert_created: true }))
+    const wrapper = mountPage()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="evaluation-tab-sampling"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="evaluation-dashboard-total"]').text()).toContain('4')
+    expect(wrapper.get('[data-testid="evaluation-dashboard-completion"]').text()).toContain('75.0%')
+    expect(wrapper.get('[data-testid="evaluation-dashboard-judged"]').text()).toContain('2')
+    expect(wrapper.get('[data-testid="evaluation-dashboard-auto-avg"]').text()).toContain('0.8000')
+    expect(wrapper.get('[data-testid="evaluation-dashboard-cost"]').text()).toContain('$0.0020')
+    expect(wrapper.get('[data-testid="evaluation-dashboard-by-source"]').text()).toContain('公开知识库')
+    expect(wrapper.get('[data-testid="evaluation-dashboard-auto-dist"]').text()).toContain('0.8-1.0')
+    expect(wrapper.get('[data-testid="evaluation-dashboard-manual-dist"]').text()).toContain('4')
+    expect(wrapper.find('[data-testid="evaluation-regression-alert-5"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="evaluation-sample-row-30"]').text()).toContain('deepseek-v4-flash')
+
+    const vm = wrapper.vm as unknown as {
+      dashboardWindowDays: number
+      dashboardSource: string
+      dashboardDatasetId: number
+      loadDashboard: () => Promise<void>
+      checkRegressionAlert: () => Promise<void>
+    }
+    vm.dashboardWindowDays = 30
+    vm.dashboardSource = 'chat'
+    vm.dashboardDatasetId = 1
+    await vm.loadDashboard()
+    expect(apiMocks.getSamplingDashboard).toHaveBeenLastCalledWith({
+      window_days: 30,
+      source: 'chat',
+      dataset_id: 1
+    })
+
+    await wrapper.get('[data-testid="evaluation-regression-check"]').trigger('click')
+    await flushPromises()
+    expect(apiMocks.checkRegressionAlert).toHaveBeenCalledWith({ source: 'chat', dataset_id: 1 })
+    expect(wrapper.get('[data-testid="evaluation-regression-notice"]').text()).toContain('已触发回归告警')
   })
 })
 

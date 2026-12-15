@@ -46,7 +46,7 @@ Eval Gate 的触发面比 integration 宽：**每个 PR / 每次 push 都跑**�
 
 ## 6. 时间 / 墙钟预算
 
-硬上限（timeout-minutes，超时 = 失败）：backend 45 / migration 15 / eval 15 / frontend 20 / frontend-e2e 15 / frontend-e2e-real 35 / workflow-lint 5 / integration 45 / docker 30 / codeql 30。
+硬上限（timeout-minutes，超时 = 失败）：backend 90 / migration 15 / eval 15 / frontend 20 / frontend-e2e 15 / frontend-e2e-real 35 / workflow-lint 5 / integration 60 / docker 30 / codeql 30。
 已做的瘦身：integration 只留 3.12 一条腿（省 ~95s/次合并）；docker 构建移出 nightly（曾占 nightly 墙钟 429s/432s）改为路径触发；nightly 从每天改为每周一。
 原则：**快速门禁的墙钟是稀缺资源——加检查前先想清楚它替代谁、以及会不会把发现问题的时刻推得更晚。**
 

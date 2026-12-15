@@ -81,6 +81,7 @@ from app.models.chat import (
     MessageType,
 )
 from app.models.user import User
+from app.services import eval_online_loop_service
 from app.services.approval_inbox_service import is_org_approval_supervisor
 from app.services.llm_settings_service import resolve_for_user
 from app.services.organization_settings_service import organization_settings_service
@@ -804,6 +805,7 @@ async def agent_chat(
 
             # Run agent
             answers = FinalAnswerAccumulator()
+            agent_sample_context: list[str] = []
             # 个人 AI 模型设置（本批）：用户选择 provider/model/key 后，PER loop
             # 的真实 LLM 调用使用该配置；未配置/无效时回退服务端默认。
             llm_resolution = await resolve_for_user(db, current_user)
@@ -825,8 +827,31 @@ async def agent_chat(
                 last_event_type = event.type
                 sse_data = public_agent_event_data(event)
                 emitter.bind(getattr(event, "task_id", None))
+                if (
+                    event.type == "tool_result"
+                    and getattr(event, "tool_name", "")
+                    in ("search_knowledge_base", "vector_search")
+                    and getattr(event, "content", "")
+                ):
+                    agent_sample_context.append(str(event.content)[:4000])
                 yield await emitter.emit(event.type, sse_data)
                 answers.add(event)
+
+            # 批次八十三：Agent 成功完成 → 后台在线采样（失败/暂停/取消不采）。
+            if _final_save_allowed(last_event_type, answers) and answers.answer.strip():
+                agent_ref = answers.task_id or resolve_request_id(request) or uuid.uuid4().hex
+                eval_online_loop_service.schedule_production_sample(
+                    organization_id=effective_org_id,
+                    source="agent",
+                    run_ref=f"agent:{agent_ref}",
+                    source_ref=answers.task_id or None,
+                    user_id=current_user.id,
+                    payload=eval_online_loop_service.sanitize_sample_payload(
+                        input_text=body.query,
+                        answer=answers.answer,
+                        context=agent_sample_context,
+                    ),
+                )
 
             # Save interaction to session (user query + assistant response)
             # HITL：暂停（approval_required）/取消（run_cancelled）不是"完成"——
