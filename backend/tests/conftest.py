@@ -1,5 +1,6 @@
 """Pytest 配置与公共 fixture。"""
 
+import faulthandler
 import os
 import sys
 
@@ -60,6 +61,22 @@ if os.path.isdir(_TIKTOKEN_CACHE):
 # 应用测试环境变量
 for k, v in _TEST_ENV.items():
     os.environ.setdefault(k, v)
+
+# 单测阻塞看门狗（PR #861）：CI 的 3.11 腿曾因跨测试状态导致 lifespan/MCP 用例
+# 在事件循环中永久等待，白耗 120 分钟 job 上限且没有现场。每个用例开始前装入
+# faulthandler 定时器，180s 未结束即打印全部线程栈并退出进程；用例结束（含全部
+# fixture teardown）后取消。不改变任何断言/超时语义，只把无限等待收敛为有栈
+# 可查的快速失败。
+_TEST_WATCHDOG_SECONDS = 180
+
+
+@pytest.fixture(autouse=True)
+def _test_hang_watchdog():
+    faulthandler.dump_traceback_later(_TEST_WATCHDOG_SECONDS, exit=True)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 @pytest.fixture(autouse=True)
