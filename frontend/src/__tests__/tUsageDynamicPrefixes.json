@@ -30,6 +30,8 @@
     "evaluationPlatform.sampling.sourceOptions.",
     "evaluationPlatform.sampling.status.",
     "invitations.statuses.",
+    "knowledgeBases.strategies.",
+    "knowledgeBases.strategyHints.",
     "knowledgeSources.itemStatus.",
     "knowledgeSources.runStatusValues.",
     "knowledgeSources.statusValues.",

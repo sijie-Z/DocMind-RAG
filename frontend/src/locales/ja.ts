@@ -650,6 +650,7 @@ export default {
   },
   knowledge: {
     subtitle: '企業ナレッジドキュメントをアップロード・管理します',
+    knowledgeBasesManage: 'ナレッジベース設定',
     viewDetail: '詳細を表示',
     uploadSource: 'アップロード元',
     fileSize: 'ファイルサイズ',
@@ -1226,6 +1227,61 @@ export default {
     footer: {
       copy: '© {year} DocMind · ドキュメント Q&A と契約レビュー',
     },
+  },
+  knowledgeBases: {
+    title: 'ナレッジベース設定',
+    subtitle: 'ナレッジベースを作成・編集し、チャンク戦略とサイズを設定します（再構築後に反映）',
+    refresh: '更新',
+    create: '新規ナレッジベース',
+    edit: '編集',
+    delete: '削除',
+    deleteConfirm: 'ナレッジベース「{name}」を削除しますか？所属ドキュメントは組織の既定ライブラリに戻ります。',
+    cancel: 'キャンセル',
+    save: '保存',
+    loadFailed: 'ナレッジベース一覧の読み込みに失敗しました',
+    retry: '再試行',
+    operationFailed: '操作に失敗しました。しばらくしてから再試行してください',
+    saved: 'ナレッジベースを保存しました',
+    deleted: 'ナレッジベースを削除しました',
+    createTitle: 'ナレッジベースを作成',
+    editTitle: 'ナレッジベースを編集',
+    emptyTitle: 'ナレッジベースがまだありません',
+    emptyDesc: '「新規ナレッジベース」をクリックして作成し、チャンク戦略を設定してください。',
+    chunkSummary: 'チャンク {size} · オーバーラップ {overlap} · 親 {parent}',
+    fields: {
+      name: '名前',
+      namePlaceholder: 'ナレッジベース名を入力',
+      description: '説明',
+      descriptionPlaceholder: '任意：このナレッジベースの用途を記述',
+      strategy: 'チャンク戦略',
+      chunkSize: 'チャンクサイズ（文字）',
+      chunkOverlap: 'チャンクオーバーラップ（文字）',
+      parentChunkSize: '親チャンクサイズ（文字）',
+      overlapHint: 'オーバーラップはチャンクサイズより小さくする必要があります。隣接チャンク間で共通コンテキストを保持します。',
+      parentHint: '親チャンクサイズは parent_child 戦略でのみ有効で、チャンクサイズより大きくする必要があります。'
+    },
+    strategies: {
+      fixed: '固定長',
+      clause: '条項認識',
+      lexical_hash: '意味ハッシュ（既定）',
+      qa: 'Q&A ペア',
+      parent_child: '親子チャンク'
+    },
+    strategyHints: {
+      fixed: 'チャンクサイズとオーバーラップ文字数でスライディング分割します。',
+      clause: '条項・章マーカーで分割し、長すぎる条項はチャンクサイズとオーバーラップで再分割します。',
+      lexical_hash: '既存の条項認識＋ローカルハッシュベクトル意味分割を維持します（現行挙動）。',
+      qa: 'Q:/A:、問/答、FAQ ブロックを認識します。パターンがない場合は条項分割にフォールバックします。',
+      parent_child: '子チャンクを索引化・検索し、ヒット時に有界な親チャンクのコンテキストを展開します。引用は子チャンクのままです。'
+    },
+    errors: {
+      nameRequired: 'ナレッジベース名を入力してください',
+      chunkSizeRange: 'チャンクサイズは 100〜4000 の範囲で指定してください',
+      overlapNegative: 'チャンクオーバーラップは負の値にできません',
+      overlapTooLarge: 'チャンクオーバーラップはチャンクサイズより小さくしてください',
+      parentSizeRange: '親チャンクサイズは 200〜8000 の範囲で指定してください',
+      parentTooSmall: 'parent_child では親チャンクサイズをチャンクサイズより大きくしてください'
+    }
   },
   knowledgeSources: {
     title: 'データソース',
@@ -2965,6 +3021,7 @@ export default {
     knowledgeGraph: 'ナレッジグラフ',
     knowledgeEvalRuns: '評価実行履歴',
     knowledgeSources: 'データソース',
+    knowledgeBases: 'ナレッジベース設定',
     evalRubrics: '回答品質ルーブリック',
     evalRubricRun: 'ルーブリック評価実行',
     answerQualityRuns: '回答品質評価の実行',

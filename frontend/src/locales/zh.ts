@@ -650,6 +650,7 @@ export default {
   },
   knowledge: {
     subtitle: '上传并管理您的企业知识文档',
+    knowledgeBasesManage: '知识库配置',
     uploadSource: '上传来源',
     fileSize: '文件大小',
     processingStatus: '处理状态',
@@ -1224,6 +1225,61 @@ export default {
     footer: {
       copy: '© {year} DocMind · 文档问答与合同核验',
     },
+  },
+  knowledgeBases: {
+    title: '知识库配置',
+    subtitle: '创建和编辑知识库，并按知识库配置切块策略与大小（文档重建后生效）',
+    refresh: '刷新',
+    create: '新建知识库',
+    edit: '编辑',
+    delete: '删除',
+    deleteConfirm: '确定删除知识库「{name}」？库内文档会回到组织级默认库。',
+    cancel: '取消',
+    save: '保存',
+    loadFailed: '知识库列表加载失败',
+    retry: '重试',
+    operationFailed: '操作失败，请稍后重试',
+    saved: '知识库已保存',
+    deleted: '知识库已删除',
+    createTitle: '新建知识库',
+    editTitle: '编辑知识库',
+    emptyTitle: '还没有知识库',
+    emptyDesc: '点击「新建知识库」创建第一个知识库并配置切块策略。',
+    chunkSummary: '块大小 {size} · 重叠 {overlap} · 父块 {parent}',
+    fields: {
+      name: '名称',
+      namePlaceholder: '请输入知识库名称',
+      description: '描述',
+      descriptionPlaceholder: '可选：说明该知识库的用途',
+      strategy: '切块策略',
+      chunkSize: '块大小（字符）',
+      chunkOverlap: '块重叠（字符）',
+      parentChunkSize: '父块大小（字符）',
+      overlapHint: '块重叠必须小于块大小；重叠会在相邻块之间保留公共上下文。',
+      parentHint: '父块大小仅在 parent_child 策略下生效，且必须大于块大小。'
+    },
+    strategies: {
+      fixed: '固定长度',
+      clause: '条款感知',
+      lexical_hash: '语义哈希（默认）',
+      qa: '问答对',
+      parent_child: '父子分块'
+    },
+    strategyHints: {
+      fixed: '按块大小与重叠字符数滑动切分。',
+      clause: '按条款/章节标记切分，超长条款再按块大小与重叠拆分。',
+      lexical_hash: '沿用默认的条款感知 + 本地哈希向量语义切分（保持现有行为）。',
+      qa: '识别 Q:/A:、问/答与 FAQ 问答块；未识别到模式时回退到条款切分。',
+      parent_child: '子块参与检索，命中后展开父块上下文；引用仍指向子块。'
+    },
+    errors: {
+      nameRequired: '请输入知识库名称',
+      chunkSizeRange: '块大小必须在 100–4000 之间',
+      overlapNegative: '块重叠不能为负数',
+      overlapTooLarge: '块重叠必须小于块大小',
+      parentSizeRange: '父块大小必须在 200–8000 之间',
+      parentTooSmall: 'parent_child 策略要求父块大小大于块大小'
+    }
   },
   knowledgeSources: {
     title: '数据源',
@@ -2984,6 +3040,7 @@ export default {
     knowledgeGraph: '知识图谱',
     knowledgeEvalRuns: '评测运行历史',
     knowledgeSources: '数据源',
+    knowledgeBases: '知识库配置',
     evalRubrics: '回答质量评分表',
     evalRubricRun: '评分表评测运行',
     answerQualityRuns: '答案质量评测运行',
