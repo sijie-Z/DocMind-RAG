@@ -12,11 +12,14 @@ Properties shared by every strategy:
 - lossless spans: every chunk maps to a contiguous slice of the source text
   (no synthesized prefixes, so strict citation replay keeps working);
 - bounded: no chunk text exceeds ``chunk_size`` (children for ``parent_child``;
-  parents are bounded by ``parent_chunk_size``).
+  parents are bounded by ``parent_chunk_size``; for ``lexical_hash`` the
+  configured ``chunk_size`` is enforced as a hard cap too — the legacy default
+  ``1200`` keeps byte-identical output wherever it was already within the cap).
 
 The default strategy ``lexical_hash`` is delegated to the existing
-:class:`SemanticChunker` unchanged, so legacy documents/KBs keep byte-identical
-chunking behaviour.
+:class:`SemanticChunker` (with the configured ``chunk_size`` mapped to a hard
+``chunk_max_chars`` cap), so legacy documents/KBs keep byte-identical chunking
+behaviour.
 """
 
 from __future__ import annotations
@@ -315,23 +318,45 @@ def _parse_marked_qa(text: str, config: ChunkConfig) -> list[dict[str, Any]] | N
     start / punctuation / whitespace), so compact single-line forms such as
     ``Q: 问题 A: 答案`` and ``Q1: … A1: … Q2: … A2: …`` split into one chunk per
     question. Returns ``None`` (→ clause fallback) when no Q+A pattern exists.
+
+    批次八十七：单次正则扫描收集 Q/A 标记（旧实现扫描两遍），A 标记与换行
+    位置预排序后用单调双指针判定每个 Q 跨度，整体 O(N)（旧实现
+    ``any(... for am in a_markers)`` 为 O(Q×A)，1 MB QA 文本约 16 s）；输出
+    与旧实现逐字一致。
     """
-    q_markers = [m for m in _QA_INLINE_MARKER_RE.finditer(text) if m.lastgroup == "q"]
-    a_markers = [m for m in _QA_INLINE_MARKER_RE.finditer(text) if m.lastgroup == "a"]
-    if not q_markers or not a_markers:
+    q_markers: list[tuple[int, int]] = []
+    a_positions: list[int] = []
+    for match in _QA_INLINE_MARKER_RE.finditer(text):
+        if match.lastgroup == "q":
+            q_markers.append((match.start(), match.end()))
+        else:
+            a_positions.append(match.start())
+    if not q_markers or not a_positions:
         return None
 
+    newline_positions: list[int] = []
+    nl = text.find("\n")
+    while nl != -1:
+        newline_positions.append(nl)
+        nl = text.find("\n", nl + 1)
+
     spans: list[tuple[int, int]] = []
-    for idx, qm in enumerate(q_markers):
-        start = qm.start()
-        end = q_markers[idx + 1].start() if idx + 1 < len(q_markers) else len(text)
+    a_count = len(a_positions)
+    newline_count = len(newline_positions)
+    a_cursor = 0
+    nl_cursor = 0
+    for idx, (start, q_end) in enumerate(q_markers):
+        end = q_markers[idx + 1][0] if idx + 1 < len(q_markers) else len(text)
         while end > start and text[end - 1].isspace():
             end -= 1
-        has_answer_marker = any(start <= am.start() < end for am in a_markers)
+        while a_cursor < a_count and a_positions[a_cursor] < start:
+            a_cursor += 1
+        has_answer_marker = a_cursor < a_count and a_positions[a_cursor] < end
         # 兼容旧行为：Q 之后若还有非空行（无 A: 标记的普通行）也视为已回答。
-        q_line_end = text.find("\n", qm.end())
-        tail = text[(q_line_end + 1 if q_line_end != -1 else end) : end]
-        if has_answer_marker or tail.strip():
+        while nl_cursor < newline_count and newline_positions[nl_cursor] < q_end:
+            nl_cursor += 1
+        q_line_end = newline_positions[nl_cursor] if nl_cursor < newline_count else -1
+        if has_answer_marker or text[(q_line_end + 1 if q_line_end != -1 else end) : end].strip():
             spans.append((start, end))
     if not spans:
         return None
