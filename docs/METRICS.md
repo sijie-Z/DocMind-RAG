@@ -53,9 +53,9 @@
 
 | 指标 | 值 | 口径 | 命令 | 日期 | 备注 |
 |---|---|---|---|---|---|
-| backend_test_files | 671 | live：`backend/tests` 递归 `test_*.py` 文件数（静态派生；不是 passed/skipped；批次七十四新增 6 个多 Agent 测试文件；批次七十七新增 8 个性能/迁移测试文件；批次七十六新增 1 个注入旁路测试文件；批次七十八新增 7 个身份/通知可靠性测试文件；批次七十九新增 2 个引用完整性测试文件；批次八十新增 7 个可靠性/引用/多 Agent/MFA/安全加固/worker 稳定性测试文件；批次八十一新增 4 个匿名用量/评测用量/解析放大/最终综合注入测试文件；批次八十三新增 6 个在线采样 hook/自动评委/看板与回归告警/迁移 087/API/生产接线测试文件；批次八十四新增 4 个切块配置/切块策略/parent-child 检索/迁移 088 测试文件；批次八十七新增 1 个切块性能/硬上限回归测试文件；批次八十八新增 1 个 worker 跨循环韧性测试文件） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-16 | `docs/facts.json` 同值；通过数以 CI 为唯一真源 |
+| backend_test_files | 673 | live：`backend/tests` 递归 `test_*.py` 文件数（静态派生；不是 passed/skipped；批次七十四新增 6 个多 Agent 测试文件；批次七十七新增 8 个性能/迁移测试文件；批次七十六新增 1 个注入旁路测试文件；批次七十八新增 7 个身份/通知可靠性测试文件；批次七十九新增 2 个引用完整性测试文件；批次八十新增 7 个可靠性/引用/多 Agent/MFA/安全加固/worker 稳定性测试文件；批次八十一新增 4 个匿名用量/评测用量/解析放大/最终综合注入测试文件；批次八十三新增 6 个在线采样 hook/自动评委/看板与回归告警/迁移 087/API/生产接线测试文件；批次八十四新增 4 个切块配置/切块策略/parent-child 检索/迁移 088 测试文件；批次八十七新增 1 个切块性能/硬上限回归测试文件；批次八十八新增 1 个 worker 跨循环韧性测试文件；批次八十六新增 2 个安全 v4 回归测试文件（bound-superuser 租户隔离与 Zip64 预检）） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-16 | `docs/facts.json` 同值；通过数以 CI 为唯一真源 |
 | frontend_test_files | 333 | live：`frontend/src` 递归 `*.spec.ts` / `*.test.ts` / `*.spec.tsx` / `*.test.tsx` 文件数（静态派生；批次七十八新增 1 个通知偏好组件测试文件；批次八十未新增前端测试文件；批次八十四在既有 knowledgeBasesApi 测试内追加用例，未新增测试文件；批次八十八新增 1 个聊天停止按钮测试文件） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-15 | `docs/facts.json` 同值；通过数以 CI 为唯一真源 |
-| test_files_total | 1004 | live：后端 671 + 前端 333（静态测试文件合计） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-16 | 首页 / 架构页引用 954 时以本行为准 |
+| test_files_total | 1006 | live：后端 673 + 前端 333（静态测试文件合计） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-16 | 首页 / 架构页引用 954 时以本行为准 |
 
 ## 4. 引用与边界
 
