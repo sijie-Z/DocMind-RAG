@@ -22,9 +22,11 @@ from app.api.v1.endpoints.notifications import create_notification
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import (
+    get_bound_api_key_org_id,
     get_current_user,
     get_user_org_id,
     is_org_admin,
+    is_platform_admin_unbound,
     permission_required,
     require_organization,
     require_scope,
@@ -189,7 +191,8 @@ async def create_user_admin(
             raise ValidationError("仅支持分配单一组织")
         org_id = body.organization_ids[0] if body.organization_ids else None
         effective_org_id = get_user_org_id(current_user)
-        if org_id is not None and not current_user.is_superuser:
+        # V4-H3：组织绑定超管 Key 只在绑定组织内生效；跨组织创建一律 403。
+        if org_id is not None and not is_platform_admin_unbound(current_user):
             # S3 安全加固：无组织用户不再兜底到 1 号组织，直接 403
             if org_id != await require_organization(current_user, db):
                 raise AuthorizationError("无权在指定组织创建用户")
@@ -248,8 +251,9 @@ async def update_user_admin(
             raise NotFoundError("用户不存在")
         # 安全加固：非超管仅能修改同组织成员；无组织用户一律拒绝（fail closed）。
         # 权限与资源归属共用有效组织，避免 key.org 与 raw primary 分裂。
+        # V4-H3：绑定组织超管 Key 同样受绑定组织边界约束。
         current_org_id = get_user_org_id(current_user)
-        if not current_user.is_superuser and (
+        if not is_platform_admin_unbound(current_user) and (
             current_org_id is None or user.organization_id != current_org_id
         ):
             raise AuthorizationError("无权修改该用户")
@@ -277,7 +281,7 @@ async def update_user_admin(
         if body.organization_ids:
             org_id = body.organization_ids[0]
             # S3 安全加固：无组织用户不再兜底到 1 号组织，直接 403
-            if not current_user.is_superuser and org_id != await require_organization(
+            if not is_platform_admin_unbound(current_user) and org_id != await require_organization(
                 current_user, db
             ):
                 raise AuthorizationError("无权将用户移动到该组织")
@@ -387,15 +391,16 @@ async def reset_user_password_admin(
         # 安全加固：非超管仅能重置同组织成员密码；无组织用户一律拒绝（fail closed）。
         # 先做归属校验，避免跨组织目标暴露「是否平台超管」的枚举 oracle。
         # 权限依赖和资源检查必须使用同一有效组织，尤其是 org-bound API Key。
+        # V4-H3：绑定组织超管 Key 同样受绑定组织边界约束。
         current_org_id = get_user_org_id(current_user)
-        if not current_user.is_superuser and (
+        if not is_platform_admin_unbound(current_user) and (
             current_org_id is None or user.organization_id != current_org_id
         ):
             raise AuthorizationError("无权重置该用户密码")
         # W0-1：非平台管理员不得重置平台超管密码（防同组织 OrgAdmin 接管超管）。
         if user.is_superuser and not current_user.is_superuser:
             raise AuthorizationError("无权重置该用户密码")
-        if not current_user.is_superuser:
+        if not is_platform_admin_unbound(current_user):
             # 密码是全局凭据，primary 同组织并不足够：primary、实际 membership
             # 与任一组织角色关联只要越出当前管理组织，就必须拒绝且不改密码。
             affiliation_ids = await organization_service.resolve_visible_organization_ids(db, user)
@@ -479,8 +484,9 @@ async def admin_reset_user_mfa(
 
         # 归属校验与管理员重置密码同口径：先判归属，再判超管，避免跨组织
         # 目标暴露「是否平台超管」的枚举 oracle。
+        # V4-H3：绑定组织超管 Key 同样只能在绑定组织内重置 MFA。
         current_org_id = get_user_org_id(current_user)
-        if not current_user.is_superuser:
+        if not is_platform_admin_unbound(current_user):
             if current_org_id is None or target.organization_id != current_org_id:
                 raise AuthorizationError("无权重置该用户的 MFA")
             if target.is_superuser:
@@ -567,7 +573,7 @@ async def get_audit_logs(
         # 组织隔离：非超管只能查看同组织的日志；
         # 安全加固（S2）：无组织用户用不存在的组织 ID（-1）兜底，
         # 防止其看到一个包含所有组织日志的列表（与导出接口保持一致）
-        if not current_user.is_superuser:
+        if not is_platform_admin_unbound(current_user):
             stmt = stmt.join(User).where(
                 User.organization_id == _visible_audit_org_id(current_user)
             )
@@ -640,7 +646,7 @@ async def get_audit_log_actions(
     try:
         count_expr = func.count()
         stmt = select(UserActivityLog.action, count_expr).group_by(UserActivityLog.action)
-        if not current_user.is_superuser:
+        if not is_platform_admin_unbound(current_user):
             stmt = stmt.join(User).where(
                 User.organization_id == _visible_audit_org_id(current_user)
             )
@@ -682,7 +688,7 @@ async def export_audit_logs(
         ).join(User)
 
         # 安全加固：与 get_audit_logs 列表接口一致，非超管只能导出自己组织的日志
-        if not current_user.is_superuser:
+        if not is_platform_admin_unbound(current_user):
             stmt = stmt.where(User.organization_id == _visible_audit_org_id(current_user))
 
         if user_id:
@@ -837,7 +843,12 @@ async def get_my_organizations(
     视角（与既有 god-mode 鉴权同口径）。未加入的组织绝不出现在响应里。
     """
     try:
-        if current_user.is_superuser:
+        bound_org_id = get_bound_api_key_org_id(current_user)
+        if bound_org_id is not None:
+            # V4-H3：组织绑定 Key 只返回绑定组织（含超管 Key），不泄露全平台组织列表。
+            bound_org = await db.get(Organization, bound_org_id)
+            organizations = [bound_org] if bound_org is not None else []
+        elif current_user.is_superuser:
             result = await db.execute(select(Organization).order_by(Organization.id))
             organizations = list(result.scalars().all())
         else:
@@ -854,7 +865,9 @@ async def get_my_organizations(
             organizations = list(result.scalars().all())
 
         payload = [_organization_public_dict(org) for org in organizations]
-        current_org_id = current_user.organization_id
+        current_org_id = bound_org_id
+        if current_org_id is None:
+            current_org_id = current_user.organization_id
         if current_org_id is not None and all(org["id"] != current_org_id for org in payload):
             primary_org = await db.get(Organization, current_org_id)
             if primary_org is not None:
@@ -900,6 +913,11 @@ async def switch_my_organization(
         if organization is None:
             raise NotFoundError("组织不存在")
 
+        # V4-H3：绑定组织 Key 先校验绑定组织；即使 owner 是超管也不能用
+        # 绑定 A 的 key 把主组织切换到 B。
+        bound_org_id = get_bound_api_key_org_id(current_user)
+        if bound_org_id is not None and bound_org_id != organization_id:
+            raise AuthorizationError("API Key 绑定组织与目标组织不一致")
         # fail-closed：只有成员关系（或超管）允许切换。当前组织本身允许
         # 幂等重选（历史用户可能没有 user_organization 行）。
         if not user.is_superuser and user.organization_id != organization_id:
@@ -1365,8 +1383,9 @@ async def get_user(
 
     # 组织隔离：不允许查看其他组织的用户（超级管理员除外）；
     # 安全加固：无组织用户一律拒绝（fail closed），不再绕过隔离。
+    # V4-H3：绑定组织超管 Key 只在绑定组织内生效。
     current_org_id = get_user_org_id(current_user)
-    if not current_user.is_superuser:
+    if not is_platform_admin_unbound(current_user):
         if current_org_id is None or user.organization_id != current_org_id:
             raise AuthorizationError("无权查看该用户信息")
 
@@ -1427,7 +1446,7 @@ async def update_user_role(
         # 安全加固：非超管仅能修改同组织成员的角色，禁止跨组织提权。
         # 先做归属校验，避免跨组织目标暴露「是否平台超管」的枚举 oracle。
         current_org_id = get_user_org_id(current_user)
-        if not current_user.is_superuser and (
+        if not is_platform_admin_unbound(current_user) and (
             user.organization_id != current_org_id or current_org_id is None
         ):
             raise AuthorizationError("无权修改该用户的角色")
@@ -1483,8 +1502,9 @@ async def delete_user(
             raise NotFoundError("用户不存在")
         # 安全加固（S2）：与 update_user_role 一致 —— 非超管（或无组织用户）
         # 不得删除别的组织（或其他租户）的用户。
+        # V4-H3：绑定组织超管 Key 只在绑定组织内生效。
         current_org_id = get_user_org_id(current_user)
-        if not current_user.is_superuser and (
+        if not is_platform_admin_unbound(current_user) and (
             current_org_id is None or user.organization_id != current_org_id
         ):
             raise AuthorizationError("无权删除该用户")

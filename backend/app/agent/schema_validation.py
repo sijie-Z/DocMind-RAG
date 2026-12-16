@@ -37,6 +37,28 @@ _UNSET = object()
 _UNRESOLVED = object()
 # 深度上限：明确 fail-closed，避免恶意/异常深参数触发 RecursionError 逃逸。
 _MAX_VALIDATION_DEPTH = 64
+# V4-H2：单次校验最多访问的 schema 节点数 + _is_valid 记忆化，防止嵌套
+# anyOf/oneOf + 本地 $ref 造成指数放大把同步事件循环冻结。超限 fail-closed
+# 为 schema_error，绝不把"校验不了"当成"通过"。
+_MAX_VALIDATION_NODES = 10_000
+
+
+class _ValidationBudgetExceeded(Exception):
+    """Internal signal: schema traversal exceeded the node budget."""
+
+
+class _ValidationContext:
+    __slots__ = ("nodes", "memo")
+
+    def __init__(self) -> None:
+        self.nodes = 0
+        # (id(value), id(schema), frozenset(ref_stack)) -> validity result
+        self.memo: dict[tuple[int, int, frozenset[str]], bool] = {}
+
+    def tick(self) -> None:
+        self.nodes += 1
+        if self.nodes > _MAX_VALIDATION_NODES:
+            raise _ValidationBudgetExceeded
 
 
 @dataclass(frozen=True)
@@ -86,16 +108,23 @@ def prepare_arguments(value: Any, schema: dict[str, Any] | None) -> ArgumentPrep
     normalized = _safe_copy(value)
     if not isinstance(schema, dict):
         return ArgumentPreparation(value=normalized)
+    errors: list[SchemaIssue] = []
+    apply_ctx = _ValidationContext()
     try:
-        normalized = _apply_defaults(normalized, schema, "$", schema)
+        normalized = _apply_defaults(normalized, schema, "$", schema, apply_ctx)
+    except _ValidationBudgetExceeded:
+        errors.append(SchemaIssue("$", "schema validation budget exceeded", "schema_error"))
+        return ArgumentPreparation(value=normalized, errors=errors)
     except RecursionError:
         # 深参数/深 schema：默认值应用超限不致命，校验阶段会给出结构化错误。
         pass
     except Exception:  # noqa: BLE001 — schema quirks must not crash the call path
         pass
-    errors: list[SchemaIssue] = []
+    validate_ctx = _ValidationContext()
     try:
-        _validate_value(normalized, schema, "$", schema, errors, set())
+        _validate_value(normalized, schema, "$", schema, errors, set(), 0, validate_ctx)
+    except _ValidationBudgetExceeded:
+        errors.append(SchemaIssue("$", "schema validation budget exceeded", "schema_error"))
     except RecursionError:
         errors.append(SchemaIssue("$", "argument nesting too deep", "max_depth_exceeded"))
     except Exception:  # noqa: BLE001 — validator failure must fail closed, not escape
@@ -115,8 +144,11 @@ def validate_against_schema(value: Any, schema: dict[str, Any]) -> tuple[bool, s
     if not isinstance(schema, dict):
         return True, ""
     errors: list[SchemaIssue] = []
+    ctx = _ValidationContext()
     try:
-        _validate_value(value, schema, "$", schema, errors, set())
+        _validate_value(value, schema, "$", schema, errors, set(), 0, ctx)
+    except _ValidationBudgetExceeded:
+        return False, "schema validation budget exceeded"
     except RecursionError:
         return False, "argument nesting too deep"
     except Exception:  # noqa: BLE001 — output validation is fail-closed too
@@ -142,7 +174,16 @@ def _safe_copy(value: Any) -> Any:
         return value
 
 
-def _apply_defaults(value: Any, schema: Any, path: str, root: dict[str, Any]) -> Any:
+def _apply_defaults(
+    value: Any,
+    schema: Any,
+    path: str,
+    root: dict[str, Any],
+    ctx: _ValidationContext | None = None,
+) -> Any:
+    if ctx is None:
+        ctx = _ValidationContext()
+    ctx.tick()
     schema = _resolve_ref(schema, root)
     if schema is _UNRESOLVED or not isinstance(schema, dict):
         return value
@@ -152,13 +193,13 @@ def _apply_defaults(value: Any, schema: Any, path: str, root: dict[str, Any]) ->
     all_of = schema.get("allOf")
     if isinstance(all_of, list):
         for branch in all_of:
-            value = _apply_defaults(value, branch, path, root)
+            value = _apply_defaults(value, branch, path, root, ctx)
     for keyword in ("anyOf", "oneOf"):
         branches = schema.get(keyword)
         if isinstance(branches, list):
-            branch = _select_default_branch(value, branches, root)
+            branch = _select_default_branch(value, branches, root, ctx)
             if branch is not None:
-                value = _apply_defaults(value, branch, path, root)
+                value = _apply_defaults(value, branch, path, root, ctx)
 
     if isinstance(value, dict):
         properties = schema.get("properties")
@@ -169,7 +210,7 @@ def _apply_defaults(value: Any, schema: Any, path: str, root: dict[str, Any]) ->
                     continue
                 if name in value:
                     value[name] = _apply_defaults(
-                        value[name], prop_schema, _child_path(path, name), root
+                        value[name], prop_schema, _child_path(path, name), root, ctx
                     )
                 elif isinstance(prop_schema, dict) and "default" in prop_schema:
                     value[name] = _apply_defaults(
@@ -177,6 +218,7 @@ def _apply_defaults(value: Any, schema: Any, path: str, root: dict[str, Any]) ->
                         prop_schema,
                         _child_path(path, name),
                         root,
+                        ctx,
                     )
         additional = schema.get("additionalProperties")
         if isinstance(additional, dict):
@@ -184,27 +226,35 @@ def _apply_defaults(value: Any, schema: Any, path: str, root: dict[str, Any]) ->
             for name in list(value):
                 if name not in known:
                     value[name] = _apply_defaults(
-                        value[name], additional, _child_path(path, name), root
+                        value[name], additional, _child_path(path, name), root, ctx
                     )
     elif isinstance(value, list):
         items = schema.get("items")
         if isinstance(items, dict):
             for index, item in enumerate(value):
-                value[index] = _apply_defaults(item, items, f"{path}[{index}]", root)
+                value[index] = _apply_defaults(item, items, f"{path}[{index}]", root, ctx)
         elif isinstance(items, list):
             for index, item_schema in enumerate(items):
                 if index < len(value):
                     value[index] = _apply_defaults(
-                        value[index], item_schema, f"{path}[{index}]", root
+                        value[index], item_schema, f"{path}[{index}]", root, ctx
                     )
     return value
 
 
-def _select_default_branch(value: Any, branches: list[Any], root: dict[str, Any]) -> Any | None:
+def _select_default_branch(
+    value: Any,
+    branches: list[Any],
+    root: dict[str, Any],
+    ctx: _ValidationContext | None = None,
+) -> Any | None:
     """Return the single branch whose declared type matches ``value`` (or None)."""
 
+    if ctx is None:
+        ctx = _ValidationContext()
     candidates: list[Any] = []
     for branch in branches:
+        ctx.tick()
         resolved = _resolve_ref(branch, root)
         if resolved is _UNRESOLVED or not isinstance(resolved, dict):
             continue
@@ -231,10 +281,14 @@ def _validate_value(
     errors: list[SchemaIssue],
     ref_stack: set[str],
     depth: int = 0,
+    ctx: _ValidationContext | None = None,
 ) -> None:
+    if ctx is None:
+        ctx = _ValidationContext()
     if depth > _MAX_VALIDATION_DEPTH:
         errors.append(SchemaIssue(path, "argument nesting too deep", "max_depth_exceeded"))
         return
+    ctx.tick()
     schema = _resolve_ref(schema, root, ref_stack)
     if schema is _UNRESOLVED:
         # 不可解析的 $ref：fail-closed，绝不把"校验不了"当成"通过"。
@@ -246,19 +300,20 @@ def _validate_value(
     # ── Boolean/combinator schemas ──
     if "allOf" in schema and isinstance(schema["allOf"], list):
         for option in schema["allOf"]:
-            _validate_value(value, option, path, root, errors, ref_stack, depth + 1)
+            _validate_value(value, option, path, root, errors, ref_stack, depth + 1, ctx)
 
     if "anyOf" in schema and isinstance(schema["anyOf"], list):
         if not any(
-            _is_valid(value, option, root, ref_stack, depth + 1) for option in schema["anyOf"]
+            _is_valid(value, option, root, ref_stack, depth + 1, ctx) for option in schema["anyOf"]
         ):
             errors.append(SchemaIssue(path, "value does not match anyOf", "anyof_mismatch"))
             return
 
     if "oneOf" in schema and isinstance(schema["oneOf"], list):
-        matches = sum(
-            1 for option in schema["oneOf"] if _is_valid(value, option, root, ref_stack, depth + 1)
-        )
+        matches = 0
+        for option in schema["oneOf"]:
+            if _is_valid(value, option, root, ref_stack, depth + 1, ctx):
+                matches += 1
         if matches != 1:
             errors.append(
                 SchemaIssue(
@@ -295,9 +350,9 @@ def _validate_value(
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         _validate_number(value, schema, path, errors)
     if isinstance(value, dict):
-        _validate_object(value, schema, path, root, errors, ref_stack, depth)
+        _validate_object(value, schema, path, root, errors, ref_stack, depth, ctx)
     if isinstance(value, list):
-        _validate_array(value, schema, path, root, errors, ref_stack, depth)
+        _validate_array(value, schema, path, root, errors, ref_stack, depth, ctx)
 
 
 def _validate_string(
@@ -373,6 +428,7 @@ def _validate_object(
     errors: list[SchemaIssue],
     ref_stack: set[str],
     depth: int,
+    ctx: _ValidationContext,
 ) -> None:
     required = schema.get("required")
     if isinstance(required, list):
@@ -410,6 +466,7 @@ def _validate_object(
                     errors,
                     ref_stack,
                     depth + 1,
+                    ctx,
                 )
 
     if isinstance(properties, dict):
@@ -423,6 +480,7 @@ def _validate_object(
                     errors,
                     ref_stack,
                     depth + 1,
+                    ctx,
                 )
 
     if "minProperties" in schema and len(value) < schema["minProperties"]:
@@ -451,6 +509,7 @@ def _validate_array(
     errors: list[SchemaIssue],
     ref_stack: set[str],
     depth: int,
+    ctx: _ValidationContext,
 ) -> None:
     if "minItems" in schema and len(value) < schema["minItems"]:
         errors.append(
@@ -471,7 +530,9 @@ def _validate_array(
     items = schema.get("items")
     if isinstance(items, dict):
         for index, item in enumerate(value):
-            _validate_value(item, items, f"{path}[{index}]", root, errors, ref_stack, depth + 1)
+            _validate_value(
+                item, items, f"{path}[{index}]", root, errors, ref_stack, depth + 1, ctx
+            )
     elif isinstance(items, list):
         for index, item_schema in enumerate(items):
             if index < len(value):
@@ -483,6 +544,7 @@ def _validate_array(
                     errors,
                     ref_stack,
                     depth + 1,
+                    ctx,
                 )
 
 
@@ -497,10 +559,19 @@ def _is_valid(
     root: dict[str, Any],
     ref_stack: set[str],
     depth: int = 0,
+    ctx: _ValidationContext | None = None,
 ) -> bool:
+    if ctx is None:
+        ctx = _ValidationContext()
+    key = (id(value), id(schema), frozenset(ref_stack))
+    cached = ctx.memo.get(key)
+    if cached is not None:
+        return cached
     probe: list[SchemaIssue] = []
-    _validate_value(value, schema, "$", root, probe, set(ref_stack), depth)
-    return not probe
+    _validate_value(value, schema, "$", root, probe, set(ref_stack), depth, ctx)
+    result = not probe
+    ctx.memo[key] = result
+    return result
 
 
 def _resolve_ref(schema: Any, root: dict[str, Any], ref_stack: set[str] | None = None) -> Any:

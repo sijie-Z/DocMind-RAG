@@ -25,7 +25,7 @@ from app.core.security import (
     get_current_user,
     get_user_org_id,
     is_org_admin,
-    is_platform_admin,
+    is_platform_admin_unbound,
     require_organization,
 )
 from app.core.time_utils import utcnow
@@ -57,6 +57,11 @@ from app.services.workflow_graph import (
     WorkflowGraphValidationError,
     preflight_workflow_graph,
     validate_workflow_graph,
+)
+from app.services.workflow_provenance import (
+    TRIGGER_CREATOR_MARKER,
+    TRIGGER_ID_MARKER,
+    strip_reserved_input_keys,
 )
 from app.services.workflow_run_service import (
     checkpoint_pause_info,
@@ -153,11 +158,12 @@ def _workspace_session_from_input(input_data: Any) -> str | None:
 async def _apply_workflow_scope(db: AsyncSession, stmt, current_user: User, org_id: int):
     """租户边界（A2 P0）+ 组织内可见性（W0-1 per-org 管理员）。
 
-    - 平台超管：全局可见（调用方不传 org_id）；
+    - 未绑定平台超管：全局可见（调用方不传 org_id）；
     - 组织管理员（OrgAdmin 组织角色）：本组织全部工作流；
     - 普通用户（含仅 users.role='admin' 的账号）：本组织内仅自己创建的工作流。
+    - 组织绑定超管 Key（V4-H3）：只在绑定组织内拥有管理员视图，不得跨租户。
     """
-    if is_platform_admin(current_user):
+    if is_platform_admin_unbound(current_user):
         return stmt
     stmt = stmt.where(Workflow.organization_id == org_id)
     if not await is_org_admin(db, current_user, org_id):
@@ -186,7 +192,7 @@ async def _get_visible_workflow(
     if only_active:
         stmt = stmt.where(Workflow.is_active)
     effective_org_id: int | None = None
-    if not current_user.is_superuser:
+    if not is_platform_admin_unbound(current_user):
         effective_org_id = await require_organization(current_user, db)
         if management:
             stmt = stmt.where(Workflow.organization_id == effective_org_id)
@@ -210,7 +216,7 @@ async def _require_version_admin(
     读作用域已保证调用者能看到该工作流；普通创建者能读但不能发布/回滚（403），
     跨组织在读作用域阶段已被 404 拦下。
     """
-    if is_platform_admin(current_user):
+    if is_platform_admin_unbound(current_user):
         return
     org_id = effective_org_id if effective_org_id is not None else workflow.organization_id
     if org_id is None or workflow.organization_id != org_id:
@@ -368,11 +374,17 @@ def _preflight_raw_flow(raw: Any) -> None:
 # 运行记录会被删除/重试覆盖（trigger delete、test-fire、scheduler retry），
 # 仅靠 workflow_trigger_runs.execution_id 会让旧执行变成「无人认领」而回落到
 # 默认可见——工作流作者即可读到管理员触发器输出。标记随执行记录本身持久化。
-_TRIGGER_CREATOR_MARKER = "_workflow_trigger_creator"
-_TRIGGER_ID_MARKER = "_workflow_trigger_id"
+# V4-H1：标记只允许服务端写入；所有客户端可控输入/映射先剥离保留键。
+_TRIGGER_CREATOR_MARKER = TRIGGER_CREATOR_MARKER
+_TRIGGER_ID_MARKER = TRIGGER_ID_MARKER
+_MAX_PARENT_PROVENANCE_HOPS = 64
 
 
 def _trigger_marker_creator(execution: WorkflowExecution) -> int | None:
+    # V4-H1：子执行（parent_execution_id 非空）的 input_data 由子流程映射产生，
+    # 永不信任其自带标记；归属只沿服务端父链继承。
+    if _strict_int_id(getattr(execution, "parent_execution_id", None)) is not None:
+        return None
     data = execution.input_data
     if not isinstance(data, dict):
         return None
@@ -406,25 +418,107 @@ async def _run_trigger_creators(db: AsyncSession, execution_ids: list[int]) -> d
     }
 
 
+async def _resolve_parent_trigger_creators(
+    db: AsyncSession, child_executions: list[WorkflowExecution]
+) -> dict[int, int]:
+    """子执行归属：沿服务端拥有的 ``parent_execution_id`` 链回溯父执行。
+
+    V4-H1：子执行为子流程 inputMapping 产生，其 ``input_data`` 可能被作者
+    写入历史伪造标记；因此绝不以子执行自身标记为准。只有父链上的
+    ``WorkflowTriggerRun`` 关联或根执行（无 parent）的服务端标记才可信。
+    悬空/成环父链 → 无触发器归属（不会授予创建者/管理员可见性）。
+    """
+    resolved: dict[int, int] = {}
+    frontier: dict[int, WorkflowExecution] = {}
+    seen: set[int] = set()
+    for execution in child_executions:
+        ex_id = _strict_int_id(getattr(execution, "id", None))
+        if ex_id is None:
+            continue
+        frontier[ex_id] = execution
+    for _ in range(_MAX_PARENT_PROVENANCE_HOPS):
+        if not frontier:
+            break
+        node_ids: list[int] = []
+        for node in frontier.values():
+            node_id = _strict_int_id(getattr(node, "id", None))
+            if node_id is not None:
+                node_ids.append(node_id)
+        run_creators = await _run_trigger_creators(db, node_ids)
+        next_parent_ids: dict[int, int] = {}
+        for original_id, node in frontier.items():
+            node_id = _strict_int_id(getattr(node, "id", None))
+            if node_id in run_creators:
+                resolved[original_id] = run_creators[node_id]
+                continue
+            parent_id = _strict_int_id(getattr(node, "parent_execution_id", None))
+            if parent_id is None:
+                marker = _trigger_marker_creator(node)
+                if marker is not None:
+                    resolved[original_id] = marker
+                continue
+            if parent_id in seen:
+                continue
+            next_parent_ids[original_id] = parent_id
+        if not next_parent_ids:
+            break
+        seen.update(next_parent_ids.values())
+        rows = (
+            (
+                await db.execute(
+                    select(WorkflowExecution).where(
+                        WorkflowExecution.id.in_(set(next_parent_ids.values()))
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        parents = {
+            int(row.id): row for row in rows if _strict_int_id(getattr(row, "id", None)) is not None
+        }
+        frontier = {}
+        for original_id, parent_id in next_parent_ids.items():
+            parent = parents.get(parent_id)
+            if parent is not None:
+                frontier[original_id] = parent
+    return resolved
+
+
 async def _trigger_execution_creators(
     db: AsyncSession, executions: list[WorkflowExecution]
 ) -> dict[int, int]:
-    """执行 id → 触发器创建者 id（运行关联优先，持久标记兜底）。
+    """执行 id → 触发器创建者 id（运行关联优先，服务端标记兜底）。
 
     批次七十五 H-04：触发器执行以工作流所有者身份运行（最小权限），且执行
     记录只对触发器创建者/组织管理员可见。``workflow_trigger_runs`` 关联可能
     因触发器删除、test-fire 尚未建运行行、调度重试覆盖而缺失，因此执行
     创建时同时写入 input_data 标记，保证任何路径都不会回落到默认可见。
+
+    V4-H1：子执行（``parent_execution_id`` 非空）不从自身 input_data 读取
+    标记，而是通过服务端父链继承父执行的触发器归属，避免作者用子流程
+    ``inputMapping`` 伪造创建者后读取管理员代执行输出。
     """
     if not executions:
         return {}
     creators = await _run_trigger_creators(db, [execution.id for execution in executions])
+    root_executions: list[WorkflowExecution] = []
+    child_executions: list[WorkflowExecution] = []
     for execution in executions:
         if execution.id in creators:
             continue
+        parent_id = _strict_int_id(getattr(execution, "parent_execution_id", None))
+        own_id = _strict_int_id(getattr(execution, "id", None))
+        if parent_id is not None and (own_id is None or parent_id != own_id):
+            child_executions.append(execution)
+        else:
+            root_executions.append(execution)
+    for execution in root_executions:
         marker = _trigger_marker_creator(execution)
         if marker is not None:
             creators[execution.id] = marker
+    if child_executions:
+        creators.update(await _resolve_parent_trigger_creators(db, child_executions))
     return creators
 
 
@@ -435,7 +529,7 @@ async def _assert_trigger_execution_visible(
     org_id: int | None,
 ) -> None:
     """触发器执行的额外可见性：创建者 / 组织管理员 / 平台超管。"""
-    if current_user.is_superuser:
+    if is_platform_admin_unbound(current_user):
         return
     creators = await _trigger_execution_creators(db, [execution])
     creator_id = creators.get(execution.id)
@@ -523,7 +617,7 @@ async def _get_visible_execution(
     execution = result.scalar_one_or_none()
     if not execution:
         raise NotFoundError(detail="执行记录不存在")
-    if current_user.is_superuser:
+    if is_platform_admin_unbound(current_user):
         workflow = (
             await db.execute(select(Workflow).where(Workflow.id == execution.workflow_id))
         ).scalar_one_or_none()
@@ -744,10 +838,13 @@ def _make_subworkflow_runner(
         cancel_check: Any,
         **_kwargs: Any,
     ) -> dict[str, Any]:
+        # V4-H1：子流程 runner 入口再次剥离保留键（纵深防御；引擎侧已过滤）。
+        if isinstance(child_input, dict):
+            child_input = strip_reserved_input_keys(child_input)
         async with lock:
             async with _db_scope(db) as session:
                 stmt = select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active)
-                if not current_user.is_superuser:
+                if not is_platform_admin_unbound(current_user):
                     if effective_org_id is None:
                         raise PermissionError("调用者缺少组织上下文")
                     stmt = await _apply_workflow_scope(
@@ -869,6 +966,15 @@ def _make_subworkflow_runner(
                 )
                 child_status = result.get("status")
                 if child_status == "paused":
+                    # V4-L14：子流程暂停转 failed 时不得把恢复令牌持久化到输出。
+                    safe_paused_output = dict(result) if isinstance(result, dict) else result
+                    if isinstance(safe_paused_output, dict):
+                        safe_paused_output.pop("resume_token", None)
+                        pause_info = safe_paused_output.get("pause")
+                        if isinstance(pause_info, dict):
+                            pause_info = dict(pause_info)
+                            pause_info.pop("resume_token", None)
+                            safe_paused_output["pause"] = pause_info
                     await session.execute(
                         update(WorkflowExecution)
                         .where(WorkflowExecution.id == child_execution_id)
@@ -876,7 +982,7 @@ def _make_subworkflow_runner(
                             status="failed",
                             error_message="子流程在审批节点暂停；嵌套审批暂不支持",
                             completed_at=utcnow(),
-                            output_data=result,
+                            output_data=safe_paused_output,
                         )
                     )
                     await session.commit()
@@ -997,7 +1103,7 @@ async def list_workflows(
 ):
     """获取工作流列表"""
     conditions = [Workflow.is_active]
-    if not current_user.is_superuser:
+    if not is_platform_admin_unbound(current_user):
         org_id = await require_organization(current_user, db)
         conditions.append(Workflow.organization_id == org_id)
         if not await is_org_admin(db, current_user, org_id):
@@ -1114,7 +1220,7 @@ async def list_executions(
     if workflow_id is not None:
         stmt = stmt.where(WorkflowExecution.workflow_id == workflow_id)
 
-    if not current_user.is_superuser:
+    if not is_platform_admin_unbound(current_user):
         org_id = await require_organization(current_user, db)
         visible = await _apply_workflow_scope(db, select(Workflow.id), current_user, org_id)
         # 软删工作流（is_active=False）不在列表/不可执行，其历史也不该从
@@ -1131,7 +1237,7 @@ async def list_executions(
 
     # 批次八十 H04：非管理员列表只展示自己发起的执行 / 自己创建的触发器
     # 运行（与详情同一主体口径）。total 仍是 SQL 计数，仅用于分页提示。
-    if not current_user.is_superuser:
+    if not is_platform_admin_unbound(current_user):
         creators = await _trigger_execution_creators(db, [e for e, _ in rows])
         admin = await is_org_admin(db, current_user, org_id)
         original_rows = rows
@@ -1184,7 +1290,7 @@ async def get_workflow(
     # A4 生命周期：软删（is_active=False）后的工作流对详情不可见——与列表/执行
     # 端点同一口径，统一返回 404（不泄露存在性），避免软删后仍可被读取/深链。
     stmt = select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active)
-    if not current_user.is_superuser:
+    if not is_platform_admin_unbound(current_user):
         org_id = await require_organization(current_user, db)
         stmt = await _apply_workflow_scope(db, stmt, current_user, org_id)
     result = await db.execute(stmt)
@@ -1219,7 +1325,7 @@ async def update_workflow(
     # A4 生命周期：软删后的工作流不可再被 PUT 修改——否则「删除」只是从列表
     # 消失，仍可被写回（is_active 也可被 update_data 直接翻回 True）。
     stmt = select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active)
-    if not current_user.is_superuser:
+    if not is_platform_admin_unbound(current_user):
         org_id = await require_organization(current_user, db)
         stmt = await _apply_workflow_scope(db, stmt, current_user, org_id)
     result = await db.execute(stmt)
@@ -1496,7 +1602,7 @@ async def delete_workflow(
 ):
     """删除工作流（软删除）"""
     stmt = select(Workflow).where(Workflow.id == workflow_id)
-    if not current_user.is_superuser:
+    if not is_platform_admin_unbound(current_user):
         org_id = await require_organization(current_user, db)
         stmt = await _apply_workflow_scope(db, stmt, current_user, org_id)
     result = await db.execute(stmt)
@@ -1527,7 +1633,7 @@ async def execute_workflow(
 ):
     """执行工作流 - 支持流式和非流式两种模式"""
     stmt = select(Workflow).where(Workflow.id == workflow_id, Workflow.is_active)
-    if current_user.is_superuser:
+    if is_platform_admin_unbound(current_user):
         effective_org_id = get_user_org_id(current_user)
     else:
         effective_org_id = await require_organization(current_user, db)
@@ -1554,8 +1660,8 @@ async def execute_workflow(
         db, effective_org_id, user=current_user, request=request
     )
 
-    # 从请求体获取输入数据
-    input_data = body if body else {}
+    # 从请求体获取输入数据（V4-H1：剥离客户端伪造的触发器保留键）
+    input_data = strip_reserved_input_keys(body if isinstance(body, dict) else {})
 
     # 安全修复（R0）：知识库检索范围由服务端根据认证用户推导（参考 /knowledge/search），
     # 忽略请求体中客户端可传的 organization_id，防止跨租户读取。
@@ -2185,7 +2291,7 @@ async def list_paused_executions(
     if workflow_id is not None:
         stmt = stmt.where(WorkflowExecution.workflow_id == workflow_id)
     paused_admin = False
-    if not current_user.is_superuser:
+    if not is_platform_admin_unbound(current_user):
         org_id = await require_organization(current_user, db)
         visible = await _apply_workflow_scope(db, select(Workflow.id), current_user, org_id)
         visible = visible.where(Workflow.is_active.is_(True))
@@ -2202,7 +2308,7 @@ async def list_paused_executions(
     items: list[dict[str, Any]] = []
     for execution, workflow_name in rows:
         creator_id = trigger_creators.get(execution.id)
-        if not current_user.is_superuser and not paused_admin:
+        if not is_platform_admin_unbound(current_user) and not paused_admin:
             if creator_id is not None:
                 if creator_id != current_user.id:
                     continue
@@ -2661,7 +2767,7 @@ async def get_execution(
 
     # 权限校验（A2 租户边界）：非超管必须同时满足「工作流属于本组织」
     # 与「组织管理员或创建者本人」，否则一律 404（不泄露跨组织记录的存在性）。
-    if not current_user.is_superuser:
+    if not is_platform_admin_unbound(current_user):
         org_id = await require_organization(current_user, db)
         workflow_stmt = select(Workflow).where(Workflow.id == execution.workflow_id)
         workflow_stmt = await _apply_workflow_scope(db, workflow_stmt, current_user, org_id)

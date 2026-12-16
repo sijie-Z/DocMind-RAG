@@ -97,6 +97,8 @@ _PPTX_SLIDE_HEADER = "【幻灯片 {number}】"
 # 中央目录可以伪造，因此真正的成员读取统一走 _read_zip_member_bounded 的
 # 分块读取 + 实际字节上限（纵深防御），绝不裸 zf.read(untrusted)。
 _OOXML_MAX_ENTRIES = 2048
+_OOXML_MIN_CD_RECORD_BYTES = 46  # 中央目录文件头最小固定长度（无名称/extra/comment）
+_OOXML_MAX_CD_FILENAME_BYTES = 255  # 合法 OOXML 条目名的保守上限
 _OOXML_MAX_ENTRY_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
 _OOXML_MAX_TOTAL_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 _OOXML_MAX_COMPRESSION_RATIO = 200
@@ -1304,8 +1306,48 @@ def _enforce_extracted_chars(text: str, *, parser: str) -> str:
     return text
 
 
+def _validate_ooxml_central_directory_budget(entries: int, cd_size: int, file_size: int) -> None:
+    """V4-H4：按 EOCD/Zip64 的 entries + cd_size 双重约束中央目录预算。
+
+    ``zipfile.ZipFile._RealGetContents`` 按 ``size_cd`` 循环解析中央目录，
+    **不按 entries 停止**：伪造 ``entries=1`` + 巨大 ``cd_size`` 可在
+    ``infolist()`` 阶段生成百万个 ZipInfo 造成 OOM。这里必须在构造 ZipFile
+    之前同时限制：
+    - 声明条目数 <= _OOXML_MAX_ENTRIES；
+    - cd_size 不超上限：每条记录最小 46 字节固定头 + 保守文件名上限；
+    - 声明 entries 必须放得进 cd_size（entries*46 <= cd_size）；
+    - cd_size 不可能超过文件本身大小。
+    """
+    max_entries = int(_OOXML_MAX_ENTRIES)
+    if entries > max_entries:
+        raise _limit_error(
+            f"OOXML 条目数超过上限（{entries} > {max_entries}）",
+            limit_type="ooxml_max_entries",
+            limit=max_entries,
+        )
+    if cd_size < 0 or cd_size > file_size:
+        raise _limit_error(
+            "OOXML 中央目录大小非法（超出文件范围），拒绝解析",
+            limit_type="ooxml_max_entries",
+            limit=max_entries,
+        )
+    max_cd_bytes = max_entries * (_OOXML_MIN_CD_RECORD_BYTES + _OOXML_MAX_CD_FILENAME_BYTES)
+    if cd_size > max_cd_bytes:
+        raise _limit_error(
+            f"OOXML 中央目录超过上限（cd_size={cd_size} > {max_cd_bytes} 字节）",
+            limit_type="ooxml_max_entries",
+            limit=max_entries,
+        )
+    if entries * _OOXML_MIN_CD_RECORD_BYTES > cd_size:
+        raise _limit_error(
+            f"OOXML 中央目录与条目数不一致（entries={entries}, cd_size={cd_size}）",
+            limit_type="ooxml_max_entries",
+            limit=max_entries,
+        )
+
+
 def _preflight_zip_entry_count(file_path: str) -> None:
-    """H-07：在构造 ``zipfile.ZipFile`` 之前按 EOCD/Zip64 预扫条目数。
+    """H-07 / V4-H4：在构造 ``zipfile.ZipFile`` 之前按 EOCD/Zip64 预扫条目数。
 
     ``ZipFile`` 会先完整解析中央目录再返回 ``infolist()``；一个伪造了百万
     条目的中央目录可在条目数检查之前就吃掉大量内存。这里只读文件尾部
@@ -1313,9 +1355,12 @@ def _preflight_zip_entry_count(file_path: str) -> None:
 
     强化校验（复审）：
     - EOCD 的 comment_len 必须精确到达文件末尾；注释里嵌入的伪 EOCD 会被
-      跳过并继续向前找真实记录，避免“预检看小值、ZipFile 读大目录”；
+      跳过并继续向前找真实记录，避免“预检看小值、ZipFile 读大目录”；若发现
+      签名但没有任何记录精确落到 EOF（尾部多余字节/定位不一致）则 fail-closed
+      拒绝，而不是返回放行；
     - 任一条目数字段为 16 位/32 位哨兵（0xFFFF/0xFFFFFFFF）时必须存在合法
       Zip64 locator + record；缺失即 413（无法证明条目数在预算内）；
+    - V4-H4：同时校验 ``cd_size`` 与 ``entries`` 的关系和上限（Zip64 同）；
     - 读不到合法 EOCD 时交给后续 ZipFile 的 BadZipFile 语义。
     """
     try:
@@ -1333,10 +1378,20 @@ def _preflight_zip_entry_count(file_path: str) -> None:
             search_end = len(tail)
             eocd_pos = -1
             eocd = b""
+            saw_signature = False
             while True:
                 idx = tail.rfind(b"PK\x05\x06", 0, search_end)
-                if idx < 0 or idx + 22 > len(tail):
+                if idx < 0:
+                    if saw_signature:
+                        raise _limit_error(
+                            "OOXML EOCD 定位不一致（尾部存在多余字节或伪记录），拒绝解析",
+                            limit_type="ooxml_eocd_mismatch",
+                            limit=0,
+                        )
                     return
+                if idx + 22 > len(tail):
+                    return
+                saw_signature = True
                 comment_len = int.from_bytes(tail[idx + 20 : idx + 22], "little")
                 if tail_base + idx + 22 + comment_len == size:
                     eocd_pos = tail_base + idx
@@ -1347,12 +1402,7 @@ def _preflight_zip_entry_count(file_path: str) -> None:
             cd_size = int.from_bytes(eocd[12:16], "little")
             cd_offset = int.from_bytes(eocd[16:20], "little")
             if entries != 0xFFFF and cd_size != 0xFFFFFFFF and cd_offset != 0xFFFFFFFF:
-                if entries > _OOXML_MAX_ENTRIES:
-                    raise _limit_error(
-                        f"OOXML 条目数超过上限（{entries} > {_OOXML_MAX_ENTRIES}）",
-                        limit_type="ooxml_max_entries",
-                        limit=_OOXML_MAX_ENTRIES,
-                    )
+                _validate_ooxml_central_directory_budget(entries, cd_size, size)
                 return
             # Zip64：locator 紧邻 EOCD 之前（20 字节），指向 Zip64 EOCD record。
             locator_pos = eocd_pos - 20
@@ -1379,19 +1429,15 @@ def _preflight_zip_entry_count(file_path: str) -> None:
                 )
             fh.seek(z64_offset)
             record = fh.read(56)
-            if len(record) < 40 or not record.startswith(b"PK\x06\x06"):
+            if len(record) < 56 or not record.startswith(b"PK\x06\x06"):
                 raise _limit_error(
                     "OOXML Zip64 record 缺失或损坏，拒绝解析",
                     limit_type="ooxml_max_entries",
                     limit=_OOXML_MAX_ENTRIES,
                 )
             total_entries = int.from_bytes(record[32:40], "little")
-            if total_entries > _OOXML_MAX_ENTRIES:
-                raise _limit_error(
-                    f"OOXML 条目数超过上限（{total_entries} > {_OOXML_MAX_ENTRIES}）",
-                    limit_type="ooxml_max_entries",
-                    limit=_OOXML_MAX_ENTRIES,
-                )
+            z64_cd_size = int.from_bytes(record[40:48], "little")
+            _validate_ooxml_central_directory_budget(total_entries, z64_cd_size, size)
     except DocumentResourceLimitError:
         raise
     except (OSError, ValueError):
