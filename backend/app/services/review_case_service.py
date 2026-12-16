@@ -26,7 +26,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db_conflicts import is_retryable_mysql_conflict
-from app.core.security import get_user_org_id
+from app.core.security import get_user_org_id, is_platform_admin_unbound
 from app.exceptions import (
     AuthorizationError,
     ConflictError,
@@ -120,11 +120,15 @@ async def _user_in_organization(session: AsyncSession, user_id: int, org_id: int
 
 
 async def get_case_for_user(session: AsyncSession, current_user: User, case_id: str) -> ReviewCase:
-    """按 id 加载案件并做组织隔离；非超管跨组织一律 403（与文档口径一致）。"""
+    """按 id 加载案件并做组织隔离；非未绑定平台超管跨组织一律 403。
+
+    V4-H3：组织绑定超管 Key 不是全局旁路——它必须按绑定组织做组织
+    相等性校验，并继续执行私有文档 ACL 检查。
+    """
     case = await session.get(ReviewCase, case_id)
     if case is None:
         raise NotFoundError("核验案件不存在", resource="review_case", resource_id=case_id)
-    if not getattr(current_user, "is_superuser", False):
+    if not is_platform_admin_unbound(current_user):
         org_id = get_user_org_id(current_user)
         if org_id is None or case.organization_id != org_id:
             raise AuthorizationError("无权访问该核验案件")

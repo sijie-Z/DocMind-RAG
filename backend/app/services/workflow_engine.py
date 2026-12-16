@@ -31,6 +31,10 @@ from app.services.workflow_graph import (
     WorkflowGraphValidationError,
     validate_workflow_graph,
 )
+from app.services.workflow_provenance import (
+    is_reserved_input_key,
+    strip_reserved_input_keys,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2098,6 +2102,10 @@ class WorkflowEngine:
             raise ValueError("子流程 inputMapping 必须是对象")
         mapped: dict[str, Any] = {}
         for key, expression in raw.items():
+            # V4-H1：作者写的 inputMapping 是客户端可控输入；保留键只能由
+            # 服务端 provenance 写入，绝不透传到子执行 input_data。
+            if is_reserved_input_key(key) or is_reserved_input_key(str(key)):
+                continue
             mapped[str(key)] = self._resolve_mapping(state, expression)
         return mapped
 
@@ -2791,6 +2799,9 @@ class WorkflowEngine:
 
     async def execute(self, input_data: dict[str, Any] = None) -> dict[str, Any]:
         """执行工作流（批次七十一：并行/join/子流程/HITL 暂停恢复调度器）。"""
+        # V4-H1：保留键只由服务端 provenance 消费，绝不进入工作流状态/节点输入。
+        if isinstance(input_data, dict):
+            input_data = strip_reserved_input_keys(input_data)
         initial_state = self._initial_state(input_data)
         resuming = bool(self.resume_checkpoint)
         await self.emit_event(

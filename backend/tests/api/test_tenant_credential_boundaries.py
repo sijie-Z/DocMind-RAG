@@ -590,14 +590,147 @@ async def test_org_bound_key_fails_after_membership_removal(monkeypatch, primary
 @pytest.mark.asyncio
 async def test_platform_superuser_key_preserves_bypass_but_uses_key_org(monkeypatch):
     from app.core.security import get_user_org_id
+    from app.services.knowledge_service import knowledge_service
+
+    captured_search: dict = {}
+    captured_suggestions: dict = {}
+    captured_graph: dict = {}
+
+    async def fake_search(**kwargs):
+        captured_search.update(kwargs)
+        return (
+            [{"id": "doc-a", "document_id": "doc-a", "text": "a", "source": {"filename": "a.txt"}}],
+            {},
+        )
+
+    async def fake_suggestions(**kwargs):
+        captured_suggestions.update(kwargs)
+        return []
+
+    async def fake_stats(_org_id):
+        return {"total_documents": 1}
+
+    async def fake_graph(organization_id, **kwargs):
+        captured_graph["organization_id"] = organization_id
+        return {"nodes": [], "edges": [], "analytics": {}}
+
+    delete_mock = AsyncMock(
+        return_value={"success": True, "success_count": 0, "fail_count": 0, "message": "ok"}
+    )
+    monkeypatch.setattr(knowledge_service, "search_knowledge_with_meta", fake_search)
+    monkeypatch.setattr(knowledge_service, "get_search_suggestions", fake_suggestions)
+    monkeypatch.setattr(knowledge_service, "get_knowledge_stats", fake_stats)
+    monkeypatch.setattr(knowledge_service, "batch_delete_knowledge", delete_mock)
+    from app.services.graph_rag_service import graph_rag_service
+
+    monkeypatch.setattr(graph_rag_service, "get_graph_snapshot", fake_graph)
 
     async with _asgi_context(monkeypatch) as env:
         raw_key = await _create_key(env, user_id=KEY_SUPERUSER_ID)
+        # V4-H3：组织绑定超管 Key（绑定 ORG_A）只在绑定组织内生效——不得
+        # 通过知识库列表/检索/任务/事件/文档详情读取 ORG_B 数据。
         response = await env.client.get("/api/v1/knowledge/", headers=_key_auth(raw_key))
-        assert _knowledge_ids(response) == {"doc-a", "doc-b"}
+        assert _knowledge_ids(response) == {"doc-a"}
         response = await env.client.get("/api/v1/knowledge/jobs", headers=_key_auth(raw_key))
         assert response.status_code == 200, response.text
-        assert {item["id"] for item in response.json()["data"]["data"]} == {101, 999}
+        assert {item["id"] for item in response.json()["data"]["data"]} == {101}
+        response = await env.client.get(
+            "/api/v1/knowledge/doc-a/events", headers=_key_auth(raw_key)
+        )
+        assert response.status_code == 200, response.text
+        assert {item["id"] for item in response.json()["data"]} == {101}
+        response = await env.client.get(
+            "/api/v1/knowledge/doc-b/events", headers=_key_auth(raw_key)
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"] == []
+
+        # 请求体显式传 ORG_B 搜索也必须落回绑定组织 ORG_A（不得跨租户检索）。
+        response = await env.client.post(
+            "/api/v1/knowledge/search",
+            json={"query": "hello", "organization_id": ORG_B},
+            headers=_key_auth(raw_key),
+        )
+        assert response.status_code == 200, response.text
+        assert captured_search["organization_id"] == ORG_A
+
+        # 建议 / 统计 / 图谱：请求 ORG_B 一律不得落到 ORG_B 数据。
+        response = await env.client.get(
+            f"/api/v1/knowledge/suggestions?q=hello&organization_id={ORG_B}",
+            headers=_key_auth(raw_key),
+        )
+        assert response.status_code == 403, response.text
+        response = await env.client.get(
+            f"/api/v1/knowledge/suggestions?q=hello&organization_id={ORG_A}",
+            headers=_key_auth(raw_key),
+        )
+        assert response.status_code == 200, response.text
+        assert captured_suggestions["organization_id"] == ORG_A
+
+        response = await env.client.get(
+            f"/api/v1/knowledge/stats/{ORG_B}", headers=_key_auth(raw_key)
+        )
+        assert response.status_code in (403, 404), response.text
+        response = await env.client.get(
+            f"/api/v1/knowledge/stats/{ORG_A}", headers=_key_auth(raw_key)
+        )
+        assert response.status_code == 200, response.text
+
+        response = await env.client.get(
+            f"/api/v1/knowledge/graph?organization_id={ORG_B}", headers=_key_auth(raw_key)
+        )
+        assert response.status_code == 200, response.text
+        assert captured_graph["organization_id"] == ORG_A
+
+        # 批量删除：真实 dm_ key 命中 default-deny；再用依赖覆盖直达端点层验证
+        # organization_id 与文档 ACL 两道 bound-superuser 约束（不得影响 ORG_B）。
+        response = await env.client.post(
+            "/api/v1/knowledge/batch-delete",
+            json={"organization_id": ORG_B, "document_ids": ["doc-b"]},
+            headers=_key_auth(raw_key),
+        )
+        assert response.status_code == 403, response.text
+        delete_mock.assert_not_awaited()
+
+        from app.core.security import get_current_user as security_get_current_user
+        from app.main import app
+
+        bound_superuser = SimpleNamespace(
+            id=KEY_SUPERUSER_ID,
+            organization_id=ORG_B,
+            is_superuser=True,
+            is_active=True,
+            role="admin",
+            api_key_id="bound-key-override",
+            token_organization_id=ORG_A,
+        )
+        app.dependency_overrides[security_get_current_user] = lambda: bound_superuser
+        try:
+            response = await env.client.post(
+                "/api/v1/knowledge/batch-delete",
+                json={"organization_id": ORG_B, "document_ids": ["doc-a"]},
+            )
+            assert response.status_code == 403, response.text
+            response = await env.client.post(
+                "/api/v1/knowledge/batch-delete",
+                json={"organization_id": ORG_A, "document_ids": ["doc-b"]},
+            )
+            assert response.status_code == 403, response.text
+            delete_mock.assert_not_awaited()
+            response = await env.client.post(
+                "/api/v1/knowledge/batch-delete",
+                json={"organization_id": ORG_A, "document_ids": ["doc-a"]},
+            )
+            assert response.status_code == 200, response.text
+            delete_mock.assert_awaited_once()
+        finally:
+            app.dependency_overrides.pop(security_get_current_user, None)
+
+        response = await env.client.get("/api/v1/documents/doc-a", headers=_key_auth(raw_key))
+        assert response.status_code == 200, response.text
+        response = await env.client.get("/api/v1/documents/doc-b", headers=_key_auth(raw_key))
+        assert response.status_code == 403, response.text
+
         # 批次六十四：未声明 scope 的监控端点对 API key 默认拒绝；
         # 平台超管的全局旁路改由 JWT 对照断言（行为不变）。
         response = await env.client.get(

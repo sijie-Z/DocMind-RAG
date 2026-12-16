@@ -9,7 +9,7 @@ from sqlalchemy import and_, delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.security import is_platform_admin
+from app.core.security import get_bound_api_key_org_id, is_platform_admin_unbound
 from app.exceptions import (
     AppError,
     AuthenticationError,
@@ -87,8 +87,8 @@ class OrganizationService:
         try:
             # 1. 获取所有组织
             # 这里可以利用刚才设置的超管特权
-            if is_platform_admin(user):
-                # 超管看到完整的树
+            if is_platform_admin_unbound(user):
+                # 未绑定平台超管看到完整的树
                 stmt = (
                     select(Organization)
                     .options(selectinload(Organization.children))
@@ -179,7 +179,12 @@ class OrganizationService:
 
         绝不使用 ``Organization.is_private`` 之类的组织属性做人可见性过滤。
         """
-        if getattr(user, "is_superuser", False):
+        # 组织绑定超管 Key：可见集合只能是绑定组织，绝不能被当成平台级
+        # “可见全部组织”哨兵 None；未绑定平台超管保持 None 全局语义。
+        bound_org_id = get_bound_api_key_org_id(user)
+        if bound_org_id is not None and getattr(user, "is_superuser", False):
+            return {int(bound_org_id)}
+        if is_platform_admin_unbound(user):
             return None
 
         visible: set[int] = set()

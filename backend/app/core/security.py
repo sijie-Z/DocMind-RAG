@@ -202,7 +202,13 @@ async def get_document_for_user(
     # S3 安全加固：fail closed —— 无组织用户不再兜底到 1 号组织；
     # 非超管（含全局 role=admin 的租户管理员）只能访问本组织的文档。
     # 组织经由 get_user_org_id() 解析，因此兼容 token_organization_id 回退。
-    if current_user.is_superuser:
+    # V4-H3：组织绑定超管 Key 只在绑定组织内生效，不得跨租户读取文档。
+    if is_platform_admin(current_user):
+        bound_key_org_id = get_bound_api_key_org_id(current_user)
+        if bound_key_org_id is not None:
+            bound_org_id = get_user_org_id(current_user)
+            if bound_org_id is None or document.organization_id != bound_org_id:
+                raise AuthorizationError("无权访问该文档")
         return document
     org_id = get_user_org_id(current_user)
     if org_id is None or document.organization_id != org_id:
@@ -258,6 +264,15 @@ def is_platform_admin(user: User) -> bool:
     return bool(getattr(user, "is_superuser", False))
 
 
+def is_platform_admin_unbound(user: User) -> bool:
+    """平台级管理员且**未**使用组织绑定 API Key（V4-H3）。
+
+    组织绑定 Key 是不可漂移的租户边界：即使 owner 是平台超管，绑定 A 的 key
+    也只能在 A 内使用超管能力，不能以全局超管旁路访问/管理 B 的数据。
+    """
+    return is_platform_admin(user) and get_bound_api_key_org_id(user) is None
+
+
 def coerce_org_id(value: object) -> int | None:
     """把 path/query/form/JSON 里的组织 ID 归一化为 int；非法值 → None。
 
@@ -276,8 +291,10 @@ def coerce_org_id(value: object) -> int | None:
 async def is_org_admin(db: AsyncSession, user: User, organization_id: object) -> bool:
     """调用者是否为 ``organization_id`` 的组织管理员（统一判定入口）。
 
-    - 平台超管旁路（``is_platform_admin``），但组织绑定 API Key 先校验
-      绑定组织（批次八十 H02）：key 只能管理其绑定组织；
+    - 组织绑定 API Key（V4-C1）：绑定只用于**限制**平台超管的生效组织——
+      key 绑定组织与目标不一致（或目标非法/缺失）直接 False；匹配时继续
+      后续判定，绝不由 key 绑定推导出管理员身份；
+    - 平台超管旁路（``is_platform_admin``）；
     - 其余用户只认 ``user_organization_role_association`` 中该组织的
       ``OrgAdmin`` 角色；``users.role`` 不参与判定；
     - ``organization_id`` 非法/缺失 → False（fail closed）。
@@ -285,7 +302,8 @@ async def is_org_admin(db: AsyncSession, user: User, organization_id: object) ->
     org_id = coerce_org_id(organization_id)
     bound_key_org_id = get_bound_api_key_org_id(user)
     if bound_key_org_id is not None:
-        return org_id is not None and int(org_id) == int(bound_key_org_id)
+        if org_id is None or int(org_id) != int(bound_key_org_id):
+            return False
     if is_platform_admin(user):
         return True
     user_id = getattr(user, "id", None)

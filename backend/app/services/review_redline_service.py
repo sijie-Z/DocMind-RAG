@@ -33,7 +33,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.minio_client import minio_client
-from app.core.security import get_user_org_id
+from app.core.security import get_user_org_id, is_platform_admin_unbound
 from app.exceptions import (
     ConflictError,
     NotFoundError,
@@ -976,10 +976,10 @@ def _iso(value: datetime | None) -> str | None:
 def _assert_scope(case: ReviewCase, current_user: User) -> None:
     """服务层复核租户边界：端点已鉴权，这里防内部调用绕过。
 
-    超管与 ``review_case_service.get_case_for_user`` 保持一致：不受组织
-    相等性约束；普通用户仍只可操作本组织案件。
+    与 ``review_case_service.get_case_for_user`` 保持一致：只有未绑定平台
+    超管不受组织相等性约束；组织绑定超管 Key（V4-H3）仍必须匹配其绑定组织。
     """
-    if getattr(current_user, "is_superuser", False):
+    if is_platform_admin_unbound(current_user):
         return
     org_id = get_user_org_id(current_user)
     if org_id is not None and org_id != case.organization_id:

@@ -72,7 +72,11 @@ from app.agent.commands.parser import compose_line
 from app.agent.commands.types import ERROR_RESULT_TOO_LARGE, ERROR_SERVICE_UNAVAILABLE
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import get_current_user, require_organization
+from app.core.security import (
+    get_current_user,
+    is_platform_admin_unbound,
+    require_organization,
+)
 from app.exceptions import AppError, NotFoundError, ServiceUnavailableError, ValidationError
 from app.models.user import User
 from app.services.session_service import (
@@ -292,7 +296,7 @@ async def execute_command(
         organization_id=effective_org_id,
         session_id=session_id,
         is_admin=is_admin,
-        is_superuser=bool(getattr(current_user, "is_superuser", False)),
+        is_superuser=is_platform_admin_unbound(current_user),
         db=db,
     )
 

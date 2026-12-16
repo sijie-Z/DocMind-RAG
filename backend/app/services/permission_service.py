@@ -71,10 +71,26 @@ class PermissionService:
 
         permissions_set = set()
 
-        # 1. 超级管理员特权：直接返回所有已知权限
-        if user.is_superuser:
-            result = await db.execute(select(Permission.name))
-            return set(result.scalars().all())
+        # 1. 超级管理员特权：未绑定平台超管直接返回所有已知权限；组织绑定
+        # 超管 Key 只在绑定组织内保留该权限集，跨组织 fail-closed 返回空集。
+        if getattr(user, "is_superuser", False):
+            from app.core.security import (
+                coerce_org_id,
+                get_bound_api_key_org_id,
+                get_user_org_id,
+            )
+
+            bound_org_id = get_bound_api_key_org_id(user)
+            if bound_org_id is None:
+                result = await db.execute(select(Permission.name))
+                return set(result.scalars().all())
+            target_org_id = coerce_org_id(organization_id)
+            if target_org_id is None:
+                target_org_id = coerce_org_id(get_user_org_id(user))
+            if target_org_id is not None and int(target_org_id) == int(bound_org_id):
+                result = await db.execute(select(Permission.name))
+                return set(result.scalars().all())
+            return set()
 
         # 2. 获取当前用户对应的系统级角色权限
         # W0-1（ADR-001 D3）：取消 `users.role == "admin"` → SysAdmin 的隐式

@@ -22,6 +22,7 @@ from app.core.database import get_db
 from app.core.security import (
     get_current_user,
     get_document_for_user,
+    is_platform_admin_unbound,
     permission_required,
     require_organization,
     require_scope,
@@ -600,7 +601,7 @@ async def list_review_candidates(
         data = await document_service.list_candidates(
             db,
             organization_id=org_id,
-            viewer_user_id=None if current_user.is_superuser else current_user.id,
+            viewer_user_id=(None if is_platform_admin_unbound(current_user) else current_user.id),
             q=q,
             page=page,
             page_size=page_size,

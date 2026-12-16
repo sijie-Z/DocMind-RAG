@@ -56,6 +56,32 @@ from app.services.audit_service import audit_service
 
 logger = logging.getLogger(__name__)
 
+
+def _quota_bypass_allowed(user: Any, organization_id: int | None) -> bool:
+    """超管配额旁路：未绑定平台超管全局有效；组织绑定超管 Key 仅在绑定组织内。
+
+    superuser-in-bound-org 语义保留（绑定组织内仍按显式超管旁路并写审计），
+    但绑定 Key 绝不能对其它组织跳过配额硬停。
+    """
+    if user is None or not bool(getattr(user, "is_superuser", False)):
+        return False
+    from app.core.security import (
+        coerce_org_id,
+        get_bound_api_key_org_id,
+        is_platform_admin_unbound,
+    )
+
+    if is_platform_admin_unbound(user):
+        return True
+    bound_org_id = get_bound_api_key_org_id(user)
+    target_org_id = coerce_org_id(organization_id)
+    return (
+        bound_org_id is not None
+        and target_org_id is not None
+        and int(target_org_id) == int(bound_org_id)
+    )
+
+
 # 批次六十一：入口级预算检查（短会话封装）的最长等待。管理面策略库/连接池
 # 抖动不得把 worker 启动或请求入口拖住；超时按 fail-open + metric 处理。
 QUOTA_CHECK_TIMEOUT_SECONDS = 3.0
@@ -681,7 +707,7 @@ class OrganizationSettingsService:
         token_quota = snapshot.token_quota
         cost_quota = snapshot.cost_quota
         if token_quota is not None and usage.tokens >= token_quota:
-            if user is not None and bool(getattr(user, "is_superuser", False)):
+            if _quota_bypass_allowed(user, organization_id):
                 await self._audit_quota_bypass(
                     organization_id=organization_id,
                     user=user,
@@ -699,7 +725,7 @@ class OrganizationSettingsService:
                 )
 
         if cost_quota is not None and usage.cost_usd >= cost_quota:
-            if user is not None and bool(getattr(user, "is_superuser", False)):
+            if _quota_bypass_allowed(user, organization_id):
                 await self._audit_quota_bypass(
                     organization_id=organization_id,
                     user=user,

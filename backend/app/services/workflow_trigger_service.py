@@ -37,6 +37,12 @@ from app.models.workflow import Workflow, WorkflowExecution
 from app.models.workflow_trigger import WorkflowTrigger, WorkflowTriggerRun
 from app.schemas.workflow import WorkflowConfig
 from app.services.scheduler.cron import CronError, load_timezone, next_fire, parse_cron
+from app.services.workflow_provenance import (
+    TRIGGER_CREATOR_MARKER,
+    TRIGGER_ID_MARKER,
+    TRIGGER_TEST_MARKER,
+    strip_reserved_input_keys,
+)
 from app.services.workflow_run_service import (
     is_jsonable,
     record_node_run_on_session,
@@ -583,12 +589,14 @@ async def execute_trigger(
                 db, trigger.organization_id, user=None
             )
 
-            execution_payload = dict(input_data or {})
+            # V4-H1：先剥离调用方/映射携带的保留键，再写入服务端拥有的标记。
+            raw_input = input_data if isinstance(input_data, dict) else {}
+            execution_payload = dict(strip_reserved_input_keys(raw_input))
             # 持久归属标记：运行记录可能被删除/重试覆盖，可见性不能依赖它。
-            execution_payload["_workflow_trigger_id"] = trigger.id
-            execution_payload["_workflow_trigger_creator"] = trigger.created_by
+            execution_payload[TRIGGER_ID_MARKER] = trigger.id
+            execution_payload[TRIGGER_CREATOR_MARKER] = trigger.created_by
             if is_test:
-                execution_payload["_workflow_trigger_test"] = True
+                execution_payload[TRIGGER_TEST_MARKER] = True
             execution = WorkflowExecution(
                 workflow_id=trigger.workflow_id,
                 workflow_version_id=version.id if version is not None else None,
