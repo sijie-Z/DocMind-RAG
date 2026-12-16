@@ -1,7 +1,7 @@
 # DocMind CI 章程
 
 > 这份文件定义 CI 的边界：有哪些门禁、各自管什么、什么时候该加、什么时候该删。**改 CI 之前先读它。**
-> 最后更新：2026-10-09（第 5 轮：#208 第⑤步 Eval Gate 检索评估门禁）
+> 最后更新：2026-12-16（批次八十五：backend-tests 按 Python 版本 × 测试分片并行 + coverage-report 汇聚）
 
 ## 1. CI 的目标
 
@@ -10,14 +10,15 @@
 ## 2. 门禁全景（PR 门禁 + 其它 workflow 的职责）
 
 `ci-fast.yml`（PR → main/develop；push 也触发，develop push 上额外跑 integration，见 §3）：
-- **Backend Tests**（3.11 + 3.12 矩阵）：ruff（app/tests/scripts/**evals**）→ bandit(medium+ 阻断) → SQLite 迁移冒烟 → 快速测试集（unit + behavior + 2 组安全回归；仅 3.12 腿带覆盖率门禁）
+- **Backend Tests**（3.11 + 3.12 × unit/api/behavior 分片，共 6 条矩阵腿，fail-fast=false，单腿 60 分钟）：每腿 ruff（app/tests/scripts/**evals**）→ bandit(medium+ 阻断) → SQLite 迁移冒烟 → 只跑本分片 `tests/<shard>/`（`-v --tb=short`）；仅 3.12 腿带 `--cov=app --cov-report= --cov-fail-under=0` 产出分片 `.coverage` 并上传 `coverage-<shard>` artifact，3.11 腿不采集覆盖率也不产 artifact
+- **Coverage Report**（批次八十五）：`needs: backend-tests`（全部 6 腿成功后运行）→ 下载 `coverage-unit` / `coverage-api` / `coverage-behavior` 三个 artifact → `coverage combine` → `coverage report --fail-under=42` → `coverage xml` → Codecov
 - **Migration (MySQL)**：真实 MySQL 上 alembic upgrade/downgrade/upgrade 往返 + 生产路径 create_all
 - **Eval Gate**（#208 第⑤步）：真实 ES 上跑检索评估门禁——专用评估索引先删后建 + 确定性伪嵌入 + 与入库基线比对（floor/cap，容差 0）；非零退出 = 红。口径与维护纪律见 `backend/docs/eval-gate-phase1.md` §6
 - **Frontend Tests**：eslint → vue-tsc → vitest(+coverage) → build
 - **Frontend E2E Smoke**：纯前端 Playwright + `page.route` 打桩（无后端依赖）
 - **Frontend E2E (real stack)**（批次六十二）：真实浏览器 + 真实 FastAPI/MySQL/Redis/ES/MinIO/SSE；只有外部 LLM/Embedding 换成确定性 OpenAI 兼容 stub。失败上传 screenshot/video/trace，并计入 CI Pass（阻塞合并）
 - **Workflow Lint**：actionlint 校验 workflow 文件自身
-- **CI Pass**：上述无条件 jobs 的聚合门禁（把并行结果收敛成单一结论；eval-gate 是无条件 job，直接进汇聚——红点必须有人消费，见 §8 孤儿检查教训）
+- **CI Pass**：上述无条件 jobs 的聚合门禁（把并行结果收敛成单一结论；eval-gate 是无条件 job，直接进汇聚——红点必须有人消费，见 §8 孤儿检查教训；coverage-report 同样必须 success，skipped/failure 均判红）
 
 `ci-hygiene.yml`（仅 PR）：commitlint（只查本 PR 新增提交）、PR labeler、conflict-markers。
 `dependency-review.yml`（仅 PR）：只审查本 PR **新增**依赖的已知漏洞，high+ 阻断；**scope 含 runtime + development**（默认只含 runtime，而本仓库 4/6 个 high 源自 devDependency）。
@@ -46,14 +47,15 @@ Eval Gate 的触发面比 integration 宽：**每个 PR / 每次 push 都跑**�
 
 ## 6. 时间 / 墙钟预算
 
-硬上限（timeout-minutes，超时 = 失败）：backend 120 / migration 15 / eval 15 / frontend 20 / frontend-e2e 15 / frontend-e2e-real 35 / workflow-lint 5 / integration 60 / docker 30 / codeql 30。
-已做的瘦身：integration 只留 3.12 一条腿（省 ~95s/次合并）；docker 构建移出 nightly（曾占 nightly 墙钟 429s/432s）改为路径触发；nightly 从每天改为每周一。
+硬上限（timeout-minutes，超时 = 失败）：backend 60（每分片/每条矩阵腿，6 腿并行）/ coverage-report 10 / migration 15 / eval 15 / frontend 20 / frontend-e2e 15 / frontend-e2e-real 35 / workflow-lint 5 / integration 60 / docker 30 / codeql 30。
+已做的瘦身：backend-tests 拆成 3.11/3.12 × unit/api/behavior 六条矩阵腿（单腿只跑一个测试目录，墙钟从整包 ~55 分钟降到单分片耗时，3.11 挂死也只影响对应分片）；integration 只留 3.12 一条腿（省 ~95s/次合并）；docker 构建移出 nightly（曾占 nightly 墙钟 429s/432s）改为路径触发；nightly 从每天改为每周一。
 原则：**快速门禁的墙钟是稀缺资源——加检查前先想清楚它替代谁、以及会不会把发现问题的时刻推得更晚。**
 
 ## 7. Coverage 策略
 
-- 唯一覆盖率高门禁：`--cov-fail-under=42`，挂在后端**快速测试集那条命令**上，只对 3.12 腿生效。
-- 下限写在使用点而非 pyproject 全局段：integration 只跑 `tests/integration/`（约 32%），套用 42% 会把一次 179 个测试全过的运行报成失败——已真实发生过，别改回去。
+- 唯一覆盖率高门禁：`--fail-under=42` 挂在 **Coverage Report** job 的 `coverage report --fail-under=42` 上，只合并 3.12 三条分片腿（unit/api/behavior）产出的 `.coverage` artifact。3.12 分片腿只负责用 `--cov=app --cov-report= --cov-fail-under=0` 落盘/上传数据；3.11 腿不带 `--cov`，也不产生 `coverage-*` artifact。
+- 下限写在使用点而非 pyproject 全局段：integration 只跑 `tests/integration/`（约 32%），套用 42% 会把一次 179 个测试全过的运行报成失败——已真实发生过，别改回去。分片级同样不能套 42%（单分片覆盖率必然偏低），必须在合并后的全快速集上判定。
+- combine 显式传入三个分片文件路径，任一 artifact 缺失即 `NoDataError` 非零退出（fail-closed）；upload-artifact 需 `include-hidden-files: true`，否则 `.coverage` 会被 v4 默认隐藏文件过滤静默丢弃。
 - 42 是棘轮下限：留约 2 个点余量防环境波动，只拦「继续下滑」，不追高分。
 - Codecov 是仪表盘不是门禁（`fail_ci_if_error: false`）：上传失败不阻断。
 

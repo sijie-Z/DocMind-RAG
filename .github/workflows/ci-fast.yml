@@ -34,20 +34,24 @@ env:
 
 jobs:
   backend-tests:
-    name: Backend Tests
+    name: Backend Tests (${{ matrix.python-version }}, ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # 全量后端套件已增长到 ~8.4k 个测试；PR #861 实测：3.12 腿 55 分钟通过，
-    # 3.11 腿更慢、90 分钟上限仍被 cancel（此前 PR #848 审计 p95 约 41.6 分钟）。
-    # 放宽到 120 分钟（3.11/3.12 两腿同一预算），仍保留超时保护；
-    # 不删除/不 deselect 任何测试。
-    timeout-minutes: 120
+    # 全量后端套件已增长到 ~8.4k 个测试；单 job 未分片时 PR #861 实测 3.12 腿
+    # 55 分钟通过、3.11 腿 90 分钟上限仍被 cancel（此前 PR #848 审计 p95 约
+    # 41.6 分钟）。改为 python 版本 × 测试分片（unit / api / behavior）矩阵并行：
+    # 每条腿只跑一个测试目录，墙钟压到单分片耗时；3.11 的挂死只影响对应分片，
+    # 且由 timeout-minutes 兜底。单分片预算 60 分钟（unit 可能接近 45 分钟，
+    # 留出 runner 抖动余量）。不删除/不 deselect 任何测试。
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         python-version: ['3.11', '3.12']
+        shard: [unit, api, behavior]
         include:
-          # 只有 3.12 采集覆盖率并应用 fail_under 门禁；3.11 的职责是证明
-          # 代码在该版本上能跑，不参与覆盖率判定（避免版本间微小差异卡住 PR）。
+          # 只有 3.12 腿采集覆盖率并上传分片 .coverage；3.11 的职责是证明
+          # 代码在该版本上能跑，不参与覆盖率判定（避免版本间微小差异卡住 PR），
+          # 也不产出任何 coverage-* artifact。
           - python-version: '3.12'
             coverage: 'true'
 
@@ -101,29 +105,96 @@ jobs:
           alembic upgrade head
           python scripts/check_schema.py
 
-      # 覆盖率只在 3.12 腿启用（见 matrix.include）：3.11 腿不带 --cov，自然不做覆盖率判定。
+      # 覆盖率只在 3.12 腿启用（见 matrix.include）：3.11 腿不带 --cov，自然不做
+      # 覆盖率判定，也不上传 artifact。
       #
-      # 覆盖率下限**写在这条命令上而不是 pyproject.toml 里**：下限是"针对某个测试子集"的
-      # 判断，不是仓库的全局属性。integration job 只跑 tests/integration/（约 32%），
+      # 每个分片只跑 tests/<shard>/：--cov-report= 只落盘 backend/.coverage、不在此处
+      # 打印/判定（--cov-fail-under=0 关闭分片级下限）——下限 42% 是「整个快速集
+      # unit + api + behavior」的口径，不是单个分片的口径（单分片覆盖率必然低于 42%）。
+      # 真正的门禁在 coverage-report job：合并三个分片的 .coverage 后执行
+      # `coverage report --fail-under=42`。
+      #
+      # 覆盖率下限**不写在 pyproject.toml 里**：下限是"针对某个测试子集"的判断，
+      # 不是仓库的全局属性。integration job 只跑 tests/integration/（约 32%），
       # 套用同一个 42% 会把一次 179 个测试全过的运行报成失败 —— 这已经真实发生过。
-      - name: Run fast tests (unit + api + behavior)
+      - name: Run fast tests (${{ matrix.shard }})
         working-directory: backend
         env:
           COVERAGE: ${{ matrix.coverage }}
+          SHARD: ${{ matrix.shard }}
         run: |
-          # 用 bash 数组而不是字符串变量：`pytest $ARGS` 会被 shellcheck 判为
-          # SC2086（未加引号的变量会做词分割/通配），而 `pytest "$ARGS"` 又会把
-          # 整串当成单个参数、pytest 找不到路径。数组是唯一同时满足两者的写法。
-          ARGS=(tests/unit/ tests/api/ tests/behavior/ -v --tb=short)
           if [ "$COVERAGE" = "true" ]; then
-            python -m pytest "${ARGS[@]}" --cov=app --cov-report=xml --cov-report=term --cov-fail-under=42
+            python -m pytest "tests/${SHARD}/" -v --tb=short --cov=app --cov-report= --cov-fail-under=0
           else
-            python -m pytest "${ARGS[@]}"
+            python -m pytest "tests/${SHARD}/" -v --tb=short
           fi
 
-      # 只有 3.12 腿产出 backend/coverage.xml（3.11 腿不采集覆盖率）。
-      - name: Upload coverage to Codecov
+      # 只有 3.12 腿产出 backend/.coverage（3.11 腿不带 --cov，也不上传）。
+      # include-hidden-files 必须为 true：upload-artifact@v4 默认排除以点开头的
+      # 隐藏文件，.coverage 会被静默丢弃。if-no-files-found: error 让「3.12 腿没产出
+      # 覆盖率数据」直接红，而不是留到 coverage-report 才发现缺文件。
+      - name: Upload shard coverage data
         if: matrix.coverage == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.shard }}
+          path: backend/.coverage
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  # 覆盖率汇聚（批次八十五）：backend-tests 拆成 6 条矩阵腿后，3.12 的三个分片腿
+  # 各自产出 backend/.coverage 并上传为 coverage-<shard> artifact。本 job 只在
+  # backend-tests 全部矩阵腿成功后才运行（默认 needs 语义），合并三份数据后在
+  # 汇聚结果上应用 42% 下限，再生成 XML 上传 Codecov。
+  # 3.11 腿不上传 artifact，因此 3.12 的覆盖率判定不会混入 3.11 的差异。
+  coverage-report:
+    name: Coverage Report
+    runs-on: ubuntu-latest
+    needs: [backend-tests]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: 'backend/requirements*.txt'
+
+      # 只装 coverage 本体：本 job 不跑测试，无需 runtime/dev 全量依赖。
+      - name: Install coverage
+        working-directory: backend
+        run: uv pip install --system "coverage[toml]>=7.0"
+
+      # 不 merge-multiple：三个 artifact 里的文件都叫 .coverage，合并解压会互相
+      # 覆盖；每个 artifact 解到 coverage-data/coverage-<shard>/ 下各留一份。
+      - name: Download shard coverage data
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          path: coverage-data
+
+      # 显式传入三个文件路径（coverage combine 支持文件参数）：任一缺失即
+      # NoDataError 非零退出（fail-closed），不会在只剩部分分片时静默算出偏低值。
+      - name: Combine coverage and enforce 42% floor
+        working-directory: backend
+        run: |
+          coverage combine \
+            ../coverage-data/coverage-unit/.coverage \
+            ../coverage-data/coverage-api/.coverage \
+            ../coverage-data/coverage-behavior/.coverage
+          coverage report --fail-under=42
+          coverage xml
+
+      # Codecov 是仪表盘不是门禁（fail_ci_if_error: false）；真正的阻断在上面
+      # 的 coverage report --fail-under=42。
+      - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         with:
           file: backend/coverage.xml
@@ -854,7 +925,9 @@ jobs:
     # 红 = CI Pass 红 = 分支保护拦下（不是孤儿检查）。
     # integration 只在 develop push / develop PR 运行；此前不在汇聚里，
     # 超时/红灯也不会阻止合并（批次七十七审计）。
-    needs: [backend-tests, migration-mysql, integration, eval-gate, frontend-tests, frontend-e2e, frontend-e2e-real, workflow-lint]
+    # coverage-report（批次八十五）是 42% 覆盖率门禁的落点：它 skipped（上游分片
+    # 失败）或 failure 都必须让 CI Pass 变红，故不设 skipped 豁免。
+    needs: [backend-tests, coverage-report, migration-mysql, integration, eval-gate, frontend-tests, frontend-e2e, frontend-e2e-real, workflow-lint]
     runs-on: ubuntu-latest
     steps:
       - name: Check all jobs
@@ -862,6 +935,7 @@ jobs:
           failed=0
           for r in \
             "backend-tests=${{ needs.backend-tests.result }}" \
+            "coverage-report=${{ needs.coverage-report.result }}" \
             "migration-mysql=${{ needs.migration-mysql.result }}" \
             "integration=${{ needs.integration.result }}" \
             "eval-gate=${{ needs.eval-gate.result }}" \
