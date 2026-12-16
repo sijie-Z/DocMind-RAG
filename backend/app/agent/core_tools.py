@@ -442,13 +442,13 @@ async def _vector_search_impl(
         return "Embedding service unavailable."
 
     from app.core.elasticsearch import ElasticsearchTools
-    from app.rag.context_compressor import compress
+    from app.rag.context_compressor import compress, get_prompt_text
 
     # issue #509 评审修正：规范入口同时暴露 document_ids，vector 模式不得静默
     # 丢弃它（否则“限定这些文档”实际变成全组织检索）。
     # 与主检索共用 build_retrieval_filters：停用文档在 Agent 纯向量模式下同样
     # 不得召回（此前自建 filters 漏了启停过滤，与 hybrid 口径不一致）。
-    from app.rag.retriever import build_retrieval_filters
+    from app.rag.retriever import _HIT_SOURCE_FIELDS, build_retrieval_filters
 
     filters: list[dict[str, Any]] = build_retrieval_filters(organization_id, document_ids)
     # 私有文档 ACL：向量臂自建 filters，必须显式带 viewer 可见集
@@ -473,14 +473,10 @@ async def _vector_search_impl(
                 },
             }
         },
-        "_source": [
-            "content",
-            "original_text",
-            "text_provenance",
-            "filename",
-            "document_id",
-            "chunk_id",
-        ],
+        # Phase 0：与主检索共享完整 _HIT_SOURCE_FIELDS（含 document_version /
+        # chunk_sha256 / document_process_fingerprint / role / parent_id 等），
+        # 避免 strict 引用核验恒报 missing_identity 并保留 parent_child 展开信息。
+        "_source": list(_HIT_SOURCE_FIELDS),
     }
     res = await ElasticsearchTools.search_documents(es_query)
     hits = res.get("hits", {}).get("hits", [])
@@ -533,8 +529,9 @@ async def _vector_search_impl(
                 None,
                 src.get("filename", "?"),
                 src.get("document_id", ""),
-                # issue #186：300 字上限按语义句抽取，不硬切 chunk 头部。
-                compress(src.get("prompt_text") or "", query, max_chars=300),
+                # issue #186 + Phase 0：通过 get_prompt_text 统一读取（优先父块 context_text），
+                # 300 字上限按语义句抽取，不硬切 chunk 头部。
+                compress(get_prompt_text(src), query, max_chars=300),
                 provenance_of(src),
                 src.get("chunk_id") or src.get("_id") or "",
                 citation_view_camel(citation) if citation else None,

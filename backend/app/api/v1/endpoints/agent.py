@@ -552,6 +552,8 @@ def _queue_continuation_response(
     effective_org_id: int | None,
     last_event_id: str | None,
     lead_message: str = "审批已受理，任务已重新入队…",
+    owner_user_id: int | None = None,
+    owner_user: User | None = None,
 ):
     """SSE response for a queue-mode continuation (batch 53).
 
@@ -561,6 +563,12 @@ def _queue_continuation_response(
     ``last_event_id`` is the pause-boundary entry id read **before** enqueueing,
     so the replay starts exactly at the new episode.
     """
+    save_user_id = owner_user_id if owner_user_id is not None else current_user.id
+    save_bypass_org = (
+        _bound_org_bypass(current_user)
+        if save_user_id == current_user.id
+        else (owner_user is not None and _resume_save_bypass_org(current_user, owner_user))
+    )
 
     async def event_stream():
         answers = FinalAnswerAccumulator()
@@ -613,11 +621,11 @@ def _queue_continuation_response(
                     try:
                         assistant_message_id = await _save_session_interaction(
                             session_id,
-                            current_user.id,
+                            save_user_id,
                             query,
                             effective_org_id,
                             answers.answer,
-                            bypass_org=_bound_org_bypass(current_user),
+                            bypass_org=save_bypass_org,
                             agent_task_id=task_id,
                             create_if_missing=True,
                             replace_existing_assistant=True,
@@ -631,7 +639,7 @@ def _queue_continuation_response(
                             "Failed to persist queue-continuation interaction "
                             "(session=%s user=%s): %s",
                             session_id,
-                            current_user.id,
+                            save_user_id,
                             save_error,
                             exc_info=True,
                         )
@@ -1219,6 +1227,7 @@ async def resume_agent_task(
                 raise ServiceUnavailableError(
                     "任务状态已更新，但重新入队失败；协调存储恢复后可经对账继续，或稍后重试恢复"
                 )
+            raw_owner_id = getattr(task, "user_id", None)
             return _queue_continuation_response(
                 task_id=task_id,
                 query=task.query,
@@ -1229,6 +1238,7 @@ async def resume_agent_task(
                 effective_org_id=effective_org_id,
                 last_event_id=cursor,
                 lead_message="任务已重新入队…",
+                owner_user_id=int(raw_owner_id) if raw_owner_id is not None else current_user.id,
             )
         # Ready final snapshot is a read-only delivery replay: keep it inline,
         # but hand ownership back so reconciliation cannot race it.
@@ -1502,6 +1512,7 @@ async def decide_agent_task_approval(
             raise ServiceUnavailableError(
                 "审批已记录，但任务重新入队失败；协调存储恢复后可经对账继续，或稍后重试恢复"
             )
+        raw_owner_id = getattr(task, "user_id", None)
         return _queue_continuation_response(
             task_id=task_id,
             query=task.query,
@@ -1512,6 +1523,7 @@ async def decide_agent_task_approval(
             effective_org_id=effective_org_id,
             last_event_id=cursor,
             lead_message="审批已受理，任务已重新入队…",
+            owner_user_id=int(raw_owner_id) if raw_owner_id is not None else current_user.id,
         )
     # F1（批次五十六评审）：审批可能由组织管理员代答，但续跑必须使用
     # **任务所有者**身份——checkpoint 的 load_for_resume 是 owner-only；若沿用
@@ -1852,6 +1864,7 @@ async def decide_agent_task_plan_approval(
             raise ServiceUnavailableError(
                 "计划审批已记录，但任务重新入队失败；协调存储恢复后可经对账继续，或稍后重试恢复"
             )
+        raw_owner_id = getattr(task, "user_id", None)
         return _queue_continuation_response(
             task_id=task_id,
             query=task.query,
@@ -1862,6 +1875,7 @@ async def decide_agent_task_plan_approval(
             effective_org_id=effective_org_id,
             last_event_id=cursor,
             lead_message="计划审批已受理，任务已重新入队…",
+            owner_user_id=int(raw_owner_id) if raw_owner_id is not None else current_user.id,
         )
     answers = FinalAnswerAccumulator(payload)
     fallback_config = await _fallback_resume_config(current_user.id)

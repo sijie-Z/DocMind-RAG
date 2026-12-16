@@ -612,3 +612,233 @@ async def test_delete_org_on_migration_shaped_fk_with_roles(tmp_path, monkeypatc
         assert conn.execute("SELECT organization_id FROM users WHERE id = 40").fetchone()[0] is None
     finally:
         conn.close()
+
+
+@pytest.mark.asyncio
+async def test_delete_org_cleans_derived_graph_rows_under_fk_enforcement(tmp_path, monkeypatch):
+    """Phase 0 回归：graph_entities / graph_entity_mentions / graph_relations 外键无 CASCADE。
+
+    当组织下曾建过知识图谱衍生表行、文档已清空后删除组织时，必须按外键顺序显式清理
+    graph_relations → graph_entity_mentions → graph_entities，避免 MySQL 1451 崩溃。
+
+    变异点：删除 organization_service.delete_organization_thoroughly 中的 graph_* 清理 → 本用例红。
+    """
+    import sqlite3
+
+    db_path = tmp_path / "org_graph_fk.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.executescript("""
+            CREATE TABLE organizations (
+                id INTEGER PRIMARY KEY, name TEXT, parent_id INTEGER, owner_id INTEGER
+            );
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY, organization_id INTEGER REFERENCES organizations(id),
+                updated_at DATETIME
+            );
+            CREATE TABLE roles (id INTEGER PRIMARY KEY);
+            CREATE TABLE user_organization (
+                user_id INTEGER,
+                organization_id INTEGER REFERENCES organizations(id),
+                PRIMARY KEY (user_id, organization_id)
+            );
+            CREATE TABLE user_organization_role_association (
+                user_id INTEGER,
+                organization_id INTEGER REFERENCES organizations(id),
+                role_id INTEGER REFERENCES roles(id),
+                PRIMARY KEY (user_id, organization_id, role_id)
+            );
+            CREATE TABLE graph_entities (
+                id INTEGER PRIMARY KEY,
+                organization_id INTEGER NOT NULL REFERENCES organizations(id),
+                canonical_name TEXT NOT NULL,
+                normalized_name TEXT NOT NULL,
+                entity_type TEXT NOT NULL
+            );
+            CREATE TABLE graph_entity_mentions (
+                id INTEGER PRIMARY KEY,
+                organization_id INTEGER NOT NULL REFERENCES organizations(id),
+                entity_id INTEGER NOT NULL REFERENCES graph_entities(id) ON DELETE CASCADE,
+                document_id TEXT NOT NULL,
+                chunk_id TEXT NOT NULL,
+                quote TEXT NOT NULL
+            );
+            CREATE TABLE graph_relations (
+                id INTEGER PRIMARY KEY,
+                organization_id INTEGER NOT NULL REFERENCES organizations(id),
+                source_entity_id INTEGER NOT NULL REFERENCES graph_entities(id) ON DELETE CASCADE,
+                target_entity_id INTEGER NOT NULL REFERENCES graph_entities(id) ON DELETE CASCADE,
+                relation_type TEXT NOT NULL,
+                evidence_mention_id INTEGER REFERENCES graph_entity_mentions(id) ON DELETE SET NULL
+            );
+            INSERT INTO organizations (id, name, parent_id, owner_id) VALUES (31, 'GraphOrg', NULL, 41);
+            INSERT INTO users (id, organization_id) VALUES (41, 31);
+            INSERT INTO graph_entities VALUES (1, 31, '甲方', '甲方', 'organization');
+            INSERT INTO graph_entities VALUES (2, 31, '乙方', '乙方', 'organization');
+            INSERT INTO graph_entity_mentions VALUES (10, 31, 1, 'old-doc', 'chunk-1', '甲方证据');
+            INSERT INTO graph_relations VALUES (100, 31, 1, 2, 'signs_with', 10);
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    eng = create_async_engine(f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    factory = async_sessionmaker(eng, expire_on_commit=False)
+    monkeypatch.setattr(organization_service, "_ATTACHED_DATA_MODELS", ())
+    try:
+        async with factory() as s:
+            await s.execute(text("PRAGMA foreign_keys=ON"))
+            assert await organization_service.delete_organization_thoroughly(s, 31) is True
+            await s.commit()
+    finally:
+        await eng.dispose()
+
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM organizations WHERE id = 31").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM graph_entities").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM graph_entity_mentions").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM graph_relations").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_delete_document_cleans_graph_mentions_and_orphan_entities(tmp_path, monkeypatch):
+    """Phase 0 回归：彻底删除文档时必须清理该文档的 graph_entity_mentions 及孤儿实体。
+
+    变异点：删除 knowledge_service.delete_knowledge_thoroughly 中的图谱清理 → 本用例红。
+    """
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    import app.models  # noqa: F401
+    from app.core.database import Base
+    from app.models.document import Document, DocumentStatus, DocumentType
+    from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
+    from app.services import knowledge_service as ks_mod
+
+    eng = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'doc_graph.db').as_posix()}")
+    factory = async_sessionmaker(eng, expire_on_commit=False)
+    try:
+        async with eng.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+        async with factory() as s:
+            s.add(Organization(id=77, name="DocGraphOrg", owner_id=1))
+            await s.flush()
+            ent_orphan = GraphEntity(
+                organization_id=77,
+                canonical_name="仅删文档实体",
+                normalized_name="仅删文档实体",
+                entity_type="concept",
+            )
+            ent_shared = GraphEntity(
+                organization_id=77,
+                canonical_name="共享实体",
+                normalized_name="共享实体",
+                entity_type="concept",
+            )
+            s.add_all(
+                [
+                    Document(
+                        id="doc-del",
+                        filename="del.txt",
+                        file_path="org/77/del.txt",
+                        file_type=DocumentType.TXT,
+                        file_size=10,
+                        organization_id=77,
+                        uploaded_by=1,
+                        status=DocumentStatus.INDEXED,
+                    ),
+                    Document(
+                        id="doc-keep",
+                        filename="keep.txt",
+                        file_path="org/77/keep.txt",
+                        file_type=DocumentType.TXT,
+                        file_size=10,
+                        organization_id=77,
+                        uploaded_by=1,
+                        status=DocumentStatus.INDEXED,
+                    ),
+                    ent_orphan,
+                    ent_shared,
+                ]
+            )
+            await s.flush()
+            m_del_1 = GraphEntityMention(
+                organization_id=77,
+                entity_id=ent_orphan.id,
+                document_id="doc-del",
+                chunk_id="c-1",
+                quote="证据1",
+            )
+            m_del_2 = GraphEntityMention(
+                organization_id=77,
+                entity_id=ent_shared.id,
+                document_id="doc-del",
+                chunk_id="c-1",
+                quote="证据2",
+            )
+            m_keep_1 = GraphEntityMention(
+                organization_id=77,
+                entity_id=ent_shared.id,
+                document_id="doc-keep",
+                chunk_id="c-2",
+                quote="保留证据",
+            )
+            s.add_all([m_del_1, m_del_2, m_keep_1])
+            await s.flush()
+            s.add(
+                GraphRelation(
+                    organization_id=77,
+                    source_entity_id=ent_orphan.id,
+                    target_entity_id=ent_shared.id,
+                    relation_type="relates_to",
+                    evidence_mention_id=m_del_1.id,
+                )
+            )
+            await s.commit()
+            keep_mention_id = m_keep_1.id
+            shared_entity_id = ent_shared.id
+
+        svc = ks_mod.KnowledgeService()
+        monkeypatch.setattr(ks_mod, "AsyncSessionLocal", factory)
+        monkeypatch.setattr(svc, "delete_es_by_document_id", AsyncMock(return_value=True))
+        monkeypatch.setattr(svc.file_upload_service, "delete_file", AsyncMock(return_value=True))
+        monkeypatch.setattr("app.rag.cache.clear_all_for_org", AsyncMock(return_value=None))
+
+        outcome = await svc.delete_knowledge_thoroughly("doc-del", organization_id=77)
+        assert outcome.success is True
+
+        async with factory() as s:
+            remaining_mentions = (
+                (
+                    await s.execute(
+                        select(GraphEntityMention).where(GraphEntityMention.organization_id == 77)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            remaining_entities = (
+                (await s.execute(select(GraphEntity).where(GraphEntity.organization_id == 77)))
+                .scalars()
+                .all()
+            )
+            remaining_relations = (
+                (await s.execute(select(GraphRelation).where(GraphRelation.organization_id == 77)))
+                .scalars()
+                .all()
+            )
+
+        assert [m.id for m in remaining_mentions] == [keep_mention_id]
+        assert [e.id for e in remaining_entities] == [shared_entity_id]
+        assert remaining_relations == []
+    finally:
+        await eng.dispose()

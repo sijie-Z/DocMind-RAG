@@ -450,3 +450,36 @@ def test_ip_matrix_covers_metadata_and_exemption():
     assert security.is_forbidden_ip("::ffff:10.0.0.1") is True
     assert security.is_forbidden_ip("64:ff9b::a00:1") is True
     assert ipaddress.ip_address("8.8.8.8").is_global
+
+
+@pytest.mark.asyncio
+async def test_default_resolver_uses_async_loop_getaddrinfo(monkeypatch):
+    """Phase 0 回归：_default_resolver 必须调用异步 loop.getaddrinfo 而非 await 同步 socket.getaddrinfo。
+
+    修复前：``await socket.getaddrinfo(...)`` 必然抛出 ``TypeError: object list can't be used in 'await' expression``。
+
+    变异点：改回 ``await socket.getaddrinfo(...)`` → 本用例红。
+    """
+    import asyncio
+    import socket
+    from unittest.mock import AsyncMock
+
+    fake_infos = [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+        (
+            socket.AF_INET6,
+            socket.SOCK_STREAM,
+            6,
+            "",
+            ("2606:2800:220:1:248:1893:25c8:1946", 443, 0, 0),
+        ),
+    ]
+    loop = asyncio.get_running_loop()
+    mock_getaddrinfo = AsyncMock(return_value=fake_infos)
+    monkeypatch.setattr(loop, "getaddrinfo", mock_getaddrinfo)
+
+    addresses = await security._default_resolver("example.com", 443)
+
+    assert addresses == ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+    mock_getaddrinfo.assert_awaited_once_with("example.com", 443, type=socket.SOCK_STREAM)

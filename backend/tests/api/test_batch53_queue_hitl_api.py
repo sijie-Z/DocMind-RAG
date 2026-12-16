@@ -387,3 +387,55 @@ def test_queue_cancel_cas_lost_to_terminal_returns_409(client, auth, monkeypatch
 
     assert response.status_code == 409
     assert response.json()["error_code"] == "TASK_NOT_CANCELLABLE"
+
+
+def test_queue_approval_passes_task_owner_user_id_when_approved_by_admin(client, auth, monkeypatch):
+    """Phase 0 回归：管理员代审批他人任务时，endpoint 必须向 _queue_continuation_response 传 task.user_id。
+
+    变异点：删除 decide_agent_task_approval 中传给 _queue_continuation_response 的
+    ``owner_user_id`` 参数 → 本用例红。
+    """
+    import app.api.v1.endpoints.agent as agent_api
+
+    owned_by_other = AgentTask(
+        id=TASK_ID,
+        user_id=42,
+        organization_id=1,
+        query="他人任务",
+        status=TaskStatus.RUNNING,
+    )
+    monkeypatch.setattr(
+        agent_api.checkpoint,
+        "load_task",
+        AsyncMock(
+            return_value=AgentTask(
+                id=TASK_ID,
+                user_id=42,
+                organization_id=1,
+                query="他人任务",
+                status=TaskStatus.WAITING_APPROVAL,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        agent_api.checkpoint,
+        "apply_approval_decision",
+        AsyncMock(return_value=(owned_by_other, {"session_id": "s-42"}, {"decision": "approve"})),
+    )
+    monkeypatch.setattr(agent_api.runtime_store, "last_event_id", AsyncMock(return_value="12-0"))
+    monkeypatch.setattr(
+        agent_api.runtime_queue_resume, "arm_continuation", AsyncMock(return_value="13-0")
+    )
+    captured: dict = {}
+    monkeypatch.setattr(agent_api, "_queue_continuation_response", _continuation_stub(captured))
+    _inline_must_not_run(monkeypatch, agent_api)
+
+    response = client.post(
+        f"/api/v1/agent/tasks/{TASK_ID}/approval",
+        json={"decision": "approve"},
+    )
+
+    assert response.status_code == 200
+    assert captured["owner_user_id"] == 42, (
+        f"必须传原任务所有者 42 而非审批管理员，实际: {captured.get('owner_user_id')}"
+    )

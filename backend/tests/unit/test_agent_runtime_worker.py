@@ -1256,3 +1256,130 @@ async def test_org_quota_exceeded_marks_failed_without_agent(env):
     assert row.status == TaskStatus.FAILED
     assert row.last_error_type == "org_quota_exceeded"
     assert "配额" in (row.last_error or "")
+
+
+# ── Phase 0：队列模式客户端断连不丢会话历史 + 管理员审批归属原任务所有者 ─────────
+
+
+async def test_worker_persists_session_interaction_when_client_disconnected(env):
+    """Phase 0 回归：queue 模式即使无 HTTP 跟随者（客户端断连），worker 完成也必须落库会话消息。
+
+    变异点：删除 agent_worker.execute_run 中的 ``_persist_queue_session_interaction`` → 本用例红。
+    """
+    from app.models.chat import ChatMessage, ChatSession, MessageType
+
+    _fake, factory = env
+    session_id = "sess-worker-disconnect-1"
+    cfg_with_session = {**CFG, "session_id": session_id, "query": "断连后也要保存"}
+    task_id = await _make_owned_task(factory)
+    await store.store_run_config(task_id, cfg_with_session)
+
+    calls: list = []
+    result = await agent_worker.execute_run(
+        task_id,
+        worker_id="w-persist",
+        run_agent=_success_agent(calls, final_answer="后台已完成的权威回答"),
+        resolve_llm=_no_llm,
+        semaphore=asyncio.Semaphore(1),
+    )
+
+    assert result.outcome == "sealed"
+    assert result.task_state == "completed"
+    async with factory() as db:
+        sess = await db.get(ChatSession, session_id)
+        msgs = (
+            (
+                await db.execute(
+                    select(ChatMessage)
+                    .where(ChatMessage.session_id == session_id)
+                    .order_by(ChatMessage.seq.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert sess is not None, "worker 完成时必须确保会话记录已创建"
+    assert sess.user_id == 1
+    assert sess.organization_id == 7
+    assert [(m.message_type, m.content) for m in msgs] == [
+        (MessageType.USER, "断连后也要保存"),
+        (MessageType.ASSISTANT, "后台已完成的权威回答"),
+    ]
+    assert msgs[1].agent_task_id == task_id
+
+
+async def test_queue_continuation_saves_under_task_owner_not_approving_admin(monkeypatch):
+    """Phase 0 回归：组织管理员代审批 queue 续跑时，落库 user_id 必须是任务所有者而非审批管理员。
+
+    变异点：``_queue_continuation_response`` 写死 ``current_user.id`` 而非 ``owner_user_id`` → 本用例红。
+    """
+    from datetime import UTC
+    from types import SimpleNamespace
+
+    import app.api.v1.endpoints.agent as agent_api
+    from app.agent.runtime.follower import RunFrame
+
+    saved_calls: list[dict] = []
+
+    async def fake_save(session_id, user_id, query, org_id, assistant_response="", **kwargs):
+        saved_calls.append(
+            {
+                "session_id": session_id,
+                "user_id": user_id,
+                "query": query,
+                "organization_id": org_id,
+                "assistant_response": assistant_response,
+                **kwargs,
+            }
+        )
+        return "msg-owner-1"
+
+    async def fake_follow(task_id, **_kwargs):
+        yield RunFrame(
+            id="1-0",
+            event="chunk",
+            data={"type": "chunk", "content": "审批通过后的回答", "task_id": task_id},
+        )
+        yield RunFrame(
+            id="2-0",
+            event="done",
+            data={
+                "type": "done",
+                "task_state": "completed",
+                "final_answer": "审批通过后的回答",
+                "task_id": task_id,
+            },
+            terminal=True,
+        )
+
+    monkeypatch.setattr(agent_api, "_save_session_interaction", fake_save)
+    monkeypatch.setattr(agent_api.runtime_follower, "follow_run_events", fake_follow)
+    monkeypatch.setattr(
+        agent_api.runtime_claim, "read_task_state", AsyncMock(return_value="completed")
+    )
+
+    approving_admin = SimpleNamespace(
+        id=99,
+        is_superuser=True,
+        organization_id=7,
+        token_organization_id=None,
+    )
+    req = SimpleNamespace(headers={}, state=SimpleNamespace(request_id="req-admin-approve"))
+
+    resp = agent_api._queue_continuation_response(
+        task_id="task-owned-by-42",
+        query="原用户问题",
+        session_id="sess-owner-42",
+        run_started_at=datetime.now(UTC),
+        request=req,
+        current_user=approving_admin,
+        effective_org_id=7,
+        last_event_id="0-0",
+        owner_user_id=42,
+    )
+
+    chunks = [chunk async for chunk in resp.body_iterator]
+    assert chunks, "应输出 SSE 帧"
+    assert len(saved_calls) == 1
+    assert saved_calls[0]["user_id"] == 42, "必须以任务所有者（42）落库，不能写成审批管理员（99）"
+    assert saved_calls[0]["bypass_org"] is False, "代审批且未传超管所有者对象时不得开启 bypass_org"

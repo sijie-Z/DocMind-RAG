@@ -510,29 +510,38 @@ class OrganizationService:
                 user_organization_role_association.c.organization_id.in_(orgs_to_delete)
             )
         )
-        # B4：组织设置是组织的配置附属，不属于「需转移的工作数据」；显式清理，
-        # 不依赖 FK ondelete（迁移建库与 create_all 建库的 DDL 可能不同）。
-        # 旧 schema 冒烟测试（只建迁移相关表）可能还没有该表——先在同一连接内
+        # B4 + Phase 0：组织设置与 GraphRAG 衍生表（graph_relations /
+        # graph_entity_mentions / graph_entities）均不属于「需转移的工作数据」，
+        # 但外键指向 organizations.id 且无 ON DELETE CASCADE。显式按外键顺序清理，
+        # 避免删除曾建过图谱的组织时被 MySQL 1451 挡住。
+        # 旧 schema 冒烟测试（只建迁移相关表）可能还没有这些表——先在同一连接内
         # 探测再删（不能用 inspect：它会另开连接并回滚未提交事务）。
+        from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
+
         dialect = db.get_bind().dialect.name
-        if dialect == "mysql":
-            _exists_sql = (
-                "SELECT COUNT(*) FROM information_schema.tables "
-                "WHERE table_schema = DATABASE() AND table_name = 'organization_settings'"
-            )
-        elif dialect == "sqlite":
-            _exists_sql = (
-                "SELECT COUNT(*) FROM sqlite_master "
-                "WHERE type = 'table' AND name = 'organization_settings'"
-            )
-        else:
-            _exists_sql = None
-        if _exists_sql and (await db.execute(text(_exists_sql))).scalar():
-            await db.execute(
-                delete(OrganizationSettings).where(
-                    OrganizationSettings.organization_id.in_(orgs_to_delete)
+
+        async def _table_exists(table_name: str) -> bool:
+            if dialect == "mysql":
+                exists_stmt = text(
+                    "SELECT COUNT(*) FROM information_schema.tables "
+                    "WHERE table_schema = DATABASE() AND table_name = :table_name"
                 )
-            )
+            elif dialect == "sqlite":
+                exists_stmt = text(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = :table_name"
+                )
+            else:
+                return False
+            return bool((await db.execute(exists_stmt, {"table_name": table_name})).scalar())
+
+        for table_name, model in (
+            ("organization_settings", OrganizationSettings),
+            ("graph_relations", GraphRelation),
+            ("graph_entity_mentions", GraphEntityMention),
+            ("graph_entities", GraphEntity),
+        ):
+            if await _table_exists(table_name):
+                await db.execute(delete(model).where(model.organization_id.in_(orgs_to_delete)))
         await db.execute(delete(Organization).where(Organization.id.in_(orgs_to_delete)))
         await db.flush()
         return True

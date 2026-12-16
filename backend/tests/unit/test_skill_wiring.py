@@ -644,3 +644,65 @@ async def test_run_uses_reviewed_skill_and_never_redis(monkeypatch):
 
 async def _collect(loop) -> list:
     return [e async for e in loop.run("帮我生成播客脚本")]
+
+
+@pytest.mark.asyncio
+async def test_knowledge_analysis_extracts_doc_ids_from_json_search_results(monkeypatch):
+    """Phase 0 回归：knowledge_analysis 必须解析 search_knowledge_base 的 JSON 载荷。
+
+    修复前：只按旧文本 ``ID: xxx |`` 切行，导致 JSON ``docmind.search_results/v1``
+    下 ``doc_ids`` 永远为空，``extract_insights`` 和 ``generate_report`` 从未执行。
+
+    变异点：删除 ``knowledge_analysis`` 对 JSON ``sources[].documentId`` 的解析 → 本用例红。
+    """
+    import json
+
+    from app.agent.tools import skills as skills_mod
+
+    called: list[tuple[str, dict]] = []
+
+    async def fake_consume(tool_name, args, **_kwargs):
+        called.append((tool_name, dict(args)))
+        if tool_name == "search_knowledge_base":
+            return True, json.dumps(
+                {
+                    "kind": "docmind.search_results/v1",
+                    "content": "[1] 架构.pdf: 示例内容",
+                    "sources": [
+                        {"citeId": 1, "documentId": "doc-alpha", "filename": "架构.pdf"},
+                        {"citeId": 2, "documentId": "doc-beta", "filename": "设计.pdf"},
+                        {"citeId": 3, "documentId": "doc-alpha", "filename": "架构.pdf"},
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        if tool_name == "extract_insights":
+            return True, json.dumps(
+                {
+                    "document_id": args["document_id"],
+                    "insights": {
+                        "summary": f"洞察({args['document_id']})",
+                        "key_points": ["要点1"],
+                    },
+                },
+                ensure_ascii=False,
+            )
+        if tool_name == "generate_report":
+            return True, f"综合报告({args['title']})"
+        raise AssertionError(f"unexpected tool call: {tool_name}")
+
+    monkeypatch.setattr(skills_mod, "_consume_tool_output", fake_consume)
+
+    output = await skills_mod.knowledge_analysis(
+        query="微服务架构演进",
+        framework="swot",
+        organization_id=7,
+        user_id=1,
+    )
+
+    insight_doc_ids = [args["document_id"] for name, args in called if name == "extract_insights"]
+    assert insight_doc_ids == ["doc-alpha", "doc-beta"], (
+        f"必须从 JSON sources 提取并去重 documentId，实际: {insight_doc_ids}"
+    )
+    assert any(name == "generate_report" for name, _ in called), "分析后必须生成综合报告"
+    assert "综合报告" in output

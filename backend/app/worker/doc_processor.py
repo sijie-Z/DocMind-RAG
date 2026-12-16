@@ -1303,6 +1303,8 @@ class DocumentProcessor:
         - 批次五十四：传入真实 chunk id + 原文，mention 证据必须能回到
           ``document_chunks`` 行；幂等由 rebuild 的按文档替换保证。
         """
+        if not settings.GRAPH_RAG_ENABLED:
+            return
         try:
             from app.services.graph_rag_service import graph_rag_service
             from app.services.rag_service import rag_service

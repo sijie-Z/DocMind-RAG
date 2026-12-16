@@ -253,6 +253,55 @@ async def _seal_paused(
     return True
 
 
+async def _persist_queue_session_interaction(
+    *,
+    cfg: dict[str, Any],
+    task_id: str,
+    acc: FinalAnswerAccumulator,
+) -> None:
+    """Phase 0：queue 模式成功终态时由 worker 权威落库会话消息（按 task_id 幂等）。
+
+    防止客户端断连/刷新后 HTTP 跟随者提前结束导致整轮问答丢失；若跟随者仍在线，
+    两处调用共用 ``save_session_interaction`` 的 ``(session_id, agent_task_id, message_type)``
+    幂等契约，不会重复写行。任何异常只记日志，绝不破坏任务封口。
+    """
+    session_id = str(cfg.get("session_id") or "").strip()
+    raw_user = cfg.get("user_id")
+    if not session_id or raw_user is None:
+        return
+    try:
+        from app.models.agent_task import AgentTask
+        from app.services.session_service import save_session_interaction
+
+        raw_org = cfg.get("organization_id")
+        run_started_at = None
+        async with AsyncSessionLocal() as db:
+            task_row = await db.get(AgentTask, task_id)
+            if task_row is not None:
+                run_started_at = task_row.created_at
+
+        await save_session_interaction(
+            session_id=session_id,
+            user_id=int(raw_user),
+            query=str(cfg.get("query") or ""),
+            organization_id=int(raw_org) if raw_org is not None else None,
+            assistant_response=acc.answer,
+            session_factory=AsyncSessionLocal,
+            bypass_org=False,
+            agent_task_id=task_id,
+            create_if_missing=True,
+            replace_existing_assistant=True,
+            run_started_at=run_started_at,
+        )
+    except Exception as exc:  # noqa: BLE001 — 会话落库异常不得阻止终态封口
+        logger.warning(
+            "队列 worker 会话落库失败（task=%s, session=%s）: %s",
+            log_safe(task_id),
+            log_safe(session_id),
+            log_safe(exc),
+        )
+
+
 def _schedule_queue_agent_sample(
     *,
     cfg: dict[str, Any],
@@ -772,6 +821,11 @@ async def execute_run(
             if not published:
                 return ExecuteResult("seal_refused", state or "")
             return ExecuteResult("paused", state or "")
+        if state == "completed" and acc.answer.strip() and not acc.blocked:
+            if not await store.lease_owned(task_id, token):
+                logger.warning("租约已丢失，拒绝落库并发布终态事件（task=%s）", log_safe(task_id))
+                return ExecuteResult("seal_refused", state or "")
+            await _persist_queue_session_interaction(cfg=cfg, task_id=task_id, acc=acc)
         published = await _seal(
             task_id,
             state,
@@ -782,7 +836,7 @@ async def execute_run(
             # Lease stolen before the terminal frame: report honestly, never
             # claim "sealed".
             return ExecuteResult("seal_refused", state or "")
-        if state == "completed" and acc.answer.strip():
+        if state == "completed" and acc.answer.strip() and not acc.blocked:
             _schedule_queue_agent_sample(cfg=cfg, task_id=task_id, acc=acc)
         return ExecuteResult("sealed", state or "")
 

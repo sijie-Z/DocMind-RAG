@@ -226,3 +226,34 @@ def test_disabled_tools_old_name_blocks_vector_mode_only():
     assert executor._call_disabled(vector_call) is True
     assert executor._call_disabled(vector_upper) is True, "大小写/空白不得绕过旧禁用"
     assert executor._call_disabled(hybrid_call) is False
+
+
+@pytest.mark.asyncio
+async def test_format_converter_explicit_input_format_and_empty_containers():
+    """Phase 0 回归：format_converter 必须支持显式 input_format 与空容器 {} / []。
+
+    修复前：
+    1. 只有 ``input_format="auto"`` 会调用解析器，传 ``"json"``/``"yaml"``/``"csv"`` 时
+       ``parsed`` 永远是 ``None``；
+    2. ``if not parsed:`` 把合法的 ``{}`` 和 ``[]`` 误判为解析失败。
+
+    变异点：去掉显式格式解析或把 ``parsed is None`` 改回 ``not parsed`` → 本用例红。
+    """
+    from app.agent.tools.utility import format_converter
+
+    from_json = await format_converter('{"a": 1}', output_format="yaml", input_format="json")
+    assert "a: 1" in from_json
+
+    from_yaml = await format_converter(
+        "name: docmind\ncount: 2\n", output_format="json", input_format="yaml"
+    )
+    assert json.loads(from_yaml) == {"name": "docmind", "count": 2}
+
+    from_csv = await format_converter("k,v\nx,1\ny,2\n", output_format="json", input_format="csv")
+    assert json.loads(from_csv) == [{"k": "x", "v": "1"}, {"k": "y", "v": "2"}]
+
+    empty_obj = await format_converter("{}", output_format="json", input_format="json")
+    assert json.loads(empty_obj) == {}
+
+    empty_list = await format_converter("[]", output_format="json", input_format="auto")
+    assert json.loads(empty_list) == []

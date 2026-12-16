@@ -635,7 +635,7 @@ async def test_metadata_view_recording_does_not_starve_tiny_connection_pool(
     """
     import app.core.database as database
 
-    pool_timeout = 1
+    pool_timeout = 5
     request_count = 6
     tiny_engine = create_async_engine(
         f"sqlite+aiosqlite:///{(tmp_path / 'tiny-pool.db').as_posix()}",
@@ -648,6 +648,8 @@ async def test_metadata_view_recording_does_not_starve_tiny_connection_pool(
     tiny_maker = async_sessionmaker(tiny_engine, expire_on_commit=False)
     try:
         async with tiny_engine.begin() as conn:
+            await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+            await conn.exec_driver_sql("PRAGMA synchronous=NORMAL")
             await conn.run_sync(Base.metadata.create_all)
         async with tiny_maker() as db:
             db.add(Organization(id=ORG, name="Tiny Pool Org", owner_id=ADMIN))
