@@ -93,6 +93,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import json
 import logging
 import time
@@ -415,6 +416,26 @@ def _get_provider_client(provider: FailoverProvider):
         client = _build_provider_client(provider)
         _provider_clients[key] = client
     return client
+
+
+async def close_failover_clients() -> None:
+    """关闭并清空缓存的备用 provider 客户端（绑定当前事件循环的 httpx 池）。
+
+    worker 进程内 supervisor 跨 ``asyncio.run`` 复用本模块时，必须在旧循环
+    关闭前释放客户端；下一次循环按需重新构造。
+    """
+    clients = list(_provider_clients.values())
+    _provider_clients.clear()
+    for client in clients:
+        close = getattr(client, "close", None)
+        if not callable(close):
+            continue
+        try:
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+        except Exception as e:  # noqa: BLE001 - 关闭失败只告警，不阻断收口
+            logger.warning("llm_failover_client_close_failed type=%s", type(e).__name__)
 
 
 def _failover_category(exc: BaseException) -> str | None:

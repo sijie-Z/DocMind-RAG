@@ -212,8 +212,33 @@ describe('E7 · ChatMessages 三态可见性（历史加载 / 生成中 / 已停
     expect(scroller.style.paddingBottom).toBe('216px')
     expect(wrapper.find('[data-testid="generation-loading"]').exists()).toBe(false)
     expect(wrapper.find('.animate-blink').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="streaming-cursor"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="history-loading"]').exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it('流式光标稳定 testid：仅生成中的最后一条 assistant 渲染 streaming-cursor，终态不渲染', () => {
+    const streaming = mountMessages([assistantMsg({ id: 1 })], {
+      isLoading: true,
+      isLoadingHistory: false,
+    })
+    expect(streaming.find('[data-testid="streaming-cursor"]').exists()).toBe(true)
+    streaming.unmount()
+
+    const terminal = mountMessages([assistantMsg({ id: 1 })], {
+      isLoading: false,
+      isLoadingHistory: false,
+    })
+    expect(terminal.find('[data-testid="streaming-cursor"]').exists()).toBe(false)
+    terminal.unmount()
+
+    // 只有最后一条 assistant 流式消息有光标（更早的历史消息不显示）
+    const multi = mountMessages(
+      [assistantMsg({ id: 1 }), assistantMsg({ id: 2 })],
+      { isLoading: true, isLoadingHistory: false },
+    )
+    expect(multi.findAll('[data-testid="streaming-cursor"]')).toHaveLength(1)
+    multi.unmount()
   })
 
   it('生成态：还没有 assistant 占位消息时显示全局生成 loading', () => {
@@ -387,6 +412,36 @@ describe('E7 · 聊天页历史加载：不出现「停止生成」', () => {
 
     expect(sseService.abort).toHaveBeenCalled()
     expect(vm.messages[vm.messages.length - 1].stopped).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('ChatPage 将 stopButtonVisible 接线透传到 ChatInput（短流终态后窗口内仍渲染 chat-stop）', async () => {
+    const wrapper = await mountChat(Promise.resolve({ data: DETAIL_RESPONSE }))
+    await flushPromises()
+    const vm = wrapper.findComponent(ChatPage).vm as unknown as {
+      inputMessage: string
+      handleSend: () => Promise<void>
+    }
+
+    vm.inputMessage = '短流问题'
+    await vm.handleSend()
+    await flushPromises()
+    const input = wrapper.findComponent(ChatInput)
+    expect(input.props('isLoading')).toBe(true)
+    expect(input.props('showStopButton')).toBe(true)
+
+    sseHandlers['message']!({
+      type: 'message',
+      content: '完整回答',
+      conversationId: 'conv-1',
+      messageId: 'm-short',
+    })
+    await nextTick()
+
+    // 终态后 isLoading 回落，但最短可见窗口内 ChatInput 仍须收到 showStopButton=true
+    expect(input.props('isLoading')).toBe(false)
+    expect(input.props('showStopButton')).toBe(true)
+    expect(wrapper.find('[data-testid="chat-stop"]').exists()).toBe(true)
     wrapper.unmount()
   })
 })

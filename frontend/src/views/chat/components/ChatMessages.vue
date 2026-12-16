@@ -144,6 +144,7 @@
                   />
                   <span
                     v-if="isLoading && index === messages.length - 1"
+                    data-testid="streaming-cursor"
                     class="inline-block w-0.5 h-4 bg-slate-500 dark:bg-slate-400 ml-0.5 align-middle animate-blink"
                   />
                   <!-- E7：已停止态 —— 停止生成后给该条消息打标，与「完成」明确区分 -->
