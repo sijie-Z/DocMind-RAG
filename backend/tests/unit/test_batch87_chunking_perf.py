@@ -4,8 +4,12 @@
 
 - **QA O(N²)**（``app/rag/chunking.py::_parse_marked_qa``）：旧实现在每个 Q
   标记上执行 ``any(start <= am.start() < end for am in a_markers)``，复杂度
-  O(Q×A)，1 MB QA 文本实测约 16 s（审计 v4 §8）；1 MB QA p95 断言阈值取宽松的
-  1.5 s（线性目标 < 0.5 s），修复后实测约 0.3–0.4 s。
+  O(Q×A)（1 MB QA 文本约 8–16 s）。用 1 MB / 200 KB 的相对缩放比（< 8x；
+  线性期望 ~5x，旧实现 ~25x）判别，避免宿主争用下绝对墙钟阈值抖动误报。
+- **超长块切片 O(N²)**（``app/services/semantic_chunker.py::_split_overlong_with_spans``）：
+  旧实现每片执行 ``remaining = remaining[cut:]`` 复制剩余全文，整体 O(N²)；
+  大块无断点/纯空白输入需同时满足宽松的 5 s 绝对上限与 1 MB / 200 KB
+  缩放比 < 12x（线性 ~5–6x，旧实现 ~17–23x）。
 - **lexical_hash 硬上限**（``app/services/semantic_chunker.py``）：配置
   ``chunk_size`` 小于整段文本时，旧实现的短文本（<500 字）/少于 5 句/
   窗口预算回退/向量化失败回退分支会返回整段超限 chunk
@@ -26,7 +30,7 @@ import pytest
 from app.rag.chunk_config import ChunkConfig
 from app.rag.chunking import chunk_text_with_config, split_qa
 from app.services.document_parser import DocumentParser
-from app.services.semantic_chunker import SemanticChunker
+from app.services.semantic_chunker import SemanticChunker, _split_overlong_with_spans
 
 
 def _make_qa_text(n_chars: int = 1_000_000) -> str:
@@ -46,34 +50,76 @@ def _make_qa_text(n_chars: int = 1_000_000) -> str:
     return "".join(parts)[:n_chars]
 
 
-def _p95(durations: list[float]) -> float:
-    ordered = sorted(durations)
-    return ordered[max(0, int(len(ordered) * 0.95) - 1)]
+def _time_split_overlong(text: str, limit: int) -> float:
+    started = time.perf_counter()
+    _split_overlong_with_spans(text, limit)
+    return time.perf_counter() - started
 
 
 class TestQaPerformance:
-    def test_1mb_qa_chunking_p95_under_threshold(self):
-        text = _make_qa_text(1_000_000)
-        assert len(text) == 1_000_000
+    def test_1mb_qa_chunking_scales_linearly_vs_200kb(self):
+        small_text = _make_qa_text(200_000)
+        large_text = _make_qa_text(1_000_000)
+        assert len(small_text) == 200_000
+        assert len(large_text) == 1_000_000
         cfg = ChunkConfig("qa", 1200, 0, 2400)
-        threshold = 1.5
-        durations: list[float] = []
-        chunks: list[dict] = []
-        for _ in range(5):
+        small_times: list[float] = []
+        large_times: list[float] = []
+        first_large: list[dict] | None = None
+        for _ in range(3):
             started = time.perf_counter()
-            chunks = split_qa(text, cfg)
-            elapsed = time.perf_counter() - started
-            durations.append(elapsed)
-            assert elapsed < threshold, (
-                f"1 MB QA 切块耗时 {elapsed:.3f}s ≥ {threshold}s（旧 O(Q×A) 约 16 s）"
-            )
-        assert _p95(durations) < threshold, f"1 MB QA p95={_p95(durations):.3f}s"
-        assert len(chunks) >= 9000, f"1 MB QA 应产出约 9.8k 对，实际 {len(chunks)}"
-        for ch in chunks:
+            split_qa(small_text, cfg)
+            small_t = time.perf_counter() - started
+            started = time.perf_counter()
+            large_chunks = split_qa(large_text, cfg)
+            large_t = time.perf_counter() - started
+            small_times.append(small_t)
+            large_times.append(large_t)
+            if first_large is None:
+                first_large = large_chunks
+            else:
+                assert large_chunks == first_large, "QA 切块必须确定性"
+        # 两边各取多次最小值：宿主瞬时争用只抬高个别采样，不扭曲线性缩放比。
+        small_best = min(small_times)
+        large_best = min(large_times)
+        ratio = large_best / max(small_best, 1e-9)
+        assert ratio < 8.0, (
+            f"1MB/200KB QA 缩放比 {ratio:.2f}x ≥ 8x（线性期望 ~5x；旧 O(Q×A) ~25x）；"
+            f"small={small_best:.4f}s large={large_best:.4f}s"
+        )
+        assert first_large is not None and len(first_large) >= 9000, (
+            f"1 MB QA 应产出约 9.8k 对，实际 {len(first_large) if first_large else 0}"
+        )
+        for ch in first_large:
             s, e = ch["metadata"]["start_pos"], ch["metadata"]["end_pos"]
-            assert text[s:e] == ch["text"], "QA 块偏移必须精确对应源文"
-        # 确定性：同一输入再次切块逐字一致。
-        assert split_qa(text, cfg) == chunks
+            assert large_text[s:e] == ch["text"], "QA 块偏移必须精确对应源文"
+
+
+class TestSplitOverlongPerformance:
+    def test_large_unbroken_and_whitespace_input_is_linear(self):
+        limit = 50
+        for label, char in (("unbroken", "A"), ("whitespace", " ")):
+            small = char * 200_000
+            large = char * 1_000_000
+            # 两边交替采样、各取最小值，过滤宿主争用造成的单次调度抖动。
+            small_times: list[float] = []
+            large_times: list[float] = []
+            for _ in range(3):
+                small_times.append(_time_split_overlong(small, limit))
+                large_times.append(_time_split_overlong(large, limit))
+            small_best = min(small_times)
+            large_best = min(large_times)
+            ratio = large_best / max(small_best, 1e-9)
+            assert large_best < 5.0, (
+                f"1 MB {label} _split_overlong_with_spans 耗时 {large_best:.3f}s ≥ 5.0s"
+            )
+            assert ratio < 12.0, (
+                f"{label} 1MB/200KB 缩放比 {ratio:.2f}x ≥ 12x"
+                f"（线性 ~5–6x；旧 O(N²) ~17–23x）；small={small_best:.4f}s large={large_best:.4f}s"
+            )
+            pieces = _split_overlong_with_spans(large, limit)
+            assert "".join(piece for piece, _s, _e in pieces) == large
+            assert all(0 < len(piece) <= limit for piece, _s, _e in pieces)
 
 
 class TestLexicalHashHardBound:
