@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse, Response
 
 from app.core.config import settings
 from app.core.error_mapping import JSONRPC_INVALID_REQUEST, JSONRPC_PARSE_ERROR
-from app.core.security import get_user_org_id, require_scope
+from app.core.security import get_user_org_id, is_platform_admin_unbound, require_scope
 from app.models.user import User
 from app.rpc.dispatcher import RPCService
 
@@ -72,7 +72,7 @@ async def rpc_http(
     service = RPCService(
         organization_id=get_user_org_id(current_user),
         user_id=current_user.id,
-        is_superuser=bool(getattr(current_user, "is_superuser", False)),
+        is_superuser=is_platform_admin_unbound(current_user),
     )
     dispatcher = service.build_dispatcher(send=None)  # HTTP：无服务端回推通道
 

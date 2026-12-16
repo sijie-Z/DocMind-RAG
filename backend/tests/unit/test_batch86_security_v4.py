@@ -26,6 +26,7 @@ from app.models import Base
 from app.models.organization import Organization
 from app.models.rbac import Role, user_organization_role_association
 from app.models.user import User
+from app.models.workflow import Workflow, WorkflowExecution
 from app.services.document_parser import (
     DocumentResourceLimitError,
     _preflight_ooxml_zip,
@@ -387,3 +388,168 @@ async def test_subworkflow_input_mapping_strips_reserved_trigger_keys():
     )
     assert result["success"] is True, result
     assert calls and calls[0]["input"] == {"query": "hello"}
+
+
+# ── V4-H4（复审）：Zip64 locator/record 覆盖非哨兵 EOCD ─────────────────
+
+
+def _zip64_record(entries: int, cd_size: int, cd_offset: int = 0) -> bytes:
+    return struct.pack(
+        "<4sQ2H2I4Q",
+        b"PK\x06\x06",
+        44,
+        45,
+        45,
+        0,
+        0,
+        entries,
+        entries,
+        cd_size,
+        cd_offset,
+    )
+
+
+def _zip64_locator(reloff: int) -> bytes:
+    return struct.pack("<4sIQI", b"PK\x06\x07", 0, reloff, 1)
+
+
+def test_zip_preflight_rejects_non_sentinel_eocd_overridden_by_zip64(tmp_path):
+    """EOCD entries=1/cd_size=46 不足以放行：固定位置 Zip64 record 可推翻它。"""
+    record_count = 50_000
+    cd_bytes = (b"PK\x01\x02" + b"\x00" * 42) * record_count  # 2.3MB / 50k 记录
+    record_pos = len(cd_bytes)
+    z64_record = _zip64_record(record_count, len(cd_bytes))
+    locator = _zip64_locator(record_pos)
+    eocd = _eocd(entries=1, cd_size=46, cd_offset=0)
+    path = tmp_path / "zip64-override.docx"
+    path.write_bytes(cd_bytes + z64_record + locator + eocd)
+
+    with pytest.raises(DocumentResourceLimitError) as exc:
+        _preflight_zip_entry_count(str(path))
+    assert exc.value.limit_type == "ooxml_max_entries"
+    with pytest.raises(DocumentResourceLimitError):
+        _preflight_ooxml_zip(str(path))
+
+
+def test_zip_preflight_rejects_eocd_zip64_mismatch(tmp_path):
+    cd_bytes = b"\x00" * 100
+    z64_record = _zip64_record(entries=2, cd_size=100)
+    locator = _zip64_locator(len(cd_bytes))
+    eocd = _eocd(entries=1, cd_size=46)
+    path = tmp_path / "zip64-mismatch.docx"
+    path.write_bytes(cd_bytes + z64_record + locator + eocd)
+
+    with pytest.raises(DocumentResourceLimitError) as exc:
+        _preflight_zip_entry_count(str(path))
+    assert exc.value.limit_type == "ooxml_max_entries"
+
+
+# ── V4-H1（复审）：混合祖先+后代批次父链 provenance + 会话 scope ──────────
+
+
+@pytest.mark.asyncio
+async def test_parent_provenance_resolves_mixed_child_and_grandchild_batch():
+    from app.api.v1.endpoints.workflow import _trigger_execution_creators
+
+    engine = create_async_engine(
+        "sqlite+aiosqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with factory() as db:
+            db.add(
+                Workflow(
+                    id=1,
+                    name="wf",
+                    flow_data={"nodes": [], "edges": []},
+                    is_active=True,
+                    organization_id=1,
+                    created_by=10,
+                )
+            )
+            await db.flush()
+            db.add_all(
+                [
+                    WorkflowExecution(
+                        id=100,
+                        workflow_id=1,
+                        organization_id=1,
+                        executed_by=10,
+                        status="completed",
+                        input_data={"input": "t", "_workflow_trigger_creator": 11},
+                    ),
+                    WorkflowExecution(
+                        id=101,
+                        workflow_id=1,
+                        organization_id=1,
+                        executed_by=10,
+                        status="completed",
+                        input_data={},
+                        parent_execution_id=100,
+                    ),
+                    WorkflowExecution(
+                        id=102,
+                        workflow_id=1,
+                        organization_id=1,
+                        executed_by=10,
+                        status="completed",
+                        input_data={},
+                        parent_execution_id=101,
+                    ),
+                ]
+            )
+            await db.commit()
+            child = await db.get(WorkflowExecution, 101)
+            grandchild = await db.get(WorkflowExecution, 102)
+            # 同批混入祖先(101)与后代(102)：全局 seen 会把 100 提前标记，
+            # 导致 102 的回溯在 101->100 处被截断（漏掉创建者 11）。
+            creators = await _trigger_execution_creators(db, [grandchild, child])
+            assert creators.get(101) == 11
+            assert creators.get(102) == 11
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_session_scope_bound_superuser_confined_to_bound_org():
+    from app.services.session_service import (
+        resolve_session_access_scope,
+        resolve_session_scope,
+    )
+
+    bound_superuser = _bound(12, 1, superuser=True)
+    assert await resolve_session_scope(bound_superuser, None) == 1
+    bound_scope = await resolve_session_access_scope(bound_superuser, None)
+    assert bound_scope.bypass_org is False
+    assert bound_scope.org_id == 1
+
+    unbound_superuser = SimpleNamespace(id=12, is_superuser=True, organization_id=1)
+    assert await resolve_session_scope(unbound_superuser, None) is None
+    unbound_scope = await resolve_session_access_scope(unbound_superuser, None)
+    assert unbound_scope.bypass_org is True
+
+
+@pytest.mark.asyncio
+async def test_agent_chat_history_bypass_org_false_for_bound_superuser(monkeypatch):
+    from app.api.v1.endpoints import agent as agent_module
+
+    captured: dict = {}
+
+    async def fake_load(session_id, user_id, scope):
+        captured["scope"] = scope
+        return []
+
+    monkeypatch.setattr(agent_module, "_load_session_messages", fake_load)
+    body = SimpleNamespace(session_id="sess-x", history=None)
+
+    await agent_module._resolve_chat_history(body, _bound(12, 1, superuser=True), 1)
+    assert captured["scope"].bypass_org is False
+    assert captured["scope"].org_id == 1
+
+    unbound_superuser = SimpleNamespace(id=12, is_superuser=True, organization_id=1)
+    await agent_module._resolve_chat_history(body, unbound_superuser, 1)
+    assert captured["scope"].bypass_org is True

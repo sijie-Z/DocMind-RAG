@@ -39,6 +39,7 @@ from app.core.redis import redis_client
 from app.core.security import (
     get_current_user,
     get_user_org_id,
+    is_platform_admin_unbound,
     permission_required,
     require_organization,
     require_scope,
@@ -1808,7 +1809,7 @@ async def chat_stream_endpoint(
                         organization_id=command_org_id,
                         session_id=body.conversationId,
                         is_admin=await resolve_is_admin(db, current_user, command_org_id),
-                        is_superuser=bool(getattr(current_user, "is_superuser", False)),
+                        is_superuser=is_platform_admin_unbound(current_user),
                         db=db,
                     )
                     command_content = ""
@@ -1882,7 +1883,7 @@ async def chat_stream_endpoint(
 
                         # T4：历史加载与落库同一 org 口径（超管保持旁路）。
                         history_scope = SessionAccessScope(
-                            bypass_org=bool(getattr(current_user, "is_superuser", False)),
+                            bypass_org=is_platform_admin_unbound(current_user),
                             org_id=persist_org_id,
                         )
                         agent_history = await _load_session_messages(
@@ -2127,7 +2128,7 @@ async def chat_stream_endpoint(
                             user_content,
                             persist_org_id,
                             full_response,
-                            bypass_org=bool(getattr(current_user, "is_superuser", False)),
+                            bypass_org=is_platform_admin_unbound(current_user),
                             run_started_at=run_started_at,
                         )
                         if full_response and saved_id is None:

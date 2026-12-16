@@ -257,9 +257,9 @@ async def update_user_admin(
             current_org_id is None or user.organization_id != current_org_id
         ):
             raise AuthorizationError("无权修改该用户")
-        # W0-1：非平台管理员不得操作平台超管账号（状态/资料/密码/角色），
-        # 否则同组织 OrgAdmin 可停用超管或接管其账号（提权链）。
-        if user.is_superuser and not current_user.is_superuser:
+        # W0-1：非未绑定平台管理员不得操作平台超管账号（状态/资料/密码/角色），
+        # 否则同组织 OrgAdmin / 组织绑定超管 Key 可停用超管或接管其账号（提权链）。
+        if user.is_superuser and not is_platform_admin_unbound(current_user):
             raise AuthorizationError("无权修改该用户")
 
         # 批次二十六锁序：角色关联写入必须先于任何用户行赋值；否则 SQLAlchemy
@@ -397,8 +397,9 @@ async def reset_user_password_admin(
             current_org_id is None or user.organization_id != current_org_id
         ):
             raise AuthorizationError("无权重置该用户密码")
-        # W0-1：非平台管理员不得重置平台超管密码（防同组织 OrgAdmin 接管超管）。
-        if user.is_superuser and not current_user.is_superuser:
+        # W0-1：非未绑定平台管理员不得重置平台超管密码（防同组织 OrgAdmin
+        # 或组织绑定超管 Key 接管超管）。
+        if user.is_superuser and not is_platform_admin_unbound(current_user):
             raise AuthorizationError("无权重置该用户密码")
         if not is_platform_admin_unbound(current_user):
             # 密码是全局凭据，primary 同组织并不足够：primary、实际 membership
@@ -1451,8 +1452,8 @@ async def update_user_role(
         ):
             raise AuthorizationError("无权修改该用户的角色")
 
-        # W0-1：非平台管理员不得改动平台超管的角色标签/组织角色关联。
-        if user.is_superuser and not current_user.is_superuser:
+        # W0-1：非未绑定平台管理员不得改动平台超管的角色标签/组织角色关联。
+        if user.is_superuser and not is_platform_admin_unbound(current_user):
             raise AuthorizationError("无权修改该用户的角色")
 
         # 安全加固：角色变更立即对后续请求生效（身份由每次请求回源 DB 决定）。

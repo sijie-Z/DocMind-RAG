@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import AsyncSessionLocal
 from app.core.log_safety import log_safe
-from app.core.security import require_organization
+from app.core.security import is_platform_admin_unbound, require_organization
 from app.exceptions import AuthorizationError
 from app.models.agent_task import AgentTask, TaskStatus
 from app.models.chat import (
@@ -70,7 +70,7 @@ async def resolve_session_scope(current_user: User, db: AsyncSession) -> int | N
     Raises:
         AuthorizationError: 非超管且无组织（fail-closed，HTTP 403）。
     """
-    if getattr(current_user, "is_superuser", False):
+    if is_platform_admin_unbound(current_user):
         return None
     return await require_organization(current_user, db)
 
@@ -97,7 +97,7 @@ async def resolve_session_access_scope(current_user: User, db: AsyncSession) -> 
     无组织超管回源），但无组织非超管不 403：降级为「仅历史 NULL 组织会话」，
     保留 chat 详情既有语义（本人历史会话本身可读，只是不触达带组织的数据）。
     """
-    if getattr(current_user, "is_superuser", False):
+    if is_platform_admin_unbound(current_user):
         return SessionAccessScope(bypass_org=True, org_id=None)
     try:
         org_id = await require_organization(current_user, db)

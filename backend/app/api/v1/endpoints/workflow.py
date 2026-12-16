@@ -430,19 +430,24 @@ async def _resolve_parent_trigger_creators(
     """
     resolved: dict[int, int] = {}
     frontier: dict[int, WorkflowExecution] = {}
-    seen: set[int] = set()
+    # 每条原始子执行独立的已访问链集合：不能用全局 seen，否则同批包含
+    # 祖先+后代（或共享祖先的多条链）时，祖先先被标记会截断后代回溯。
+    visited: dict[int, set[int]] = {}
     for execution in child_executions:
         ex_id = _strict_int_id(getattr(execution, "id", None))
         if ex_id is None:
             continue
         frontier[ex_id] = execution
+        visited[ex_id] = {ex_id}
     for _ in range(_MAX_PARENT_PROVENANCE_HOPS):
         if not frontier:
             break
         node_ids: list[int] = []
+        seen_nodes: set[int] = set()
         for node in frontier.values():
             node_id = _strict_int_id(getattr(node, "id", None))
-            if node_id is not None:
+            if node_id is not None and node_id not in seen_nodes:
+                seen_nodes.add(node_id)
                 node_ids.append(node_id)
         run_creators = await _run_trigger_creators(db, node_ids)
         next_parent_ids: dict[int, int] = {}
@@ -457,12 +462,14 @@ async def _resolve_parent_trigger_creators(
                 if marker is not None:
                     resolved[original_id] = marker
                 continue
-            if parent_id in seen:
+            chain_seen = visited.setdefault(original_id, {original_id})
+            if parent_id in chain_seen:
+                # 成环父链：终止该链，不授予触发器可见性。
                 continue
+            chain_seen.add(parent_id)
             next_parent_ids[original_id] = parent_id
         if not next_parent_ids:
             break
-        seen.update(next_parent_ids.values())
         rows = (
             (
                 await db.execute(

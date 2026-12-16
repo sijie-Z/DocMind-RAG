@@ -202,7 +202,13 @@ async def get_document_for_user(
     # S3 安全加固：fail closed —— 无组织用户不再兜底到 1 号组织；
     # 非超管（含全局 role=admin 的租户管理员）只能访问本组织的文档。
     # 组织经由 get_user_org_id() 解析，因此兼容 token_organization_id 回退。
-    if current_user.is_superuser:
+    # V4-H3：组织绑定超管 Key 只在绑定组织内生效，不得跨租户读取文档。
+    if is_platform_admin(current_user):
+        bound_key_org_id = get_bound_api_key_org_id(current_user)
+        if bound_key_org_id is not None:
+            bound_org_id = get_user_org_id(current_user)
+            if bound_org_id is None or document.organization_id != bound_org_id:
+                raise AuthorizationError("无权访问该文档")
         return document
     org_id = get_user_org_id(current_user)
     if org_id is None or document.organization_id != org_id:

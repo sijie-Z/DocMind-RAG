@@ -590,14 +590,53 @@ async def test_org_bound_key_fails_after_membership_removal(monkeypatch, primary
 @pytest.mark.asyncio
 async def test_platform_superuser_key_preserves_bypass_but_uses_key_org(monkeypatch):
     from app.core.security import get_user_org_id
+    from app.services.knowledge_service import knowledge_service
+
+    captured_search: dict = {}
+
+    async def fake_search(**kwargs):
+        captured_search.update(kwargs)
+        return (
+            [{"id": "doc-a", "document_id": "doc-a", "text": "a", "source": {"filename": "a.txt"}}],
+            {},
+        )
+
+    monkeypatch.setattr(knowledge_service, "search_knowledge_with_meta", fake_search)
 
     async with _asgi_context(monkeypatch) as env:
         raw_key = await _create_key(env, user_id=KEY_SUPERUSER_ID)
+        # V4-H3：组织绑定超管 Key（绑定 ORG_A）只在绑定组织内生效——不得
+        # 通过知识库列表/检索/任务/事件/文档详情读取 ORG_B 数据。
         response = await env.client.get("/api/v1/knowledge/", headers=_key_auth(raw_key))
-        assert _knowledge_ids(response) == {"doc-a", "doc-b"}
+        assert _knowledge_ids(response) == {"doc-a"}
         response = await env.client.get("/api/v1/knowledge/jobs", headers=_key_auth(raw_key))
         assert response.status_code == 200, response.text
-        assert {item["id"] for item in response.json()["data"]["data"]} == {101, 999}
+        assert {item["id"] for item in response.json()["data"]["data"]} == {101}
+        response = await env.client.get(
+            "/api/v1/knowledge/doc-a/events", headers=_key_auth(raw_key)
+        )
+        assert response.status_code == 200, response.text
+        assert {item["id"] for item in response.json()["data"]} == {101}
+        response = await env.client.get(
+            "/api/v1/knowledge/doc-b/events", headers=_key_auth(raw_key)
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"] == []
+
+        # 请求体显式传 ORG_B 搜索也必须落回绑定组织 ORG_A（不得跨租户检索）。
+        response = await env.client.post(
+            "/api/v1/knowledge/search",
+            json={"query": "hello", "organization_id": ORG_B},
+            headers=_key_auth(raw_key),
+        )
+        assert response.status_code == 200, response.text
+        assert captured_search["organization_id"] == ORG_A
+
+        response = await env.client.get("/api/v1/documents/doc-a", headers=_key_auth(raw_key))
+        assert response.status_code == 200, response.text
+        response = await env.client.get("/api/v1/documents/doc-b", headers=_key_auth(raw_key))
+        assert response.status_code == 403, response.text
+
         # 批次六十四：未声明 scope 的监控端点对 API key 默认拒绝；
         # 平台超管的全局旁路改由 JWT 对照断言（行为不变）。
         response = await env.client.get(

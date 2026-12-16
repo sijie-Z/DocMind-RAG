@@ -24,6 +24,7 @@ from app.core.security import (
     get_current_user,
     get_document_for_user,
     get_user_org_id,
+    is_platform_admin_unbound,
     permission_required,
     require_org_admin,
     require_organization,
@@ -186,8 +187,9 @@ async def list_knowledge_bases(
         # 1. 构建查询条件。非超管的权限与资源必须使用同一个有效组织：
         # org-bound key 不随 raw primary 漂移，JWT 沿用已校验的 primary/token 回退。
         # 不再以 uploader-only 作为无组织兜底，避免带回前组织的历史文档。
-        # 显式平台超管保留全局列表语义，不施加租户过滤。
-        if current_user.is_superuser:
+        # 显式未绑定平台超管保留全局列表语义；组织绑定超管 Key（V4-H3）
+        # 只在绑定组织内有效，必须同样施加租户过滤。
+        if is_platform_admin_unbound(current_user):
             conditions = []
         else:
             effective_org_id = await require_organization(current_user, db)
@@ -197,8 +199,8 @@ async def list_knowledge_bases(
             conditions.append(Document.title.contains(search))
 
         # 文档级 ACL：私有文档对无权者连标题/文件名都不暴露（与详情端点
-        # 返回 404 的口径一致）。超管保留审计可见性。
-        if not current_user.is_superuser:
+        # 返回 404 的口径一致）。未绑定超管保留审计可见性。
+        if not is_platform_admin_unbound(current_user):
             from app.services.document_acl import get_blocked_document_ids
 
             blocked = await get_blocked_document_ids(db, effective_org_id, current_user.id)
@@ -298,7 +300,7 @@ async def search_knowledge(
     """
     # 普通用户只能搜索自己组织的知识库，客户端传入的 organization_id 不能越权；
     # S3 安全加固：无组织用户直接 403，不再兜底到 1 号组织
-    if current_user.is_superuser and request.organization_id:
+    if is_platform_admin_unbound(current_user) and request.organization_id:
         effective_org_id = request.organization_id
     else:
         effective_org_id = await require_organization(current_user, db)
@@ -481,7 +483,7 @@ async def get_search_suggestions(
     # S3 安全加固：无组织用户直接 403，不再兜底到 1 号组织；
     # 非超管只能访问自己组织的知识库
     effective_org_id = await require_organization(current_user, db)
-    if not current_user.is_superuser and organization_id != effective_org_id:
+    if not is_platform_admin_unbound(current_user) and organization_id != effective_org_id:
         raise AuthorizationError("无权访问该组织的知识库")
 
     # 批次六十一：复杂查询建议可能触发 LLM 分解——建议前过组织预算闸门。
@@ -532,7 +534,7 @@ async def get_knowledge_stats(
     # S3 安全加固：无组织用户直接 403，不再兜底到 1 号组织；
     # 非超管只能访问自己组织的知识库
     effective_org_id = await require_organization(current_user, db)
-    if not current_user.is_superuser and organization_id != effective_org_id:
+    if not is_platform_admin_unbound(current_user) and organization_id != effective_org_id:
         raise AuthorizationError("无权访问该组织的知识库")
 
     try:
@@ -819,8 +821,8 @@ async def list_knowledge_jobs(
     db: AsyncSession = Depends(get_db),
 ):
     conditions = []
-    if not current_user.is_superuser:
-        # 权限与资源共用有效组织；无有效组织仍按旧契约恒空，超管保持全局。
+    if not is_platform_admin_unbound(current_user):
+        # 权限与资源共用有效组织；无有效组织仍按旧契约恒空，未绑定超管保持全局。
         effective_org_id = get_user_org_id(current_user)
         conditions.append(
             KnowledgeProcessingJob.organization_id
@@ -892,7 +894,7 @@ async def get_document_job_events(
     db: AsyncSession = Depends(get_db),
 ):
     conditions = [KnowledgeProcessingJob.document_id == document_id]
-    if not current_user.is_superuser:
+    if not is_platform_admin_unbound(current_user):
         # S3 安全加固：无组织用户直接 403，不再兜底到 1 号组织
         conditions.append(
             KnowledgeProcessingJob.organization_id == await require_organization(current_user, db)
@@ -996,12 +998,15 @@ async def batch_delete_documents(
         # S3 安全加固：无组织用户直接 403（AuthorizationError 会被下面的
         # except 元组原样抛出），不再兜底到 1 号组织
         effective_org_id = await require_organization(current_user, db)
-        if not current_user.is_superuser and request.organization_id != effective_org_id:
+        if (
+            not is_platform_admin_unbound(current_user)
+            and request.organization_id != effective_org_id
+        ):
             raise AuthorizationError("无权删除该组织的文档")
 
         # 文档级 ACL：批量删除必须逐文档校验私有可见性（否则同组织用户
         # 可借 id 枚举删除他人私有文档，且从结果差异探测存在性）。
-        if not current_user.is_superuser:
+        if not is_platform_admin_unbound(current_user):
             from app.core.security import get_document_for_user
 
             for doc_id in request.document_ids:
@@ -1225,8 +1230,8 @@ async def get_knowledge_graph(
     effective_org = await require_organization(current_user, db)
 
     try:
-        # 安全加固：非超管强制使用自己的组织，忽略客户端传入的 organization_id
-        if not current_user.is_superuser and organization_id != effective_org:
+        # 安全加固：非未绑定超管强制使用自己的组织，忽略客户端传入的 organization_id
+        if not is_platform_admin_unbound(current_user) and organization_id != effective_org:
             organization_id = effective_org
 
         # viewer ACL 在节点/边/证据任何展示之前应用（批次五十四）。

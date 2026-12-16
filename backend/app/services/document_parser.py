@@ -1401,43 +1401,87 @@ def _preflight_zip_entry_count(file_path: str) -> None:
             entries = int.from_bytes(eocd[10:12], "little")
             cd_size = int.from_bytes(eocd[12:16], "little")
             cd_offset = int.from_bytes(eocd[16:20], "little")
-            if entries != 0xFFFF and cd_size != 0xFFFFFFFF and cd_offset != 0xFFFFFFFF:
-                _validate_ooxml_central_directory_budget(entries, cd_size, size)
-                return
-            # Zip64：locator 紧邻 EOCD 之前（20 字节），指向 Zip64 EOCD record。
+            eocd_has_sentinel = (
+                entries == 0xFFFF or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF
+            )
+
+            # CPython ``_EndRecData64`` 总是探测 EOCD 前的 Zip64 locator
+            # （固定 eocd_pos-20），并在固定位置 eocd_pos-76 读取 Zip64 record；
+            # 只要两处签名合法就会用 record 覆盖 EOCD 的 entries/cd_size/cd_offset
+            # ——**即使 EOCD 字段并非哨兵**。因此无论 EOCD 是否含哨兵，都必须按
+            # 与 CPython 相同的固定布局检查 locator/record 并校验其预算。
             locator_pos = eocd_pos - 20
-            if locator_pos < 0:
-                raise _limit_error(
-                    "OOXML 使用 Zip64 哨兵但缺少 locator，拒绝解析",
-                    limit_type="ooxml_max_entries",
-                    limit=_OOXML_MAX_ENTRIES,
-                )
-            fh.seek(locator_pos)
-            locator = fh.read(20)
-            if len(locator) < 20 or not locator.startswith(b"PK\x06\x07"):
+            locator = b""
+            locator_present = False
+            if locator_pos >= 0:
+                fh.seek(locator_pos)
+                locator = fh.read(20)
+                locator_present = len(locator) == 20 and locator.startswith(b"PK\x06\x07")
+
+            if locator_present:
+                diskno = int.from_bytes(locator[4:8], "little")
+                reloff = int.from_bytes(locator[8:16], "little")
+                disks = int.from_bytes(locator[16:20], "little")
+                if diskno != 0 or disks > 1:
+                    raise _limit_error(
+                        "OOXML Zip64 多磁盘归档不支持，拒绝解析",
+                        limit_type="ooxml_max_entries",
+                        limit=_OOXML_MAX_ENTRIES,
+                    )
+                record_pos = eocd_pos - 76
+                if record_pos < 0:
+                    raise _limit_error(
+                        "OOXML Zip64 record 位置非法，拒绝解析",
+                        limit_type="ooxml_max_entries",
+                        limit=_OOXML_MAX_ENTRIES,
+                    )
+                if reloff != record_pos:
+                    raise _limit_error(
+                        f"OOXML Zip64 locator/record 偏移不一致（{reloff} != {record_pos}），拒绝解析",
+                        limit_type="ooxml_max_entries",
+                        limit=_OOXML_MAX_ENTRIES,
+                    )
+                fh.seek(record_pos)
+                record = fh.read(56)
+                if len(record) < 56 or not record.startswith(b"PK\x06\x06"):
+                    raise _limit_error(
+                        "OOXML Zip64 record 缺失或损坏，拒绝解析",
+                        limit_type="ooxml_max_entries",
+                        limit=_OOXML_MAX_ENTRIES,
+                    )
+                z64_entries = int.from_bytes(record[32:40], "little")
+                z64_cd_size = int.from_bytes(record[40:48], "little")
+                z64_cd_offset = int.from_bytes(record[48:56], "little")
+                # 非哨兵 EOCD 字段必须与 Zip64 record 一致；不一致即伪造
+                # （例如 EOCD entries=1/cd_size=46 掩盖 Zip64 的 50k 条目）。
+                if entries != 0xFFFF and entries != z64_entries:
+                    raise _limit_error(
+                        f"OOXML EOCD 与 Zip64 条目数不一致（{entries} != {z64_entries}）",
+                        limit_type="ooxml_max_entries",
+                        limit=_OOXML_MAX_ENTRIES,
+                    )
+                if cd_size != 0xFFFFFFFF and cd_size != z64_cd_size:
+                    raise _limit_error(
+                        f"OOXML EOCD 与 Zip64 中央目录大小不一致（{cd_size} != {z64_cd_size}）",
+                        limit_type="ooxml_max_entries",
+                        limit=_OOXML_MAX_ENTRIES,
+                    )
+                if cd_offset != 0xFFFFFFFF and cd_offset != z64_cd_offset:
+                    raise _limit_error(
+                        "OOXML EOCD 与 Zip64 中央目录偏移不一致，拒绝解析",
+                        limit_type="ooxml_max_entries",
+                        limit=_OOXML_MAX_ENTRIES,
+                    )
+                _validate_ooxml_central_directory_budget(z64_entries, z64_cd_size, size)
+                return
+
+            if eocd_has_sentinel:
                 raise _limit_error(
                     "OOXML 使用 Zip64 哨兵但缺少合法 locator，拒绝解析",
                     limit_type="ooxml_max_entries",
                     limit=_OOXML_MAX_ENTRIES,
                 )
-            z64_offset = int.from_bytes(locator[8:16], "little")
-            if z64_offset <= 0 or z64_offset + 40 > eocd_pos:
-                raise _limit_error(
-                    "OOXML Zip64 record 偏移非法，拒绝解析",
-                    limit_type="ooxml_max_entries",
-                    limit=_OOXML_MAX_ENTRIES,
-                )
-            fh.seek(z64_offset)
-            record = fh.read(56)
-            if len(record) < 56 or not record.startswith(b"PK\x06\x06"):
-                raise _limit_error(
-                    "OOXML Zip64 record 缺失或损坏，拒绝解析",
-                    limit_type="ooxml_max_entries",
-                    limit=_OOXML_MAX_ENTRIES,
-                )
-            total_entries = int.from_bytes(record[32:40], "little")
-            z64_cd_size = int.from_bytes(record[40:48], "little")
-            _validate_ooxml_central_directory_budget(total_entries, z64_cd_size, size)
+            _validate_ooxml_central_directory_budget(entries, cd_size, size)
     except DocumentResourceLimitError:
         raise
     except (OSError, ValueError):

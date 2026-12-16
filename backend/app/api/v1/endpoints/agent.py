@@ -63,7 +63,12 @@ from app.core.error_mapping import (
 )
 from app.core.log_safety import log_safe
 from app.core.prometheus import AGENT_FEEDBACK_TOTAL
-from app.core.security import get_current_user, require_organization, require_scope
+from app.core.security import (
+    get_current_user,
+    is_platform_admin_unbound,
+    require_organization,
+    require_scope,
+)
 from app.core.sse import SSEStream, format_sse, keepalive_stream
 from app.exceptions import (
     AuthorizationError,
@@ -297,7 +302,7 @@ async def _resolve_chat_history(
         # T4：历史加载与详情/落库同一 org 口径——不得把其他组织的
         # 会话历史喂给本轮运行。超管保持旁路（与列表一致）。
         history_scope = SessionAccessScope(
-            bypass_org=bool(getattr(current_user, "is_superuser", False)),
+            bypass_org=is_platform_admin_unbound(current_user),
             org_id=effective_org_id,
         )
         loaded_history = await _load_session_messages(
@@ -447,7 +452,7 @@ async def _queue_chat_response(
                             body.query,
                             effective_org_id,
                             answers.answer,
-                            bypass_org=bool(getattr(current_user, "is_superuser", False)),
+                            bypass_org=is_platform_admin_unbound(current_user),
                             agent_task_id=task_id,
                             create_if_missing=True,
                             run_started_at=run_started_at,
@@ -596,7 +601,7 @@ def _queue_continuation_response(
                             query,
                             effective_org_id,
                             answers.answer,
-                            bypass_org=bool(getattr(current_user, "is_superuser", False)),
+                            bypass_org=is_platform_admin_unbound(current_user),
                             agent_task_id=task_id,
                             create_if_missing=True,
                             replace_existing_assistant=True,
@@ -769,7 +774,7 @@ async def agent_chat(
                     organization_id=effective_org_id,
                     session_id=body.session_id,
                     is_admin=await resolve_is_admin(db, current_user, effective_org_id),
-                    is_superuser=bool(getattr(current_user, "is_superuser", False)),
+                    is_superuser=is_platform_admin_unbound(current_user),
                     db=db,
                 )
                 command_content = ""
@@ -870,7 +875,7 @@ async def agent_chat(
                         body.query,
                         effective_org_id,
                         answers.answer,
-                        bypass_org=bool(getattr(current_user, "is_superuser", False)),
+                        bypass_org=is_platform_admin_unbound(current_user),
                         agent_task_id=answers.task_id or None,
                         create_if_missing=True,
                         run_started_at=run_started_at,
@@ -1262,7 +1267,7 @@ async def resume_agent_task(
                         task.query,
                         effective_org_id,
                         answers.answer,
-                        bypass_org=bool(getattr(current_user, "is_superuser", False)),
+                        bypass_org=is_platform_admin_unbound(current_user),
                         agent_task_id=task_id,
                         # Resume/approval completion is the authoritative answer
                         # for this task: correct a stale failure-derived assistant
@@ -1558,9 +1563,7 @@ async def decide_agent_task_approval(
                         task.query,
                         effective_org_id,
                         answers.answer,
-                        bypass_org=bool(
-                            getattr(resume_user or current_user, "is_superuser", False)
-                        ),
+                        bypass_org=is_platform_admin_unbound(resume_user or current_user),
                         agent_task_id=task_id,
                         # Resume/approval completion is the authoritative answer
                         # for this task: correct a stale failure-derived assistant
@@ -1879,7 +1882,7 @@ async def decide_agent_task_plan_approval(
                         task.query,
                         effective_org_id,
                         answers.answer,
-                        bypass_org=bool(getattr(current_user, "is_superuser", False)),
+                        bypass_org=is_platform_admin_unbound(current_user),
                         agent_task_id=task_id,
                         # Resume/approval completion is the authoritative answer
                         # for this task: correct a stale failure-derived assistant

@@ -30,6 +30,7 @@ from sqlalchemy.pool import StaticPool
 import app.models  # noqa: F401 -- register all models for create_all
 from app.core.database import Base, get_db
 from app.core.security import get_current_user
+from app.models.chat import ChatSession, ChatSessionStatus
 from app.models.organization import Organization, user_organization
 from app.models.user import User
 from app.models.workflow import Workflow, WorkflowExecution
@@ -43,6 +44,7 @@ ORG_B = 2
 MEMBER_ID = 10
 ORGADMIN_ID = 11
 SUPERUSER_ID = 12
+TARGET_SUPERUSER_ID = 13
 TARGET_B_ID = 20
 TARGET_A_ID = 21
 WORKFLOW_A_ID = 100
@@ -102,6 +104,16 @@ async def _seed(factory) -> None:
                     is_superuser=True,
                 ),
                 User(
+                    id=TARGET_SUPERUSER_ID,
+                    username="other-root",
+                    email="other-root@example.test",
+                    hashed_password="other-root-hash",
+                    organization_id=ORG_A,
+                    is_active=True,
+                    role="admin",
+                    is_superuser=True,
+                ),
+                User(
                     id=TARGET_B_ID,
                     username="victim-b",
                     email="victim-b@example.test",
@@ -126,6 +138,7 @@ async def _seed(factory) -> None:
                 {"user_id": MEMBER_ID, "organization_id": ORG_A},
                 {"user_id": ORGADMIN_ID, "organization_id": ORG_A},
                 {"user_id": TARGET_A_ID, "organization_id": ORG_A},
+                {"user_id": TARGET_SUPERUSER_ID, "organization_id": ORG_A},
                 {"user_id": TARGET_B_ID, "organization_id": ORG_B},
             ],
         )
@@ -182,6 +195,20 @@ async def _seed(factory) -> None:
                     status="completed",
                     input_data={"input": "b"},
                     output_data={"secret": "org-b-hidden"},
+                ),
+                ChatSession(
+                    id="sess-org-a",
+                    user_id=SUPERUSER_ID,
+                    organization_id=ORG_A,
+                    title="org-a-session",
+                    status=ChatSessionStatus.ACTIVE,
+                ),
+                ChatSession(
+                    id="sess-org-b",
+                    user_id=SUPERUSER_ID,
+                    organization_id=ORG_B,
+                    title="org-b-session",
+                    status=ChatSessionStatus.ACTIVE,
                 ),
             ]
         )
@@ -489,6 +516,31 @@ def _parent_flow(child_workflow_id: int) -> dict:
     }
 
 
+def _approval_flow() -> dict:
+    """子流程含审批节点：执行到 ap1 时暂停并产生 resume_token（V4-L14）。"""
+    return {
+        "nodes": [
+            {
+                "id": "in1",
+                "type": "input",
+                "data": {"prompt": "{{input}}"},
+                "position": {"x": 0, "y": 0},
+            },
+            {
+                "id": "ap1",
+                "type": "approval",
+                "data": {"reason": "需要主管审批", "timeoutSeconds": 3600},
+                "position": {"x": 1, "y": 0},
+            },
+            {"id": "out1", "type": "output", "data": {}, "position": {"x": 2, "y": 0}},
+        ],
+        "edges": [
+            {"id": "e1", "source": "in1", "target": "ap1"},
+            {"id": "e2", "source": "ap1", "target": "out1"},
+        ],
+    }
+
+
 @asynccontextmanager
 async def _subworkflow_context(monkeypatch):
     from app.main import app
@@ -735,3 +787,165 @@ async def test_bound_superuser_key_override_confined_workflow_and_user_reads(mon
             assert response.status_code == 200, response.text
         finally:
             app.dependency_overrides.pop(get_current_user, None)
+
+
+@pytest.mark.asyncio
+async def test_paused_child_execution_does_not_persist_resume_token(monkeypatch):
+    """V4-L14：子流程暂停转 failed 时不得持久化/回显 resume_token。
+
+    变异判别：删除 ``_make_subworkflow_runner``暂停分支的 resume_token
+    剥离 → 非管理员父工作流作者读取子执行详情时拿到恢复令牌 → 本用例红。
+    """
+    async with _subworkflow_context(monkeypatch) as env:
+        async with env.factory() as db:
+            db.add_all(
+                [
+                    Workflow(
+                        id=302,
+                        name="child-approval",
+                        flow_data=_approval_flow(),
+                        is_active=True,
+                        organization_id=ORG_A,
+                        created_by=MEMBER_ID,
+                    ),
+                    Workflow(
+                        id=303,
+                        name="parent-approval",
+                        flow_data=_parent_flow(302),
+                        is_active=True,
+                        organization_id=ORG_A,
+                        created_by=MEMBER_ID,
+                    ),
+                ]
+            )
+            await db.commit()
+
+        response = await _call_as(
+            env,
+            _author(),
+            "POST",
+            "/api/v1/workflows/303/execute",
+            params={"stream": "false"},
+            json={"text": "need approval"},
+        )
+        assert response.status_code == 200, response.text
+
+        async with env.factory() as db:
+            child = (
+                await db.execute(
+                    select(WorkflowExecution).where(WorkflowExecution.workflow_id == 302)
+                )
+            ).scalar_one()
+            child_id = child.id
+            assert child.status == "failed"
+            assert "暂停" in (child.error_message or "")
+            assert child.resume_token is None
+            stored_output = child.output_data or {}
+            assert "resume_token" not in stored_output
+            assert "resume_token" not in (stored_output.get("pause") or {})
+
+        # 非管理员父工作流作者可读自己的子执行，但响应中不得出现恢复令牌。
+        response = await _call_as(env, _author(), "GET", f"/api/v1/workflows/executions/{child_id}")
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        assert data["resume_token"] is None
+        output_data = data["output_data"] or {}
+        assert "resume_token" not in output_data
+        assert "resume_token" not in (output_data.get("pause") or {})
+        assert '"resume_token": "' not in response.text
+
+
+@pytest.mark.asyncio
+async def test_bound_superuser_key_cannot_modify_platform_superuser_target(monkeypatch):
+    """V4-H3：绑定组织超管 Key 不得修改/停用/接管平台超管账号（含同组织）。"""
+    async with _app_context(monkeypatch) as env:
+        key = await _create_key(
+            env, user_id=SUPERUSER_ID, org_id=ORG_A, scopes=["credentials:manage"]
+        )
+        headers = _headers(key)
+
+        response = await env.client.put(
+            f"/api/v1/users/{TARGET_SUPERUSER_ID}",
+            json={"status": "inactive", "nickname": "pwned"},
+            headers=headers,
+        )
+        assert response.status_code == 403, response.text
+
+        response = await env.client.put(
+            f"/api/v1/users/{TARGET_SUPERUSER_ID}/password",
+            json={"new_password": "Hijacked123!"},
+            headers=headers,
+        )
+        assert response.status_code == 403, response.text
+
+        response = await env.client.post(
+            f"/api/v1/users/{TARGET_SUPERUSER_ID}/mfa/reset", headers=headers
+        )
+        assert response.status_code == 403, response.text
+
+        response = await env.client.put(
+            f"/api/v1/users/{TARGET_SUPERUSER_ID}/role",
+            params={"role": "user"},
+            headers=headers,
+        )
+        assert response.status_code == 403, response.text
+
+        async with env.factory() as db:
+            target = await db.get(User, TARGET_SUPERUSER_ID)
+            assert target.is_active is True
+            assert target.is_superuser is True
+            assert target.hashed_password == "other-root-hash"
+            assert target.role == "admin"
+            assert target.full_name != "pwned"
+
+
+@pytest.mark.asyncio
+async def test_bound_superuser_key_session_lists_and_rpc_confined_to_bound_org(monkeypatch):
+    """V4-H3：会话列表与 RPC 不得对绑定超管 Key 启用全局 org 旁路。"""
+    async with _app_context(monkeypatch) as env:
+        chat_key = await _create_key(env, user_id=SUPERUSER_ID, org_id=ORG_A, scopes=["chat:read"])
+        for url in ("/api/v1/chat/conversations", "/api/v1/agent/sessions"):
+            response = await env.client.get(url, headers=_headers(chat_key))
+            assert response.status_code == 200, response.text
+            body = response.json()
+            data = body.get("data", body)
+            items = (
+                data.get("data") or data.get("sessions") or data.get("items") or []
+                if isinstance(data, dict)
+                else data
+            )
+            ids = {item["id"] for item in items}
+            assert "sess-org-a" in ids
+            assert "sess-org-b" not in ids
+
+        captured: dict = {}
+
+        class _FakeRPCService:
+            def __init__(self, *, organization_id, user_id, is_superuser=False, **_kwargs):
+                captured.update(
+                    organization_id=organization_id,
+                    user_id=user_id,
+                    is_superuser=is_superuser,
+                )
+
+            def build_dispatcher(self, send=None):
+                class _Dispatcher:
+                    async def handle_message(self, message):
+                        return {"jsonrpc": "2.0", "id": message.get("id"), "result": {}}
+
+                return _Dispatcher()
+
+        monkeypatch.setattr("app.rpc.http.RPCService", _FakeRPCService)
+        monkeypatch.setattr("app.rpc.http.settings.RPC_HTTP_ENABLED", True, raising=False)
+        rpc_key = await _create_key(env, user_id=SUPERUSER_ID, org_id=ORG_A, scopes=["rpc"])
+        response = await env.client.post(
+            "/api/v1/rpc",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            headers=_headers(rpc_key),
+        )
+        assert response.status_code == 200, response.text
+        assert captured == {
+            "organization_id": ORG_A,
+            "user_id": SUPERUSER_ID,
+            "is_superuser": False,
+        }
