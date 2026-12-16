@@ -218,9 +218,13 @@ class TestLifespanWiring:
     async def test_lifespan_invokes_startup_reconciliation(self, monkeypatch):
         """独立对抗评审 M3：启动对账必须真的接在 lifespan 上（删掉调用应红）。"""
         import app.agent.mcp.manager as mcp_mod
+        import app.agent.mcp.store as mcp_store_mod
+        import app.core.database as db_mod
         import app.dependencies as deps_mod
         import app.main as main_mod
         import app.services.local_processing as lp_mod
+        import app.services.prompt_playground_service as pp_mod
+        from app.core.config import settings
         from app.services.permission_service import permission_service
 
         called = []
@@ -229,7 +233,26 @@ class TestLifespanWiring:
             called.append(True)
             return 0
 
+        class _DummySessionCtx:
+            async def __aenter__(self):
+                return MagicMock()
+
+            async def __aexit__(self, *args):
+                return False
+
+        monkeypatch.setattr(settings, "EMBEDDING_STARTUP_PROBE", False)
+        monkeypatch.setattr(settings, "EMAIL_OUTBOX_DRAIN_ENABLED", False)
+        monkeypatch.setattr(settings, "WORKSPACE_REAPER_ENABLED", False)
+        monkeypatch.setattr(settings, "MCP_SERVER_ENABLED", False)
+        monkeypatch.setattr(settings, "HOOKS_ENABLED", False)
+        monkeypatch.setattr(settings, "ENABLE_DEMO_ACCOUNT", False)
+
         monkeypatch.setattr(lp_mod, "reconcile_local_jobs", fake_reconcile)
+        monkeypatch.setattr(pp_mod, "reconcile_interrupted_experiments", AsyncMock(return_value=0))
+        monkeypatch.setattr(db_mod, "AsyncSessionLocal", lambda: _DummySessionCtx())
+        monkeypatch.setattr(mcp_store_mod, "import_legacy_json", AsyncMock(return_value=False))
+        monkeypatch.setattr(mcp_store_mod, "delete_audit_older_than", AsyncMock(return_value=0))
+        monkeypatch.setattr(mcp_store_mod, "load_runtime_configs", AsyncMock(return_value=([], {})))
 
         monkeypatch.setattr(main_mod, "resolve_backend_port", lambda: 8000)
         monkeypatch.setattr(main_mod, "init_db", AsyncMock())
