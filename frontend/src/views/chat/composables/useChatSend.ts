@@ -15,7 +15,8 @@ import type { SSEMessage } from '@/types/api'
  * 正常流式回答通常持续 >1s；但极短回答（缓存命中、或慢主机把全部 SSE 帧攒到
  * 一次读取后瞬时收尾）会让「停止生成」按钮只在 DOM 中存在极短时间，自动化
  * （Playwright）或手快的用户都来不及看见/点击。窗口内即使 isLoading 已因终态
- * 回落，按钮仍保持可点；点击在窗口内仍按「停止」语义收尾（打 stopped 标记）。
+ * 回落，按钮仍保持可见；但此时流已结束，点击只收起按钮（no-op），不会把已
+ * 完成回答误标为「已停止」（仅活跃生成态点击才打 stopped 标记）。
  * 流本身持续超过该窗口时行为与原先完全一致：终态到达即隐藏按钮。
  */
 export const MIN_STOP_BUTTON_VISIBLE_MS = 1000
@@ -610,18 +611,22 @@ export function useChatSend(
   }
 
   const stopGeneration = () => {
+    // 已完成/空闲态（包括极短流结束后按钮仍在最短可见窗口内的情形）：停止按钮
+    // 只收起自身，不中止传输、不发送停止帧，也绝不把已完成的回答误标为 stopped。
+    if (!isLoading.value && !isRetrieving.value) {
+      hideStopButton()
+      return
+    }
     // E3：手动停止时冲刷挂起的一帧（节流窗口内累积的内容不丢），再中止传输
     activeStream?.flush()
     activeStream = null
     sseService.abort()
     wsService.sendStop()
-    // E7：仅在实际生成中（或停止按钮仍在最短可见窗口内被点击）时给最后一条
-    // assistant 消息打「已停止」标记；guard 防止空闲/历史加载路径误标历史消息。
-    if (isLoading.value || isRetrieving.value || stopButtonGrace.value) {
-      const lastMsg = messages.value[messages.value.length - 1]
-      if (lastMsg && lastMsg.messageType === 'assistant') {
-        lastMsg.stopped = true
-      }
+    // E7：仅在实际生成中停止时给最后一条 assistant 消息打「已停止」标记
+    // （guard 防止空闲/历史加载/完成态误标历史消息）
+    const lastMsg = messages.value[messages.value.length - 1]
+    if (lastMsg && lastMsg.messageType === 'assistant') {
+      lastMsg.stopped = true
     }
     hideStopButton()
     isLoading.value = false

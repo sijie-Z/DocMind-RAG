@@ -419,28 +419,31 @@ class DocumentProcessor:
             raise LockLostError(document_id)
 
     async def _release_processing_lock(self, document_id: str) -> None:
-        """释放并发锁（token 匹配才删）；释放失败时由 TTL 兜底过期。"""
+        """释放并发锁（仅释放本实例持有且 token 匹配的锁）；失败由 TTL 兜底过期。"""
         token = self._lock_tokens.pop(document_id, None)
         deadline_ms = self._lock_deadlines.pop(document_id, None)
-        # 先注销进程内登记：即使下面的 Redis 删除失败（如循环/连接异常），
-        # 下一次同进程重投也会把这条锁视为孤儿并立即 CAS 接管。
-        if document_id in _PROCESS_ACTIVE_LOCKS and (
-            token is None or _PROCESS_ACTIVE_LOCKS.get(document_id) == token
-        ):
+        if token is None:
+            # 本实例没有该文档的锁 token（非持有者）：绝不删除/篡改其他持有者的
+            # Redis 锁键，也不得清除其进程内活动登记。
+            logger.debug(
+                "[DOC_PROC] skip lock release document_id=%s: caller holds no token",
+                document_id,
+            )
+            return
+        # 只注销自己的登记：token 必须匹配才 pop（即便下面的 Redis 删除失败，
+        # 下一次同进程重投也会把该锁视为孤儿并立即 CAS 接管）。
+        if _PROCESS_ACTIVE_LOCKS.get(document_id) == token:
             _PROCESS_ACTIVE_LOCKS.pop(document_id, None)
         try:
             from app.core.redis import get_redis
 
             client = await get_redis()
-            if token:
-                await client.eval(
-                    _LOCK_RELEASE_SCRIPT,
-                    1,
-                    f"doc:{document_id}:processing",
-                    _lock_value(token, deadline_ms=deadline_ms),
-                )
-            else:  # 兼容旧路径/测试替身：无 token 时按原语义删除键
-                await client.delete(f"doc:{document_id}:processing")
+            await client.eval(
+                _LOCK_RELEASE_SCRIPT,
+                1,
+                f"doc:{document_id}:processing",
+                _lock_value(token, deadline_ms=deadline_ms),
+            )
         except Exception as e:
             logger.warning("[DOC_PROC] Redis lock release failed (TTL will expire): %s", e)
 

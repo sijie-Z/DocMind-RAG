@@ -5,7 +5,6 @@ import logging
 import os
 import sys
 import time
-from contextlib import suppress
 
 # 确保 backend 目录在 path 中，以便能导入 app 模块
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -349,8 +348,19 @@ async def consume(progress: "ProgressTracker | None" = None):
         logger.info("Stopping consumer...")
         if drain_task is not None:
             drain_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await drain_task
+            # gather(return_exceptions=True)：即使 drain_task 已因非 CancelledError
+            # 异常死亡（或恰好抛错），也不得跳过 consumer.stop()/资源收口或掩盖
+            # 原始 RedeliveryHalt。
+            drain_results = await asyncio.gather(drain_task, return_exceptions=True)
+            drain_error = drain_results[0] if drain_results else None
+            if isinstance(drain_error, BaseException) and not isinstance(
+                drain_error, asyncio.CancelledError
+            ):
+                logger.warning(
+                    "worker 入口邮件 outbox 自动排空异常退出: %s: %s",
+                    type(drain_error).__name__,
+                    drain_error,
+                )
             logger.info("worker 入口邮件 outbox 自动排空已取消")
         try:
             await consumer.stop()

@@ -7,6 +7,7 @@ from pathlib import Path
 # 1. 强制加载 .env 环境变量
 try:
     from dotenv import load_dotenv
+
     env_path = Path(__file__).parent / ".env"
     if env_path.exists():
         load_dotenv(dotenv_path=env_path)
@@ -32,18 +33,18 @@ async def run():
     api_key = settings.EMBEDDING_API_KEY or ""
     masked_api_key = f"{api_key[:8]}***" if api_key else "<未配置>"
     print(f"🔍 检查 API KEY: {masked_api_key}")
-    
+
     async with AsyncSessionLocal() as session:
         # 获取所有文档记录
         res = await session.execute(select(Document))
         docs = res.scalars().all()
-        
+
         if not docs:
             print("❌ 数据库中没有文档记录。请先在前端上传文件！")
             return
-            
+
         print(f"🚀 找到 {len(docs)} 个文档，准备强制同步到 ES...")
-        
+
         for doc in docs:
             print(f"\n📄 正在重新处理: {doc.filename} (ID: {doc.id})")
             try:
@@ -53,8 +54,8 @@ async def run():
 
     print("\n✨ 同步尝试结束。请再次运行 curl 命令检查 ES 数据。")
 
+
 if __name__ == "__main__":
-    if sys.platform == 'win32':
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    # 不强制 WindowsSelectorEventLoopPolicy：Selector 循环不支持
+    # asyncio.create_subprocess_exec，而 processor.process 的 PDF 隔离解析依赖子进程。
     asyncio.run(run())
-    

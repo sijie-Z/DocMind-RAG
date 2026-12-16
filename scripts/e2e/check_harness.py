@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -25,6 +26,7 @@ REQUIRED: dict[str, list[str]] = {
         "data-document-id",
         'data-testid="stopped-notice"',
         'data-testid="interrupted-notice"',
+        'data-testid="streaming-cursor"',
         "generation-loading",
     ],
     "frontend/e2e-real/04-workflow.spec.ts": [
@@ -85,11 +87,16 @@ REQUIRED: dict[str, list[str]] = {
 
 FORBIDDEN = ["test.only", "describe.only", ".skip(", "test.skip"]
 
+# 批次八十八：03-chat 的停止按钮用例必须靠状态同步（chat-stop/流式光标可见后
+# 立即点击），禁止再引入固定 waitForTimeout —— 回答流可能在其之前结束，导致
+# 停止按钮消失/点击落空或只命中「完成后最短可见窗口」而假性通过。
+FORBIDDEN_CALL_PATTERNS: dict[str, list[str]] = {
+    "frontend/e2e-real/03-chat.spec.ts": [r"\bwaitForTimeout\s*\("],
+}
+
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Check real-stack E2E harness invariants"
-    )
+    parser = argparse.ArgumentParser(description="Check real-stack E2E harness invariants")
     parser.add_argument("--root", default=str(Path(__file__).resolve().parents[2]))
     args = parser.parse_args(argv)
     root = Path(args.root)
@@ -116,6 +123,22 @@ def main(argv: list[str] | None = None) -> int:
                     failures.append(
                         f"{path.relative_to(root)}: forbidden disabled-test marker {marker!r}"
                     )
+
+    if failures:
+        print("[FAIL] E2E harness invariants:")
+        for failure in failures:
+            print(f"  - {failure}")
+        return 1
+
+    for rel_path, patterns in FORBIDDEN_CALL_PATTERNS.items():
+        path = root / rel_path
+        if not path.exists():
+            failures.append(f"missing harness file: {rel_path}")
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for pattern in patterns:
+            if re.search(pattern, text):
+                failures.append(f"{rel_path}: forbidden fixed-wait pattern {pattern!r}")
 
     if failures:
         print("[FAIL] E2E harness invariants:")

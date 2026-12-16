@@ -46,15 +46,27 @@ test.describe('chat SSE answer, citations and stop', () => {
     await expect(stop).toBeEnabled()
     const assistant = page.locator('[data-testid="chat-message"][data-message-role="assistant"]')
     await expect(assistant.first()).toBeVisible()
-    // 不要在这里插入固定 waitForTimeout：回答流可能很短，等待期间流已结束会让
-    // 停止按钮消失/点击落空。可见后立即点击（产品侧另有最短可见窗口兜底）。
+    // 等待真实活跃流证据：流式光标可见 + 已收到部分正文（generation-loading
+    // 按 E7 契约仅在尚无 assistant 占位气泡时渲染，不能作为活跃流判据）。
+    // 禁止固定等待：回答流可能在此之前结束，使点击落在完成后的最短可见窗口上
+    // （此时产品侧只收起按钮、不改消息状态，stopped-notice 不会出现）。
+    await expect(page.locator('[data-testid="streaming-cursor"]')).toBeVisible({
+      timeout: 20_000,
+    })
+    await expect(assistant.first()).not.toBeEmpty({ timeout: 20_000 })
     await stop.click()
 
     await expect(page.locator('[data-testid="stopped-notice"]')).toBeVisible({ timeout: 20_000 })
     await expect(page.locator('[data-testid="generation-loading"]')).toHaveCount(0)
+    await expect(page.locator('[data-testid="streaming-cursor"]')).toHaveCount(0)
     await expect(page.locator('[data-testid="chat-stop"]')).toHaveCount(0)
     await expect(page.locator('[data-testid="chat-input"] textarea')).toBeEditable()
     await expect(assistant).toHaveCount(1)
+    // 真实中断：保留的是部分正文，而非完整终态回答
+    const partialText = await assistant.first().innerText()
+    expect(partialText.trim().length).toBeGreaterThan(0)
+    expect(partialText).not.toContain('以上结论均来自知识库检索结果')
+    expect(partialText).not.toContain('验证流式链路与前端渲染')
   })
 
   test('upstream interruption keeps partial text and flags it explicitly', async ({ page }) => {

@@ -10,16 +10,28 @@
 ``agent:runs``（Redis Streams consumer group），不读取任何 HTTP 端口。
 """
 
-import asyncio
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from app.worker.agent_worker import main  # noqa: E402
+
+def _run_agent_worker() -> int:
+    from app.worker.agent_worker import main as agent_main
+
+    return agent_main()
+
+
+def main() -> int:
+    """启动 Agent Runtime worker。
+
+    不要设置 ``WindowsSelectorEventLoopPolicy``：Selector 循环不支持
+    ``asyncio.create_subprocess_exec``，而 Agent 工具（code_execution /
+    docker_sandbox）在 Windows 上走子进程；Windows 默认的 ProactorEventLoop
+    支持子进程。
+    """
+    return _run_agent_worker()
+
 
 if __name__ == "__main__":
-    if sys.platform == "win32":
-        # Windows 上 asyncio 的 loop policy 问题（与 start_worker.py 一致）
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     raise SystemExit(main())

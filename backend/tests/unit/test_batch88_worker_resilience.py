@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import importlib.util
 import sys
 import time
 from pathlib import Path
@@ -79,6 +81,81 @@ def test_consumer_main_does_not_force_selector_policy_on_windows(monkeypatch):
 
     assert consumer_mod.main() == 0
     assert policy_calls == [], "consumer __main__ 不得在 Windows 上强制 Selector 事件循环"
+
+
+def test_start_agent_worker_does_not_force_selector_policy_on_windows(monkeypatch):
+    import start_agent_worker
+
+    policy_calls: list[object] = []
+    monkeypatch.setattr(start_agent_worker.sys, "platform", "win32")
+    monkeypatch.setattr(asyncio, "set_event_loop_policy", policy_calls.append)
+    monkeypatch.setattr(start_agent_worker, "_run_agent_worker", lambda: 0)
+
+    assert start_agent_worker.main() == 0
+    assert policy_calls == [], (
+        "start_agent_worker 不得在 Windows 上强制 Selector 事件循环"
+        "（Agent 工具使用 create_subprocess_exec）"
+    )
+
+
+def test_worker_entrypoints_have_no_set_event_loop_policy_call_ast():
+    """静态守卫：worker/sync 入口都不得调用 asyncio.set_event_loop_policy。
+
+    行为测试覆盖 main() 路径；若把 Selector 策略恢复到 ``if __name__ ==
+    "__main__"`` 块，这里会直接抓住。
+    """
+    backend_dir = Path(__file__).resolve().parents[2]
+    paths = [
+        backend_dir / "start_worker.py",
+        backend_dir / "start_agent_worker.py",
+        backend_dir / "app" / "worker" / "consumer.py",
+        backend_dir / "sync_now.py",
+    ]
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        offenders = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "set_event_loop_policy")
+                or (isinstance(node.func, ast.Name) and node.func.id == "set_event_loop_policy")
+            )
+        ]
+        assert not offenders, f"{path.name} 仍调用 set_event_loop_policy (lines {offenders})"
+
+
+def test_worker_entrypoint_uses_supervise_with_shared_progress_tracker(monkeypatch):
+    """docker-compose worker 入口必须走 supervise，且 consume/supervise 共享 tracker。"""
+    from app.entrypoints import worker as worker_entry
+
+    observed: dict[str, object] = {}
+    tracker = ProgressTracker()
+    consume_loops: list[asyncio.AbstractEventLoop] = []
+
+    async def fake_consume(progress=None):
+        observed["consume_progress"] = progress
+        consume_loops.append(asyncio.get_running_loop())
+
+    def fake_supervise(runner, *, progress=None, **kwargs):
+        observed["supervise_progress"] = progress
+        observed["runner"] = runner
+        runner()
+        return 0
+
+    monkeypatch.setattr(worker_entry, "setup_logging", lambda: None)
+    monkeypatch.setattr(consumer_mod, "ProgressTracker", lambda: tracker)
+    monkeypatch.setattr(consumer_mod, "consume", fake_consume)
+    monkeypatch.setattr(consumer_mod, "supervise", fake_supervise)
+
+    worker_entry.run()
+
+    assert callable(observed.get("runner")), "worker 入口必须通过 supervise 运行 consume"
+    assert observed["supervise_progress"] is tracker
+    assert observed["consume_progress"] is tracker, (
+        "supervise 与 consume 必须共享同一个 ProgressTracker 才能重置连续 halt 计数"
+    )
+    assert len(consume_loops) == 1 and consume_loops[0].is_closed()
 
 
 def test_parse_pdf_isolated_works_on_default_worker_loop():
@@ -355,6 +432,61 @@ class _RealCloseDb:
         await self.engine.dispose()
 
 
+def test_consume_finally_disposes_real_sqlite_engine_inside_loop(tmp_path, monkeypatch):
+    """真实 sqlite 引擎：shutdown_loop_resources 必须由 consume() finally 触发。"""
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    import app.core.database as db_mod
+    from app.worker import consumer as consumer_module
+
+    real_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'consume-finally.db'}")
+    dispose_loops: list[asyncio.AbstractEventLoop] = []
+
+    class _EngineProxy:
+        def connect(self):
+            return real_engine.connect()
+
+        async def dispose(self):
+            loop = asyncio.get_running_loop()
+            assert not loop.is_closed()
+            dispose_loops.append(loop)
+            await real_engine.dispose()
+
+    engine_proxy = _EngineProxy()
+    real_close_db = db_mod.close_db
+    _stub_non_redis_cleanup(monkeypatch)
+    # 恢复真实 close_db（内部读取 db_mod.engine 并 dispose），其它资源用 no-op。
+    monkeypatch.setattr(db_mod, "close_db", real_close_db)
+    monkeypatch.setattr(db_mod, "engine", engine_proxy)
+
+    loops: list[asyncio.AbstractEventLoop] = []
+
+    class _ProbeKafka:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def start(self):
+            loops.append(asyncio.get_running_loop())
+            async with engine_proxy.connect() as conn:
+                assert (await conn.execute(text("SELECT 1"))).scalar() == 1
+            raise RuntimeError("probe done; consume finally must run shutdown_loop_resources")
+
+        async def stop(self):
+            return None
+
+    monkeypatch.setattr(consumer_module, "AIOKafkaConsumer", _ProbeKafka)
+    monkeypatch.setattr(consumer_module, "start_email_outbox_drain", lambda: None)
+
+    for _ in range(2):
+        asyncio.run(consumer_module.consume())
+
+    assert len(loops) == 2 and loops[0] is not loops[1]
+    assert dispose_loops == loops, (
+        "consume() finally 必须通过 shutdown_loop_resources 在当前存活循环内 dispose 真实引擎"
+    )
+
+
 @pytest.mark.asyncio
 async def test_same_worker_orphan_lock_is_taken_over_without_waiting_ttl(monkeypatch):
     import app.core.redis as redis_mod
@@ -390,6 +522,50 @@ async def test_same_worker_orphan_lock_is_taken_over_without_waiting_ttl(monkeyp
     assert await other._acquire_processing_lock(doc_id) is False
 
     await processor._release_processing_lock(doc_id)
+    assert key not in fake.store
+    assert doc_id not in dp_mod._PROCESS_ACTIVE_LOCKS
+    dp_mod.reset_process_lock_registry()
+
+
+@pytest.mark.asyncio
+async def test_non_holder_release_does_not_clear_active_lock_or_registry(monkeypatch):
+    """非持有者（无 token 的实例）release 不得清掉活跃锁/登记；p3 仍 DEFERRED。"""
+    import app.core.redis as redis_mod
+    import app.worker.doc_processor as dp_mod
+
+    dp_mod.reset_process_lock_registry()
+    fake = _LoopBoundRedis({})
+    fake.loop = asyncio.get_running_loop()
+
+    async def _fake_get_redis():
+        return fake
+
+    monkeypatch.setattr(redis_mod, "get_redis", _fake_get_redis)
+
+    doc_id = "doc-probe"
+    key = f"doc:{doc_id}:processing"
+    p1 = dp_mod.DocumentProcessor()
+    assert await p1._acquire_processing_lock(doc_id) is True
+    active_value = fake.store[key]
+    active_token = p1._lock_tokens[doc_id]
+    assert dp_mod._PROCESS_ACTIVE_LOCKS[doc_id] == active_token
+
+    # p2 从未持有该文档锁（无 token）：release 必须是彻底 no-op
+    p2 = dp_mod.DocumentProcessor()
+    await p2._release_processing_lock(doc_id)
+    assert fake.store.get(key) == active_value, "非持有者不得删除 p1 的活跃 Redis 锁键"
+    assert dp_mod._PROCESS_ACTIVE_LOCKS.get(doc_id) == active_token, (
+        "非持有者不得清除 p1 的进程内活动登记"
+    )
+
+    # p3 仍能看到活跃持有者 → 必须 DEFERRED
+    p3 = dp_mod.DocumentProcessor()
+    assert await p3._acquire_processing_lock(doc_id) is False, (
+        "p1 仍活跃时 p3 必须被 DEFERRED，不能拿到锁"
+    )
+
+    # 真正持有者 p1 才能释放
+    await p1._release_processing_lock(doc_id)
     assert key not in fake.store
     assert doc_id not in dp_mod._PROCESS_ACTIVE_LOCKS
     dp_mod.reset_process_lock_registry()
@@ -557,17 +733,273 @@ async def test_consume_wires_progress_tracker_on_committed_message(monkeypatch):
                 on_progress()
             return True
 
-    async def _noop_shutdown() -> None:
-        return None
+    shutdown_calls: list[asyncio.AbstractEventLoop] = []
+
+    async def _recording_shutdown() -> None:
+        loop = asyncio.get_running_loop()
+        assert not loop.is_closed()
+        shutdown_calls.append(loop)
 
     monkeypatch.setattr(consumer_mod, "AIOKafkaConsumer", _FakeKafka)
     monkeypatch.setattr(consumer_mod, "start_email_outbox_drain", lambda: None)
     monkeypatch.setattr(consumer_mod, "touch_heartbeat", lambda: None)
     monkeypatch.setattr(consumer_mod, "processor", _FakeProcessor())
-    monkeypatch.setattr(consumer_mod, "shutdown_loop_resources", _noop_shutdown)
+    monkeypatch.setattr(consumer_mod, "shutdown_loop_resources", _recording_shutdown)
 
     progress = ProgressTracker()
     await consumer_mod.consume(progress=progress)
 
     assert progress.settled == 1, "提交成功必须记录进展，供 supervise 重置连续 halt 计数"
     assert len(committed) == 1
+    assert shutdown_calls == [asyncio.get_running_loop()], (
+        "consume 退出 finally 必须调用 shutdown_loop_resources 且在当前存活循环内"
+    )
+
+
+@pytest.mark.asyncio
+async def test_consume_finally_continues_when_drain_task_already_failed(monkeypatch):
+    """drain_task 已因非 CancelledError 死亡时，仍须 stop consumer 并收口资源。"""
+    stop_calls: list[bool] = []
+    shutdown_calls: list[bool] = []
+
+    class _FakeKafka:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def start(self):
+            await asyncio.sleep(0)  # 让 drain task 先运行并抛 RuntimeError
+            raise RedeliveryHalt("doc failed")
+
+        async def stop(self):
+            stop_calls.append(True)
+
+    async def _failing_drain():
+        raise RuntimeError("outbox drain exploded")
+
+    def _start_failing_drain():
+        return asyncio.create_task(_failing_drain())
+
+    async def _shutdown():
+        shutdown_calls.append(True)
+
+    monkeypatch.setattr(consumer_mod, "AIOKafkaConsumer", _FakeKafka)
+    monkeypatch.setattr(consumer_mod, "start_email_outbox_drain", _start_failing_drain)
+    monkeypatch.setattr(consumer_mod, "shutdown_loop_resources", _shutdown)
+
+    with pytest.raises(RedeliveryHalt, match="doc failed"):
+        await consumer_mod.consume()
+
+    assert stop_calls == [True], "drain_task 异常不得跳过 consumer.stop()"
+    assert shutdown_calls == [True], "drain_task 异常不得跳过 shutdown_loop_resources()"
+
+
+# ---------------------------------------------------------------------------
+# 4. Real resource closers (cache cleared / client closed / idempotent)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_close_rag_clients_closes_clients_clears_caches_and_is_idempotent(monkeypatch):
+    from functools import lru_cache
+
+    import app.dependencies as deps
+
+    class _FakeClient:
+        def __init__(self, name: str):
+            self.name = name
+            self.close_calls = 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+    openai_client = _FakeClient("openai")
+    rerank_client = _FakeClient("rerank")
+
+    @lru_cache
+    def build_openai():
+        return openai_client
+
+    @lru_cache
+    def build_rerank():
+        return rerank_client
+
+    @lru_cache
+    def get_pipeline():
+        return object()
+
+    build_openai()
+    build_rerank()
+    get_pipeline()
+    monkeypatch.setattr(deps, "_build_openai_client", build_openai)
+    monkeypatch.setattr(deps, "_build_rerank_client", build_rerank)
+    monkeypatch.setattr(deps, "get_rag_pipeline", get_pipeline)
+
+    await deps.close_rag_clients()
+
+    assert openai_client.close_calls == 1
+    assert rerank_client.close_calls == 1
+    assert build_openai.cache_info().currsize == 0
+    assert build_rerank.cache_info().currsize == 0
+    assert get_pipeline.cache_info().currsize == 0
+
+    # 幂等：再次调用不重复 close、不清空别的状态、不抛异常
+    await deps.close_rag_clients()
+    assert openai_client.close_calls == 1
+    assert rerank_client.close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_embedding_service_aclose_closes_client_rebuilds_and_is_idempotent(monkeypatch):
+    import app.services.embedding_service as emb_mod
+    from app.services.embedding_service import EmbeddingConfig, EmbeddingService
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+    old_client = _FakeClient()
+    rebuilt_clients: list[_FakeClient] = []
+
+    def _fresh_config() -> EmbeddingConfig:
+        client = _FakeClient()
+        rebuilt_clients.append(client)
+        return EmbeddingConfig(
+            client=client,
+            model="m2",
+            dimension=16,
+            source="online",
+            send_dimensions=True,
+        )
+
+    monkeypatch.setattr(emb_mod, "resolve_embedding_config", _fresh_config)
+    svc = EmbeddingService(
+        config=EmbeddingConfig(
+            client=old_client,
+            model="m1",
+            dimension=8,
+            source="online",
+            send_dimensions=False,
+        )
+    )
+    old_lock = svc._rate_lock
+    svc._batch_semaphore = object()
+    svc._batch_semaphore_loop = asyncio.get_running_loop()
+    svc._next_call_at = 123.0
+
+    await svc.aclose()
+
+    assert old_client.close_calls == 1
+    assert len(rebuilt_clients) == 1 and svc.client is rebuilt_clients[0]
+    assert svc.model == "m2" and svc.dimension == 16 and svc.send_dimensions is True
+    assert svc._rate_lock is not old_lock
+    assert svc._batch_semaphore is None and svc._batch_semaphore_loop is None
+    assert svc._next_call_at == 0.0
+
+    # 幂等：再次调用关闭新建客户端并重建，不抛异常
+    await svc.aclose()
+    assert old_client.close_calls == 1
+    assert rebuilt_clients[0].close_calls == 1
+    assert len(rebuilt_clients) == 2 and svc.client is rebuilt_clients[1]
+
+
+@pytest.mark.asyncio
+async def test_close_failover_clients_closes_async_and_sync_clients_and_is_idempotent(
+    monkeypatch,
+):
+    import app.core.llm_failfast as lf
+
+    class _AsyncClient:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+    class _SyncClient:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    async_client = _AsyncClient()
+    sync_client = _SyncClient()
+    monkeypatch.setattr(
+        lf,
+        "_provider_clients",
+        {
+            ("async", "https://a.invalid/v1", "k1"): async_client,
+            ("sync", "https://b.invalid/v1", "k2"): sync_client,
+        },
+    )
+
+    await lf.close_failover_clients()
+    assert async_client.close_calls == 1
+    assert sync_client.close_calls == 1
+    assert lf._provider_clients == {}
+
+    await lf.close_failover_clients()
+    assert async_client.close_calls == 1
+    assert sync_client.close_calls == 1
+    assert lf._provider_clients == {}
+
+
+def test_reset_quota_caches_clears_all_process_caches_and_is_idempotent():
+    import app.services.organization_settings_service as oss
+
+    oss._QUOTA_SNAPSHOTS[1] = object()
+    oss._QUOTA_LOCKS[1] = asyncio.Lock()
+    oss._ALERT_KEYS_CACHE[(1, "2026-12")] = (time.monotonic() + 60, frozenset())
+    oss._QUOTA_GENERATIONS[1] = 7
+
+    oss.reset_quota_caches()
+
+    assert oss._QUOTA_SNAPSHOTS == {}
+    assert oss._QUOTA_LOCKS == {}
+    assert oss._ALERT_KEYS_CACHE == {}
+    assert oss._QUOTA_GENERATIONS == {}
+
+    # 幂等：空缓存重复 reset 不抛异常
+    oss.reset_quota_caches()
+    assert oss._QUOTA_SNAPSHOTS == {}
+
+
+# ---------------------------------------------------------------------------
+# 5. E2E harness static guard: chat stop spec must not regain waitForTimeout
+# ---------------------------------------------------------------------------
+
+
+def _load_check_harness_module():
+    script = Path(__file__).resolve().parents[3] / "scripts" / "e2e" / "check_harness.py"
+    spec = importlib.util.spec_from_file_location("batch88_check_harness", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_check_harness_rejects_wait_for_timeout_in_chat_stop_spec(tmp_path):
+    mod = _load_check_harness_module()
+    root = tmp_path / "repo"
+    (root / "frontend" / "e2e-real").mkdir(parents=True)
+    for rel_path, needles in mod.REQUIRED.items():
+        path = root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(needles), encoding="utf-8")
+
+    chat_spec = root / "frontend/e2e-real/03-chat.spec.ts"
+    chat_spec.write_text(
+        "\n".join(mod.REQUIRED["frontend/e2e-real/03-chat.spec.ts"])
+        + "\nawait page.waitForTimeout(600)\n",
+        encoding="utf-8",
+    )
+    assert mod.main(["--root", str(root)]) == 1, "waitForTimeout 回归必须被静态门禁拒绝"
+
+    chat_spec.write_text(
+        "\n".join(mod.REQUIRED["frontend/e2e-real/03-chat.spec.ts"]) + "\n",
+        encoding="utf-8",
+    )
+    assert mod.main(["--root", str(root)]) == 0, "无固定等待时门禁应通过"

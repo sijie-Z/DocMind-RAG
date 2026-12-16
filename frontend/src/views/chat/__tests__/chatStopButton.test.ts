@@ -4,10 +4,11 @@
  * 产品语义：
  * - 生成中停止按钮可见、可用（不得 disabled），点击后中止传输并给最后一条
  *   assistant 消息打 stopped 标记；
- * - 极短流（缓存回答/慢主机攒帧后瞬时收尾）下按钮至少在
- *   MIN_STOP_BUTTON_VISIBLE_MS 内保持可见、可点，窗口内点击仍是「停止」语义；
+ * - 极短流（缓存回答/慢主机攒帧后瞬时收尾）下按钮至少在 1000ms 内保持可见，
+ *   但流结束后点击只收起按钮（no-op），绝不把已完成的回答误标为 stopped；
  * - 窗口结束后（或长流终态到达时）立即隐藏，空闲/已完成状态再调用停止不得
- *   误标历史/已完成消息；错误终态立即隐藏（不保留窗口）。
+ *   误标历史/已完成消息；错误终态立即隐藏（不保留窗口）；
+ * - 组件卸载清理窗口定时器，不泄漏；WS 发送路径同样武装该窗口。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, type VueWrapper } from '@vue/test-utils'
@@ -15,11 +16,12 @@ import { defineComponent, h, ref, nextTick, type ComputedRef, type Ref } from 'v
 import { createPinia, setActivePinia } from 'pinia'
 import { createI18n } from 'vue-i18n'
 
-const { messageSpies, sseHandlers, ssePost, sseAbort, wsSendStop } = vi.hoisted(() => ({
+const { messageSpies, sseHandlers, ssePost, sseAbort, wsSend, wsSendStop } = vi.hoisted(() => ({
   messageSpies: { error: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn() },
   sseHandlers: {} as Record<string, (data: never) => void>,
   ssePost: vi.fn().mockResolvedValue(true),
   sseAbort: vi.fn(),
+  wsSend: vi.fn(() => true),
   wsSendStop: vi.fn(),
 }))
 
@@ -37,7 +39,7 @@ vi.mock('@/utils/sseService', () => ({
 vi.mock('@/utils/websocket', () => ({
   wsService: {
     isConnected: vi.fn(() => true),
-    send: vi.fn(() => true),
+    send: wsSend,
     sendStop: wsSendStop,
   },
 }))
@@ -134,20 +136,23 @@ describe('useChatSend · 停止按钮最短可见窗口', () => {
   let isLoading!: Ref<boolean>
   let isRetrieving!: Ref<boolean>
   let stopButtonVisible!: ComputedRef<boolean>
+  let inputMessage!: Ref<string>
+  let useSSE!: Ref<boolean>
   let send!: (text: string) => Promise<void>
+  let handleSend!: () => Promise<void>
   let stop!: () => void
   let reset!: () => void
-  let wrapper!: VueWrapper
+  let wrapper: VueWrapper | null = null
 
   const Host = defineComponent({
     setup() {
       messages = ref<ChatMessage[]>([])
       isLoading = ref(false)
       isRetrieving = ref(false)
+      useSSE = ref(true)
       const attachedFiles = ref([])
       const attachedFileIds = ref<string[]>([])
       const sseStatus = ref('disconnected')
-      const useSSE = ref(true)
       const useStream = ref(true)
       const api = useChatSend(
         messages,
@@ -161,7 +166,9 @@ describe('useChatSend · 停止按钮最短可见窗口', () => {
         useSSE,
         useStream,
       )
+      inputMessage = api.inputMessage
       send = (text: string) => api.handleSSESend(text)
+      handleSend = api.handleSend
       stop = api.stopGeneration
       reset = api.resetSendState
       stopButtonVisible = api.stopButtonVisible
@@ -178,17 +185,34 @@ describe('useChatSend · 停止按钮最短可见窗口', () => {
     messageSpies.error.mockClear()
     ssePost.mockReset().mockResolvedValue(true)
     sseAbort.mockClear()
+    wsSend.mockReset().mockReturnValue(true)
     wsSendStop.mockClear()
     setActivePinia(createPinia())
     wrapper = mount(Host, { global: { plugins: [i18n] } })
   })
 
   afterEach(() => {
-    wrapper.unmount()
+    wrapper?.unmount()
+    wrapper = null
     vi.useRealTimers()
   })
 
-  it('极短流终态后按钮仍在最短窗口内可见；窗口内点击按停止语义收尾', async () => {
+  it('活跃流中点击停止：中止传输、隐藏按钮并给 assistant 打 stopped 标记', async () => {
+    await send('测试问题')
+    expect(isLoading.value).toBe(true)
+    sseHandlers.chunk({ content: '部分回答', conversationId: 1, messageId: 'm1' } as never)
+    await nextTick()
+
+    stop()
+
+    expect(isLoading.value).toBe(false)
+    expect(stopButtonVisible.value).toBe(false)
+    expect(sseAbort).toHaveBeenCalledTimes(1)
+    expect(wsSendStop).toHaveBeenCalledTimes(1)
+    expect(lastAssistant().stopped).toBe(true)
+  })
+
+  it('极短流终态后按钮仍在最短窗口内可见；窗口内点击只收起按钮，不误标已完成回答', async () => {
     await send('测试问题')
     expect(isLoading.value).toBe(true)
     expect(stopButtonVisible.value).toBe(true)
@@ -200,14 +224,32 @@ describe('useChatSend · 停止按钮最短可见窗口', () => {
     expect(stopButtonVisible.value).toBe(true)
     expect(lastAssistant().content).toBe('完整回答')
 
-    // 窗口内点击停止：隐藏按钮且仍给当前回答打 stopped 标记
+    sseAbort.mockClear()
+    wsSendStop.mockClear()
+    // 窗口内点击：流已完成，只隐藏按钮，不中止传输、不打 stopped 标记
     stop()
     expect(stopButtonVisible.value).toBe(false)
     expect(isLoading.value).toBe(false)
-    expect(lastAssistant().stopped).toBe(true)
+    expect(lastAssistant().stopped).toBeUndefined()
+    expect(sseAbort).not.toHaveBeenCalled()
+    expect(wsSendStop).not.toHaveBeenCalled()
 
     // 已清理的定时器不得重新显示按钮
     await vi.advanceTimersByTimeAsync(MIN_STOP_BUTTON_VISIBLE_MS * 2)
+    expect(stopButtonVisible.value).toBe(false)
+  })
+
+  it('最短可见窗口固定为 1000ms：999ms 仍可见，1000ms 隐藏', async () => {
+    await send('测试问题')
+    sseHandlers.message({ content: '完整回答', conversationId: 1, messageId: 'm1' } as never)
+    await nextTick()
+    expect(isLoading.value).toBe(false)
+    expect(stopButtonVisible.value).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(999)
+    expect(stopButtonVisible.value).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(1)
     expect(stopButtonVisible.value).toBe(false)
   })
 
@@ -251,6 +293,55 @@ describe('useChatSend · 停止按钮最短可见窗口', () => {
     reset()
     expect(stopButtonVisible.value).toBe(false)
     await vi.advanceTimersByTimeAsync(MIN_STOP_BUTTON_VISIBLE_MS * 2)
+    expect(stopButtonVisible.value).toBe(false)
+  })
+
+  it('组件卸载时清理最短可见窗口定时器（stopButtonVisible=false，无泄漏定时器）', async () => {
+    await send('测试问题')
+    // 极短流终态：isLoading 已回落，按钮仅靠最短可见窗口定时器保持可见
+    sseHandlers.message({ content: '完整回答', conversationId: 1, messageId: 'm1' } as never)
+    await nextTick()
+    expect(isLoading.value).toBe(false)
+    expect(stopButtonVisible.value).toBe(true)
+    expect(vi.getTimerCount()).toBeGreaterThan(0)
+
+    wrapper!.unmount()
+    wrapper = null
+
+    expect(vi.getTimerCount()).toBe(0)
+    expect(stopButtonVisible.value).toBe(false)
+  })
+
+  it('WS 发送路径同样武装最短可见窗口（终态后仍可见至 1000ms）', async () => {
+    useSSE.value = false
+    inputMessage.value = 'WS 问题'
+    await handleSend()
+    expect(wsSend).toHaveBeenCalled()
+    expect(isLoading.value).toBe(true)
+    expect(stopButtonVisible.value).toBe(true)
+
+    // 模拟 WS 终态帧：useChatConnection 收到 message 后把 isLoading 置 false；
+    // WS 路径同样应有最短可见窗口。
+    isLoading.value = false
+    await nextTick()
+    expect(stopButtonVisible.value).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(999)
+    expect(stopButtonVisible.value).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(stopButtonVisible.value).toBe(false)
+  })
+
+  it('WS 活跃流中点击停止：调用 wsService.sendStop 并隐藏按钮', async () => {
+    useSSE.value = false
+    inputMessage.value = 'WS 问题'
+    await handleSend()
+    expect(isLoading.value).toBe(true)
+
+    stop()
+
+    expect(wsSendStop).toHaveBeenCalledTimes(1)
+    expect(isLoading.value).toBe(false)
     expect(stopButtonVisible.value).toBe(false)
   })
 })
