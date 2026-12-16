@@ -25,6 +25,7 @@
 | `013_agent-harness-landscape.md` | Agent harness 版图：形态（桌面/CLI/Web）与内核的区分，及"一个内核多种入口"的产业证据 |
 | `014_agent-metrics-spec.md` | 指标规格：最小可行指标集、公式、采集点、阈值 |
 | `015_deerflow-architecture.md` | DeerFlow 2.0 拆解（中间件链、Agent Teams、沙箱矩阵、扩展契约） |
+| `016_fullstack-v2-architecture-audit.md` | 全栈深度审计报告（2026-12，F1–F9 前端缺陷、B1–B9 后端/Agent/RAG 断裂路径、GraphRAG 真实成本评估与优先止血清单） |
 
 ## 关于证据副本
 
