@@ -866,3 +866,75 @@ async def test_bound_superuser_quota_bypass_only_within_bound_org(monkeypatch):
         snapshot, organization_id=2, user=unbound_superuser
     )
     audit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_bound_superuser_quota_bypass_cost_branch_only_within_bound_org(monkeypatch):
+    from decimal import Decimal
+    from unittest.mock import AsyncMock
+
+    from app.exceptions import OrgCostQuotaExceededError
+    from app.services.organization_settings_service import (
+        MonthlyUsage,
+        QuotaSnapshot,
+        organization_settings_service,
+    )
+
+    snapshot = QuotaSnapshot(
+        expires_at=time.monotonic(),
+        token_quota=None,
+        cost_quota=Decimal("10"),
+        usage=MonthlyUsage(tokens=0, cost_usd=Decimal("11")),
+        policy=None,
+    )
+    audit = AsyncMock()
+    monkeypatch.setattr(organization_settings_service, "_audit_quota_bypass", audit)
+
+    bound_superuser = _bound(12, 1, superuser=True)
+    with pytest.raises(OrgCostQuotaExceededError):
+        await organization_settings_service._evaluate_quota(
+            snapshot, organization_id=2, user=bound_superuser
+        )
+    audit.assert_not_awaited()
+
+    await organization_settings_service._evaluate_quota(
+        snapshot, organization_id=1, user=bound_superuser
+    )
+    audit.assert_awaited_once()
+    assert audit.await_args.kwargs["action"] == "org_cost_quota_bypass"
+    assert audit.await_args.kwargs["kind"] == "cost"
+
+    audit.reset_mock()
+    unbound_superuser = SimpleNamespace(id=12, is_superuser=True, organization_id=1)
+    await organization_settings_service._evaluate_quota(
+        snapshot, organization_id=2, user=unbound_superuser
+    )
+    audit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_organization_tree_bound_superuser_sees_only_bound_org(org_role_db):
+    from app.services.organization_service import organization_service
+
+    def _ids(nodes):
+        found: set[int] = set()
+        for entry in nodes:
+            found.add(entry["id"])
+            found.update(_ids(entry.get("children") or []))
+        return found
+
+    db = org_role_db
+    bound_other_primary = SimpleNamespace(
+        id=12,
+        is_superuser=True,
+        organization_id=2,
+        api_key_id="key-12-1",
+        token_organization_id=1,
+    )
+    tree = await organization_service.get_organization_tree(db, bound_other_primary)
+    assert _ids(tree) == {1}
+    assert all(node["name"] != "Org B" for node in tree)
+
+    unbound_superuser = SimpleNamespace(id=12, is_superuser=True, organization_id=1)
+    full_tree = await organization_service.get_organization_tree(db, unbound_superuser)
+    assert _ids(full_tree) == {1, 2}

@@ -1371,3 +1371,348 @@ async def test_bound_superuser_agent_chat_stream_and_commands_confined(monkeypat
             assert response.status_code == 200, response.text
         finally:
             app.dependency_overrides.pop(get_current_user, None)
+
+
+def _bound_agent_user() -> SimpleNamespace:
+    return SimpleNamespace(
+        id=SUPERUSER_ID,
+        username="root",
+        email="root@example.test",
+        organization_id=ORG_A,
+        is_active=True,
+        role="admin",
+        is_superuser=True,
+        api_key_id="bound-key-agent-save",
+        token_organization_id=ORG_A,
+        api_key_scopes=["chat:write", "chat:read"],
+    )
+
+
+def _capture_save(saves: list[dict]):
+    async def _fake_save(*args, **kwargs):
+        saves.append(
+            {
+                "session_id": args[0] if args else kwargs.get("session_id"),
+                "user_id": args[1] if len(args) > 1 else kwargs.get("user_id"),
+                "organization_id": args[3] if len(args) > 3 else kwargs.get("organization_id"),
+                "bypass_org": kwargs.get("bypass_org", False),
+            }
+        )
+        return "msg-saved"
+
+    return _fake_save
+
+
+@pytest.mark.asyncio
+async def test_bound_superuser_queue_chat_and_continuation_save_bypass_false(monkeypatch):
+    """V4-H3：queue 首跑与 queue continuation 落库旁路对绑定超管 Key 必须为 False。"""
+    from datetime import UTC, datetime
+
+    import app.api.v1.endpoints.agent as agent_api
+    from app.agent.config import AgentConfig
+    from app.agent.runtime.follower import RunFrame
+    from app.main import app
+    from app.models.agent_task import TaskStatus
+
+    async with _app_context(monkeypatch) as env:
+        bound = _bound_agent_user()
+        app.dependency_overrides[get_current_user] = lambda: bound
+        saves: list[dict] = []
+        try:
+
+            async def _no_quota(*_args, **_kwargs):
+                return None
+
+            async def _no_cfg(cls, key):
+                return None
+
+            async def _resolve(_db, _user):
+                return SimpleNamespace(source="server", client=None, model="server-model")
+
+            async def _fake_load(session_id, user_id, scope):
+                return []
+
+            async def _ok(*_args, **_kwargs):
+                return None
+
+            async def _pending(**kwargs):
+                return kwargs["task_id"]
+
+            async def _read_state(task_id):
+                return None
+
+            async def _follow(task_id, **_kwargs):
+                yield RunFrame(
+                    id="1-0",
+                    event="chunk",
+                    data={"type": "chunk", "content": "answer", "task_id": task_id},
+                )
+                yield RunFrame(
+                    id="2-0",
+                    event="done",
+                    data={
+                        "type": "done",
+                        "task_state": "completed",
+                        "final_answer": "answer",
+                        "task_id": task_id,
+                    },
+                    terminal=True,
+                )
+
+            monkeypatch.setattr(agent_api, "runtime_mode", lambda: "queue")
+            monkeypatch.setattr(
+                agent_api.organization_settings_service, "ensure_monthly_quota", _no_quota
+            )
+            monkeypatch.setattr(AgentConfig, "load_from_redis", classmethod(_no_cfg))
+            monkeypatch.setattr(agent_api, "resolve_for_user", _resolve)
+            monkeypatch.setattr(agent_api, "_load_session_messages", _fake_load)
+            monkeypatch.setattr(agent_api, "_save_session_interaction", _capture_save(saves))
+            monkeypatch.setattr(
+                agent_api.eval_online_loop_service,
+                "schedule_production_sample",
+                lambda **_kwargs: None,
+            )
+            monkeypatch.setattr(agent_api.runtime_store, "store_run_config", _ok)
+            monkeypatch.setattr(agent_api.runtime_store, "mark_queue_owned", _ok)
+            monkeypatch.setattr(agent_api.runtime_store, "enqueue_run", _ok)
+            monkeypatch.setattr(agent_api.checkpoint, "create_pending_task", _pending)
+            monkeypatch.setattr(agent_api.runtime_claim, "read_task_state", _read_state)
+            monkeypatch.setattr(agent_api.runtime_follower, "follow_run_events", _follow)
+
+            response = await env.client.post(
+                "/api/v1/agent/chat",
+                json={"query": "hello", "session_id": "sess-org-b"},
+            )
+            assert response.status_code == 200, response.text
+            assert saves, "queue 首跑完成必须调用落库"
+            assert saves[-1]["bypass_org"] is False
+            assert saves[-1]["organization_id"] == ORG_A
+
+            task = SimpleNamespace(
+                status=TaskStatus.FAILED,
+                query="queue resume",
+                session_id="sess-org-b",
+                created_at=datetime.now(UTC),
+            )
+            monkeypatch.setattr(agent_api.checkpoint, "load_task", AsyncMock(return_value=task))
+            monkeypatch.setattr(
+                agent_api.runtime_store, "lease_exists", AsyncMock(return_value=False)
+            )
+            monkeypatch.setattr(
+                agent_api.checkpoint,
+                "prepare_queue_resume",
+                AsyncMock(return_value=(task, {"session_id": "sess-org-b"})),
+            )
+            monkeypatch.setattr(
+                agent_api.checkpoint, "is_ready_final_snapshot", lambda _payload: False
+            )
+            monkeypatch.setattr(
+                agent_api.runtime_store, "last_event_id", AsyncMock(return_value=None)
+            )
+            monkeypatch.setattr(
+                agent_api.runtime_queue_resume, "arm_continuation", AsyncMock(return_value="1-0")
+            )
+            before = len(saves)
+            response = await env.client.post("/api/v1/agent/tasks/task-queue-cont/resume")
+            assert response.status_code == 200, response.text
+            assert len(saves) > before, "queue continuation 完成必须调用落库"
+            assert saves[-1]["bypass_org"] is False
+            assert saves[-1]["organization_id"] == ORG_A
+        finally:
+            app.dependency_overrides.pop(get_current_user, None)
+
+
+@pytest.mark.asyncio
+async def test_bound_superuser_inline_resume_save_bypass_false(monkeypatch):
+    """V4-H3：inline /tasks/{id}/resume 落库 bypass_org 对绑定超管 Key 为 False。"""
+    from datetime import UTC, datetime
+
+    import app.api.v1.endpoints.agent as agent_api
+    from app.agent.config import AgentConfig
+    from app.agent.events import AgentEvent
+    from app.main import app
+    from app.models.agent_task import TaskStatus
+
+    async with _app_context(monkeypatch) as env:
+        bound = _bound_agent_user()
+        app.dependency_overrides[get_current_user] = lambda: bound
+        saves: list[dict] = []
+        try:
+
+            async def _no_quota(*_args, **_kwargs):
+                return None
+
+            async def _no_cfg(cls, key):
+                return None
+
+            async def _resolve(_db, _user):
+                return SimpleNamespace(source="server", client=None, model="server-model")
+
+            async def _resume_chat(task_id, **_kwargs):
+                yield AgentEvent(type="chunk", content="answer", task_id=task_id)
+                yield AgentEvent(
+                    type="done",
+                    content="",
+                    task_state="completed",
+                    final_answer="answer",
+                    task_id=task_id,
+                )
+
+            monkeypatch.setattr(agent_api, "runtime_mode", lambda: "inline")
+            monkeypatch.setattr(
+                agent_api.organization_settings_service, "ensure_monthly_quota", _no_quota
+            )
+            monkeypatch.setattr(AgentConfig, "load_from_redis", classmethod(_no_cfg))
+            monkeypatch.setattr(agent_api, "resolve_for_user", _resolve)
+            monkeypatch.setattr(
+                agent_api, "_fallback_resume_config", AsyncMock(return_value=AgentConfig())
+            )
+            monkeypatch.setattr(agent_api, "_save_session_interaction", _capture_save(saves))
+            monkeypatch.setattr(
+                agent_api.eval_online_loop_service,
+                "schedule_production_sample",
+                lambda **_kwargs: None,
+            )
+            task = SimpleNamespace(
+                id="task-inline-resume",
+                query="resume query",
+                session_id="sess-org-b",
+                created_at=datetime.now(UTC),
+                status=TaskStatus.RUNNING,
+            )
+            monkeypatch.setattr(
+                agent_api.agent_service,
+                "prepare_resume",
+                AsyncMock(return_value=(task, {"session_id": "sess-org-b"})),
+            )
+            monkeypatch.setattr(agent_api.agent_service, "resume_chat", _resume_chat)
+
+            response = await env.client.post("/api/v1/agent/tasks/task-inline-resume/resume")
+            assert response.status_code == 200, response.text
+            assert saves
+            assert saves[-1]["bypass_org"] is False
+            assert saves[-1]["organization_id"] == ORG_A
+        finally:
+            app.dependency_overrides.pop(get_current_user, None)
+
+
+@pytest.mark.asyncio
+async def test_bound_superuser_approval_and_plan_approval_save_bypass_false(monkeypatch):
+    """V4-H3：审批/计划审批续跑落库 bypass_org：
+
+    - 绑定超管 Key 审批平台超管任务（DB 读取的 resume_user 无 key 绑定属性）
+      不得因 resume_user 是超管而拿到 bypass_org=True；
+    - 计划审批续跑对绑定超管 Key 同样为 False。
+    """
+    from datetime import UTC, datetime
+
+    import app.api.v1.endpoints.agent as agent_api
+    from app.agent.config import AgentConfig
+    from app.agent.events import AgentEvent
+    from app.main import app
+    from app.models.agent_task import TaskStatus
+
+    async with _app_context(monkeypatch) as env:
+        bound = _bound_agent_user()
+        app.dependency_overrides[get_current_user] = lambda: bound
+        saves: list[dict] = []
+        try:
+
+            async def _no_quota(*_args, **_kwargs):
+                return None
+
+            async def _no_cfg(cls, key):
+                return None
+
+            async def _resolve(_db, _user):
+                return SimpleNamespace(source="server", client=None, model="server-model")
+
+            async def _resume_chat(task_id, **_kwargs):
+                yield AgentEvent(type="chunk", content="answer", task_id=task_id)
+                yield AgentEvent(
+                    type="done",
+                    content="",
+                    task_state="completed",
+                    final_answer="answer",
+                    task_id=task_id,
+                )
+
+            monkeypatch.setattr(agent_api, "runtime_mode", lambda: "inline")
+            monkeypatch.setattr(
+                agent_api.organization_settings_service, "ensure_monthly_quota", _no_quota
+            )
+            monkeypatch.setattr(
+                agent_api, "is_org_approval_supervisor", AsyncMock(return_value=False)
+            )
+            monkeypatch.setattr(AgentConfig, "load_from_redis", classmethod(_no_cfg))
+            monkeypatch.setattr(agent_api, "resolve_for_user", _resolve)
+            monkeypatch.setattr(
+                agent_api, "_fallback_resume_config", AsyncMock(return_value=AgentConfig())
+            )
+            monkeypatch.setattr(agent_api, "_save_session_interaction", _capture_save(saves))
+            monkeypatch.setattr(
+                agent_api.eval_online_loop_service,
+                "schedule_production_sample",
+                lambda **_kwargs: None,
+            )
+            monkeypatch.setattr(agent_api.agent_service, "resume_chat", _resume_chat)
+
+            approval_task = SimpleNamespace(
+                id="task-approval",
+                user_id=TARGET_SUPERUSER_ID,
+                query="approval query",
+                session_id="sess-org-b",
+                created_at=datetime.now(UTC),
+                status=TaskStatus.RUNNING,
+            )
+            monkeypatch.setattr(
+                agent_api.checkpoint,
+                "apply_approval_decision",
+                AsyncMock(
+                    return_value=(
+                        approval_task,
+                        {"session_id": "sess-org-b"},
+                        {"decision": "approve", "tool_name": "probe"},
+                    )
+                ),
+            )
+            response = await env.client.post(
+                "/api/v1/agent/tasks/task-approval/approval",
+                json={"decision": "approve"},
+            )
+            assert response.status_code == 200, response.text
+            assert saves
+            assert saves[-1]["bypass_org"] is False
+            assert saves[-1]["organization_id"] == ORG_A
+            assert saves[-1]["session_id"] == "sess-org-b"
+
+            plan_task = SimpleNamespace(
+                id="task-plan",
+                user_id=SUPERUSER_ID,
+                query="plan query",
+                session_id="sess-org-b",
+                created_at=datetime.now(UTC),
+                status=TaskStatus.RUNNING,
+            )
+            monkeypatch.setattr(
+                agent_api.checkpoint,
+                "apply_plan_approval_decision",
+                AsyncMock(
+                    return_value=(
+                        plan_task,
+                        {"session_id": "sess-org-b"},
+                        {"decision": "approve", "terminal": False, "rejections": 0},
+                    )
+                ),
+            )
+            before = len(saves)
+            response = await env.client.post(
+                "/api/v1/agent/tasks/task-plan/plan-approval",
+                json={"decision": "approve"},
+            )
+            assert response.status_code == 200, response.text
+            assert len(saves) > before
+            assert saves[-1]["bypass_org"] is False
+            assert saves[-1]["organization_id"] == ORG_A
+        finally:
+            app.dependency_overrides.pop(get_current_user, None)
