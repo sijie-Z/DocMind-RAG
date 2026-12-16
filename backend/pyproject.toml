@@ -94,5 +94,6 @@ markers = [
 # fail-under=42" 而红，尽管 179 个集成测试**全部通过** —— 门禁把一次成功的测试运行
 # 报成了失败。
 #
-# 因此下限写在**使用点**（见 .github/workflows/ci-fast.yml 的 backend-tests 3.12 腿：
-# `--cov-fail-under=42`），只有该跑全套快测的那一条命令才应用它。
+# 因此下限写在**使用点**（见 .github/workflows/ci-fast.yml 的 coverage-report job：
+# `coverage report --fail-under=42`，合并 3.12 三个分片腿的 .coverage 后判定），
+# 只有该跑全套快测的汇聚结果才应用它。
