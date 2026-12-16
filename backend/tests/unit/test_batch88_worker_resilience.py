@@ -148,7 +148,7 @@ def test_worker_entrypoint_uses_supervise_with_shared_progress_tracker(monkeypat
     monkeypatch.setattr(consumer_mod, "consume", fake_consume)
     monkeypatch.setattr(consumer_mod, "supervise", fake_supervise)
 
-    worker_entry.run()
+    assert worker_entry.run() == 0
 
     assert callable(observed.get("runner")), "worker 入口必须通过 supervise 运行 consume"
     assert observed["supervise_progress"] is tracker
@@ -156,6 +156,52 @@ def test_worker_entrypoint_uses_supervise_with_shared_progress_tracker(monkeypat
         "supervise 与 consume 必须共享同一个 ProgressTracker 才能重置连续 halt 计数"
     )
     assert len(consume_loops) == 1 and consume_loops[0].is_closed()
+
+
+def test_worker_entrypoint_propagates_supervise_nonzero_exit_code(monkeypatch):
+    """supervise 放弃重投返回 1 时，worker.run() 必须原样返回非零码。"""
+    from app.entrypoints import worker as worker_entry
+
+    async def fake_consume(progress=None):
+        return None
+
+    def fake_supervise(runner, *, progress=None, **kwargs):
+        return 1
+
+    monkeypatch.setattr(worker_entry, "setup_logging", lambda: None)
+    monkeypatch.setattr(consumer_mod, "consume", fake_consume)
+    monkeypatch.setattr(consumer_mod, "supervise", fake_supervise)
+
+    assert worker_entry.run() == 1
+
+
+def test_app_main_maps_worker_supervise_failure_to_nonzero_exit(monkeypatch):
+    """``python -m app --profile worker`` 须把 supervise 的非零返回映射为 exit 1。"""
+    import app.__main__ as cli
+    import app.core.config.loader as loader
+    from app.entrypoints import worker as worker_entry
+
+    class _Settings:
+        def model_dump(self):
+            return {}
+
+    async def fake_consume(progress=None):
+        return None
+
+    def fake_supervise(runner, *, progress=None, **kwargs):
+        return 1
+
+    monkeypatch.setattr(loader, "load_settings", lambda profile, patch: _Settings())
+    monkeypatch.setattr(loader, "get_active_profile", lambda: "worker")
+    monkeypatch.setattr(loader, "get_active_bundles", lambda: [])
+    monkeypatch.setattr(loader, "mask_secrets", lambda data: {})
+    monkeypatch.setattr(loader, "config_hash", lambda assembly: "test-hash")
+    monkeypatch.setattr(loader, "get_active_entrypoint", lambda: "worker")
+    monkeypatch.setattr(worker_entry, "setup_logging", lambda: None)
+    monkeypatch.setattr(consumer_mod, "consume", fake_consume)
+    monkeypatch.setattr(consumer_mod, "supervise", fake_supervise)
+
+    assert cli.main(["--profile", "worker"]) == 1
 
 
 def test_parse_pdf_isolated_works_on_default_worker_loop():

@@ -212,8 +212,33 @@ describe('E7 · ChatMessages 三态可见性（历史加载 / 生成中 / 已停
     expect(scroller.style.paddingBottom).toBe('216px')
     expect(wrapper.find('[data-testid="generation-loading"]').exists()).toBe(false)
     expect(wrapper.find('.animate-blink').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="streaming-cursor"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="history-loading"]').exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it('流式光标稳定 testid：仅生成中的最后一条 assistant 渲染 streaming-cursor，终态不渲染', () => {
+    const streaming = mountMessages([assistantMsg({ id: 1 })], {
+      isLoading: true,
+      isLoadingHistory: false,
+    })
+    expect(streaming.find('[data-testid="streaming-cursor"]').exists()).toBe(true)
+    streaming.unmount()
+
+    const terminal = mountMessages([assistantMsg({ id: 1 })], {
+      isLoading: false,
+      isLoadingHistory: false,
+    })
+    expect(terminal.find('[data-testid="streaming-cursor"]').exists()).toBe(false)
+    terminal.unmount()
+
+    // 只有最后一条 assistant 流式消息有光标（更早的历史消息不显示）
+    const multi = mountMessages(
+      [assistantMsg({ id: 1 }), assistantMsg({ id: 2 })],
+      { isLoading: true, isLoadingHistory: false },
+    )
+    expect(multi.findAll('[data-testid="streaming-cursor"]')).toHaveLength(1)
+    multi.unmount()
   })
 
   it('生成态：还没有 assistant 占位消息时显示全局生成 loading', () => {
