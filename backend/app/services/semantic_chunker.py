@@ -181,17 +181,20 @@ def _split_overlong_with_spans(text: str, max_length: int) -> list[tuple[str, in
     #197：切分器必须能回答「这个块在原文的哪一段」，超长块二次切分不能把
     位置信息丢掉。分割点算法与 ``_split_overlong_text`` 完全相同（段落 >
     句子 > 空格 > 硬切），这里只是额外携带偏移。
+
+    批次八十七：改为按偏移游标推进，不再反复切片 ``remaining``（旧实现每片
+    复制剩余全文，整体 O(N²)）；输出与旧实现逐字一致。
     """
+    limit = max(1, int(max_length))
     pieces: list[tuple[str, int, int]] = []
-    remaining = text
+    n = len(text)
     pos = 0
-    while len(remaining) > max_length:
-        cut = _find_split_point(remaining, max_length)
-        pieces.append((remaining[:cut], pos, pos + cut))
+    while n - pos > limit:
+        cut = _find_split_point(text[pos : pos + limit], limit)
+        pieces.append((text[pos : pos + cut], pos, pos + cut))
         pos += cut
-        remaining = remaining[cut:]
-    if remaining:
-        pieces.append((remaining, pos, pos + len(remaining)))
+    if pos < n:
+        pieces.append((text[pos:], pos, n))
     return pieces
 
 
@@ -281,6 +284,37 @@ class SemanticChunker:
         # 绝不注入远程 embedding 客户端——那会重新引入“窗口+最终 chunk”双调用。
         self._vectorize = vectorize or _local_embedding
 
+    def _single_or_split(self, text: str, base_offset: int) -> list[dict]:
+        """单块路径的硬上限（批次八十七）。
+
+        ``len(text) <= chunk_max_chars`` 时保持旧实现逐字不变（返回完整单块）；
+        超限时按 ``_split_overlong_with_spans`` 确定性切片（段落 > 句子 >
+        空格 > 硬切），每片 ≤ ``chunk_max_chars`` 且偏移精确对应源文。
+        修复配置 ``chunk_size`` 小于短文本/少句/向量化回退整段长度时
+        产出超限 chunk 的缺陷。
+        """
+        cap = max(1, int(self.chunk_max_chars))
+        if len(text) <= cap:
+            return [
+                {
+                    "text": text,
+                    "metadata": {
+                        "start_pos": base_offset,
+                        "end_pos": base_offset + len(text),
+                    },
+                }
+            ]
+        return [
+            {
+                "text": piece,
+                "metadata": {
+                    "start_pos": base_offset + piece_start,
+                    "end_pos": base_offset + piece_end,
+                },
+            }
+            for piece, piece_start, piece_end in _split_overlong_with_spans(text, cap)
+        ]
+
     async def split_text(
         self,
         text: str,
@@ -302,23 +336,30 @@ class SemanticChunker:
             # 空内容护栏（列表长度为 1），空内容一路向量化并写 INDEXED。
             return []
         if len(text) < 500:
-            # 短文本不做语义切分，但仍尝试提取条款标题
-            title = detect_section_title(text.strip()[:80]) if text else None
-            lead = len(text) - len(text.lstrip())
-            return self._assign_page_numbers(
-                [
-                    {
-                        "text": text,
-                        "metadata": {
-                            "index": 0,
-                            "section_title": title,
-                            "start_pos": lead,
-                            "end_pos": len(text.rstrip()),
-                        },
-                    }
-                ],
-                page_ranges,
-            )
+            # 短文本不做语义切分，但仍尝试提取条款标题；
+            # 配置的 chunk_max_chars 仍是硬上限（批次八十七）。
+            if len(text) <= max(1, int(self.chunk_max_chars)):
+                title = detect_section_title(text.strip()[:80]) if text else None
+                lead = len(text) - len(text.lstrip())
+                return self._assign_page_numbers(
+                    [
+                        {
+                            "text": text,
+                            "metadata": {
+                                "index": 0,
+                                "section_title": title,
+                                "start_pos": lead,
+                                "end_pos": len(text.rstrip()),
+                            },
+                        }
+                    ],
+                    page_ranges,
+                )
+            bounded = self._single_or_split(text, 0)
+            for idx, ch in enumerate(bounded):
+                ch["metadata"]["index"] = idx
+                ch["metadata"]["section_title"] = detect_section_title(ch["text"].strip()[:80])
+            return self._assign_page_numbers(bounded, page_ranges)
 
         # 1. 检测条款边界
         clause_boundaries = find_clause_boundaries(text)
@@ -433,15 +474,7 @@ class SemanticChunker:
         sentences = self._sentence_spans(text)
 
         if len(sentences) < 5:
-            return [
-                {
-                    "text": text,
-                    "metadata": {
-                        "start_pos": base_offset,
-                        "end_pos": base_offset + len(text),
-                    },
-                }
-            ]
+            return self._single_or_split(text, base_offset)
 
         # 2. 构造滑动窗口
         combined_sentences = []
@@ -458,11 +491,15 @@ class SemanticChunker:
                 f"Semantic split window count {len(combined_sentences)} exceeds "
                 f"budget {max_windows}, falling back to size-based split"
             )
-            # 按近似字符数均分
+            # 按近似字符数均分；两半都不超过 chunk_max_chars 时保留旧行为，
+            # 否则走硬上限切片（批次八十七：旧实现可产出远超上限的半块）。
             mid = len(text) // 2
             left = text[:mid].rstrip()
             right_raw = text[mid:]
             right = right_raw.lstrip()
+            cap = max(1, int(self.chunk_max_chars))
+            if len(left) > cap or len(right) > cap:
+                return self._single_or_split(text, base_offset)
             out = []
             if left:
                 out.append(
@@ -486,15 +523,7 @@ class SemanticChunker:
                         },
                     }
                 )
-            return out or [
-                {
-                    "text": text,
-                    "metadata": {
-                        "start_pos": base_offset,
-                        "end_pos": base_offset + len(text),
-                    },
-                }
-            ]
+            return out or self._single_or_split(text, base_offset)
 
         # 3. 计算窗口向量（批次五十二：本地确定性向量，不再调用远程
         #    embedding —— 最终 chunk 的正式向量由 doc_processor 每块一次生成）。
@@ -506,15 +535,7 @@ class SemanticChunker:
             )
         except Exception as e:
             logger.error(f"Semantic chunking vectorize 失败，整段回退: {e}")
-            return [
-                {
-                    "text": text,
-                    "metadata": {
-                        "start_pos": base_offset,
-                        "end_pos": base_offset + len(text),
-                    },
-                }
-            ]
+            return self._single_or_split(text, base_offset)
 
         # 4. 计算相邻窗口余弦距离
         distances = []
@@ -525,15 +546,7 @@ class SemanticChunker:
             distances.append(1 - sim)
 
         if not distances:
-            return [
-                {
-                    "text": text,
-                    "metadata": {
-                        "start_pos": base_offset,
-                        "end_pos": base_offset + len(text),
-                    },
-                }
-            ]
+            return self._single_or_split(text, base_offset)
 
         # 5. 找语义断点
         threshold = np.percentile(distances, self.threshold_percentile * 100)
@@ -554,15 +567,7 @@ class SemanticChunker:
             raw_chunks.append(self._chunk_from_sentences(sentences, start_idx, len(sentences) - 1))
 
         if not raw_chunks:
-            return [
-                {
-                    "text": text,
-                    "metadata": {
-                        "start_pos": base_offset,
-                        "end_pos": base_offset + len(text),
-                    },
-                }
-            ]
+            return self._single_or_split(text, base_offset)
 
         # 7. 二次合并过小的块（段表随合并平移，保全偏移信息）
         merged_chunks: list[dict] = []
@@ -670,7 +675,12 @@ class SemanticChunker:
             same_partition = bool(result) and prev_meta.get("_partition") == metadata.get(
                 "_partition"
             )
-            if result and len(ch["text"]) < 200 and same_partition:
+            if (
+                result
+                and len(ch["text"]) < 200
+                and same_partition
+                and len(result[-1]["text"]) + len(ch["text"]) <= self.chunk_max_chars
+            ):
                 result[-1]["text"] += ch["text"]
                 if metadata.get("end_pos") is not None:
                     prev_meta["end_pos"] = metadata["end_pos"]
