@@ -1,4 +1,4 @@
-import { ref, onUnmounted } from 'vue'
+import { ref, computed, onUnmounted } from 'vue'
 import { useDedupedMessage } from '@/utils/message'
 import { useI18n } from 'vue-i18n'
 import { useChatStore } from '@/stores/chat'
@@ -8,6 +8,17 @@ import { sseService } from '@/utils/sseService'
 import { quotaMessageKey } from '@/utils/quotaI18n'
 import type { ChatMessage, AttachedFile, KnowledgeSource, RetrievalDebugData } from '@/types/chat'
 import type { SSEMessage } from '@/types/api'
+
+/**
+ * 停止按钮自发送起至少保持可见/可点的最短窗口（毫秒）。
+ *
+ * 正常流式回答通常持续 >1s；但极短回答（缓存命中、或慢主机把全部 SSE 帧攒到
+ * 一次读取后瞬时收尾）会让「停止生成」按钮只在 DOM 中存在极短时间，自动化
+ * （Playwright）或手快的用户都来不及看见/点击。窗口内即使 isLoading 已因终态
+ * 回落，按钮仍保持可点；点击在窗口内仍按「停止」语义收尾（打 stopped 标记）。
+ * 流本身持续超过该窗口时行为与原先完全一致：终态到达即隐藏按钮。
+ */
+export const MIN_STOP_BUTTON_VISIBLE_MS = 1000
 
 /** 配额重置时间：ISO → 本地可读；坏值原样保留。 */
 const formatQuotaResetAt = (value: unknown): string => {
@@ -54,6 +65,30 @@ export function useChatSend(
   // E3：当前活动流的落屏节流器（同一时刻至多一个流）。stopGeneration 时冲刷
   // 挂起的一帧，组件卸载时取消，避免尾部内容丢失或在卸载后写入状态。
   let activeStream: { flush: () => void; cancel: () => void } | null = null
+
+  // 停止按钮最短可见窗口（见 MIN_STOP_BUTTON_VISIBLE_MS）：仅影响按钮是否渲染，
+  // 不拖延 isLoading / 终态内容落屏，产品语义（生成态判定）保持不变。
+  const stopButtonGrace = ref(false)
+  let stopButtonTimer: ReturnType<typeof setTimeout> | null = null
+  const stopButtonVisible = computed(() => isLoading.value || stopButtonGrace.value)
+  const clearStopButtonTimer = () => {
+    if (stopButtonTimer !== null) {
+      clearTimeout(stopButtonTimer)
+      stopButtonTimer = null
+    }
+  }
+  const armStopButtonWindow = () => {
+    clearStopButtonTimer()
+    stopButtonGrace.value = true
+    stopButtonTimer = setTimeout(() => {
+      stopButtonTimer = null
+      stopButtonGrace.value = false
+    }, MIN_STOP_BUTTON_VISIBLE_MS)
+  }
+  const hideStopButton = () => {
+    clearStopButtonTimer()
+    stopButtonGrace.value = false
+  }
 
   // 重新生成的可恢复状态：旧气泡被临时隐藏，停止/失败/流异常结束时必须恢复。
   // 放在 composable 作用域（而不是 handleSSESend 闭包）才能被 stopGeneration /
@@ -145,6 +180,8 @@ export function useChatSend(
     scrollToBottom()
     isLoading.value = true
     isRetrieving.value = true
+    // 停止按钮自发送起至少可点 MIN_STOP_BUTTON_VISIBLE_MS（避免瞬时流一闪而过）。
+    armStopButtonWindow()
     // SSE 是按请求建立的连接：发送即建连，终态后回到就绪（见 onMessage）。
     sseStatus.value = 'connecting'
 
@@ -298,6 +335,7 @@ export function useChatSend(
       isLoading.value = false
       isRetrieving.value = false
       sseStatus.value = 'error'
+      hideStopButton()
       // 重新生成失败：删除新占位气泡，原回答恢复可见（服务端未改旧行）。
       const wasRegenerate = activeRegenerate !== null
       cleanupActiveRegenerate(aiMsgId)
@@ -415,6 +453,7 @@ export function useChatSend(
         message.error(t('chat.sendFailed'))
         isLoading.value = false
         sseStatus.value = 'error'
+        hideStopButton()
         cleanupActiveRegenerate(aiMsgId)
         if (!isRegenerate) attachedFiles.value = currentFiles
       } else if (isRegenerate && !terminalReceived) {
@@ -424,6 +463,7 @@ export function useChatSend(
         isLoading.value = false
         isRetrieving.value = false
         sseStatus.value = 'idle'
+        hideStopButton()
       }
     } catch {
       if (!ownsGeneration()) return
@@ -432,6 +472,7 @@ export function useChatSend(
       message.error(t('chat.networkError'))
       isLoading.value = false
       sseStatus.value = 'error'
+      hideStopButton()
       cleanupActiveRegenerate(aiMsgId)
       if (!isRegenerate) attachedFiles.value = currentFiles
     }
@@ -501,6 +542,7 @@ export function useChatSend(
     scrollToBottom()
     isLoading.value = true
     isRetrieving.value = true
+    armStopButtonWindow()
 
     try {
       const sent = wsService.send(
@@ -516,12 +558,14 @@ export function useChatSend(
         if (!chatError.value) setChatError(t('chat.sendFailed'), 'SEND_FAILED')
         message.error(t('chat.sendFailed'))
         isLoading.value = false
+        hideStopButton()
         attachedFiles.value = currentFiles
       }
     } catch {
       setChatError(t('chat.networkError'), 'NETWORK_ERROR')
       message.error(t('chat.networkError'))
       isLoading.value = false
+      hideStopButton()
       attachedFiles.value = currentFiles
     }
   }
@@ -557,6 +601,7 @@ export function useChatSend(
     activeStream?.cancel()
     activeStream = null
     sseService.abort()
+    hideStopButton()
     isLoading.value = false
     isRetrieving.value = false
     // 中止/换会话后不能把「连接中」留在徽标上，直到下一次发送才恢复。
@@ -570,14 +615,15 @@ export function useChatSend(
     activeStream = null
     sseService.abort()
     wsService.sendStop()
-    // E7：仅在实际生成中停止时给最后一条 assistant 消息打「已停止」标记
-    // （停止按钮只在加载态可见；guard 防止空闲/历史加载路径误标历史消息）
-    if (isLoading.value || isRetrieving.value) {
+    // E7：仅在实际生成中（或停止按钮仍在最短可见窗口内被点击）时给最后一条
+    // assistant 消息打「已停止」标记；guard 防止空闲/历史加载路径误标历史消息。
+    if (isLoading.value || isRetrieving.value || stopButtonGrace.value) {
       const lastMsg = messages.value[messages.value.length - 1]
       if (lastMsg && lastMsg.messageType === 'assistant') {
         lastMsg.stopped = true
       }
     }
+    hideStopButton()
     isLoading.value = false
     isRetrieving.value = false
     if (useSSE.value) sseStatus.value = 'idle'
@@ -591,6 +637,7 @@ export function useChatSend(
     // E3：取消挂起的节流落屏，避免卸载后写状态
     activeStream?.cancel()
     activeStream = null
+    hideStopButton()
     sseService.abort()
     sseService.off('chunk')
     sseService.off('message')
@@ -613,5 +660,6 @@ export function useChatSend(
     regenerateMessage,
     resetSendState,
     stopGeneration,
+    stopButtonVisible,
   }
 }

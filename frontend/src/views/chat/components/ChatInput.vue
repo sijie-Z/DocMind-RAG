@@ -1,8 +1,11 @@
 <template>
   <footer class="absolute bottom-0 left-0 right-0 p-4 md:p-6 bg-gradient-to-t from-gray-50 via-gray-50 to-transparent dark:from-gray-950 dark:via-gray-950 transition-colors duration-300">
     <div class="max-w-3xl mx-auto relative">
-      <!-- Stop generation button（仅流式期间渲染；E2E 以 count=0 判定已结束） -->
-      <div v-if="isLoading" class="absolute -top-12 left-1/2 -translate-x-1/2">
+      <!-- Stop generation button（仅生成期间/最短可见窗口内渲染；E2E 以 count=0 判定已结束） -->
+      <div
+        v-if="showStopAffordance"
+        class="absolute -top-12 left-1/2 -translate-x-1/2 z-20 pointer-events-auto"
+      >
         <n-button
           round
           size="small"
@@ -279,8 +282,14 @@ const showSlashAgentHint = computed(
   () => inputMessage.value.trim().startsWith('/'),
 )
 
-withDefaults(defineProps<{
+const props = withDefaults(defineProps<{
   isLoading: boolean
+  /**
+   * 额外保持停止按钮可见（默认 false；与 isLoading 取或）。
+   * 父组件传入 useChatSend.stopButtonVisible（isLoading || 最短可见窗口），
+   * 保证极短流也能稳定看见/点击，同时不改变 isLoading 的生成态语义。
+   */
+  showStopButton?: boolean
   attachedFiles: AttachedFile[]
   attachedFileIds: string[]
   connectionStatus: string
@@ -290,6 +299,8 @@ withDefaults(defineProps<{
 }>(), {
   orgPrivacyAllowed: true,
 })
+
+const showStopAffordance = computed(() => props.isLoading || props.showStopButton)
 
 const emit = defineEmits<{
   send: []

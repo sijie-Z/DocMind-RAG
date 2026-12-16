@@ -112,6 +112,19 @@ def _structured_fields(
 # 持有者已死并当场接管，最坏阻塞从 600s 降到存活键 TTL（≈150s）。
 _WORKER_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 _LOCK_TTL_SECONDS = 180
+# 本进程内**当前确实在处理中**的文档锁 token（跨 DocumentProcessor 实例共享）。
+# 用于区分两种 holder_worker == _WORKER_ID 的锁：
+# - token 仍在登记表：本进程内另一个任务正在处理（并发重复投递）→ 不得抢；
+# - token 不在登记表：本进程上一轮 run / 上一事件循环遗留的孤儿锁（释放失败
+#   或循环已关闭）→ 立即 CAS 接管，不能等 180s TTL 阻塞整个 Kafka 分区。
+_PROCESS_ACTIVE_LOCKS: dict[str, str] = {}
+
+
+def reset_process_lock_registry() -> None:
+    """清空进程内活动锁登记（事件循环关闭收口时调用）。"""
+    _PROCESS_ACTIVE_LOCKS.clear()
+
+
 # 持锁期间每 1/3 TTL 续期一次：大文档解析/向量化/批量索引可能远超 TTL，
 # 不续期则锁中途过期、第二个 worker 并发处理同一文档（A3-P0）。
 _LOCK_HEARTBEAT_INTERVAL_SECONDS = max(30, _LOCK_TTL_SECONDS // 3)
@@ -299,6 +312,7 @@ class DocumentProcessor:
     def _remember_lock(self, document_id: str, token: str, deadline_ms: int) -> None:
         self._lock_tokens[document_id] = token
         self._lock_deadlines[document_id] = deadline_ms
+        _PROCESS_ACTIVE_LOCKS[document_id] = token
 
     async def _mark_worker_alive(self, client) -> None:
         """刷新本 worker 的存活键（锁的同伴据此判断持有者是否还活着）。"""
@@ -308,20 +322,29 @@ class DocumentProcessor:
     async def _takeover_if_possible(
         self, client, key: str, holder_value: str, new_value: str, document_id: str
     ) -> bool:
-        """lease 过期 或 持有者已死 → CAS 接管；否则不抢。"""
-        holder_worker, _token, deadline_ms = _parse_lock_value(holder_value)
-        if not holder_worker or holder_worker == _WORKER_ID:
-            # 自己（或无法识别的旧格式值）持有的锁交给 TTL，不做接管
+        """lease 过期 / 持有者已死 / 本进程孤儿锁 → CAS 接管；否则不抢。"""
+        holder_worker, token, deadline_ms = _parse_lock_value(holder_value)
+        if not holder_worker:
+            # 无法识别的旧格式值：保守交给 TTL。
             return False
 
-        lease_expired = deadline_ms is not None and deadline_ms < _now_ms()
-        if not lease_expired:
-            try:
-                alive = await client.exists(_worker_alive_key(holder_worker))
-            except Exception:
-                return False  # 无法确认存活 → 保守不抢
-            if alive:
+        if holder_worker == _WORKER_ID:
+            # 本进程内仍有活跃处理者：并发重复投递不得抢锁。
+            if _PROCESS_ACTIVE_LOCKS.get(document_id) == token:
                 return False
+            # 本进程遗留的孤儿锁（上一 run 释放失败或旧事件循环已关闭）：
+            # 立即接管，避免 TTL 180s 阻塞分区；仍用 CAS 防止并发双抢。
+            reason = "local_orphan"
+        else:
+            lease_expired = deadline_ms is not None and deadline_ms < _now_ms()
+            if not lease_expired:
+                try:
+                    alive = await client.exists(_worker_alive_key(holder_worker))
+                except Exception:
+                    return False  # 无法确认存活 → 保守不抢
+                if alive:
+                    return False
+            reason = "lease_expired" if lease_expired else "holder_dead"
 
         stolen = await client.eval(
             _LOCK_STEAL_SCRIPT,
@@ -336,7 +359,7 @@ class DocumentProcessor:
                 "[DOC_PROC] took over lock document_id=%s holder=%s reason=%s",
                 document_id,
                 holder_worker,
-                "lease_expired" if lease_expired else "holder_dead",
+                reason,
             )
         return bool(stolen)
 
@@ -399,6 +422,12 @@ class DocumentProcessor:
         """释放并发锁（token 匹配才删）；释放失败时由 TTL 兜底过期。"""
         token = self._lock_tokens.pop(document_id, None)
         deadline_ms = self._lock_deadlines.pop(document_id, None)
+        # 先注销进程内登记：即使下面的 Redis 删除失败（如循环/连接异常），
+        # 下一次同进程重投也会把这条锁视为孤儿并立即 CAS 接管。
+        if document_id in _PROCESS_ACTIVE_LOCKS and (
+            token is None or _PROCESS_ACTIVE_LOCKS.get(document_id) == token
+        ):
+            _PROCESS_ACTIVE_LOCKS.pop(document_id, None)
         try:
             from app.core.redis import get_redis
 

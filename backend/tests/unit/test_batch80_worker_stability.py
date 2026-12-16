@@ -18,12 +18,12 @@ from app.worker.consumer import RedeliveryHalt, supervise
 def test_start_worker_entry_is_supervised(monkeypatch):
     calls: list[object] = []
 
-    def fake_supervise(runner):
+    def fake_supervise(runner, **kwargs):
         calls.append(runner)
         return 0
 
     monkeypatch.setattr(start_worker, "supervise", fake_supervise)
-    monkeypatch.setattr(start_worker, "consume", lambda: None)
+    monkeypatch.setattr(start_worker, "consume", lambda **kwargs: None)
     assert start_worker.main() == 0
     assert calls, "start_worker 必须通过 supervise 运行 consume"
 

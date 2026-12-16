@@ -162,6 +162,7 @@
         v-model:useSSE="useSSE"
         v-model:useStream="useStream"
         :isLoading="isLoading"
+        :showStopButton="stopButtonVisible"
         :attachedFiles="attachedFiles"
         :attachedFileIds="attachedFileIds"
         :connectionStatus="effectiveConnectionStatus"
@@ -384,7 +385,7 @@ const toggleDebug = () => {
 
 const {
   inputMessage, strictMode, privacyMode, handleSend: baseHandleSend, regenerateMessage,
-  chatError, chatErrorCode, clearChatError, resetSendState, stopGeneration
+  chatError, chatErrorCode, clearChatError, resetSendState, stopGeneration, stopButtonVisible
 } = useChatSend(
   messages, attachedFiles, attachedFileIds,
   baseScrollToBottom, fetchConversations,

@@ -4,6 +4,7 @@ All infrastructure clients are constructed once at startup with validated URLs.
 Services receive their collaborators via constructor injection.
 """
 
+import inspect
 import logging
 from functools import lru_cache
 from urllib.parse import urlparse
@@ -100,6 +101,37 @@ def get_rag_pipeline() -> RAGPipeline:
         # LLM 重排兜底使用 chat LLM 客户端（与聊天同源），而非 /rerank 的智谱客户端
         llm_client=_build_openai_client(),
     )
+
+
+async def close_rag_clients() -> None:
+    """关闭 lru_cache 缓存的 OpenAI 客户端并清空 RAG 管线单例。
+
+    worker 的进程内 supervisor 每次重投都新建事件循环；AsyncOpenAI 的底层
+    httpx 连接池绑定旧循环，必须在本循环关闭前 close() 并清空缓存，下一次
+    ``get_rag_pipeline()`` 才会用新循环重建客户端。
+    """
+    clients: list[object] = []
+    seen: set[int] = set()
+    for builder in (_build_openai_client, _build_rerank_client):
+        try:
+            if builder.cache_info().currsize > 0:
+                client = builder()
+                if client is not None and id(client) not in seen:
+                    seen.add(id(client))
+                    clients.append(client)
+        finally:
+            builder.cache_clear()
+    get_rag_pipeline.cache_clear()
+    for client in clients:
+        close = getattr(client, "close", None)
+        if not callable(close):
+            continue
+        try:
+            result = close()
+            if inspect.isawaitable(result):
+                await result
+        except Exception as e:  # noqa: BLE001 - 单个客户端关闭失败不阻断其余收口
+            logger.warning("close_rag_client_failed type=%s", type(e).__name__)
 
 
 async def wire_memory_embedding_provider() -> None:

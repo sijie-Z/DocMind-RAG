@@ -41,11 +41,14 @@ test.describe('chat SSE answer, citations and stop', () => {
     await startNewChat(page)
     await send(page, '请详细说明付款条件与验收流程')
 
-    await expect(page.locator('[data-testid="chat-stop"]')).toBeVisible({ timeout: 20_000 })
+    const stop = page.locator('[data-testid="chat-stop"]')
+    await expect(stop).toBeVisible({ timeout: 20_000 })
+    await expect(stop).toBeEnabled()
     const assistant = page.locator('[data-testid="chat-message"][data-message-role="assistant"]')
     await expect(assistant.first()).toBeVisible()
-    await page.waitForTimeout(600)
-    await page.locator('[data-testid="chat-stop"]').click()
+    // 不要在这里插入固定 waitForTimeout：回答流可能很短，等待期间流已结束会让
+    // 停止按钮消失/点击落空。可见后立即点击（产品侧另有最短可见窗口兜底）。
+    await stop.click()
 
     await expect(page.locator('[data-testid="stopped-notice"]')).toBeVisible({ timeout: 20_000 })
     await expect(page.locator('[data-testid="generation-loading"]')).toHaveCount(0)

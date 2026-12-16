@@ -5,6 +5,7 @@ import logging
 import os
 import sys
 import time
+from contextlib import suppress
 
 # 确保 backend 目录在 path 中，以便能导入 app 模块
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -15,6 +16,7 @@ from aiokafka.structs import OffsetAndMetadata
 from app.core.config import settings
 from app.worker.doc_processor import DEFERRED, processor
 from app.worker.heartbeat import touch_heartbeat
+from app.worker.loop_resources import shutdown_loop_resources
 
 # 配置日志
 logging.basicConfig(
@@ -102,7 +104,12 @@ async def _defer_message(consumer, msg) -> None:
 
 
 async def run_consume_loop(
-    consumer, process=None, touch=None, record_attempt=None, concurrency=None
+    consumer,
+    process=None,
+    touch=None,
+    record_attempt=None,
+    concurrency=None,
+    on_settled=None,
 ):
     """消费循环：每次 Kafka 轮询返回后刷新心跳（issue #156）。
 
@@ -170,6 +177,10 @@ async def run_consume_loop(
             async with commit_lock:
                 await consumer.commit({tp: OffsetAndMetadata(msg.offset + 1, "")})
             last_committed[(msg.topic, msg.partition)] = msg.offset
+            # 进度信号：提交成功 = 一条消息已了结（成功或终局死信），供 supervise
+            # 重置「连续无进展 halt」计数（多个坏文档不得耗尽进程级预算）。
+            if on_settled is not None:
+                on_settled()
 
         for msg in records:
             logger.info(f"Received task: {msg.value}")
@@ -282,8 +293,19 @@ def start_email_outbox_drain() -> asyncio.Task | None:
     return asyncio.create_task(outbox_drain_loop())
 
 
-async def consume():
-    """Kafka 消费者主循环"""
+async def consume(progress: "ProgressTracker | None" = None):
+    """Kafka 消费者主循环
+
+    ``progress`` 可选：每提交（了结）一条消息调用 ``progress.mark()``，
+    让进程内 ``supervise()`` 能区分「持续进展中的坏文档重试」与「无进展崩溃循环」。
+    缺省使用模块级 ``_DEFAULT_PROGRESS``，因此直接
+    ``supervise(lambda: asyncio.run(consume()))`` 的调用方也能自动获得进展重置。
+
+    退出（含 ``RedeliveryHalt`` 抛出）时在 ``finally`` 中、仍处于当前事件循环
+    时收口绑定本循环的全局异步资源（DB/Redis/ES/OpenAI 连接池与 asyncio 锁）；
+    否则同进程的下一次 ``asyncio.run`` 会复用已关闭循环上的资源。
+    """
+    progress = progress if progress is not None else _DEFAULT_PROGRESS
     logger.info(f"Connecting to Kafka at {settings.KAFKA_BOOTSTRAP_SERVERS}...")
 
     drain_task = start_email_outbox_drain()
@@ -313,6 +335,7 @@ async def consume():
             process=lambda doc_id, job_id, parse_profile=None: processor.process(
                 doc_id, job_id, on_progress=touch_heartbeat, parse_profile=parse_profile
             ),
+            on_settled=progress.mark if progress is not None else None,
         )
 
     except RedeliveryHalt as e:
@@ -326,11 +349,33 @@ async def consume():
         logger.info("Stopping consumer...")
         if drain_task is not None:
             drain_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await drain_task
             logger.info("worker 入口邮件 outbox 自动排空已取消")
         try:
             await consumer.stop()
         except Exception as e:
             logger.error(f"Error stopping consumer: {e}")
+        # 必须在事件循环仍存活时释放 DB/Redis/ES/OpenAI 连接池与进程级锁：
+        # supervise() 会用新的 asyncio.run(consume()) 重投，跨循环复用已关闭
+        # 循环上的客户端会报 "Event loop is closed" 并遗留幻影文档锁。
+        await shutdown_loop_resources()
+
+
+class ProgressTracker:
+    """已提交（了结）消息计数：``supervise`` 据此重置连续 halt 预算。"""
+
+    __slots__ = ("settled",)
+
+    def __init__(self) -> None:
+        self.settled = 0
+
+    def mark(self) -> None:
+        self.settled += 1
+
+
+# consume() 未显式传入 progress 时的默认计数器（supervise 默认读取同一个）。
+_DEFAULT_PROGRESS = ProgressTracker()
 
 
 MAX_CONSECUTIVE_HALTS = 5
@@ -343,6 +388,7 @@ def supervise(
     max_halts: int = MAX_CONSECUTIVE_HALTS,
     backoff: float = HALT_BACKOFF_SECONDS,
     sleep=time.sleep,
+    progress: ProgressTracker | None = None,
 ) -> int:
     """在进程内重投，直到成功或连续失败超预算。
 
@@ -352,15 +398,31 @@ def supervise(
     用户侧只看到一直转圈。实测需手动重启 3 次队列才越过那一个坏文件。
 
     这里保留位点语义（失败仍不提交偏移），只是把"靠外部重启"变成"进程内重投"：
-    每条消息的重试预算仍由 ``MAX_DELIVERY_ATTEMPTS`` 记账，耗尽后死信跳过，
-    因此连续 halt 次数有天然上限；再加 ``max_halts`` 兜底防止无限循环。
+    每条消息的重试预算仍由 ``MAX_DELIVERY_ATTEMPTS`` 记账，耗尽后死信跳过。
+    ``max_halts`` 是**连续无进展**兜底：每份坏文档消耗 2 次 halt（首次+第二次
+    失败，第三次终局提交后继续），若不重置，进程内第 3 份坏文档就会耗尽预算
+    并让 worker 退出。``progress`` 记录了已提交（成功或死信）的消息数——观察到
+    进展即重置连续计数；只有在完全无进展（如 DB 记账失败导致同一消息反复 halt）
+    时才真正退出，防止无限循环。
     """
     halts = 0
+    tracker = progress if progress is not None else _DEFAULT_PROGRESS
+    last_settled = tracker.settled
     while True:
         try:
             runner()
             return 0
         except RedeliveryHalt as e:
+            settled = tracker.settled
+            if settled > last_settled:
+                logger.info(
+                    "[CONSUMER] 检测到消息进展（新增 %d 条已提交），重置连续 halt 计数"
+                    "（此前累计 %d 次）",
+                    settled - last_settled,
+                    halts,
+                )
+                halts = 0
+                last_settled = settled
             halts += 1
             if halts > max_halts:
                 logger.error(
@@ -377,12 +439,24 @@ def supervise(
             sleep(backoff)
 
 
-if __name__ == "__main__":
-    if sys.platform == "win32":
-        # Windows 上 asyncio 的 loop policy 问题
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+def main() -> int:
+    """``python -m app.worker.consumer`` 入口。
 
+    Windows 上不强制 ``WindowsSelectorEventLoopPolicy``：Selector 循环不支持
+    ``asyncio.create_subprocess_exec``，而 ``parse_pdf_isolated`` 对每个 PDF
+    都在独立子进程中解析；Python 3.12 的默认 Windows 策略（ProactorEventLoop）
+    支持子进程。强制 Selector 会让 Windows worker 的所有 PDF 解析失败。
+    """
+    progress = ProgressTracker()
     try:
-        sys.exit(supervise(lambda: asyncio.run(consume())))
+        return supervise(
+            lambda: asyncio.run(consume(progress=progress)),
+            progress=progress,
+        )
     except KeyboardInterrupt:
         logger.info("Consumer stopped manually")
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

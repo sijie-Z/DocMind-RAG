@@ -16,6 +16,7 @@
 """
 
 import asyncio
+import inspect
 import logging
 from dataclasses import dataclass
 
@@ -177,6 +178,33 @@ class EmbeddingService:
             wait_s = start_at - now
         if wait_s > 0:
             await asyncio.sleep(wait_s)
+
+    async def aclose(self) -> None:
+        """释放绑定当前事件循环的客户端/锁并为下一次循环重建。
+
+        进程内 worker supervisor 会在同一进程里用新的 ``asyncio.run`` 重投；
+        AsyncOpenAI 的底层 httpx 连接池和本服务的 asyncio 原语都绑定在首次
+        使用的循环上，必须在该循环关闭前关闭并重建，避免下一次循环复用
+        已关闭循环的资源（"Event loop is closed"）。
+        """
+        client = self.client
+        close = getattr(client, "close", None)
+        try:
+            if callable(close):
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
+        finally:
+            cfg = resolve_embedding_config()
+            self.client = cfg.client
+            self.model = cfg.model
+            self.dimension = cfg.dimension
+            self.source = cfg.source
+            self.send_dimensions = cfg.send_dimensions
+            self._rate_lock = asyncio.Lock()
+            self._next_call_at = 0.0
+            self._batch_semaphore = None
+            self._batch_semaphore_loop = None
 
     def _get_batch_semaphore(self) -> asyncio.Semaphore:
         """服务级并发闸门（按当前事件循环惰性创建）。"""
