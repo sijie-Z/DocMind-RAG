@@ -31,7 +31,15 @@ import app.models  # noqa: F401 -- register all models for create_all
 from app.core.database import Base, get_db
 from app.core.security import get_current_user
 from app.models.chat import ChatSession, ChatSessionStatus
+from app.models.document import (
+    Document,
+    DocumentAcl,
+    DocumentStatus,
+    DocumentType,
+    DocumentVisibility,
+)
 from app.models.organization import Organization, user_organization
+from app.models.review import ReviewCase, ReviewEvidence, ReviewItem
 from app.models.user import User
 from app.models.workflow import Workflow, WorkflowExecution
 from app.models.workflow_trigger import WorkflowTrigger
@@ -949,3 +957,417 @@ async def test_bound_superuser_key_session_lists_and_rpc_confined_to_bound_org(m
             "user_id": SUPERUSER_ID,
             "is_superuser": False,
         }
+
+
+async def _seed_review_scope_data(env) -> None:
+    async with env.factory() as db:
+        docs = [
+            Document(
+                id=doc_id,
+                filename=f"{doc_id}.pdf",
+                file_path=f"{ORG_A}/{doc_id}.pdf",
+                file_size=100,
+                file_type=DocumentType.PDF,
+                status=DocumentStatus.INDEXED,
+                organization_id=ORG_A,
+                uploaded_by=ORGADMIN_ID,
+                visibility=DocumentVisibility.ORGANIZATION,
+            )
+            for doc_id in ("doc-a-policy", "doc-a-base", "doc-a-rev")
+        ]
+        docs.extend(
+            [
+                Document(
+                    id="doc-a-private",
+                    filename="doc-a-private.pdf",
+                    file_path=f"{ORG_A}/doc-a-private.pdf",
+                    file_size=100,
+                    file_type=DocumentType.PDF,
+                    status=DocumentStatus.INDEXED,
+                    organization_id=ORG_A,
+                    uploaded_by=MEMBER_ID,
+                    visibility=DocumentVisibility.PRIVATE,
+                ),
+                Document(
+                    id="doc-a-granted",
+                    filename="doc-a-granted.pdf",
+                    file_path=f"{ORG_A}/doc-a-granted.pdf",
+                    file_size=100,
+                    file_type=DocumentType.PDF,
+                    status=DocumentStatus.INDEXED,
+                    organization_id=ORG_A,
+                    uploaded_by=MEMBER_ID,
+                    visibility=DocumentVisibility.PRIVATE,
+                ),
+            ]
+        )
+        db.add_all(docs)
+        db.add(
+            DocumentAcl(
+                id="acl-doc-a-granted",
+                document_id="doc-a-granted",
+                subject_type="user",
+                subject_id=SUPERUSER_ID,
+            )
+        )
+        db.add_all(
+            [
+                ReviewCase(
+                    id="rev-org-b-1",
+                    organization_id=ORG_B,
+                    title="Org B Secret Review Case",
+                    policy_document_id="doc-b-policy",
+                    base_document_id="doc-b-base",
+                    revised_document_id="doc-b-rev",
+                    checklist_version="v1",
+                    status="ready",
+                    created_by=TARGET_B_ID,
+                ),
+                ReviewCase(
+                    id="rev-org-a-ok",
+                    organization_id=ORG_A,
+                    title="Org A Public Review Case",
+                    policy_document_id="doc-a-policy",
+                    base_document_id="doc-a-base",
+                    revised_document_id="doc-a-rev",
+                    checklist_version="v1",
+                    status="ready",
+                    created_by=ORGADMIN_ID,
+                ),
+                ReviewCase(
+                    id="rev-org-a-private",
+                    organization_id=ORG_A,
+                    title="Org A Private Review Case",
+                    policy_document_id="doc-a-private",
+                    base_document_id="doc-a-base",
+                    revised_document_id="doc-a-rev",
+                    checklist_version="v1",
+                    status="ready",
+                    created_by=ORGADMIN_ID,
+                ),
+                ReviewCase(
+                    id="rev-org-a-granted",
+                    organization_id=ORG_A,
+                    title="Org A Granted Review Case",
+                    policy_document_id="doc-a-granted",
+                    base_document_id="doc-a-base",
+                    revised_document_id="doc-a-rev",
+                    checklist_version="v1",
+                    status="ready",
+                    created_by=ORGADMIN_ID,
+                ),
+                ReviewItem(
+                    id="item-b-1",
+                    case_id="rev-org-b-1",
+                    item_key="payment_term",
+                    ordinal=1,
+                    status="pending",
+                ),
+                ReviewEvidence(
+                    id="ev-org-b-1",
+                    case_id="rev-org-b-1",
+                    item_id="item-b-1",
+                    side="base",
+                    role="candidate",
+                    selected=False,
+                    document_id="doc-b-base",
+                    doc_role="contract",
+                    document_sha256="b" * 64,
+                    chunk_id_at_capture="chunk-b-1",
+                    chunk_index=0,
+                    quote_text="Org B secret quote",
+                    quote_sha256="q" * 64,
+                    text_provenance="parser_original",
+                ),
+            ]
+        )
+        await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_bound_superuser_key_review_endpoints_confined_to_bound_org(monkeypatch):
+    """V4-H3：组织绑定超管 Key 不得读写其它组织核验案件（review 服务层修复）。"""
+    from app.main import app
+
+    async with _app_context(monkeypatch) as env:
+        await _seed_review_scope_data(env)
+        read_key = await _create_key(
+            env, user_id=SUPERUSER_ID, org_id=ORG_A, scopes=["knowledge:read"]
+        )
+        write_key = await _create_key(
+            env, user_id=SUPERUSER_ID, org_id=ORG_A, scopes=["knowledge:write"]
+        )
+        read_headers = _headers(read_key)
+        write_headers = _headers(write_key)
+
+        for url in (
+            "/api/v1/reviews/rev-org-b-1",
+            "/api/v1/reviews/rev-org-b-1/exports",
+            "/api/v1/reviews/rev-org-b-1/redlines",
+            "/api/v1/reviews/rev-org-b-1/redlines/sub-1",
+            "/api/v1/reviews/rev-org-b-1/exports/exp-1/download",
+            "/api/v1/reviews/evidence/ev-org-b-1",
+        ):
+            response = await env.client.get(url, headers=read_headers)
+            assert response.status_code == 403, (url, response.text)
+            assert "Org B Secret" not in response.text
+            assert "Org B secret quote" not in response.text
+
+        write_requests = [
+            (
+                "POST",
+                "/api/v1/reviews/rev-org-b-1/redlines",
+                {"files": {"file": ("evil.docx", b"PK\x03\x04", "application/octet-stream")}},
+            ),
+            ("POST", "/api/v1/reviews/rev-org-b-1/archive", {}),
+            ("POST", "/api/v1/reviews/rev-org-b-1/export", {}),
+            ("POST", "/api/v1/reviews/rev-org-b-1/analyze", {}),
+            (
+                "PUT",
+                "/api/v1/reviews/rev-org-b-1/items/item-b-1/evidence",
+                {
+                    "json": {
+                        "side": "base",
+                        "chunk_id": "chunk-b-1",
+                        "role": "main",
+                        "selected": True,
+                    }
+                },
+            ),
+            (
+                "PUT",
+                "/api/v1/reviews/rev-org-b-1/items/item-b-1/decision",
+                {"json": {"status": "verified", "note": "cross-org"}},
+            ),
+            (
+                "PUT",
+                "/api/v1/reviews/rev-org-b-1/redlines/sub-1/rows/row-1/disposition",
+                {"json": {"disposition": "reviewed", "expected_lock_version": 1}},
+            ),
+        ]
+        for method, url, kwargs in write_requests:
+            response = await env.client.request(method, url, headers=write_headers, **kwargs)
+            assert response.status_code == 403, (method, url, response.text)
+            assert "Org B Secret" not in response.text
+
+        # 绑定组织内：公开案件可读；私有文档按 ACL 拦截；显式授权后可读。
+        response = await env.client.get("/api/v1/reviews/rev-org-a-ok", headers=read_headers)
+        assert response.status_code == 200, response.text
+        response = await env.client.get("/api/v1/reviews/rev-org-a-private", headers=read_headers)
+        assert response.status_code == 404, response.text
+        response = await env.client.get("/api/v1/reviews/rev-org-a-granted", headers=read_headers)
+        assert response.status_code == 200, response.text
+
+        # 候选列表同样对绑定超管施加 viewer ACL（不再 viewer_user_id=None）。
+        response = await env.client.get("/api/v1/reviews/candidates", headers=read_headers)
+        assert response.status_code == 200, response.text
+        candidate_ids = {item["document_id"] for item in response.json()["data"]["items"]}
+        assert {"doc-a-policy", "doc-a-base", "doc-a-rev"} <= candidate_ids
+        assert "doc-a-private" not in candidate_ids
+        assert "doc-a-granted" in candidate_ids
+
+        # 未绑定平台超管旁路保持：可读任意组织案件，候选列表 viewer=None。
+        unbound_superuser = SimpleNamespace(
+            id=SUPERUSER_ID,
+            organization_id=ORG_A,
+            is_superuser=True,
+            is_active=True,
+            role="admin",
+        )
+        app.dependency_overrides[get_current_user] = lambda: unbound_superuser
+        try:
+            response = await env.client.get("/api/v1/reviews/rev-org-b-1")
+            assert response.status_code == 200, response.text
+            assert "Org B Secret Review Case" in response.text
+            response = await env.client.get("/api/v1/reviews/candidates")
+            assert response.status_code == 200, response.text
+            unbound_ids = {item["document_id"] for item in response.json()["data"]["items"]}
+            assert "doc-a-private" in unbound_ids
+            assert "doc-a-granted" in unbound_ids
+        finally:
+            app.dependency_overrides.pop(get_current_user, None)
+
+
+@pytest.mark.asyncio
+async def test_bound_superuser_agent_chat_stream_and_commands_confined(monkeypatch):
+    """V4-H3：agent/chat/commands 的 bypass_org/is_superuser 上下文按绑定组织收敛。"""
+    import app.agent.commands.execution as execution_mod
+    import app.api.v1.endpoints.agent as agent_api
+    import app.api.v1.endpoints.chat as chat_api
+    import app.api.v1.endpoints.commands as commands_api
+    from app.agent.commands.types import CommandExecution
+    from app.agent.config import AgentConfig
+    from app.agent.events import AgentEvent
+    from app.agent.service import agent_service
+    from app.core.config import settings
+    from app.main import app
+
+    async with _app_context(monkeypatch) as env:
+        bound = SimpleNamespace(
+            id=SUPERUSER_ID,
+            username="root",
+            email="root@example.test",
+            organization_id=ORG_A,
+            is_active=True,
+            role="admin",
+            is_superuser=True,
+            api_key_id="bound-key-agent",
+            token_organization_id=ORG_A,
+            api_key_scopes=["chat:write", "chat:read"],
+        )
+        app.dependency_overrides[get_current_user] = lambda: bound
+        captured: dict[str, list] = {
+            "history_scopes": [],
+            "agent_save": [],
+            "chat_save": [],
+            "command_ctx": [],
+        }
+        try:
+
+            async def _no_cfg(cls, key):
+                return None
+
+            monkeypatch.setattr(AgentConfig, "load_from_redis", classmethod(_no_cfg))
+
+            async def _no_quota(*_args, **_kwargs):
+                return None
+
+            monkeypatch.setattr(
+                agent_api.organization_settings_service, "ensure_monthly_quota", _no_quota
+            )
+            monkeypatch.setattr(
+                chat_api.organization_settings_service, "ensure_monthly_quota", _no_quota
+            )
+            monkeypatch.setattr(
+                agent_api.eval_online_loop_service,
+                "schedule_production_sample",
+                lambda **_kwargs: None,
+            )
+
+            async def _resolve(_db, _user):
+                return SimpleNamespace(client=None, model="server-model", source="server")
+
+            monkeypatch.setattr(agent_api, "resolve_for_user", _resolve)
+            monkeypatch.setattr(chat_api, "resolve_for_user", _resolve)
+
+            async def _fake_load(session_id, user_id, scope):
+                captured["history_scopes"].append(scope)
+                return []
+
+            monkeypatch.setattr(agent_api, "_load_session_messages", _fake_load)
+
+            async def _fake_agent_save(*args, **kwargs):
+                captured["agent_save"].append(
+                    {
+                        "bypass_org": kwargs.get("bypass_org", False),
+                        "organization_id": kwargs.get(
+                            "organization_id", args[3] if len(args) > 3 else None
+                        ),
+                    }
+                )
+                return "msg-agent"
+
+            monkeypatch.setattr(agent_api, "_save_session_interaction", _fake_agent_save)
+
+            async def _fake_chat_save(*args, **kwargs):
+                captured["chat_save"].append(
+                    {
+                        "bypass_org": kwargs.get("bypass_org", False),
+                        "organization_id": kwargs.get(
+                            "organization_id", args[3] if len(args) > 3 else None
+                        ),
+                    }
+                )
+                return "msg-chat"
+
+            monkeypatch.setattr(chat_api, "save_session_interaction", _fake_chat_save)
+
+            async def _fake_agent_chat(**_kwargs):
+                yield AgentEvent(type="chunk", content="answer", task_id="task-1")
+                yield AgentEvent(
+                    type="done",
+                    content="",
+                    task_state="completed",
+                    final_answer="answer",
+                    task_id="task-1",
+                )
+
+            monkeypatch.setattr(agent_service, "chat", _fake_agent_chat)
+
+            # /agent/chat：历史加载与终态落库均不得给绑定超管 Key org 旁路。
+            response = await env.client.post(
+                "/api/v1/agent/chat",
+                json={
+                    "query": "hello",
+                    "session_id": "sess-org-b",
+                    "enable_planning": False,
+                },
+            )
+            assert response.status_code == 200, response.text
+            assert captured["history_scopes"]
+            assert captured["history_scopes"][-1].bypass_org is False
+            assert captured["history_scopes"][-1].org_id == ORG_A
+            assert captured["agent_save"]
+            assert captured["agent_save"][-1]["bypass_org"] is False
+            assert captured["agent_save"][-1]["organization_id"] == ORG_A
+
+            # /chat/stream useAgent：历史与落库同样不得旁路到 ORG_B。
+            monkeypatch.setattr(chat_api, "DEEP_ANALYSIS_GUARD_ENABLED", False)
+            response = await env.client.post(
+                "/api/v1/chat/stream",
+                json={"content": "hello", "useAgent": True, "conversationId": "sess-org-b"},
+            )
+            assert response.status_code == 200, response.text
+            assert captured["history_scopes"][-1].bypass_org is False
+            assert captured["chat_save"]
+            assert captured["chat_save"][-1]["bypass_org"] is False
+            assert captured["chat_save"][-1]["organization_id"] == ORG_A
+
+            # 命令通道：agent/chat、chat/stream、commands/execute 的
+            # CommandContext.is_superuser 对绑定超管 Key 必须为 False。
+            async def _fake_execute(agent, line, **_kwargs):
+                captured["command_ctx"].append(agent)
+                return CommandExecution(
+                    command="probe",
+                    line=line,
+                    success=True,
+                    content=f"superuser={agent.is_superuser}",
+                    execution_id="exec-1",
+                )
+
+            monkeypatch.setattr(execution_mod, "execute", _fake_execute)
+            monkeypatch.setattr(
+                commands_api,
+                "execute",
+                lambda agent, line, **kw: _fake_execute(agent, line, **kw),
+            )
+            monkeypatch.setattr(commands_api, "resolve_is_admin", AsyncMock(return_value=False))
+            monkeypatch.setattr(settings, "COMMANDS_ENABLED", True)
+
+            response = await env.client.post("/api/v1/agent/chat", json={"query": "/probe"})
+            assert response.status_code == 200, response.text
+            assert "superuser=False" in response.text
+            assert "superuser=True" not in response.text
+
+            response = await env.client.post(
+                "/api/v1/chat/stream",
+                json={"content": "/probe", "useAgent": True},
+            )
+            assert response.status_code == 200, response.text
+            assert "superuser=False" in response.text
+            assert "superuser=True" not in response.text
+
+            response = await env.client.post("/api/v1/commands/execute", json={"line": "/probe"})
+            assert response.status_code == 200, response.text
+            assert response.json()["data"]["content"] == "superuser=False"
+            assert captured["command_ctx"]
+            assert all(ctx.is_superuser is False for ctx in captured["command_ctx"])
+            assert all(ctx.organization_id == ORG_A for ctx in captured["command_ctx"])
+
+            # 按 id 读取 agent 会话：绑定 Key 不得读取 ORG_B 会话。
+            response = await env.client.get("/api/v1/agent/sessions/sess-org-b")
+            assert response.status_code == 404, response.text
+            response = await env.client.get("/api/v1/agent/sessions/sess-org-a")
+            assert response.status_code == 200, response.text
+        finally:
+            app.dependency_overrides.pop(get_current_user, None)

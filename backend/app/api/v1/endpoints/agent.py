@@ -313,6 +313,22 @@ async def _resolve_chat_history(
     return history
 
 
+def _bound_org_bypass(current_user: User) -> bool:
+    """落库/会话旁路的绑定超管语义：仅未绑定平台超管可拿 org 旁路。"""
+    return is_platform_admin_unbound(current_user)
+
+
+def _resume_save_bypass_org(current_user: User, resume_user: User | None) -> bool:
+    """审批续跑落库的 org 旁路：请求者与任务所有者都必须是未绑定平台超管。
+
+    V4-H3：组织绑定超管 Key 即使审批的是平台超管的任务，也不能因 DB 读取到
+    的任务所有者没有绑定属性而获得 bypass_org=True；先约束当前请求者。
+    """
+    return is_platform_admin_unbound(current_user) and is_platform_admin_unbound(
+        resume_user or current_user
+    )
+
+
 # ── Durable Agent Runtime（批次四十八：queue 模式的 API 面）──────────────────
 
 
@@ -452,7 +468,7 @@ async def _queue_chat_response(
                             body.query,
                             effective_org_id,
                             answers.answer,
-                            bypass_org=is_platform_admin_unbound(current_user),
+                            bypass_org=_bound_org_bypass(current_user),
                             agent_task_id=task_id,
                             create_if_missing=True,
                             run_started_at=run_started_at,
@@ -601,7 +617,7 @@ def _queue_continuation_response(
                             query,
                             effective_org_id,
                             answers.answer,
-                            bypass_org=is_platform_admin_unbound(current_user),
+                            bypass_org=_bound_org_bypass(current_user),
                             agent_task_id=task_id,
                             create_if_missing=True,
                             replace_existing_assistant=True,
@@ -1267,7 +1283,7 @@ async def resume_agent_task(
                         task.query,
                         effective_org_id,
                         answers.answer,
-                        bypass_org=is_platform_admin_unbound(current_user),
+                        bypass_org=_bound_org_bypass(current_user),
                         agent_task_id=task_id,
                         # Resume/approval completion is the authoritative answer
                         # for this task: correct a stale failure-derived assistant
@@ -1563,7 +1579,7 @@ async def decide_agent_task_approval(
                         task.query,
                         effective_org_id,
                         answers.answer,
-                        bypass_org=is_platform_admin_unbound(resume_user or current_user),
+                        bypass_org=_resume_save_bypass_org(current_user, resume_user),
                         agent_task_id=task_id,
                         # Resume/approval completion is the authoritative answer
                         # for this task: correct a stale failure-derived assistant
@@ -1882,7 +1898,7 @@ async def decide_agent_task_plan_approval(
                         task.query,
                         effective_org_id,
                         answers.answer,
-                        bypass_org=is_platform_admin_unbound(current_user),
+                        bypass_org=_bound_org_bypass(current_user),
                         agent_task_id=task_id,
                         # Resume/approval completion is the authoritative answer
                         # for this task: correct a stale failure-derived assistant

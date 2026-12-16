@@ -24,7 +24,7 @@ from app.agent.schema_validation import prepare_arguments, validate_against_sche
 from app.core.security import is_org_admin, is_platform_admin_unbound
 from app.models import Base
 from app.models.organization import Organization
-from app.models.rbac import Role, user_organization_role_association
+from app.models.rbac import Permission, Role, user_organization_role_association
 from app.models.user import User
 from app.models.workflow import Workflow, WorkflowExecution
 from app.services.document_parser import (
@@ -81,6 +81,12 @@ async def org_role_db():
             ]
         )
         await session.flush()
+        session.add_all(
+            [
+                Permission(name="document:read", description="doc read"),
+                Permission(name="user:manage_roles", description="manage roles"),
+            ]
+        )
         role = Role(name="OrgAdmin", description="org admin", is_system_role=False)
         session.add(role)
         await session.flush()
@@ -327,7 +333,7 @@ def test_zip_preflight_rejects_trailing_bytes_after_eocd(tmp_path):
     path.write_bytes(_eocd(entries=0, cd_size=0) + b"garbage")
     with pytest.raises(DocumentResourceLimitError) as exc:
         _preflight_zip_entry_count(str(path))
-    assert exc.value.limit_type == "ooxml_eocd_mismatch"
+    assert exc.value.limit_type == "ooxml_max_entries"
 
 
 def test_zip_preflight_accepts_valid_docx_like_archive(tmp_path):
@@ -444,6 +450,154 @@ def test_zip_preflight_rejects_eocd_zip64_mismatch(tmp_path):
     assert exc.value.limit_type == "ooxml_max_entries"
 
 
+def _cd_record(filename_len: int = 0, extra_len: int = 0) -> bytes:
+    return struct.pack(
+        "<4s4B4HL2L5H2L",
+        b"PK\x01\x02",
+        20,
+        0,
+        20,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        filename_len,
+        extra_len,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+
+
+def _build_eocd_mismatch_polyglot(path, m: int = 50_000, trailing: int = 10) -> None:
+    """CPython 选择最后一个签名 EOCD（fake），旧预检却回溯到文件名内的真 EOCD。"""
+    name_len = 500
+    cd = _cd_record() * (m - 1) + _cd_record(filename_len=name_len) + b"\x00" * name_len
+    L = len(cd)
+    record = _zip64_record(m, L)
+    locator = _zip64_locator(L)
+    fake_eocd = _eocd(entries=1, cd_size=46, cd_offset=0, comment_len=0)
+    Q = L + len(record) + len(locator)
+    size = Q + len(fake_eocd) + trailing
+    last_rec_start = L - (46 + name_len)
+    P = last_rec_start + 46 + 160
+    comment_len = size - (P + 22)
+    real_eocd = _eocd(entries=1, cd_size=46, cd_offset=0, comment_len=comment_len)
+    buf = bytearray(size)
+    buf[0:L] = cd
+    buf[P : P + 22] = real_eocd
+    buf[L : L + len(record)] = record
+    buf[L + len(record) : L + len(record) + len(locator)] = locator
+    buf[Q : Q + len(fake_eocd)] = fake_eocd
+    path.write_bytes(buf)
+
+
+def test_zip_preflight_rejects_eocd_last_signature_polyglot_before_zipfile(tmp_path, monkeypatch):
+    """复审探针：2.3MB polyglot（隐藏真 EOCD + fake EOCD + Zip64 50k 条目）。"""
+    path = tmp_path / "eocd-mismatch-polyglot.docx"
+    _build_eocd_mismatch_polyglot(path, m=50_000, trailing=10)
+
+    with pytest.raises(DocumentResourceLimitError) as exc:
+        _preflight_zip_entry_count(str(path))
+    assert exc.value.limit_type == "ooxml_max_entries"
+
+    zipfile_called: list[int] = []
+    original = zipfile.ZipFile
+
+    def _guard(*_args, **_kwargs):
+        zipfile_called.append(1)
+        raise AssertionError("ZipFile must not be constructed before preflight passes")
+
+    monkeypatch.setattr(zipfile, "ZipFile", _guard)
+    try:
+        with pytest.raises(DocumentResourceLimitError):
+            _preflight_ooxml_zip(str(path))
+    finally:
+        monkeypatch.setattr(zipfile, "ZipFile", original)
+    assert zipfile_called == []
+
+
+def test_zip_preflight_accepts_valid_zip64_trailer(tmp_path):
+    """真实 zip 基础上补齐 Zip64 record/locator（标准 reloff）仍应通过。"""
+    path = tmp_path / "valid-zip64.docx"
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", "<w:document/>")
+    data = path.read_bytes()
+    eocd_pos = data.rfind(b"PK\x05\x06")
+    assert eocd_pos >= 0 and len(data) - eocd_pos == 22
+    entries = int.from_bytes(data[eocd_pos + 10 : eocd_pos + 12], "little")
+    cd_size = int.from_bytes(data[eocd_pos + 12 : eocd_pos + 16], "little")
+    cd_offset = int.from_bytes(data[eocd_pos + 16 : eocd_pos + 20], "little")
+    record = _zip64_record(entries, cd_size, cd_offset)
+    locator = _zip64_locator(eocd_pos)
+    path.write_bytes(data[:eocd_pos] + record + locator + data[eocd_pos:])
+
+    _preflight_zip_entry_count(str(path))
+    _preflight_ooxml_zip(str(path))
+    with zipfile.ZipFile(path) as zf:
+        assert sorted(zf.namelist()) == ["[Content_Types].xml", "word/document.xml"]
+
+
+def _write_zip64_preflight_case(
+    path,
+    *,
+    eocd_entries: int = 1,
+    eocd_cd_size: int = 46,
+    eocd_cd_offset: int = 0,
+    z64_entries: int = 1,
+    z64_cd_size: int = 46,
+    z64_cd_offset: int = 0,
+    locator_reloff: int | None = None,
+    locator_diskno: int = 0,
+    locator_disks: int = 1,
+    corrupt_record_sig: bool = False,
+) -> None:
+    cd_bytes = b"\x00" * 46
+    record_pos = len(cd_bytes)
+    record = _zip64_record(z64_entries, z64_cd_size, z64_cd_offset)
+    if corrupt_record_sig:
+        record = b"BAD!" + record[4:]
+    locator = struct.pack(
+        "<4sIQI",
+        b"PK\x06\x07",
+        locator_diskno,
+        record_pos if locator_reloff is None else locator_reloff,
+        locator_disks,
+    )
+    eocd = _eocd(entries=eocd_entries, cd_size=eocd_cd_size, cd_offset=eocd_cd_offset)
+    path.write_bytes(cd_bytes + record + locator + eocd)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"locator_reloff": 9}, id="locator_record_offset_mismatch"),
+        pytest.param({"locator_disks": 2}, id="multi_disk_locator"),
+        pytest.param({"locator_diskno": 1}, id="non_zero_disk_number"),
+        pytest.param({"corrupt_record_sig": True}, id="corrupt_record_signature"),
+        pytest.param(
+            {"eocd_cd_size": 92, "z64_entries": 2, "z64_cd_size": 92},
+            id="eocd_zip64_entries_mismatch",
+        ),
+        pytest.param({"z64_cd_size": 92}, id="eocd_zip64_cd_size_mismatch"),
+        pytest.param({"z64_cd_offset": 10}, id="eocd_zip64_cd_offset_mismatch"),
+    ],
+)
+def test_zip_preflight_zip64_individual_guards(tmp_path, kwargs):
+    path = tmp_path / f"zip64-guard-{next(iter(kwargs))}.docx"
+    _write_zip64_preflight_case(path, **kwargs)
+    with pytest.raises(DocumentResourceLimitError) as exc:
+        _preflight_zip_entry_count(str(path))
+    assert exc.value.limit_type == "ooxml_max_entries"
+
+
 # ── V4-H1（复审）：混合祖先+后代批次父链 provenance + 会话 scope ──────────
 
 
@@ -553,3 +707,162 @@ async def test_agent_chat_history_bypass_org_false_for_bound_superuser(monkeypat
     unbound_superuser = SimpleNamespace(id=12, is_superuser=True, organization_id=1)
     await agent_module._resolve_chat_history(body, unbound_superuser, 1)
     assert captured["scope"].bypass_org is True
+
+
+def test_resume_save_bypass_org_requires_unbound_current_user():
+    """V4-H3：绑定超管 Key 审批平台超管任务也不得获得 bypass_org=True。"""
+    from app.api.v1.endpoints import agent as agent_module
+
+    bound_key = _bound(12, 1, superuser=True)
+    unbound_superuser = SimpleNamespace(id=12, is_superuser=True, organization_id=1)
+    db_loaded_superuser = SimpleNamespace(id=13, is_superuser=True, organization_id=1)
+    normal_user = SimpleNamespace(id=14, is_superuser=False, organization_id=1)
+
+    assert agent_module._resume_save_bypass_org(bound_key, db_loaded_superuser) is False
+    assert agent_module._resume_save_bypass_org(bound_key, bound_key) is False
+    assert agent_module._resume_save_bypass_org(unbound_superuser, db_loaded_superuser) is True
+    assert agent_module._resume_save_bypass_org(unbound_superuser, normal_user) is False
+    # 其它落库/队列/审批/计划审批路径共用同一绑定旁路判定。
+    assert agent_module._bound_org_bypass(bound_key) is False
+    assert agent_module._bound_org_bypass(unbound_superuser) is True
+    assert agent_module._bound_org_bypass(normal_user) is False
+
+
+@pytest.mark.asyncio
+async def test_knowledge_suggestions_and_stats_direct_bound_org_guard(monkeypatch):
+    """直接调用端点函数（绕过 permission_required）也必须有绑定组织守卫。"""
+    from app.api.v1.endpoints import knowledge as knowledge_api
+    from app.exceptions import AuthorizationError
+    from app.services.knowledge_service import knowledge_service
+    from app.services.organization_settings_service import organization_settings_service
+
+    bound_superuser = _bound(12, 1, superuser=True)
+
+    async def _no_quota(*_args, **_kwargs):
+        return None
+
+    async def _fake_suggestions(**_kwargs):
+        return []
+
+    async def _fake_stats(_org_id):
+        return {"total_documents": 0}
+
+    monkeypatch.setattr(organization_settings_service, "ensure_monthly_quota", _no_quota)
+    monkeypatch.setattr(knowledge_service, "get_search_suggestions", _fake_suggestions)
+    monkeypatch.setattr(knowledge_service, "get_knowledge_stats", _fake_stats)
+
+    with pytest.raises(AuthorizationError):
+        await knowledge_api.get_search_suggestions(
+            q="hello", organization_id=2, limit=5, current_user=bound_superuser, db=None
+        )
+    own_suggestions = await knowledge_api.get_search_suggestions(
+        q="hello", organization_id=1, limit=5, current_user=bound_superuser, db=None
+    )
+    assert own_suggestions["success"] is True
+
+    with pytest.raises(AuthorizationError):
+        await knowledge_api.get_knowledge_stats(
+            organization_id=2, current_user=bound_superuser, db=None
+        )
+    own_stats = await knowledge_api.get_knowledge_stats(
+        organization_id=1, current_user=bound_superuser, db=None
+    )
+    assert own_stats["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_bound_superuser_permission_set_confined_and_org_visibility_scoped(org_role_db):
+    from app.services.organization_service import organization_service
+    from app.services.permission_service import permission_service
+
+    db = org_role_db
+    bound_superuser = _bound(12, 1, superuser=True)
+    unbound_superuser = SimpleNamespace(id=12, is_superuser=True, organization_id=1)
+
+    # 绑定组织内保留显式超管权限集（superuser-in-bound-org 语义）。
+    own_perms = await permission_service.get_user_permissions(db, bound_superuser, 1)
+    assert own_perms == {"document:read", "user:manage_roles"}
+    # 跨组织 fail-closed，不得返回全局权限集。
+    assert await permission_service.get_user_permissions(db, bound_superuser, 2) == set()
+    # 未绑定超管保持全局权限集。
+    assert await permission_service.get_user_permissions(db, unbound_superuser, 2) == {
+        "document:read",
+        "user:manage_roles",
+    }
+
+    # 可见组织集合：绑定超管仅见绑定组织，绝不是全局 None 哨兵；即使其
+    # primary org 与绑定组织不同，也不得把 primary/成员关系带进可见集合。
+    bound_other_primary = SimpleNamespace(
+        id=12,
+        is_superuser=True,
+        organization_id=2,
+        api_key_id="key-12-1",
+        token_organization_id=1,
+    )
+    assert await organization_service.resolve_visible_organization_ids(db, bound_superuser) == {1}
+    assert await organization_service.resolve_visible_organization_ids(db, bound_other_primary) == {
+        1
+    }
+    assert (
+        await organization_service.resolve_visible_organization_ids(db, unbound_superuser) is None
+    )
+
+
+def test_review_redline_assert_scope_bound_superuser_confined():
+    from app.exceptions import NotFoundError
+    from app.services.review_redline_service import _assert_scope
+
+    case_org_b = SimpleNamespace(id="rev-org-b", organization_id=2)
+    bound_superuser = _bound(12, 1, superuser=True)
+    unbound_superuser = SimpleNamespace(id=12, is_superuser=True, organization_id=1)
+
+    with pytest.raises(NotFoundError):
+        _assert_scope(case_org_b, bound_superuser)
+    # 绑定组织内案件仍允许。
+    _assert_scope(SimpleNamespace(id="rev-org-a", organization_id=1), bound_superuser)
+    # 未绑定平台超管保持全局旁路。
+    _assert_scope(case_org_b, unbound_superuser)
+
+
+@pytest.mark.asyncio
+async def test_bound_superuser_quota_bypass_only_within_bound_org(monkeypatch):
+    from decimal import Decimal
+    from unittest.mock import AsyncMock
+
+    from app.exceptions import QuotaExceededError
+    from app.services.organization_settings_service import (
+        MonthlyUsage,
+        QuotaSnapshot,
+        organization_settings_service,
+    )
+
+    snapshot = QuotaSnapshot(
+        expires_at=time.monotonic(),
+        token_quota=10,
+        cost_quota=None,
+        usage=MonthlyUsage(tokens=11, cost_usd=Decimal("0")),
+        policy=None,
+    )
+    audit = AsyncMock()
+    monkeypatch.setattr(organization_settings_service, "_audit_quota_bypass", audit)
+
+    bound_superuser = _bound(12, 1, superuser=True)
+    with pytest.raises(QuotaExceededError):
+        await organization_settings_service._evaluate_quota(
+            snapshot, organization_id=2, user=bound_superuser
+        )
+    audit.assert_not_awaited()
+
+    # 绑定组织内保留显式超管旁路（并审计）。
+    await organization_settings_service._evaluate_quota(
+        snapshot, organization_id=1, user=bound_superuser
+    )
+    audit.assert_awaited_once()
+
+    # 未绑定平台超管保持全局旁路语义。
+    audit.reset_mock()
+    unbound_superuser = SimpleNamespace(id=12, is_superuser=True, organization_id=1)
+    await organization_settings_service._evaluate_quota(
+        snapshot, organization_id=2, user=unbound_superuser
+    )
+    audit.assert_awaited_once()

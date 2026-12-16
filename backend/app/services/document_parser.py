@@ -1354,14 +1354,19 @@ def _preflight_zip_entry_count(file_path: str) -> None:
     （EOCD 最大注释 64KB + 固定 22 字节）和 Zip64 记录，超过上限立即 413。
 
     强化校验（复审）：
-    - EOCD 的 comment_len 必须精确到达文件末尾；注释里嵌入的伪 EOCD 会被
-      跳过并继续向前找真实记录，避免“预检看小值、ZipFile 读大目录”；若发现
-      签名但没有任何记录精确落到 EOF（尾部多余字节/定位不一致）则 fail-closed
-      拒绝，而不是返回放行；
-    - 任一条目数字段为 16 位/32 位哨兵（0xFFFF/0xFFFFFFFF）时必须存在合法
-      Zip64 locator + record；缺失即 413（无法证明条目数在预算内）；
-    - V4-H4：同时校验 ``cd_size`` 与 ``entries`` 的关系和上限（Zip64 同）；
-    - 读不到合法 EOCD 时交给后续 ZipFile 的 BadZipFile 语义。
+    - EOCD 选择**精确复刻 CPython 3.12 ``zipfile._EndRecData``**：
+      1) fast path 仅当最后 22 字节以 ``PK\\x05\\x06`` 开头且 comment_len==0；
+      2) 否则在最后 65,557 字节窗口中取**最后一个**签名（``rfind``），
+         永不跳过它去回溯更早的签名；
+      3) 选中记录的 comment_len 必须精确落到 EOF（否则 fail-closed 拒绝）；
+      4) 找不到签名 / 记录不足 22 字节则返回，交给 ZipFile 的 BadZipFile 语义；
+    - 相对这个选中 EOCD，按 CPython ``_EndRecData64`` 的固定布局（locator
+      eocd_pos-20、record eocd_pos-76）无条件探测 Zip64：只要两处签名合法，
+      Zip64 record 就会覆盖 EOCD（即使 EOCD 字段非哨兵、即使 locator reloff
+      伪造），因此预算按生效的 Zip64 值校验并拒绝 EOCD/Zip64 不一致；
+    - 任一条目数字段为 16 位/32 位哨兵（0xFFFF/0xFFFFFFFF）时必须有合法
+      Zip64 record；缺失即 413（无法证明条目数在预算内）；
+    - V4-H4：同时校验 ``cd_size`` 与 ``entries`` 的关系和上限（Zip64 同）。
     """
     try:
         size = os.path.getsize(file_path)
@@ -1371,33 +1376,47 @@ def _preflight_zip_entry_count(file_path: str) -> None:
         return
     try:
         with open(file_path, "rb") as fh:
-            tail_len = min(size, 65_557)
-            tail_base = size - tail_len
-            fh.seek(tail_base)
-            tail = fh.read()
-            search_end = len(tail)
             eocd_pos = -1
             eocd = b""
-            saw_signature = False
-            while True:
-                idx = tail.rfind(b"PK\x05\x06", 0, search_end)
-                if idx < 0:
-                    if saw_signature:
-                        raise _limit_error(
-                            "OOXML EOCD 定位不一致（尾部存在多余字节或伪记录），拒绝解析",
-                            limit_type="ooxml_eocd_mismatch",
-                            limit=0,
-                        )
+
+            # 1) CPython fast path: only when the final 22 bytes are an EOCD
+            # with comment_len == 0 (data[-2:] == b"\x00\x00").
+            fh.seek(size - 22)
+            last22 = fh.read(22)
+            if (
+                len(last22) == 22
+                and last22.startswith(b"PK\x05\x06")
+                and last22[-2:] == b"\x00\x00"
+            ):
+                eocd_pos = size - 22
+                eocd = last22
+
+            # 2) CPython slow path: LAST signature in the final 65,557-byte
+            # window; never skip it to find an earlier EOF-aligned record.
+            if eocd_pos < 0:
+                max_comment_start = max(size - 65_535 - 22, 0)
+                fh.seek(max_comment_start)
+                window = fh.read(65_557)
+                start = window.rfind(b"PK\x05\x06")
+                if start < 0:
                     return
-                if idx + 22 > len(tail):
+                rec = window[start : start + 22]
+                if len(rec) != 22:
                     return
-                saw_signature = True
-                comment_len = int.from_bytes(tail[idx + 20 : idx + 22], "little")
-                if tail_base + idx + 22 + comment_len == size:
-                    eocd_pos = tail_base + idx
-                    eocd = tail[idx : idx + 22]
-                    break
-                search_end = idx
+                eocd_pos = max_comment_start + start
+                eocd = rec
+
+            # 3) The selected EOCD's comment must land exactly at EOF; trailing
+            # bytes / misaligned comment_len fail closed (never fall back to an
+            # earlier signature).
+            comment_len = int.from_bytes(eocd[20:22], "little")
+            if eocd_pos + 22 + comment_len != size:
+                raise _limit_error(
+                    "OOXML EOCD 所选记录与文件末尾不一致（尾部存在多余字节或 comment_len 错位），拒绝解析",
+                    limit_type="ooxml_max_entries",
+                    limit=_OOXML_MAX_ENTRIES,
+                )
+
             entries = int.from_bytes(eocd[10:12], "little")
             cd_size = int.from_bytes(eocd[12:16], "little")
             cd_offset = int.from_bytes(eocd[16:20], "little")
@@ -1408,8 +1427,8 @@ def _preflight_zip_entry_count(file_path: str) -> None:
             # CPython ``_EndRecData64`` 总是探测 EOCD 前的 Zip64 locator
             # （固定 eocd_pos-20），并在固定位置 eocd_pos-76 读取 Zip64 record；
             # 只要两处签名合法就会用 record 覆盖 EOCD 的 entries/cd_size/cd_offset
-            # ——**即使 EOCD 字段并非哨兵**。因此无论 EOCD 是否含哨兵，都必须按
-            # 与 CPython 相同的固定布局检查 locator/record 并校验其预算。
+            # ——**即使 EOCD 字段并非哨兵、即使 locator reloff 是伪造的**。
+            # 这里与 CPython 一样只信固定位置，忽略 locator reloff。
             locator_pos = eocd_pos - 20
             locator = b""
             locator_present = False
@@ -1452,7 +1471,7 @@ def _preflight_zip_entry_count(file_path: str) -> None:
                 z64_entries = int.from_bytes(record[32:40], "little")
                 z64_cd_size = int.from_bytes(record[40:48], "little")
                 z64_cd_offset = int.from_bytes(record[48:56], "little")
-                # 非哨兵 EOCD 字段必须与 Zip64 record 一致；不一致即伪造
+                # 非哨兵 EOCD 字段必须与生效的 Zip64 record 一致；不一致即伪造
                 # （例如 EOCD entries=1/cd_size=46 掩盖 Zip64 的 50k 条目）。
                 if entries != 0xFFFF and entries != z64_entries:
                     raise _limit_error(
