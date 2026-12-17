@@ -30,6 +30,7 @@ from app.agent.untrusted_content import (
 from app.agent.usage import ctx_from_run_context, record_llm_call_error, record_llm_usage
 from app.core.config import ai as ai_config
 from app.core.config import settings
+from app.core.llm_gateway import gateway_chat_completion
 from app.rag.citation_integrity import build_citation, citation_view_camel
 from app.rag.source_provenance import (
     LEGACY_UNVERIFIED,
@@ -691,7 +692,10 @@ async def _summarize_document_impl(
 
         call_attempted = True
         model_name = settings.DEEPSEEK_MODEL
-        resp = await pipeline.openai_client.chat.completions.create(
+        resp = await gateway_chat_completion(
+            pipeline.openai_client,
+            read_timeout=30.0,
+            tier="utility",
             model=settings.DEEPSEEK_MODEL,
             messages=llm_messages,
             temperature=0.1,
@@ -995,12 +999,14 @@ async def extract_insights(
     try:
         call_attempted = True
         model_name = settings.DEEPSEEK_MODEL
-        resp = await pipeline.openai_client.chat.completions.create(
+        resp = await gateway_chat_completion(
+            pipeline.openai_client,
+            read_timeout=30.0,
+            tier="utility",
             model=settings.DEEPSEEK_MODEL,
             messages=llm_messages,
             temperature=0.1,
             max_tokens=1500,
-            timeout=30,
         )
         # issue #510：调用级 JSONL（延迟 + 提示词摘要，不落正文）。
         record_llm_usage(
@@ -1269,12 +1275,14 @@ async def cross_document_analysis(
     try:
         call_attempted = True
         model_name = settings.DEEPSEEK_MODEL
-        resp = await pipeline.openai_client.chat.completions.create(
+        resp = await gateway_chat_completion(
+            pipeline.openai_client,
+            read_timeout=60.0,
+            tier="utility",
             model=settings.DEEPSEEK_MODEL,
             messages=llm_messages,
             temperature=0.1,
             max_tokens=2000,
-            timeout=60,
         )
         # issue #510：调用级 JSONL（延迟 + 提示词摘要，不落正文）。
         record_llm_usage(
@@ -1442,12 +1450,14 @@ async def generate_report(
     try:
         call_attempted = True
         model_name = settings.DEEPSEEK_MODEL
-        resp = await pipeline.openai_client.chat.completions.create(
+        resp = await gateway_chat_completion(
+            pipeline.openai_client,
+            read_timeout=60.0,
+            tier="utility",
             model=settings.DEEPSEEK_MODEL,
             messages=llm_messages,
             temperature=0.2,
             max_tokens=3000,
-            timeout=60,
         )
         # issue #510：调用级 JSONL（延迟 + 提示词摘要，不落正文）。
         record_llm_usage(

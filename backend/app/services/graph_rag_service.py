@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
+from app.core.llm_gateway import gateway_chat_completion
 from app.core.llm_usage import record_response_usage_for
 from app.core.prometheus import GRAPH_RAG_EXTRACTION_LATENCY, GRAPH_RAG_EXTRACTION_TOTAL
 from app.models.document import Document, DocumentChunk, DocumentChunkOverride, DocumentStatus
@@ -278,7 +279,10 @@ JSON返回："""
             if llm_client:
                 from app.core.config import settings as app_settings
 
-                response = await llm_client.chat.completions.create(
+                response = await gateway_chat_completion(
+                    llm_client,
+                    read_timeout=float(getattr(app_settings, "AI_STREAM_TIMEOUT", 60)),
+                    tier="utility",
                     model=app_settings.DEEPSEEK_MODEL,
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.1,
@@ -628,7 +632,10 @@ JSON返回："""
 {blocks}
 
 JSON 数组："""
-        response = await llm_client.chat.completions.create(
+        response = await gateway_chat_completion(
+            llm_client,
+            read_timeout=float(getattr(settings, "AI_STREAM_TIMEOUT", 60)),
+            tier="utility",
             model=model,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.1,

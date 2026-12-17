@@ -69,6 +69,8 @@ from sqlalchemy.orm import defer
 
 from app.agent import checkpoint
 from app.agent.memory_bridge import AgentMemoryBridge
+from app.core.llm_failures import is_user_llm_client
+from app.core.llm_gateway import gateway_chat_completion
 from app.core.log_safety import log_safe
 from app.core.redis import redis_client
 from app.exceptions import (
@@ -1446,7 +1448,11 @@ async def _llm_summary(
         raise BranchSummaryUnavailableError(detail={"reason": "no_client"})
     try:
         response = await asyncio.wait_for(
-            resolution.client.chat.completions.create(
+            gateway_chat_completion(
+                resolution.client,
+                read_timeout=float(SUMMARY_LLM_TIMEOUT_SECONDS),
+                allow_failover=not is_user_llm_client(resolution.client),
+                tier="utility",
                 model=resolution.model,
                 messages=[
                     {

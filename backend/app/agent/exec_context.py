@@ -279,6 +279,7 @@ class ExecutionContext:
         error: str | None = None,
         llm_provider: str | None = None,
         llm_failover: bool | None = None,
+        cached_prompt_tokens: int | None = None,
         **prompt_metadata: str | None,
     ) -> bool:
         """追加一行 LLM 调用级 JSONL（issue #510 第一步）。
@@ -316,6 +317,7 @@ class ExecutionContext:
                 error=error,
                 llm_provider=llm_provider,
                 llm_failover=llm_failover,
+                cached_prompt_tokens=cached_prompt_tokens,
                 **merged,
             )
             return append_llm_call_record(record)
