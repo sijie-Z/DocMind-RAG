@@ -59,6 +59,7 @@ from app.core.llm_failures import (
     is_provider_call_error,
     is_user_llm_client,
 )
+from app.core.llm_gateway import gateway_chat_completion, normalize_assistant_tool_message
 from app.core.log_safety import log_safe
 from app.core.prometheus import (
     AGENT_EXECUTION_STEPS,
@@ -1639,15 +1640,14 @@ class Executor:
             # 相同 (tool, args, error) 只注入一次；不同失败都保留（有界：
             # 单轮工具调用数由 max_tool_calls_per_turn 截断）。
             if not duplicate:
-                recovery_sink.append(
-                    {
-                        "tool_call_id": tool_call_id,
-                        "tool_name": observation.get("tool") or tool_name,
-                        "arguments": arguments,
-                        "arguments_text": arguments_text,
-                        "observation": observation,
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "tool_call_id": tool_call_id,
+                    "tool_name": observation.get("tool") or tool_name,
+                    "arguments": arguments,
+                    "arguments_text": arguments_text,
+                    "observation": observation,
+                }
+                recovery_sink.append(entry)
         return observation
 
     @staticmethod
@@ -1660,7 +1660,12 @@ class Executor:
         """
         tool_calls: list[dict[str, Any]] = []
         tool_messages: list[dict[str, Any]] = []
+        assistant_reasoning: str | None = None
         for item in observations:
+            if assistant_reasoning is None:
+                rc = item.get("reasoning_content")
+                if isinstance(rc, str) and rc != "":
+                    assistant_reasoning = rc
             call_id = str(item.get("tool_call_id") or "").strip() or uuid.uuid4().hex[:16]
             arguments_text = item.get("arguments_text")
             if not isinstance(arguments_text, str) or not arguments_text:
@@ -1688,7 +1693,9 @@ class Executor:
                 }
             )
         return [
-            {"role": "assistant", "content": "", "tool_calls": tool_calls},
+            normalize_assistant_tool_message(
+                tool_calls, content="", reasoning_content=assistant_reasoning
+            ),
             *tool_messages,
             {"role": "user", "content": RECOVERY_INSTRUCTION},
         ]
@@ -2357,11 +2364,13 @@ class Executor:
                 # 批次五十九：统一走 failover 入口（保留 StepRunner 的硬超时与
                 # 错误分类；个人模型客户端禁用切换链）。重试仍由外层策略循环
                 # 拥有（max_retries=0），这里不重复放大尝试次数。
-                create_chat_completion,
+                gateway_chat_completion,
                 self.client,
                 read_timeout=self.config.timeout,
                 allow_failover=not user_llm,
+                tier="reasoning" if enable_thinking else "standard",
                 attribution_sink=llm_attribution_sink,
+                _transport=create_chat_completion,
                 model=self.config.resolve_agent_model("quick"),
                 messages=messages,
                 tools=tools if tools else None,
@@ -2461,6 +2470,11 @@ class Executor:
             return
 
         message = response.choices[0].message
+        raw_assistant_rc = getattr(message, "reasoning_content", None)
+        assistant_reasoning = (
+            raw_assistant_rc if isinstance(raw_assistant_rc, str) and raw_assistant_rc else None
+        )
+        recovery_start_len = len(recovery_sink) if recovery_sink is not None else 0
 
         # If no tool calls, just return the text
         if not message.tool_calls:
@@ -3299,6 +3313,10 @@ class Executor:
                 )
                 attempt_error_detail = exception_result
 
+        if assistant_reasoning and recovery_sink is not None:
+            for recovery_item in recovery_sink[recovery_start_len:]:
+                recovery_item.setdefault("reasoning_content", assistant_reasoning)
+
         # Synthesize tool results into a natural language answer
         if tool_results:
             synthesis = await self._synthesize_tool_results(
@@ -3394,10 +3412,12 @@ class Executor:
             call_attempted = True
             # 批次五十九：合成调用统一走 failover 入口；个人模型客户端禁用
             # 切换链（用户提示词不得落到服务端备用 provider）。
-            response = await create_chat_completion(
+            response = await gateway_chat_completion(
                 llm_client,
                 read_timeout=10.0,
                 allow_failover=not is_user_llm_client(llm_client),
+                tier="utility",
+                _transport=create_chat_completion,
                 model=self.config.resolve_agent_model("quick"),
                 messages=messages,
                 temperature=0.3,

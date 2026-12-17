@@ -80,6 +80,7 @@ def _record_jsonl(
     prompt_metadata: dict[str, str] | None = None,
     llm_provider: str | None = None,
     llm_failover: bool | None = None,
+    cached_prompt_tokens: int | None = None,
 ) -> None:
     """写一行调用级 JSONL（ctx 缺失/鸭子类型不匹配时静默跳过）。
 
@@ -94,6 +95,11 @@ def _record_jsonl(
         record = getattr(ctx, "record_llm_call", None)
         if not callable(record):
             return
+        extra: dict[str, Any] = {
+            k: v for k, v in (prompt_metadata or {}).items() if k != "cached_prompt_tokens"
+        }
+        if cached_prompt_tokens is not None:
+            extra["cached_prompt_tokens"] = cached_prompt_tokens
         record(
             model=model,
             tokens_in=tokens_in,
@@ -105,7 +111,7 @@ def _record_jsonl(
             error=error,
             llm_provider=llm_provider,
             llm_failover=llm_failover,
-            **(prompt_metadata or {}),
+            **extra,
         )
     except Exception as exc:  # noqa: BLE001 — 观测绝不阻断主流程
         logger.debug("LLM call JSONL record skipped: %s", exc)
@@ -196,6 +202,15 @@ def record_llm_usage(
         if attr_failover:
             llm_provider = attr_provider if isinstance(attr_provider, str) else None
             llm_failover = True
+    cached_prompt_tokens: int | None = None
+    try:
+        from app.core.llm_gateway import extract_usage_metrics
+
+        usage_metrics = extract_usage_metrics(response)
+        if usage_metrics.cached_prompt_tokens > 0:
+            cached_prompt_tokens = usage_metrics.cached_prompt_tokens
+    except Exception as exc:  # noqa: BLE001 — 观测绝不阻断主流程
+        logger.debug("Cache usage metric extraction skipped: %s", exc)
     _record_jsonl(
         ctx,
         response=response,
@@ -210,6 +225,7 @@ def record_llm_usage(
         prompt_metadata=prompt_metadata,
         llm_provider=llm_provider,
         llm_failover=llm_failover,
+        cached_prompt_tokens=cached_prompt_tokens,
     )
     return total
 

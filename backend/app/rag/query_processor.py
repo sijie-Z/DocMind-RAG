@@ -7,6 +7,7 @@ from typing import Literal
 
 from app.core.config import settings
 from app.core.llm_failfast import LLMUnreachableError, create_chat_completion
+from app.core.llm_gateway import gateway_chat_completion
 from app.core.llm_usage import record_response_usage
 from app.core.prometheus import RAG_QUERY_REWRITE_TOTAL
 
@@ -353,11 +354,13 @@ async def rewrite_query_llm(query: str, openai_client, model: str) -> list[str]:
             "返回 JSON 对象，queries 字段为字符串数组。"
             f"\n\n原始问题: {query}"
         )
-        resp = await create_chat_completion(
+        resp = await gateway_chat_completion(
             openai_client,
             # issue #467：连接阶段短超时 + 连接类错误零重试（fast-fail）；
             # 读阶段仍受 RAG_QUERY_REWRITE_TIMEOUT_SECONDS（外层 wait_for 同值）约束。
             read_timeout=settings.RAG_QUERY_REWRITE_TIMEOUT_SECONDS,
+            tier="utility",
+            _transport=create_chat_completion,
             model=model,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
@@ -405,12 +408,14 @@ async def decompose_query(
             "返回 JSON 对象，sub_questions 字段为字符串数组。"
             f"\n\n用户问题: {query}"
         )
-        resp = await create_chat_completion(
+        resp = await gateway_chat_completion(
             openai_client,
             # issue #467：调用方（pipeline）外层 wait_for 已有 30s 量级预算；
             # 这里的 read_timeout 与流式生成同源，连接阶段另由短超时兜底，
             # 端点不可达时立即降级为原始查询（不等满外层预算）。
             read_timeout=float(settings.AI_STREAM_TIMEOUT),
+            tier="utility",
+            _transport=create_chat_completion,
             model=model,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
@@ -464,11 +469,13 @@ async def generate_hyde_doc(query: str, intent: QueryIntent, openai_client, mode
             f"请为以下问题写一段理想的回答。\n要求：{template}\n"
             f"这段回答将用于向量检索，请尽可能使用专业术语和核心关键词。\n\n问题: {query}"
         )
-        resp = await create_chat_completion(
+        resp = await gateway_chat_completion(
             openai_client,
             # issue #467：HyDE 是可选增强，读预算与 retriever 外层 wait_for 一致；
             # 连接阶段短超时 + 不可达负缓存保证死端点不再等满 1.5s。
             read_timeout=1.5,
+            tier="utility",
+            _transport=create_chat_completion,
             model=model,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
@@ -510,7 +517,11 @@ async def generate_multi_hyde_docs(
                 f"从【{perspective}】的角度，为以下问题提供一个理想的回答。\n"
                 f"要求：50-80字，事实性表述，用于向量检索。\n\n问题: {query}"
             )
-            resp = await openai_client.chat.completions.create(
+            resp = await gateway_chat_completion(
+                openai_client,
+                read_timeout=float(settings.RAG_QUERY_REWRITE_TIMEOUT_SECONDS),
+                tier="utility",
+                _transport=create_chat_completion,
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.4,

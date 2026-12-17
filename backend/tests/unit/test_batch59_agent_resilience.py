@@ -736,3 +736,162 @@ async def test_recovery_round_blocks_mutating_hallucination(local_registry):
     assert any(
         e.type == "tool_error" and e.error_type == "recovery_unsafe_tool_blocked" for e in events
     )
+
+
+@pytest.mark.asyncio
+async def test_executor_recovery_message_preserves_reasoning_content(local_registry):
+    """DeepSeek 推理模型在多轮工具/恢复消息里必须保留 reasoning_content；缺失时不注入空键。"""
+    msgs_with_rc = Executor._build_recovery_messages(
+        [
+            {
+                "tool_call_id": "c1",
+                "tool_name": "safe_search",
+                "arguments": {"q": "x"},
+                "arguments_text": '{"q": "x"}',
+                "observation": {"tool": "safe_search", "error_type": "timeout"},
+                "reasoning_content": "先检查检索关键词再重试",
+            }
+        ]
+    )
+    assert msgs_with_rc[0]["reasoning_content"] == "先检查检索关键词再重试"
+
+    msgs_without_rc = Executor._build_recovery_messages(
+        [
+            {
+                "tool_call_id": "c1",
+                "tool_name": "safe_search",
+                "arguments": {"q": "x"},
+                "arguments_text": '{"q": "x"}',
+                "observation": {"tool": "safe_search", "error_type": "timeout"},
+            }
+        ]
+    )
+    assert "reasoning_content" not in msgs_without_rc[0]
+
+    _register_probe(local_registry, "safe_rc", outcomes=("timeout", "ok"))
+
+    class _ReasoningRecordingLLM(RecordingLLM):
+        async def _create(self, *, tools=None, messages=None, **kwargs):
+            self.calls.append({"tools": tools, "messages": messages, "kwargs": kwargs})
+            if tools is None:
+                return _response(content="local synthesis")
+            outcome = self.script[min(self.main_calls, len(self.script) - 1)]
+            self.main_calls += 1
+            if isinstance(outcome, str):
+                return _response(content=outcome)
+            calls = [
+                SimpleNamespace(
+                    id=call_id,
+                    function=SimpleNamespace(name=name, arguments=json.dumps(args)),
+                )
+                for name, args, call_id in outcome
+            ]
+            msg = SimpleNamespace(
+                content="",
+                tool_calls=calls,
+                reasoning_content="首轮推理思考过程：先查 safe_rc",
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg)],
+                usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2),
+                model="deepseek-v4-flash",
+            )
+
+    llm = _ReasoningRecordingLLM([[("safe_rc", {}, "rc-1")], "recovered with rc"])
+    executor = Executor(llm, _config(), UnusedMemory())
+    await _run_with_retry(executor, "safe_rc")
+
+    recovery_call = _main_llm_calls(llm)[1]
+    assistant_msgs = [m for m in recovery_call["messages"] if m.get("role") == "assistant"]
+    assert len(assistant_msgs) == 1
+    assert assistant_msgs[0].get("reasoning_content") == "首轮推理思考过程：先查 safe_rc"
+
+
+def test_cached_prompt_tokens_jsonl_omits_zero_and_records_positive(tmp_path, monkeypatch):
+    """cached_prompt_tokens 必须走通 ExecutionContext -> JSONL -> read_llm_calls，且 0 不破坏 10 键旧契约。"""
+    from app.agent.llm_call_log import build_llm_call_record
+    from app.agent.llm_call_reader import read_llm_calls
+
+    for bad in (None, 0, -5, True, False):
+        assert "cached_prompt_tokens" not in build_llm_call_record(
+            task_id="t", request_id="r", cached_prompt_tokens=bad
+        )
+    assert (
+        build_llm_call_record(task_id="t", request_id="r", cached_prompt_tokens=128)[
+            "cached_prompt_tokens"
+        ]
+        == 128
+    )
+
+    log_path = tmp_path / "llm_calls.jsonl"
+    monkeypatch.setattr(settings, "LLM_CALL_LOG_ENABLED", True)
+    monkeypatch.setattr(settings, "LLM_CALL_LOG_FILE", str(log_path))
+    monkeypatch.setattr(settings, "LLM_CALL_LOG_PER_RUN", False)
+
+    ctx = ExecutionContext(query="q", task_id="cache-e2e")
+    resp_zero = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None))],
+        usage=SimpleNamespace(prompt_tokens=100, completion_tokens=10, prompt_cache_hit_tokens=0),
+        model="deepseek-v4-flash",
+    )
+    resp_hit = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None))],
+        usage=SimpleNamespace(prompt_tokens=100, completion_tokens=10, prompt_cache_hit_tokens=80),
+        model="deepseek-v4-flash",
+    )
+    record_llm_usage(resp_zero, ctx)
+    record_llm_usage(resp_hit, ctx)
+
+    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2
+    assert "cached_prompt_tokens" not in rows[0]
+    assert len(rows[0]) == 10
+    assert rows[1]["cached_prompt_tokens"] == 80
+
+    projected = read_llm_calls(task_id="cache-e2e")
+    assert len(projected) == 2
+    assert "cached_prompt_tokens" not in projected[0]
+    assert len(projected[0]) == 10
+    assert projected[1]["cached_prompt_tokens"] == 80
+
+
+@pytest.mark.asyncio
+async def test_executor_routes_tier_for_thinking_and_synthesis(local_registry):
+    """Executor enable_thinking=True 走 reasoning 档、合成走 utility 档、False 走 standard 档。"""
+    _register_probe(local_registry, "safe_tier", outcomes=("ok",))
+    cfg = _config(quick_think_model="deepseek-v4-flash")
+
+    llm_think = RecordingLLM([[("safe_tier", {}, "t1")]])
+    executor = Executor(llm_think, cfg, UnusedMemory())
+    step, plan = _step_and_plan("safe_tier")
+    _ = [
+        e
+        async for e in executor._execute_step_once(
+            step=step,
+            plan=plan,
+            history=None,
+            organization_id=1,
+            user_id=7,
+            enable_thinking=True,
+            ctx=None,
+        )
+    ]
+    assert llm_think.calls[0]["kwargs"].get("extra_body") == {"thinking": {"type": "enabled"}}
+    assert llm_think.calls[1]["kwargs"].get("extra_body") == {"thinking": {"type": "disabled"}}
+
+    llm_std = RecordingLLM(["direct answer"])
+    executor_std = Executor(llm_std, cfg, UnusedMemory())
+    step2, plan2 = _step_and_plan("safe_tier")
+    _ = [
+        e
+        async for e in executor_std._execute_step_once(
+            step=step2,
+            plan=plan2,
+            history=None,
+            organization_id=1,
+            user_id=7,
+            enable_thinking=False,
+            ctx=None,
+        )
+    ]
+    assert "extra_body" not in llm_std.calls[0]["kwargs"]
