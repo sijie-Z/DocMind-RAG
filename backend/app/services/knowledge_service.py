@@ -640,7 +640,9 @@ class KnowledgeService:
 
         from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
 
-        dialect = session.get_bind().dialect.name
+        get_bind = getattr(session, "get_bind", None)
+        bind = get_bind() if callable(get_bind) else None
+        dialect = getattr(getattr(bind, "dialect", None), "name", None)
         if dialect == "mysql":
             exists_sql = text(
                 "SELECT COUNT(*) FROM information_schema.tables "

@@ -518,7 +518,9 @@ class OrganizationService:
         # 探测再删（不能用 inspect：它会另开连接并回滚未提交事务）。
         from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
 
-        dialect = db.get_bind().dialect.name
+        get_bind = getattr(db, "get_bind", None)
+        bind = get_bind() if callable(get_bind) else None
+        dialect = getattr(getattr(bind, "dialect", None), "name", None)
 
         async def _table_exists(table_name: str) -> bool:
             if dialect == "mysql":
