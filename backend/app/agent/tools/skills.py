@@ -448,17 +448,39 @@ async def knowledge_analysis(
         # "No relevant ..." 是 search_knowledge_base 成功态的固有空结果哨兵
         # （非失败信号），空结果不设"检索到的文档"节。
         if ok and "No relevant" not in docs_result:
-            parts.append("## 检索到的文档\n" + wrap_untrusted(docs_result[:1000], "document"))
-            # 从结果中尝试提取文档ID
-            for line in docs_result.split("\n"):
-                if "ID:" in line:
-                    # Format: "- ID: xxx | 文件名: ..."
-                    try:
-                        doc_id = line.split("ID:")[1].split("|")[0].strip() if "|" in line else ""
-                        if doc_id:
-                            doc_ids.append(doc_id)
-                    except (IndexError, ValueError):
-                        pass
+            display_docs = docs_result
+            seen_ids: set[str] = set()
+            parsed_json = None
+            try:
+                parsed_json = json.loads(docs_result)
+            except (ValueError, TypeError):
+                parsed_json = None
+
+            if isinstance(parsed_json, dict) and isinstance(parsed_json.get("sources"), list):
+                if isinstance(parsed_json.get("content"), str) and parsed_json["content"].strip():
+                    display_docs = parsed_json["content"]
+                for item in parsed_json["sources"]:
+                    if not isinstance(item, dict):
+                        continue
+                    doc_id = str(item.get("documentId") or item.get("document_id") or "").strip()
+                    if doc_id and doc_id not in seen_ids:
+                        seen_ids.add(doc_id)
+                        doc_ids.append(doc_id)
+            else:
+                # 兼容旧纯文本格式："- ID: xxx | 文件名: ..."
+                for line in docs_result.split("\n"):
+                    if "ID:" in line:
+                        try:
+                            doc_id = (
+                                line.split("ID:")[1].split("|")[0].strip() if "|" in line else ""
+                            )
+                            if doc_id and doc_id not in seen_ids:
+                                seen_ids.add(doc_id)
+                                doc_ids.append(doc_id)
+                        except (IndexError, ValueError):
+                            pass
+
+            parts.append("## 检索到的文档\n" + wrap_untrusted(display_docs[:1000], "document"))
         elif not ok:
             logger.warning(
                 "knowledge_analysis: search_knowledge_base returned no usable output: %s",

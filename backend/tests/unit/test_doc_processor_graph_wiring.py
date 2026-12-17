@@ -108,7 +108,30 @@ def _patch_graph(monkeypatch, recorder, *, result=None, error=None):
 
 
 @pytest.mark.asyncio
+async def test_graph_ingest_skipped_when_disabled(monkeypatch):
+    """默认 GRAPH_RAG_ENABLED=False 时，索引成功不得静默触发图谱 LLM 抽取。
+
+    变异点：移除 ``_extract_graph_safely`` 中的 ``settings.GRAPH_RAG_ENABLED`` 开关判断 → 本用例红。
+    """
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", False)
+    processor, events = _harness(monkeypatch)
+    calls: list[dict] = []
+    _patch_graph(monkeypatch, calls)
+
+    ok = await processor.process("doc-1", 7)
+
+    assert ok is True
+    assert "success" in events
+    assert calls == [], "GRAPH_RAG_ENABLED=False 时必须跳过图谱抽取"
+
+
+@pytest.mark.asyncio
 async def test_index_success_triggers_graph_ingest_with_real_params(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
     processor, events = _harness(monkeypatch)
     calls: list[dict] = []
     _patch_graph(monkeypatch, calls)
@@ -129,6 +152,9 @@ async def test_index_success_triggers_graph_ingest_with_real_params(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_graph_failure_is_non_blocking_document_still_indexed(monkeypatch, caplog):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
     processor, events = _harness(monkeypatch)
     calls: list[dict] = []
     _patch_graph(monkeypatch, calls, error=RuntimeError("LLM 不可用"))
@@ -148,6 +174,9 @@ async def test_graph_failure_is_non_blocking_document_still_indexed(monkeypatch,
 
 @pytest.mark.asyncio
 async def test_empty_graph_result_does_not_affect_processing(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
     processor, events = _harness(monkeypatch)
     calls: list[dict] = []
     _patch_graph(

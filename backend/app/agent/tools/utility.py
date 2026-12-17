@@ -165,13 +165,17 @@ async def format_converter(
     output_fmt = output_format.lower().strip()
 
     # Try to parse input
-    parsed = None
+    parsed: Any = None
     input_fmt = input_format.lower().strip()
 
     if input_fmt == "auto":
         parsed, input_fmt = _auto_parse(data)
+    elif input_fmt in ("json", "yaml", "yml", "csv"):
+        parsed = _parse_explicit(data, input_fmt)
+    else:
+        return f"Unsupported input format: {input_fmt}. Supported: auto, json, yaml, csv"
 
-    if not parsed:
+    if parsed is None:
         return f"Error: Could not parse input data as {input_fmt}."
 
     try:
@@ -194,36 +198,42 @@ async def format_converter(
         return f"Conversion error: {type(e).__name__}: {e}"
 
 
+def _parse_explicit(data: str, fmt: str) -> Any:
+    """Parse data according to an explicit input format (json/yaml/csv)."""
+    cleaned = data.strip()
+    if fmt == "json":
+        try:
+            return json.loads(cleaned)
+        except (json.JSONDecodeError, ValueError):
+            return None
+    if fmt in ("yaml", "yml"):
+        try:
+            import yaml
+
+            result = yaml.safe_load(cleaned)
+            return result if isinstance(result, (dict, list)) else None
+        except Exception:
+            return None
+    if fmt == "csv":
+        try:
+            import csv
+            import io
+
+            rows = list(csv.reader(io.StringIO(cleaned)))
+            if len(rows) > 1:
+                headers = rows[0]
+                return [dict(zip(headers, row, strict=False)) for row in rows[1:]]
+        except Exception:
+            return None
+    return None
+
+
 def _auto_parse(data: str):
     """Auto-detect and parse data format."""
-    data = data.strip()
-    # JSON
-    try:
-        return json.loads(data), "json"
-    except (json.JSONDecodeError, ValueError):
-        pass
-    # YAML
-    try:
-        import yaml
-
-        result = yaml.safe_load(data)
-        if isinstance(result, (dict, list)):
-            return result, "yaml"
-    except Exception:
-        pass
-    # CSV
-    try:
-        import csv
-        import io
-
-        reader = csv.reader(io.StringIO(data))
-        rows = list(reader)
-        if len(rows) > 1:
-            headers = rows[0]
-            result = [dict(zip(headers, row, strict=False)) for row in rows[1:]]
-            return result, "csv"
-    except Exception:
-        pass
+    for fmt in ("json", "yaml", "csv"):
+        parsed = _parse_explicit(data, fmt)
+        if parsed is not None:
+            return parsed, fmt
     return None, "unknown"
 
 

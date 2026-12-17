@@ -72,7 +72,8 @@ _TEST_WATCHDOG_SECONDS = 180
 
 @pytest.fixture(autouse=True)
 def _test_hang_watchdog():
-    faulthandler.dump_traceback_later(_TEST_WATCHDOG_SECONDS, exit=True)
+    dump_target = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+    faulthandler.dump_traceback_later(_TEST_WATCHDOG_SECONDS, exit=True, file=dump_target)
     try:
         yield
     finally:

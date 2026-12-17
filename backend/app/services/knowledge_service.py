@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
@@ -571,6 +572,13 @@ class KnowledgeService:
                 # 漏任何一张都会被 MySQL 1451 挡住（issue #174）。
                 for model in _DOCUMENT_CHILD_MODELS:
                     await session.execute(delete(model).where(model.document_id == document_id))
+                # Phase 0：清理软引用 documents.id 的 GraphRAG 衍生行（不放进
+                # _DOCUMENT_CHILD_MODELS 以免破坏 information_schema FK 对账契约）。
+                await self._cleanup_document_graph_rows(
+                    session,
+                    organization_id=doc.organization_id,
+                    document_id=document_id,
+                )
                 await session.execute(delete(Document).where(Document.id == document_id))
                 await session.commit()
 
@@ -617,6 +625,104 @@ class KnowledgeService:
             # 让 500 响应体能定位到问题（issue #174）。
             logger.error(f"彻底删除文档失败: {type(e).__name__}: {e}")
             raise AppError(f"删除文档失败: {type(e).__name__}: {e}") from e
+
+    @staticmethod
+    async def _cleanup_document_graph_rows(
+        session: AsyncSession,
+        *,
+        organization_id: int | None,
+        document_id: str,
+    ) -> None:
+        """清理软引用 documents.id 的 GraphRAG 衍生行及孤儿实体（与文档删除同事务）。"""
+        if organization_id is None:
+            return
+        from sqlalchemy import text
+
+        from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
+
+        get_bind = getattr(session, "get_bind", None)
+        bind = get_bind() if callable(get_bind) else None
+        dialect = getattr(getattr(bind, "dialect", None), "name", None)
+        if dialect == "mysql":
+            exists_sql = text(
+                "SELECT COUNT(*) FROM information_schema.tables "
+                "WHERE table_schema = DATABASE() AND table_name = 'graph_entity_mentions'"
+            )
+        elif dialect == "sqlite":
+            exists_sql = text(
+                "SELECT COUNT(*) FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'graph_entity_mentions'"
+            )
+        else:
+            return
+        if not (await session.execute(exists_sql)).scalar():
+            return
+
+        mention_rows = (
+            await session.execute(
+                select(GraphEntityMention.id, GraphEntityMention.entity_id).where(
+                    GraphEntityMention.organization_id == organization_id,
+                    GraphEntityMention.document_id == document_id,
+                )
+            )
+        ).all()
+        if not mention_rows:
+            return
+
+        mention_ids = [row[0] for row in mention_rows]
+        affected_entity_ids = list({row[1] for row in mention_rows})
+        batch_size = 500
+
+        for start in range(0, len(mention_ids), batch_size):
+            chunk_ids = mention_ids[start : start + batch_size]
+            await session.execute(
+                delete(GraphRelation).where(
+                    GraphRelation.organization_id == organization_id,
+                    GraphRelation.evidence_mention_id.in_(chunk_ids),
+                )
+            )
+        await session.execute(
+            delete(GraphEntityMention).where(
+                GraphEntityMention.organization_id == organization_id,
+                GraphEntityMention.document_id == document_id,
+            )
+        )
+
+        surviving_entity_ids: set[int] = set()
+        for start in range(0, len(affected_entity_ids), batch_size):
+            chunk_entities = affected_entity_ids[start : start + batch_size]
+            surviving_entity_ids.update(
+                (
+                    await session.execute(
+                        select(GraphEntityMention.entity_id)
+                        .where(
+                            GraphEntityMention.organization_id == organization_id,
+                            GraphEntityMention.entity_id.in_(chunk_entities),
+                        )
+                        .distinct()
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        orphan_entity_ids = [eid for eid in affected_entity_ids if eid not in surviving_entity_ids]
+        for start in range(0, len(orphan_entity_ids), batch_size):
+            chunk_orphans = orphan_entity_ids[start : start + batch_size]
+            await session.execute(
+                delete(GraphRelation).where(
+                    GraphRelation.organization_id == organization_id,
+                    or_(
+                        GraphRelation.source_entity_id.in_(chunk_orphans),
+                        GraphRelation.target_entity_id.in_(chunk_orphans),
+                    ),
+                )
+            )
+            await session.execute(
+                delete(GraphEntity).where(
+                    GraphEntity.organization_id == organization_id,
+                    GraphEntity.id.in_(chunk_orphans),
+                )
+            )
 
     async def batch_delete_knowledge(
         self, document_ids: list[str], organization_id: int | None = None

@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import logging
@@ -225,7 +226,7 @@ def parse_server_url(
 
 async def _default_resolver(host: str, port: int) -> list[str]:
     try:
-        infos = await socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except (socket.gaierror, OSError) as exc:
         raise MCPBlockedTargetError("dns_failed", "主机名解析失败") from exc
     addresses: list[str] = []
