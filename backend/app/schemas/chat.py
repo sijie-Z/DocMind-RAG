@@ -129,6 +129,9 @@ class ChatStreamRequest(BaseModel):
     )
     useAgent: bool = Field(False, description="使用 PER Agent 模式（替代默认 RAG 管线）")
     debug: bool = Field(False, description="启用检索调试模式（返回中间检索结果）")
+    knowledgeBaseId: str | None = Field(
+        default=None, max_length=64, description="可选知识库 ID（仅检索指定知识库文档）"
+    )
 
 
 class FeedbackRequest(BaseModel):

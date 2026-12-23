@@ -1,4 +1,8 @@
-import { getToken } from '@/utils/auth'
+import {
+  consumeSSEStream,
+  fetchWithAuthRefresh,
+  resolveAuthToken,
+} from '@/utils/streamClient'
 import { quotaMessageKey } from '@/utils/quotaI18n'
 import i18n from '@/locales'
 
@@ -159,30 +163,35 @@ class SSEService {
     // issue #480：显式续传点（断线重连）才带 Last-Event-ID；普通新消息重置。
     let attemptResumeId = options.lastEventId ?? null
     this.lastEventId = attemptResumeId
+    const isActive = () => !signal.aborted && this.currentAbortController?.signal === signal
 
     const attemptRequest = async (attempt: number): Promise<boolean> => {
+      if (!isActive()) return false
       this.setStatus('connecting')
       this.currentRetryCount = attempt
 
       try {
-        const token = (localStorage.getItem('docmind_token') || localStorage.getItem('paicongming_token') || getToken())?.replace(/"/g, '')
+        const token = resolveAuthToken()
         if (!token) {
+          if (!isActive()) return false
           // No token found
           this.setStatus('error')
           return false
         }
 
-        const response = await fetch(`/api/v1/chat/${endpoint}`, {
+        const response = await fetchWithAuthRefresh(`/api/v1/chat/${endpoint}`, {
           method: 'POST',
           headers: {
             'Accept': 'text/event-stream',
             'Content-Type': 'application/json',
             ...(attemptResumeId ? { 'Last-Event-ID': attemptResumeId } : {}),
-            'Authorization': `Bearer ${token}`
+            'Authorization': `Bearer ${token}`,
           },
           body: JSON.stringify(data),
           signal,
         })
+
+        if (!isActive()) return false
 
         if (!response.ok) {
           const retryAfter = response.headers.get('Retry-After')
@@ -196,6 +205,7 @@ class SSEService {
               errorBody = null
             }
           }
+          if (!isActive()) return false
           if (
             response.status === 429 &&
             (errorBody?.error_code === 'ORG_TOKEN_QUOTA_EXCEEDED' ||
@@ -222,6 +232,7 @@ class SSEService {
             const waitTime = retryAfter ? parseInt(retryAfter) * 1000 : this.retryDelay * Math.pow(2, attempt - 1)
             this.emit('retry', { attempt, maxRetries: this.maxRetries, waitTime })
             await new Promise(resolve => setTimeout(resolve, waitTime))
+            if (!isActive()) return false
             return attemptRequest(attempt + 1)
           }
 
@@ -242,76 +253,55 @@ class SSEService {
           return false
         }
 
-        const reader = response.body?.getReader()
-        if (!reader) {
+        if (!response.body) {
           this.setStatus('error')
           return false
         }
 
-        const decoder = new TextDecoder()
-        let buffer = ''
-
         this.setStatus('connected')
 
-        let currentEventType: SSEMessage['type'] = 'chunk'
-        let eventTypeSet = false
-        for (;;) {
-          if (signal.aborted) { reader.cancel(); break }
-          const { done, value } = await reader.read()
-          if (done) break
+        await consumeSSEStream<SSEMessage>(
+          response,
+          (frame) => {
+            if (!isActive()) return
+            const parsed = frame.data
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              return
+            }
+            if (frame.id) {
+              this.lastEventId = frame.id
+            }
+            // event: line (SSE protocol) is authoritative over data.type
+            const resolvedType = (frame.event || parsed.type || 'chunk') as SSEMessage['type']
+            const msg = { ...parsed, type: resolvedType } as SSEMessage
+            // issue #289 G8：与 emit()/类型别名同源（SSE_EVENT_TYPES），
+            // message/error 与其余类型统一按类型查 handler。
+            if ((SSE_EVENT_TYPES as readonly string[]).includes(msg.type)) {
+              const handler = this.messageHandlers.get(msg.type)
+              if (handler) handler(msg)
+            } else {
+              // issue #480：未知事件不再静默丢弃——透传给 onEvent 订阅者。
+              for (const handler of this.eventHandlers) handler(msg)
+            }
+          },
+          {
+            defaultEvent: '',
+            skipDoneSentinel: true,
+            signal,
+            onId: (id) => {
+              if (isActive()) this.lastEventId = id
+            },
+          },
+        )
 
-          buffer += decoder.decode(value, { stream: true })
-          const lines = buffer.split('\n')
-          buffer = lines.pop() || ''
-
-          for (const line of lines) {
-            if (line.trim() === '') {
-              // issue #480：帧边界重置，避免上一帧的事件类型串到下一帧。
-              eventTypeSet = false
-              continue
-            }
-            if (line.startsWith('id: ')) {
-              // issue #480：记录事件 id（`{stream_id}:{seq}`），供断线续传。
-              this.lastEventId = line.slice(4).trim()
-              continue
-            }
-            if (line.startsWith('event: ')) {
-              currentEventType = line.slice(7).trim() as SSEMessage['type']
-              eventTypeSet = true
-              continue
-            }
-            if (line.startsWith('data: ')) {
-              const jsonStr = line.slice(6).trim()
-              if (!jsonStr) continue
-              try {
-                const parsed = JSON.parse(jsonStr) as SSEMessage
-                // event: line (SSE protocol) is authoritative over data.type
-                const resolvedType = (eventTypeSet ? currentEventType : parsed.type || currentEventType) as SSEMessage['type']
-                eventTypeSet = false
-                const data = { ...parsed, type: resolvedType } as SSEMessage
-                // issue #289 G8：与 emit()/类型别名同源（SSE_EVENT_TYPES），
-                // message/error 与其余类型统一按类型查 handler（emit 的
-                // 白名单分支此前对这两型做等价转发，收敛后行为一致）。
-                if ((SSE_EVENT_TYPES as readonly string[]).includes(data.type)) {
-                  const handler = this.messageHandlers.get(data.type)
-                  if (handler) handler(data as SSEMessage)
-                } else {
-                  // issue #480：未知事件不再静默丢弃——透传给 onEvent 订阅者。
-                  for (const handler of this.eventHandlers) handler(data as SSEMessage)
-                }
-              } catch {
-                // SSE Parse error
-              }
-            }
-          }
-        }
-
+        if (!isActive()) return false
         this.setStatus('disconnected')
         return true
       } catch {
+        if (!isActive()) return false
         // SSE Connection error（issue #480）：已建立过流时用最近事件 id 自动重连，
         // 服务端对 Last-Event-ID 请求只回放缓冲、不重跑 pipeline，因此不会重复。
-        if (!signal.aborted && this.lastEventId && attempt < this.maxRetries) {
+        if (this.lastEventId && attempt < this.maxRetries) {
           attemptResumeId = this.lastEventId
           this.emit('retry', {
             attempt,
@@ -319,6 +309,7 @@ class SSEService {
             waitTime: this.retryDelay * Math.pow(2, attempt - 1),
           })
           await new Promise(resolve => setTimeout(resolve, this.retryDelay * Math.pow(2, attempt - 1)))
+          if (!isActive()) return false
           return attemptRequest(attempt + 1)
         }
         this.setStatus('error')

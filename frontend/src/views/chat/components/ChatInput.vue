@@ -134,7 +134,7 @@
               <span>{{ useSSE ? 'SSE ' : '' }}{{ connectionStatusText }}</span>
             </span>
 
-            <n-popover trigger="hover" placement="top">
+            <n-popover trigger="click" placement="top">
               <template #trigger>
                 <n-button size="tiny" quaternary circle :aria-label="t('chat.streamResponse')" :aria-pressed="useStream" :class="useStream ? 'text-primary-600 dark:text-primary-400' : 'text-gray-400'">
                   <template #icon><n-icon size="18"><FlashOutline /></n-icon></template>
@@ -146,7 +146,7 @@
               </div>
             </n-popover>
 
-            <n-popover trigger="hover" placement="top">
+            <n-popover trigger="click" placement="top">
               <template #trigger>
                 <span data-testid="privacy-lock" :data-disabled="String(!orgPrivacyAllowed)">
                   <n-button
@@ -180,7 +180,7 @@
 
             <!-- issue #508：深度分析迁至 /agent 工作台后，传输开关恢复为纯
                  SSE/WS 选择——不再与 Agent 模式联动，没有锁定态。 -->
-            <n-popover trigger="hover" placement="top">
+            <n-popover trigger="click" placement="top">
               <template #trigger>
                 <span data-testid="transport-control">
                   <n-button
@@ -238,7 +238,7 @@
               data-testid="chat-send"
               class="chat-send !px-4"
               :loading="isLoading"
-              :disabled="!inputMessage.trim() || isLoading"
+              :disabled="isLoading || (!inputMessage.trim() && !hasReadyAttachment)"
               @click="$emit('send')"
             >
               <template #icon>
@@ -298,6 +298,18 @@ const props = withDefaults(defineProps<{
   orgPrivacyAllowed?: boolean
 }>(), {
   orgPrivacyAllowed: true,
+})
+
+const hasReadyAttachment = computed(() => {
+  if (props.attachedFiles.some((f) => f.status !== 'done')) return false
+  return (
+    props.attachedFileIds.length > 0 ||
+    props.attachedFiles.some(
+      (f) =>
+        f.status === 'done' &&
+        Boolean(f.id || (f as { fileId?: string }).fileId || f.parsedContent),
+    )
+  )
 })
 
 const showStopAffordance = computed(() => props.isLoading || props.showStopButton)

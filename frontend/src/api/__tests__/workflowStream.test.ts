@@ -7,11 +7,23 @@
  * sseService 的既有 fetch-SSE 模式对齐）+ 纯函数帧解析器。
  *
  * 变异点：解析器 event:/data: 分支或分帧缓冲改坏 → 对应用例红；
- * fetch 改回 GET / 去掉 Authorization → 请求契约用例红。
+ * fetch 改回 GET / 去掉 Authorization → 请求契约用例红；
+ * 403 误触发 silentRefresh 或 stop() 后在途刷新报错 → NIT #5 / C1 用例红。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createWorkflowSSEFrameParser, executeWorkflowStream } from '../workflow'
+import { silentRefreshAccessToken } from '@/utils/request'
 import i18n from '@/locales'
+
+vi.mock('@/utils/request', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/utils/request')>()
+  return {
+    ...actual,
+    silentRefreshAccessToken: vi.fn(),
+  }
+})
+
+const mockedSilentRefresh = vi.mocked(silentRefreshAccessToken)
 
 function makeStreamResponse(chunks: string[]) {
   const encoder = new TextEncoder()
@@ -132,6 +144,7 @@ describe('executeWorkflowStream（issue #289 接线前置件）', () => {
   })
 
   it('HTTP 非 2xx → 以 error 事件上报（修复前静默 close，接线后无法感知失败）', async () => {
+    mockedSilentRefresh.mockReset()
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 403 }))
 
     const events: Array<[string, unknown]> = []
@@ -139,6 +152,7 @@ describe('executeWorkflowStream（issue #289 接线前置件）', () => {
     await vi.waitFor(() => expect(events).toHaveLength(1))
     expect(events[0][0]).toBe('error')
     expect(events[0][1]).toEqual({ error: 'HTTP 403' })
+    expect(mockedSilentRefresh).not.toHaveBeenCalled()
   })
 
   it('429 ORG_TOKEN_QUOTA_EXCEEDED → 配额文案（used/quota），不是 HTTP 429', async () => {
@@ -243,4 +257,49 @@ describe('executeWorkflowStream（issue #289 接线前置件）', () => {
     await vi.waitFor(() => expect(events).toHaveLength(1))
     expect(events[0][1]).toEqual({ error: 'HTTP 429' })
   })
+
+  it('HTTP 401 静默刷新后以新 Bearer 重放并送达命名帧', async () => {
+    mockedSilentRefresh.mockReset()
+    mockedSilentRefresh.mockResolvedValueOnce('tok-wf-fresh')
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 401 })
+      .mockResolvedValueOnce(makeStreamResponse([
+        'event: node_start\ndata: {"node_id":"n1"}\n\n',
+        'event: complete\ndata: {"execution_id":7,"status":"completed"}\n\n',
+      ]))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const events: Array<[string, unknown]> = []
+    executeWorkflowStream(7, { foo: 'bar' }, (event, data) => events.push([event, data]))
+
+    await vi.waitFor(() => expect(events).toHaveLength(2))
+    expect(mockedSilentRefresh).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe('Bearer tok-123')
+    expect(fetchMock.mock.calls[1][1].headers.Authorization).toBe('Bearer tok-wf-fresh')
+    expect(events.map(([e]) => e)).toEqual(['node_start', 'complete'])
+  })
+
+  it('C1：401 在途刷新期间 stop() → 不重放、不派发 error 事件', async () => {
+    mockedSilentRefresh.mockReset()
+    let resolveRefresh!: (token: string) => void
+    mockedSilentRefresh.mockReturnValueOnce(new Promise<string>((resolve) => {
+      resolveRefresh = resolve
+    }))
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 401 })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const events: Array<[string, unknown]> = []
+    const closed = vi.fn()
+    const stop = executeWorkflowStream(7, {}, (event, data) => events.push([event, data]), closed)
+
+    await vi.waitFor(() => expect(mockedSilentRefresh).toHaveBeenCalledTimes(1))
+    stop()
+    resolveRefresh('tok-late')
+    await vi.waitFor(() => expect(closed).toHaveBeenCalledTimes(1))
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(events).toHaveLength(0)
+  })
 })
+

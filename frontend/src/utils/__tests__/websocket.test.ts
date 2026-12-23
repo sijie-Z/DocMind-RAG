@@ -1,3 +1,9 @@
+/**
+ * WebSocketService 传输、重连、四语错误文案与 knowledgeBaseId 序列化回归测试。
+ *
+ * 变异点：manualDisconnect 守卫挪回 connect() 顶部 → 再次 connect 红；
+ * 回调守卫删除 → 遗留定时器红；send 忽略第 6 参 knowledgeBaseId 或空值写键 → Phase 1B 用例红。
+ */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 
 // Mock getToken
@@ -208,5 +214,34 @@ describe('WebSocketService · 错误文案跟随语言（en）', () => {
       handler.mock.calls.some((c) => c[0].content === 'WebSocket connection error'),
     ).toBe(true)
     wsService.off('error')
+  })
+})
+
+// ── Phase 1B（M6）：wsService.send 序列化 knowledgeBaseId ───────────────────
+// 变异点：忽略第 6 参 knowledgeBaseId 或空值仍写键 → 本组断言红。
+describe('WebSocketService · knowledgeBaseId 序列化（Phase 1B）', () => {
+  beforeEach(() => {
+    MockWebSocket.instances.length = 0
+    wsService.disconnect()
+  })
+
+  afterEach(() => {
+    wsService.disconnect()
+    MockWebSocket.instances.length = 0
+  })
+
+  it('已连接时携带非空 knowledgeBaseId，传入 null 或省略时不含该键', () => {
+    wsService.connect(9)
+    const socket = MockWebSocket.instances.at(-1)!
+    socket.onopen?.(new Event('open'))
+
+    expect(wsService.send('查合同', 'conv-1', ['f1'], true, false, 'kb-legal')).toBe(true)
+    expect(wsService.send('查全库', 'conv-1', [], false, true, null)).toBe(true)
+    expect(wsService.send('默认', 'conv-1')).toBe(true)
+
+    const payloads = socket.sentMessages.map((raw) => JSON.parse(raw) as Record<string, unknown>)
+    expect(payloads[0].knowledgeBaseId).toBe('kb-legal')
+    expect('knowledgeBaseId' in payloads[1]).toBe(false)
+    expect('knowledgeBaseId' in payloads[2]).toBe(false)
   })
 })

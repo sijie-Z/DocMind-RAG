@@ -6,6 +6,9 @@
  * - ② file_type 枚举（docDisplay.test.ts 另覆盖纯函数）
  * - ③ 状态机标签接线（详情桩按 getStatusLabel 出屏）
  * - ④ 幽灵重试向量化控件清除
+ *
+ * 变异点：未向 UploadPanel 传递 knowledgeBaseOptions / FormData 漏 append
+ * knowledge_base_id / 上传成功未复位 / 切组织未清选项或未丢弃过期响应 → Phase 1B 用例红。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -17,6 +20,7 @@ import { NMessageProvider, NDialogProvider, NCheckbox, NTooltip } from 'naive-ui
 
 import KnowledgeView from '../index.vue'
 import { getKnowledgeBases, batchDeleteKnowledgeBases, getDocumentDetail, getDocumentContent } from '@/api/knowledge'
+import { listKnowledgeBases } from '@/api/knowledgeBases'
 import { useUserStore } from '@/stores/user'
 import type { UserInfo } from '@/types/user'
 import zh from '@/locales/zh'
@@ -34,11 +38,15 @@ vi.mock('@/api/knowledge', async (importOriginal) => {
     uploadKnowledgeBase: vi.fn(),
   }
 })
+vi.mock('@/api/knowledgeBases', () => ({
+  listKnowledgeBases: vi.fn().mockResolvedValue({ data: [] }),
+}))
 vi.mock('@/api/rag', () => ({
   getRagMetrics: vi.fn().mockResolvedValue({ data: { data: null } }),
 }))
 
 const mockedGetKnowledgeBases = vi.mocked(getKnowledgeBases)
+const mockedListKnowledgeBases = vi.mocked(listKnowledgeBases)
 const mockedBatchDelete = vi.mocked(batchDeleteKnowledgeBases)
 const mockedGetDocumentDetail = vi.mocked(getDocumentDetail)
 const mockedGetDocumentContent = vi.mocked(getDocumentContent)
@@ -421,5 +429,213 @@ describe('KnowledgeView · 文档深链入口', () => {
     expect(classes).toContain('text-gray-900')
     expect(classes).toContain('dark:text-gray-100')
     expect(classes).toContain('no-underline')
+  })
+})
+
+describe('KnowledgeView · 上传选择目标知识库（Phase 1B）', () => {
+  /**
+   * 变异点：
+   * - KnowledgeUploadPanel 不渲染 knowledge-upload-kb-select 或不更新 uploadForm.knowledge_base_id → 面板用例红；
+   * - KnowledgeView.uploadFile 未往 FormData append('knowledge_base_id', ...) → FormData 断言红。
+   */
+  it('KnowledgeUploadPanel 有可选知识库时展示选择框并回写 uploadForm.knowledge_base_id', async () => {
+    const KnowledgeUploadPanel = (await import('../components/KnowledgeUploadPanel.vue')).default
+    const { NSelect, NModal } = await import('naive-ui')
+    const wrapper = mount(KnowledgeUploadPanel, {
+      props: {
+        showUploadModal: true,
+        showTaskList: false,
+        uploading: false,
+        fileList: [],
+        uploadForm: { title: '', tags: [], description: '', visibility: 'organization', knowledge_base_id: null },
+        tagOptions: [],
+        canUpload: false,
+        activeTasks: [],
+        knowledgeBaseOptions: [{ label: '合同知识库', value: 'kb-contracts' }],
+      },
+      global: {
+        plugins: [i18n],
+        components: { NSelect, NModal },
+        stubs: {
+          Modal: SlotStub('NModal'),
+          Select: defineComponent({
+            name: 'NSelect',
+            props: { value: { type: String, default: null }, options: { type: Array, default: () => [] } },
+            emits: ['update:value'],
+            setup(props, { emit, attrs }) {
+              return () =>
+                h(
+                  'select',
+                  {
+                    ...attrs,
+                    value: props.value ?? '',
+                    onChange: (e: Event) => emit('update:value', (e.target as HTMLSelectElement).value || null),
+                  },
+                  (props.options as Array<{ label?: string; value?: string }>).map((opt) =>
+                    h('option', { value: opt.value ?? '' }, opt.label ?? ''),
+                  ),
+                )
+            },
+          }),
+          Spin: SlotStub('NSpin'),
+          Upload: SlotStub('NUpload'),
+          UploadDragger: SlotStub('NUploadDragger'),
+          FormItem: SlotStub('NFormItem'),
+          Input: true,
+          RadioGroup: SlotStub('NRadioGroup'),
+          Radio: true,
+          Button: true,
+          Drawer: true,
+          DrawerContent: true,
+          Badge: true,
+          Icon: true,
+          Text: SlotStub('NText'),
+          P: SlotStub('NP'),
+          Progress: true,
+        },
+      },
+    })
+    await flushPromises()
+
+    const select = wrapper.find('[data-testid="knowledge-upload-kb-select"]')
+    expect(select.exists()).toBe(true)
+    await select.setValue('kb-contracts')
+    const emitted = wrapper.emitted('update:uploadForm')
+    expect(emitted).toBeTruthy()
+    expect((emitted![emitted!.length - 1][0] as { knowledge_base_id?: string | null }).knowledge_base_id).toBe('kb-contracts')
+  })
+
+  it('KnowledgeView 传递 knowledgeBaseOptions、上传写入 FormData 后复位，并防切组织乱序覆盖', async () => {
+    const { uploadKnowledgeBase } = await import('@/api/knowledge')
+    const mockedUpload = vi.mocked(uploadKnowledgeBase)
+    mockedUpload.mockReset()
+    mockedUpload.mockResolvedValue({ data: { success: true } } as never)
+    mockedGetKnowledgeBases.mockResolvedValue(listResponse([REAL_DOC]) as never)
+
+    let resolveLateOrg3!: (value: unknown) => void
+    let resolveOrg4!: (value: unknown) => void
+    mockedListKnowledgeBases.mockReset()
+    mockedListKnowledgeBases
+      .mockResolvedValueOnce({ data: [{ id: 'kb-9', name: '合同库' }] } as never)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveLateOrg3 = resolve }) as never)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveOrg4 = resolve }) as never)
+
+    const UploadPanelHook = defineComponent({
+      name: 'KnowledgeUploadPanel',
+      props: {
+        uploadForm: { type: Object, required: true },
+        knowledgeBaseOptions: { type: Array, default: () => [] },
+      },
+      emits: ['update:uploadForm', 'upload'],
+      setup(props, { emit }) {
+        return () =>
+          h('div', [
+            h('span', {
+              'data-testid': 'kb-options-json',
+            }, JSON.stringify(props.knowledgeBaseOptions)),
+            h('span', {
+              'data-testid': 'selected-kb-value',
+            }, String((props.uploadForm as { knowledge_base_id?: string | null }).knowledge_base_id ?? '')),
+            h(
+              'button',
+              {
+                'data-testid': 'select-kb-only',
+                onClick: () => {
+                  emit('update:uploadForm', {
+                    ...(props.uploadForm as Record<string, unknown>),
+                    knowledge_base_id: 'kb-9',
+                  })
+                },
+              },
+              'select-kb',
+            ),
+            h(
+              'button',
+              {
+                'data-testid': 'trigger-kb-upload',
+                onClick: () => {
+                  emit('update:uploadForm', {
+                    ...(props.uploadForm as Record<string, unknown>),
+                    file: new File(['hello'], 'contract.pdf'),
+                    knowledge_base_id: 'kb-9',
+                  })
+                  emit('upload')
+                },
+              },
+              'upload',
+            ),
+          ])
+      },
+    })
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = createKnowledgeTestRouter()
+    const user = useUserStore()
+    user.token = 'tok'
+    user.userInfo = {
+      id: 1, username: 'tester', email: 't@t', isAdmin: false,
+      organization_id: 3, organizations: [], createdAt: '', updatedAt: '',
+    } as UserInfo
+
+    const wrapper = mount(Host, {
+      global: {
+        plugins: [pinia, i18n, router],
+        components: { NCheckbox, NTooltip },
+        stubs: {
+          KnowledgeUploadPanel: UploadPanelHook,
+          KnowledgeDetailModals: DetailStub,
+          Pagination: true,
+          Select: true,
+          Input: true,
+          RadioGroup: true,
+          RadioButton: true,
+          Grid: SlotStub('Grid'),
+          GridItem: SlotStub('GridItem'),
+          Spin: SlotStub('Spin'),
+          Tag: SlotStub('Tag'),
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="kb-options-json"]').text()).toBe(
+      JSON.stringify([{ label: '合同库', value: 'kb-9' }]),
+    )
+
+    await wrapper.find('[data-testid="trigger-kb-upload"]').trigger('click')
+    await flushPromises()
+
+    expect(mockedUpload).toHaveBeenCalledTimes(1)
+    const fd = mockedUpload.mock.calls[0][0] as FormData
+    expect(fd.get('knowledge_base_id')).toBe('kb-9')
+    expect(wrapper.find('[data-testid="selected-kb-value"]').text()).toBe('')
+
+    // 重新选中知识库后再切组织，确保 watch(currentOrgId) 清空 uploadForm.knowledge_base_id 不被上传复位掩盖（M8b）
+    await wrapper.find('[data-testid="select-kb-only"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="selected-kb-value"]').text()).toBe('kb-9')
+
+    // 切组织 3→5（触发第 2 次请求，模拟在飞）再快速切到 4（第 3 次请求先回）
+    user.userInfo = { ...(user.userInfo as UserInfo), organization_id: 5 } as UserInfo
+    await nextTick()
+    user.userInfo = { ...(user.userInfo as UserInfo), organization_id: 4 } as UserInfo
+    await nextTick()
+    expect(wrapper.find('[data-testid="kb-options-json"]').text()).toBe('[]')
+    expect(wrapper.find('[data-testid="selected-kb-value"]').text()).toBe('')
+
+    resolveOrg4({ data: [{ id: 'kb-org4', name: '法务库' }] })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="kb-options-json"]').text()).toBe(
+      JSON.stringify([{ label: '法务库', value: 'kb-org4' }]),
+    )
+
+    // 乱序晚到的旧组织响应必须被丢弃
+    resolveLateOrg3({ data: [{ id: 'kb-stale', name: '过期库' }] })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="kb-options-json"]').text()).toBe(
+      JSON.stringify([{ label: '法务库', value: 'kb-org4' }]),
+    )
+    wrapper.unmount()
   })
 })

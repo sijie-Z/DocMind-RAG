@@ -9,10 +9,23 @@
  * 变异点：
  * - 请求体漏掉 edited_steps/note → edit/reject 用例红；
  * - 把 JSON 响应误当 SSE 消费（或反之）→ 终态用例红；
- * - 422 不读 detail → detail 断言红。
+ * - 422 不读 detail → detail 断言红；
+ * - decideApproval / decidePlanApproval 未走 401 刷新或大小写 Content-Type 误判 → M7c/N4 用例红；
+ * - chat 在途 401 刷新期间 abort 未抛 AbortError → C1 用例红。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { agentApi } from '../agent'
+import { silentRefreshAccessToken } from '@/utils/request'
+
+vi.mock('@/utils/request', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/utils/request')>()
+  return {
+    ...actual,
+    silentRefreshAccessToken: vi.fn(),
+  }
+})
+
+const mockedSilentRefresh = vi.mocked(silentRefreshAccessToken)
 
 /** 传输层替身：仅形状模拟 fetch Response（不依赖 jsdom 的 undici 细节）。 */
 function stubResponse(bodyText: string, contentType: string, status = 200) {
@@ -232,3 +245,102 @@ describe('agentApi.decideApproval（真实 api 链，只 mock fetch）', () => {
     expect(JSON.parse(init.body)).toEqual({ decision: 'deny', note: '不要执行' })
   })
 })
+
+describe('agentApi.chat · HTTP 401 静默刷新（Phase 1B streamClient）', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    localStorage.setItem('docmind_token', 'tok-agent-old')
+    mockedSilentRefresh.mockReset()
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  it('chat 遇 401 触发 silentRefreshAccessToken 一次并用新 Bearer 重放流事件', async () => {
+    mockedSilentRefresh.mockResolvedValueOnce('tok-agent-fresh')
+    fetchMock
+      .mockResolvedValueOnce(stubResponse('{"detail":"expired"}', 'application/json', 401))
+      .mockResolvedValueOnce(
+        stubResponse(
+          sseBody([
+            { type: 'chunk', content: '刷新后回复' },
+            { type: 'done', content: '', task_state: 'completed' },
+          ]),
+          'text/event-stream',
+        ),
+      )
+
+    const events: Array<{ type: string; content?: string }> = []
+    await agentApi.chat('测试问题', (e) => events.push(e as { type: string; content?: string }))
+
+    expect(mockedSilentRefresh).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect((fetchMock.mock.calls[0][1].headers as Record<string, string>).Authorization).toBe('Bearer tok-agent-old')
+    expect((fetchMock.mock.calls[1][1].headers as Record<string, string>).Authorization).toBe('Bearer tok-agent-fresh')
+    expect(events.map((e) => e.type)).toEqual(['chunk', 'done'])
+  })
+
+  it('M7c：decideApproval 遇 401 静默刷新一次并用新 Bearer 重放 SSE', async () => {
+    mockedSilentRefresh.mockResolvedValueOnce('tok-fresh')
+    fetchMock
+      .mockResolvedValueOnce(stubResponse('{"detail":"expired"}', 'application/json', 401))
+      .mockResolvedValueOnce(
+        stubResponse(sseBody([{ type: 'done', content: '', task_id: 't-ap' }]), 'text/event-stream'),
+      )
+
+    const events: Array<{ type: string }> = []
+    await agentApi.decideApproval('t-ap', { decision: 'approve' }, (e) => events.push(e as { type: string }))
+
+    expect(mockedSilentRefresh).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const retryHeaders = fetchMock.mock.calls[1][1].headers as Record<string, string>
+    expect(retryHeaders.Authorization).toBe('Bearer tok-fresh')
+    expect(retryHeaders['Content-Type']).toBe('application/json')
+    expect(events.map((e) => e.type)).toEqual(['done'])
+  })
+
+  it('M7c & N4：decidePlanApproval 遇 401 静默刷新重放，并识别大写 TEXT/EVENT-STREAM', async () => {
+    mockedSilentRefresh.mockResolvedValueOnce('tok-fresh')
+    fetchMock
+      .mockResolvedValueOnce(stubResponse('{"detail":"expired"}', 'application/json', 401))
+      .mockResolvedValueOnce(
+        stubResponse(sseBody([{ type: 'done', content: '', task_id: 't-pl' }]), 'TEXT/EVENT-STREAM'),
+      )
+
+    const events: Array<{ type: string }> = []
+    const outcome = await agentApi.decidePlanApproval('t-pl', { decision: 'approve' }, (e) => events.push(e as { type: string }))
+
+    expect(mockedSilentRefresh).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const retryHeaders = fetchMock.mock.calls[1][1].headers as Record<string, string>
+    expect(retryHeaders.Authorization).toBe('Bearer tok-fresh')
+    expect(retryHeaders['X-Silent-Error']).toBe('1')
+    expect(outcome.streamed).toBe(true)
+    expect(events.map((e) => e.type)).toEqual(['done'])
+  })
+
+  it('C1：agentApi.chat 在 401 在途刷新期间 abort 抛出 AbortError 且不重放', async () => {
+    let resolveRefresh!: (token: string) => void
+    mockedSilentRefresh.mockReturnValueOnce(new Promise<string>((resolve) => {
+      resolveRefresh = resolve
+    }))
+    fetchMock.mockResolvedValueOnce(stubResponse('{"detail":"expired"}', 'application/json', 401))
+
+    const ac = new AbortController()
+    const promise = agentApi.chat('hi', () => {}, { signal: ac.signal })
+    await vi.waitFor(() => expect(mockedSilentRefresh).toHaveBeenCalledTimes(1))
+    ac.abort()
+    resolveRefresh('tok-late')
+
+    const err = await promise.catch((e) => e)
+    expect(err).toBeInstanceOf(DOMException)
+    expect((err as DOMException).name).toBe('AbortError')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+

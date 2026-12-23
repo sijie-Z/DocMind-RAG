@@ -73,6 +73,8 @@
         :hasConversation="!!currentConversationId"
         :isBoundMode="isBoundMode"
         :debugEnabled="debugEnabled"
+        :knowledgeBases="knowledgeBases"
+        v-model:selectedKnowledgeBaseId="selectedKnowledgeBaseId"
         @toggleSidebar="toggleSidebar"
         @clearChat="clearChat"
         @unbind="handleUnbind"
@@ -190,6 +192,7 @@ import { useConfirmDangerousAction } from '@/utils/confirm'
 import { CloudUploadOutline, AlertCircleOutline, ArrowBackOutline } from '@vicons/ionicons5'
 import { getConversationMessages, clearConversationMessages } from '@/api/chat'
 import { getOrganizationSettings } from '@/api/organization'
+import { listKnowledgeBases, type KnowledgeBaseEntity } from '@/api/knowledgeBases'
 import type { Conversation } from '@/api/conversation'
 import { getDocumentDetail, getDocumentContent, getDocumentChunk, getDocumentDownloadUrl } from '@/api/knowledge'
 import type { DocumentContent, DocumentDetail, DocumentDownloadUrl, DocumentChunkPreview } from '@/api/knowledge'
@@ -383,6 +386,49 @@ const toggleDebug = () => {
   if (!debugEnabled.value) debugData.value = null
 }
 
+const knowledgeBases = ref<KnowledgeBaseEntity[]>([])
+const selectedKnowledgeBaseId = ref<string | null>(null)
+let kbLoadSeq = 0
+const loadKnowledgeBaseOptions = async () => {
+  const seq = ++kbLoadSeq
+  const expectedOrgId = userStore.currentOrgId
+  const expectedEpoch = agentStore.identityEpoch
+  if (!userStore.isLoggedIn || !expectedOrgId) {
+    knowledgeBases.value = []
+    selectedKnowledgeBaseId.value = null
+    return
+  }
+  try {
+    const res = await listKnowledgeBases({ silent: true, pageSize: 100 })
+    if (
+      seq !== kbLoadSeq ||
+      !conversationViewActive ||
+      userStore.currentOrgId !== expectedOrgId ||
+      agentStore.identityEpoch !== expectedEpoch
+    ) {
+      return
+    }
+    const list = Array.isArray(res?.data) ? res.data : []
+    knowledgeBases.value = list
+    if (
+      selectedKnowledgeBaseId.value &&
+      !list.some((kb) => kb.id === selectedKnowledgeBaseId.value)
+    ) {
+      selectedKnowledgeBaseId.value = null
+    }
+  } catch {
+    if (
+      seq !== kbLoadSeq ||
+      !conversationViewActive ||
+      agentStore.identityEpoch !== expectedEpoch
+    ) {
+      return
+    }
+    knowledgeBases.value = []
+    selectedKnowledgeBaseId.value = null
+  }
+}
+
 const {
   inputMessage, strictMode, privacyMode, handleSend: baseHandleSend, regenerateMessage,
   chatError, chatErrorCode, clearChatError, resetSendState, stopGeneration, stopButtonVisible
@@ -390,7 +436,7 @@ const {
   messages, attachedFiles, attachedFileIds,
   baseScrollToBottom, fetchConversations,
   isLoading, isRetrieving, sseStatus, useSSE, useStream, debugEnabled, debugData,
-  getConversationOwner,
+  getConversationOwner, selectedKnowledgeBaseId,
 )
 
 // 传输方式切换立即生效：切到 WS 立刻建连（修复旧实现切过去后仍无 socket，
@@ -426,7 +472,15 @@ const openAgentWorkbench = () => {
 watch(orgPrivacyAllowed, (allowed) => {
   if (!allowed) privacyMode.value = false
 })
-watch(() => userStore.currentOrgId, () => { void loadOrgPrivacyPolicy() })
+watch(
+  () => userStore.currentOrgId,
+  () => {
+    knowledgeBases.value = []
+    selectedKnowledgeBaseId.value = null
+    void loadOrgPrivacyPolicy()
+    void loadKnowledgeBaseOptions()
+  },
+)
 
 const handleScroll = baseHandleScroll
 const scrollToBottom = baseScrollToBottom
@@ -580,6 +634,9 @@ const resetConversationView = (reconnect = false) => {
 const resetConversationForIdentity = () => {
   // 不推进页面 generation：身份失效由同一 owner 中的 identityEpoch 独立判别。
   const hadPendingDownload = downloadLoading.value
+  kbLoadSeq += 1
+  knowledgeBases.value = []
+  selectedKnowledgeBaseId.value = null
   resetSendState()
   resetDownloadState()
   messages.value = []
@@ -603,6 +660,7 @@ const resetConversationForIdentity = () => {
       return
     }
     if (!useSSE.value) void connectWebSocket()
+    void loadKnowledgeBaseOptions()
     void fetchConversations()
   })
 }
@@ -1002,6 +1060,7 @@ onMounted(async () => {
     window.addEventListener('resize', handleWindowResize)
     window.addEventListener('keydown', handleSidebarKeydown, true)
     void loadOrgPrivacyPolicy()
+    void loadKnowledgeBaseOptions()
     await fetchConversations()
     if (!ownsConversationOwner(generation, conversationId)) return
     if (conversationId) await loadConversation(conversationId, generation)

@@ -16,7 +16,7 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from app.core.config import settings
 from app.core.prometheus import RAG_RELEVANCE_GATE_TOTAL, RAG_RETRIEVAL_UNAVAILABLE
-from app.exceptions import AuthorizationError
+from app.exceptions import AuthorizationError, NotFoundError, ValidationError
 from app.models.chat import (
     ChatMessage,
     ChatSession,
@@ -54,6 +54,7 @@ from app.rag.source_provenance import (
 )
 from app.services.chat_seq import next_message_seq
 from app.services.citation_verification_service import verify_retrieval_results
+from app.services.knowledge_base_service import knowledge_base_service
 from app.services.memory_service import get_memory_system
 from app.services.organization_settings_service import (
     organization_settings_service,
@@ -560,6 +561,7 @@ async def run_rag_pipeline(
     llm_client=None,
     llm_model: str | None = None,
     cache_scope: str | None = None,
+    knowledge_base_id: str | None = None,
 ) -> None:
     """RAG pipeline core logic; pushes events into ``event_queue``.
 
@@ -606,6 +608,48 @@ async def run_rag_pipeline(
             )
         )
         return
+
+    if knowledge_base_id is not None and (
+        not isinstance(knowledge_base_id, str) or len(knowledge_base_id) > 64
+    ):
+        _emit(
+            RAGEvent(
+                type="error",
+                content="目标知识库参数无效",
+                conversation_id=conversation_id or "",
+                debug_data={"error_code": "INVALID_KNOWLEDGE_BASE_ID"},
+            )
+        )
+        return
+    normalized_kb_id = knowledge_base_id.strip() if knowledge_base_id else None
+    normalized_kb_id = normalized_kb_id or None
+    if normalized_kb_id is not None:
+        if (
+            isinstance(search_org_id, bool)
+            or not isinstance(search_org_id, int)
+            or search_org_id < 1
+        ):
+            _emit(
+                RAGEvent(
+                    type="error",
+                    content="目标知识库不存在或无访问权限",
+                    conversation_id=conversation_id or "",
+                    debug_data={"error_code": "KNOWLEDGE_BASE_NOT_FOUND"},
+                )
+            )
+            return
+        try:
+            await knowledge_base_service.get(session, search_org_id, normalized_kb_id)
+        except (NotFoundError, ValidationError):
+            _emit(
+                RAGEvent(
+                    type="error",
+                    content="目标知识库不存在或无访问权限",
+                    conversation_id=conversation_id or "",
+                    debug_data={"error_code": "KNOWLEDGE_BASE_NOT_FOUND"},
+                )
+            )
+            return
 
     # LLM 配置预检（必须先于会话/消息落库、语义缓存读写、检索与记忆）：
     # 无 LLM 客户端时以 error 语义返回，绝不进入内容累加与落库路径。
@@ -758,7 +802,7 @@ async def run_rag_pipeline(
     sem_cache_active = bool(getattr(_semantic_cache, "enabled", True)) and (
         normalize_mode(settings.RAG_SOURCE_PROVENANCE_MODE) != STRICT
     )
-    if not active_doc_ids and not strict_mode and sem_cache_active:
+    if not active_doc_ids and not strict_mode and not normalized_kb_id and sem_cache_active:
         query_vector = await rag_service.get_embedding(user_content)
         if query_vector:
             cache_meta: dict = {}
@@ -884,6 +928,7 @@ async def run_rag_pipeline(
                 debug=debug,
                 degradation_sink=degradation,
                 rerank_status_sink=rerank_status,
+                **({"knowledge_base_id": normalized_kb_id} if normalized_kb_id else {}),
                 **({"viewer_user_id": user_id} if user_id else {}),
             )
         except SourceProvenanceUnavailableError as e:
@@ -1312,6 +1357,7 @@ async def run_rag_pipeline(
     if (
         not active_doc_ids
         and not strict_mode
+        and not normalized_kb_id
         and normalize_mode(settings.RAG_SOURCE_PROVENANCE_MODE) != STRICT
         and query_vector is not None
         and retrieval_unavailable

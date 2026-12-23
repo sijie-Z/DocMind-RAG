@@ -34,6 +34,18 @@
     </div>
 
     <div class="flex items-center space-x-1">
+      <n-select
+        v-if="kbOptions.length > 0"
+        data-testid="chat-kb-select"
+        size="small"
+        clearable
+        class="w-28 sm:w-40 mr-1"
+        :aria-label="t('chat.selectKnowledgeBase')"
+        :placeholder="t('chat.allKnowledgeBases')"
+        :value="selectedKnowledgeBaseId ?? null"
+        :options="kbOptions"
+        @update:value="(v: string | null) => emit('update:selectedKnowledgeBaseId', v || null)"
+      />
       <n-tooltip trigger="hover">
         <template #trigger>
           <n-button
@@ -81,27 +93,39 @@
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ChatbubblesOutline, CloseOutline, TrashOutline, AttachOutline, DownloadOutline, BugOutline, ShareOutline } from '@vicons/ionicons5'
 import DocMindMark from '@/components/brand/DocMindMark.vue'
-import { NButton, NIcon, NTag, NTooltip } from 'naive-ui'
+import { NButton, NIcon, NSelect, NTag, NTooltip } from 'naive-ui'
+import type { KnowledgeBaseEntity } from '@/api/knowledgeBases'
 
 const { t } = useI18n()
 
-defineProps<{
+const props = defineProps<{
   sidebarOpen: boolean
   title?: string
   hasConversation: boolean
   isBoundMode: boolean
   debugEnabled: boolean
+  knowledgeBases?: KnowledgeBaseEntity[]
+  selectedKnowledgeBaseId?: string | null
 }>()
 
-defineEmits<{
+const emit = defineEmits<{
   toggleSidebar: []
   clearChat: []
   unbind: []
   exportChat: []
   share: []
   toggleDebug: []
+  'update:selectedKnowledgeBaseId': [value: string | null]
 }>()
+
+const kbOptions = computed(() =>
+  (props.knowledgeBases ?? []).map((kb) => ({
+    label: kb.name,
+    value: kb.id,
+  })),
+)
 </script>

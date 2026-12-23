@@ -1,5 +1,5 @@
 import request from '@/utils/request'
-import { getToken } from '@/utils/auth'
+import { consumeSSEStream, fetchWithAuthRefresh } from '@/utils/streamClient'
 import { quotaMessageKey } from '@/utils/quotaI18n'
 import i18n from '@/locales'
 import type { AxiosResponse } from 'axios'
@@ -86,35 +86,23 @@ async function consumeEventStream(
   onEvent: (event: AgentEvent) => void,
   controller: AbortController,
 ): Promise<{ abort: () => void }> {
-  const reader = response.body?.getReader()
-  if (!reader) throw new Error('No response body')
-
-  const decoder = new TextDecoder()
-  let buffer = ''
+  if (!response.body) throw new Error('No response body')
 
   try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop() || ''
-
-      for (const line of lines) {
-        const trimmed = line.trim()
-        if (!trimmed || !trimmed.startsWith('data: ')) continue
-        const data = trimmed.slice(6)
-        if (!data || data === '[DONE]') continue
-
-        try {
-          const event: AgentEvent = JSON.parse(data)
-          onEvent(event)
-        } catch {
-          // Skip malformed events
+    await consumeSSEStream<AgentEvent>(
+      response,
+      (frame) => {
+        if (!frame.data || typeof frame.data !== 'object' || Array.isArray(frame.data)) {
+          return
         }
-      }
-    }
+        onEvent(frame.data)
+      },
+      {
+        defaultEvent: 'message',
+        skipDoneSentinel: true,
+        signal: controller.signal,
+      },
+    )
   } catch (e: unknown) {
     // Suppress AbortError from user clicking stop
     if (e instanceof DOMException && e.name === 'AbortError') {
@@ -132,7 +120,6 @@ export const agentApi = {
     onEvent: (event: AgentEvent) => void,
     options?: ChatOptions,
   ): Promise<{ abort: () => void }> {
-    const token = getToken()
     const baseUrl = import.meta.env.VITE_API_BASE_URL || '/api/v1'
 
     // Each chat() call gets its own AbortController — no shared module state
@@ -146,11 +133,10 @@ export const agentApi = {
       }
     }
 
-    const response = await fetch(`${baseUrl}/agent/chat`, {
+    const response = await fetchWithAuthRefresh(`${baseUrl}/agent/chat`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({
         query,
@@ -264,7 +250,6 @@ export const agentApi = {
     onEvent: (event: AgentEvent) => void,
     options?: { signal?: AbortSignal },
   ): Promise<{ abort: () => void }> {
-    const token = getToken()
     const baseUrl = import.meta.env.VITE_API_BASE_URL || '/api/v1'
     const controller = new AbortController()
     const externalSignal = options?.signal
@@ -276,11 +261,10 @@ export const agentApi = {
       }
     }
 
-    const response = await fetch(`${baseUrl}/agent/tasks/${taskId}/approval`, {
+    const response = await fetchWithAuthRefresh(`${baseUrl}/agent/tasks/${taskId}/approval`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({
         decision: input.decision,
@@ -316,7 +300,6 @@ export const agentApi = {
     onEvent: (event: AgentEvent) => void,
     options?: { signal?: AbortSignal },
   ): Promise<PlanApprovalOutcome> {
-    const token = getToken()
     const baseUrl = import.meta.env.VITE_API_BASE_URL || '/api/v1'
     const controller = new AbortController()
     const externalSignal = options?.signal
@@ -328,12 +311,11 @@ export const agentApi = {
       }
     }
 
-    const response = await fetch(`${baseUrl}/agent/tasks/${taskId}/plan-approval`, {
+    const response = await fetchWithAuthRefresh(`${baseUrl}/agent/tasks/${taskId}/plan-approval`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Silent-Error': '1',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({
         decision: input.decision,
@@ -368,7 +350,7 @@ export const agentApi = {
     }
 
     const contentType = response.headers.get('content-type') || ''
-    if (contentType.includes('text/event-stream')) {
+    if (contentType.toLowerCase().includes('text/event-stream')) {
       const stream = await consumeEventStream(response, onEvent, controller)
       return { streamed: true, abort: stream.abort }
     }
