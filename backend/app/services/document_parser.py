@@ -1739,6 +1739,43 @@ def _join_ocr_segments(left: str, right: str) -> str:
     return f"{left} {right}"
 
 
+def _open_pdfium_document(file_path: str):
+    """惰性打开 pypdfium2 文档用于文本层优先提取；不可用/畸形文件返回 None。
+
+    PDFium 与 pdfplumber 对旋转图形文字的处理不同：前者按正常阅读顺序输出，
+    后者会把旋转图注拆成倒序 token 行。优先 PDFium，失败时调用方回退
+    pdfplumber（并过滤非 upright 字符）。
+    """
+    try:
+        import pypdfium2 as pdfium
+
+        return pdfium.PdfDocument(file_path)
+    except Exception:  # noqa: BLE001 — 可选依赖/畸形文件均回退 pdfplumber
+        return None
+
+
+def _pdfium_page_text(doc, page_index: int) -> str:
+    """读取 PDFium 文本页并统一换行；任何异常返回空串交由回退路径处理。"""
+    if doc is None:
+        return ""
+    page = None
+    textpage = None
+    try:
+        page = doc[page_index]
+        textpage = page.get_textpage()
+        text = textpage.get_text_range() or ""
+        return str(text).replace("\r\n", "\n").replace("\r", "\n")
+    except Exception:  # noqa: BLE001
+        return ""
+    finally:
+        if textpage is not None:
+            with contextlib.suppress(Exception):
+                textpage.close()
+        if page is not None:
+            with contextlib.suppress(Exception):
+                page.close()
+
+
 class DocumentParser:
     """文档解析器 - 支持多种文件格式"""
 
@@ -2107,27 +2144,17 @@ class DocumentParser:
         # 同时建立单文档解码预算，实际解码侧（pdfminer 补丁）也共享该预算。
         # 预扫描可能被语法变体绕过，实际解码侧是权威防线。
         _preflight_pdf_streams(file_path)
-        # 文本层优先使用 PyMuPDF：pdfminer/pdfplumber 对旋转图形文字（论文插图、
-        # 旋转标注）会按错误方向拆成倒序 token 行，且部分字体下丢词间空格。
-        # PyMuPDF 返回正常阅读顺序与空格；缺失/失败时回退 pdfplumber（并过滤
-        # 非 upright 的旋转字符，避免把旋转图注当正文）。
-        fitz_doc = None
-        try:
-            import fitz as _fitz  # type: ignore
-
-            fitz_doc = _fitz.open(file_path)
-        except Exception:  # noqa: BLE001 — 可选依赖/畸形文件均回退 pdfplumber
-            fitz_doc = None
+        # 文本层优先使用 PDFium（pypdfium2）：pdfminer/pdfplumber 对旋转图形文字
+        # （论文插图、旋转标注）会按错误方向拆成倒序 token 行，且部分字体下丢
+        # 词间空格。PDFium 返回正常阅读顺序与空格；缺失/失败时回退 pdfplumber
+        # （并过滤非 upright 的旋转字符，避免把旋转图注当正文）。
+        # 文档在预检与页数校验之后、解码预算作用域内才打开，避免跳过资源上限。
+        pdfium_doc = None
 
         def _page_text(page, page_index: int) -> str:
-            if fitz_doc is not None:
-                try:
-                    if page_index < len(fitz_doc):
-                        fitz_text = fitz_doc[page_index].get_text()
-                        if fitz_text and fitz_text.strip():
-                            return str(fitz_text)
-                except Exception:  # noqa: BLE001
-                    pass
+            pdfium_text = _pdfium_page_text(pdfium_doc, page_index)
+            if pdfium_text.strip():
+                return pdfium_text
             extracted_text = page.extract_text()
             page_text: str = str(extracted_text) if extracted_text else ""
             chars = getattr(page, "chars", None)
@@ -2135,13 +2162,16 @@ class DocumentParser:
             if page_text and chars and callable(filter_fn):
                 try:
                     upright_count = sum(1 for c in chars if c.get("upright", True))
-                    if 0 < upright_count < len(chars):
+                    if upright_count < len(chars):
                         filtered = page.filter(
                             lambda obj: obj.get("object_type") != "char" or obj.get("upright", True)
                         )
                         filtered_text = filtered.extract_text() or ""
                         if str(filtered_text).strip():
                             page_text = str(filtered_text)
+                        elif upright_count == 0:
+                            # 整页都是旋转字符：宁可为空触发 OCR，也不输出倒序正文。
+                            page_text = ""
                 except Exception:  # noqa: BLE001
                     pass
             return page_text
@@ -2156,6 +2186,7 @@ class DocumentParser:
                             limit_type="pdf_max_pages",
                             limit=_PDF_MAX_PAGES,
                         )
+                    pdfium_doc = _open_pdfium_document(file_path)
                     pages: list[dict[str, Any]] = []
                     total_chars = 0
                     for page_index, page in enumerate(pdf.pages):
@@ -2177,13 +2208,13 @@ class DocumentParser:
                         # 旋转图形页（论文插图/热力图）在 pdfplumber 的表格识别里会被
                         # 拆成倒序 token 单元格（如 "ehT | waL"）。当页面大量字符为
                         # 非 upright 旋转文字（>=20%）时，跳过该页表格抽取，避免把
-                        # 图形网格当表格写进文档正文；正文仍由 PyMuPDF 正常读取。
+                        # 图形网格当表格写进文档正文；正文仍由 PDFium 正常读取。
                         skip_tables = False
                         chars = getattr(page, "chars", None)
                         if chars:
                             upright_n = sum(1 for c in chars if c.get("upright", True))
                             rotated_n = len(chars) - upright_n
-                            if upright_n > 0 and rotated_n >= max(20, int(len(chars) * 0.2)):
+                            if rotated_n >= max(20, int(len(chars) * 0.2)):
                                 skip_tables = True
                         if skip_tables:
                             tables = []
@@ -2211,11 +2242,9 @@ class DocumentParser:
                         pages.append({"text": page_text, "table_mds": table_mds})
                     return pages
         finally:
-            if fitz_doc is not None:
-                try:
-                    fitz_doc.close()
-                except Exception:  # noqa: BLE001
-                    pass
+            if pdfium_doc is not None:
+                with contextlib.suppress(Exception):
+                    pdfium_doc.close()
 
     async def _parse_pdf(self, file_path: str, profile: ParseProfile = "auto") -> dict[str, Any]:
         """

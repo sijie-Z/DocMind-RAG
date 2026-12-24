@@ -42,7 +42,6 @@ tiktoken>=0.5.2
 pypdf>=6.19.0
 pypdfium2>=4.30.0  # 扫描件 PDF 页面渲染（纯 wheel，无 poppler 依赖）
 pdfplumber>=0.10.3
-pymupdf>=1.24.0  # PDF 文本层提取（正确处理旋转图形文字/词间空格；失败回退 pdfplumber）
 defusedxml>=0.7.1
 docx2txt>=0.8
 openpyxl>=3.1.5
