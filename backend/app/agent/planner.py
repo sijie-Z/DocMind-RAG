@@ -679,6 +679,77 @@ class Planner:
         "竞争",
     ]
 
+    # File export: explicit request to create a deliverable file (Word/.docx etc.)
+    # Handled before research/knowledge so "写一个 Word 到桌面" routes to generate_report.
+    # Patterns require an explicit creation/export verb near the format keyword so
+    # ordinary questions such as "怎么上传 word 文档到知识库" or "keyword search"
+    # are not hijacked into Desktop docx generation.
+    _FILE_EXPORT_PATTERNS = (
+        re.compile(r"(?:写|生成|创建|导出|保存|做|整理|起草)[^\n]{0,12}?(?:word|docx)", re.I),
+        re.compile(
+            r"(?:word|docx)[^\n]{0,8}?(?:保存|导出|输出|写)[^\n]{0,8}?(?:到|至|在)?[^\n]{0,4}桌面",
+            re.I,
+        ),
+        re.compile(r"(?:写|生成|创建|导出|起草)\s*(?:一[份个篇])?\s*(?:文档|报告)", re.I),
+        re.compile(r"(?:保存|导出|输出|写)[^\n]{0,8}?(?:到|至)\s*桌面", re.I),
+        re.compile(r"桌面[^\n]{0,6}?(?:写|生成|创建|保存|导出)", re.I),
+        re.compile(r"\b(?:write|create|generate|export|save)\b[^\n]{0,40}\b(?:word|docx)\b", re.I),
+    )
+
+    # ── Template: file export (Word/docx) ─────────────────────────────
+    #  检索（按需） → generate_report(format="docx") 落盘到桌面并返回路径。
+    def _build_file_export_plan(self, plan_id: str, query: str) -> Plan:
+        q = query.lower()
+        needs_search = any(
+            kw in q
+            for kw in [
+                "知识库",
+                "合同",
+                "文档内容",
+                "资料",
+                "依据",
+                "参考",
+                "论文",
+                "政策",
+                "上传",
+                "检索",
+            ]
+        )
+        steps: list[PlanStep] = []
+        if needs_search:
+            steps.append(
+                PlanStep(
+                    id="s1",
+                    description=f"检索相关知识库内容以撰写文档: {query[:50]}",
+                    dependencies=[],
+                    tool_hint="search_knowledge_base",
+                    parallel_group=1,
+                    risk_level="low",
+                    retry_strategy="auto_retry",
+                )
+            )
+        gen_deps = ["s1"] if needs_search else []
+        steps.append(
+            PlanStep(
+                id=f"s{len(steps) + 1}",
+                description=(
+                    '调用 generate_report 工具生成 Word 文档：format 必须为 "docx"，'
+                    f"title 取用户要求的文档标题，sections 为 JSON 数组（含各章节 heading/content）。"
+                    f"用户需求: {query[:160]}"
+                ),
+                dependencies=gen_deps,
+                tool_hint="generate_report",
+                risk_level="medium",
+                retry_strategy="none",
+            )
+        )
+        return Plan(
+            id=plan_id,
+            goal=query[:80],
+            reasoning="文件导出任务: 检索（按需） → 生成 Word (.docx) 到桌面",
+            steps=steps,
+        )
+
     # ── Template: knowledge ───────────────────────────────────────────
     #  知识库类问句必须绑定「检索」或「清单」工具，禁止凭 LLM 直接作答：
     #  否则用户问「知识库里有哪些文档」时，Agent 会不查就编（零工具调用的静默假成功）。
@@ -704,6 +775,11 @@ class Planner:
         to the LLM-based planner (simple / single-step tasks).
         """
         q = query.lower().strip()
+
+        # 0. Explicit deliverable-file request (Word/docx/etc.) — needs generate_report(format=docx)
+        #    Keep before research/knowledge so "生成 Word 报告" is not swallowed as a Q&A template.
+        if any(pattern.search(q) for pattern in self._FILE_EXPORT_PATTERNS):
+            return "file_export"
 
         # 1. Comparison — needs comparison word + multi-entity signal
         has_cmp = any(kw in q for kw in self._CMP_WORDS)
@@ -738,6 +814,8 @@ class Planner:
         task_type = self._classify_task_type(query)
         if task_type == "comparison":
             return self._build_comparison_plan(plan_id, query)
+        if task_type == "file_export":
+            return self._build_file_export_plan(plan_id, query)
         if task_type == "analysis":
             return self._build_analysis_plan(plan_id, query)
         if task_type == "research":

@@ -575,11 +575,11 @@ onMounted(() => {
 .public-kb-brand {
   font-weight: 800;
   letter-spacing: 0.02em;
-  color: #1d4ed8;
+  color: #0066cc;
   white-space: nowrap;
 }
 .dark .public-kb-brand {
-  color: #93c5fd;
+  color: #80c4ff;
 }
 .public-kb-page-title {
   font-size: 22px;
@@ -656,9 +656,9 @@ onMounted(() => {
   color: #e2e8f0;
 }
 .public-kb-search-btn {
-  border: 1px solid #2563eb;
+  border: 1px solid #0071e3;
   border-radius: 10px;
-  background: #2563eb;
+  background: #0071e3;
   color: #fff;
   padding: 10px 18px;
   font-size: 14px;
@@ -702,10 +702,10 @@ onMounted(() => {
 .public-kb-result-rank {
   font-size: 12px;
   font-weight: 700;
-  color: #2563eb;
+  color: #0071e3;
 }
 .dark .public-kb-result-rank {
-  color: #93c5fd;
+  color: #80c4ff;
 }
 .public-kb-result-title {
   font-weight: 700;
@@ -802,17 +802,17 @@ onMounted(() => {
   background: #0f172a;
 }
 .public-kb-chat-msg.is-user {
-  border-color: #bfdbfe;
-  background: #eff6ff;
+  border-color: #b3dcff;
+  background: #eef6ff;
 }
 .dark .public-kb-chat-msg.is-user {
-  border-color: #1e40af;
+  border-color: #0055ad;
   background: #0b1e3a;
 }
 .public-kb-chat-role {
   font-size: 12px;
   font-weight: 700;
-  color: #2563eb;
+  color: #0071e3;
 }
 .public-kb-chat-msg.is-assistant .public-kb-chat-role {
   color: #0f766e;

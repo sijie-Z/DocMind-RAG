@@ -1,82 +1,88 @@
 <template>
-  <div class="scheduled-tasks-container h-full p-4 lg:p-6 overflow-y-auto">
-    <div class="bg-white/70 dark:bg-gray-900/70 backdrop-blur-xl rounded-3xl border border-white/20 dark:border-gray-800/30 shadow-2xl shadow-blue-500/10 h-full flex flex-col overflow-hidden">
+  <div class="min-h-screen bg-transparent p-5 md:p-8" data-testid="scheduled-tasks-page">
+    <div class="max-w-6xl mx-auto">
       <!-- 页面头部 -->
-      <div class="p-6 border-b border-gray-200/50 dark:border-gray-800/50 flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-gradient-to-r from-slate-50/30 to-slate-50/30 dark:from-slate-950/10 dark:to-slate-950/10">
+      <div class="mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 class="text-2xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-600 to-blue-600 dark:from-blue-400 dark:to-blue-400">
+          <h1 class="text-[28px] leading-tight font-semibold tracking-[-0.02em] text-[#1d1d1f] dark:text-white">
             {{ t('menu.scheduledTasks') }}
           </h1>
-          <p class="text-sm text-gray-500 dark:text-gray-400 mt-1">
+          <p class="text-[#6e6e73] dark:text-gray-400 mt-1.5 text-[15px]">
             {{ t('scheduler.subtitle') }}
           </p>
         </div>
 
-        <div class="flex flex-wrap items-center gap-3">
+        <div class="flex flex-wrap items-center gap-2">
           <n-select
             v-model:value="enabledFilter"
             :options="filterOptions"
-            class="w-36"
-            round
+            class="w-32"
+            :aria-label="t('scheduler.columns.status')"
             @update:value="reloadFromFirstPage"
           />
           <n-button
-            type="primary"
-            round
-            class="shadow-lg shadow-blue-500/30 hover:shadow-blue-500/50 transition-all duration-300"
-            @click="openCreateModal"
-          >
-            <template #icon>
-              <n-icon><add-outline /></n-icon>
-            </template>
-            {{ t('scheduler.create') }}
-          </n-button>
-          <n-button
             secondary
             circle
-            class="hover:rotate-180 transition-all duration-500"
+            :aria-label="t('common.refresh')"
+            :title="t('common.refresh')"
+            data-testid="scheduler-refresh"
             @click="loadTasks"
           >
             <template #icon>
               <n-icon><refresh-outline /></n-icon>
             </template>
           </n-button>
+          <n-button type="primary" data-testid="scheduler-create" @click="openCreateModal">
+            <template #icon>
+              <n-icon><add-outline /></n-icon>
+            </template>
+            {{ t('scheduler.create') }}
+          </n-button>
         </div>
       </div>
 
-      <!-- 表格内容区域 -->
-      <div class="flex-1 p-6 overflow-hidden">
-        <n-spin :show="loading" class="h-full">
-          <template #description>
-            <span>{{ t('common.loading') }}</span>
-          </template>
+      <!-- 列表卡片 -->
+      <div class="bg-white dark:bg-gray-800 rounded-2xl border border-black/[0.07] dark:border-gray-700 shadow-[0_1px_2px_rgba(0,0,0,0.03)] overflow-hidden">
+        <div v-if="loading" data-testid="scheduler-loading-skeleton" aria-hidden="true" class="p-5 space-y-3 animate-pulse">
+          <div class="h-9 rounded-lg bg-[#f5f5f7] dark:bg-gray-700" />
+          <div v-for="i in 4" :key="i" class="h-14 rounded-lg bg-[#f8f8fa] dark:bg-gray-700/60" />
+        </div>
 
-          <div v-if="loadError" class="flex items-center justify-center h-full">
-            <n-result status="error" :title="t('scheduler.loadFailed')" :description="loadErrorMsg">
-              <template #footer>
-                <n-button type="primary" round @click="loadTasks">{{ t('common.refresh') }}</n-button>
-              </template>
-            </n-result>
+        <div v-else-if="loadError" class="py-12">
+          <n-result status="error" :title="t('scheduler.loadFailed')" :description="loadErrorMsg">
+            <template #footer>
+              <n-button type="primary" @click="loadTasks">{{ t('common.refresh') }}</n-button>
+            </template>
+          </n-result>
+        </div>
+
+        <div v-else-if="!loading && tasks.length === 0" class="px-6 py-16 text-center" data-testid="scheduler-empty">
+          <div class="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-[15px] bg-[#eef6ff] dark:bg-blue-900/30">
+            <n-icon size="23" class="text-[#0071e3]"><calendar-outline /></n-icon>
           </div>
+          <h3 class="text-[17px] font-semibold text-[#1d1d1f] dark:text-white">{{ t('scheduler.noData') }}</h3>
+          <p class="mx-auto mt-1.5 max-w-md text-[13px] leading-relaxed text-[#6e6e73] dark:text-gray-400">
+            {{ t('scheduler.noDataHint') }}
+          </p>
+          <n-button class="mt-5" type="primary" @click="openCreateModal">
+            <template #icon>
+              <n-icon><add-outline /></n-icon>
+            </template>
+            {{ t('scheduler.create') }}
+          </n-button>
+        </div>
 
-          <div v-else-if="!loading && tasks.length === 0" class="flex items-center justify-center h-full">
-            <n-empty :description="t('scheduler.noData')">
-              <template #extra>
-                <n-button type="primary" round @click="openCreateModal">{{ t('scheduler.create') }}</n-button>
-              </template>
-            </n-empty>
-          </div>
-
+        <div v-else class="p-1 sm:p-2">
           <n-data-table
-            v-else
             :columns="columns"
             :data="tasks"
             :pagination="pagination"
             :row-key="(row: ScheduledTask) => row.id"
             :bordered="false"
-            class="modern-table"
+            :single-line="false"
+            class="scheduler-table"
           />
-        </n-spin>
+        </div>
       </div>
     </div>
 
@@ -85,13 +91,13 @@
       v-model:show="createModal.show"
       :title="t('scheduler.modal.title')"
       preset="card"
-      class="max-w-2xl rounded-3xl shadow-2xl"
+      class="max-w-2xl"
       @after-leave="resetCreateForm"
     >
       <n-spin :show="saving">
-        <n-form ref="formRef" :model="form" :rules="formRules" label-placement="top" class="mt-4">
+        <n-form ref="formRef" :model="form" :rules="formRules" label-placement="top" class="mt-2">
           <n-form-item :label="t('scheduler.modal.name')" path="name">
-            <n-input v-model:value="form.name" :placeholder="t('scheduler.modal.namePlaceholder')" round />
+            <n-input v-model:value="form.name" :placeholder="t('scheduler.modal.namePlaceholder')" />
           </n-form-item>
 
           <n-form-item :label="t('scheduler.modal.scheduleType')" path="schedule_type">
@@ -106,14 +112,14 @@
 
           <template v-if="form.schedule_type === 'cron'">
             <n-form-item :label="t('scheduler.modal.cronExpr')" path="cron_expr">
-              <n-input v-model:value="form.cron_expr" :placeholder="t('scheduler.modal.cronPlaceholder')" round />
+              <n-input v-model:value="form.cron_expr" :placeholder="t('scheduler.modal.cronPlaceholder')" />
             </n-form-item>
-            <div class="-mt-2 mb-4 text-xs text-gray-500 dark:text-gray-400">
+            <div class="-mt-2 mb-4 text-xs text-[#86868b] dark:text-gray-400">
               {{ t('scheduler.modal.cronPreview') }}:
-              <span class="font-medium text-blue-600 dark:text-blue-400">{{ cronPreview }}</span>
+              <span class="font-medium text-[#0071e3] dark:text-blue-400">{{ cronPreview }}</span>
             </div>
             <n-form-item :label="t('scheduler.modal.timezone')" path="timezone">
-              <n-select v-model:value="form.timezone" :options="timezoneOptions" round />
+              <n-select v-model:value="form.timezone" :options="timezoneOptions" />
             </n-form-item>
           </template>
 
@@ -127,7 +133,7 @@
                 :placeholder="t('scheduler.modal.intervalHint', { n: MIN_INTERVAL_SECONDS })"
               />
             </n-form-item>
-            <div class="-mt-2 mb-4 text-xs text-gray-500 dark:text-gray-400">
+            <div class="-mt-2 mb-4 text-xs text-[#86868b] dark:text-gray-400">
               {{ t('scheduler.modal.intervalHint', { n: MIN_INTERVAL_SECONDS }) }}
             </div>
           </template>
@@ -159,13 +165,11 @@
         </n-form>
       </n-spin>
       <template #footer>
-        <div class="flex justify-end gap-3">
-          <n-button round @click="createModal.show = false">{{ t('common.cancel') }}</n-button>
+        <div class="flex justify-end gap-2">
+          <n-button @click="createModal.show = false">{{ t('common.cancel') }}</n-button>
           <n-button
             type="primary"
-            round
             :loading="saving"
-            class="px-8 shadow-lg shadow-blue-500/20"
             @click="submitCreate"
           >
             {{ t('common.save') }}
@@ -179,7 +183,7 @@
       :show="resultModal.show"
       :title="t('scheduler.result.title')"
       preset="card"
-      class="max-w-xl rounded-3xl shadow-2xl"
+      class="max-w-xl"
       @update:show="onResultShowChange"
     >
       <n-spin :show="resultModal.loading">
@@ -243,7 +247,6 @@ import {
   NDatePicker,
   NDescriptions,
   NDescriptionsItem,
-  NEmpty,
   NForm,
   NFormItem,
   NInput,
@@ -261,6 +264,7 @@ import {
 } from 'naive-ui'
 import {
   AddOutline,
+  CalendarOutline,
   FlashOutline,
   PauseOutline,
   PlayOutline,
@@ -629,12 +633,12 @@ const columns = computed<DataTableColumns<ScheduledTask>>(() => [
   {
     title: t('scheduler.columns.name'),
     key: 'name',
-    minWidth: 180,
+    minWidth: 200,
     ellipsis: { tooltip: true },
     render: (row) =>
-      h('div', [
-        h('div', { class: 'font-medium' }, row.name),
-        h('div', { class: 'text-xs text-gray-400 truncate' }, row.prompt),
+      h('div', { class: 'py-1' }, [
+        h('div', { class: 'font-medium text-[#1d1d1f] dark:text-gray-100' }, row.name),
+        h('div', { class: 'text-xs text-[#86868b] dark:text-gray-500 truncate mt-0.5' }, row.prompt),
       ]),
   },
   {
@@ -642,16 +646,16 @@ const columns = computed<DataTableColumns<ScheduledTask>>(() => [
     key: 'schedule',
     minWidth: 220,
     render: (row) =>
-      h('div', [
-        h('div', { class: 'text-sm' }, planText(row)),
-        h('div', { class: 'text-xs text-gray-400' }, planSubText(row)),
+      h('div', { class: 'py-1' }, [
+        h('div', { class: 'text-sm text-[#1d1d1f] dark:text-gray-200' }, planText(row)),
+        h('div', { class: 'text-xs text-[#86868b] dark:text-gray-500 mt-0.5 font-mono' }, planSubText(row)),
       ]),
   },
   {
     title: t('scheduler.columns.status'),
     key: 'status',
     minWidth: 150,
-    render: (row) => statusCell(row),
+    render: (row) => h('div', { class: 'py-1' }, [statusCell(row)]),
   },
   {
     title: t('scheduler.columns.lastRun'),
@@ -661,7 +665,7 @@ const columns = computed<DataTableColumns<ScheduledTask>>(() => [
       const children: VNode[] = [
         h(
           'div',
-          { class: 'text-sm' },
+          { class: 'text-sm text-[#1d1d1f] dark:text-gray-200' },
           row.last_run_at ? formatDate(row.last_run_at) : t('scheduler.neverRun'),
         ),
       ]
@@ -680,7 +684,7 @@ const columns = computed<DataTableColumns<ScheduledTask>>(() => [
           ),
         )
       }
-      return h('div', children)
+      return h('div', { class: 'py-1' }, children)
     },
   },
   {
@@ -688,7 +692,7 @@ const columns = computed<DataTableColumns<ScheduledTask>>(() => [
     key: 'next_run_at',
     minWidth: 150,
     render: (row) =>
-      h('div', { class: 'text-sm' }, row.next_run_at ? formatDate(row.next_run_at) : t('scheduler.noNextRun')),
+      h('div', { class: 'text-sm text-[#424245] dark:text-gray-300 py-1' }, row.next_run_at ? formatDate(row.next_run_at) : t('scheduler.noNextRun')),
   },
   {
     title: t('scheduler.columns.actions'),
@@ -882,3 +886,45 @@ onMounted(() => {
   loadTasks()
 })
 </script>
+
+<style scoped>
+.scheduler-table :deep(.n-data-table-th) {
+  background: #fbfbfd;
+  color: #6e6e73;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  padding-top: 11px;
+  padding-bottom: 11px;
+}
+.dark .scheduler-table :deep(.n-data-table-th) {
+  background: #1f2937;
+  color: #9ca3af;
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+.scheduler-table :deep(.n-data-table-td) {
+  border-bottom: 1px solid rgba(0, 0, 0, 0.05);
+  padding-top: 11px;
+  padding-bottom: 11px;
+  vertical-align: middle;
+}
+.dark .scheduler-table :deep(.n-data-table-td) {
+  border-bottom-color: rgba(255, 255, 255, 0.06);
+}
+.scheduler-table :deep(.n-data-table-tr:hover .n-data-table-td) {
+  background: #f8f9fb;
+}
+.dark .scheduler-table :deep(.n-data-table-tr:hover .n-data-table-td) {
+  background: rgba(255, 255, 255, 0.03);
+}
+.scheduler-table :deep(.n-data-table-tr:last-child .n-data-table-td) {
+  border-bottom: 0;
+}
+.scheduler-table :deep(.n-data-table__pagination) {
+  padding: 12px 16px;
+}
+.scheduler-table :deep(.n-data-table-base-table) {
+  border-radius: 14px;
+}
+</style>

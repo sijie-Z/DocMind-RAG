@@ -116,7 +116,7 @@ const duration = computed(() => {
 }
 
 .tool-call-card.tool-loading {
-  border-color: #93c5fd;
+  border-color: #80c4ff;
 }
 
 .tool-call-card.tool-success {
@@ -233,7 +233,7 @@ const duration = computed(() => {
 .expand-btn {
   margin-top: 4px;
   font-size: 11px;
-  color: #3b82f6;
+  color: #0071e3;
   background: none;
   border: none;
   cursor: pointer;
@@ -241,7 +241,7 @@ const duration = computed(() => {
 }
 
 .expand-btn:hover {
-  color: #2563eb;
+  color: #0071e3;
 }
 
 .tool-loading {
@@ -257,7 +257,7 @@ const duration = computed(() => {
   width: 12px;
   height: 12px;
   border: 2px solid var(--border-color, #e5e7eb);
-  border-top-color: #3b82f6;
+  border-top-color: #0071e3;
   border-radius: 50%;
   animation: spin 0.8s linear infinite;
 }

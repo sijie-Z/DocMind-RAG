@@ -387,14 +387,14 @@ const saveStatusHint = computed(() =>
 
 const nodeColor = (node: { type?: string }) => {
   const colorMap: Record<string, string> = {
-    input: '#3b82f6',
+    input: '#0071e3',
     output: '#10b981',
     llm_openai: '#22c55e',
-    llm_deepseek: '#3b82f6',
+    llm_deepseek: '#0071e3',
     llm_qwen: '#f97316',
     tool_search: '#f59e0b',
     condition: '#06b6d4',
-    memory: '#3b82f6',
+    memory: '#0071e3',
     code: '#f43f5e',
     api_call: '#0ea5e9',
     transform: '#14b8a6'

@@ -179,7 +179,7 @@ watch(renderedContent, () => {
 /* 引用角标：聊天回答里的 [n]，点击/Enter 打开对应来源。
    垂直 padding 扩大命中区但不撑行高；相邻角标留 2px 间距。 */
 .markdown-body .chat-citation {
-  color: #1d4ed8;
+  color: #0066cc;
   cursor: pointer;
   font-size: 0.72em;
   font-weight: 600;
@@ -190,17 +190,17 @@ watch(renderedContent, () => {
   border-radius: 2px;
 }
 .markdown-body .chat-citation:hover {
-  background: rgba(37, 99, 235, 0.12);
+  background: rgba(0, 113, 227, 0.12);
 }
 .markdown-body .chat-citation:focus-visible {
-  outline: 2px solid #2563eb;
+  outline: 2px solid #0071e3;
   outline-offset: 2px;
 }
 .dark .markdown-body .chat-citation {
-  color: #60a5fa;
+  color: #4da8ff;
 }
 .dark .markdown-body .chat-citation:focus-visible {
-  outline-color: #60a5fa;
+  outline-color: #4da8ff;
 }
 @media (pointer: coarse) {
   .markdown-body .chat-citation {
@@ -276,7 +276,7 @@ watch(renderedContent, () => {
 
 /* 链接样式 */
 .markdown-body a {
-  color: #3b82f6;
+  color: #0071e3;
   text-decoration: none;
 }
 

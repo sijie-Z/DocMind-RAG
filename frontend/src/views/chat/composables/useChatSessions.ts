@@ -56,13 +56,16 @@ export function useChatSessions(getGeneration: () => string = () => '') {
       // {success, data: {data: [...], total, page, page_size}} 双层体。
       const page = apiUnwrap<ConversationListResponse | null>(res)
       if (page && Array.isArray(page.data)) {
-        const items = page.data
+        const rawItems = page.data
+        // 只展示至少有一轮问答的会话；失败/中断仅落库 user 消息的空会话
+        // （message_count < 2）不进入侧栏，避免点开空白与列表噪音。
+        const items = rawItems.filter((c) => (c.message_count ?? 0) >= 2)
         if (currentPage.value === 1) {
           conversations.value = items
         } else {
           conversations.value = [...conversations.value, ...items]
         }
-        hasMore.value = items.length >= 50
+        hasMore.value = rawItems.length >= 50
       } else {
         hasMore.value = false
       }

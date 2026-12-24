@@ -80,7 +80,7 @@ const dateLocaleConfig = computed(() => NAIVE_LOCALES[activeLanguage.value].date
 
 <style>
 #app {
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Inter', 'Helvetica Neue', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -97,7 +97,7 @@ const dateLocaleConfig = computed(() => NAIVE_LOCALES[activeLanguage.value].date
 .route-progress-inner {
   height: 100%;
   width: 40%;
-  background: linear-gradient(90deg, #3b82f6, #2563eb);
+  background: linear-gradient(90deg, #0071e3, #0071e3);
   animation: route-progress-move 1.2s ease-in-out infinite;
 }
 @keyframes route-progress-move {

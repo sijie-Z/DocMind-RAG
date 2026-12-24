@@ -1,76 +1,66 @@
 <template>
-  <div class="min-h-screen bg-[#fafafa] dark:bg-gray-950 flex flex-col md:flex-row overflow-hidden transition-colors duration-300">
-    <!-- 左侧：品牌区（取苏式园林项目的分屏品牌区构图：中央图形 + 品牌叙事 + 能力点） -->
-    <div class="login-brand-panel hidden md:flex md:w-[46%] p-12 flex-col justify-between relative overflow-hidden login-animate-in">
-      <div class="relative z-10 flex items-center gap-3">
-        <div class="w-10 h-10 rounded-xl bg-white/10 ring-1 ring-white/15 flex items-center justify-center text-white">
-          <DocMindMark :size="26" />
-        </div>
-        <span class="text-white text-xl font-bold tracking-tight">DocMind</span>
-      </div>
-
-      <div class="relative z-10 flex flex-col items-center text-center">
-        <div class="login-halo relative mb-10 flex h-44 w-44 items-center justify-center">
-          <span class="login-halo-ring absolute inset-0 rounded-full border border-white/25"></span>
-          <span class="login-halo-ring absolute inset-5 rounded-full border border-white/30" style="animation-delay: 0.9s"></span>
-          <span class="login-halo-ring absolute inset-10 rounded-full border border-white/35" style="animation-delay: 1.8s"></span>
-          <div class="absolute h-28 w-28 rounded-full bg-sky-500/10 blur-2xl"></div>
-          <div class="relative flex h-20 w-20 items-center justify-center rounded-2xl border border-white/20 bg-white/5 backdrop-blur text-sky-300">
-            <DocMindMark :size="58" />
+  <div class="login-page min-h-screen flex flex-col md:flex-row overflow-hidden">
+    <!-- 左侧：品牌区（浅灰纸面、纯排版、单一动作蓝点缀；无深色块/光斑） -->
+    <aside class="login-brand-panel hidden md:flex md:w-[46%] flex-col justify-between relative overflow-hidden login-animate-in">
+      <div class="login-brand-inner relative z-10 flex h-full flex-col justify-between">
+        <div class="flex items-center gap-2.5">
+          <div class="login-brand-mark">
+            <DocMindMark :size="19" />
           </div>
+          <span class="login-brand-name">DocMind</span>
         </div>
 
-        <h1 class="text-4xl font-bold text-white leading-tight login-stagger" style="--stagger: 120ms">
-          {{ t('login.brandHeadline') }}
-        </h1>
-        <p class="mt-4 max-w-sm text-base text-slate-400 leading-relaxed login-stagger" style="--stagger: 240ms">
-          {{ t('login.brandSubtitle') }}
-        </p>
+        <div class="max-w-[540px]">
+          <h1 class="login-headline login-stagger" style="--stagger: 80ms">
+            {{ t('login.brandHeadline') }}
+          </h1>
+          <p class="login-subtitle login-stagger" style="--stagger: 160ms">
+            {{ t('login.brandSubtitle') }}
+          </p>
 
-        <ul class="mt-10 space-y-3 text-left login-stagger" style="--stagger: 360ms">
-          <li
-            v-for="feature in brandFeatures"
-            :key="feature"
-            class="flex items-center gap-3 text-sm text-slate-300"
-          >
-            <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-sky-400/30 bg-sky-400/10 text-sky-300">
-              <svg viewBox="0 0 16 16" fill="none" class="h-3.5 w-3.5" aria-hidden="true">
-                <path d="m3.5 8.5 3 3 6-7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            </span>
-            {{ feature }}
-          </li>
-        </ul>
+          <ul class="login-features login-stagger" style="--stagger: 240ms">
+            <li
+              v-for="feature in brandFeatures"
+              :key="feature"
+              class="login-feature"
+            >
+              <span class="login-feature-check" aria-hidden="true">
+                <svg viewBox="0 0 16 16" fill="none" class="h-3.5 w-3.5">
+                  <path d="m3.5 8.5 3 3 6-7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+              <span>{{ feature }}</span>
+            </li>
+          </ul>
+        </div>
+
+        <div class="login-brand-foot" aria-hidden="true">
+          <span class="login-brand-rule"></span>
+        </div>
       </div>
+    </aside>
 
-      <!-- 装饰光晕 -->
-      <div class="absolute -bottom-24 -right-20 w-72 h-72 bg-sky-500/10 rounded-full blur-3xl"></div>
-      <div class="absolute top-1/4 -left-16 w-48 h-48 bg-blue-500/10 rounded-full blur-3xl"></div>
-    </div>
-
-    <!-- 右侧：表单（卡片式表单 + 顶部渐变条，取园林项目登录卡的构图） -->
-    <div class="flex-1 flex items-center justify-center p-6 md:p-12 bg-[#fafafa] dark:bg-gray-950">
-      <div class="w-full max-w-md">
-        <div class="login-form-card relative overflow-hidden rounded-3xl border border-slate-200/70 bg-white/95 p-7 shadow-xl backdrop-blur-xl dark:border-slate-800 dark:bg-slate-900/90 md:p-10 login-card-animate">
-          <div class="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-sky-500 via-blue-500 to-sky-400"></div>
-          <div class="md:hidden text-center mb-8">
-          <div class="w-14 h-14 rounded-2xl bg-blue-700 text-white ring-1 ring-blue-800/20 shadow-sm flex items-center justify-center mx-auto mb-4">
-            <DocMindMark :size="31" />
+    <!-- 右侧：表单（纯白纸面 + 极轻发丝线，无卡片重阴影） -->
+    <main class="login-form-panel flex-1 flex items-center justify-center p-6 md:p-10">
+      <div class="login-card w-full max-w-[420px] login-card-animate">
+        <div class="md:hidden text-center mb-8">
+          <div class="login-mobile-mark">
+            <DocMindMark :size="26" />
           </div>
-          <h1 class="text-2xl font-bold text-slate-900 dark:text-white">DocMind</h1>
-          <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">{{ t('login.brandHeadline') }}</p>
+          <div class="text-xl font-semibold tracking-tight text-[#1d1d1f] dark:text-white">DocMind</div>
+          <p class="mt-1 text-xs text-[#6e6e73] dark:text-slate-400">{{ t('login.brandHeadline') }}</p>
         </div>
 
-        <div class="mb-8 text-center md:text-left">
-          <h2 class="text-2xl font-bold text-slate-900 dark:text-white mb-2">
+        <div class="login-heading-block">
+          <h2 class="login-heading">
             {{ isRegister ? t('login.createAccount') : t('login.welcomeBack') }}
           </h2>
-          <p class="text-slate-500 dark:text-slate-400 text-sm">
+          <p class="login-desc">
             {{ isRegister ? t('login.registerDesc') : t('login.loginDesc') }}
           </p>
         </div>
 
-        <div class="space-y-5">
+        <div class="space-y-4">
           <n-form
             ref="formRef"
             :model="form"
@@ -86,10 +76,10 @@
                 :placeholder="t('login.usernamePlaceholder')"
                 clearable
                 data-testid="login-username"
-                class="login-input !rounded-xl"
+                class="login-input"
               >
                 <template #prefix>
-                  <n-icon class="text-slate-400"><UserOutline /></n-icon>
+                  <n-icon class="login-input-icon"><UserOutline /></n-icon>
                 </template>
               </n-input>
             </n-form-item>
@@ -99,10 +89,10 @@
                 v-model:value="form.email"
                 :placeholder="t('login.emailPlaceholder')"
                 clearable
-                class="login-input !rounded-xl"
+                class="login-input"
               >
                 <template #prefix>
-                  <n-icon class="text-slate-400"><MailOutline /></n-icon>
+                  <n-icon class="login-input-icon"><MailOutline /></n-icon>
                 </template>
               </n-input>
             </n-form-item>
@@ -115,10 +105,10 @@
                 show-password-on="click"
                 clearable
                 data-testid="login-password"
-                class="login-input !rounded-xl"
+                class="login-input"
               >
                 <template #prefix>
-                  <n-icon class="text-slate-400"><LockClosedOutline /></n-icon>
+                  <n-icon class="login-input-icon"><LockClosedOutline /></n-icon>
                 </template>
               </n-input>
             </n-form-item>
@@ -134,11 +124,11 @@
                 :placeholder="useMfaRecovery ? t('login.recoveryCodePlaceholder') : t('login.mfaCodePlaceholder')"
                 clearable
                 data-testid="login-mfa-code"
-                class="login-input !rounded-xl"
+                class="login-input"
                 @keyup.enter="handleSubmit"
               >
                 <template #prefix>
-                  <n-icon class="text-slate-400"><KeyOutline /></n-icon>
+                  <n-icon class="login-input-icon"><KeyOutline /></n-icon>
                 </template>
               </n-input>
             </n-form-item>
@@ -149,7 +139,7 @@
               <span>{{ t('login.mfaRequiredHint') }}</span>
               <button
                 type="button"
-                class="font-semibold text-slate-700 hover:underline dark:text-slate-200"
+                class="login-mfa-toggle"
                 data-testid="login-mfa-toggle-recovery"
                 @click="toggleMfaRecovery"
               >
@@ -160,7 +150,7 @@
             <div v-if="!isRegister" class="flex justify-end -mt-2">
               <router-link
                 to="/forgot-password"
-                class="text-sm text-blue-600 hover:underline dark:text-blue-400"
+                class="login-forgot"
                 data-testid="login-forgot-password"
               >
                 {{ t('login.forgotPassword') }}
@@ -176,7 +166,7 @@
                 block
                 attr-type="submit"
                 data-testid="login-submit"
-                class="!rounded-xl !h-12 !font-semibold login-cta press focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-slate-900"
+                class="login-cta press"
               >
                 {{ isRegister ? t('login.register') : t('login.login') }}
               </n-button>
@@ -186,10 +176,10 @@
           <!-- 企业 SSO：输入组织 ID（或从 ?sso=<org> 链接进入）跳转后端 OIDC start。 -->
           <div
             v-if="!isRegister"
-            class="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-900/40"
+            class="login-sso"
           >
-            <div class="flex items-center gap-2 text-sm font-medium text-slate-700 dark:text-slate-200">
-              <n-icon class="text-blue-600 dark:text-blue-400"><BusinessOutline /></n-icon>
+            <div class="login-sso-head">
+              <n-icon class="text-[#0071e3] dark:text-blue-400"><BusinessOutline /></n-icon>
               <span>{{ t('sso.loginTitle') }}</span>
             </div>
             <div class="flex flex-col gap-2 sm:flex-row">
@@ -198,10 +188,12 @@
                 :placeholder="t('sso.orgPlaceholder')"
                 clearable
                 data-testid="sso-org-input"
+                class="login-input login-input--sm"
                 @keyup.enter="startSso"
               />
               <n-button
                 secondary
+                class="login-sso-btn"
                 :disabled="!ssoOrgId.trim()"
                 data-testid="sso-start"
                 @click="startSso"
@@ -209,7 +201,7 @@
                 {{ t('sso.loginButton') }}
               </n-button>
             </div>
-            <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('sso.loginHint') }}</p>
+            <p class="login-sso-hint">{{ t('sso.loginHint') }}</p>
             <p
               v-if="ssoError"
               class="text-xs font-medium text-red-600 dark:text-red-400"
@@ -219,49 +211,43 @@
             </p>
           </div>
 
-          <div class="text-center text-sm text-slate-500 dark:text-slate-400">
+          <div class="login-switch">
             {{ isRegister ? t('login.hasAccount') : t('login.noAccount') }}
             <button
               type="button"
               data-testid="login-toggle-mode"
-              class="ml-1 inline-flex min-h-11 items-center border-0 bg-transparent px-1 font-semibold text-slate-800 hover:underline dark:text-slate-200"
+              class="login-switch-btn"
               @click.prevent="toggleMode"
             >
               {{ isRegister ? t('login.goToLogin') : t('login.goToRegister') }}
             </button>
           </div>
 
-          <div v-if="!isRegister && demoMode === 'true'" class="pt-6 border-t border-slate-200 dark:border-slate-800">
-            <div class="rounded-xl bg-slate-100 dark:bg-slate-800/50 p-4 text-sm text-slate-600 dark:text-slate-400">
-              <p class="font-medium text-slate-700 dark:text-slate-300 mb-1">
+          <div v-if="!isRegister && demoMode === 'true'" class="login-demo">
+            <div class="login-demo-card">
+              <p class="login-demo-title">
                 {{ t('login.demoAccountsTitle') }}
               </p>
-              <p>{{ demoAccounts.length ? t('login.demoAccountsHint') : t('login.demoDesc') }}</p>
-              <div v-if="demoAccounts.length" class="mt-3 flex flex-col gap-2">
+              <p class="login-demo-hint">{{ demoAccounts.length ? t('login.demoAccountsHint') : t('login.demoDesc') }}</p>
+              <div v-if="demoAccounts.length" class="login-demo-list">
                 <button
                   v-for="account in demoAccounts"
                   :key="account.username"
                   type="button"
-                  class="group flex w-full items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-left transition-all hover:-translate-y-px hover:border-blue-300 hover:shadow-md hover:shadow-blue-500/5 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900/60 dark:hover:border-blue-500/50 dark:hover:bg-blue-500/10"
+                  class="login-demo-row"
                   :disabled="loading"
                   :data-testid="`demo-login-${account.username}`"
                   @click="quickLogin(account)"
                 >
-                  <span class="min-w-0">
-                    <span class="flex items-center gap-2">
-                      <span class="truncate text-sm font-semibold text-slate-800 dark:text-slate-100">
-                        {{ account.label }}
-                      </span>
-                      <span class="shrink-0 rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
-                        {{ t('login.demoTag') }}
-                      </span>
+                  <span class="login-demo-main">
+                    <span class="login-demo-name-line">
+                      <span class="login-demo-name">{{ account.label }}</span>
+                      <span class="login-demo-tag">{{ t('login.demoTag') }}</span>
                     </span>
-                    <span class="mt-0.5 block truncate text-xs text-slate-500 dark:text-slate-400">
-                      {{ account.description || account.username }}
-                    </span>
+                    <span class="login-demo-desc">{{ account.description || account.username }}</span>
                   </span>
-                  <span class="shrink-0 text-xs font-medium text-blue-600 dark:text-blue-400">
-                    {{ t('login.quickLogin') }} →
+                  <span class="login-demo-cta">
+                    {{ t('login.quickLogin') }} <span aria-hidden="true">→</span>
                   </span>
                 </button>
               </div>
@@ -270,15 +256,14 @@
         </div>
 
         <!-- 页脚法务链接：DOM 顺序放在表单之后（Tab 先到主任务），移动端也可见 -->
-        <div class="mt-6 text-center text-xs text-slate-500 dark:text-slate-400">
+        <div class="login-legal">
           &copy; DocMind ·
-          <a :href="PRIVACY_URL" class="text-slate-500 hover:text-slate-700 hover:underline underline-offset-2 transition-colors dark:text-slate-400 dark:hover:text-slate-200">{{ t('login.privacy') }}</a>
+          <a :href="PRIVACY_URL" class="login-legal-link">{{ t('login.privacy') }}</a>
           ·
-          <a :href="TERMS_URL" class="text-slate-500 hover:text-slate-700 hover:underline underline-offset-2 transition-colors dark:text-slate-400 dark:hover:text-slate-200">{{ t('login.terms') }}</a>
+          <a :href="TERMS_URL" class="login-legal-link">{{ t('login.terms') }}</a>
         </div>
       </div>
-    </div>
-  </div>
+    </main>
   </div>
 </template>
 
@@ -515,113 +500,415 @@ const quickLogin = async (account: DemoAccount) => {
 </script>
 
 <style scoped>
-/* 品牌区：深墨蓝径向渐变 + 证据蓝顶光（保留 DocMind 蓝系，不照搬园林绿）。 */
-.login-brand-panel {
-  background:
-    radial-gradient(circle at 78% 12%, rgba(37, 99, 235, 0.28) 0%, transparent 42%),
-    radial-gradient(circle at 30% 42%, #10304f 0%, #0a1b30 48%, #030712 100%);
+/* Apple-like 登录页：浅灰纸面 + 纯白表单面 + 发丝线分隔，单一动作蓝 #0071e3。 */
+.login-page {
+  background: var(--c-bg);
+  color: var(--c-text-1);
 }
 
-/* 细网格：给深墨蓝一点「证据纸」的结构感，而非纯色块 */
+.login-brand-panel {
+  background: #f5f5f7;
+  border-right: 1px solid var(--c-hairline);
+}
 .login-brand-panel::before {
   content: '';
   position: absolute;
   inset: 0;
-  background-image:
-    linear-gradient(rgba(148, 163, 184, 0.07) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(148, 163, 184, 0.07) 1px, transparent 1px);
-  background-size: 44px 44px;
-  mask-image: radial-gradient(circle at 50% 40%, black 0%, transparent 78%);
+  background: radial-gradient(70% 55% at 18% 0%, rgba(255, 255, 255, 0.95) 0%, rgba(255, 255, 255, 0) 72%);
   pointer-events: none;
 }
-
-/* 漂移光晕：慢速、低透明度，只作氛围不抢表单 */
-.login-brand-panel::after {
-  content: '';
-  position: absolute;
-  width: 420px;
-  height: 420px;
-  left: -120px;
-  top: 52%;
-  background: radial-gradient(circle, rgba(56, 189, 248, 0.16) 0%, transparent 65%);
-  filter: blur(10px);
-  animation: login-drift 16s ease-in-out infinite alternate;
-  pointer-events: none;
+.dark .login-brand-panel {
+  background: #0b0b0c;
+  border-right-color: rgba(255, 255, 255, 0.08);
 }
-
-@keyframes login-drift {
-  from {
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  to {
-    transform: translate3d(140px, -80px, 0) scale(1.15);
+.dark .login-brand-panel::before {
+  background: none;
+}
+.login-brand-inner {
+  width: 100%;
+  padding: 48px 52px;
+}
+@media (min-width: 1280px) {
+  .login-brand-inner {
+    padding: 56px 72px;
   }
 }
 
-.login-halo-ring {
-  animation: halo-pulse 7s ease-in-out infinite;
+.login-brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  background: #0071e3;
+  color: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 113, 227, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+.login-brand-name {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--c-text-1);
 }
 
-@keyframes halo-pulse {
-  0%,
-  100% {
-    opacity: 0.35;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.7;
-    transform: scale(1.04);
-  }
+.login-headline {
+  margin: 0;
+  font-size: clamp(32px, 3.1vw, 44px);
+  line-height: 1.1;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+  font-weight: 600;
+  color: var(--c-text-1);
 }
 
-.login-form-card {
-  box-shadow: 0 25px 50px -12px rgba(15, 23, 42, 0.18);
+.login-subtitle {
+  margin-top: 18px;
+  max-width: 440px;
+  font-size: 17px;
+  line-height: 1.65;
+  color: var(--c-text-3);
+  text-wrap: pretty;
+}
+
+.login-features {
+  list-style: none;
+  margin: 40px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.login-feature {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 15px;
+  color: var(--c-text-2);
+}
+.login-feature-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--c-surface);
+  color: #0071e3;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 0 0 1px var(--c-hairline);
+}
+.dark .login-feature-check {
+  color: #64b5ff;
+}
+
+.login-brand-foot {
+  display: flex;
+  align-items: center;
+}
+.login-brand-rule {
+  display: block;
+  width: 36px;
+  height: 1px;
+  background: var(--c-border-strong);
+}
+
+.login-form-panel {
+  background: var(--c-surface);
+}
+.dark .login-form-panel {
+  background: #000000;
+}
+
+.login-mobile-mark {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  margin: 0 auto 16px;
+  border-radius: 13px;
+  background: #0071e3;
+  color: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 113, 227, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+.login-heading-block {
+  margin-bottom: 22px;
+}
+.login-heading {
+  margin: 0 0 8px;
+  font-size: 30px;
+  line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: var(--c-text-1);
+}
+.login-desc {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--c-text-3);
 }
 
 .login-input {
   /* Naive 在根节点内联写入 --n-height:40px（size=large），需 !important 覆盖。 */
   --n-height: 44px !important;
+  --n-border-radius: 12px;
+  --n-border: 1px solid rgba(60, 60, 67, 0.16);
+  --n-border-hover: 1px solid rgba(60, 60, 67, 0.3);
+  --n-border-focus: 1px solid #0071e3;
+  --n-box-shadow-focus: 0 0 0 3px rgba(0, 113, 227, 0.14);
 }
-
-/* 主 CTA 回到动作蓝（此前是 slate-800 灰，与全站 #2563eb 动作色脱节） */
-.login-cta {
-  background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 62%, #1e40af 100%);
-  color: #ffffff;
-  box-shadow: 0 10px 24px -10px rgba(37, 99, 235, 0.6);
-  transition:
-    box-shadow var(--dur-2) var(--ease-out),
-    filter var(--dur-2) var(--ease-out),
-    transform var(--dur-1) var(--ease-spring);
+.login-input--sm {
+  --n-height: 40px !important;
 }
-
-.login-cta:hover {
-  filter: brightness(1.08);
-  box-shadow: 0 14px 30px -10px rgba(37, 99, 235, 0.7);
+.login-input :deep(.n-input__input-el) {
+  font-size: 14.5px;
 }
-
-.dark .login-cta {
-  background: linear-gradient(135deg, #3b82f6 0%, #2563eb 62%, #1d4ed8 100%);
-}
-
-.login-input:focus-within {
-  box-shadow: 0 0 0 3px var(--c-primary-soft);
+.login-input :deep(.n-input__border),
+.login-input :deep(.n-input__state-border) {
   border-radius: 12px;
+}
+.login-input-icon {
+  color: var(--c-text-4);
+  font-size: 16px;
+}
+
+.login-page :deep(.n-form-item) {
+  margin-bottom: 10px;
+}
+.login-page :deep(.n-form-item-label) {
+  padding-bottom: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--c-text-2);
+}
+
+.login-forgot {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--c-primary);
+  text-decoration: none;
+  border-radius: 6px;
+  transition: color 0.15s ease;
+}
+.login-forgot:hover {
+  color: var(--c-primary-strong);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.login-mfa-toggle {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-text-2);
+  cursor: pointer;
+  border-radius: 4px;
+}
+.login-mfa-toggle:hover {
+  color: var(--c-primary);
+}
+
+/* 主 CTA：平涂动作蓝，去掉渐变与重投影 */
+.login-cta {
+  height: 48px !important;
+  border-radius: 12px !important;
+  background: #0071e3;
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 113, 227, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  transition:
+    background-color var(--dur-2) var(--ease-out),
+    transform var(--dur-1) var(--ease-out),
+    box-shadow var(--dur-2) var(--ease-out);
+}
+.login-cta:hover {
+  background: #0077ed;
+  box-shadow: 0 2px 8px rgba(0, 113, 227, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+.login-cta:active {
+  background: #0066cc;
+  transform: scale(0.995);
+}
+
+.login-sso {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--c-hairline);
+  background: var(--c-surface-2);
+}
+.login-sso-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--c-text-1);
+}
+.login-sso-hint {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--c-text-4);
+}
+.login-sso-btn {
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+
+.login-switch {
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--c-text-3);
+}
+.login-switch-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  margin-left: 4px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--c-text-1);
+  font-size: 13.5px;
+  font-weight: 600;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+.login-switch-btn:hover {
+  color: var(--c-primary);
+}
+
+.login-demo {
+  padding-top: 16px;
+  border-top: 1px solid var(--c-hairline);
+}
+.login-demo-card {
+  padding: 14px;
+  border-radius: 16px;
+  border: 1px solid var(--c-hairline);
+  background: var(--c-surface-2);
+}
+.login-demo-title {
+  margin-bottom: 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--c-text-1);
+}
+.login-demo-hint {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--c-text-4);
+}
+.login-demo-list {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.login-demo-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--c-border);
+  background: var(--c-surface);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.2s ease,
+    transform 0.12s ease;
+}
+.login-demo-row:hover {
+  border-color: rgba(0, 113, 227, 0.35);
+  box-shadow: 0 6px 18px -10px rgba(0, 0, 0, 0.2);
+}
+.login-demo-row:active {
+  transform: scale(0.995);
+}
+.login-demo-row:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+.login-demo-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.login-demo-name-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.login-demo-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--c-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.login-demo-tag {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--c-warning-bg);
+  color: var(--c-warning);
+  font-size: 10px;
+  font-weight: 600;
+}
+.login-demo-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--c-text-4);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.login-demo-cta {
+  flex-shrink: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--c-primary);
+  white-space: nowrap;
+}
+
+.login-legal {
+  margin-top: 20px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--c-text-4);
+}
+.login-legal-link {
+  color: inherit;
+  text-decoration: none;
+  border-radius: 4px;
+  transition: color 0.15s ease;
+}
+.login-legal-link:hover {
+  color: var(--c-text-1);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .login-stagger {
-  animation: login-fade-in 0.7s var(--ease-out) both;
+  animation: login-fade-in 0.6s var(--ease-out) both;
   animation-delay: var(--stagger, 0ms);
 }
-
 @media (prefers-reduced-motion: reduce) {
-  .login-halo-ring {
-    animation: none;
-  }
-
-  .login-brand-panel::after {
-    animation: none;
-  }
-
   .login-stagger {
     animation: none;
   }

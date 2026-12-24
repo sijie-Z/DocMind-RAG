@@ -993,7 +993,7 @@ const analyticsBars = computed<AnalyticsBar[]>(() => {
       {
         series: 'views',
         value: point.views,
-        fill: '#2563eb',
+        fill: '#0071e3',
         label: t('publicKb.analytics.views'),
       },
       {
@@ -1217,8 +1217,8 @@ async function copyLink(link: string) {
   color: #e2e8f0;
 }
 .public-kb-btn.primary {
-  border-color: #2563eb;
-  background: #2563eb;
+  border-color: #0071e3;
+  background: #0071e3;
   color: #fff;
 }
 .public-kb-btn.danger {
@@ -1409,7 +1409,7 @@ async function copyLink(link: string) {
   border-radius: 2px;
 }
 .public-kb-analytics-swatch.is-views {
-  background: #2563eb;
+  background: #0071e3;
 }
 .public-kb-analytics-swatch.is-chat {
   background: #047857;

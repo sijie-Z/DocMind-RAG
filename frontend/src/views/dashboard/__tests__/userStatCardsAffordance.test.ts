@@ -36,6 +36,18 @@ vi.mock('@/api/conversation', async (importOriginal) => {
 })
 vi.mock('@/api/monitoring', () => ({ getRAGStats: vi.fn(), getLLMStatus: vi.fn() }))
 vi.mock('@/api/demo', () => ({ seedDemoData: vi.fn() }))
+vi.mock('@/api/knowledge', () => ({
+  getKnowledgeBases: vi.fn().mockResolvedValue({ data: { success: true, data: { data: [], total: 0, page: 1, page_size: 5 } } }),
+}))
+vi.mock('@/api/reviews', () => ({
+  reviewsApi: { list: vi.fn().mockResolvedValue({ data: { success: true, data: { items: [], total: 0 } } }) },
+}))
+vi.mock('@/api/prompt', () => ({
+  getPrompts: vi.fn().mockResolvedValue({ data: [] }),
+}))
+vi.mock('@/api/workflow', () => ({
+  getWorkflows: vi.fn().mockResolvedValue({ data: { success: true, data: { items: [], total: 0 } } }),
+}))
 vi.mock('@/utils/echarts', () => ({
   default: {
     init: vi.fn(() => ({ setOption: vi.fn(), dispose: vi.fn(), resize: vi.fn() })),
@@ -98,7 +110,7 @@ describe('UserDashboard · 统计卡行为与样式一致（C6）', () => {
     await flushPromises()
     await nextTick()
 
-    const statNumbers = wrapper.findAll('p.text-2xl.font-semibold.text-slate-900')
+    const statNumbers = wrapper.findAll('p.stat-value')
     expect(statNumbers.length, '四张统计卡数字应在屏').toBe(4)
 
     const cards = statNumbers.map((n) => n.element.parentElement as HTMLElement)
@@ -118,7 +130,7 @@ describe('UserDashboard · 统计卡行为与样式一致（C6）', () => {
     await flushPromises()
     await nextTick()
 
-    const statNumber = wrapper.find('p.text-2xl.font-semibold.text-slate-900')
+    const statNumber = wrapper.find('p.stat-value')
     await statNumber.trigger('click')
     expect(push).not.toHaveBeenCalled()
 

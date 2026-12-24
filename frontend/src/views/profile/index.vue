@@ -154,8 +154,8 @@
                               :percentage="storageUsage"
                               :height="12"
                               :border-radius="6"
-                              :color="storageUsage > 80 ? '#ef4444' : '#3b82f6'"
-                              rail-color="rgba(59, 130, 246, 0.1)"
+                              :color="storageUsage > 80 ? '#ef4444' : '#0071e3'"
+                              rail-color="rgba(0, 113, 227, 0.1)"
                               processing
                             />
                           </div>

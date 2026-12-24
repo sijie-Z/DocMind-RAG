@@ -1,8 +1,9 @@
 <template>
-  <div class="document-page flex h-full min-h-0 flex-col bg-slate-50 dark:bg-gray-950">
+  <div class="document-page flex h-full min-h-0 flex-col bg-transparent dark:bg-gray-950">
     <div class="min-w-0 flex-1 overflow-y-auto">
-      <div class="mx-auto w-full max-w-5xl px-4 py-5 sm:px-6 md:py-8 lg:px-8">
-        <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
+      <!-- 吸顶工具条：返回 + 分享/下载 -->
+      <div class="sticky top-0 z-20 border-b border-black/[0.05] bg-[#f5f5f7]/85 backdrop-blur-xl dark:border-slate-800 dark:bg-gray-950/85">
+        <div class="mx-auto flex w-full max-w-[960px] flex-wrap items-center justify-between gap-2 px-4 py-2.5 sm:px-6 lg:px-8">
           <n-button quaternary data-testid="document-back" @click="goBack">
             <template #icon><n-icon><ArrowBackOutline /></n-icon></template>
             {{ t('knowledge.documentDetail.back') }}
@@ -33,22 +34,34 @@
             </n-button>
           </div>
         </div>
+      </div>
 
+      <div class="mx-auto w-full max-w-[960px] px-4 pb-16 pt-6 sm:px-6 lg:px-8">
         <div
           v-if="downloadError"
           data-testid="document-download-error"
           role="alert"
-          class="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/30 dark:text-red-300"
+          class="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700 dark:border-red-800 dark:bg-red-900/30 dark:text-red-300"
         >
           {{ downloadError }}
         </div>
 
         <div v-if="loading" data-testid="document-loading" aria-busy="true" class="space-y-4">
-          <div class="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900">
-            <n-skeleton text style="width: 40%" />
-            <n-skeleton class="mt-3" text :repeat="2" />
+          <div class="rounded-[18px] border border-black/[0.06] bg-white p-6 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700 dark:bg-slate-900">
+            <div class="flex items-start gap-4">
+              <div class="h-12 w-12 shrink-0 rounded-[14px] bg-slate-100 dark:bg-slate-800" />
+              <div class="min-w-0 flex-1">
+                <n-skeleton text style="width: 45%" />
+                <n-skeleton class="mt-3" text style="width: 30%" />
+                <div class="mt-4 flex gap-2">
+                  <div class="h-6 w-16 rounded-full bg-slate-100 dark:bg-slate-800" />
+                  <div class="h-6 w-14 rounded-full bg-slate-100 dark:bg-slate-800" />
+                  <div class="h-6 w-20 rounded-full bg-slate-100 dark:bg-slate-800" />
+                </div>
+              </div>
+            </div>
           </div>
-          <div class="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900">
+          <div class="rounded-[18px] border border-black/[0.06] bg-white p-6 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700 dark:bg-slate-900 md:p-9">
             <n-skeleton text :repeat="8" />
           </div>
         </div>
@@ -56,7 +69,7 @@
         <div
           v-else-if="errorKind && !evidenceDetail"
           data-testid="document-error"
-          class="rounded-lg border border-slate-200 bg-white py-10 dark:border-slate-700 dark:bg-slate-900"
+          class="rounded-[18px] border border-black/[0.06] bg-white py-10 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700 dark:bg-slate-900"
         >
           <n-result
             :status="errorKind === 'notFound' ? '404' : errorKind === 'forbidden' ? '403' : '500'"
@@ -75,9 +88,12 @@
         </div>
 
         <template v-else>
-          <header class="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900 md:p-6">
+          <header class="document-paper rounded-[18px] border border-black/[0.06] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700 dark:bg-slate-900 md:p-7">
             <div class="flex items-start gap-4">
-              <div class="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg bg-slate-50 dark:bg-slate-800">
+              <div
+                class="flex h-12 w-12 shrink-0 items-center justify-center rounded-[14px] md:h-14 md:w-14"
+                :style="{ backgroundColor: fileTileColor(detail?.file_type) }"
+              >
                 <n-icon size="26" :color="docIconColor(detail?.file_type)">
                   <DocumentTextOutline v-if="detail?.file_type === 'pdf'" />
                   <DocumentOutline v-else-if="detail?.file_type === 'word'" />
@@ -87,56 +103,59 @@
               <div class="min-w-0 flex-1">
                 <h2
                   data-testid="document-title"
-                  class="break-words text-[22px] font-semibold leading-8 text-slate-900 dark:text-slate-100"
+                  class="break-words text-[22px] font-semibold leading-[1.3] tracking-[-0.02em] text-[#1d1d1f] dark:text-slate-100 md:text-[26px]"
                 >
                   {{ detail?.title || detail?.filename || evidenceDetail?.document.filename || evidenceDetail?.case.title || t('knowledge.documentDetail.titleFallback') }}
                 </h2>
                 <p
                   v-if="detail?.filename && detail.filename !== detail.title"
-                  class="mt-1 truncate text-sm text-slate-500 dark:text-slate-400"
+                  class="mt-1.5 break-all text-sm text-[#6e6e73] dark:text-slate-400"
                 >
                   {{ detail.filename }}
                 </p>
-                <div class="mt-3 flex flex-wrap items-center gap-2">
+                <div class="mt-4 flex flex-wrap items-center gap-1.5">
                   <n-tag v-if="detail" size="small" :type="docStatusType(detail.status)" :bordered="false" round>
                     {{ docStatusLabel(detail.status) }}
                   </n-tag>
-                  <n-tag v-if="detail?.file_type" size="small" quaternary round>
+                  <n-tag v-if="detail?.file_type" size="small" :bordered="false" round class="document-meta-chip">
                     {{ detail.file_type.toUpperCase() }}
                   </n-tag>
-                  <n-tag v-if="detail?.file_size" size="small" quaternary round>
+                  <n-tag v-if="detail?.file_size" size="small" :bordered="false" round class="document-meta-chip">
                     {{ formatFileSize(detail.file_size) }}
                   </n-tag>
-                  <n-tag v-if="detail?.created_at" size="small" quaternary round>
+                  <n-tag v-if="detail?.created_at" size="small" :bordered="false" round class="document-meta-chip">
                     {{ t('knowledge.documentDetail.uploadedAt') }} {{ formatUploadedAt(detail.created_at) }}
                   </n-tag>
-                  <n-tag v-if="chunkTotal" size="small" quaternary round>
+                  <n-tag v-if="chunkTotal" size="small" :bordered="false" round class="document-meta-chip">
                     {{ chunkCountLabel }}
                   </n-tag>
-                  <n-tag v-if="detail?.upload_source || detail?.upload_source_code" size="small" quaternary round>
+                  <n-tag v-if="detail?.upload_source || detail?.upload_source_code" size="small" :bordered="false" round class="document-meta-chip">
                     {{ uploadSourceLabel(detail) }}
                   </n-tag>
                 </div>
               </div>
             </div>
-            <p v-if="detail?.description" class="mt-4 break-words text-sm leading-6 text-slate-600 dark:text-slate-300">
+            <p v-if="detail?.description" class="mt-5 break-words border-t border-black/[0.05] pt-4 text-[15px] leading-7 text-[#424245] dark:border-slate-800 dark:text-slate-300">
               {{ detail.description }}
             </p>
-            <div v-if="tags.length" class="mt-3 flex flex-wrap gap-2">
-              <n-tag v-for="tag in tags" :key="tag" size="small" quaternary round># {{ tag }}</n-tag>
+            <div v-if="tags.length" class="mt-3 flex flex-wrap gap-1.5">
+              <n-tag v-for="tag in tags" :key="tag" size="small" :bordered="false" round class="document-meta-chip"># {{ tag }}</n-tag>
             </div>
             <div
               v-if="contentSummary"
-              class="mt-3 rounded-lg border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs leading-5 text-slate-600 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-300"
+              class="mt-4 rounded-xl border border-black/[0.05] bg-[#fbfbfd] px-4 py-3 text-sm leading-6 text-[#424245] dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-300"
             >
-              <span class="font-medium text-slate-700 dark:text-slate-200">{{ t('knowledge.documentDetail.summaryLabel') }}</span>
+              <div class="mb-1 flex items-center gap-1.5 text-xs font-semibold text-[#6e6e73] dark:text-slate-400">
+                <n-icon size="14"><SparklesOutline /></n-icon>
+                <span>{{ t('knowledge.documentDetail.summaryLabel') }}</span>
+              </div>
               {{ contentSummary }}
             </div>
           </header>
 
           <div
             v-if="detail?.index_pipeline && detail.status === 'failed' && detail.index_pipeline.error_code"
-            class="mt-4 rounded-lg border border-red-200 bg-red-50/60 px-3 py-2 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300"
+            class="mt-4 rounded-xl border border-red-200 bg-red-50/60 px-4 py-2.5 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300"
             role="status"
             data-testid="document-index-pipeline-error"
           >
@@ -169,7 +188,7 @@
             data-testid="document-evidence-banner"
             role="region"
             aria-labelledby="document-evidence-title"
-            class="mt-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900 md:p-5"
+            class="mt-4 rounded-[18px] border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700 dark:bg-slate-900 md:p-5"
           >
             <div v-if="evidenceLoading" class="text-sm text-slate-600 dark:text-slate-300">
               {{ t('knowledge.documentDetail.evidenceLoading') }}
@@ -231,7 +250,7 @@
               </div>
               <div
                 data-testid="document-evidence-quote"
-                class="mt-3 max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-slate-100 bg-slate-50/60 p-3 text-sm leading-6 text-slate-700 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-200"
+                class="mt-3 max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-xl border border-slate-100 bg-slate-50/60 p-4 text-sm leading-7 text-slate-700 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-200"
               >
                 {{ evidenceDetail.evidence.quote }}
               </div>
@@ -257,10 +276,10 @@
             data-testid="document-focus-banner"
             role="status"
             aria-live="polite"
-            class="mt-4 flex flex-wrap items-start gap-3 rounded-lg border border-slate-200 bg-white px-4 py-3 dark:border-slate-700 dark:bg-slate-900"
+            class="mt-4 flex flex-wrap items-start gap-3 rounded-[18px] border border-[#0071e3]/15 bg-[#f2f8ff] px-4 py-3.5 dark:border-blue-900/50 dark:bg-blue-950/30"
           >
             <template v-if="focusFound">
-              <n-icon size="18" class="mt-1 shrink-0 text-blue-600 dark:text-blue-400"><LocateOutline /></n-icon>
+              <n-icon size="18" class="mt-1 shrink-0 text-[#0071e3] dark:text-blue-400"><LocateOutline /></n-icon>
               <div class="min-w-0 flex-1">
                 <p class="text-sm font-medium text-slate-800 dark:text-slate-100">
                   {{ t('knowledge.documentDetail.focusFound') }}
@@ -312,45 +331,53 @@
             {{ t('knowledge.previewTruncated') }}
           </n-alert>
 
-          <section v-if="!errorKind" class="mt-4 overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900">
-            <div class="flex items-center justify-between gap-3 border-b border-slate-100 px-5 py-3 dark:border-slate-800">
-              <h3 class="text-sm font-semibold text-slate-800 dark:text-slate-100">
-                {{ t('knowledge.documentDetail.contentTitle') }}
-              </h3>
-              <span v-if="content" class="shrink-0 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+          <section v-if="!errorKind" class="mt-5 overflow-hidden rounded-[18px] border border-black/[0.06] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700 dark:bg-slate-900">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.05] px-6 py-4 dark:border-slate-800 md:px-9">
+              <div class="flex items-center gap-2">
+                <n-icon size="16" class="text-[#0071e3] dark:text-blue-400"><DocumentTextOutline /></n-icon>
+                <h3 class="text-[15px] font-semibold text-[#1d1d1f] dark:text-slate-100">
+                  {{ t('knowledge.documentDetail.contentTitle') }}
+                </h3>
+              </div>
+              <span v-if="content" class="rounded-full bg-[#f5f5f7] px-2.5 py-1 text-xs tabular-nums text-[#6e6e73] dark:bg-slate-800 dark:text-slate-400">
                 {{ t('knowledge.documentDetail.charCount', { count: content.length }) }}
               </span>
             </div>
             <div
               v-if="content"
               ref="contentEl"
-              class="document-content whitespace-pre-wrap break-words p-5 text-sm leading-7 text-slate-700 dark:text-slate-200 md:p-8"
+              class="document-content whitespace-pre-wrap break-words px-6 py-6 text-[15px] leading-[1.85] text-[#2c2c2e] dark:text-slate-200 md:px-10 md:py-8"
             >
               <template v-for="(segment, index) in segments" :key="index">
                 <mark
                   v-if="segment.focus"
                   data-testid="document-focus"
-                  class="rounded-sm bg-amber-200/70 px-0.5 text-inherit dark:bg-amber-400/30"
+                  class="rounded-[3px] bg-amber-200/70 px-0.5 text-inherit dark:bg-amber-400/30"
                 >{{ segment.text }}</mark>
                 <template v-else>{{ segment.text }}</template>
               </template>
             </div>
-            <div v-else class="p-8">
+            <div v-else class="p-10">
               <n-empty :description="emptyContentHint" />
             </div>
           </section>
 
           <section
             v-if="!evidenceId && detail?.id"
-            class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-5 py-3 dark:border-slate-700 dark:bg-slate-900"
+            class="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[18px] border border-black/[0.06] bg-white px-5 py-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700 dark:bg-slate-900"
           >
-            <div class="min-w-0">
-              <h3 class="text-sm font-semibold text-slate-800 dark:text-slate-100">
-                {{ t('knowledge.chunkBrowser.title') }}
-              </h3>
-              <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                {{ t('knowledge.chunkBrowser.subtitle') }}
-              </p>
+            <div class="flex min-w-0 items-center gap-3">
+              <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] bg-[#eef6ff] text-[#0071e3] dark:bg-blue-900/30 dark:text-blue-400">
+                <n-icon size="18"><LayersOutline /></n-icon>
+              </span>
+              <div class="min-w-0">
+                <h3 class="text-sm font-semibold text-[#1d1d1f] dark:text-slate-100">
+                  {{ t('knowledge.chunkBrowser.title') }}
+                </h3>
+                <p class="mt-0.5 text-xs text-[#6e6e73] dark:text-slate-400">
+                  {{ t('knowledge.chunkBrowser.subtitle') }}
+                </p>
+              </div>
             </div>
             <n-button
               size="small"
@@ -385,7 +412,9 @@ import {
   DocumentOutline,
   DocumentTextOutline,
   DownloadOutline,
-  LocateOutline
+  LayersOutline,
+  LocateOutline,
+  SparklesOutline
 } from '@vicons/ionicons5'
 import {
   getDocumentChunk,
@@ -405,7 +434,7 @@ import { useDedupedMessage } from '@/utils/message'
 import { parseTrustedDownloadUrl } from '@/views/chat/utils/downloadUrl'
 import { docIconColor, docStatusLabel, docStatusType } from './docDisplay'
 import ChunkBrowser from './components/ChunkBrowser.vue'
-import { indexErrorMessage, indexPipelineSummary, indexStageLabel } from './indexPipeline'
+import { indexErrorMessage, indexStageLabel } from './indexPipeline'
 
 type ErrorKind = 'notFound' | 'forbidden' | 'failed'
 
@@ -415,6 +444,18 @@ const { t, locale } = useI18n()
 const message = useDedupedMessage()
 
 const formatUploadedAt = (value?: string | null): string => formatDateTime(value, locale.value)
+
+/** 文件类型图标底托的柔和底色（与 icon 主色同一色系） */
+const FILE_TILE_BG: Record<string, string> = {
+  pdf: '#fff0f0',
+  word: '#eef6ff',
+  excel: '#eefaf1',
+  ppt: '#fff5e9',
+  txt: '#f5f5f7',
+  other: '#f5f5f7'
+}
+const fileTileColor = (fileType: string | null | undefined): string =>
+  FILE_TILE_BG[fileType || ''] || FILE_TILE_BG.other
 
 // 优先使用后端稳定 code；旧响应没有 code 时退回原始展示文案。
 const uploadSourceLabel = (doc: DocumentDetail): string => {
@@ -828,6 +869,17 @@ const handleDownload = async () => {
 <style scoped>
 .document-content {
   text-wrap: pretty;
+  letter-spacing: 0.002em;
+  font-feature-settings: 'kern';
+  scroll-margin-top: 80px;
+}
+.document-meta-chip {
+  background-color: #f5f5f7;
+  color: #6e6e73;
+}
+:global(.dark) .document-meta-chip {
+  background-color: rgba(51, 65, 85, 0.55);
+  color: #cbd5e1;
 }
 @media (max-width: 1024px) {
   .document-page :deep(.n-button) {

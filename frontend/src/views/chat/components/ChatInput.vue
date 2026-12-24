@@ -1,5 +1,5 @@
 <template>
-  <footer class="absolute bottom-0 left-0 right-0 p-4 md:p-6 bg-gradient-to-t from-gray-50 via-gray-50 to-transparent dark:from-gray-950 dark:via-gray-950 transition-colors duration-300">
+  <footer class="absolute bottom-0 left-0 right-0 z-10 px-4 pb-3 pt-2 sm:px-6 md:pb-4 bg-gradient-to-t from-[#f5f5f7] via-[#f5f5f7]/95 to-transparent dark:from-gray-950 dark:via-gray-950/95 transition-colors duration-300">
     <div class="max-w-3xl mx-auto relative">
       <!-- Stop generation button（仅生成期间/最短可见窗口内渲染；E2E 以 count=0 判定已结束） -->
       <div
@@ -10,7 +10,7 @@
           round
           size="small"
           data-testid="chat-stop"
-          class="shadow-lg border-red-200 dark:border-red-900/30 text-red-500 bg-white/90 dark:bg-gray-800/90 backdrop-blur-sm"
+          class="!bg-white/95 dark:!bg-gray-800/95 border border-black/[0.08] dark:border-gray-700 shadow-[0_4px_16px_rgba(0,0,0,0.10)] text-[#d70015] backdrop-blur-md"
           @click="$emit('stopGeneration')"
         >
           <template #icon><n-icon><StopCircleOutline /></n-icon></template>
@@ -18,7 +18,7 @@
         </n-button>
       </div>
 
-      <div class="composer-card bg-white dark:bg-gray-800 rounded-2xl shadow-[0_8px_30px_rgb(0,0,0,0.08)] border border-gray-200 dark:border-gray-700 p-2 transition-all duration-300 focus-within:shadow-[0_8px_30px_rgb(0,0,0,0.12)] focus-within:border-primary-300 dark:focus-within:border-primary-700">
+      <div class="composer-card bg-white dark:bg-gray-800 rounded-[20px] shadow-[0_4px_20px_rgba(0,0,0,0.05)] border border-black/[0.08] dark:border-gray-700 p-2.5 transition-all duration-200 focus-within:shadow-[0_6px_24px_rgba(0,113,227,0.10)] focus-within:border-[#0071e3]/45 dark:focus-within:border-primary-700">
         <!-- Attached files -->
         <div v-if="attachedFiles.length > 0" class="flex flex-wrap gap-2 px-3 pt-2 items-center">
           <div v-for="(file, index) in attachedFiles" :key="index"
@@ -86,7 +86,7 @@
           :autosize="{ minRows: 1, maxRows: 6 }"
           :bordered="false"
           data-testid="chat-input"
-          class="text-base px-2 py-1 !bg-transparent text-gray-900 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500"
+          class="chat-textarea text-[16px] sm:text-[15px] leading-relaxed px-2 py-1 !bg-transparent text-[#1d1d1f] dark:text-gray-100"
           @keydown.enter.prevent="onKeydown"
           :disabled="isLoading"
         />
@@ -101,11 +101,11 @@
           {{ t('chat.slashCommandsAgentOnly') }}
         </div>
 
-        <div class="mt-2 flex items-center justify-between gap-2 px-2 pb-1">
-          <div class="chat-toolbar flex min-w-0 flex-1 flex-wrap items-center gap-1.5 sm:gap-2">
+        <div class="mt-1.5 flex items-center justify-between gap-2 px-1.5 pb-0.5">
+          <div class="chat-toolbar flex min-w-0 flex-1 flex-wrap items-center gap-0.5 sm:gap-1.5">
             <n-tooltip trigger="hover">
               <template #trigger>
-                <n-button size="tiny" quaternary circle class="text-gray-400 hover:text-primary-600 dark:hover:text-primary-400" :aria-label="t('chat.uploadFile')" @click="$emit('triggerFileUpload')">
+                <n-button size="tiny" quaternary circle class="text-[#6e6e73] hover:text-[#0071e3] hover:bg-[#0071e3]/5 dark:text-gray-400" :aria-label="t('chat.uploadFile')" @click="$emit('triggerFileUpload')">
                   <template #icon><n-icon size="18"><AttachOutline /></n-icon></template>
                 </n-button>
               </template>
@@ -114,30 +114,30 @@
 
             <!-- 移动端只留状态点（完整状态走 aria-label / 桌面文字），避免控制条撑破 375px -->
             <span
-              class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2 py-1 text-xs font-medium sm:px-2.5"
+              class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-1 py-0.5 text-[11px] font-medium sm:px-2.5 sm:py-1"
               data-testid="connection-status"
               role="status"
               aria-live="polite"
               :aria-label="`${useSSE ? 'SSE ' : ''}${connectionStatusText}`"
               :class="connectionStatus === 'connected'
-                ? 'bg-emerald-50 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800/50'
+                ? 'bg-emerald-50/80 dark:bg-emerald-900/20 text-emerald-700 dark:text-emerald-400 border-emerald-200/80 dark:border-emerald-800/50'
                 : (connectionStatus === 'connecting'
-                ? 'bg-amber-50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-400 border-amber-200 dark:border-amber-800/50'
+                ? 'bg-amber-50 dark:bg-amber-900/20 text-amber-700 dark:text-amber-400 border-amber-200/80 dark:border-amber-800/50'
                 : (connectionStatus === 'error'
-                ? 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400 border-red-200 dark:border-red-800/50'
-                : 'bg-gray-50 dark:bg-gray-900/20 text-gray-600 dark:text-gray-400 border-gray-200 dark:border-gray-700/50'))"
+                ? 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-400 border-red-200/80 dark:border-red-800/50'
+                : 'bg-gray-50 dark:bg-gray-900/60 text-gray-600 dark:text-gray-400 border-gray-200/80 dark:border-gray-700'))"
             >
               <span
-                class="w-2 h-2 rounded-full shrink-0"
-                :class="connectionStatus === 'connected' ? 'bg-emerald-500 animate-pulse' : connectionStatus === 'connecting' ? 'bg-amber-500 animate-pulse' : connectionStatus === 'error' ? 'bg-red-500' : 'bg-gray-400'"
+                class="w-1.5 h-1.5 rounded-full shrink-0"
+                :class="connectionStatus === 'connected' ? 'bg-[#34c759]' : connectionStatus === 'connecting' ? 'bg-amber-500 animate-pulse' : connectionStatus === 'error' ? 'bg-red-500' : 'bg-gray-400'"
               ></span>
-              <span>{{ useSSE ? 'SSE ' : '' }}{{ connectionStatusText }}</span>
+              <span class="hidden sm:inline">{{ useSSE ? 'SSE ' : '' }}{{ connectionStatusText }}</span>
             </span>
 
             <n-popover trigger="hover" placement="top">
               <template #trigger>
-                <n-button size="tiny" quaternary circle :aria-label="t('chat.streamResponse')" :aria-pressed="useStream" :class="useStream ? 'text-primary-600 dark:text-primary-400' : 'text-gray-400'">
-                  <template #icon><n-icon size="18"><FlashOutline /></n-icon></template>
+                <n-button size="tiny" quaternary circle :aria-label="t('chat.streamResponse')" :aria-pressed="useStream" :class="useStream ? 'text-[#0071e3] hover:bg-[#0071e3]/5' : 'text-[#86868b] hover:text-[#1d1d1f]'">
+                  <template #icon><n-icon size="17"><FlashOutline /></n-icon></template>
                 </n-button>
               </template>
               <div class="flex items-center gap-2">
@@ -155,9 +155,9 @@
                     circle
                     :aria-label="t('chat.privacyMode')"
                     :aria-pressed="privacyMode && orgPrivacyAllowed"
-                    :class="privacyMode && orgPrivacyAllowed ? 'text-green-600 dark:text-green-400' : 'text-gray-400'"
+                    :class="privacyMode && orgPrivacyAllowed ? 'text-[#248a3d] hover:bg-[#248a3d]/5' : 'text-[#86868b] hover:text-[#1d1d1f]'"
                   >
-                    <template #icon><n-icon size="18"><ShieldCheckmarkOutline /></n-icon></template>
+                    <template #icon><n-icon size="17"><ShieldCheckmarkOutline /></n-icon></template>
                   </n-button>
                 </span>
               </template>
@@ -189,9 +189,9 @@
                     circle
                     :aria-label="t('chat.sseMode')"
                     :aria-pressed="useSSE"
-                    :class="useSSE ? 'text-amber-600 dark:text-amber-400' : 'text-gray-400'"
+                    :class="useSSE ? 'text-amber-600 hover:bg-amber-500/5' : 'text-[#86868b] hover:text-[#1d1d1f]'"
                   >
-                    <template #icon><n-icon size="18"><RocketOutline /></n-icon></template>
+                    <template #icon><n-icon size="17"><RocketOutline /></n-icon></template>
                   </n-button>
                 </span>
               </template>
@@ -212,17 +212,17 @@
             <n-button
               size="tiny"
               quaternary
-              class="shrink-0 text-blue-600 dark:text-blue-400"
+              class="shrink-0 rounded-lg font-medium text-[#0071e3] hover:bg-[#0071e3]/5 dark:text-blue-400"
               data-testid="agent-workbench-entry"
               :aria-label="t('chat.openAgentWorkbench')"
               @click="openAgentWorkbench"
             >
-              <template #icon><n-icon size="16"><OpenOutline /></n-icon></template>
+              <template #icon><n-icon size="15"><OpenOutline /></n-icon></template>
               <span class="hidden sm:inline">{{ t('chat.openAgentWorkbench') }}</span>
             </n-button>
             <span
               v-if="!orgPrivacyAllowed"
-              class="hidden max-w-[260px] truncate text-[11px] text-gray-400 md:inline"
+              class="hidden max-w-[260px] truncate text-[11px] text-[#86868b] md:inline"
               data-testid="privacy-policy-note-inline"
             >
               {{ t('chat.orgPrivacyDisabled') }}
@@ -250,7 +250,7 @@
         </div>
       </div>
 
-      <div class="text-center mt-3 text-xs text-gray-500 dark:text-gray-400 hidden sm:block">
+      <div class="text-center mt-2.5 text-[11px] text-[#86868b] dark:text-gray-500 hidden sm:block">
         {{ t('chat.disclaimer') }}
       </div>
     </div>
@@ -321,19 +321,34 @@ const onKeydown = (e: KeyboardEvent) => {
 <style scoped>
 /* 键盘焦点：Naive textarea 内部会吃掉 outline，焦点环画在整张输入卡上 */
 .composer-card:focus-within {
-  outline: 2px solid rgba(37, 99, 235, 0.45);
+  outline: 2px solid rgba(0, 113, 227, 0.35);
   outline-offset: 2px;
 }
 
-/* 移动端触控目标：工具条图标按钮 44×44，发送键加高（视觉密度让位于可点性） */
+/* 输入框占位符与文本基线：Apple 浅灰占位、避免 textarea 自带的额外内边距 */
+.chat-textarea :deep(.n-input-wrapper) {
+  padding-left: 0;
+  padding-right: 0;
+}
+.chat-textarea :deep(.n-input__textarea-el) {
+  line-height: 1.6;
+  color: inherit;
+}
+.chat-textarea :deep(.n-input__textarea-el::placeholder) {
+  color: #86868b;
+}
+
+/* 移动端触控目标：工具条图标按钮 40×40（一行放得下），发送键加高（视觉密度让位于可点性） */
 @media (max-width: 639.98px) {
   .chat-toolbar :deep(.n-button) {
-    height: 44px !important;
-    width: 44px !important;
+    height: 40px !important;
+    width: 40px !important;
   }
   .chat-send.n-button {
     height: 44px !important;
-    min-width: 88px;
+    min-width: 76px;
+    padding-left: 12px !important;
+    padding-right: 12px !important;
   }
 }
 </style>

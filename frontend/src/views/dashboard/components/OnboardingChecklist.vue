@@ -4,21 +4,21 @@
     v-if="statsReady"
     data-testid="onboarding-checklist"
     :aria-busy="statsLoading"
-    class="bg-white dark:bg-gray-800 rounded-2xl border border-blue-100 dark:border-blue-900/40 shadow-sm overflow-hidden"
+    class="onboarding-card"
   >
     <!-- 折叠态（跳过之后）：保留进度与再次查看入口 -->
     <div
       v-if="showCollapsed"
       data-testid="onboarding-collapsed"
-      class="flex flex-wrap items-center justify-between gap-3 px-5 py-4"
+      class="onboarding-collapsed"
     >
       <div class="flex items-center gap-3 min-w-0">
-        <div class="w-9 h-9 rounded-xl bg-blue-50 dark:bg-blue-900/30 flex items-center justify-center flex-shrink-0">
-          <n-icon size="20" class="text-blue-600 dark:text-blue-400"><RocketOutline /></n-icon>
+        <div class="onboarding-icon">
+          <n-icon size="19"><RocketOutline /></n-icon>
         </div>
         <div class="min-w-0">
-          <p class="font-semibold text-gray-900 dark:text-white truncate">{{ t('dashboard.onboarding.title') }}</p>
-          <p class="text-xs text-gray-500 dark:text-gray-400 truncate">
+          <p class="onboarding-title truncate">{{ t('dashboard.onboarding.title') }}</p>
+          <p class="onboarding-sub truncate">
             <span data-testid="onboarding-progress">{{ progressText }}</span>
             · {{ allDone ? t('dashboard.onboarding.completedHint') : t('dashboard.onboarding.skippedHint') }}
           </p>
@@ -31,18 +31,18 @@
 
     <!-- 展开态：4 步清单 -->
     <div v-else data-testid="onboarding-steps">
-      <div class="px-5 py-4 border-b border-gray-100 dark:border-gray-700 flex flex-wrap items-start justify-between gap-3">
-        <div class="flex items-center gap-3">
-          <div class="w-9 h-9 rounded-xl bg-blue-100 dark:bg-blue-900/30 flex items-center justify-center flex-shrink-0">
-            <n-icon size="20" class="text-blue-600 dark:text-blue-400"><RocketOutline /></n-icon>
+      <div class="onboarding-head">
+        <div class="flex items-center gap-3 min-w-0">
+          <div class="onboarding-icon">
+            <n-icon size="19"><RocketOutline /></n-icon>
           </div>
-          <div>
-            <h3 class="font-semibold text-gray-900 dark:text-white">{{ t('dashboard.onboarding.title') }}</h3>
-            <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('dashboard.onboarding.subtitle') }}</p>
+          <div class="min-w-0">
+            <h3 class="onboarding-title truncate">{{ t('dashboard.onboarding.title') }}</h3>
+            <p class="onboarding-sub truncate">{{ t('dashboard.onboarding.subtitle') }}</p>
           </div>
         </div>
-        <div class="flex items-center gap-3">
-          <span data-testid="onboarding-progress" class="text-sm font-medium text-blue-600 dark:text-blue-400">
+        <div class="onboarding-actions">
+          <span data-testid="onboarding-progress" class="onboarding-progress">
             {{ progressText }}
           </span>
           <!-- T8：父级统计刷新在途时局部 loading；块本身保持挂载，重试入口不消失 -->
@@ -51,7 +51,7 @@
             data-testid="onboarding-refreshing"
             role="status"
             aria-live="polite"
-            class="flex items-center gap-1 text-xs text-gray-400"
+            class="onboarding-refreshing"
           >
             <n-spin :size="14" aria-hidden="true" />
             {{ t('common.loading') }}
@@ -65,28 +65,26 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 p-4">
+      <div class="onboarding-grid">
         <div
           v-for="(step, idx) in steps"
           :key="step.key"
           :data-testid="`onboarding-step-${step.key}`"
           :data-done="step.done ? 'true' : 'false'"
-          class="rounded-xl border p-4 flex flex-col gap-2 transition-colors"
-          :class="step.done
-            ? 'border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/60 dark:bg-emerald-900/10'
-            : 'border-gray-100 dark:border-gray-700 bg-gray-50/60 dark:bg-gray-700/30'"
+          class="onboarding-step"
+          :class="{ 'is-done': step.done }"
         >
-          <div class="flex items-center justify-between">
-            <span class="text-xs font-medium text-gray-400">
+          <div class="onboarding-step-top">
+            <span class="onboarding-step-index">
               {{ t('dashboard.onboarding.stepLabel', { index: idx + 1 }) }}
             </span>
-            <n-icon :size="20" :class="step.done ? 'text-emerald-500' : 'text-gray-300 dark:text-gray-600'">
+            <n-icon :size="19" :class="step.done ? 'onboarding-step-check is-done' : 'onboarding-step-check'">
               <CheckmarkCircleOutline v-if="step.done" />
               <EllipseOutline v-else />
             </n-icon>
           </div>
-          <p class="font-semibold text-sm text-gray-900 dark:text-white">{{ step.title }}</p>
-          <p class="text-xs text-gray-500 dark:text-gray-400 flex-1">{{ step.desc }}</p>
+          <p class="onboarding-step-title">{{ step.title }}</p>
+          <p class="onboarding-step-desc">{{ step.desc }}</p>
           <n-button
             v-if="step.route && !step.done"
             size="tiny"
@@ -97,10 +95,10 @@
           >
             {{ step.action }}
           </n-button>
-          <span v-else-if="step.key === 'model' && !step.done" class="text-xs text-amber-600 dark:text-amber-400">
+          <span v-else-if="step.key === 'model' && !step.done" class="onboarding-step-hint">
             {{ modelStatusText }}
           </span>
-          <span v-else-if="step.done" class="text-xs font-medium text-emerald-600 dark:text-emerald-400">
+          <span v-else-if="step.done" class="onboarding-step-done">
             {{ t('dashboard.onboarding.done') }}
           </span>
         </div>
@@ -271,3 +269,153 @@ const progressText = computed(() =>
   t('dashboard.onboarding.progress', { done: doneCount.value, total: steps.value.length }),
 )
 </script>
+
+<style scoped>
+.onboarding-card {
+  border-radius: 18px;
+  border: 1px solid var(--c-border);
+  background: var(--c-surface);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+.onboarding-collapsed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+}
+.onboarding-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  border-radius: 11px;
+  background: var(--c-accent-bg);
+  color: var(--c-primary);
+}
+.onboarding-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--c-text-1);
+}
+.onboarding-sub {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--c-text-4);
+}
+.onboarding-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--c-hairline);
+}
+.onboarding-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.onboarding-progress {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--c-primary-soft);
+  color: var(--c-primary);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.onboarding-refreshing {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--c-text-4);
+}
+.onboarding-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  padding: 16px 18px 18px;
+}
+@media (max-width: 1279px) {
+  .onboarding-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 767px) {
+  .onboarding-grid {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 14px;
+  }
+  .onboarding-head,
+  .onboarding-collapsed {
+    padding: 14px;
+  }
+}
+.onboarding-step {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--c-hairline);
+  background: var(--c-surface-2);
+  min-width: 0;
+  transition:
+    border-color var(--dur-2) var(--ease-out),
+    background-color var(--dur-2) var(--ease-out);
+}
+.onboarding-step.is-done {
+  border-color: rgba(26, 127, 55, 0.2);
+  background: var(--c-success-bg);
+}
+.onboarding-step-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.onboarding-step-index {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--c-text-4);
+}
+.onboarding-step-check {
+  color: var(--c-text-5);
+}
+.onboarding-step-check.is-done {
+  color: var(--c-success);
+}
+.onboarding-step-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  color: var(--c-text-1);
+}
+.onboarding-step-desc {
+  flex: 1 1 auto;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--c-text-3);
+}
+.onboarding-step-hint {
+  font-size: 12px;
+  color: var(--c-warning);
+}
+.onboarding-step-done {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--c-success);
+}
+</style>

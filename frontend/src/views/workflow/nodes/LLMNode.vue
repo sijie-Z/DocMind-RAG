@@ -32,7 +32,7 @@ const props = defineProps<{
 
 const colorMap: Record<string, { border: string; bg: string; text: string; ring: string }> = {
   green: { border: 'border-green-400 dark:border-green-500', bg: 'bg-green-100 dark:bg-green-900/30', text: 'text-green-500', ring: '#4ade80' },
-  blue: { border: 'border-blue-400 dark:border-blue-500', bg: 'bg-blue-100 dark:bg-blue-900/30', text: 'text-blue-500', ring: '#60a5fa' },
+  blue: { border: 'border-blue-400 dark:border-blue-500', bg: 'bg-blue-100 dark:bg-blue-900/30', text: 'text-blue-500', ring: '#4da8ff' },
   orange: { border: 'border-orange-400 dark:border-orange-500', bg: 'bg-orange-100 dark:bg-orange-900/30', text: 'text-orange-500', ring: '#fb923c' },
   sky: { border: 'border-sky-400 dark:border-sky-500', bg: 'bg-sky-100 dark:bg-sky-900/30', text: 'text-sky-500', ring: '#7dd3fc' },
 }

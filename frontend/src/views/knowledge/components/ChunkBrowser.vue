@@ -1,26 +1,26 @@
 <template>
   <section
-    class="mt-4 overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900"
+    class="mt-4 overflow-hidden rounded-[18px] border border-black/[0.06] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700 dark:bg-slate-900"
     data-testid="chunk-browser"
     aria-labelledby="chunk-browser-title"
   >
-    <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-3 dark:border-slate-800">
+    <div class="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.05] px-6 py-4 dark:border-slate-800">
       <div class="min-w-0">
-        <h3 id="chunk-browser-title" class="text-sm font-semibold text-slate-800 dark:text-slate-100">
+        <h3 id="chunk-browser-title" class="text-[15px] font-semibold text-[#1d1d1f] dark:text-slate-100">
           {{ t('knowledge.chunkBrowser.title') }}
         </h3>
-        <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+        <p class="mt-0.5 text-xs text-[#6e6e73] dark:text-slate-400">
           {{ t('knowledge.chunkBrowser.subtitle') }}
         </p>
       </div>
-      <span v-if="total" class="shrink-0 text-xs tabular-nums text-slate-500 dark:text-slate-400">
+      <span v-if="total" class="shrink-0 rounded-full bg-[#f5f5f7] px-2.5 py-1 text-xs tabular-nums text-[#6e6e73] dark:bg-slate-800 dark:text-slate-400">
         {{ t('knowledge.chunkBrowser.total', { count: total }) }}
       </span>
     </div>
 
-    <div class="flex flex-wrap items-end gap-3 border-b border-slate-100 px-5 py-3 dark:border-slate-800">
-      <label class="flex min-w-[180px] flex-1 flex-col gap-1">
-        <span class="text-xs text-slate-600 dark:text-slate-300">{{ t('knowledge.chunkBrowser.search') }}</span>
+    <div class="flex flex-wrap items-end gap-3 border-b border-black/[0.05] bg-[#fbfbfd] px-6 py-4 dark:border-slate-800 dark:bg-slate-900/40">
+      <label class="flex min-w-[200px] flex-1 flex-col gap-1.5">
+        <span class="text-xs font-medium text-[#6e6e73] dark:text-slate-300">{{ t('knowledge.chunkBrowser.search') }}</span>
         <n-input
           v-model:value="searchInput"
           size="small"
@@ -30,8 +30,8 @@
           @keyup.enter="applyFilters"
         />
       </label>
-      <label class="flex flex-col gap-1">
-        <span class="text-xs text-slate-600 dark:text-slate-300">{{ t('knowledge.chunkBrowser.status') }}</span>
+      <label class="flex flex-col gap-1.5">
+        <span class="text-xs font-medium text-[#6e6e73] dark:text-slate-300">{{ t('knowledge.chunkBrowser.status') }}</span>
         <n-select
           v-model:value="enabledFilter"
           size="small"
@@ -40,8 +40,8 @@
           class="w-32"
         />
       </label>
-      <label class="flex flex-col gap-1">
-        <span class="text-xs text-slate-600 dark:text-slate-300">{{ t('knowledge.chunkBrowser.override') }}</span>
+      <label class="flex flex-col gap-1.5">
+        <span class="text-xs font-medium text-[#6e6e73] dark:text-slate-300">{{ t('knowledge.chunkBrowser.override') }}</span>
         <n-select
           v-model:value="overrideFilter"
           size="small"
@@ -50,7 +50,7 @@
           class="w-32"
         />
       </label>
-      <n-button size="small" secondary data-testid="chunk-browser-apply" @click="applyFilters">
+      <n-button size="small" type="primary" secondary data-testid="chunk-browser-apply" @click="applyFilters">
         {{ t('knowledge.chunkBrowser.apply') }}
       </n-button>
     </div>
@@ -74,40 +74,40 @@
       <n-empty :description="t('knowledge.chunkBrowser.empty')" />
     </div>
 
-    <div v-else class="divide-y divide-slate-100 dark:divide-slate-800">
+    <div v-else class="divide-y divide-black/[0.04] dark:divide-slate-800">
       <article
         v-for="item in items"
         :key="item.chunk_id"
-        class="p-5"
+        class="px-6 py-5"
         data-testid="chunk-browser-row"
       >
         <div class="flex flex-wrap items-center gap-2">
-          <span class="text-sm font-medium tabular-nums text-slate-800 dark:text-slate-100">
+          <span class="text-sm font-semibold tabular-nums text-[#1d1d1f] dark:text-slate-100">
             {{ t('knowledge.chunkBrowser.chunkIndex', { index: item.chunk_index }) }}
           </span>
           <n-tag size="small" :type="item.is_enabled ? 'success' : 'warning'" :bordered="false" round>
             {{ item.is_enabled ? t('knowledge.chunkBrowser.enabled') : t('knowledge.chunkBrowser.disabled') }}
           </n-tag>
-          <n-tag size="small" quaternary round data-testid="chunk-provenance">
+          <n-tag size="small" :bordered="false" round data-testid="chunk-provenance">
             {{ provenanceLabel(item.effective_text_provenance) }}
           </n-tag>
-          <n-tag v-if="item.override_state !== 'none'" size="small" quaternary round>
+          <n-tag v-if="item.override_state !== 'none'" size="small" :bordered="false" round>
             {{ overrideStateLabel(item.override_state) }}
           </n-tag>
-          <span class="text-xs tabular-nums text-slate-500 dark:text-slate-400">
+          <span class="text-xs tabular-nums text-[#86868b] dark:text-slate-400">
             {{ locatorLabel(item) }}
           </span>
         </div>
 
-        <p class="mt-2 whitespace-pre-wrap break-words rounded-md border border-slate-100 bg-slate-50/70 p-3 text-sm leading-6 text-slate-700 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-200">
+        <p class="mt-3 whitespace-pre-wrap break-words rounded-xl border border-black/[0.05] bg-[#fbfbfd] p-4 text-[14px] leading-7 text-[#2c2c2e] dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-200">
           {{ item.indexed_text }}
         </p>
 
-        <details class="mt-2" data-testid="chunk-original-detail">
-          <summary class="cursor-pointer text-xs font-medium text-slate-600 dark:text-slate-300">
+        <details class="mt-2.5" data-testid="chunk-original-detail">
+          <summary class="cursor-pointer text-xs font-medium text-[#6e6e73] dark:text-slate-300">
             {{ t('knowledge.chunkBrowser.originalToggle') }}
           </summary>
-          <p v-if="item.parser_original_available" class="mt-2 whitespace-pre-wrap break-words rounded-md border border-slate-100 p-3 text-xs leading-5 text-slate-600 dark:border-slate-800 dark:text-slate-300">
+          <p v-if="item.parser_original_available" class="mt-2 whitespace-pre-wrap break-words rounded-xl border border-black/[0.05] p-4 text-xs leading-6 text-[#6e6e73] dark:border-slate-800 dark:text-slate-300">
             {{ item.parser_original_text }}
           </p>
           <p v-else class="mt-2 text-xs text-amber-700 dark:text-amber-400">
@@ -183,7 +183,7 @@
       </article>
     </div>
 
-    <div v-if="pages > 1" class="flex justify-end border-t border-slate-100 px-5 py-3 dark:border-slate-800">
+    <div v-if="pages > 1" class="flex justify-end border-t border-black/[0.05] px-6 py-3 dark:border-slate-800">
       <n-pagination
         v-model:page="page"
         :page-count="pages"

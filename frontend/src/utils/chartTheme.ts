@@ -5,13 +5,13 @@ export const CHART_COLORS = {
   secondary: '#10b981',
   warning: '#f59e0b',
   danger: '#ef4444',
-  info: '#3b82f6',
+  info: '#0071e3',
   sky: '#0ea5e9',
   cyan: '#06b6d4',
 }
 
 // 分类序列：无紫/品红，状态色不混入分类色
-export const CHART_CATEGORICAL = ['#2563eb', '#0891b2', '#0f766e', '#15803d', '#b45309', '#475569']
+export const CHART_CATEGORICAL = ['#0071e3', '#0891b2', '#0f766e', '#15803d', '#b45309', '#475569']
 
 export const CHART_THEME = {
   color: CHART_CATEGORICAL,

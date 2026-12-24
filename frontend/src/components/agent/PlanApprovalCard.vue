@@ -180,17 +180,17 @@ function emitSaveApprove() {
 
 <style scoped>
 .plan-approval-card {
-  border: 1px solid rgba(37, 99, 235, 0.35);
-  border-left: 4px solid #2563eb;
+  border: 1px solid rgba(0, 113, 227, 0.35);
+  border-left: 4px solid #0071e3;
   border-radius: 10px;
-  background: rgba(37, 99, 235, 0.06);
+  background: rgba(0, 113, 227, 0.06);
   padding: 12px 14px;
   font-size: 12px;
 }
 
 .dark .plan-approval-card {
-  background: rgba(37, 99, 235, 0.12);
-  border-color: rgba(37, 99, 235, 0.4);
+  background: rgba(0, 113, 227, 0.12);
+  border-color: rgba(0, 113, 227, 0.4);
 }
 
 .card-header {
@@ -204,7 +204,7 @@ function emitSaveApprove() {
   flex-shrink: 0;
   padding: 0 8px;
   border-radius: 4px;
-  background: #2563eb;
+  background: #0071e3;
   color: #fff;
   font-size: 11px;
   font-weight: 600;
@@ -246,15 +246,15 @@ function emitSaveApprove() {
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  background: rgba(37, 99, 235, 0.18);
-  color: #1d4ed8;
+  background: rgba(0, 113, 227, 0.18);
+  color: #0066cc;
   font-size: 10px;
   font-weight: 600;
   line-height: 18px;
   text-align: center;
 }
 
-.dark .step-index { color: #bfdbfe; }
+.dark .step-index { color: #b3dcff; }
 
 .step-body { flex: 1; min-width: 0; }
 
@@ -281,8 +281,8 @@ function emitSaveApprove() {
 }
 
 .tool-chip {
-  background: rgba(59, 130, 246, 0.14);
-  color: #2563eb;
+  background: rgba(0, 113, 227, 0.14);
+  color: #0071e3;
 }
 
 .dep-chip {
@@ -310,7 +310,7 @@ function emitSaveApprove() {
   color: var(--text-primary-dark, #f9fafb);
 }
 
-.step-input:focus, .step-tool:focus, .note-input:focus { border-color: #2563eb; }
+.step-input:focus, .step-tool:focus, .note-input:focus { border-color: #0071e3; }
 
 .edit-row {
   display: flex;
@@ -346,7 +346,7 @@ function emitSaveApprove() {
   cursor: pointer;
 }
 
-.step-remove:hover, .add-step-btn:hover { border-color: #2563eb; color: #2563eb; }
+.step-remove:hover, .add-step-btn:hover { border-color: #0071e3; color: #0071e3; }
 
 .add-step-btn { align-self: flex-start; }
 
@@ -390,8 +390,8 @@ function emitSaveApprove() {
 .approve-btn { background: #16a34a; color: #fff; }
 .approve-btn:hover:not(:disabled) { background: #15803d; }
 
-.edit-btn { background: #2563eb; color: #fff; }
-.edit-btn:hover:not(:disabled) { background: #1d4ed8; }
+.edit-btn { background: #0071e3; color: #fff; }
+.edit-btn:hover:not(:disabled) { background: #0066cc; }
 
 .reject-btn { background: #ef4444; color: #fff; }
 .reject-btn:hover:not(:disabled) { background: #dc2626; }
@@ -402,7 +402,7 @@ function emitSaveApprove() {
   border: 1px solid var(--border-color, #d1d5db);
 }
 
-.cancel-edit-btn:hover:not(:disabled) { border-color: #2563eb; color: #2563eb; }
+.cancel-edit-btn:hover:not(:disabled) { border-color: #0071e3; color: #0071e3; }
 
 .approve-btn:disabled, .reject-btn:disabled, .edit-btn:disabled,
 .cancel-edit-btn:disabled, .add-step-btn:disabled, .step-remove:disabled {

@@ -1,92 +1,87 @@
 <template>
-  <div class="min-h-screen bg-gradient-to-br from-slate-50 via-white to-blue-50 dark:from-gray-950 dark:via-gray-900 dark:to-slate-950 p-6">
-    <div class="max-w-7xl mx-auto">
+  <div class="min-h-screen bg-transparent p-5 md:p-8" data-testid="prompts-page">
+    <div class="max-w-6xl mx-auto">
       <!-- 头部区域 -->
-      <div class="mb-8">
-        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div>
-            <h1 class="text-3xl font-bold text-gray-800 dark:text-white">{{ t('menu.prompts') }}</h1>
-            <p class="text-gray-500 dark:text-gray-400 mt-1 text-sm">{{ t('prompts.pageSubtitle') }}</p>
-          </div>
-          <div class="flex gap-2">
-            <n-button v-if="userStore.isSuperuser" quaternary round @click="handleSeed" :loading="seeding">
-              <template #icon><n-icon><SparklesOutline /></n-icon></template>
-              {{ t('prompts.init') }}
-            </n-button>
-            <n-button type="primary" round @click="handleAdd">
-              <template #icon><n-icon><AddOutline /></n-icon></template>
-              {{ t('prompts.addTemplate') }}
-            </n-button>
-          </div>
+      <div class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+        <div class="min-w-0">
+          <h1 class="text-[28px] leading-tight font-semibold tracking-[-0.02em] text-[#1d1d1f] dark:text-white">{{ t('menu.prompts') }}</h1>
+          <p class="mt-1.5 text-[15px] text-[#6e6e73] dark:text-gray-400">{{ t('prompts.pageSubtitle') }}</p>
         </div>
+        <div class="flex shrink-0 items-center gap-2">
+          <n-button v-if="userStore.isSuperuser" secondary round @click="handleSeed" :loading="seeding">
+            <template #icon><n-icon><SparklesOutline /></n-icon></template>
+            {{ t('prompts.init') }}
+          </n-button>
+          <n-button type="primary" round @click="handleAdd">
+            <template #icon><n-icon><AddOutline /></n-icon></template>
+            {{ t('prompts.addTemplate') }}
+          </n-button>
+        </div>
+      </div>
 
-        <!-- 搜索栏 -->
-        <div class="mt-6 flex gap-3">
-          <n-input v-model:value="searchQuery" :placeholder="t('prompts.searchPlaceholder')" clearable size="large" round class="flex-1">
-            <template #prefix><n-icon class="text-gray-400"><SearchOutline /></n-icon></template>
+      <!-- 工具栏：搜索 + 分类筛选 -->
+      <div class="mt-6 rounded-[18px] border border-black/[0.06] bg-white p-3 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700/70 dark:bg-slate-900/70">
+        <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+          <n-input v-model:value="searchQuery" :placeholder="t('prompts.searchPlaceholder')" clearable size="large" class="prompts-search flex-1">
+            <template #prefix><n-icon class="text-[#86868b]"><SearchOutline /></n-icon></template>
           </n-input>
           <n-select
             v-model:value="activeCategory"
             :options="categories as SelectOption[]"
             :placeholder="t('prompts.categoryPlaceholder')"
             size="large"
-            style="width: 140px"
+            class="w-full sm:w-44"
             clearable
           />
         </div>
-      </div>
 
-      <!-- 分类标签 -->
-      <div class="flex gap-2 mb-6 flex-wrap">
-        <n-button
-          v-for="cat in categoryTabs"
-          :key="cat.value ?? 'all'"
-          :type="activeCategory === cat.value ? 'primary' : 'default'"
-          :ghost="activeCategory !== cat.value"
-          size="small"
-          round
-          @click="activeCategory = cat.value"
-        >
-          {{ cat.label }}
-          <n-badge v-if="cat.count > 0" :value="cat.count" :max="99" :show-zero="false" type="info" />
-        </n-button>
+        <!-- 分类标签 -->
+        <div class="mt-3 flex flex-wrap gap-1.5" role="tablist" :aria-label="t('prompts.categoryPlaceholder')">
+          <button
+            v-for="cat in categoryTabs"
+            :key="cat.value ?? 'all'"
+            type="button"
+            role="tab"
+            :aria-selected="activeCategory === cat.value"
+            class="prompt-chip inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0071e3]/40"
+            :class="activeCategory === cat.value
+              ? 'bg-[#0071e3] text-white shadow-[0_1px_2px_rgba(0,113,227,0.25)]'
+              : 'bg-black/[0.04] text-[#424245] hover:bg-black/[0.07] dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'"
+            @click="activeCategory = cat.value"
+          >
+            <span>{{ cat.label }}</span>
+            <span
+              v-if="cat.count > 0"
+              class="rounded-full px-1.5 text-[11px] leading-4 tabular-nums"
+              :class="activeCategory === cat.value ? 'bg-white/20 text-white' : 'bg-black/[0.06] text-[#6e6e73] dark:bg-slate-700 dark:text-slate-300'"
+            >{{ cat.count }}</span>
+          </button>
+        </div>
       </div>
 
       <!-- 内容区域 -->
-      <n-spin :show="loading">
-        <template #description>
-          <span>{{ t('prompts.loading') }}</span>
-        </template>
-
+      <div class="mt-5">
         <!-- Skeleton loading state -->
-        <div v-if="loading" class="space-y-4">
-          <div v-for="n in 4" :key="n" class="bg-white dark:bg-gray-800/60 rounded-xl border border-gray-200 dark:border-gray-700/50 overflow-hidden">
-            <div class="p-5">
-              <div class="flex items-start justify-between">
-                <div class="flex-1 space-y-3">
-                  <div class="flex gap-2">
-                    <n-skeleton width="48px" height="22px" />
-                    <n-skeleton width="60px" height="22px" />
-                  </div>
-                  <n-skeleton text width="70%" />
-                  <n-skeleton text :repeat="2" />
-                  <n-skeleton text width="40%" />
+        <div v-if="loading" class="space-y-3">
+          <div v-for="n in 3" :key="n" class="rounded-[18px] border border-black/[0.06] bg-white p-5 dark:border-slate-700/70 dark:bg-slate-900/70 md:p-6">
+            <div class="flex items-start justify-between gap-4">
+              <div class="flex-1 space-y-3">
+                <div class="flex gap-2">
+                  <n-skeleton width="48px" height="20px" round />
+                  <n-skeleton width="76px" height="20px" round />
+                  <n-skeleton width="32px" height="20px" round />
                 </div>
-                <div class="flex flex-col gap-2 ml-4">
-                  <n-skeleton width="100px" height="28px" />
-                  <div class="flex gap-1 justify-end">
-                    <n-skeleton width="24px" height="24px" circle />
-                    <n-skeleton width="24px" height="24px" circle />
-                    <n-skeleton width="24px" height="24px" circle />
-                  </div>
-                </div>
+                <n-skeleton text width="45%" />
+                <n-skeleton text :repeat="2" />
+                <n-skeleton text width="30%" />
               </div>
+              <n-skeleton width="72px" height="24px" round />
             </div>
           </div>
         </div>
 
         <!-- Error state -->
-        <div v-if="!loading && loadError" class="py-20">
+        <div v-else-if="loadError" class="rounded-[18px] border border-black/[0.06] bg-white py-14 dark:border-slate-700/70 dark:bg-slate-900/70">
           <n-result status="error" :title="t('prompts.toast.loadFailed')" :description="loadErrorMsg">
             <template #footer>
               <n-button type="primary" round @click="loadPrompts">{{ t('common.retry') }}</n-button>
@@ -95,93 +90,168 @@
         </div>
 
         <!-- Empty state：筛选无命中（≠ 空库，不劝创建） -->
-        <div v-else-if="!loadError && filteredPrompts.length === 0 && !loading && hasActiveFilters" class="py-20">
-          <n-empty :description="t('prompts.searchEmpty')">
-            <template #extra>
-              <div class="space-y-3">
-                <p class="text-sm text-gray-400">{{ t('prompts.searchEmptyDesc') }}</p>
-                <n-button type="primary" ghost round @click="clearFilters">
-                  {{ t('prompts.clearFilters') }}
-                </n-button>
-              </div>
-            </template>
-          </n-empty>
+        <div
+          v-else-if="filteredPrompts.length === 0 && hasActiveFilters"
+          class="flex flex-col items-center justify-center rounded-[18px] border border-black/[0.06] bg-white px-6 py-16 text-center dark:border-slate-700/70 dark:bg-slate-900/70"
+          data-testid="prompts-empty-filtered"
+        >
+          <div class="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#eef6ff] text-[#0071e3] dark:bg-blue-900/40 dark:text-blue-400">
+            <n-icon size="26"><SearchOutline /></n-icon>
+          </div>
+          <h2 class="text-[17px] font-semibold tracking-[-0.01em] text-[#1d1d1f] dark:text-white">{{ t('prompts.searchEmpty') }}</h2>
+          <p class="mt-2 max-w-md text-sm leading-relaxed text-[#6e6e73] dark:text-gray-400">{{ t('prompts.searchEmptyDesc') }}</p>
+          <n-button class="mt-6" type="primary" secondary round @click="clearFilters">
+            {{ t('prompts.clearFilters') }}
+          </n-button>
         </div>
 
         <!-- Empty state：空库 → 创建引导 -->
-        <div v-else-if="!loadError && filteredPrompts.length === 0 && !loading" class="py-20">
-          <n-empty :description="t('prompts.empty')">
-            <template #extra>
-              <n-button type="primary" round @click="handleAdd">
-                <template #icon><n-icon><AddOutline /></n-icon></template>
-                {{ t('prompts.create') }}
-              </n-button>
-            </template>
-          </n-empty>
+        <div
+          v-else-if="filteredPrompts.length === 0"
+          class="flex flex-col items-center justify-center rounded-[18px] border border-black/[0.06] bg-white px-6 py-16 text-center dark:border-slate-700/70 dark:bg-slate-900/70"
+          data-testid="prompts-empty"
+        >
+          <div class="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#eef6ff] text-[#0071e3] dark:bg-blue-900/40 dark:text-blue-400">
+            <n-icon size="26"><DocumentTextOutline /></n-icon>
+          </div>
+          <h2 class="text-[17px] font-semibold tracking-[-0.01em] text-[#1d1d1f] dark:text-white">{{ t('prompts.empty') }}</h2>
+          <p class="mt-2 max-w-md text-sm leading-relaxed text-[#6e6e73] dark:text-gray-400">{{ t('prompts.emptyHint') }}</p>
+          <n-button class="mt-6" type="primary" round @click="handleAdd">
+            <template #icon><n-icon><AddOutline /></n-icon></template>
+            {{ t('prompts.create') }}
+          </n-button>
         </div>
 
         <!-- 列表 -->
-        <div v-else class="space-y-4">
-          <div
+        <div v-else class="space-y-3">
+          <article
             v-for="item in filteredPrompts"
             :key="item.id"
-            class="group bg-white dark:bg-gray-800/60 rounded-xl border border-gray-200 dark:border-gray-700/50 hover:border-blue-300 dark:hover:border-blue-600 transition-all duration-200 overflow-hidden"
+            class="group rounded-[18px] border border-black/[0.06] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all duration-200 hover:border-[#0071e3]/25 hover:shadow-[0_8px_24px_-12px_rgba(0,0,0,0.14)] dark:border-slate-700/70 dark:bg-slate-900/70 md:p-6"
+            :data-testid="`prompt-card-${item.id}`"
           >
-            <div class="p-5">
-              <div class="flex items-start justify-between">
-                <div class="flex-1">
-                  <div class="flex items-center gap-2 mb-2">
-                    <n-tag :type="scopeTagType(item)" size="small" round :bordered="false">
-                      {{ scopeLabel(item) }}
-                    </n-tag>
-                    <n-tag v-if="item.category" size="small" round type="warning" :bordered="false">
-                      {{ getCategoryLabel(item.category) }}
-                    </n-tag>
-                    <n-tag v-if="item.version" size="small" round type="default" :bordered="false">
-                      v{{ item.version }}
-                    </n-tag>
-                  </div>
-                  <h3 class="font-semibold text-gray-900 dark:text-white text-lg mb-2">{{ item.name }}</h3>
-                  <p class="text-sm text-gray-600 dark:text-gray-400 line-clamp-2 leading-relaxed">{{ item.content }}</p>
-                  <p v-if="item.description" class="text-xs text-gray-400 mt-2 italic">{{ item.description }}</p>
+            <div class="flex items-start justify-between gap-4">
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <n-tag :type="scopeTagType(item)" size="small" round :bordered="false">
+                    {{ scopeLabel(item) }}
+                  </n-tag>
+                  <n-tag
+                    v-if="item.category"
+                    size="small"
+                    round
+                    :bordered="false"
+                    class="!bg-[#f5f5f7] !text-[#6e6e73] dark:!bg-slate-800 dark:!text-slate-300"
+                  >
+                    {{ getCategoryLabel(item.category) }}
+                  </n-tag>
+                  <n-tag
+                    v-if="item.version"
+                    size="small"
+                    round
+                    :bordered="false"
+                    class="!bg-[#f5f5f7] !text-[#86868b] dark:!bg-slate-800 dark:!text-slate-400"
+                  >
+                    v{{ item.version }}
+                  </n-tag>
                 </div>
+                <h3 class="mt-2.5 text-[17px] font-semibold leading-snug tracking-[-0.01em] text-[#1d1d1f] dark:text-white">
+                  {{ item.name }}
+                </h3>
+                <p class="prompt-preview mt-1.5 text-[14px] leading-6 text-[#424245] dark:text-slate-300">{{ item.content }}</p>
+              </div>
 
-                <div class="flex flex-col gap-2 ml-4">
-                  <n-tooltip trigger="hover">
-                    <template #trigger>
-                      <div class="flex items-center justify-end gap-2">
-                        <n-switch
-                          :value="item.is_active"
-                          size="small"
-                          :disabled="activationDisabled(item)"
-                          :aria-label="t('prompts.activationToggle')"
-                          @update:value="(value: boolean) => toggleActive(item, value)"
-                        />
-                      </div>
-                    </template>
-                    <span class="text-xs">{{ activationHint(item) }}</span>
-                  </n-tooltip>
-                  <n-button type="primary" size="small" @click="handleUse(item)">
-                    <template #icon><n-icon><PlayOutline /></n-icon></template>
-                    {{ t('prompts.fillToChat') }}
-                  </n-button>
-                  <div class="flex gap-1">
-                    <n-button size="tiny" quaternary @click="handleEdit(item)">
-                      <template #icon><n-icon><CreateOutline /></n-icon></template>
-                    </n-button>
-                    <n-button size="tiny" quaternary @click="handleCopy(item)">
-                      <template #icon><n-icon><CopyOutline /></n-icon></template>
-                    </n-button>
-                    <n-button v-if="!item.is_system" size="tiny" quaternary type="error" @click="handleDelete(item.id)">
-                      <template #icon><n-icon><TrashOutline /></n-icon></template>
-                    </n-button>
-                  </div>
-                </div>
+              <div class="flex shrink-0 items-center gap-2">
+                <n-tooltip trigger="hover">
+                  <template #trigger>
+                    <div class="flex items-center gap-2">
+                      <span
+                        class="hidden items-center gap-1.5 text-[12px] font-medium sm:inline-flex"
+                        :class="item.is_active ? 'text-[#0066cc] dark:text-blue-400' : 'text-[#86868b] dark:text-slate-500'"
+                      >
+                        <span
+                          class="h-1.5 w-1.5 rounded-full"
+                          :class="item.is_active ? 'bg-[#0071e3]' : 'bg-[#c7c7cc] dark:bg-slate-600'"
+                        ></span>
+                        {{ item.is_active ? t('prompts.activeLabel') : t('prompts.inactiveLabel') }}
+                      </span>
+                      <n-switch
+                        :value="item.is_active"
+                        size="small"
+                        :disabled="activationDisabled(item)"
+                        :aria-label="t('prompts.activationToggle')"
+                        @update:value="(value: boolean) => toggleActive(item, value)"
+                      />
+                    </div>
+                  </template>
+                  <span class="text-xs">{{ activationHint(item) }}</span>
+                </n-tooltip>
               </div>
             </div>
-          </div>
+
+            <div class="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.05] pt-3.5 dark:border-slate-700/60">
+              <div class="flex min-w-0 items-center gap-2 text-[12px] text-[#86868b] dark:text-slate-500">
+                <n-icon size="13" class="shrink-0"><TimeOutline /></n-icon>
+                <span class="shrink-0 tabular-nums">{{ formatDate(item.updated_at || item.created_at) }}</span>
+                <template v-if="item.description">
+                  <span class="text-[#c7c7cc] dark:text-slate-600" aria-hidden="true">·</span>
+                  <span class="truncate italic">{{ item.description }}</span>
+                </template>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-1">
+                <n-button size="small" type="primary" secondary round @click="handleUse(item)">
+                  <template #icon><n-icon><PlayOutline /></n-icon></template>
+                  {{ t('prompts.fillToChat') }}
+                </n-button>
+                <span class="mx-1 h-4 w-px bg-black/[0.07] dark:bg-slate-700" aria-hidden="true"></span>
+                <n-button
+                  size="small"
+                  quaternary
+                  circle
+                  :title="t('prompts.versionHistory')"
+                  :aria-label="t('prompts.versionHistory')"
+                  @click="openVersionHistory(item.id)"
+                >
+                  <template #icon><n-icon><TimeOutline /></n-icon></template>
+                </n-button>
+                <n-button
+                  size="small"
+                  quaternary
+                  circle
+                  :title="t('common.edit')"
+                  :aria-label="t('common.edit')"
+                  @click="handleEdit(item)"
+                >
+                  <template #icon><n-icon><CreateOutline /></n-icon></template>
+                </n-button>
+                <n-button
+                  size="small"
+                  quaternary
+                  circle
+                  :title="t('common.copy')"
+                  :aria-label="t('common.copy')"
+                  @click="handleCopy(item)"
+                >
+                  <template #icon><n-icon><CopyOutline /></n-icon></template>
+                </n-button>
+                <n-button
+                  v-if="!item.is_system"
+                  size="small"
+                  quaternary
+                  circle
+                  type="error"
+                  :title="t('common.delete')"
+                  :aria-label="t('common.delete')"
+                  @click="handleDelete(item.id)"
+                >
+                  <template #icon><n-icon><TrashOutline /></n-icon></template>
+                </n-button>
+              </div>
+            </div>
+          </article>
         </div>
-      </n-spin>
+      </div>
     </div>
 
     <!-- 编辑抽屉 -->
@@ -248,8 +318,8 @@
             <div
               v-for="ver in versions"
               :key="ver.id"
-              class="p-4 rounded-lg border border-gray-200 dark:border-gray-700 hover:border-blue-300 dark:hover:border-blue-600 transition-colors"
-              :class="{ 'bg-blue-50 dark:bg-blue-900/20 border-blue-300 dark:border-blue-600': ver.version === currentVersion }"
+              class="rounded-xl border border-black/[0.06] p-4 transition-colors dark:border-slate-700 hover:border-[#0071e3]/30"
+              :class="{ 'bg-[#f5f9ff] dark:bg-blue-900/20 border-[#0071e3]/30': ver.version === currentVersion }"
             >
               <div class="flex items-center justify-between mb-2">
                 <div class="flex items-center gap-2">
@@ -288,7 +358,6 @@ import { ref, onMounted, computed } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   useDialog,
-  NBadge,
   NButton,
   NDrawer,
   NDrawerContent,
@@ -516,7 +585,7 @@ const handleSubmit = async () => {
       await updatePrompt(editingId.value, payload)
       message.success(t('prompts.toast.updateSuccess'))
     } else {
-      const { change_note, ...createData } = formModel.value
+      const { change_note: _change_note, ...createData } = formModel.value
       await createPrompt(createData)
       message.success(t('prompts.toast.createSuccess'))
     }
@@ -601,10 +670,26 @@ onMounted(() => loadPrompts())
 </script>
 
 <style scoped>
-.line-clamp-2 {
+.prompt-chip {
+  border: 0;
+  font: inherit;
+  cursor: pointer;
+}
+.prompt-preview {
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.prompts-search :deep(.n-input__input-el) {
+  font-size: 14px;
+}
+@media (max-width: 640px) {
+  .prompts-search.n-input,
+  .prompts-search :deep(.n-input__input-el) {
+    font-size: 16px;
+  }
 }
 </style>

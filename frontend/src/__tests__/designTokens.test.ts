@@ -39,8 +39,8 @@ describe('全局设计令牌（light/dark 双套）', () => {
       expect(light, `:root 缺 ${token}`).toContain(token)
       expect(dark, `.dark 缺 ${token}`).toContain(token)
     }
-    // 动作蓝真值不得漂移
-    expect(light).toContain('--c-primary: #2563eb')
+    // 动作蓝真值不得漂移（Apple-like 语言：单一动作蓝 #0071e3）
+    expect(light).toContain('--c-primary: #0071e3')
   })
 
   it('动效时长/缓动令牌齐全，供全站复用', () => {
@@ -72,9 +72,9 @@ describe('进场与微交互原语', () => {
     expect(reduced).toContain('opacity: 1')
   })
 
-  it('登录主 CTA 回到动作蓝，不再用 slate 灰（与全站 #2563eb 脱节）', () => {
+  it('登录主 CTA 回到动作蓝，不再用 slate 灰（与全站 #0071e3 脱节）', () => {
     expect(LOGIN).toContain('login-cta')
     expect(LOGIN).not.toContain('bg-slate-800 hover:bg-slate-700')
-    expect(LOGIN).toContain('#2563eb')
+    expect(LOGIN).toContain('#0071e3')
   })
 })

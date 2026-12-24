@@ -93,6 +93,8 @@ const NORMALIZED_PAGES: Record<string, string> = {
   Monitoring: '../../views/monitoring/index.vue',
   McpServers: '../../views/mcp-servers/index.vue',
   ScheduledTasks: '../../views/scheduled-tasks/index.vue',
+  // 对话域独立入口：智能 Agent（与 RAG 智能对话并列，h1 与菜单同键）。
+  Agent: '../../views/agent/index.vue',
   Notifications: '../../views/notifications/index.vue',
   Workflow: '../../views/workflow/index.vue',
   // 批次六十三：Prompt Playground（菜单项，页头与菜单同键）。
@@ -106,7 +108,6 @@ const NORMALIZED_PAGES: Record<string, string> = {
  */
 const MERGED_INTO_CHAT: Record<string, string> = {
   Conversations: '会话列表已并入对话页侧栏（ChatSidebar）',
-  Agent: 'Agent（PER）入口已并入对话页「深度分析」模式开关',
 }
 
 /** 无页名标题页面（主标题是问候语/品牌/动态内容，不承载页名；页名由菜单+顶栏承载） */
@@ -150,9 +151,8 @@ const HIDDEN_PAGES: Record<string, string> = {
   Notifications: 'Notifications',
   SystemHelp: 'SystemHelp',
   SystemAbout: 'SystemAbout',
-  // B2（D3）：入口已并入对话页，菜单面无独立项；深链仍保留。
+  // 会话列表仍在对话侧栏内，无独立一级项；深链保留。
   Conversations: 'Chat',
-  Agent: 'Chat',
 }
 
 /** 深页面包屑注册表（T9）：这些页面的视图源码必须接入 <PageBreadcrumb /> */

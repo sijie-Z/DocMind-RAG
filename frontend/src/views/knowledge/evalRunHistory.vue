@@ -510,13 +510,13 @@ onMounted(() => {
 <style scoped>
 .eval-grid { stroke: #e2e8f0; stroke-width: 1; }
 .eval-axis, .eval-end-label { fill: #64748b; font-size: 11px; font-variant-numeric: tabular-nums; }
-.eval-line { fill: none; stroke: #2563eb; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.eval-area { fill: #2563eb; opacity: 0.1; }
+.eval-line { fill: none; stroke: #0071e3; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.eval-area { fill: #0071e3; opacity: 0.1; }
 .eval-crosshair { stroke: #94a3b8; stroke-width: 1; }
-.eval-dot { fill: #2563eb; stroke: #ffffff; stroke-width: 2; }
+.eval-dot { fill: #0071e3; stroke: #ffffff; stroke-width: 2; }
 :global(.dark) .eval-grid { stroke: #334155; }
 :global(.dark) .eval-axis, :global(.dark) .eval-end-label { fill: #94a3b8; }
-:global(.dark) .eval-line, :global(.dark) .eval-dot { stroke: #3b82f6; }
-:global(.dark) .eval-dot { fill: #3b82f6; stroke: #111827; }
-:global(.dark) .eval-area { fill: #3b82f6; }
+:global(.dark) .eval-line, :global(.dark) .eval-dot { stroke: #0071e3; }
+:global(.dark) .eval-dot { fill: #0071e3; stroke: #111827; }
+:global(.dark) .eval-area { fill: #0071e3; }
 </style>

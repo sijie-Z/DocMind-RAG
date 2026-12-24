@@ -140,8 +140,8 @@ describe('ChatMessages · 操作排键盘/触屏可达（T11）', () => {
     wrapper.unmount()
   })
 
-  it('CSS：默认半透明可见（不再完全透明），键盘 :has(:focus-visible) 常显', () => {
-    expect(styleText).toMatch(/\.msg-actions\s*\{[^}]*opacity:\s*0\.55/)
+  it('CSS：默认常显（不再依赖 hover 或低透明度显得禁用），键盘 :has(:focus-visible) 常显', () => {
+    expect(styleText).toMatch(/\.msg-actions\s*\{[^}]*opacity:\s*1(?:\D|$)/)
     expect(styleText).toMatch(/\.msg-actions:has\(:focus-visible\)\s*\{[^}]*opacity:\s*1/)
   })
 
