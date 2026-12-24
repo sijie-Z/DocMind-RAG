@@ -99,7 +99,7 @@ watch(
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #3b82f6;
+  background: #0071e3;
   animation: pulse 1.5s ease-in-out infinite;
 }
 
@@ -136,7 +136,7 @@ watch(
 }
 
 .thinking-cursor {
-  color: #3b82f6;
+  color: #0071e3;
   animation: blink 1s step-end infinite;
 }
 

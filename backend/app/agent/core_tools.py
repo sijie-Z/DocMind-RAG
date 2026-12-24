@@ -1326,13 +1326,16 @@ async def cross_document_analysis(
 
 @register_tool(
     name="generate_report",
-    description=("Generate a polished markdown report from findings."),
+    description=(
+        "Generate a polished report; format='docx' saves a Word .docx file to Desktop "
+        "and returns its absolute path."
+    ),
     parameters={
         "type": "object",
         "properties": {
             "title": {
                 "type": "string",
-                "description": "Report title",
+                "description": "Report title (also the .docx filename)",
             },
             "sections": {
                 "type": "string",
@@ -1340,7 +1343,7 @@ async def cross_document_analysis(
             },
             "format": {
                 "type": "string",
-                "description": "markdown, json",
+                "description": "markdown, json, docx",
                 "default": "markdown",
             },
         },
@@ -1358,22 +1361,31 @@ async def generate_report(
     from app.core.config import settings
     from app.dependencies import get_rag_pipeline
 
+    want_docx = str(format or "").strip().lower() in ("docx", "word", ".docx")
+
     def _with_artifact(report: str) -> ToolResult:
         """批次七：报告正文随 **ToolMeta.extra** 走显式工件通道（success 载荷仍是
         报告字符串，既有消费方零变化）；执行器据此落库并外发 artifact 事件。
+        format=docx 时额外把报告写成真实 .docx 文件落盘（默认桌面），返回绝对路径。
         JSON 格式的 sections 载荷不是可预览文档，不挂工件。"""
-        return ToolResult.ok(
-            data=report,
-            meta=ToolMeta(
-                extra={
-                    "artifact": {
-                        "kind": "markdown",
-                        "title": (title or "报告").strip()[:200],
-                        "content": report,
-                    }
-                }
-            ),
-        )
+        extra: dict[str, Any] = {
+            "artifact": {
+                "kind": "markdown",
+                "title": (title or "报告").strip()[:200],
+                "content": report,
+            }
+        }
+        data = report
+        if want_docx:
+            ok, saved_or_err = _save_report_docx(title, report, None)
+            if not ok:
+                return ToolResult.fail(
+                    code="export_failed",
+                    message=f"Word 文档生成失败：{saved_or_err}",
+                )
+            extra["docx_path"] = saved_or_err
+            data = f"Word 文档已生成：{saved_or_err}\n\n{report[:1200]}"
+        return ToolResult.ok(data=data, meta=ToolMeta(extra=extra))
 
     # Parse sections
     try:
@@ -1511,6 +1523,135 @@ def _generate_markdown_fallback(title: str, sections: list) -> str:
             lines.append(str(content))
         lines.append("")
     return "\n".join(lines)
+
+
+def _docx_output_dir():
+    """Word 导出目录：AGENT_DOCX_OUTPUT_DIR 覆盖 > 用户桌面 > ~/DocMindDocuments。"""
+    import os
+    from pathlib import Path
+
+    override = (os.environ.get("AGENT_DOCX_OUTPUT_DIR") or "").strip()
+    if override:
+        base = Path(override).expanduser()
+    else:
+        home = Path.home()
+        desktop = home / "Desktop"
+        base = desktop if desktop.is_dir() else home / "DocMindDocuments"
+    base.mkdir(parents=True, exist_ok=True)
+    return base.resolve()
+
+
+def _sanitize_docx_filename(title: str, filename: str | None) -> str:
+    import re
+
+    raw = (filename or title or "报告").strip()
+    # 只允许纯文件名：去掉任何路径成分与 Windows 非法字符，防目录穿越。
+    raw = raw.replace("\\", "/").split("/")[-1]
+    raw = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw).strip(" .")
+    if raw.lower().endswith(".docx"):
+        raw = raw[:-5]
+    raw = raw[:80].strip(" .") or "报告"
+    return f"{raw}.docx"
+
+
+def _save_report_docx(title: str, report_markdown: str, filename: str | None = None):
+    """把报告 Markdown 渲染成真实 Word 文档，保存到本地导出目录（默认桌面）。
+
+    返回 (ok, path_or_error)。路径严格限制在输出目录内、不覆盖已有文件；
+    使用 python-docx，支持标题/列表/段落/表格与 **加粗**。
+    """
+    import re
+
+    try:
+        from docx import Document
+    except Exception as exc:  # noqa: BLE001
+        return False, f"python-docx 不可用（{type(exc).__name__}）"
+
+    try:
+        base = _docx_output_dir()
+        name = _sanitize_docx_filename(title, filename)
+        target = (base / name).resolve()
+        if target.parent != base:
+            return False, "导出路径越界"
+        if target.exists():
+            stem = target.stem
+            idx = 2
+            while (base / f"{stem} ({idx}).docx").exists():
+                idx += 1
+            target = base / f"{stem} ({idx}).docx"
+
+        doc = Document()
+        title_text = re.sub(r"^#+\s*", "", (title or "报告").strip())[:200] or "报告"
+        doc.add_heading(title_text, level=0)
+
+        def _add_runs(paragraph, text: str) -> None:
+            pos = 0
+            for match in re.finditer(r"\*\*([^*]+)\*\*", text):
+                if match.start() > pos:
+                    paragraph.add_run(text[pos : match.start()])
+                run = paragraph.add_run(match.group(1))
+                run.bold = True
+                pos = match.end()
+            if pos < len(text):
+                paragraph.add_run(text[pos:])
+
+        lines = str(report_markdown or "").splitlines()
+        table_rows: list[list[str]] = []
+
+        def _flush_table() -> None:
+            nonlocal table_rows
+            if not table_rows:
+                return
+            cols = max(len(r) for r in table_rows)
+            table = doc.add_table(rows=len(table_rows), cols=cols)
+            table.style = "Table Grid"
+            for r_i, row in enumerate(table_rows):
+                for c_i in range(cols):
+                    cell_text = row[c_i] if c_i < len(row) else ""
+                    _add_runs(table.cell(r_i, c_i).paragraphs[0], cell_text)
+            table_rows = []
+
+        for raw_line in lines:
+            line = raw_line.rstrip()
+            stripped = line.strip()
+            if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2:
+                cells = [c.strip() for c in stripped.strip("|").split("|")]
+                if all(re.fullmatch(r":?-{2,}:?", c or "-") for c in cells):
+                    continue
+                table_rows.append(cells)
+                continue
+            _flush_table()
+            if not stripped:
+                continue
+            if re.fullmatch(r"([-*_]\s*){3,}", stripped):
+                continue
+            heading = re.match(r"^(#{1,4})\s+(.*)$", stripped)
+            if heading:
+                heading_text = heading.group(2).strip()[:200]
+                # 避免首个 H1 与 Word 标题重复
+                if len(heading.group(1)) == 1 and heading_text == title_text:
+                    continue
+                level = min(len(heading.group(1)), 3)
+                doc.add_heading(heading_text, level=level)
+                continue
+            bullet = re.match(r"^[-*•]\s+(.*)$", stripped)
+            if bullet:
+                _add_runs(doc.add_paragraph(style="List Bullet"), bullet.group(1))
+                continue
+            numbered = re.match(r"^\d+[.)]\s+(.*)$", stripped)
+            if numbered:
+                _add_runs(doc.add_paragraph(style="List Number"), numbered.group(1))
+                continue
+            if stripped.startswith("> "):
+                _add_runs(doc.add_paragraph(style="Intense Quote"), stripped[2:])
+                continue
+            _add_runs(doc.add_paragraph(), stripped)
+        _flush_table()
+        doc.save(str(target))
+        return True, str(target)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Save docx report failed: %s", type(exc).__name__)
+        return False, f"写入失败（{type(exc).__name__}）"
 
 
 # ─── Document Management Tools ───────────────────────────────────────────────

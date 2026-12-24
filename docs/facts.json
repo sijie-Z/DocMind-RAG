@@ -10,9 +10,9 @@
     "default_tools": 10,
     "http_route_decorators": 495,
     "websocket_route_decorators": 3,
-    "backend_test_files": 673,
+    "backend_test_files": 674,
     "frontend_test_files": 333,
-    "test_files_total": 1006
+    "test_files_total": 1007
   },
   "sources": {
     "sse_event_types": "backend/app/agent/events.py — EventType = Literal[...] 的字符串成员数（闭集）",
@@ -25,6 +25,6 @@
     "endpoint_files": "backend/app/api/v1/endpoints — 目录下 *.py 文件数（含 __init__.py；批次五十七新增 im_gateway.py；批次五十八新增 workspaces.py；批次六十新增 skill_drafts.py；批次六十三新增 prompt_playground.py；批次七十二新增 workflow_triggers.py / workflow_hooks.py；与 endpoint_modules 的 ROUTER_SPECS 口径不同）；批次七十三新增 evaluation.py",
     "backend_test_files": "backend/tests — 递归 test_*.py 文件数（静态派生；不是 passed/skipped 运行结果（批次七十四新增 6 个多 Agent 测试文件；批次七十七新增 8 个性能/迁移测试文件），后者只由 CI 证明）；批次七十八新增 7 个身份/通知可靠性测试文件；批次七十九新增 2 个引用完整性测试文件；批次八十新增 7 个可靠性/引用/多 Agent/MFA/安全加固/worker 稳定性测试文件；批次八十一新增 4 个匿名用量/评测用量/解析放大/最终综合注入测试文件；批次八十三新增 6 个在线采样 hook/自动评委/看板与回归告警/迁移 087/API/生产接线测试文件；批次八十四新增 4 个切块配置/切块策略/parent-child 检索/迁移 088 测试文件；批次八十七新增 1 个切块性能/硬上限回归测试文件；批次八十八新增 1 个 worker 跨循环韧性测试文件；批次八十六新增 2 个安全 v4 回归测试文件（bound-superuser 租户隔离与 Zip64 预检）",
     "frontend_test_files": "frontend/src — 递归 *.spec.ts / *.test.ts / *.spec.tsx / *.test.tsx 文件数（静态派生；不是 passed 运行结果）；批次七十八新增 1 个通知偏好组件测试文件；批次八十仅更新四语 locale 文案，未新增测试文件；批次八十四在既有 knowledgeBasesApi 测试内追加用例，未新增测试文件；批次八十八新增 1 个聊天停止按钮测试文件",
-    "test_files_total": "backend_test_files + frontend_test_files（静态测试文件合计；通过/失败数以 CI 为唯一真源；批次八十三为 665 + 332；批次八十四为 669 + 332；批次八十七为 670 + 332；批次八十八为 671 + 333；批次八十六并入后为 673 + 333）"
+    "test_files_total": "backend_test_files + frontend_test_files（静态测试文件合计；通过/失败数以 CI 为唯一真源；批次八十三为 665 + 332；批次八十四为 669 + 332；批次八十七为 670 + 332；批次八十八为 671 + 333；批次八十六并入后为 673 + 333；文件导出意图测试后为 674 + 333）"
   }
 }

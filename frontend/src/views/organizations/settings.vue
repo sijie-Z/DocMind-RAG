@@ -1,12 +1,14 @@
 <template>
-  <div class="min-h-screen bg-gradient-to-br from-slate-50 via-white to-blue-50 dark:from-gray-950 dark:via-gray-900 dark:to-slate-950 p-6" data-testid="org-settings-page">
-    <div class="max-w-5xl mx-auto">
-      <div class="mb-6 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+  <div class="min-h-screen bg-transparent p-5 md:p-8" data-testid="org-settings-page">
+    <div class="mx-auto max-w-5xl">
+      <!-- 页面头部 -->
+      <div class="mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 class="text-3xl font-bold text-gray-800 dark:text-white">{{ t('menu.organizationSettings') }}</h1>
-          <p class="text-gray-500 dark:text-gray-400 mt-1 text-sm">{{ t('orgSettings.subtitle') }}</p>
+          <h1 class="text-[28px] leading-tight font-semibold tracking-[-0.02em] text-[#1d1d1f] dark:text-white">{{ t('menu.organizationSettings') }}</h1>
+          <p class="mt-1.5 text-[15px] text-[#6e6e73] dark:text-gray-400">{{ t('orgSettings.subtitle') }}</p>
         </div>
-        <n-button secondary round tag="a" href="/organization-skills" data-testid="open-org-skills">
+        <n-button secondary tag="a" href="/organization-skills" data-testid="open-org-skills" class="self-start sm:self-auto">
+          <template #icon><n-icon><LibraryOutline /></n-icon></template>
           {{ t('orgSkills.openLibrary') }}
         </n-button>
       </div>
@@ -23,341 +25,497 @@
           </div>
         </n-alert>
 
-        <n-spin :show="loading">
-          <n-card :title="t('orgSettings.title')" class="mb-6" :bordered="false">
-            <n-form label-placement="left" label-width="200" :show-feedback="false">
-              <n-form-item :label="t('orgSettings.fields.defaultProvider')">
-                <n-select
-                  v-model:value="form.defaultProvider"
-                  :options="providerOptions"
-                  :fallback-option="providerFallbackOption"
-                  :placeholder="t('orgSettings.providerPlaceholder')"
-                  clearable
-                />
-              </n-form-item>
-              <n-form-item :label="t('orgSettings.fields.defaultModel')">
-                <n-input
-                  v-model:value="form.defaultModel"
-                  :placeholder="t('orgSettings.modelPlaceholder')"
-                  clearable
-                  maxlength="100"
-                />
-              </n-form-item>
-              <n-form-item :label="t('orgSettings.fields.retrievalTopK')">
-                <n-input-number
-                  v-model:value="form.retrievalTopK"
-                  :min="1"
-                  :max="50"
-                  clearable
-                  class="w-40"
-                />
-              </n-form-item>
-              <n-form-item :label="t('orgSettings.fields.allowPrivacyMode')">
-                <n-switch v-model:value="form.allowPrivacyMode" />
-                <span class="ml-3 text-xs text-gray-400">{{ t('orgSettings.allowPrivacyModeHint') }}</span>
-              </n-form-item>
-              <n-form-item :label="t('orgSettings.fields.monthlyTokenQuota')">
-                <div class="flex flex-col gap-1">
-                  <n-input-number
-                    v-model:value="form.monthlyTokenQuota"
-                    :min="0"
-                    clearable
-                    class="w-48"
-                    :placeholder="t('orgSettings.unlimited')"
-                  />
-                  <!-- 批次十四：配额旁如实显示本月用量；超限给出明确提示。 -->
-                  <span class="text-xs text-gray-400" data-testid="quota-usage">
-                    {{ t('orgSettings.usage', {
-                      used: usage.month_tokens,
-                      quota: usage.monthly_token_quota === null ? t('orgSettings.unlimited') : usage.monthly_token_quota,
-                    }) }}
-                  </span>
-                  <span
-                    v-if="quotaExceeded"
-                    class="text-xs text-red-500 dark:text-red-400"
-                    data-testid="quota-exceeded-hint"
-                  >
-                    {{ t('orgSettings.quotaExceededHint') }}
-                  </span>
-                  <span
-                    v-if="tokenPercent !== null"
-                    class="text-xs text-gray-400"
-                    data-testid="token-usage-percent"
-                  >
-                    {{ t('orgSettings.tokenPercent', { percent: tokenPercent.toFixed(1) }) }}
-                  </span>
-                </div>
-              </n-form-item>
-              <!-- 批次六十一：成本配额 / 告警阈值 / 开关 / 接收人（管理员可写）。 -->
-              <n-form-item :label="t('orgSettings.fields.monthlyCostQuotaUsd')">
-                <div class="flex flex-col gap-1">
-                  <n-input-number
-                    v-model:value="form.monthlyCostQuotaUsd"
-                    :min="0"
-                    :precision="2"
-                    clearable
-                    class="w-48"
-                    :placeholder="t('orgSettings.unlimited')"
-                  />
-                  <span class="text-xs text-gray-400" data-testid="cost-usage">
-                    {{ costUsageLabel }}
-                  </span>
-                  <span
-                    v-if="costPercent !== null"
-                    class="text-xs text-gray-400"
-                    data-testid="cost-usage-percent"
-                  >
-                    {{ t('orgSettings.costPercent', { percent: costPercent.toFixed(1) }) }}
-                  </span>
-                </div>
-              </n-form-item>
-              <n-form-item :label="t('orgSettings.fields.budgetWarningThresholds')">
-                <div class="flex flex-col gap-1">
-                  <n-dynamic-tags v-model:value="form.budgetWarningThresholds" />
-                  <span class="text-xs text-gray-400">{{ t('orgSettings.budgetThresholdsHint') }}</span>
-                </div>
-              </n-form-item>
-              <n-form-item :label="t('orgSettings.fields.budgetAlertEnabled')">
-                <n-switch v-model:value="form.budgetAlertEnabled" />
-                <span class="ml-3 text-xs text-gray-400">{{ t('orgSettings.budgetAlertEnabledHint') }}</span>
-              </n-form-item>
-              <n-form-item :label="t('orgSettings.fields.budgetAlertRecipients')">
-                <div class="flex flex-col gap-1">
-                  <n-dynamic-tags v-model:value="form.budgetAlertRecipients" />
-                  <span class="text-xs text-gray-400">{{ t('orgSettings.budgetRecipientsHint') }}</span>
-                </div>
-              </n-form-item>
-              <n-form-item :label="t('orgSettings.fields.toolWhitelist')">
-                <n-dynamic-tags v-model:value="form.toolWhitelist" />
-              </n-form-item>
-              <n-form-item :label="t('orgSettings.fields.skillScriptsEnabled')">
-                <n-switch v-model:value="form.skillScriptsEnabled" />
-              </n-form-item>
-              <!-- 批次七十八：组织级 MFA 强制与审批/预算邮件开关。 -->
-              <n-form-item :label="t('orgSettings.fields.requireMfa')">
-                <n-switch v-model:value="form.requireMfa" data-testid="org-require-mfa" />
-                <span class="ml-3 text-xs text-gray-400">{{ t('orgSettings.requireMfaHint') }}</span>
-              </n-form-item>
-              <n-form-item :label="t('orgSettings.fields.emailNotifyApproval')">
-                <n-switch v-model:value="form.emailNotifyApproval" />
-                <span class="ml-3 text-xs text-gray-400">{{ t('orgSettings.emailNotifyApprovalHint') }}</span>
-              </n-form-item>
-              <n-form-item :label="t('orgSettings.fields.emailNotifyBudget')">
-                <n-switch v-model:value="form.emailNotifyBudget" />
-                <span class="ml-3 text-xs text-gray-400">{{ t('orgSettings.emailNotifyBudgetHint') }}</span>
-              </n-form-item>
-            </n-form>
-            <p class="text-xs text-gray-400 mt-2">{{ t('orgSettings.toolWhitelistHint') }}</p>
-            <p class="text-xs text-gray-400 mt-1">{{ t('orgSettings.skillScriptsHint') }}</p>
-            <p class="text-xs text-amber-500 dark:text-amber-400 mt-1">{{ t('orgSettings.runtimeHint') }}</p>
-            <template #action>
-              <div class="flex gap-2 justify-end">
-                <n-button quaternary :disabled="saving" @click="load">{{ t('orgSettings.reload') }}</n-button>
-                <n-button type="primary" :loading="saving" @click="save">{{ t('orgSettings.save') }}</n-button>
-              </div>
-            </template>
-          </n-card>
-
-          <!-- 批次五十八：会话工作区组织级用量（只读；配额由平台配置）。 -->
-          <n-card
-            v-if="usage.workspace"
-            :title="t('orgSettings.workspaceUsageTitle')"
-            class="mb-6"
-            :bordered="false"
+        <!-- 分区导航 -->
+        <div class="org-tabs" role="tablist" :aria-label="t('orgSettings.title')">
+          <button
+            v-for="tab in settingTabs"
+            :key="tab.key"
+            type="button"
+            role="tab"
+            class="org-tab"
+            :class="{ 'org-tab--active': activeTab === tab.key }"
+            :aria-selected="activeTab === tab.key"
+            :data-testid="`org-tab-${tab.key}`"
+            @click="activeTab = tab.key"
           >
-            <div class="text-sm text-gray-600 dark:text-gray-300" data-testid="workspace-usage">
-              {{ workspaceUsageLabel }}
-            </div>
-            <p class="text-xs text-gray-400 mt-1">{{ t('orgSettings.workspaceUsageHint') }}</p>
-          </n-card>
+            {{ t(tab.labelKey) }}
+          </button>
+        </div>
 
-          <!-- 批次六十一：成本控制台（阈值状态 + 告警历史；只展示聚合值）。 -->
-          <n-card :title="t('orgSettings.costConsoleTitle')" class="mb-6" :bordered="false">
-            <p class="text-xs text-gray-400 mb-4">{{ t('orgSettings.costConsoleHint') }}</p>
-            <div class="grid gap-5 sm:grid-cols-2">
-              <div data-testid="token-threshold-state">
-                <div class="flex items-center justify-between text-sm text-gray-600 dark:text-gray-300">
-                  <span>{{ t('orgSettings.fields.monthlyTokenQuota') }}</span>
-                  <span>{{ t('orgSettings.tokenPercent', { percent: (tokenPercent ?? 0).toFixed(1) }) }}</span>
+        <n-spin :show="loading">
+          <!-- 基础设置（始终挂载，保证表单状态与校验完整） -->
+          <div v-show="activeTab === 'general'" class="space-y-4" data-testid="org-panel-general">
+            <section class="org-card">
+              <header class="org-card-head">
+                <h2 class="org-card-title">{{ t('orgSettings.sections.modelTitle') }}</h2>
+                <p class="org-card-desc">{{ t('orgSettings.sections.modelDesc') }}</p>
+              </header>
+              <div class="org-rows">
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.defaultProvider') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.providerPlaceholder') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-select
+                      v-model:value="form.defaultProvider"
+                      :options="providerOptions"
+                      :fallback-option="providerFallbackOption"
+                      :placeholder="t('orgSettings.providerPlaceholder')"
+                      clearable
+                      class="w-full max-w-[320px]"
+                    />
+                  </div>
                 </div>
-                <n-progress
-                  type="line"
-                  :percentage="clampPercent(tokenPercent)"
-                  :color="barColor(tokenPercent)"
-                  :rail-color="'#e5e7eb'"
-                  :show-indicator="false"
-                />
-                <div class="flex flex-wrap gap-1 mt-2">
-                  <n-tag
-                    v-for="threshold in thresholds"
-                    :key="`token-${threshold}`"
-                    size="small"
-                    :type="thresholdReached(tokenPercent, threshold) ? 'warning' : 'default'"
-                    :bordered="false"
-                  >
-                    {{ threshold }}%
-                    <template v-if="thresholdReached(tokenPercent, threshold)">
-                      · {{ t('orgSettings.costConsoleThresholdReached') }}
-                    </template>
-                  </n-tag>
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.defaultModel') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.modelPlaceholder') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-input
+                      v-model:value="form.defaultModel"
+                      :placeholder="t('orgSettings.modelPlaceholder')"
+                      clearable
+                      maxlength="100"
+                      class="max-w-[320px]"
+                    />
+                  </div>
+                </div>
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.retrievalTopK') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.retrievalTopKHint') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-input-number
+                      v-model:value="form.retrievalTopK"
+                      :min="1"
+                      :max="50"
+                      clearable
+                      class="w-40"
+                    />
+                  </div>
+                </div>
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.allowPrivacyMode') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.allowPrivacyModeHint') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-switch v-model:value="form.allowPrivacyMode" />
+                  </div>
                 </div>
               </div>
-              <div data-testid="cost-threshold-state">
-                <div class="flex items-center justify-between text-sm text-gray-600 dark:text-gray-300">
-                  <span>{{ t('orgSettings.fields.monthlyCostQuotaUsd') }}</span>
-                  <span>{{ costPercent === null ? t('orgSettings.costConsoleNoQuota') : t('orgSettings.costPercent', { percent: costPercent.toFixed(1) }) }}</span>
+            </section>
+
+            <section class="org-card">
+              <header class="org-card-head">
+                <h2 class="org-card-title">{{ t('orgSettings.sections.securityTitle') }}</h2>
+                <p class="org-card-desc">{{ t('orgSettings.sections.securityDesc') }}</p>
+              </header>
+              <div class="org-rows">
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.requireMfa') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.requireMfaHint') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-switch v-model:value="form.requireMfa" data-testid="org-require-mfa" />
+                  </div>
                 </div>
-                <n-progress
-                  type="line"
-                  :percentage="clampPercent(costPercent)"
-                  :color="barColor(costPercent)"
-                  :rail-color="'#e5e7eb'"
-                  :show-indicator="false"
-                />
-                <div class="flex flex-wrap gap-1 mt-2">
-                  <n-tag
-                    v-for="threshold in thresholds"
-                    :key="`cost-${threshold}`"
-                    size="small"
-                    :type="thresholdReached(costPercent, threshold) ? 'warning' : 'default'"
-                    :bordered="false"
-                  >
-                    {{ threshold }}%
-                    <template v-if="thresholdReached(costPercent, threshold)">
-                      · {{ t('orgSettings.costConsoleThresholdReached') }}
-                    </template>
-                  </n-tag>
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.emailNotifyApproval') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.emailNotifyApprovalHint') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-switch v-model:value="form.emailNotifyApproval" />
+                  </div>
+                </div>
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.emailNotifyBudget') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.emailNotifyBudgetHint') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-switch v-model:value="form.emailNotifyBudget" />
+                  </div>
+                </div>
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.toolWhitelist') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.toolWhitelistHint') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-dynamic-tags v-model:value="form.toolWhitelist" />
+                  </div>
+                </div>
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.skillScriptsEnabled') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.skillScriptsHint') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-switch v-model:value="form.skillScriptsEnabled" />
+                  </div>
                 </div>
               </div>
+              <p class="org-card-note org-card-note--amber">{{ t('orgSettings.runtimeHint') }}</p>
+            </section>
+          </div>
+
+          <!-- 配额与告警 -->
+          <div v-show="activeTab === 'budget'" class="space-y-4" data-testid="org-panel-budget">
+            <section class="org-card">
+              <header class="org-card-head">
+                <h2 class="org-card-title">{{ t('orgSettings.sections.quotaTitle') }}</h2>
+                <p class="org-card-desc">{{ t('orgSettings.sections.quotaDesc') }}</p>
+              </header>
+              <div class="org-rows">
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.monthlyTokenQuota') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.tokenQuotaHint') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-input-number
+                      v-model:value="form.monthlyTokenQuota"
+                      :min="0"
+                      clearable
+                      class="w-48"
+                      :placeholder="t('orgSettings.unlimited')"
+                    />
+                    <!-- 批次十四：配额旁如实显示本月用量；超限给出明确提示。 -->
+                    <div class="mt-2 flex flex-col gap-1.5">
+                      <span class="text-xs text-[#6e6e73] dark:text-gray-400" data-testid="quota-usage">
+                        {{ t('orgSettings.usage', {
+                          used: usage.month_tokens,
+                          quota: usage.monthly_token_quota === null ? t('orgSettings.unlimited') : usage.monthly_token_quota,
+                        }) }}
+                      </span>
+                      <span
+                        v-if="quotaExceeded"
+                        class="inline-flex w-fit items-center rounded-md bg-[#fdecec] px-2 py-0.5 text-xs font-medium leading-5 text-[#b42318]"
+                        data-testid="quota-exceeded-hint"
+                      >
+                        {{ t('orgSettings.quotaExceededHint') }}
+                      </span>
+                      <span
+                        v-if="tokenPercent !== null"
+                        class="text-xs text-[#86868b]"
+                        data-testid="token-usage-percent"
+                      >
+                        {{ t('orgSettings.tokenPercent', { percent: tokenPercent.toFixed(1) }) }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.monthlyCostQuotaUsd') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.costQuotaHint') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-input-number
+                      v-model:value="form.monthlyCostQuotaUsd"
+                      :min="0"
+                      :precision="2"
+                      clearable
+                      class="w-48"
+                      :placeholder="t('orgSettings.unlimited')"
+                    />
+                    <div class="mt-2 flex flex-col gap-1.5">
+                      <span class="text-xs text-[#6e6e73] dark:text-gray-400" data-testid="cost-usage">
+                        {{ costUsageLabel }}
+                      </span>
+                      <span
+                        v-if="costPercent !== null"
+                        class="text-xs text-[#86868b]"
+                        data-testid="cost-usage-percent"
+                      >
+                        {{ t('orgSettings.costPercent', { percent: costPercent.toFixed(1) }) }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.budgetWarningThresholds') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.budgetThresholdsHint') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-dynamic-tags v-model:value="form.budgetWarningThresholds" />
+                  </div>
+                </div>
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.budgetAlertEnabled') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.budgetAlertEnabledHint') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-switch v-model:value="form.budgetAlertEnabled" />
+                  </div>
+                </div>
+                <div class="org-row">
+                  <div class="org-row-label">
+                    <span class="org-row-name">{{ t('orgSettings.fields.budgetAlertRecipients') }}</span>
+                    <span class="org-row-hint">{{ t('orgSettings.budgetRecipientsHint') }}</span>
+                  </div>
+                  <div class="org-row-control">
+                    <n-dynamic-tags v-model:value="form.budgetAlertRecipients" />
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 批次五十八：会话工作区组织级用量（只读；配额由平台配置）。 -->
+            <section v-if="usage.workspace" class="org-card">
+              <header class="org-card-head">
+                <h2 class="org-card-title">{{ t('orgSettings.workspaceUsageTitle') }}</h2>
+                <p class="org-card-desc">{{ t('orgSettings.workspaceUsageHint') }}</p>
+              </header>
+              <div class="px-5 pb-5 md:px-6">
+                <div class="text-sm text-[#1d1d1f] dark:text-gray-200" data-testid="workspace-usage">
+                  {{ workspaceUsageLabel }}
+                </div>
+              </div>
+            </section>
+
+            <!-- 批次六十一：成本控制台（阈值状态 + 告警历史；只展示聚合值）。 -->
+            <section class="org-card">
+              <header class="org-card-head">
+                <h2 class="org-card-title">{{ t('orgSettings.costConsoleTitle') }}</h2>
+                <p class="org-card-desc">{{ t('orgSettings.costConsoleHint') }}</p>
+              </header>
+              <div class="grid gap-6 px-5 pb-5 sm:grid-cols-2 md:px-6">
+                <div class="rounded-xl border border-black/[0.05] bg-[#fbfbfd] p-4 dark:border-gray-700 dark:bg-gray-900/40" data-testid="token-threshold-state">
+                  <div class="flex items-center justify-between gap-2 text-sm text-[#1d1d1f] dark:text-gray-200">
+                    <span class="font-medium">{{ t('orgSettings.fields.monthlyTokenQuota') }}</span>
+                    <span class="text-[#6e6e73] dark:text-gray-400 tabular-nums">{{ t('orgSettings.tokenPercent', { percent: (tokenPercent ?? 0).toFixed(1) }) }}</span>
+                  </div>
+                  <n-progress
+                    type="line"
+                    :percentage="clampPercent(tokenPercent)"
+                    :color="barColor(tokenPercent)"
+                    :rail-color="'#e5e7eb'"
+                    :show-indicator="false"
+                  />
+                  <div class="mt-2 flex flex-wrap gap-1.5">
+                    <n-tag
+                      v-for="threshold in thresholds"
+                      :key="`token-${threshold}`"
+                      size="small"
+                      :type="thresholdReached(tokenPercent, threshold) ? 'warning' : 'default'"
+                      :bordered="false"
+                    >
+                      {{ threshold }}%
+                      <template v-if="thresholdReached(tokenPercent, threshold)">
+                        · {{ t('orgSettings.costConsoleThresholdReached') }}
+                      </template>
+                    </n-tag>
+                  </div>
+                </div>
+                <div class="rounded-xl border border-black/[0.05] bg-[#fbfbfd] p-4 dark:border-gray-700 dark:bg-gray-900/40" data-testid="cost-threshold-state">
+                  <div class="flex items-center justify-between gap-2 text-sm text-[#1d1d1f] dark:text-gray-200">
+                    <span class="font-medium">{{ t('orgSettings.fields.monthlyCostQuotaUsd') }}</span>
+                    <span class="text-[#6e6e73] dark:text-gray-400 tabular-nums">{{ costPercent === null ? t('orgSettings.costConsoleNoQuota') : t('orgSettings.costPercent', { percent: costPercent.toFixed(1) }) }}</span>
+                  </div>
+                  <n-progress
+                    type="line"
+                    :percentage="clampPercent(costPercent)"
+                    :color="barColor(costPercent)"
+                    :rail-color="'#e5e7eb'"
+                    :show-indicator="false"
+                  />
+                  <div class="mt-2 flex flex-wrap gap-1.5">
+                    <n-tag
+                      v-for="threshold in thresholds"
+                      :key="`cost-${threshold}`"
+                      size="small"
+                      :type="thresholdReached(costPercent, threshold) ? 'warning' : 'default'"
+                      :bordered="false"
+                    >
+                      {{ threshold }}%
+                      <template v-if="thresholdReached(costPercent, threshold)">
+                        · {{ t('orgSettings.costConsoleThresholdReached') }}
+                      </template>
+                    </n-tag>
+                  </div>
+                </div>
+              </div>
+              <div class="px-5 pb-5 md:px-6">
+                <n-alert
+                  v-if="usage.monthly_cost_quota_usd === null || usage.monthly_cost_quota_usd === undefined"
+                  type="info"
+                  :show-icon="true"
+                  data-testid="cost-no-quota"
+                >
+                  {{ t('orgSettings.costConsoleNoQuota') }}
+                </n-alert>
+              </div>
+            </section>
+
+            <section class="org-card">
+              <header class="org-card-head">
+                <h2 class="org-card-title">{{ t('orgSettings.alertHistoryTitle') }}</h2>
+              </header>
+              <div class="px-5 pb-5 md:px-6">
+                <n-spin v-if="budgetAlertsLoading" size="small" class="mb-3" data-testid="budget-alerts-loading" />
+                <n-alert
+                  v-if="budgetAlertsError"
+                  type="warning"
+                  class="mb-3"
+                  :show-icon="true"
+                  data-testid="budget-alerts-error"
+                >
+                  {{ budgetAlertsError }}
+                </n-alert>
+                <div
+                  v-if="!budgetAlertsLoading && !budgetAlertsError && budgetAlerts.length === 0"
+                  class="org-inline-empty"
+                  data-testid="budget-alerts-empty"
+                >
+                  {{ t('orgSettings.alertHistoryEmpty') }}
+                </div>
+                <div v-if="budgetAlerts.length > 0" class="org-table-wrap">
+                  <table class="org-table">
+                    <thead>
+                      <tr>
+                        <th>{{ t('orgSettings.alertColumns.period') }}</th>
+                        <th>{{ t('orgSettings.alertColumns.kind') }}</th>
+                        <th>{{ t('orgSettings.alertColumns.threshold') }}</th>
+                        <th>{{ t('orgSettings.alertColumns.used') }}</th>
+                        <th>{{ t('orgSettings.alertColumns.quota') }}</th>
+                        <th>{{ t('orgSettings.alertColumns.time') }}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="alert in budgetAlerts" :key="alert.id" :data-testid="`budget-alert-${alert.id}`">
+                        <td class="tabular-nums">{{ alert.period }}</td>
+                        <td>{{ alertKindLabel(alert.kind) }}</td>
+                        <td class="tabular-nums">{{ alert.threshold }}%</td>
+                        <td class="tabular-nums">{{ formatAlertValue(alert.kind, alert.used_value) }}</td>
+                        <td class="tabular-nums">{{ formatAlertValue(alert.kind, alert.quota_value) }}</td>
+                        <td class="whitespace-nowrap tabular-nums">{{ alert.created_at ? formatDateTime(alert.created_at, locale) : '' }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <!-- 集成与通知（懒挂载：仅切换到该分区时才请求各集成端点） -->
+          <div v-if="activeTab === 'integrations'" class="space-y-5" data-testid="org-panel-integrations">
+            <section class="org-card">
+              <header class="org-card-head">
+                <h2 class="org-card-title">{{ t('orgSettings.sections.integrationsTitle') }}</h2>
+                <p class="org-card-desc">{{ t('orgSettings.sections.integrationsDesc') }}</p>
+              </header>
+            </section>
+            <div class="org-integrations">
+              <!-- 批次十三：公开知识库只读检索（显式白名单 + token 发布）。 -->
+              <PublicKbPanel />
+              <!-- 批次十九：企业 SSO（OIDC）配置；secret 写-only。 -->
+              <SsoSettingsPanel />
+              <!-- 批次四十：出站 Webhook（连接器同步失败通知）；secret 只显示一次。 -->
+              <OutboundWebhookSection />
+              <!-- 批次五十七：IM 网关（飞书/钉钉/Slack）；渠道密钥写-only。 -->
+              <ImGatewaySection />
+              <!-- 批次六十八：组织 SMTP / 邮件 outbox（管理员）。 -->
+              <SmtpSettings v-if="orgId" :org-id="orgId" />
             </div>
-            <n-alert
-              v-if="usage.monthly_cost_quota_usd === null || usage.monthly_cost_quota_usd === undefined"
-              type="info"
-              class="mt-4"
-              :show-icon="true"
-              data-testid="cost-no-quota"
-            >
-              {{ t('orgSettings.costConsoleNoQuota') }}
-            </n-alert>
-          </n-card>
+          </div>
 
-          <n-card :title="t('orgSettings.alertHistoryTitle')" class="mb-6" :bordered="false">
-            <n-spin v-if="budgetAlertsLoading" size="small" class="mb-3" data-testid="budget-alerts-loading" />
-            <n-alert
-              v-if="budgetAlertsError"
-              type="warning"
-              class="mb-3"
-              :show-icon="true"
-              data-testid="budget-alerts-error"
-            >
-              {{ budgetAlertsError }}
-            </n-alert>
-            <n-empty
-              v-if="!budgetAlertsLoading && !budgetAlertsError && budgetAlerts.length === 0"
-              :description="t('orgSettings.alertHistoryEmpty')"
-              data-testid="budget-alerts-empty"
-            />
-            <n-table v-if="budgetAlerts.length > 0" :bordered="false" :single-line="false">
-              <thead>
-                <tr>
-                  <th>{{ t('orgSettings.alertColumns.period') }}</th>
-                  <th>{{ t('orgSettings.alertColumns.kind') }}</th>
-                  <th>{{ t('orgSettings.alertColumns.threshold') }}</th>
-                  <th>{{ t('orgSettings.alertColumns.used') }}</th>
-                  <th>{{ t('orgSettings.alertColumns.quota') }}</th>
-                  <th>{{ t('orgSettings.alertColumns.time') }}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="alert in budgetAlerts" :key="alert.id" :data-testid="`budget-alert-${alert.id}`">
-                  <td>{{ alert.period }}</td>
-                  <td>{{ alertKindLabel(alert.kind) }}</td>
-                  <td>{{ alert.threshold }}%</td>
-                  <td>{{ formatAlertValue(alert.kind, alert.used_value) }}</td>
-                  <td>{{ formatAlertValue(alert.kind, alert.quota_value) }}</td>
-                  <td class="whitespace-nowrap">{{ alert.created_at ? formatDateTime(alert.created_at, locale) : '' }}</td>
-                </tr>
-              </tbody>
-            </n-table>
-          </n-card>
+          <!-- 生效值与审计 -->
+          <div v-show="activeTab === 'audit'" class="space-y-4" data-testid="org-panel-audit">
+            <section class="org-card">
+              <header class="org-card-head">
+                <h2 class="org-card-title">{{ t('orgSettings.effectiveTitle') }}</h2>
+              </header>
+              <div class="org-table-wrap">
+                <table class="org-table">
+                  <thead>
+                    <tr>
+                      <th>{{ t('orgSettings.columns.setting') }}</th>
+                      <th>{{ t('orgSettings.columns.value') }}</th>
+                      <th>{{ t('orgSettings.columns.source') }}</th>
+                      <th>{{ t('orgSettings.columns.restart') }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="row in settingRows" :key="row.key" :data-testid="`effective-${row.key}`">
+                      <td class="font-medium text-[#1d1d1f] dark:text-gray-100">{{ row.label }}</td>
+                      <td class="break-all">{{ formatValue(row.key, row.entry) }}</td>
+                      <td>
+                        <span class="org-pill" :class="row.entry?.source === 'organization' ? 'org-pill--green' : 'org-pill--gray'">
+                          {{ row.entry?.source === 'organization' ? t('orgSettings.sourceOrganization') : t('orgSettings.sourceDefault') }}
+                        </span>
+                      </td>
+                      <td>
+                        <span class="org-pill" :class="row.entry?.requires_restart ? 'org-pill--amber' : 'org-pill--gray'">
+                          {{ row.entry?.requires_restart ? t('orgSettings.restartRequired') : t('orgSettings.restartNotRequired') }}
+                        </span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
 
-          <!-- 批次十三：公开知识库只读检索（显式白名单 + token 发布）。 -->
-          <PublicKbPanel />
-
-          <!-- 批次十九：企业 SSO（OIDC）配置；secret 写-only。 -->
-          <SsoSettingsPanel />
-
-          <!-- 批次四十：出站 Webhook（连接器同步失败通知）；secret 只显示一次。 -->
-          <OutboundWebhookSection />
-
-          <!-- 批次五十七：IM 网关（飞书/钉钉/Slack）；渠道密钥写-only。 -->
-          <ImGatewaySection />
-
-          <n-card :title="t('orgSettings.effectiveTitle')" class="mb-6" :bordered="false">
-            <n-table :bordered="false" :single-line="false">
-              <thead>
-                <tr>
-                  <th>{{ t('orgSettings.columns.setting') }}</th>
-                  <th>{{ t('orgSettings.columns.value') }}</th>
-                  <th>{{ t('orgSettings.columns.source') }}</th>
-                  <th>{{ t('orgSettings.columns.restart') }}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="row in settingRows" :key="row.key" :data-testid="`effective-${row.key}`">
-                  <td>{{ row.label }}</td>
-                  <td class="break-all">{{ formatValue(row.key, row.entry) }}</td>
-                  <td>
-                    <n-tag size="small" :type="row.entry?.source === 'organization' ? 'success' : 'default'" :bordered="false">
-                      {{ row.entry?.source === 'organization' ? t('orgSettings.sourceOrganization') : t('orgSettings.sourceDefault') }}
-                    </n-tag>
-                  </td>
-                  <td>
-                    <n-tag size="small" :type="row.entry?.requires_restart ? 'warning' : 'default'" :bordered="false">
-                      {{ row.entry?.requires_restart ? t('orgSettings.restartRequired') : t('orgSettings.restartNotRequired') }}
-                    </n-tag>
-                  </td>
-                </tr>
-              </tbody>
-            </n-table>
-          </n-card>
-
-          <n-card :title="t('orgSettings.auditTitle')" :bordered="false">
-            <n-spin v-if="auditLoading" size="small" class="mb-3" data-testid="audit-loading" />
-            <n-alert
-              v-if="auditError"
-              type="warning"
-              class="mb-3"
-              :show-icon="true"
-              data-testid="audit-error"
-            >
-              {{ auditError }}
-            </n-alert>
-            <n-empty
-              v-if="!auditLoading && !auditError && auditItems.length === 0"
-              :description="t('orgSettings.auditEmpty')"
-            />
-            <n-table v-if="auditItems.length > 0" :bordered="false" :single-line="false">
-              <thead>
-                <tr>
-                  <th>{{ t('orgSettings.auditColumns.time') }}</th>
-                  <th>{{ t('orgSettings.auditColumns.user') }}</th>
-                  <th>{{ t('orgSettings.auditColumns.detail') }}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="item in auditItems" :key="item.id">
-                  <td class="whitespace-nowrap">{{ item.created_at ? formatDateTime(item.created_at, locale) : '' }}</td>
-                  <td>{{ item.username || item.user_id }}</td>
-                  <td class="text-xs break-all">{{ item.detail || '' }}</td>
-                </tr>
-              </tbody>
-            </n-table>
-          </n-card>
-
-          <!-- 批次六十八：组织 SMTP / 邮件 outbox（管理员）。 -->
-          <SmtpSettings v-if="orgId" :org-id="orgId" />
+            <section class="org-card">
+              <header class="org-card-head">
+                <h2 class="org-card-title">{{ t('orgSettings.auditTitle') }}</h2>
+              </header>
+              <div class="px-5 pb-5 md:px-6">
+                <n-spin v-if="auditLoading" size="small" class="mb-3" data-testid="audit-loading" />
+                <n-alert
+                  v-if="auditError"
+                  type="warning"
+                  class="mb-3"
+                  :show-icon="true"
+                  data-testid="audit-error"
+                >
+                  {{ auditError }}
+                </n-alert>
+                <div
+                  v-if="!auditLoading && !auditError && auditItems.length === 0"
+                  class="org-inline-empty"
+                >
+                  {{ t('orgSettings.auditEmpty') }}
+                </div>
+                <div v-if="auditItems.length > 0" class="org-table-wrap">
+                  <table class="org-table">
+                    <thead>
+                      <tr>
+                        <th>{{ t('orgSettings.auditColumns.time') }}</th>
+                        <th>{{ t('orgSettings.auditColumns.user') }}</th>
+                        <th>{{ t('orgSettings.auditColumns.detail') }}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="item in auditItems" :key="item.id">
+                        <td class="whitespace-nowrap tabular-nums">{{ item.created_at ? formatDateTime(item.created_at, locale) : '' }}</td>
+                        <td>{{ item.username || item.user_id }}</td>
+                        <td class="break-all text-xs text-[#6e6e73] dark:text-gray-400">{{ item.detail || '' }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </section>
+          </div>
         </n-spin>
+
+        <!-- 保存操作栏 -->
+        <div class="org-save-bar">
+          <p class="m-0 text-xs leading-relaxed text-[#6e6e73] dark:text-gray-400">{{ t('orgSettings.saveHint') }}</p>
+          <div class="flex shrink-0 items-center gap-2">
+            <n-button quaternary :disabled="saving" @click="load">{{ t('orgSettings.reload') }}</n-button>
+            <n-button type="primary" :loading="saving" @click="save">{{ t('orgSettings.save') }}</n-button>
+          </div>
+        </div>
       </template>
     </div>
   </div>
@@ -392,26 +550,32 @@ import SmtpSettings from '@/components/identity/SmtpSettings.vue'
 import {
   NAlert,
   NButton,
-  NCard,
   NDynamicTags,
-  NEmpty,
-  NForm,
-  NFormItem,
+  NIcon,
   NInput,
   NInputNumber,
   NProgress,
   NSelect,
   NSpin,
   NSwitch,
-  NTable,
   NTag
 } from 'naive-ui'
+import { LibraryOutline } from '@vicons/ionicons5'
 
 const { t, locale } = useI18n()
 const message = useDedupedMessage()
 const userStore = useUserStore()
 
 const orgId = computed(() => userStore.currentOrgId)
+
+type SettingTab = 'general' | 'budget' | 'integrations' | 'audit'
+const activeTab = ref<SettingTab>('general')
+const settingTabs: Array<{ key: SettingTab; labelKey: string }> = [
+  { key: 'general', labelKey: 'orgSettings.tabs.general' },
+  { key: 'budget', labelKey: 'orgSettings.tabs.budget' },
+  { key: 'integrations', labelKey: 'orgSettings.tabs.integrations' },
+  { key: 'audit', labelKey: 'orgSettings.tabs.audit' },
+]
 
 const loading = ref(false)
 const saving = ref(false)
@@ -477,7 +641,7 @@ function barColor(value: number | null): string {
   if (value === null) return '#64748b'
   if (value >= 100) return '#ef4444'
   const maxThreshold = Math.max(...thresholds.value)
-  return value >= maxThreshold ? '#f59e0b' : '#3b82f6'
+  return value >= maxThreshold ? '#f59e0b' : '#0071e3'
 }
 
 function thresholdReached(value: number | null, threshold: number): boolean {
@@ -807,3 +971,328 @@ watch(orgId, () => {
   void load()
 })
 </script>
+
+<style scoped>
+.org-tabs {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin-bottom: 16px;
+  padding: 3px;
+  border: 1px solid rgba(0, 0, 0, 0.04);
+  border-radius: 11px;
+  background: #ececf0;
+}
+
+.dark .org-tabs {
+  background: #1f2937;
+  border-color: rgba(255, 255, 255, 0.06);
+}
+
+.org-tab {
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #6e6e73;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  cursor: pointer;
+  transition: background-color 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.org-tab:hover {
+  color: #1d1d1f;
+}
+
+.dark .org-tab:hover {
+  color: #f3f4f6;
+}
+
+.org-tab:focus-visible {
+  outline: 2px solid #0071e3;
+  outline-offset: 1px;
+}
+
+.org-tab--active {
+  background: #fff;
+  color: #1d1d1f;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+}
+
+.dark .org-tab--active {
+  background: #374151;
+  color: #fff;
+}
+
+.org-card {
+  overflow: hidden;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+}
+
+.dark .org-card {
+  border-color: #374151;
+  background: #1f2937;
+}
+
+.org-card-head {
+  padding: 18px 20px 14px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.05);
+}
+
+.dark .org-card-head {
+  border-bottom-color: rgba(255, 255, 255, 0.06);
+}
+
+.org-card-title {
+  margin: 0;
+  color: #1d1d1f;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.dark .org-card-title {
+  color: #f9fafb;
+}
+
+.org-card-desc {
+  margin: 4px 0 0;
+  color: #6e6e73;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.dark .org-card-desc {
+  color: #9ca3af;
+}
+
+.org-rows {
+  padding: 0 20px;
+}
+
+.org-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 24px;
+  padding: 16px 0;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.05);
+}
+
+.dark .org-row {
+  border-bottom-color: rgba(255, 255, 255, 0.06);
+}
+
+.org-row:last-child {
+  border-bottom: 0;
+}
+
+.org-row-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 0 0 240px;
+  max-width: 240px;
+  padding-top: 5px;
+}
+
+.org-row-name {
+  color: #1d1d1f;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.dark .org-row-name {
+  color: #f3f4f6;
+}
+
+.org-row-hint {
+  color: #86868b;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.dark .org-row-hint {
+  color: #9ca3af;
+}
+
+.org-row-control {
+  flex: 1;
+  min-width: 0;
+}
+
+.org-card-note {
+  margin: 0;
+  padding: 10px 20px 14px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #86868b;
+}
+
+.org-card-note--amber {
+  padding-top: 0;
+  color: #b45309;
+}
+
+.dark .org-card-note--amber {
+  color: #fbbf24;
+}
+
+.org-inline-empty {
+  padding: 20px 16px;
+  border: 1px dashed rgba(0, 0, 0, 0.1);
+  border-radius: 12px;
+  background: #fbfbfd;
+  color: #86868b;
+  font-size: 13px;
+  text-align: center;
+}
+
+.dark .org-inline-empty {
+  border-color: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.02);
+  color: #9ca3af;
+}
+
+.org-table-wrap {
+  overflow-x: auto;
+}
+
+.org-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.org-table th {
+  padding: 10px 20px;
+  background: #fbfbfd;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  color: #6e6e73;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.dark .org-table th {
+  background: rgba(255, 255, 255, 0.03);
+  border-bottom-color: rgba(255, 255, 255, 0.06);
+  color: #9ca3af;
+}
+
+.org-table td {
+  padding: 11px 20px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.05);
+  color: #1d1d1f;
+  vertical-align: middle;
+}
+
+.dark .org-table td {
+  border-bottom-color: rgba(255, 255, 255, 0.06);
+  color: #e5e7eb;
+}
+
+.org-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.org-table tbody tr:hover td {
+  background: #fafafc;
+}
+
+.dark .org-table tbody tr:hover td {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.org-pill {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.org-pill--green {
+  background: #e6f6ec;
+  color: #156f38;
+}
+
+.org-pill--amber {
+  background: #fff4d6;
+  color: #92400e;
+}
+
+.org-pill--gray {
+  background: #f1f2f4;
+  color: #5f6368;
+}
+
+.dark .org-pill--gray {
+  background: rgba(255, 255, 255, 0.08);
+  color: #d1d5db;
+}
+
+.org-integrations :deep(.n-card) {
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: 16px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+}
+
+.dark .org-integrations :deep(.n-card) {
+  border-color: #374151;
+}
+
+.org-save-bar {
+  position: sticky;
+  bottom: 16px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 18px;
+  padding: 10px 12px 10px 18px;
+  border: 1px solid rgba(0, 0, 0, 0.07);
+  border-radius: 16px;
+  background: #ffffff;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.1);
+}
+
+.dark .org-save-bar {
+  border-color: rgba(255, 255, 255, 0.1);
+  background: #1f2937;
+}
+
+@media (max-width: 767px) {
+  .org-row {
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .org-row-label {
+    flex: none;
+    max-width: none;
+    padding-top: 0;
+  }
+
+  .org-save-bar {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 12px 14px;
+  }
+
+  .org-save-bar > div {
+    justify-content: flex-end;
+  }
+}
+</style>

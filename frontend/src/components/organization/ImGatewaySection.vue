@@ -581,7 +581,16 @@ async function load() {
     disabled.value = false
     loaded.value = true
   } catch (error) {
-    if ((error as { response?: { status?: number } })?.response?.status === 404) {
+    const err = error as {
+      response?: {
+        status?: number
+        data?: { error_code?: string; detail?: string; data?: { error_code?: string } }
+      }
+    }
+    const status = err?.response?.status
+    // 门控关闭时后端返回 404（中间件）或 503 + IM_DISABLED（端点依赖）：均按「未启用」处理，不误报加载失败。
+    const errorCode = err?.response?.data?.error_code ?? err?.response?.data?.data?.error_code
+    if (status === 404 || (status === 503 && errorCode === 'IM_DISABLED')) {
       disabled.value = true
       loaded.value = true
       channels.value = []

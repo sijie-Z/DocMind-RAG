@@ -113,9 +113,19 @@ vi.mock('@/api/demo', () => ({ seedDemoData: vi.fn() }))
 vi.mock('@/api/knowledge', () => ({
   uploadKnowledgeBase: vi.fn(),
   getKnowledgeBase: vi.fn(),
+  getKnowledgeBases: vi.fn().mockResolvedValue({ data: { success: true, data: { data: [], total: 0, page: 1, page_size: 5 } } }),
   getDocumentDetail: vi.fn().mockResolvedValue({ data: { data: {} } }),
   getDocumentContent: vi.fn().mockResolvedValue({ data: { data: {} } }),
   getDocumentChunk: vi.fn(),
+}))
+vi.mock('@/api/reviews', () => ({
+  reviewsApi: { list: vi.fn().mockResolvedValue({ data: { success: true, data: { items: [], total: 0 } } }) },
+}))
+vi.mock('@/api/prompt', () => ({
+  getPrompts: vi.fn().mockResolvedValue({ data: [] }),
+}))
+vi.mock('@/api/workflow', () => ({
+  getWorkflows: vi.fn().mockResolvedValue({ data: { success: true, data: { items: [], total: 0 } } }),
 }))
 
 vi.mock('@/api/organization', () => ({

@@ -682,17 +682,17 @@ async function revokeFromList(item: ArtifactActiveShare) {
 .artifact-share-active {
   margin-bottom: 12px;
   padding: 8px 10px;
-  border: 1px solid #bfdbfe;
+  border: 1px solid #b3dcff;
   border-radius: 6px;
-  background: #eff6ff;
-  color: #1d4ed8;
+  background: #eef6ff;
+  color: #0066cc;
   font-size: 12px;
 }
 
 .dark .artifact-share-active {
   border-color: #1e3a8a;
   background: rgba(30, 58, 138, 0.25);
-  color: #bfdbfe;
+  color: #b3dcff;
 }
 
 .artifact-share-expiry-row {
@@ -742,8 +742,8 @@ async function revokeFromList(item: ArtifactActiveShare) {
 }
 
 .artifact-share-btn.primary {
-  border-color: #2563eb;
-  background: #2563eb;
+  border-color: #0071e3;
+  background: #0071e3;
   color: #fff;
 }
 

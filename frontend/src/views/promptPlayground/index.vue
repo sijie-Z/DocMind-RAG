@@ -1,20 +1,20 @@
 <template>
-  <div class="p-4 md:p-6">
+  <div class="min-h-screen bg-transparent p-5 md:p-8">
     <div class="mx-auto max-w-7xl">
-      <PageBreadcrumb :show-back="true" class="mb-4" />
+      <PageBreadcrumb :show-back="true" class="mb-3" />
 
-      <div class="mb-6 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+      <div class="mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div class="min-w-0">
-          <h1 class="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100 md:text-[28px]">
+          <h1 class="text-[28px] font-semibold leading-tight tracking-[-0.02em] text-[#1d1d1f] dark:text-slate-100">
             {{ t('menu.promptPlayground') }}
           </h1>
-          <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">
+          <p class="mt-1.5 max-w-3xl text-[15px] leading-relaxed text-[#6e6e73] dark:text-slate-400">
             {{ t('promptPlayground.subtitle') }}
           </p>
         </div>
 
         <!-- 列表页操作 -->
-        <div v-if="!isDetail" class="flex flex-wrap items-center gap-2">
+        <div v-if="!isDetail" class="flex shrink-0 flex-wrap items-center gap-2">
           <n-select
             v-model:value="statusFilter"
             :options="statusFilterOptions"
@@ -23,10 +23,11 @@
             data-testid="pg-status-filter"
             @update:value="applyListFilter"
           />
-          <n-button secondary :loading="listLoading" data-testid="pg-list-refresh" @click="loadList">
+          <n-button secondary round :loading="listLoading" data-testid="pg-list-refresh" @click="loadList">
             {{ t('promptPlayground.common.refresh') }}
           </n-button>
-          <n-button v-if="isAdmin" type="primary" data-testid="pg-create-open" @click="openCreate">
+          <n-button v-if="isAdmin" type="primary" round data-testid="pg-create-open" @click="openCreate">
+            <template #icon><n-icon><AddOutline /></n-icon></template>
             {{ t('promptPlayground.list.create') }}
           </n-button>
         </div>
@@ -99,82 +100,99 @@
           </n-button>
         </n-alert>
 
-        <n-spin :show="listLoading">
+        <div>
           <div
-            v-if="!listLoading && !listError && experiments.length === 0"
-            class="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-white px-6 py-20 dark:border-slate-700 dark:bg-slate-900"
+            v-if="listLoading"
+            data-testid="pg-list-skeleton"
+            aria-hidden="true"
+            class="rounded-[18px] border border-black/[0.06] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700/70 dark:bg-slate-900"
+          >
+            <div class="flex items-center justify-between gap-3">
+              <div class="h-4 w-32 rounded bg-slate-100 dark:bg-slate-800" />
+              <div class="h-3 w-20 rounded bg-slate-100 dark:bg-slate-800" />
+            </div>
+            <div v-for="i in 4" :key="i" class="mt-4 flex items-center gap-4">
+              <div class="h-4 flex-1 rounded bg-slate-100 dark:bg-slate-800" />
+              <div class="h-4 w-16 rounded bg-slate-100 dark:bg-slate-800" />
+              <div class="h-4 w-24 rounded bg-slate-100 dark:bg-slate-800" />
+            </div>
+          </div>
+          <div
+            v-else-if="!listError && experiments.length === 0"
+            class="mx-auto flex w-full max-w-2xl flex-col items-center justify-center rounded-[18px] border border-black/[0.06] bg-white px-6 py-14 text-center shadow-[0_8px_30px_-20px_rgba(0,0,0,0.18)] dark:border-slate-700/70 dark:bg-slate-900/70"
             data-testid="pg-list-empty"
           >
-            <div class="mb-5 flex h-16 w-16 items-center justify-center rounded-2xl border border-slate-200 bg-slate-50 dark:border-slate-700 dark:bg-slate-800">
-              <n-icon size="30" class="text-slate-500 dark:text-slate-400">
+            <div class="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#eef6ff] text-[#0071e3] dark:bg-blue-900/40 dark:text-blue-400">
+              <n-icon size="26">
                 <DocumentTextOutline />
               </n-icon>
             </div>
-            <h2 class="mb-2 text-lg font-semibold text-slate-800 dark:text-slate-100">
+            <h2 class="mb-2 text-[18px] font-semibold tracking-[-0.01em] text-[#1d1d1f] dark:text-slate-100">
               {{ t('promptPlayground.list.empty') }}
             </h2>
-            <p class="mb-6 max-w-md text-center text-sm leading-relaxed text-slate-500 dark:text-slate-400">
+            <p class="mb-6 max-w-md text-sm leading-relaxed text-[#6e6e73] dark:text-slate-400">
               {{ t('promptPlayground.list.emptyHint') }}
             </p>
-            <n-button v-if="isAdmin" type="primary" data-testid="pg-create-empty" @click="openCreate">
+            <n-button v-if="isAdmin" type="primary" round data-testid="pg-create-empty" @click="openCreate">
+              <template #icon><n-icon><AddOutline /></n-icon></template>
               {{ t('promptPlayground.list.create') }}
             </n-button>
           </div>
 
           <section
             v-else-if="experiments.length > 0"
-            class="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900"
+            class="overflow-hidden rounded-[18px] border border-black/[0.06] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700/70 dark:bg-slate-900/70"
             data-testid="pg-list-table"
           >
-            <div class="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-              <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.05] px-5 py-4 dark:border-slate-700/60">
+              <h2 class="text-[15px] font-semibold tracking-[-0.01em] text-[#1d1d1f] dark:text-slate-100">
                 {{ t('promptPlayground.list.title') }}
               </h2>
-              <span class="text-xs tabular-nums text-slate-500 dark:text-slate-400" data-testid="pg-list-count">
+              <span class="text-[12px] tabular-nums text-[#86868b] dark:text-slate-400" data-testid="pg-list-count">
                 {{ t('promptPlayground.list.count', { total: experimentsTotal }) }}
               </span>
             </div>
             <div class="overflow-x-auto">
-              <table class="w-full border-collapse text-left text-xs">
+              <table class="w-full border-collapse text-left text-[13px]">
                 <thead>
-                  <tr class="border-b border-slate-200 dark:border-slate-700">
-                    <th class="py-1 pr-3">{{ t('promptPlayground.list.columns.name') }}</th>
-                    <th class="py-1 pr-3">{{ t('promptPlayground.list.columns.status') }}</th>
-                    <th class="py-1 pr-3">{{ t('promptPlayground.list.columns.dataset') }}</th>
-                    <th class="py-1 pr-3">{{ t('promptPlayground.list.columns.variants') }}</th>
-                    <th class="py-1 pr-3">{{ t('promptPlayground.list.columns.progress') }}</th>
-                    <th class="py-1 pr-3">{{ t('promptPlayground.list.columns.createdAt') }}</th>
-                    <th class="py-1">{{ t('promptPlayground.list.columns.actions') }}</th>
+                  <tr class="border-b border-black/[0.05] bg-[#fafafa] dark:border-slate-700/60 dark:bg-slate-800/40">
+                    <th class="px-4 py-2.5 pl-5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.list.columns.name') }}</th>
+                    <th class="px-4 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.list.columns.status') }}</th>
+                    <th class="px-4 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.list.columns.dataset') }}</th>
+                    <th class="px-4 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.list.columns.variants') }}</th>
+                    <th class="px-4 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.list.columns.progress') }}</th>
+                    <th class="px-4 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.list.columns.createdAt') }}</th>
+                    <th class="px-4 py-2.5 pr-5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.list.columns.actions') }}</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr
                     v-for="row in experiments"
                     :key="row.id"
-                    class="border-b border-slate-100 align-top dark:border-slate-800"
+                    class="border-b border-black/[0.04] align-top transition-colors last:border-b-0 hover:bg-black/[0.02] dark:border-slate-800/70 dark:hover:bg-slate-800/30"
                     :data-testid="`pg-experiment-row-${row.id}`"
                   >
-                    <td class="max-w-[18rem] py-2 pr-3">
-                      <p class="truncate font-medium text-slate-900 dark:text-slate-100" :title="row.name">
+                    <td class="max-w-[18rem] px-4 py-3.5 pl-5 pr-3">
+                      <p class="truncate text-[14px] font-medium text-[#1d1d1f] dark:text-slate-100" :title="row.name">
                         {{ row.name }}
                       </p>
-                      <p v-if="row.description" class="mt-0.5 line-clamp-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <p v-if="row.description" class="mt-0.5 line-clamp-2 text-[12px] leading-5 text-[#86868b] dark:text-slate-400">
                         {{ row.description }}
                       </p>
                     </td>
-                    <td class="py-2 pr-3">
-                      <n-tag size="tiny" :bordered="false" :type="statusTagType(row.status)">
+                    <td class="px-4 py-3.5">
+                      <n-tag size="small" round :bordered="false" :type="statusTagType(row.status)">
                         {{ statusLabel(row.status) }}
                       </n-tag>
                     </td>
-                    <td class="py-2 pr-3 text-slate-700 dark:text-slate-300">
+                    <td class="px-4 py-3.5 text-[#424245] dark:text-slate-300">
                       {{ t('promptPlayground.list.datasetCell', { kind: datasetLabel(row.dataset_kind), count: row.dataset_case_count }) }}
                     </td>
-                    <td class="py-2 pr-3 tabular-nums text-slate-700 dark:text-slate-300">
+                    <td class="px-4 py-3.5 tabular-nums text-[#424245] dark:text-slate-300">
                       {{ t('promptPlayground.list.variantsValue', { count: row.variant_count }) }}
                     </td>
-                    <td class="py-2 pr-3">
-                      <span class="tabular-nums text-slate-900 dark:text-slate-100">
+                    <td class="px-4 py-3.5">
+                      <span class="tabular-nums text-[#1d1d1f] dark:text-slate-100">
                         {{ t('promptPlayground.list.progressValue', { completed: row.run_counts.completed, total: row.run_counts.total }) }}
                       </span>
                       <span
@@ -185,14 +203,15 @@
                         {{ t('promptPlayground.list.failedValue', { count: row.run_counts.failed }) }}
                       </span>
                     </td>
-                    <td class="py-2 pr-3 whitespace-nowrap text-slate-600 dark:text-slate-400">
+                    <td class="whitespace-nowrap px-4 py-3.5 tabular-nums text-[#6e6e73] dark:text-slate-400">
                       {{ formatDate(row.created_at) }}
                     </td>
-                    <td class="py-2">
+                    <td class="px-4 py-3.5 pr-5">
                       <n-button
                         text
                         type="primary"
                         size="small"
+                        class="font-medium"
                         :data-testid="`pg-experiment-open-${row.id}`"
                         @click="openExperiment(row.id)"
                       >
@@ -203,7 +222,7 @@
                 </tbody>
               </table>
             </div>
-            <div class="mt-4 flex justify-end">
+            <div class="flex justify-end border-t border-black/[0.05] px-5 py-3.5 dark:border-slate-700/60">
               <n-pagination
                 v-model:page="listPage"
                 :page-size="listPageSize"
@@ -212,7 +231,7 @@
               />
             </div>
           </section>
-        </n-spin>
+        </div>
       </template>
 
       <!-- ── 详情模式 ─────────────────────────────────────────────────── -->
@@ -224,10 +243,19 @@
           </n-button>
         </n-alert>
 
-        <n-spin :show="detailLoading">
-          <template v-if="detail">
+        <div>
+          <div
+            v-if="!detail && detailLoading"
+            data-testid="pg-detail-skeleton"
+            aria-hidden="true"
+            class="space-y-3"
+          >
+            <div class="h-28 rounded-[18px] border border-black/[0.06] bg-white dark:border-slate-700/70 dark:bg-slate-900/70" />
+            <div class="h-40 rounded-[18px] border border-black/[0.06] bg-white dark:border-slate-700/70 dark:bg-slate-900/70" />
+          </div>
+          <template v-else-if="detail">
             <!-- 概览 -->
-            <section class="mb-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900">
+            <section class="mb-4 rounded-[18px] border border-black/[0.06] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700/70 dark:bg-slate-900/70 md:p-6">
               <div class="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
                 <div class="min-w-0">
                   <div class="flex flex-wrap items-center gap-2">
@@ -253,7 +281,7 @@
 
             <!-- 进度卡片 -->
             <section
-              class="mb-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900"
+              class="mb-4 rounded-[18px] border border-black/[0.06] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700/70 dark:bg-slate-900/70 md:p-6"
               data-testid="pg-progress"
             >
               <div class="flex flex-wrap items-baseline justify-between gap-2">
@@ -276,25 +304,25 @@
                 data-testid="pg-progress-bar"
               />
               <div class="mt-3 grid grid-cols-2 gap-3 md:grid-cols-4">
-                <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+                <div class="rounded-xl border border-black/[0.05] bg-[#fafafa] p-3.5 dark:border-slate-700/70 dark:bg-slate-800/40">
                   <p class="text-xs text-slate-600 dark:text-slate-400">{{ t('promptPlayground.detail.progressTotal') }}</p>
                   <p class="mt-1 text-xl font-semibold tabular-nums text-slate-900 dark:text-slate-100" data-testid="pg-progress-total">
                     {{ detail.run_counts.total }}
                   </p>
                 </div>
-                <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+                <div class="rounded-xl border border-black/[0.05] bg-[#fafafa] p-3.5 dark:border-slate-700/70 dark:bg-slate-800/40">
                   <p class="text-xs text-slate-600 dark:text-slate-400">{{ t('promptPlayground.detail.progressRunning') }}</p>
                   <p class="mt-1 text-xl font-semibold tabular-nums text-blue-700 dark:text-blue-400" data-testid="pg-progress-running">
                     {{ detail.run_counts.running }}
                   </p>
                 </div>
-                <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+                <div class="rounded-xl border border-black/[0.05] bg-[#fafafa] p-3.5 dark:border-slate-700/70 dark:bg-slate-800/40">
                   <p class="text-xs text-slate-600 dark:text-slate-400">{{ t('promptPlayground.detail.progressCompleted') }}</p>
                   <p class="mt-1 text-xl font-semibold tabular-nums text-emerald-700 dark:text-emerald-400" data-testid="pg-progress-completed">
                     {{ detail.run_counts.completed }}
                   </p>
                 </div>
-                <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-700">
+                <div class="rounded-xl border border-black/[0.05] bg-[#fafafa] p-3.5 dark:border-slate-700/70 dark:bg-slate-800/40">
                   <p class="text-xs text-slate-600 dark:text-slate-400">{{ t('promptPlayground.detail.progressFailed') }}</p>
                   <p class="mt-1 text-xl font-semibold tabular-nums text-red-600 dark:text-red-400" data-testid="pg-progress-failed">
                     {{ detail.run_counts.failed }}
@@ -329,7 +357,7 @@
 
             <!-- 变体对比 -->
             <section
-              class="mb-4 rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900"
+              class="mb-4 rounded-[18px] border border-black/[0.06] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700/70 dark:bg-slate-900/70 md:p-6"
               data-testid="pg-compare"
             >
               <div>
@@ -352,26 +380,26 @@
                 <div class="mt-3 overflow-x-auto">
                   <table class="w-full border-collapse text-left text-xs" data-testid="pg-compare-table">
                     <thead>
-                      <tr class="border-b border-slate-200 dark:border-slate-700">
-                        <th class="py-1 pr-3">{{ t('promptPlayground.compare.columns.variant') }}</th>
-                        <th class="py-1 pr-3">{{ t('promptPlayground.compare.columns.model') }}</th>
-                        <th class="py-1 pr-3">{{ t('promptPlayground.compare.columns.completed') }}</th>
-                        <th class="py-1 pr-3">{{ t('promptPlayground.compare.columns.latency') }}</th>
-                        <th class="py-1 pr-3">{{ t('promptPlayground.compare.columns.cost') }}</th>
-                        <th class="py-1 pr-3">{{ t('promptPlayground.compare.columns.clauseHit') }}</th>
-                        <th class="py-1 pr-3">{{ t('promptPlayground.compare.columns.manual') }}</th>
-                        <th class="py-1 pr-3">{{ t('promptPlayground.compare.columns.faithfulness') }}</th>
-                        <th class="py-1 pr-3">{{ t('promptPlayground.compare.columns.relevancy') }}</th>
-                        <th class="py-1 pr-3">{{ t('promptPlayground.compare.columns.contextPrecision') }}</th>
-                        <th class="py-1 pr-3">{{ t('promptPlayground.compare.columns.errors') }}</th>
-                        <th class="py-1">{{ t('promptPlayground.compare.columns.actions') }}</th>
+                      <tr class="border-b border-black/[0.05] bg-[#fafafa] dark:border-slate-700/60 dark:bg-slate-800/40">
+                        <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.compare.columns.variant') }}</th>
+                        <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.compare.columns.model') }}</th>
+                        <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.compare.columns.completed') }}</th>
+                        <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.compare.columns.latency') }}</th>
+                        <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.compare.columns.cost') }}</th>
+                        <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.compare.columns.clauseHit') }}</th>
+                        <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.compare.columns.manual') }}</th>
+                        <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.compare.columns.faithfulness') }}</th>
+                        <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.compare.columns.relevancy') }}</th>
+                        <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.compare.columns.contextPrecision') }}</th>
+                        <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.compare.columns.errors') }}</th>
+                        <th class="px-3 py-2.5 pr-4 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.compare.columns.actions') }}</th>
                       </tr>
                     </thead>
                     <tbody>
                       <tr
                         v-for="variant in compare.variants"
                         :key="variant.id"
-                        class="border-b border-slate-100 align-top dark:border-slate-800"
+                        class="border-b border-black/[0.04] align-top transition-colors last:border-b-0 hover:bg-black/[0.02] dark:border-slate-800/70 dark:hover:bg-slate-800/30"
                         :data-testid="`pg-compare-row-${variant.id}`"
                       >
                         <td class="py-2 pr-3 font-medium text-slate-900 dark:text-slate-100">
@@ -480,7 +508,7 @@
                 </div>
 
                 <!-- 单指标条形图（纯 CSS，非颜色单一表达） -->
-                <div class="mt-5 rounded-lg border border-slate-200 p-3 dark:border-slate-700" data-testid="pg-chart">
+                <div class="mt-5 rounded-xl border border-black/[0.05] bg-[#fafafa] p-3.5 dark:border-slate-700/70 dark:bg-slate-800/40" data-testid="pg-chart">
                   <div class="flex flex-wrap items-end justify-between gap-2">
                     <div>
                       <h3 class="text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -541,7 +569,7 @@
 
             <!-- 逐条运行 -->
             <section
-              class="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900"
+              class="rounded-[18px] border border-black/[0.06] bg-white p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700/70 dark:bg-slate-900/70 md:p-6"
               data-testid="pg-runs"
             >
               <div class="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
@@ -603,24 +631,24 @@
               <div v-else-if="runs.length > 0" class="mt-3 overflow-x-auto">
                 <table class="w-full border-collapse text-left text-xs">
                   <thead>
-                    <tr class="border-b border-slate-200 dark:border-slate-700">
-                      <th class="py-1 pr-3">{{ t('promptPlayground.runs.columns.variant') }}</th>
-                      <th class="py-1 pr-3">{{ t('promptPlayground.runs.columns.case') }}</th>
-                      <th class="py-1 pr-3">{{ t('promptPlayground.runs.columns.status') }}</th>
-                      <th class="py-1 pr-3">{{ t('promptPlayground.runs.columns.answer') }}</th>
-                      <th class="py-1 pr-3">{{ t('promptPlayground.runs.columns.latency') }}</th>
-                      <th class="py-1 pr-3">{{ t('promptPlayground.runs.columns.tokens') }}</th>
-                      <th class="py-1 pr-3">{{ t('promptPlayground.runs.columns.cost') }}</th>
-                      <th class="py-1 pr-3">{{ t('promptPlayground.runs.columns.autoMetrics') }}</th>
-                      <th class="py-1 pr-3">{{ t('promptPlayground.runs.columns.manual') }}</th>
-                      <th class="py-1">{{ t('promptPlayground.runs.columns.createdAt') }}</th>
+                    <tr class="border-b border-black/[0.05] bg-[#fafafa] dark:border-slate-700/60 dark:bg-slate-800/40">
+                      <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.runs.columns.variant') }}</th>
+                      <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.runs.columns.case') }}</th>
+                      <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.runs.columns.status') }}</th>
+                      <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.runs.columns.answer') }}</th>
+                      <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.runs.columns.latency') }}</th>
+                      <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.runs.columns.tokens') }}</th>
+                      <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.runs.columns.cost') }}</th>
+                      <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.runs.columns.autoMetrics') }}</th>
+                      <th class="px-3 py-2.5 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.runs.columns.manual') }}</th>
+                      <th class="px-3 py-2.5 pr-4 text-[12px] font-medium text-[#6e6e73] dark:text-slate-400">{{ t('promptPlayground.runs.columns.createdAt') }}</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr
                       v-for="run in runs"
                       :key="run.id"
-                      class="border-b border-slate-100 align-top dark:border-slate-800"
+                      class="border-b border-black/[0.04] align-top transition-colors last:border-b-0 hover:bg-black/[0.02] dark:border-slate-800/70 dark:hover:bg-slate-800/30"
                       :data-testid="`pg-run-row-${run.id}`"
                     >
                       <td class="py-2 pr-3 text-slate-700 dark:text-slate-300">
@@ -730,7 +758,7 @@
               </div>
             </section>
           </template>
-        </n-spin>
+        </div>
       </template>
     </div>
 
@@ -878,7 +906,7 @@
             <div
               v-for="(variant, index) in createForm.variants"
               :key="index"
-              class="rounded-lg border border-slate-200 p-3 dark:border-slate-700"
+              class="rounded-xl border border-black/[0.05] bg-[#fafafa] p-3.5 dark:border-slate-700/70 dark:bg-slate-800/40"
               :data-testid="`pg-variant-${index}`"
             >
               <div class="mb-2 flex items-center justify-between">
@@ -1077,7 +1105,7 @@ import {
   NSpin,
   NTag
 } from 'naive-ui'
-import { DocumentTextOutline } from '@vicons/ionicons5'
+import { AddOutline, DocumentTextOutline } from '@vicons/ionicons5'
 import PageBreadcrumb from '@/components/common/PageBreadcrumb.vue'
 import {
   promptPlaygroundApi,
@@ -2124,3 +2152,19 @@ defineExpose({
   exportExperiment
 })
 </script>
+
+<style scoped>
+/* 详情表格：统一首尾单元格留白与行距（列表表格已在模板内显式排版） */
+section table th:first-child,
+section table td:first-child {
+  padding-left: 1rem;
+}
+section table th:last-child,
+section table td:last-child {
+  padding-right: 1rem;
+}
+section table td {
+  padding-top: 0.65rem;
+  padding-bottom: 0.65rem;
+}
+</style>

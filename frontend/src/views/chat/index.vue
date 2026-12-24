@@ -24,7 +24,7 @@
     @select="handleSelectBranch"
   />
 
-  <div class="flex h-full w-full bg-gray-50 dark:bg-gray-950 overflow-hidden transition-colors duration-300" data-testid="chat-page">
+  <div class="flex h-full w-full bg-transparent overflow-hidden transition-colors duration-300" data-testid="chat-page">
     <!-- Mobile overlay for sidebar -->
     <div
       v-if="sidebarOpen && windowWidth < 1024"
@@ -176,6 +176,21 @@
         @removeAttachment="removeAttachment"
         @openAgentWorkbench="openAgentWorkbench"
       />
+
+      <!-- Back to bottom button：固定在聊天主区（不随消息滚动；位于输入区上方） -->
+      <transition name="fade">
+        <div v-if="showBackToBottom" class="absolute bottom-[10.75rem] left-1/2 -translate-x-1/2 z-20">
+          <n-button
+            round
+            size="small"
+            class="chat-back-bottom bg-white/95 dark:bg-gray-800/95 backdrop-blur-md border border-black/[0.08] dark:border-gray-700 text-[#1d1d1f] dark:text-gray-100 shadow-[0_4px_16px_rgba(0,0,0,0.10)]"
+            @click="scrollToBottom('smooth', true)"
+          >
+            <template #icon><n-icon size="15"><ArrowDownOutline /></n-icon></template>
+            {{ t('chat.backToBottom') }}
+          </n-button>
+        </div>
+      </transition>
     </main>
   </div>
 </template>
@@ -189,7 +204,7 @@ import { useUserStore } from '@/stores/user'
 import { useAgentStore } from '@/stores/agent'
 import { useDedupedMessage } from '@/utils/message'
 import { useConfirmDangerousAction } from '@/utils/confirm'
-import { CloudUploadOutline, AlertCircleOutline, ArrowBackOutline } from '@vicons/ionicons5'
+import { CloudUploadOutline, AlertCircleOutline, ArrowBackOutline, ArrowDownOutline } from '@vicons/ionicons5'
 import { getConversationMessages, clearConversationMessages } from '@/api/chat'
 import { getOrganizationSettings } from '@/api/organization'
 import { listKnowledgeBases, type KnowledgeBaseEntity } from '@/api/knowledgeBases'
@@ -1126,11 +1141,11 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.scrollbar-thin::-webkit-scrollbar { width: 4px; }
+.scrollbar-thin::-webkit-scrollbar { width: 6px; }
 .scrollbar-thin::-webkit-scrollbar-track { background: transparent; }
-.scrollbar-thin::-webkit-scrollbar-thumb { background-color: rgba(156, 163, 175, 0.3); border-radius: 20px; }
-.dark .scrollbar-thin::-webkit-scrollbar-thumb { background-color: rgba(156, 163, 175, 0.1); }
-.scrollbar-thin:hover::-webkit-scrollbar-thumb { background-color: rgba(156, 163, 175, 0.5); }
+.scrollbar-thin::-webkit-scrollbar-thumb { background-color: rgba(0, 0, 0, 0.12); border-radius: 20px; }
+.dark .scrollbar-thin::-webkit-scrollbar-thumb { background-color: rgba(255, 255, 255, 0.14); }
+.scrollbar-thin:hover::-webkit-scrollbar-thumb { background-color: rgba(0, 0, 0, 0.2); }
 
 /* Mobile: sidebar as fixed overlay */
 @media (max-width: 1023.98px) {

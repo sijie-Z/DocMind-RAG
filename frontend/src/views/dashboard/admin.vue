@@ -666,7 +666,7 @@ const ragStats = ref({
   trend: [] as number[]
 })
 
-const ORG_AVATAR_COLORS = ['#1d4ed8', '#0369a1', '#0f766e', '#15803d', '#b45309', '#475569']
+const ORG_AVATAR_COLORS = ['#0066cc', '#0369a1', '#0f766e', '#15803d', '#b45309', '#475569']
 const orgList = ref<OrgSummary[]>([])
 const recentLogs = ref<AuditLogEntry[]>([])
 
@@ -774,7 +774,7 @@ const initLlmChart = () => {
       itemStyle: { color: CHART_COLORS.sky },
       areaStyle: { opacity: 0.15, color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
         { offset: 0, color: CHART_COLORS.sky },
-        { offset: 1, color: 'rgba(37,99,235,0.0)' }
+        { offset: 1, color: 'rgba(0, 113, 227,0.0)' }
       ]) },
       symbol: 'circle',
       symbolSize: 5,

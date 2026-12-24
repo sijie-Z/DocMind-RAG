@@ -1,33 +1,59 @@
 <template>
-  <div class="knowledge-page h-full min-h-0 flex flex-col bg-gradient-to-b from-slate-50/80 to-slate-100/60 dark:from-gray-950 dark:to-gray-900/80 transition-colors duration-300" data-testid="knowledge-page">
+  <div class="knowledge-page h-full min-h-0 flex flex-col bg-transparent transition-colors duration-300" data-testid="knowledge-page">
     <div v-if="loading" data-testid="knowledge-loading" class="sr-only">loading</div>
     <div v-if="loadError" data-testid="knowledge-load-error" class="sr-only">error</div>
     <div class="min-w-0 flex-1 overflow-y-auto p-5 lg:p-8">
       <div class="mx-auto min-w-0 max-w-7xl space-y-6">
 
-        <!-- 页面标题与描述 -->
-        <div class="flex flex-col md:flex-row md:items-end md:justify-between gap-4">
-          <div>
-            <h1 class="text-2xl md:text-3xl font-bold tracking-tight text-slate-800 dark:text-slate-100">
+        <!-- 页面标题与主操作 -->
+        <div class="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
+          <div class="shrink-0">
+            <h1 class="text-[28px] leading-tight font-semibold tracking-[-0.02em] text-[#1d1d1f] dark:text-slate-100">
               {{ t('menu.knowledge') }}
             </h1>
-            <p class="text-slate-500 dark:text-slate-400 mt-1 text-sm flex items-center gap-2">
-              <span class="w-6 h-0.5 bg-blue-500 rounded-full"></span>
+            <p class="text-[#6e6e73] dark:text-slate-400 mt-1.5 text-[15px]">
               {{ t('knowledge.subtitle') }}
             </p>
           </div>
-          <div class="flex items-center gap-3 flex-wrap">
+          <div class="flex flex-wrap items-center gap-2.5">
             <n-button
               v-if="selectedIds.length > 0"
               type="error"
               secondary
-              round
+              size="medium"
               @click="handleBatchDelete"
             >
               <template #icon><n-icon><TrashOutline /></n-icon></template>
               {{ t('common.batchDelete') }} ({{ selectedIds.length }})
             </n-button>
-            <div class="w-56 shrink-0 md:w-72">
+            <n-button
+              v-if="stats.failed > 0 && showRebuild"
+              secondary
+              size="medium"
+              @click="handleRebuildLatestFailedDoc"
+            >
+              <template #icon><n-icon><RefreshOutline /></n-icon></template>
+              {{ t('knowledge.rebuildLatestFailed') }}
+            </n-button>
+            <n-button secondary circle size="medium" :aria-label="t('knowledge.actionRefresh')" data-testid="knowledge-refresh" @click="loadKnowledgeBases">
+              <template #icon><n-icon><RefreshOutline /></n-icon></template>
+            </n-button>
+            <n-button
+              type="primary"
+              size="medium"
+              data-testid="knowledge-upload-open"
+              @click="showUploadModal = true"
+            >
+              <template #icon><n-icon><CloudUploadOutline /></n-icon></template>
+              {{ t('knowledge.upload') }}
+            </n-button>
+          </div>
+        </div>
+
+        <!-- 工具栏：搜索 + 导航入口 + 视图切换 -->
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex min-w-0 flex-wrap items-center gap-2">
+            <div class="w-full sm:w-64">
               <n-input
                 v-model:value="searchText"
                 :placeholder="t('knowledge.searchPlaceholder')"
@@ -38,141 +64,155 @@
                 data-testid="knowledge-search"
               >
                 <template #prefix>
-                  <n-icon class="text-slate-400"><SearchOutline /></n-icon>
+                  <n-icon class="text-[#86868b]"><SearchOutline /></n-icon>
                 </template>
               </n-input>
             </div>
-            <n-button
-              type="primary"
-              round
-              size="medium"
-              class="shadow-lg shadow-blue-500/25"
-              data-testid="knowledge-upload-open"
-              @click="showUploadModal = true"
-            >
-              <template #icon><n-icon><CloudUploadOutline /></n-icon></template>
-              {{ t('knowledge.upload') }}
-            </n-button>
-            <n-button secondary circle size="medium" :aria-label="t('knowledge.actionRefresh')" data-testid="knowledge-refresh" @click="loadKnowledgeBases">
-              <template #icon><n-icon><RefreshOutline /></n-icon></template>
-            </n-button>
-            <n-button secondary size="medium" data-testid="knowledge-bases-manage" @click="router.push('/knowledge/bases')">
-              {{ t('knowledge.knowledgeBasesManage') }}
-            </n-button>
-            <n-button secondary size="medium" @click="$router.push('/knowledge/graph')">
-              <template #icon><n-icon><GitNetworkOutline /></n-icon></template>
-              {{ t('router.knowledgeGraph') }}
-            </n-button>
-            <n-button secondary size="medium" @click="$router.push('/knowledge/eval-runs')">
-              {{ t('evalRuns.title') }}
-            </n-button>
-            <n-button secondary size="medium" @click="$router.push('/knowledge/sources')">
-              <template #icon><n-icon><CloudDownloadOutline /></n-icon></template>
-              {{ t('router.knowledgeSources') }}
-            </n-button>
-            <n-button
-              v-if="stats.failed > 0 && showRebuild"
-              secondary
-              round
-              size="medium"
-              @click="handleRebuildLatestFailedDoc"
-            >
-              {{ t('knowledge.rebuildLatestFailed') }}
-            </n-button>
-
+            <div class="flex flex-wrap items-center gap-1.5">
+              <n-button secondary size="medium" data-testid="knowledge-bases-manage" @click="router.push('/knowledge/bases')">
+                <template #icon><n-icon><OptionsOutline /></n-icon></template>
+                {{ t('knowledge.knowledgeBasesManage') }}
+              </n-button>
+              <n-button secondary size="medium" @click="$router.push('/knowledge/graph')">
+                <template #icon><n-icon><GitNetworkOutline /></n-icon></template>
+                {{ t('router.knowledgeGraph') }}
+              </n-button>
+              <n-button secondary size="medium" @click="$router.push('/knowledge/eval-runs')">
+                <template #icon><n-icon><StatsChartOutline /></n-icon></template>
+                {{ t('evalRuns.title') }}
+              </n-button>
+              <n-button secondary size="medium" @click="$router.push('/knowledge/sources')">
+                <template #icon><n-icon><CloudDownloadOutline /></n-icon></template>
+                {{ t('router.knowledgeSources') }}
+              </n-button>
+            </div>
+          </div>
+          <div
+            v-if="!loading && !loadError && filteredKnowledgeBases && filteredKnowledgeBases.length > 0"
+            class="flex shrink-0 items-center"
+          >
+            <n-radio-group v-model:value="viewMode" size="small">
+              <n-radio-button value="grid" :aria-label="t('knowledge.viewModeGrid')"><n-icon><GridOutline /></n-icon></n-radio-button>
+              <n-radio-button value="list" :aria-label="t('knowledge.viewModeList')"><n-icon><ListOutline /></n-icon></n-radio-button>
+            </n-radio-group>
           </div>
         </div>
 
         <!-- 统计卡片条 -->
-        <div v-if="loading || loadError || pageTotal > 0" class="grid grid-cols-2 md:grid-cols-4 gap-3">
-          <div class="bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-2xl border border-slate-200/60 dark:border-gray-700/60 p-4 shadow-sm">
-            <div class="flex items-center gap-3">
-              <div class="w-10 h-10 rounded-xl bg-blue-100 dark:bg-blue-900/40 flex items-center justify-center">
-                <n-icon size="20" class="text-blue-600 dark:text-blue-400"><DocumentTextOutline /></n-icon>
-              </div>
-              <div>
-                <p class="text-2xl font-bold text-slate-800 dark:text-slate-100">{{ loadError ? '—' : pageTotal }}</p>
-                <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('knowledge.stats.total') }}</p>
-              </div>
+        <div v-if="loading || loadError || pageTotal > 0" class="grid grid-cols-2 gap-3 md:grid-cols-4">
+          <div class="rounded-2xl border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-gray-700/60 dark:bg-gray-800/90">
+            <div class="flex items-center justify-between gap-2">
+              <p class="text-[13px] text-[#6e6e73] dark:text-slate-400">{{ t('knowledge.stats.total') }}</p>
+              <span class="flex h-8 w-8 items-center justify-center rounded-[9px] bg-[#eef6ff] dark:bg-blue-900/40">
+                <n-icon size="16" class="text-[#0071e3] dark:text-blue-400"><DocumentTextOutline /></n-icon>
+              </span>
             </div>
+            <p class="kb-stat-value mt-2 text-[26px] leading-tight font-semibold tracking-[-0.02em] tabular-nums text-[#1d1d1f] dark:text-slate-100">{{ loadError ? '—' : pageTotal }}</p>
           </div>
-          <div class="bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-2xl border border-slate-200/60 dark:border-gray-700/60 p-4 shadow-sm">
-            <div class="flex items-center gap-3">
-              <div class="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-900/40 flex items-center justify-center">
-                <n-icon size="20" class="text-emerald-600 dark:text-emerald-400"><CheckmarkCircleOutline /></n-icon>
-              </div>
-              <div>
-                <p class="text-2xl font-bold text-slate-800 dark:text-slate-100">{{ loadError ? '—' : stats.completed }}</p>
-                <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('knowledge.stats.completed') }}<span> · {{ t('knowledge.pageScope') }}</span></p>
-              </div>
+          <div class="rounded-2xl border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-gray-700/60 dark:bg-gray-800/90">
+            <div class="flex items-center justify-between gap-2">
+              <p class="text-[13px] text-[#6e6e73] dark:text-slate-400">{{ t('knowledge.stats.completed') }}<span> · {{ t('knowledge.pageScope') }}</span></p>
+              <span class="flex h-8 w-8 items-center justify-center rounded-[9px] bg-[#effaf2] dark:bg-emerald-900/40">
+                <n-icon size="16" class="text-emerald-600 dark:text-emerald-400"><CheckmarkCircleOutline /></n-icon>
+              </span>
             </div>
+            <p class="kb-stat-value mt-2 text-[26px] leading-tight font-semibold tracking-[-0.02em] tabular-nums text-[#1d1d1f] dark:text-slate-100">{{ loadError ? '—' : stats.completed }}</p>
           </div>
-          <div class="bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-2xl border border-slate-200/60 dark:border-gray-700/60 p-4 shadow-sm">
-            <div class="flex items-center gap-3">
-              <div class="w-10 h-10 rounded-xl bg-amber-100 dark:bg-amber-900/40 flex items-center justify-center">
-                <n-icon size="20" class="text-amber-600 dark:text-amber-400"><RefreshOutline /></n-icon>
-              </div>
-              <div>
-                <p class="text-2xl font-bold text-slate-800 dark:text-slate-100">{{ loadError ? '—' : stats.processing }}</p>
-                <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('knowledge.stats.processing') }}<span> · {{ t('knowledge.pageScope') }}</span></p>
-              </div>
+          <div class="rounded-2xl border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-gray-700/60 dark:bg-gray-800/90">
+            <div class="flex items-center justify-between gap-2">
+              <p class="text-[13px] text-[#6e6e73] dark:text-slate-400">{{ t('knowledge.stats.processing') }}<span> · {{ t('knowledge.pageScope') }}</span></p>
+              <span class="flex h-8 w-8 items-center justify-center rounded-[9px] bg-[#fff8e5] dark:bg-amber-900/40">
+                <n-icon size="16" class="text-amber-600 dark:text-amber-400"><RefreshOutline /></n-icon>
+              </span>
             </div>
+            <p class="kb-stat-value mt-2 text-[26px] leading-tight font-semibold tracking-[-0.02em] tabular-nums text-[#1d1d1f] dark:text-slate-100">{{ loadError ? '—' : stats.processing }}</p>
           </div>
-          <div class="bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-2xl border border-slate-200/60 dark:border-gray-700/60 p-4 shadow-sm">
-            <div class="flex items-center gap-3">
-              <div class="w-10 h-10 rounded-xl bg-red-100 dark:bg-red-900/40 flex items-center justify-center">
-                <n-icon size="20" class="text-red-600 dark:text-red-400"><CloseCircleOutline /></n-icon>
-              </div>
-              <div>
-                <p class="text-2xl font-bold text-slate-800 dark:text-slate-100">{{ loadError ? '—' : stats.failed }}</p>
-                <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('knowledge.stats.failed') }}<span> · {{ t('knowledge.pageScope') }}</span></p>
-              </div>
+          <div class="rounded-2xl border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-gray-700/60 dark:bg-gray-800/90">
+            <div class="flex items-center justify-between gap-2">
+              <p class="text-[13px] text-[#6e6e73] dark:text-slate-400">{{ t('knowledge.stats.failed') }}<span> · {{ t('knowledge.pageScope') }}</span></p>
+              <span class="flex h-8 w-8 items-center justify-center rounded-[9px] bg-[#fff1f0] dark:bg-red-900/40">
+                <n-icon size="16" class="text-red-600 dark:text-red-400"><CloseCircleOutline /></n-icon>
+              </span>
             </div>
+            <p class="kb-stat-value mt-2 text-[26px] leading-tight font-semibold tracking-[-0.02em] tabular-nums text-[#1d1d1f] dark:text-slate-100">{{ loadError ? '—' : stats.failed }}</p>
           </div>
         </div>
 
         <!-- RAG 指标卡 -->
-        <div class="flex items-center justify-between mt-3" v-if="ragMetrics && pageTotal > 0">
-          <div class="text-xs text-slate-500 dark:text-slate-400 space-y-1">
-            <div>{{ t('knowledge.ragWindowLabel', { window: metricWindowLabel }) }}</div>
-            <div>{{ metricsUpdatedLabel }}</div>
+        <section
+          v-if="ragMetrics && pageTotal > 0"
+          class="rounded-2xl border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-gray-700/60 dark:bg-gray-800/90 md:p-5"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="space-y-0.5 text-xs text-[#6e6e73] dark:text-slate-400">
+              <div class="text-[13px] font-medium text-[#1d1d1f] dark:text-slate-200">{{ t('knowledge.ragWindowLabel', { window: metricWindowLabel }) }}</div>
+              <div>{{ metricsUpdatedLabel }}</div>
+            </div>
+            <n-select
+              v-model:value="metricWindow"
+              :options="metricWindowOptions"
+              size="small"
+              class="w-40"
+            />
           </div>
-          <n-select
-            v-model:value="metricWindow"
-            :options="metricWindowOptions"
-            size="small"
-            class="w-40"
-          />
-        </div>
-        <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mt-2" v-if="ragMetrics && pageTotal > 0">
-          <div class="bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-2xl border border-slate-200/60 dark:border-gray-700/60 p-4 shadow-sm">
-            <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('knowledge.ragHitRate') }}</p>
-            <p class="text-xl font-bold text-slate-800 dark:text-slate-100">{{ ragMetricDisplay.hitRate }}</p>
+          <div class="mt-3 grid grid-cols-2 gap-2.5 md:grid-cols-4" data-testid="rag-metrics">
+            <div class="rounded-xl bg-[#f5f5f7]/80 px-4 py-3 dark:bg-gray-900/40">
+              <p class="text-xs text-[#6e6e73] dark:text-slate-400">{{ t('knowledge.ragHitRate') }}</p>
+              <p class="mt-1 text-[22px] leading-tight font-semibold tracking-[-0.02em] tabular-nums text-[#1d1d1f] dark:text-slate-100">{{ ragMetricDisplay.hitRate }}</p>
+            </div>
+            <div class="rounded-xl bg-[#f5f5f7]/80 px-4 py-3 dark:bg-gray-900/40">
+              <p class="text-xs text-[#6e6e73] dark:text-slate-400">{{ t('knowledge.ragGroundedness') }}</p>
+              <p class="mt-1 text-[22px] leading-tight font-semibold tracking-[-0.02em] tabular-nums text-[#1d1d1f] dark:text-slate-100">{{ ragMetricDisplay.groundedness }}</p>
+            </div>
+            <div class="rounded-xl bg-[#f5f5f7]/80 px-4 py-3 dark:bg-gray-900/40">
+              <p class="text-xs text-[#6e6e73] dark:text-slate-400">{{ t('knowledge.ragLatency') }}</p>
+              <p class="mt-1 text-[22px] leading-tight font-semibold tracking-[-0.02em] tabular-nums text-[#1d1d1f] dark:text-slate-100">{{ ragMetricDisplay.latency }}</p>
+            </div>
+            <div class="rounded-xl bg-[#f5f5f7]/80 px-4 py-3 dark:bg-gray-900/40">
+              <p class="text-xs text-[#6e6e73] dark:text-slate-400">{{ t('knowledge.ragCacheRetry') }}</p>
+              <p class="mt-1 text-[22px] leading-tight font-semibold tracking-[-0.02em] tabular-nums text-[#1d1d1f] dark:text-slate-100">{{ ragMetricDisplay.cacheRetry }}</p>
+            </div>
           </div>
-          <div class="bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-2xl border border-slate-200/60 dark:border-gray-700/60 p-4 shadow-sm">
-            <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('knowledge.ragGroundedness') }}</p>
-            <p class="text-xl font-bold text-slate-800 dark:text-slate-100">{{ ragMetricDisplay.groundedness }}</p>
-          </div>
-          <div class="bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-2xl border border-slate-200/60 dark:border-gray-700/60 p-4 shadow-sm">
-            <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('knowledge.ragLatency') }}</p>
-            <p class="text-xl font-bold text-slate-800 dark:text-slate-100">{{ ragMetricDisplay.latency }}</p>
-          </div>
-          <div class="bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-2xl border border-slate-200/60 dark:border-gray-700/60 p-4 shadow-sm">
-            <p class="text-xs text-slate-500 dark:text-slate-400">{{ t('knowledge.ragCacheRetry') }}</p>
-            <p class="text-xl font-bold text-slate-800 dark:text-slate-100">{{ ragMetricDisplay.cacheRetry }}</p>
-          </div>
-        </div>
+          <p class="mt-2.5 text-[11px] leading-4 text-[#86868b] dark:text-slate-500" data-testid="rag-metric-hint">
+            {{ t('knowledge.ragMetricHint') }}
+          </p>
+        </section>
 
         <!-- Content Grid -->
-        <n-spin :show="loading">
-          <div v-if="loadError" class="flex flex-col items-center justify-center py-20 bg-white/50 dark:bg-gray-900/50 backdrop-blur-md rounded-3xl border border-dashed border-red-300 dark:border-red-900/30">
+        <div>
+          <div
+            v-if="loading"
+            data-testid="knowledge-loading-skeleton"
+            aria-hidden="true"
+            class="kb-grid"
+          >
+            <div
+              v-for="i in 8"
+              :key="i"
+              class="h-[168px] rounded-2xl border border-black/[0.06] bg-white p-4 dark:border-slate-700 dark:bg-slate-900"
+            >
+              <div class="flex items-start gap-3">
+                <div class="h-11 w-11 rounded-xl bg-slate-100 dark:bg-slate-800" />
+                <div class="min-w-0 flex-1">
+                  <div class="h-4 w-4/5 rounded bg-slate-100 dark:bg-slate-800" />
+                  <div class="mt-2 h-3 w-3/5 rounded bg-slate-100 dark:bg-slate-800" />
+                </div>
+              </div>
+              <div class="mt-4 h-5 w-2/5 rounded bg-slate-100 dark:bg-slate-800" />
+              <div class="mt-6 flex items-center justify-between">
+                <div class="h-4 w-1/3 rounded bg-slate-100 dark:bg-slate-800" />
+                <div class="h-3 w-12 rounded bg-slate-100 dark:bg-slate-800" />
+              </div>
+            </div>
+          </div>
+          <div v-else-if="loadError" class="rounded-2xl border border-black/[0.06] bg-white py-10 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-gray-700 dark:bg-gray-900/60">
             <n-result
               status="500"
               :title="t('knowledge.loadFailed')"
               :description="loadErrorMsg || t('knowledge.loadFailedDesc')"
             >
               <template #footer>
-                <n-button type="primary" round data-testid="knowledge-retry" @click="loadKnowledgeBases">
+                <n-button type="primary" data-testid="knowledge-retry" @click="loadKnowledgeBases">
                   {{ t('common.retry') }}
                 </n-button>
               </template>
@@ -180,48 +220,49 @@
           </div>
 
           <div v-else-if="filteredKnowledgeBases && filteredKnowledgeBases.length > 0">
-            <!-- 切换视图模式按钮 (可选) -->
-            <div class="flex justify-end mb-4 px-2">
-               <n-radio-group v-model:value="viewMode" size="small">
-                  <n-radio-button value="grid" :aria-label="t('knowledge.viewModeGrid')"><n-icon><GridOutline /></n-icon></n-radio-button>
-                  <n-radio-button value="list" :aria-label="t('knowledge.viewModeList')"><n-icon><ListOutline /></n-icon></n-radio-button>
-               </n-radio-group>
-            </div>
-
             <div v-if="viewMode === 'grid'">
-              <n-grid :x-gap="16" :y-gap="16" cols="1 s:2 m:3 l:4 xl:5" responsive="screen">
-                <n-gi v-for="item in filteredKnowledgeBases" :key="item.id">
-                  <div class="group relative bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 hover:border-blue-400 dark:hover:border-blue-500 transition-all duration-300 hover:shadow-lg overflow-hidden flex flex-col h-[228px]" data-testid="knowledge-doc-row" :data-doc-id="item.id">
-                    
-                    <!-- 顶部状态条 -->
-                    <div class="absolute top-0 left-0 right-0 h-1 bg-gray-100 dark:bg-gray-700 group-hover:bg-blue-500 transition-colors"></div>
-
+              <div class="kb-grid">
+                <div v-for="item in filteredKnowledgeBases" :key="item.id">
+                  <div
+                    class="group relative flex h-full flex-col overflow-hidden rounded-2xl border border-black/[0.06] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all duration-200 hover:-translate-y-0.5 hover:border-[#0071e3]/25 hover:shadow-[0_10px_28px_-14px_rgba(0,0,0,0.18)] dark:border-gray-700 dark:bg-gray-800"
+                    data-testid="knowledge-doc-row"
+                    :data-doc-id="item.id"
+                  >
                     <!-- 选择框 -->
                     <div class="absolute top-3 right-3 z-10 kb-card-select">
-                       <n-checkbox 
-                        :checked="selectedIds.includes(item.id)" 
+                      <n-checkbox
+                        :checked="selectedIds.includes(item.id)"
                         @update:checked="(val: boolean) => toggleSelect(item.id, val)"
                       />
                     </div>
 
-                    <div class="p-4 flex flex-col h-full">
+                    <div class="flex flex-1 flex-col p-4">
                       <!-- 图标与标题 -->
-                      <div class="flex items-start gap-3 mb-3">
-                        <div class="w-10 h-10 rounded-lg bg-gray-50 dark:bg-gray-900 flex-shrink-0 flex items-center justify-center">
-                          <n-icon size="24" :color="getFileIconColor(item.file_type)">
+                      <div class="flex items-start gap-3">
+                        <div
+                          class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl"
+                          :style="{ backgroundColor: fileTileColor(item.file_type) }"
+                        >
+                          <n-icon size="22" :color="getFileIconColor(item.file_type)">
                             <DocumentTextOutline v-if="item.file_type === 'pdf'" />
                             <DocumentOutline v-else-if="item.file_type === 'word'" />
                             <DocumentAttachOutline v-else />
                           </n-icon>
                         </div>
-                        <div class="flex-1 min-w-0">
-                          <h3 class="font-medium text-gray-900 dark:text-gray-100 truncate text-sm leading-tight mb-1" :title="item.title">
-                            <router-link :to="documentRoute(item)" class="text-gray-900 no-underline hover:text-blue-700 hover:underline focus-visible:underline dark:text-gray-100 dark:hover:text-blue-400" data-testid="knowledge-doc-title" :data-doc-id="item.id">
+                        <div class="min-w-0 flex-1 pr-6">
+                          <h3 class="mb-0.5 text-[14px] font-semibold leading-[1.35] text-gray-900 dark:text-gray-100">
+                            <router-link
+                              :to="documentRoute(item)"
+                              class="line-clamp-2 text-gray-900 no-underline hover:text-[#0071e3] hover:underline focus-visible:underline dark:text-gray-100 dark:hover:text-blue-400"
+                              data-testid="knowledge-doc-title"
+                              :data-doc-id="item.id"
+                              :title="item.title"
+                            >
                               {{ item.title }}
                             </router-link>
                           </h3>
                           <div class="flex items-center gap-1.5">
-                            <p class="text-xs text-gray-500 dark:text-gray-400 truncate">{{ item.file_name }}</p>
+                            <p class="truncate text-xs text-[#86868b] dark:text-gray-400">{{ item.file_name }}</p>
                             <n-tag v-if="item.is_enabled === false" size="tiny" type="warning" :bordered="false">
                               {{ t('knowledge.enabledBadge') }}
                             </n-tag>
@@ -230,159 +271,168 @@
                       </div>
 
                       <!-- 标签 -->
-                      <div class="flex flex-wrap gap-1 mb-auto content-start h-12 overflow-hidden">
-                         <n-tag v-if="item.visibility === 'private'" size="tiny" type="warning" :bordered="false">
-                           {{ t('knowledge.privateBadge') }}
-                         </n-tag>
-                         <n-tag 
-                          v-for="tag in item.tags.slice(0, 3)" 
-                          :key="tag" 
-                          size="tiny" 
-                          :bordered="false" 
-                          class="bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 px-1.5"
+                      <div class="mt-3 flex min-h-[22px] flex-wrap content-start gap-1 overflow-hidden">
+                        <n-tag v-if="item.visibility === 'private'" size="tiny" type="warning" :bordered="false">
+                          {{ t('knowledge.privateBadge') }}
+                        </n-tag>
+                        <n-tag
+                          v-for="tag in item.tags.slice(0, 3)"
+                          :key="tag"
+                          size="tiny"
+                          :bordered="false"
+                          class="bg-[#f5f5f7] px-1.5 text-[#6e6e73] dark:bg-gray-700 dark:text-gray-300"
                         >
                           #{{ tag }}
                         </n-tag>
+                        <n-tag
+                          v-if="item.tags.length > 3"
+                          size="tiny"
+                          :bordered="false"
+                          class="bg-[#f5f5f7] px-1.5 text-[#86868b] dark:bg-gray-700 dark:text-gray-400"
+                        >
+                          +{{ item.tags.length - 3 }}
+                        </n-tag>
+                      </div>
+
+                      <!-- 结构化阶段进度：文字+数字+进度条三重表达，不只靠颜色 -->
+                      <div
+                        v-if="item.index_pipeline?.stage && isInProgressDoc(item.status)"
+                        class="mt-3 flex items-center gap-2 text-xs text-[#424245] dark:text-slate-300"
+                        :aria-label="`${indexStageLabel(item.index_pipeline.stage)} ${item.index_pipeline.progress}%`"
+                      >
+                        <span class="shrink-0">{{ indexStageLabel(item.index_pipeline.stage) }}</span>
+                        <span class="h-1 flex-1 overflow-hidden rounded bg-slate-200 dark:bg-slate-700">
+                          <span class="block h-full bg-[#0071e3]" :style="{ width: `${item.index_pipeline.progress}%` }" />
+                        </span>
+                        <span class="shrink-0 tabular-nums">{{ item.index_pipeline.progress }}%</span>
+                      </div>
+                      <!-- 结构化错误码 → 可操作提示；无稳定码时才回退旧原文 -->
+                      <div
+                        v-if="item.status === 'failed' && item.index_pipeline?.error_code"
+                        class="mt-3 break-words rounded-lg border border-red-100 bg-red-50/70 px-2.5 py-1.5 text-xs leading-4 text-red-600 dark:border-red-800/50 dark:bg-red-900/20 dark:text-red-400"
+                        data-testid="index-pipeline-error"
+                      >
+                        <span class="font-semibold">{{ indexStageLabel(item.index_pipeline.stage) }}</span>
+                        {{ indexErrorMessage(item.index_pipeline.error_code) }}
+                      </div>
+                      <div
+                        v-if="item.status === 'failed' && item.parse_error && !item.index_pipeline?.error_code"
+                        class="mt-3 cursor-pointer break-all rounded-lg border border-red-100 bg-red-50/70 px-2.5 py-1.5 text-xs leading-4 text-red-600 line-clamp-2 transition-colors hover:bg-red-100 dark:border-red-800/50 dark:bg-red-900/20 dark:text-red-400 dark:hover:bg-red-900/30"
+                        :title="item.parse_error"
+                        @click.stop="showErrorDetail(item.parse_error)"
+                      >
+                        <div class="mb-0.5 flex items-center gap-1">
+                          <n-icon size="12"><AlertCircleOutline /></n-icon>
+                          <span class="font-semibold">{{ t('knowledge.parseFailedDetail') }}</span>
+                        </div>
+                        {{ item.parse_error }}
                       </div>
 
                       <!-- 底部信息 -->
-                      <div class="mt-3 pt-3 border-t border-gray-100 dark:border-gray-700/50">
-                        <div class="flex items-center justify-between">
-                          <div class="flex items-center gap-2 min-w-0">
-                           <n-tag 
-                            size="tiny" 
-                            :type="getStatusType(item)" 
-                            :bordered="false"
-                            round
-                            class="px-0 bg-transparent"
-                          >
-                            <template #icon>
-                              <n-icon v-if="item.status === 'completed'"><CheckmarkCircleOutline /></n-icon>
-                              <n-icon v-else-if="item.status === 'parsing' || item.status === 'parsed'" class="animate-spin"><RefreshOutline /></n-icon>
-                              <n-icon v-else-if="item.status === 'failed'"><AlertCircleOutline /></n-icon>
-                              <n-icon v-else><TimeOutline /></n-icon>
-                            </template>
-                            <span class="sr-only">{{ getStatusLabel(item) }}</span>
-                          </n-tag>
-                          <span class="text-xs text-gray-500 dark:text-gray-400">{{ formatFileSize(item.file_size) }}</span>
-                        </div>
-                        
-                        <!-- 结构化阶段进度：文字+数字+进度条三重表达，不只靠颜色 -->
-                        <div
-                          v-if="item.index_pipeline?.stage && isInProgressDoc(item.status)"
-                          class="mt-2 flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300"
-                          :aria-label="`${indexStageLabel(item.index_pipeline.stage)} ${item.index_pipeline.progress}%`"
-                        >
-                          <span class="shrink-0">{{ indexStageLabel(item.index_pipeline.stage) }}</span>
-                          <span class="h-1 flex-1 overflow-hidden rounded bg-slate-200 dark:bg-slate-700">
-                            <span class="block h-full bg-blue-600" :style="{ width: `${item.index_pipeline.progress}%` }" />
-                          </span>
-                          <span class="shrink-0 tabular-nums">{{ item.index_pipeline.progress }}%</span>
-                        </div>
-                        <!-- 结构化错误码 → 可操作提示；无稳定码时才回退旧原文 -->
-                        <div
-                          v-if="item.status === 'failed' && item.index_pipeline?.error_code"
-                          class="mt-2 text-xs leading-4 text-red-600 dark:text-red-400 bg-red-50/70 dark:bg-red-900/20 border border-red-100 dark:border-red-800/50 rounded-md px-2 py-1.5 break-words"
-                          data-testid="index-pipeline-error"
-                        >
-                          <span class="font-bold">{{ indexStageLabel(item.index_pipeline.stage) }}</span>
-                          {{ indexErrorMessage(item.index_pipeline.error_code) }}
-                        </div>
-
-                        <div class="flex gap-1 kb-card-actions">
-                           <n-tooltip trigger="hover">
-                             <template #trigger>
-                               <n-button size="tiny" quaternary circle :aria-label="t('knowledge.actionView')" data-testid="knowledge-doc-view" :data-doc-id="item.id" @click.stop="viewKnowledge(item)">
-                                 <template #icon><n-icon><EyeOutline /></n-icon></template>
-                               </n-button>
-                             </template>
-                             {{ t('knowledge.actionView') }}
-                           </n-tooltip>
-                           <n-tooltip v-if="showRebuild && item.status === 'failed'" trigger="hover">
-                             <template #trigger>
-                               <n-button v-if="showRebuild" size="tiny" quaternary circle type="primary" :aria-label="t('knowledge.actionRebuild')" @click.stop="handleRebuild(item)">
-                                 <template #icon><n-icon><RefreshOutline /></n-icon></template>
-                               </n-button>
-                             </template>
-                             {{ t('knowledge.actionRebuild') }}
-                           </n-tooltip>
-                           <n-button
-                             v-if="showToggleEnabled"
-                             size="tiny"
-                             quaternary
-                             circle
-                             :type="item.is_enabled === false ? 'warning' : 'default'"
-                             :aria-label="item.is_enabled === false ? t('knowledge.actionEnable') : t('knowledge.actionDisable')"
-                             :title="item.is_enabled === false ? t('knowledge.actionEnable') : t('knowledge.actionDisable')"
-                             @click.stop="handleToggleEnabled(item)"
-                           >
-                             <template #icon><n-icon><component :is="item.is_enabled === false ? PlayOutline : PauseOutline" /></n-icon></template>
-                           </n-button>
-                           <n-button
-                             v-if="canManageAcl && item.visibility === 'private'"
-                             size="tiny"
-                             quaternary
-                             circle
-                             :aria-label="t('knowledge.actionManageAcl')"
-                             :title="t('knowledge.actionManageAcl')"
-                             @click.stop="openAclModal(item)"
-                           >
-                             <template #icon><n-icon><PersonAddOutline /></n-icon></template>
-                           </n-button>
-                           <n-button size="tiny" quaternary circle type="error" :aria-label="t('knowledge.actionDelete')" @click.stop="deleteKnowledge(item)">
-                              <template #icon><n-icon><TrashOutline /></n-icon></template>
-                           </n-button>
-                        </div>
-                        </div>
-                        <div
-                          v-if="item.status === 'failed' && item.parse_error && !item.index_pipeline?.error_code"
-                          class="mt-2 text-xs leading-4 text-red-600 dark:text-red-400 bg-red-50/70 dark:bg-red-900/20 border border-red-100 dark:border-red-800/50 rounded-md px-2 py-1.5 break-all line-clamp-2 cursor-pointer hover:bg-red-100 dark:hover:bg-red-900/30 transition-colors shadow-sm"
-                          :title="item.parse_error"
-                          @click.stop="showErrorDetail(item.parse_error)"
-                        >
-                          <div class="flex items-center gap-1 mb-0.5">
-                            <n-icon size="12"><AlertCircleOutline /></n-icon>
-                            <span class="font-bold">{{ t('knowledge.parseFailedDetail') }}</span>
+                      <div class="mt-auto pt-3">
+                        <div class="flex items-center justify-between gap-2 border-t border-black/[0.05] pt-2.5 dark:border-gray-700/50">
+                          <div class="flex min-w-0 items-center gap-1.5">
+                            <n-tag
+                              size="small"
+                              :type="getStatusType(item)"
+                              :bordered="false"
+                              round
+                            >
+                              <template #icon>
+                                <n-icon v-if="item.status === 'completed'"><CheckmarkCircleOutline /></n-icon>
+                                <n-icon v-else-if="item.status === 'parsing' || item.status === 'parsed'" class="animate-spin"><RefreshOutline /></n-icon>
+                                <n-icon v-else-if="item.status === 'failed'"><AlertCircleOutline /></n-icon>
+                                <n-icon v-else><TimeOutline /></n-icon>
+                              </template>
+                              <span class="text-xs font-medium">{{ getStatusLabel(item) }}</span>
+                            </n-tag>
+                            <span class="shrink-0 text-xs tabular-nums text-[#86868b] dark:text-gray-400">· {{ formatFileSize(item.file_size) }}</span>
                           </div>
-                          {{ item.parse_error }}
+
+                          <div class="flex shrink-0 items-center gap-0.5 kb-card-actions">
+                            <n-tooltip trigger="hover">
+                              <template #trigger>
+                                <n-button size="tiny" quaternary circle :aria-label="t('knowledge.actionView')" data-testid="knowledge-doc-view" :data-doc-id="item.id" @click.stop="viewKnowledge(item)">
+                                  <template #icon><n-icon><EyeOutline /></n-icon></template>
+                                </n-button>
+                              </template>
+                              {{ t('knowledge.actionView') }}
+                            </n-tooltip>
+                            <n-tooltip v-if="showRebuild && item.status === 'failed'" trigger="hover">
+                              <template #trigger>
+                                <n-button v-if="showRebuild" size="tiny" quaternary circle type="primary" :aria-label="t('knowledge.actionRebuild')" @click.stop="handleRebuild(item)">
+                                  <template #icon><n-icon><RefreshOutline /></n-icon></template>
+                                </n-button>
+                              </template>
+                              {{ t('knowledge.actionRebuild') }}
+                            </n-tooltip>
+                            <n-button
+                              v-if="showToggleEnabled"
+                              size="tiny"
+                              quaternary
+                              circle
+                              :type="item.is_enabled === false ? 'warning' : 'default'"
+                              :aria-label="item.is_enabled === false ? t('knowledge.actionEnable') : t('knowledge.actionDisable')"
+                              :title="item.is_enabled === false ? t('knowledge.actionEnable') : t('knowledge.actionDisable')"
+                              @click.stop="handleToggleEnabled(item)"
+                            >
+                              <template #icon><n-icon><component :is="item.is_enabled === false ? PlayOutline : PauseOutline" /></n-icon></template>
+                            </n-button>
+                            <n-button
+                              v-if="canManageAcl && item.visibility === 'private'"
+                              size="tiny"
+                              quaternary
+                              circle
+                              :aria-label="t('knowledge.actionManageAcl')"
+                              :title="t('knowledge.actionManageAcl')"
+                              @click.stop="openAclModal(item)"
+                            >
+                              <template #icon><n-icon><PersonAddOutline /></n-icon></template>
+                            </n-button>
+                            <n-button size="tiny" quaternary circle type="error" :aria-label="t('knowledge.actionDelete')" @click.stop="deleteKnowledge(item)">
+                              <template #icon><n-icon><TrashOutline /></n-icon></template>
+                            </n-button>
+                          </div>
                         </div>
                       </div>
                     </div>
                   </div>
-                </n-gi>
-              </n-grid>
+                </div>
+              </div>
             </div>
             
             <!-- 列表模式 -->
-            <div v-else class="w-full min-w-0 overflow-x-auto rounded-xl border border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
-               <table class="w-full text-left text-sm min-w-[600px]">
-                  <thead class="bg-gray-50 dark:bg-gray-900/50 text-gray-500 dark:text-gray-400 border-b border-gray-200 dark:border-gray-700">
-                    <tr>
-                      <th class="p-4 w-12"><n-checkbox :checked="isAllSelected" @update:checked="toggleSelectAll" /></th>
-                      <th class="p-4 font-medium">{{ t('knowledge.table.name') }}</th>
-                      <th class="p-4 font-medium hidden md:table-cell">{{ t('knowledge.tableTags') }}</th>
-                      <th class="p-4 font-medium">{{ t('knowledge.table.size') }}</th>
-                      <th class="p-4 font-medium hidden sm:table-cell">{{ t('knowledge.table.uploadTime') }}</th>
-                      <th class="p-4 font-medium">{{ t('knowledge.table.status') }}</th>
-                      <th class="p-4 font-medium text-right">{{ t('knowledge.table.actions') }}</th>
+            <div v-else class="w-full min-w-0 overflow-x-auto rounded-2xl border border-black/[0.06] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-gray-700 dark:bg-gray-800">
+               <table class="w-full min-w-[640px] text-left text-sm">
+                  <thead class="bg-[#fbfbfd] text-xs text-[#6e6e73] dark:bg-gray-900/50 dark:text-gray-400">
+                    <tr class="border-b border-black/[0.05] dark:border-gray-700/60">
+                      <th class="w-12 px-5 py-3.5"><n-checkbox :checked="isAllSelected" @update:checked="toggleSelectAll" /></th>
+                      <th class="px-4 py-3.5 font-medium">{{ t('knowledge.table.name') }}</th>
+                      <th class="hidden px-4 py-3.5 font-medium md:table-cell">{{ t('knowledge.tableTags') }}</th>
+                      <th class="px-4 py-3.5 font-medium">{{ t('knowledge.table.size') }}</th>
+                      <th class="hidden px-4 py-3.5 font-medium sm:table-cell">{{ t('knowledge.table.uploadTime') }}</th>
+                      <th class="px-4 py-3.5 font-medium">{{ t('knowledge.table.status') }}</th>
+                      <th class="px-5 py-3.5 text-right font-medium">{{ t('knowledge.table.actions') }}</th>
                     </tr>
                   </thead>
-                  <tbody class="divide-y divide-gray-100 dark:divide-gray-700/50">
-                    <tr v-for="item in filteredKnowledgeBases" :key="item.id" data-testid="knowledge-doc-row" :data-doc-id="item.id" class="hover:bg-blue-50/50 dark:hover:bg-blue-900/10 transition-colors group">
-                       <td class="p-4"><n-checkbox :checked="selectedIds.includes(item.id)" @update:checked="(val: boolean) => toggleSelect(item.id, val)" /></td>
-                       <td class="p-4">
+                  <tbody class="divide-y divide-black/[0.04] dark:divide-gray-700/50">
+                    <tr v-for="item in filteredKnowledgeBases" :key="item.id" data-testid="knowledge-doc-row" :data-doc-id="item.id" class="group transition-colors hover:bg-[#f5f5f7]/70 dark:hover:bg-blue-900/10">
+                       <td class="px-5 py-3.5"><n-checkbox :checked="selectedIds.includes(item.id)" @update:checked="(val: boolean) => toggleSelect(item.id, val)" /></td>
+                       <td class="px-4 py-3.5">
                          <div class="flex items-center gap-3">
-                            <n-icon size="20" :color="getFileIconColor(item.file_type)">
-                              <DocumentTextOutline v-if="item.file_type === 'pdf'" />
-                              <DocumentOutline v-else-if="item.file_type === 'word'" />
-                              <DocumentAttachOutline v-else />
-                            </n-icon>
-                            <div>
-                              <router-link :to="documentRoute(item)" class="font-medium text-gray-900 no-underline hover:text-blue-700 hover:underline focus-visible:underline dark:text-gray-100 dark:hover:text-blue-400" data-testid="knowledge-doc-title" :data-doc-id="item.id">
+                            <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px]" :style="{ backgroundColor: fileTileColor(item.file_type) }">
+                              <n-icon size="18" :color="getFileIconColor(item.file_type)">
+                                <DocumentTextOutline v-if="item.file_type === 'pdf'" />
+                                <DocumentOutline v-else-if="item.file_type === 'word'" />
+                                <DocumentAttachOutline v-else />
+                              </n-icon>
+                            </div>
+                            <div class="min-w-0">
+                              <router-link :to="documentRoute(item)" class="font-medium text-gray-900 no-underline hover:text-[#0071e3] hover:underline focus-visible:underline dark:text-gray-100 dark:hover:text-blue-400" data-testid="knowledge-doc-title" :data-doc-id="item.id">
                                 {{ item.title }}
                               </router-link>
-                              <div class="flex items-center gap-1.5">
-                                <span class="text-xs text-gray-500 dark:text-gray-400">{{ item.file_name }}</span>
+                              <div class="mt-0.5 flex items-center gap-1.5">
+                                <span class="truncate text-xs text-[#86868b] dark:text-gray-400">{{ item.file_name }}</span>
                                 <n-tag v-if="item.is_enabled === false" size="tiny" type="warning" :bordered="false">
                                   {{ t('knowledge.enabledBadge') }}
                                 </n-tag>
@@ -390,19 +440,19 @@
                             </div>
                          </div>
                        </td>
-                       <td class="p-4 hidden md:table-cell">
-                          <div class="flex gap-1 flex-wrap">
+                       <td class="hidden px-4 py-3.5 md:table-cell">
+                          <div class="flex flex-wrap gap-1">
                             <n-tag v-if="item.visibility === 'private'" size="tiny" type="warning" :bordered="false">{{ t('knowledge.privateBadge') }}</n-tag>
-                            <n-tag v-for="tag in item.tags.slice(0, 2)" :key="tag" size="tiny" :bordered="false" class="bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300">#{{ tag }}</n-tag>
+                            <n-tag v-for="tag in item.tags.slice(0, 2)" :key="tag" size="tiny" :bordered="false" class="bg-[#f5f5f7] text-[#6e6e73] dark:bg-gray-700 dark:text-gray-300">#{{ tag }}</n-tag>
                           </div>
                        </td>
-                       <td class="p-4 text-gray-500 dark:text-gray-400">{{ formatFileSize(item.file_size) }}</td>
-                       <td class="p-4 hidden sm:table-cell text-gray-500 dark:text-gray-400">{{ formatUploadedAt(item.created_at) }}</td>
-                       <td class="p-4">
+                       <td class="whitespace-nowrap px-4 py-3.5 text-xs tabular-nums text-[#6e6e73] dark:text-gray-400">{{ formatFileSize(item.file_size) }}</td>
+                       <td class="hidden whitespace-nowrap px-4 py-3.5 text-xs text-[#6e6e73] dark:text-gray-400 sm:table-cell">{{ formatUploadedAt(item.created_at) }}</td>
+                       <td class="px-4 py-3.5">
                           <div class="space-y-1">
-                            <n-tag 
-                              size="tiny" 
-                              :type="getStatusType(item)" 
+                            <n-tag
+                              size="small"
+                              :type="getStatusType(item)"
                               :bordered="false"
                               round
                             >
@@ -411,21 +461,21 @@
                             <!-- 结构化阶段/进度（列表视图，与卡片视图同源） -->
                             <div
                               v-if="item.index_pipeline?.stage && isInProgressDoc(item.status)"
-                              class="text-xs tabular-nums text-slate-600 dark:text-slate-300"
+                              class="text-xs tabular-nums text-[#6e6e73] dark:text-slate-300"
                               :aria-label="`${indexStageLabel(item.index_pipeline.stage)} ${item.index_pipeline.progress}%`"
                             >
                               {{ indexStageLabel(item.index_pipeline.stage) }} {{ item.index_pipeline.progress }}%
                             </div>
                             <div
                               v-if="item.status === 'failed' && item.index_pipeline?.error_code"
-                              class="text-xs text-red-600 dark:text-red-400 max-w-[220px] break-words"
+                              class="max-w-[220px] break-words text-xs text-red-600 dark:text-red-400"
                               data-testid="index-pipeline-error"
                             >
                               {{ indexPipelineSummary(item.index_pipeline) }}
                             </div>
                             <div
                               v-if="item.status === 'failed' && item.parse_error && !item.index_pipeline?.error_code"
-                              class="text-xs text-red-600 dark:text-red-400 max-w-[220px] truncate cursor-pointer hover:underline decoration-dotted"
+                              class="max-w-[220px] cursor-pointer truncate text-xs text-red-600 decoration-dotted hover:underline dark:text-red-400"
                               :title="item.parse_error"
                               @click.stop="showErrorDetail(item.parse_error)"
                             >
@@ -433,15 +483,15 @@
                             </div>
                           </div>
                        </td>
-                       <td class="p-4 text-right">
-                          <div class="flex justify-end gap-2 kb-row-actions">
-                             <n-button size="tiny" secondary circle :aria-label="t('knowledge.actionView')" data-testid="knowledge-doc-view" :data-doc-id="item.id" @click="viewKnowledge(item)"><template #icon><n-icon><EyeOutline /></n-icon></template></n-button>
-                             <n-button v-if="showRebuild && item.status === 'failed'" size="tiny" secondary circle type="primary" :aria-label="t('knowledge.actionRebuild')" @click="handleRebuild(item)"><template #icon><n-icon><RefreshOutline /></n-icon></template></n-button>
-                             <n-button v-if="showToggleEnabled" size="tiny" secondary circle :type="item.is_enabled === false ? 'warning' : 'default'" :aria-label="item.is_enabled === false ? t('knowledge.actionEnable') : t('knowledge.actionDisable')" @click="handleToggleEnabled(item)"><template #icon><n-icon><component :is="item.is_enabled === false ? PlayOutline : PauseOutline" /></n-icon></template></n-button>
+                       <td class="px-5 py-3.5 text-right">
+                          <div class="flex justify-end gap-1 kb-row-actions">
+                             <n-button size="tiny" quaternary circle :aria-label="t('knowledge.actionView')" data-testid="knowledge-doc-view" :data-doc-id="item.id" @click="viewKnowledge(item)"><template #icon><n-icon><EyeOutline /></n-icon></template></n-button>
+                             <n-button v-if="showRebuild && item.status === 'failed'" size="tiny" quaternary circle type="primary" :aria-label="t('knowledge.actionRebuild')" @click="handleRebuild(item)"><template #icon><n-icon><RefreshOutline /></n-icon></template></n-button>
+                             <n-button v-if="showToggleEnabled" size="tiny" quaternary circle :type="item.is_enabled === false ? 'warning' : 'default'" :aria-label="item.is_enabled === false ? t('knowledge.actionEnable') : t('knowledge.actionDisable')" @click="handleToggleEnabled(item)"><template #icon><n-icon><component :is="item.is_enabled === false ? PlayOutline : PauseOutline" /></n-icon></template></n-button>
                              <n-button
                                v-if="canManageAcl && item.visibility === 'private'"
                                size="tiny"
-                               secondary
+                               quaternary
                                circle
                                :aria-label="t('knowledge.actionManageAcl')"
                                :title="t('knowledge.actionManageAcl')"
@@ -449,7 +499,7 @@
                              >
                                <template #icon><n-icon><PersonAddOutline /></n-icon></template>
                              </n-button>
-                             <n-button size="tiny" secondary circle type="error" :aria-label="t('knowledge.actionDelete')" @click="deleteKnowledge(item)"><template #icon><n-icon><TrashOutline /></n-icon></template></n-button>
+                             <n-button size="tiny" quaternary circle type="error" :aria-label="t('knowledge.actionDelete')" @click="deleteKnowledge(item)"><template #icon><n-icon><TrashOutline /></n-icon></template></n-button>
                           </div>
                        </td>
                     </tr>
@@ -457,7 +507,7 @@
                </table>
             </div>
 
-            <div class="mt-5 flex max-w-full justify-end overflow-x-auto">
+            <div class="mt-6 flex max-w-full justify-end overflow-x-auto">
               <n-pagination
                 v-model:page="pagination.page"
                 v-model:page-size="pagination.pageSize"
@@ -472,28 +522,29 @@
             </div>
           </div>
 
-          <div v-else-if="!loading && isSearchEmpty" class="flex flex-col items-center justify-center py-24 px-6 bg-white/80 dark:bg-gray-800/50 backdrop-blur-md rounded-3xl border border-dashed border-slate-200 dark:border-gray-600/50 shadow-inner" data-testid="knowledge-search-empty">
-            <div class="w-24 h-24 rounded-2xl bg-gradient-to-br from-slate-100 to-slate-200 dark:from-gray-800 dark:to-gray-900 flex items-center justify-center mb-6 ring-4 ring-slate-100/50 dark:ring-gray-800/30">
-              <n-icon size="48" class="text-slate-400 dark:text-slate-500"><SearchOutline /></n-icon>
+          <div v-else-if="!loading && isSearchEmpty" class="flex flex-col items-center justify-center rounded-2xl border border-black/[0.06] bg-white px-6 py-20 text-center shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-gray-700 dark:bg-gray-800/60" data-testid="knowledge-search-empty">
+            <div class="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#f5f5f7] dark:bg-gray-900">
+              <n-icon size="26" class="text-[#86868b] dark:text-slate-500"><SearchOutline /></n-icon>
             </div>
-            <h3 class="text-xl font-bold text-slate-800 dark:text-slate-100 mb-2">{{ t('knowledge.searchEmptyTitle') }}</h3>
-            <p class="text-slate-500 dark:text-slate-400 mb-8 max-w-sm text-center text-sm leading-relaxed">{{ t('knowledge.searchEmptyDesc', { query: searchText.trim() }) }}</p>
-            <n-button round size="large" @click="clearSearch">
+            <h3 class="text-[17px] font-semibold text-[#1d1d1f] dark:text-slate-100">{{ t('knowledge.searchEmptyTitle') }}</h3>
+            <p class="mb-6 mt-1.5 max-w-sm text-center text-sm leading-relaxed text-[#6e6e73] dark:text-slate-400">{{ t('knowledge.searchEmptyDesc', { query: searchText.trim() }) }}</p>
+            <n-button secondary size="large" @click="clearSearch">
               {{ t('knowledge.clearSearch') }}
             </n-button>
           </div>
 
-          <div v-else-if="!loading" class="flex flex-col items-center justify-center py-24 px-6 bg-white/80 dark:bg-gray-800/50 backdrop-blur-md rounded-3xl border border-dashed border-blue-100 dark:border-gray-600/50 shadow-inner" data-testid="knowledge-empty">
-            <div class="w-24 h-24 rounded-2xl bg-gradient-to-br from-blue-100 to-slate-100 dark:from-blue-900/30 dark:to-slate-900/30 flex items-center justify-center mb-6 ring-4 ring-blue-100/50 dark:ring-blue-900/30">
-              <n-icon size="48" class="text-blue-500 dark:text-blue-400"><CloudUploadOutline /></n-icon>
+          <div v-else-if="!loading" class="flex flex-col items-center justify-center rounded-2xl border border-black/[0.06] bg-white px-6 py-20 text-center shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-gray-700 dark:bg-gray-800/60" data-testid="knowledge-empty">
+            <div class="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#eef6ff] dark:bg-blue-900/30">
+              <n-icon size="26" class="text-[#0071e3] dark:text-blue-400"><CloudUploadOutline /></n-icon>
             </div>
-            <h3 class="text-xl font-bold text-slate-800 dark:text-slate-100 mb-2">{{ t('knowledge.empty') }}</h3>
-            <p class="text-slate-500 dark:text-slate-400 mb-8 max-w-sm text-center text-sm leading-relaxed">{{ t('knowledge.emptyDesc') }}</p>
-            <n-button type="primary" round size="large" class="px-8 shadow-lg shadow-blue-500/20" @click="showUploadModal = true">
+            <h3 class="text-[17px] font-semibold text-[#1d1d1f] dark:text-slate-100">{{ t('knowledge.empty') }}</h3>
+            <p class="mb-6 mt-1.5 max-w-sm text-center text-sm leading-relaxed text-[#6e6e73] dark:text-slate-400">{{ t('knowledge.emptyDesc') }}</p>
+            <n-button type="primary" size="large" @click="showUploadModal = true">
+              <template #icon><n-icon><CloudUploadOutline /></n-icon></template>
               {{ t('knowledge.uploadFirst') }}
             </n-button>
           </div>
-        </n-spin>
+        </div>
 
         <KnowledgeUploadPanel
           v-model:show-upload-modal="showUploadModal"
@@ -555,8 +606,6 @@ import {
   NButton,
   NTag,
   NCheckbox,
-  NGi,
-  NGrid,
   NInput,
   NModal,
   NPagination,
@@ -564,7 +613,6 @@ import {
   NRadioGroup,
   NResult,
   NSelect,
-  NSpin,
   NTooltip
 } from 'naive-ui'
 import { useDialog } from 'naive-ui'
@@ -589,7 +637,9 @@ import {
   TimeOutline,
   PlayOutline,
   PauseOutline,
-  PersonAddOutline
+  PersonAddOutline,
+  OptionsOutline,
+  StatsChartOutline
 } from '@vicons/ionicons5'
 import type { UploadFileInfo } from 'naive-ui'
 import { 
@@ -747,12 +797,14 @@ const ragMetricDisplay = computed(() => {
       cacheRetry: '--'
     }
   }
-  const hasRequests = (m.retrieval_total || 0) > 0
+  const hasRetrieval = (m.retrieval_total || 0) > 0
+  const hasAnswers = (m.grounded_total || 0) > 0
   return {
-    hitRate: hasRequests ? `${(m.hit_rate * 100).toFixed(1)}%` : '--',
-    groundedness: hasRequests ? `${(m.groundedness * 100).toFixed(1)}%` : '--',
-    latency: hasRequests ? `${m.avg_latency_ms.toFixed(0)} ms` : '--',
-    cacheRetry: hasRequests ? `${m.cache_hit} / ${m.retry_total}` : '--'
+    hitRate: hasRetrieval ? `${(m.hit_rate * 100).toFixed(1)}%` : '--',
+    // 窗口内只有检索、没有完成回答时不能显示 0.0%（会误导为「有据率 0」），显示 --
+    groundedness: hasAnswers ? `${(m.groundedness * 100).toFixed(1)}%` : '--',
+    latency: hasRetrieval ? `${m.avg_latency_ms.toFixed(0)} ms` : '--',
+    cacheRetry: hasRetrieval ? `${m.cache_hit} / ${m.retry_total}` : '--'
   }
 })
 
@@ -1227,6 +1279,18 @@ const getStatusLabel = (item: KnowledgeBase | null) => docStatusLabel(item?.stat
 
 const getFileIconColor = (fileType: string): string => docIconColor(fileType)
 
+/** 文件类型图标底托的柔和底色（与图标主色同色系，避免整卡大色块） */
+const FILE_TILE_BG: Record<string, string> = {
+  pdf: '#fff0f0',
+  word: '#eef6ff',
+  excel: '#eefaf1',
+  ppt: '#fff5e9',
+  txt: '#f5f5f7',
+  other: '#f5f5f7'
+}
+const fileTileColor = (fileType: string | null | undefined): string =>
+  FILE_TILE_BG[fileType || ''] || FILE_TILE_BG.other
+
 onMounted(() => {
   loadKnowledgeBases()
   void loadKnowledgeBaseOptions()
@@ -1293,6 +1357,18 @@ onUnmounted(() => {
 @media (max-width: 767px) {
   .knowledge-page .overflow-x-auto {
     -webkit-overflow-scrolling: touch;
+  }
+}
+
+/* 文档卡片自适应网格：至少 255px 一列，随内容宽度自动增减列数，避免窄屏 5 列拥挤 */
+.kb-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(255px, 1fr));
+}
+@media (max-width: 560px) {
+  .kb-grid {
+    grid-template-columns: 1fr;
   }
 }
 

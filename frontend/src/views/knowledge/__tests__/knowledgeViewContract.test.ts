@@ -326,8 +326,8 @@ describe('KnowledgeView · 统计卡口径（词表收敛 7.2⑤）', () => {
     await nextTick()
 
     // 统计卡四个数字，DOM 顺序：总数 / 已索引 / 处理中 / 失败
-    // （视图数字元素为 p.text-2xl.font-bold，页面大标题为 h1、RAG 指标区为 text-xl，不混入）
-    const nums = wrapper.findAll('p.text-2xl.font-bold').map((n) => n.text()).slice(0, 4)
+    // （视图数字元素带稳定钩子 p.kb-stat-value，页面大标题为 h1、RAG 指标区为另一字号，不混入）
+    const nums = wrapper.findAll('p.kb-stat-value').map((n) => n.text()).slice(0, 4)
     expect(nums).toEqual(['3', '1', '1', '1'])
   })
 })

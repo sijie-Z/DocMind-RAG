@@ -145,12 +145,69 @@ export default defineConfig({
       }
     })
   ],
+  // 预打包显式声明：避免 dev 会话中途发现新依赖触发「new dependencies
+  // optimized / page reload」，造成点击某路由时整页重载与长时间转圈。
+  optimizeDeps: {
+    include: [
+      'vue',
+      'vue-router',
+      'pinia',
+      'vue-i18n',
+      'naive-ui',
+      '@vicons/ionicons5',
+      'axios',
+      'dayjs',
+      'lodash-es',
+      'markdown-it',
+      'highlight.js/lib/common',
+      '@vscode/markdown-it-katex',
+      'dompurify',
+      'echarts/core',
+      'echarts/charts',
+      'echarts/components',
+      'echarts/renderers',
+      'vue-virtual-scroller',
+      '@vue-flow/core',
+      '@vue-flow/background',
+      '@vue-flow/controls',
+      '@vue-flow/minimap',
+      '@xterm/xterm',
+      '@xterm/addon-fit',
+      '@vueuse/core',
+      'qrcode',
+      'js-cookie',
+    ],
+  },
   resolve: {
     alias: {
       '@': resolve(__dirname, 'src'),
     },
   },
   server: {
+    // 启动后在后台预热入口与常用路由模块（dev 首次点击不再现场编译等待）
+    warmup: {
+      clientFiles: [
+        './src/main.ts',
+        './src/layouts/index.vue',
+        './src/views/firsthome/index.vue',
+        './src/views/login/index.vue',
+        './src/views/dashboard/index.vue',
+        './src/views/dashboard/user.vue',
+        './src/views/dashboard/admin.vue',
+        './src/views/chat/index.vue',
+        './src/views/knowledge/index.vue',
+        './src/views/knowledge/bases.vue',
+        './src/views/search.vue',
+        './src/views/reviews/index.vue',
+        './src/views/workflow/index.vue',
+        './src/views/agent/index.vue',
+        './src/views/agent/runs/index.vue',
+        './src/views/scheduled-tasks/index.vue',
+        './src/views/prompts/index.vue',
+        './src/views/promptPlayground/index.vue',
+        './src/views/approvals/index.vue',
+      ],
+    },
     proxy: {
       '/api/v1/notifications/ws': {
         target: `ws://127.0.0.1:${getBackendPort()}`,

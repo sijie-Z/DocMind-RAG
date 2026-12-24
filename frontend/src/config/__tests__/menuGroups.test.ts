@@ -42,8 +42,9 @@ const expectedDomains = [
   },
   {
     key: 'menu.groupConversation',
-    // B2（D3）：独立的「历史记录」入口并入对话页（会话列表在 ChatSidebar）。
-    routes: ['Chat'],
+    // 会话列表仍在对话页侧栏（独立「历史记录」一级项不恢复）；
+    // 智能 Agent 恢复独立入口，与 RAG 智能对话并列可见（用户明确要求分开）。
+    routes: ['Chat', 'Agent'],
     adminOnly: false,
   },
   {
@@ -53,7 +54,6 @@ const expectedDomains = [
   },
   {
     key: 'menu.groupAutomation',
-    // B2（D3）：独立的「智能 Agent」入口并入对话页的模式开关。
     routes: ['Workflow', 'ScheduledTasks'],
     adminOnly: false,
   },
@@ -119,12 +119,13 @@ describe('sidebar menu domains', () => {
     expect(actual).toEqual(expectedDomains)
   })
 
-  it('B2（D3）：历史记录与智能 Agent 不再是独立一级菜单项', () => {
+  it('历史记录仍并入对话页；智能 Agent 是独立一级菜单项（与 Chat 同域并列）', () => {
     const routeNames = SIDEBAR_MENU_GROUPS.flatMap((g) => g.items.map((i) => i.routeName))
     expect(routeNames).not.toContain('Conversations')
-    expect(routeNames).not.toContain('Agent')
-    // 会话入口收敛到对话页：对话域仍保留 Chat（页内已有会话列表 + 模式开关）。
     expect(routeNames).toContain('Chat')
+    expect(routeNames).toContain('Agent')
+    const conversationGroup = SIDEBAR_MENU_GROUPS.find((g) => g.groupI18nKey === 'menu.groupConversation')
+    expect(conversationGroup?.items.map((i) => i.routeName)).toEqual(['Chat', 'Agent'])
   })
 
   it('AgentRuns 路由必须是管理端路由（删除 requiresAdmin 即 RED）', () => {

@@ -5,26 +5,40 @@
         <h1>{{ t('menu.approvals') }}</h1>
         <p class="page-subtitle">{{ t('approvals.subtitle') }}</p>
       </div>
-      <button type="button" class="btn" data-testid="approvals-refresh" :disabled="loading" @click="reload(true)">
+      <button
+        type="button"
+        class="btn btn-refresh"
+        data-testid="approvals-refresh"
+        :disabled="loading"
+        :aria-label="t('approvals.refresh')"
+        @click="reload(true)"
+      >
+        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20 11a8 8 0 1 0-2.3 5.7" />
+          <path d="M20 5v6h-6" />
+        </svg>
         {{ t('approvals.refresh') }}
       </button>
     </header>
 
-    <div class="tabs" role="tablist" :aria-label="t('approvals.tabsLabel')">
-      <button
-        v-for="tab in TABS"
-        :key="tab"
-        type="button"
-        role="tab"
-        class="tab"
-        :data-testid="`approvals-tab-${tab}`"
-        :class="{ 'tab-active': filters.status === tab }"
-        :aria-selected="filters.status === tab"
-        @click="switchTab(tab)"
-      >
-        {{ t(`approvals.tabs.${tab}`) }}
-        <span v-if="tab === 'pending' && pendingCount > 0" class="tab-badge">{{ pendingCount }}</span>
-      </button>
+    <div class="tabs-row">
+      <div class="tabs" role="tablist" :aria-label="t('approvals.tabsLabel')">
+        <button
+          v-for="tab in TABS"
+          :key="tab"
+          type="button"
+          role="tab"
+          class="tab"
+          :data-testid="`approvals-tab-${tab}`"
+          :class="{ 'tab-active': filters.status === tab }"
+          :aria-selected="filters.status === tab"
+          @click="switchTab(tab)"
+        >
+          {{ t(`approvals.tabs.${tab}`) }}
+          <span v-if="tab === 'pending' && pendingCount > 0" class="tab-badge">{{ pendingCount }}</span>
+        </button>
+      </div>
+      <p v-if="scope === 'self'" class="scope-hint">{{ t('approvals.scopeSelfHint') }}</p>
     </div>
 
     <form class="filters" @submit.prevent="applyFilters">
@@ -73,117 +87,135 @@
       </div>
     </form>
 
-    <p v-if="scope === 'self'" class="scope-hint">{{ t('approvals.scopeSelfHint') }}</p>
-
-    <div v-if="error === 'no_org'" class="state state-empty" role="alert">
-      <p class="state-title">{{ t('approvals.error.noOrgTitle') }}</p>
-      <p class="state-hint">{{ t('approvals.error.noOrgHint') }}</p>
-    </div>
-    <div v-else-if="error" class="state state-error" role="alert" data-testid="approvals-error">
-      <p class="state-title">{{ t(errorTitleKey) }}</p>
-      <p class="state-hint">{{ t(errorHintKey) }}</p>
-      <button type="button" class="btn" @click="reload(true)">{{ t('approvals.error.retry') }}</button>
-    </div>
-    <div v-else-if="loading" class="state state-loading" aria-live="polite" data-testid="approvals-loading">
-      {{ t('approvals.loading') }}
-    </div>
-    <div v-else-if="items.length === 0" class="state state-empty" data-testid="approvals-empty">
-      <p class="state-title">{{ t(`approvals.empty.${filters.status}Title`) }}</p>
-      <p class="state-hint">{{ t(`approvals.empty.${filters.status}Hint`) }}</p>
-    </div>
-    <template v-else>
-      <div class="table-scroll">
-        <table class="approvals-table">
-          <thead>
-            <tr>
-              <th scope="col">{{ t('approvals.table.created') }}</th>
-              <th scope="col">{{ t('approvals.table.tool') }}</th>
-              <th scope="col">{{ t('approvals.table.requester') }}</th>
-              <th scope="col">{{ t('approvals.table.task') }}</th>
-              <th scope="col">{{ t('approvals.table.status') }}</th>
-              <th scope="col"><span class="sr-only">{{ t('approvals.table.actions') }}</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="item in items"
-              :key="item.approval_id"
-              class="approval-row"
-              data-testid="approval-row"
-              :data-approval-id="item.approval_id"
-              :data-task-id="item.task_id"
-              :data-status="item.status"
-              tabindex="0"
-              :aria-label="t('approvals.table.open', { tool: item.tool_name })"
-              @click="openDetail(item)"
-              @keydown="onRowKeydown($event, item)"
-            >
-              <td class="time-cell">{{ formatTime(item.created_at) }}</td>
-              <td>
-                <div class="tool-cell">
-                  <span>{{ item.tool_name }}</span>
-                  <span v-if="item.risk_level" class="risk-badge" :class="`risk-${item.risk_level}`">
-                    {{ t(`approvals.risk.${item.risk_level}`) }}
-                  </span>
-                </div>
-              </td>
-              <td>{{ item.requester.username || `#${item.requester.user_id}` }}</td>
-              <td><code class="task-id">{{ item.task_id }}</code></td>
-              <td>
-                <span class="status-badge" :class="`status-${item.status}`">
-                  {{ t(`approvals.status.${item.status}`) }}
-                </span>
-              </td>
-              <td class="action-cell">
-                <button type="button" class="btn btn-small" @click.stop="openDetail(item)">
-                  {{ t('approvals.table.open') }}
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
+    <div class="surface">
+      <div v-if="error === 'no_org'" class="state state-empty" role="alert">
+        <div class="state-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 4.4 3.4 8.3 8 9 4.6-.7 8-4.6 8-9V6l-8-3Z" /><path d="M12 9v4" /><path d="M12 16.5h.01" /></svg>
+        </div>
+        <p class="state-title">{{ t('approvals.error.noOrgTitle') }}</p>
+        <p class="state-hint">{{ t('approvals.error.noOrgHint') }}</p>
       </div>
-
-      <div class="approval-cards">
-        <article
-          v-for="item in items"
-          :key="`card-${item.approval_id}`"
-          class="approval-card"
-          tabindex="0"
-          @click="openDetail(item)"
-          @keydown="onRowKeydown($event, item)"
+      <div v-else-if="error" class="state state-error" role="alert" data-testid="approvals-error">
+        <div class="state-icon state-icon-error" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2.8 19h18.4L12 3Z" /><path d="M12 9.5v4" /><path d="M12 16.5h.01" /></svg>
+        </div>
+        <p class="state-title">{{ t(errorTitleKey) }}</p>
+        <p class="state-hint">{{ t(errorHintKey) }}</p>
+        <button type="button" class="btn state-cta" @click="reload(true)">{{ t('approvals.error.retry') }}</button>
+      </div>
+      <div v-else-if="loading" class="state state-loading" aria-live="polite" data-testid="approvals-loading">
+        <span class="spinner" aria-hidden="true"></span>
+        <span>{{ t('approvals.loading') }}</span>
+      </div>
+      <div v-else-if="items.length === 0" class="state state-empty" data-testid="approvals-empty">
+        <div class="state-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 4.4 3.4 8.3 8 9 4.6-.7 8-4.6 8-9V6l-8-3Z" /><path d="m9 12 2 2 4-4" /></svg>
+        </div>
+        <p class="state-title">{{ t(`approvals.empty.${filters.status}Title`) }}</p>
+        <p class="state-hint">{{ t(`approvals.empty.${filters.status}Hint`) }}</p>
+        <button
+          v-if="filters.tool || filters.requester || filters.task || filters.from || filters.to"
+          type="button"
+          class="btn state-cta"
+          @click="resetFilters"
         >
-          <div class="card-head">
-            <span class="status-badge" :class="`status-${item.status}`">
-              {{ t(`approvals.status.${item.status}`) }}
-            </span>
-            <span class="time-cell">{{ formatTime(item.created_at) }}</span>
-          </div>
-          <p class="card-tool">{{ item.tool_name }}</p>
-          <p class="card-meta">
-            {{ item.requester.username || `#${item.requester.user_id}` }} ·
-            <code class="task-id">{{ item.task_id }}</code>
-          </p>
-        </article>
+          {{ t('approvals.filters.reset') }}
+        </button>
       </div>
+      <template v-else>
+        <div class="table-scroll">
+          <table class="approvals-table">
+            <thead>
+              <tr>
+                <th scope="col">{{ t('approvals.table.created') }}</th>
+                <th scope="col">{{ t('approvals.table.tool') }}</th>
+                <th scope="col">{{ t('approvals.table.requester') }}</th>
+                <th scope="col">{{ t('approvals.table.task') }}</th>
+                <th scope="col">{{ t('approvals.table.status') }}</th>
+                <th scope="col"><span class="sr-only">{{ t('approvals.table.actions') }}</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="item in items"
+                :key="item.approval_id"
+                class="approval-row"
+                data-testid="approval-row"
+                :data-approval-id="item.approval_id"
+                :data-task-id="item.task_id"
+                :data-status="item.status"
+                tabindex="0"
+                :aria-label="t('approvals.table.open', { tool: item.tool_name })"
+                @click="openDetail(item)"
+                @keydown="onRowKeydown($event, item)"
+              >
+                <td class="time-cell">{{ formatTime(item.created_at) }}</td>
+                <td>
+                  <div class="tool-cell">
+                    <span>{{ item.tool_name }}</span>
+                    <span v-if="item.risk_level" class="risk-badge" :class="`risk-${item.risk_level}`">
+                      {{ t(`approvals.risk.${item.risk_level}`) }}
+                    </span>
+                  </div>
+                </td>
+                <td>{{ item.requester.username || `#${item.requester.user_id}` }}</td>
+                <td><code class="task-id">{{ item.task_id }}</code></td>
+                <td>
+                  <span class="status-badge" :class="`status-${item.status}`">
+                    {{ t(`approvals.status.${item.status}`) }}
+                  </span>
+                </td>
+                <td class="action-cell">
+                  <button type="button" class="btn btn-small" @click.stop="openDetail(item)">
+                    {{ t('approvals.table.open') }}
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
 
-      <div v-if="total > 0" class="pager">
-        <button type="button" class="btn" :disabled="!hasPrev || loading" @click="goPrev">
-          {{ t('approvals.pagination.prev') }}
-        </button>
-        <span class="pager-info">{{ t('approvals.pagination.summary', { page, pages, total }) }}</span>
-        <button type="button" class="btn" :disabled="!hasNext || loading" @click="goNext">
-          {{ t('approvals.pagination.next') }}
-        </button>
-        <label class="page-size">
-          <span>{{ t('approvals.pagination.pageSize') }}</span>
-          <select :value="pageSize" :disabled="loading" @change="changePageSize">
-            <option :value="20">20</option>
-            <option :value="50">50</option>
-          </select>
-        </label>
-      </div>
-    </template>
+        <div class="approval-cards">
+          <article
+            v-for="item in items"
+            :key="`card-${item.approval_id}`"
+            class="approval-card"
+            tabindex="0"
+            @click="openDetail(item)"
+            @keydown="onRowKeydown($event, item)"
+          >
+            <div class="card-head">
+              <span class="status-badge" :class="`status-${item.status}`">
+                {{ t(`approvals.status.${item.status}`) }}
+              </span>
+              <span class="time-cell">{{ formatTime(item.created_at) }}</span>
+            </div>
+            <p class="card-tool">{{ item.tool_name }}</p>
+            <p class="card-meta">
+              {{ item.requester.username || `#${item.requester.user_id}` }} ·
+              <code class="task-id">{{ item.task_id }}</code>
+            </p>
+          </article>
+        </div>
+
+        <div v-if="total > 0" class="pager">
+          <button type="button" class="btn btn-small" :disabled="!hasPrev || loading" @click="goPrev">
+            {{ t('approvals.pagination.prev') }}
+          </button>
+          <span class="pager-info">{{ t('approvals.pagination.summary', { page, pages, total }) }}</span>
+          <button type="button" class="btn btn-small" :disabled="!hasNext || loading" @click="goNext">
+            {{ t('approvals.pagination.next') }}
+          </button>
+          <label class="page-size">
+            <span>{{ t('approvals.pagination.pageSize') }}</span>
+            <select :value="pageSize" :disabled="loading" @change="changePageSize">
+              <option :value="20">20</option>
+              <option :value="50">50</option>
+            </select>
+          </label>
+        </div>
+      </template>
+    </div>
 
     <div v-if="drawerOpen" class="drawer-backdrop" @click.self="closeDrawer">
       <aside
@@ -723,94 +755,161 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
 
 <style scoped>
 .approvals-page {
-  padding: 20px 24px 40px;
-  color: var(--c-text-1, #0f172a);
+  min-height: 100%;
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 24px 32px 48px;
+  color: #1d1d1f;
 }
 
 .page-head {
   display: flex;
-  align-items: flex-start;
+  align-items: flex-end;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 16px;
+  margin-bottom: 18px;
 }
 
 .page-head h1 {
   margin: 0;
-  font-size: 22px;
+  font-size: 28px;
+  line-height: 1.2;
   font-weight: 600;
+  letter-spacing: -0.02em;
+  color: #1d1d1f;
 }
 
 .page-subtitle {
-  margin: 4px 0 0;
-  color: var(--c-text-3, #64748b);
-  font-size: 13px;
+  margin: 6px 0 0;
+  color: #6e6e73;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.btn-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.tabs-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin-bottom: 16px;
 }
 
 .tabs {
-  display: flex;
-  gap: 4px;
-  margin-bottom: 14px;
-  border-bottom: 1px solid var(--c-border, #e2e8f0);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 11px;
+  background: #ececf0;
+  border: 1px solid rgba(0, 0, 0, 0.04);
 }
 
 .tab {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 14px;
+  padding: 5px 14px;
   border: 0;
-  border-bottom: 2px solid transparent;
+  border-radius: 8px;
   background: transparent;
-  color: var(--c-text-2, #475569);
-  font-size: 14px;
+  color: #6e6e73;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
   cursor: pointer;
+  transition: background-color 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.tab:hover {
+  color: #1d1d1f;
+}
+
+.tab:focus-visible {
+  outline: 2px solid #0071e3;
+  outline-offset: 1px;
 }
 
 .tab-active {
-  border-bottom-color: #2563eb;
-  color: #1d4ed8;
+  background: #fff;
+  color: #1d1d1f;
   font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
 }
 
 .tab-badge {
-  min-width: 20px;
-  padding: 0 6px;
-  border-radius: 10px;
-  background: #2563eb;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #0071e3;
   color: #fff;
-  font-size: 12px;
-  line-height: 20px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
   text-align: center;
+}
+
+.scope-hint {
+  margin: 0;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.035);
+  color: #6e6e73;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .filters {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 12px;
-  padding: 14px 16px;
-  margin-bottom: 12px;
-  border: 1px solid var(--c-border, #e2e8f0);
-  border-radius: 8px;
+  gap: 12px 14px;
+  align-items: end;
+  padding: 16px;
+  margin-bottom: 16px;
+  background: #fff;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: 16px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
 }
 
 .filter-field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   font-size: 12px;
-  color: var(--c-text-3, #64748b);
+  font-weight: 500;
+  color: #6e6e73;
 }
 
 .filter-field input,
 .filter-field select,
 .decision-field textarea {
-  padding: 6px 8px;
-  border: 1px solid var(--c-border, #cbd5e1);
-  border-radius: 6px;
+  min-height: 36px;
+  padding: 6px 11px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  border-radius: 10px;
   font-size: 13px;
-  color: inherit;
+  color: #1d1d1f;
   background: #fff;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.filter-field input::placeholder,
+.decision-field textarea::placeholder {
+  color: #a1a1a6;
+}
+
+.filter-field input:focus,
+.filter-field select:focus,
+.decision-field textarea:focus {
+  outline: none;
+  border-color: #0071e3;
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.14);
 }
 
 .filter-actions {
@@ -819,32 +918,49 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
   gap: 8px;
 }
 
-.scope-hint {
-  margin: 0 0 12px;
-  color: var(--c-text-3, #64748b);
-  font-size: 12px;
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 14px;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  border-radius: 10px;
+  background: #fff;
+  color: #1d1d1f;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
 }
 
-.btn {
-  min-height: 32px;
-  padding: 4px 12px;
-  border: 1px solid var(--c-border, #cbd5e1);
-  border-radius: 6px;
-  background: #fff;
-  color: var(--c-text-1, #0f172a);
-  font-size: 13px;
-  cursor: pointer;
+.btn:hover:not(:disabled) {
+  background: #f5f5f7;
+  border-color: rgba(0, 0, 0, 0.14);
+}
+
+.btn:focus-visible {
+  outline: 2px solid #0071e3;
+  outline-offset: 2px;
 }
 
 .btn:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
 .btn-primary {
-  border-color: #2563eb;
-  background: #2563eb;
+  border-color: #0071e3;
+  background: #0071e3;
   color: #fff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  border-color: #0077ed;
+  background: #0077ed;
 }
 
 .btn-danger {
@@ -853,44 +969,105 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
   color: #fff;
 }
 
+.btn-danger:hover:not(:disabled) {
+  border-color: #b91c1c;
+  background: #b91c1c;
+}
+
 .btn-small {
-  min-height: 28px;
-  padding: 2px 10px;
+  min-height: 30px;
+  padding: 0 11px;
   font-size: 12px;
+  border-radius: 8px;
+}
+
+.surface {
+  background: #fff;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: 16px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+  overflow: hidden;
 }
 
 .state {
-  padding: 32px 16px;
-  border: 1px dashed var(--c-border, #cbd5e1);
-  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 56px 24px;
   text-align: center;
 }
 
+.state-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  margin-bottom: 6px;
+  border-radius: 14px;
+  background: #eef6ff;
+  color: #0071e3;
+}
+
+.state-icon svg {
+  width: 23px;
+  height: 23px;
+}
+
+.state-icon-error {
+  background: #fff1f0;
+  color: #dc2626;
+}
+
 .state-title {
-  margin: 0 0 6px;
+  margin: 0;
+  font-size: 16px;
   font-weight: 600;
+  color: #1d1d1f;
 }
 
 .state-hint {
-  margin: 0 0 10px;
-  color: var(--c-text-3, #64748b);
+  margin: 0;
+  max-width: 440px;
+  color: #6e6e73;
   font-size: 13px;
+  line-height: 1.6;
+}
+
+.state-cta {
+  margin-top: 10px;
 }
 
 .state-error {
-  border-style: solid;
-  border-color: #fecaca;
-  background: #fef2f2;
+  background: #fffafa;
 }
 
 .state-loading {
-  color: var(--c-text-3, #64748b);
+  flex-direction: row;
+  gap: 10px;
+  color: #6e6e73;
+  font-size: 13px;
+}
+
+.spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgba(0, 113, 227, 0.2);
+  border-top-color: #0071e3;
+  border-radius: 50%;
+  animation: approvals-spin 0.7s linear infinite;
+}
+
+@keyframes approvals-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .table-scroll {
   overflow-x: auto;
-  border: 1px solid var(--c-border, #e2e8f0);
-  border-radius: 8px;
 }
 
 .approvals-table {
@@ -899,12 +1076,23 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
   font-size: 13px;
 }
 
-.approvals-table th,
-.approvals-table td {
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--c-border, #f1f5f9);
+.approvals-table th {
+  padding: 11px 16px;
+  background: #fbfbfd;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  color: #6e6e73;
+  font-size: 12px;
+  font-weight: 500;
   text-align: left;
-  vertical-align: top;
+  white-space: nowrap;
+}
+
+.approvals-table td {
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.05);
+  text-align: left;
+  vertical-align: middle;
+  color: #1d1d1f;
 }
 
 .approvals-table tbody tr:last-child td {
@@ -913,71 +1101,94 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
 
 .approval-row {
   cursor: pointer;
+  transition: background-color 0.15s ease;
 }
 
 .approval-row:hover {
-  background: #f8fafc;
+  background: #f8f9fb;
+}
+
+.approval-row:focus-visible {
+  outline: 2px solid #0071e3;
+  outline-offset: -2px;
+}
+
+.time-cell {
+  color: #6e6e73;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
 }
 
 .tool-cell {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 7px;
+  font-weight: 500;
+  color: #1d1d1f;
 }
 
 .task-id {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #f5f5f7;
+  color: #6e6e73;
   font-size: 12px;
-  color: var(--c-text-3, #64748b);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 .risk-badge,
 .status-badge {
   display: inline-block;
-  padding: 1px 8px;
+  padding: 2px 10px;
   border-radius: 999px;
   font-size: 12px;
-  line-height: 20px;
+  font-weight: 500;
+  line-height: 18px;
   white-space: nowrap;
 }
 
 .risk-high {
-  background: #fee2e2;
-  color: #991b1b;
+  background: #fdecec;
+  color: #b42318;
 }
 
 .risk-medium {
-  background: #fef3c7;
+  background: #fff4d6;
   color: #92400e;
 }
 
 .risk-low {
-  background: #dcfce7;
-  color: #166534;
+  background: #e6f6ec;
+  color: #156f38;
 }
 
 .status-pending {
-  background: #dbeafe;
-  color: #1e40af;
+  background: #e3f0ff;
+  color: #0055ad;
 }
 
 .status-approved {
-  background: #dcfce7;
-  color: #166534;
+  background: #e6f6ec;
+  color: #156f38;
 }
 
 .status-rejected {
-  background: #fee2e2;
-  color: #991b1b;
+  background: #fdecec;
+  color: #b42318;
 }
 
-.status-expired {
-  background: #f1f5f9;
-  color: #475569;
-}
-
+.status-expired,
 .status-cancelled {
-  background: #f1f5f9;
-  color: #475569;
+  background: #f1f2f4;
+  color: #5f6368;
+}
+
+.action-cell {
+  text-align: right;
+  white-space: nowrap;
 }
 
 .approval-cards {
@@ -988,12 +1199,15 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-top: 14px;
+  padding: 12px 16px;
+  border-top: 1px solid rgba(0, 0, 0, 0.05);
   font-size: 13px;
 }
 
 .pager-info {
-  color: var(--c-text-3, #64748b);
+  color: #6e6e73;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .page-size {
@@ -1001,7 +1215,18 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
   align-items: center;
   gap: 6px;
   margin-left: auto;
-  color: var(--c-text-3, #64748b);
+  color: #6e6e73;
+  font-size: 12px;
+}
+
+.page-size select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  border-radius: 8px;
+  background: #fff;
+  color: #1d1d1f;
+  font-size: 12px;
 }
 
 .drawer-backdrop {
@@ -1010,16 +1235,19 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
   z-index: 50;
   display: flex;
   justify-content: flex-end;
-  background: rgba(15, 23, 42, 0.35);
+  background: rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(2px);
 }
 
 .drawer {
-  width: min(560px, 92vw);
+  width: min(580px, 92vw);
   height: 100%;
   overflow-y: auto;
-  padding: 20px;
+  padding: 24px 26px 36px;
   background: #fff;
-  box-shadow: -8px 0 24px rgba(15, 23, 42, 0.18);
+  border-left: 1px solid rgba(0, 0, 0, 0.06);
+  box-shadow: -12px 0 40px rgba(0, 0, 0, 0.14);
+  color: #1d1d1f;
 }
 
 .drawer-head {
@@ -1027,36 +1255,44 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 16px;
+  margin-bottom: 18px;
 }
 
 .drawer-title {
-  margin: 0 0 4px;
-  font-size: 18px;
+  margin: 0 0 6px;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
 .drawer-body {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 20px;
 }
 
 .summary-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
 }
 
 .summary-item {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid rgba(0, 0, 0, 0.05);
+  border-radius: 10px;
+  background: #f8f8fa;
   font-size: 13px;
+  color: #1d1d1f;
 }
 
 .summary-label {
-  color: var(--c-text-3, #64748b);
-  font-size: 12px;
+  color: #86868b;
+  font-size: 11px;
+  font-weight: 500;
 }
 
 .section-title {
@@ -1067,13 +1303,25 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
 
 .args-list {
   margin: 0;
-  padding-left: 18px;
+  padding: 10px 12px 10px 26px;
+  border: 1px solid rgba(0, 0, 0, 0.05);
+  border-radius: 10px;
+  background: #fbfbfd;
   font-size: 12px;
+  line-height: 1.6;
 }
 
 .args-list li {
-  margin-bottom: 4px;
+  margin-bottom: 3px;
   word-break: break-all;
+}
+
+.args-list li:last-child {
+  margin-bottom: 0;
+}
+
+.args-list code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 .args-hint,
@@ -1081,69 +1329,84 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
 .readonly-hint,
 .more-pending {
   margin: 0;
-  color: var(--c-text-3, #64748b);
+  color: #6e6e73;
   font-size: 12px;
+  line-height: 1.6;
 }
 
 .run-section {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 12px;
 }
 
 .run-link {
-  color: #2563eb;
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: #eef6ff;
+  color: #0066cc;
   font-size: 13px;
+  font-weight: 500;
   text-decoration: none;
+  transition: background-color 0.18s ease;
 }
 
 .run-link:hover {
-  text-decoration: underline;
+  background: #e0efff;
+  text-decoration: none;
 }
 
 .decision-section {
-  padding-top: 14px;
-  border-top: 1px solid var(--c-border, #e2e8f0);
+  padding-top: 16px;
+  border-top: 1px solid rgba(0, 0, 0, 0.06);
 }
 
 .decision-field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   margin-bottom: 10px;
   font-size: 12px;
-  color: var(--c-text-3, #64748b);
+  font-weight: 500;
+  color: #6e6e73;
 }
 
 .decision-field textarea {
   resize: vertical;
   font-family: inherit;
-  color: var(--c-text-1, #0f172a);
+  color: #1d1d1f;
+  font-weight: 400;
 }
 
 .decision-actions {
   display: flex;
   gap: 8px;
-  margin-top: 8px;
+  margin-top: 10px;
 }
 
 .confirm-box {
-  padding: 12px;
+  padding: 12px 14px;
   border: 1px solid #fde68a;
-  border-radius: 8px;
+  border-radius: 10px;
   background: #fffbeb;
 }
 
 .confirm-text {
   margin: 0;
   font-size: 13px;
+  line-height: 1.55;
+  color: #713f12;
 }
 
 .decision-notice {
-  margin: 0;
+  margin: 0 0 12px;
   padding: 10px 12px;
   border: 1px solid #fecaca;
-  border-radius: 8px;
+  border-radius: 10px;
   background: #fef2f2;
   color: #991b1b;
   font-size: 13px;
@@ -1166,6 +1429,10 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
     padding: 16px 12px 32px;
   }
 
+  .page-head h1 {
+    font-size: 24px;
+  }
+
   .table-scroll {
     display: none;
   }
@@ -1174,12 +1441,14 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
     display: flex;
     flex-direction: column;
     gap: 10px;
+    padding: 12px;
   }
 
   .approval-card {
-    padding: 12px;
-    border: 1px solid var(--c-border, #e2e8f0);
-    border-radius: 8px;
+    padding: 14px;
+    border: 1px solid rgba(0, 0, 0, 0.07);
+    border-radius: 12px;
+    background: #fff;
     cursor: pointer;
   }
 
@@ -1187,7 +1456,7 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
     display: flex;
     justify-content: space-between;
     gap: 8px;
-    margin-bottom: 6px;
+    margin-bottom: 8px;
   }
 
   .card-tool {
@@ -1198,13 +1467,14 @@ defineExpose({ reload, switchTab, applyFilters, resetFilters, goNext, goPrev, op
 
   .card-meta {
     margin: 0;
-    color: var(--c-text-3, #64748b);
+    color: #6e6e73;
     font-size: 12px;
     word-break: break-all;
   }
 
   .drawer {
     width: 100%;
+    padding: 20px 16px 32px;
   }
 
   .pager {

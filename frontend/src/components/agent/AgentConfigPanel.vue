@@ -242,7 +242,7 @@ function toggleTool(name: string) {
   color: var(--text-secondary-dark, #9ca3af);
 }
 
-.config-value { color: #3b82f6; font-weight: 600; }
+.config-value { color: #0071e3; font-weight: 600; }
 
 .config-select {
   padding: 6px 8px;
@@ -261,7 +261,7 @@ function toggleTool(name: string) {
 
 .config-slider {
   width: 100%;
-  accent-color: #3b82f6;
+  accent-color: #0071e3;
 }
 
 .config-toggles { display: flex; flex-direction: column; gap: 8px; }
@@ -311,8 +311,8 @@ function toggleTool(name: string) {
 }
 
 input:disabled + .switch-slider { background: #e5e7eb; opacity: 0.65; cursor: not-allowed; }
-input:disabled:checked + .switch-slider { background: #93c5fd; }
-input:checked + .switch-slider { background: #3b82f6; }
+input:disabled:checked + .switch-slider { background: #80c4ff; }
+input:checked + .switch-slider { background: #0071e3; }
 input:checked + .switch-slider::before {
   transform: translateX(16px);
 }
@@ -370,7 +370,7 @@ input:checked + .switch-slider::before {
 
 .apply-btn {
   padding: 8px;
-  background: #3b82f6;
+  background: #0071e3;
   color: white;
   border: none;
   border-radius: 8px;
@@ -380,5 +380,5 @@ input:checked + .switch-slider::before {
   transition: background 0.2s;
 }
 
-.apply-btn:hover { background: #2563eb; }
+.apply-btn:hover { background: #0071e3; }
 </style>

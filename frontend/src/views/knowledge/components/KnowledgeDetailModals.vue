@@ -4,25 +4,25 @@
       :show="showDetail"
       @update:show="emit('update:showDetail', $event)"
       preset="card"
-      class="knowledge-detail-modal max-w-2xl rounded-3xl shadow-2xl"
+      class="knowledge-detail-modal max-w-2xl rounded-2xl shadow-2xl"
       data-testid="knowledge-detail-modal"
       :title="t('knowledge.viewDetail')"
     >
-      <div v-if="currentDoc" class="space-y-6">
-        <div class="flex items-center gap-4 p-4 bg-gray-50 dark:bg-gray-800/50 rounded-2xl">
-          <div class="p-3 bg-white dark:bg-gray-700 rounded-xl shadow-sm">
-            <n-icon size="32" :color="getFileIconColor(currentDoc.file_type)">
+      <div v-if="currentDoc" class="space-y-5">
+        <div class="flex items-center gap-4 rounded-2xl border border-black/[0.05] bg-[#fbfbfd] p-4 dark:border-gray-700/60 dark:bg-gray-800/50">
+          <div class="flex h-12 w-12 shrink-0 items-center justify-center rounded-[14px] bg-white shadow-sm dark:bg-gray-700">
+            <n-icon size="26" :color="getFileIconColor(currentDoc.file_type)">
               <DocumentTextOutline v-if="currentDoc.file_type === 'pdf'" />
               <DocumentOutline v-else />
             </n-icon>
           </div>
-          <div>
-            <h3 class="font-bold text-lg">{{ currentDoc.title }}</h3>
-            <p class="text-sm text-gray-500 dark:text-gray-400">{{ currentDoc.file_name || currentDoc.filename || '-' }}</p>
+          <div class="min-w-0">
+            <h3 class="truncate text-[16px] font-semibold text-[#1d1d1f] dark:text-white">{{ currentDoc.title }}</h3>
+            <p class="mt-0.5 truncate text-sm text-[#6e6e73] dark:text-gray-400">{{ currentDoc.file_name || currentDoc.filename || '-' }}</p>
           </div>
         </div>
 
-        <n-descriptions label-placement="left" bordered :column="1" class="rounded-xl overflow-hidden">
+        <n-descriptions label-placement="left" bordered :column="1" class="overflow-hidden rounded-xl">
           <n-descriptions-item :label="t('knowledge.fileSize')">{{ formatFileSize(currentDoc.file_size) }}</n-descriptions-item>
           <n-descriptions-item :label="t('knowledge.table.uploadTime')">{{ formatDateTime(currentDoc.created_at) }}</n-descriptions-item>
           <n-descriptions-item :label="t('knowledge.processingStatus')">
@@ -40,8 +40,8 @@
           </n-descriptions-item>
         </n-descriptions>
 
-        <div class="bg-gray-50 dark:bg-gray-800/40 rounded-xl p-4 border border-gray-100 dark:border-gray-700/60">
-          <div class="text-sm font-semibold mb-2">{{ t('knowledge.documentPreviewTitle') }}</div>
+        <div class="rounded-2xl border border-black/[0.05] bg-[#fbfbfd] p-4 dark:border-gray-700/60 dark:bg-gray-800/40">
+          <div class="mb-2 text-sm font-semibold text-[#1d1d1f] dark:text-gray-100">{{ t('knowledge.documentPreviewTitle') }}</div>
           <n-alert
             v-if="currentDoc.preview_content && currentDoc.preview_provenance !== 'parser_original' && currentDoc.preview_provenance !== 'none'"
             type="warning"
@@ -61,16 +61,17 @@
             {{ t('knowledge.previewTruncated') }}
           </n-alert>
           <div v-if="detailLoading" class="text-xs text-gray-500 dark:text-gray-400">{{ t('knowledge.previewLoading') }}</div>
-          <div v-else-if="currentDoc.summary" class="text-sm leading-6 text-gray-700 dark:text-gray-200 mb-3">
+          <div v-else-if="currentDoc.summary" class="mb-3 text-sm leading-6 text-gray-700 dark:text-gray-200">
             {{ currentDoc.summary }}
           </div>
           <div v-if="(currentDoc.suggested_tags || []).length" class="flex flex-wrap gap-2">
             <n-tag v-for="tag in currentDoc.suggested_tags" :key="tag" size="small" :bordered="false" type="info" round>{{ tag }}</n-tag>
           </div>
-          <div v-if="currentDoc.preview_content" class="max-h-56 overflow-y-auto mt-3 text-xs whitespace-pre-wrap text-gray-600 dark:text-gray-300">{{ currentDoc.preview_content }}</div>
+          <div v-if="currentDoc.preview_content" class="mt-3 max-h-56 overflow-y-auto whitespace-pre-wrap rounded-xl border border-black/[0.05] bg-white p-4 text-[13px] leading-6 text-[#424245] dark:border-gray-700/60 dark:bg-gray-900/50 dark:text-gray-300">{{ currentDoc.preview_content }}</div>
         </div>
 
-        <div class="flex justify-end gap-3 pt-4">
+        <div class="flex justify-end gap-3 pt-1">
+          <n-button round @click="emit('update:showDetail', false)">{{ t('common.close') }}</n-button>
           <n-button
             type="primary"
             round
@@ -80,7 +81,6 @@
           >
             {{ t('knowledge.documentDetail.openFromPreview') }}
           </n-button>
-          <n-button round @click="emit('update:showDetail', false)">{{ t('common.close') }}</n-button>
         </div>
       </div>
     </n-modal>
@@ -89,12 +89,12 @@
       :show="showError"
       @update:show="emit('update:showError', $event)"
       preset="card"
-      class="knowledge-detail-modal max-w-2xl rounded-3xl shadow-2xl"
+      class="knowledge-detail-modal max-w-2xl rounded-2xl shadow-2xl"
       :title="t('knowledge.parseErrorTitle')"
     >
       <div class="space-y-4">
         <div class="text-sm text-gray-500 dark:text-gray-400">{{ t('knowledge.parseErrorRawHint') }}</div>
-        <div class="max-h-72 overflow-y-auto rounded-xl border border-red-200 dark:border-red-800/60 bg-red-50/70 dark:bg-red-900/20 p-3 text-xs leading-5 whitespace-pre-wrap break-all text-red-700 dark:text-red-300">{{ currentErrorDetail }}</div>
+        <div class="max-h-72 overflow-y-auto whitespace-pre-wrap break-all rounded-xl border border-red-200 bg-red-50/70 p-4 text-xs leading-6 text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300">{{ currentErrorDetail }}</div>
         <div class="flex justify-end">
           <n-button type="primary" round @click="emit('update:showError', false)">{{ t('common.close') }}</n-button>
         </div>

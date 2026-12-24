@@ -247,7 +247,7 @@ function emitDecision(decision: 'approve' | 'deny') {
   color: var(--text-primary-dark, #f9fafb);
 }
 
-.instruction-input:focus { border-color: #3b82f6; }
+.instruction-input:focus { border-color: #0071e3; }
 
 .approval-actions {
   display: flex;

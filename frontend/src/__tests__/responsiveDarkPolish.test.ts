@@ -223,14 +223,14 @@ describe('E16-H5 · firsthome 暗色适配', () => {
     expect(contrastRatio(btnBg, surface)).toBeGreaterThanOrEqual(3)
 
     const hover = declarationsFor(css, /html\.dark\s+\.btn-cta:hover/)
-    expect(hover['box-shadow'] || '').toContain('#bfdbfe')
+    expect(hover['box-shadow'] || '').toContain('#b3dcff')
     expect(hover['background']).toContain(btnBg)
   })
 
   it('强调标题在暗色下使用高对比亮蓝（不再依赖装饰性渐变）', () => {
     expect(css).toMatch(/html\.dark\s+\.hero-title-accent\s*\{/)
     const accent = declarationsFor(css, /html\.dark\s+\.hero-title-accent/)
-    expect(accent['color'], '暗色强调标题应为亮蓝').toMatch(/#(?:60a5fa|93c5fd|bfdbfe)/i)
+    expect(accent['color'], '暗色强调标题应为亮蓝').toMatch(/#(?:4da8ff|80c4ff|b3dcff)/i)
     // 设计系统 v1：营销页同样禁止装饰性渐变，强调只靠颜色层级。
     expect(accent['background-image']).toBeUndefined()
   })

@@ -215,7 +215,7 @@ onMounted(() => {
     theme: {
       background: '#0f172a',
       foreground: '#e5e7eb',
-      cursor: '#93c5fd',
+      cursor: '#80c4ff',
     },
   })
   fitAddon = new FitAddon()

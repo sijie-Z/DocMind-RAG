@@ -134,7 +134,7 @@ function retryStrategyLabel(strategy: string): string {
 
 .progress-fill {
   height: 100%;
-  background: linear-gradient(90deg, #3b82f6, #2563eb);
+  background: linear-gradient(90deg, #0071e3, #0071e3);
   border-radius: 2px;
   transition: width 0.3s ease;
 }
@@ -155,7 +155,7 @@ function retryStrategyLabel(strategy: string): string {
 }
 
 .step-item.step-running {
-  background: rgba(59, 130, 246, 0.08);
+  background: rgba(0, 113, 227, 0.08);
 }
 
 .step-item.step-failed {
@@ -177,7 +177,7 @@ function retryStrategyLabel(strategy: string): string {
 }
 
 .step-icon.done { color: #10b981; }
-.step-icon.running { color: #3b82f6; animation: spin 1.5s linear infinite; }
+.step-icon.running { color: #0071e3; animation: spin 1.5s linear infinite; }
 .step-icon.failed { color: #ef4444; }
 .step-icon.skipped { color: #9ca3af; }
 .step-icon.pending { color: #d1d5db; }
@@ -213,7 +213,7 @@ function retryStrategyLabel(strategy: string): string {
 /* 计划语义徽标（issue #289 G7） */
 .step-parallel {
   font-size: 10px;
-  color: #2563eb;
+  color: #0071e3;
 }
 
 .step-risk {

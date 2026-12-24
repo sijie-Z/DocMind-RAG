@@ -491,9 +491,6 @@ export const routes: RouteRecordRaw[] = [
         component: () => import('@/views/agent/index.vue'),
         meta: {
           title: 'menu.agent',
-          // B2（D3）：入口并入对话页的模式开关（菜单项移除）；保留路由供
-          // 任务通知/回放等深链（layouts/notifications 的无 target_route 兜底）。
-          activeMenu: 'Chat',
           icon: 'hardware-chip'
         }
       },
@@ -659,7 +656,9 @@ const router = createRouter({
   routes
 })
 
-router.beforeEach(async (to, from, next) => {
+router.beforeEach(async (to, from) => {
+  // 重复导航（目标与当前完全一致）：不显示进度条，也不做任何异步校验
+  if (to.fullPath === from.fullPath) return true
   startRouteProgress()
   const userStore = useUserStore()
   let token = getToken()
@@ -679,8 +678,7 @@ router.beforeEach(async (to, from, next) => {
       requiresPlatformAdmin,
     })
   ) {
-    next(false)
-    return
+    return false
   }
 
   // token 本地判定过期 → 先尝试用 refresh_token 静默续期（与 401 拦截器共享单飞队列），
@@ -695,7 +693,7 @@ router.beforeEach(async (to, from, next) => {
       lastValidatedAt = 0
     } catch {
       removeToken()
-      // 导航由下方 next() 统一完成（带 redirect）；不经过 logout 的异步跳转，避免覆盖 redirect
+      // 续期失败：由下方统一重定向到 Login（带 redirect），避免覆盖原目标地址
       userStore.logout({ navigate: false })
       token = undefined
       sessionValidated = false
@@ -705,83 +703,75 @@ router.beforeEach(async (to, from, next) => {
 
   // 已登录用户访问登录/注册页时，重定向到首页
   if (token && (to.name === 'Login' || to.name === 'Register')) {
-    next({ name: 'Dashboard' })
-    return
+    return { name: 'Dashboard' }
   }
 
-  if (requiresAuth) {
-    if (!token) {
-      next({ name: 'Login', query: { redirect: to.fullPath } })
-    } else {
-      // 首次进入需鉴权页面时，验证 token 是否仍然有效
-      // admin 路由：若上次校验已超过 5 分钟，重新拉取用户信息刷新角色
-      const adminSessionStale = (requiresAdmin || requiresPlatformAdmin) && sessionValidated && Date.now() - lastValidatedAt > ADMIN_REVALIDATE_INTERVAL
-      if (!sessionValidated || !userStore.userInfo?.id || adminSessionStale) {
-        if (userStore.userInfo?.id) {
-          // 首屏优先：本地已有缓存的用户信息时先放行渲染（Layout 尽早挂载），
-          // /users/me 校验转入后台——axios 重试策略照旧，但不阻塞首屏。
-          // 后台 401 由拦截器清号并跳登录；5xx/网络只置“服务不可用”，不再踢登录。
+  if (!requiresAuth) return true
+
+  if (!token) {
+    return { name: 'Login', query: { redirect: to.fullPath } }
+  }
+
+  // 首次进入需鉴权页面时，验证 token 是否仍然有效
+  // admin 路由：若上次校验已超过 5 分钟，重新拉取用户信息刷新角色
+  const adminSessionStale = (requiresAdmin || requiresPlatformAdmin) && sessionValidated && Date.now() - lastValidatedAt > ADMIN_REVALIDATE_INTERVAL
+  if (!sessionValidated || !userStore.userInfo?.id || adminSessionStale) {
+    if (userStore.userInfo?.id) {
+      // 首屏优先：本地已有缓存的用户信息时先放行渲染（Layout 尽早挂载），
+      // /users/me 校验转入后台——axios 重试策略照旧，但不阻塞首屏。
+      // 后台 401 由拦截器清号并跳登录；5xx/网络只置“服务不可用”，不再踢登录。
+      sessionValidated = true
+      lastValidatedAt = Date.now()
+      void userStore.getUserInfo().then(
+        () => {
           sessionValidated = true
           lastValidatedAt = Date.now()
-          void userStore.getUserInfo().then(
-            () => {
-              sessionValidated = true
-              lastValidatedAt = Date.now()
-            },
-            () => { /* 失败分级已在 store/拦截器内收口（401 清号，5xx 保留会话） */ },
-          )
-        } else {
-          try {
-            await userStore.getUserInfo()
-            sessionValidated = true
-            lastValidatedAt = Date.now()
-          } catch (error) {
-            // 仅 401（或拦截器标记的续期失败）视为会话失效；
-            // 5xx/网络错误保留会话，落到“服务暂时不可用”页（非白屏）。
-            const status = (error as AxiosError)?.response?.status
-            const sessionExpired =
-              status === 401 || (error as { authSessionExpired?: boolean })?.authSessionExpired === true
-            sessionValidated = false
-            lastValidatedAt = 0
-            if (sessionExpired) {
-              removeToken()
-              userStore.logout({ navigate: false })
-              next({ name: 'Login', query: { redirect: to.fullPath } })
-            } else {
-              next({ name: 'ServiceUnavailable', query: { redirect: to.fullPath } })
-            }
-            return
-          }
-        }
-      }
-      if (!userStore.userInfo?.id) {
-        removeToken()
-        userStore.logout({ navigate: false })
+        },
+        () => { /* 失败分级已在 store/拦截器内收口（401 清号，5xx 保留会话） */ },
+      )
+    } else {
+      try {
+        await userStore.getUserInfo()
+        sessionValidated = true
+        lastValidatedAt = Date.now()
+      } catch (error) {
+        // 仅 401（或拦截器标记的续期失败）视为会话失效；
+        // 5xx/网络错误保留会话，落到“服务暂时不可用”页（非白屏）。
+        const status = (error as AxiosError)?.response?.status
+        const sessionExpired =
+          status === 401 || (error as { authSessionExpired?: boolean })?.authSessionExpired === true
         sessionValidated = false
         lastValidatedAt = 0
-        next({ name: 'Login', query: { redirect: to.fullPath } })
-        return
-      }
-      // 批次七十八：组织强制 MFA 的受限会话只能进入强制绑定页。
-      if (to.name !== 'MfaSetup' && userStore.userInfo?.mfa_enrollment_required) {
-        next({ name: 'MfaSetup' })
-        return
-      }
-      if (to.name === 'MfaSetup' && !userStore.userInfo?.mfa_enrollment_required) {
-        next({ name: 'Dashboard' })
-        return
-      }
-      if (requiresPlatformAdmin && !userStore.isSuperuser) {
-        next({ name: 'Dashboard' })
-      } else if (requiresAdmin && !userStore.isAdmin) {
-        next({ name: 'Dashboard' })
-      } else {
-        next()
+        if (sessionExpired) {
+          removeToken()
+          userStore.logout({ navigate: false })
+          return { name: 'Login', query: { redirect: to.fullPath } }
+        }
+        return { name: 'ServiceUnavailable', query: { redirect: to.fullPath } }
       }
     }
-  } else {
-    next()
   }
+  if (!userStore.userInfo?.id) {
+    removeToken()
+    userStore.logout({ navigate: false })
+    sessionValidated = false
+    lastValidatedAt = 0
+    return { name: 'Login', query: { redirect: to.fullPath } }
+  }
+  // 批次七十八：组织强制 MFA 的受限会话只能进入强制绑定页。
+  if (to.name !== 'MfaSetup' && userStore.userInfo?.mfa_enrollment_required) {
+    return { name: 'MfaSetup' }
+  }
+  if (to.name === 'MfaSetup' && !userStore.userInfo?.mfa_enrollment_required) {
+    return { name: 'Dashboard' }
+  }
+  if (requiresPlatformAdmin && !userStore.isSuperuser) {
+    return { name: 'Dashboard' }
+  }
+  if (requiresAdmin && !userStore.isAdmin) {
+    return { name: 'Dashboard' }
+  }
+  return true
 })
 
 // 全局顶部进度条收尾：导航完成/失败/中断都要复位，避免长驻。
