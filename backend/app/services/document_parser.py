@@ -2107,57 +2107,115 @@ class DocumentParser:
         # 同时建立单文档解码预算，实际解码侧（pdfminer 补丁）也共享该预算。
         # 预扫描可能被语法变体绕过，实际解码侧是权威防线。
         _preflight_pdf_streams(file_path)
-        with _pdf_decode_budget():
-            with pdfplumber.open(file_path) as pdf:
-                page_count = len(pdf.pages)
-                if page_count > _PDF_MAX_PAGES:
-                    raise _limit_error(
-                        f"PDF 页数超过上限（{page_count} > {_PDF_MAX_PAGES}）",
-                        limit_type="pdf_max_pages",
-                        limit=_PDF_MAX_PAGES,
-                    )
-                pages: list[dict[str, Any]] = []
-                total_chars = 0
-                for page in pdf.pages:
-                    width = float(getattr(page, "width", 0) or 0)
-                    height = float(getattr(page, "height", 0) or 0)
-                    if (
-                        width > _PDF_MAX_PAGE_DIMENSION_POINTS
-                        or height > _PDF_MAX_PAGE_DIMENSION_POINTS
-                    ):
-                        raise _limit_error(
-                            "PDF 页面尺寸超过上限"
-                            f"（{width:.0f}x{height:.0f} > {_PDF_MAX_PAGE_DIMENSION_POINTS:.0f}pt）",
-                            limit_type="pdf_max_page_dimension",
-                            limit=_PDF_MAX_PAGE_DIMENSION_POINTS,
+        # 文本层优先使用 PyMuPDF：pdfminer/pdfplumber 对旋转图形文字（论文插图、
+        # 旋转标注）会按错误方向拆成倒序 token 行，且部分字体下丢词间空格。
+        # PyMuPDF 返回正常阅读顺序与空格；缺失/失败时回退 pdfplumber（并过滤
+        # 非 upright 的旋转字符，避免把旋转图注当正文）。
+        fitz_doc = None
+        try:
+            import fitz as _fitz  # type: ignore
+
+            fitz_doc = _fitz.open(file_path)
+        except Exception:  # noqa: BLE001 — 可选依赖/畸形文件均回退 pdfplumber
+            fitz_doc = None
+
+        def _page_text(page, page_index: int) -> str:
+            if fitz_doc is not None:
+                try:
+                    if page_index < len(fitz_doc):
+                        fitz_text = fitz_doc[page_index].get_text()
+                        if fitz_text and fitz_text.strip():
+                            return str(fitz_text)
+                except Exception:  # noqa: BLE001
+                    pass
+            extracted_text = page.extract_text()
+            page_text: str = str(extracted_text) if extracted_text else ""
+            chars = getattr(page, "chars", None)
+            filter_fn = getattr(page, "filter", None)
+            if page_text and chars and callable(filter_fn):
+                try:
+                    upright_count = sum(1 for c in chars if c.get("upright", True))
+                    if 0 < upright_count < len(chars):
+                        filtered = page.filter(
+                            lambda obj: obj.get("object_type") != "char" or obj.get("upright", True)
                         )
+                        filtered_text = filtered.extract_text() or ""
+                        if str(filtered_text).strip():
+                            page_text = str(filtered_text)
+                except Exception:  # noqa: BLE001
+                    pass
+            return page_text
 
-                    extracted_text = page.extract_text()
-                    page_text: str = str(extracted_text) if extracted_text else ""
-
-                    if profile == "table_accurate":
-                        tables = page.extract_tables(table_settings=_TABLE_ACCURATE_SETTINGS)
-                    else:
-                        tables = page.extract_tables()
-                    table_mds: list[str] = []
-                    for table in tables:
-                        if table:
-                            df = pd.DataFrame(table)
-                            df = df.dropna(how="all").fillna("")
-                            if not df.empty:
-                                markdown_str = df.to_markdown(index=False)
-                                if markdown_str is not None:
-                                    table_mds.append("\n" + str(markdown_str) + "\n")
-
-                    total_chars += len(page_text) + sum(len(t_md) for t_md in table_mds)
-                    if total_chars > _MAX_EXTRACTED_CHARS:
+        try:
+            with _pdf_decode_budget():
+                with pdfplumber.open(file_path) as pdf:
+                    page_count = len(pdf.pages)
+                    if page_count > _PDF_MAX_PAGES:
                         raise _limit_error(
-                            f"PDF 提取文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
-                            limit_type="max_extracted_chars",
-                            limit=_MAX_EXTRACTED_CHARS,
+                            f"PDF 页数超过上限（{page_count} > {_PDF_MAX_PAGES}）",
+                            limit_type="pdf_max_pages",
+                            limit=_PDF_MAX_PAGES,
                         )
-                    pages.append({"text": page_text, "table_mds": table_mds})
-                return pages
+                    pages: list[dict[str, Any]] = []
+                    total_chars = 0
+                    for page_index, page in enumerate(pdf.pages):
+                        width = float(getattr(page, "width", 0) or 0)
+                        height = float(getattr(page, "height", 0) or 0)
+                        if (
+                            width > _PDF_MAX_PAGE_DIMENSION_POINTS
+                            or height > _PDF_MAX_PAGE_DIMENSION_POINTS
+                        ):
+                            raise _limit_error(
+                                "PDF 页面尺寸超过上限"
+                                f"（{width:.0f}x{height:.0f} > {_PDF_MAX_PAGE_DIMENSION_POINTS:.0f}pt）",
+                                limit_type="pdf_max_page_dimension",
+                                limit=_PDF_MAX_PAGE_DIMENSION_POINTS,
+                            )
+
+                        page_text = _page_text(page, page_index)
+
+                        # 旋转图形页（论文插图/热力图）在 pdfplumber 的表格识别里会被
+                        # 拆成倒序 token 单元格（如 "ehT | waL"）。当页面大量字符为
+                        # 非 upright 旋转文字（>=20%）时，跳过该页表格抽取，避免把
+                        # 图形网格当表格写进文档正文；正文仍由 PyMuPDF 正常读取。
+                        skip_tables = False
+                        chars = getattr(page, "chars", None)
+                        if chars:
+                            upright_n = sum(1 for c in chars if c.get("upright", True))
+                            rotated_n = len(chars) - upright_n
+                            if upright_n > 0 and rotated_n >= max(20, int(len(chars) * 0.2)):
+                                skip_tables = True
+                        if skip_tables:
+                            tables = []
+                        elif profile == "table_accurate":
+                            tables = page.extract_tables(table_settings=_TABLE_ACCURATE_SETTINGS)
+                        else:
+                            tables = page.extract_tables()
+                        table_mds: list[str] = []
+                        for table in tables:
+                            if table:
+                                df = pd.DataFrame(table)
+                                df = df.dropna(how="all").fillna("")
+                                if not df.empty:
+                                    markdown_str = df.to_markdown(index=False)
+                                    if markdown_str is not None:
+                                        table_mds.append("\n" + str(markdown_str) + "\n")
+
+                        total_chars += len(page_text) + sum(len(t_md) for t_md in table_mds)
+                        if total_chars > _MAX_EXTRACTED_CHARS:
+                            raise _limit_error(
+                                f"PDF 提取文本超过上限（>{_MAX_EXTRACTED_CHARS} 字符）",
+                                limit_type="max_extracted_chars",
+                                limit=_MAX_EXTRACTED_CHARS,
+                            )
+                        pages.append({"text": page_text, "table_mds": table_mds})
+                    return pages
+        finally:
+            if fitz_doc is not None:
+                try:
+                    fitz_doc.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     async def _parse_pdf(self, file_path: str, profile: ParseProfile = "auto") -> dict[str, Any]:
         """
