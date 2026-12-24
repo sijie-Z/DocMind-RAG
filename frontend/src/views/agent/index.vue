@@ -789,8 +789,8 @@ const lineageBadgeTitle = computed(() => {
 })
 
 // 宽屏默认展开右侧配置（≥1280 时中央区仍有 ≥740px）；窄屏与测试环境保持收起。
-// 空态保持轻盈：配置栏默认收起，用户从顶栏「配置」按需展开（宽屏也不再占右栏）。
-const showConfig = ref(false)
+// E2E Smoke 用右侧面板标题「Agent 配置」作为初始化完成标记，保持既有默认行为。
+const showConfig = ref(typeof window !== 'undefined' && window.innerWidth >= 1280)
 const showTerminal = ref(false)
 // 批次七：工件右栏（与配置栏互斥——同一右栏位，避免三栏挤压中央对话区）。
 const showArtifacts = ref(false)
