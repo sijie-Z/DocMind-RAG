@@ -681,23 +681,20 @@ class Planner:
 
     # File export: explicit request to create a deliverable file (Word/.docx etc.)
     # Handled before research/knowledge so "写一个 Word 到桌面" routes to generate_report.
-    _FILE_EXPORT_WORDS = [
-        "word",
-        "docx",
-        "生成文档",
-        "写一个文档",
-        "写一份文档",
-        "写一个word",
-        "写一份word",
-        "保存到桌面",
-        "桌面生成",
-        "导出word",
-        "导出为word",
-        "导出文档",
-        "生成word",
-        "生成 excel",
-        "xlsx",
-    ]
+    # Patterns require an explicit creation/export verb near the format keyword so
+    # ordinary questions such as "怎么上传 word 文档到知识库" or "keyword search"
+    # are not hijacked into Desktop docx generation.
+    _FILE_EXPORT_PATTERNS = (
+        re.compile(r"(?:写|生成|创建|导出|保存|做|整理|起草)[^\n]{0,12}?(?:word|docx)", re.I),
+        re.compile(
+            r"(?:word|docx)[^\n]{0,8}?(?:保存|导出|输出|写)[^\n]{0,8}?(?:到|至|在)?[^\n]{0,4}桌面",
+            re.I,
+        ),
+        re.compile(r"(?:写|生成|创建|导出|起草)\s*(?:一[份个篇])?\s*(?:文档|报告)", re.I),
+        re.compile(r"(?:保存|导出|输出|写)[^\n]{0,8}?(?:到|至)\s*桌面", re.I),
+        re.compile(r"桌面[^\n]{0,6}?(?:写|生成|创建|保存|导出)", re.I),
+        re.compile(r"\b(?:write|create|generate|export|save)\b[^\n]{0,40}\b(?:word|docx)\b", re.I),
+    )
 
     # ── Template: file export (Word/docx) ─────────────────────────────
     #  检索（按需） → generate_report(format="docx") 落盘到桌面并返回路径。
@@ -781,7 +778,7 @@ class Planner:
 
         # 0. Explicit deliverable-file request (Word/docx/etc.) — needs generate_report(format=docx)
         #    Keep before research/knowledge so "生成 Word 报告" is not swallowed as a Q&A template.
-        if any(kw in q for kw in self._FILE_EXPORT_WORDS):
+        if any(pattern.search(q) for pattern in self._FILE_EXPORT_PATTERNS):
             return "file_export"
 
         # 1. Comparison — needs comparison word + multi-entity signal
