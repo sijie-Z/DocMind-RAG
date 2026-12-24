@@ -1,66 +1,66 @@
 <template>
-  <div class="min-h-screen bg-gray-50 dark:bg-gray-900 p-6" data-testid="workflow-page">
+  <div class="min-h-screen bg-transparent p-5 md:p-8" data-testid="workflow-page">
     <div class="max-w-6xl mx-auto">
       <!-- 头部 -->
-      <div class="flex items-center justify-between mb-6">
+      <div class="mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 class="text-2xl font-bold text-gray-800 dark:text-white">{{ t('menu.workflow') }}</h1>
-          <p class="text-gray-500 dark:text-gray-400 text-sm mt-1">可视化编排 AI 工作流，让多个模型和工具协同工作</p>
+          <h1 class="text-[28px] leading-tight font-semibold tracking-[-0.02em] text-[#1d1d1f] dark:text-white">{{ t('menu.workflow') }}</h1>
+          <p class="text-[#6e6e73] dark:text-gray-400 mt-1.5 text-[15px]">{{ t('workflow.description') }}</p>
         </div>
-        <div class="flex gap-2">
-          <n-button @click="goToMemory">
+        <div class="flex flex-wrap items-center gap-2">
+          <n-button secondary @click="goToMemory">
             <template #icon><n-icon><ServerOutline /></n-icon></template>
-            记忆管理
+            {{ t('workflow.memory') }}
           </n-button>
           <n-button type="primary" data-testid="workflow-new" @click="createNewWorkflow">
             <template #icon><n-icon><AddOutline /></n-icon></template>
-            新建工作流
+            {{ t('workflow.newWorkflow') }}
           </n-button>
         </div>
       </div>
 
       <!-- 搜索栏 -->
-      <div class="mb-4">
+      <div class="mb-5 flex items-center gap-3">
         <n-input
           v-model:value="searchKeyword"
-          placeholder="搜索工作流..."
+          :placeholder="t('workflow.searchPlaceholder')"
           clearable
-          style="max-width: 300px"
+          style="max-width: 320px"
           data-testid="workflow-search"
         >
           <template #prefix>
-            <n-icon><SearchOutline /></n-icon>
+            <n-icon class="text-[#86868b]"><SearchOutline /></n-icon>
           </template>
         </n-input>
       </div>
 
       <!-- 工作流列表 -->
-      <n-spin :show="loading">
-        <template #description>
-          <span>加载中...</span>
-        </template>
-
+      <div>
         <!-- Skeleton loading state -->
         <div v-if="loading" data-testid="workflow-loading" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          <div v-for="n in 6" :key="n" class="bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 overflow-hidden">
-            <n-skeleton height="96px" class="bg-gradient-to-br from-gray-100 to-gray-200 dark:from-gray-700 dark:to-gray-800" />
-            <div class="p-4 space-y-3">
-              <n-skeleton text width="60%" />
-              <n-skeleton text :repeat="2" />
-              <div class="flex items-center justify-between pt-3 border-t border-gray-100 dark:border-gray-700">
-                <n-skeleton text width="40%" />
-                <n-skeleton text width="20%" />
+          <div v-for="n in 6" :key="n" class="rounded-2xl border border-black/[0.07] dark:border-gray-700 bg-white dark:bg-gray-800 p-5 animate-pulse">
+            <div class="flex items-start gap-3">
+              <div class="w-11 h-11 rounded-[12px] bg-[#f0f0f2] dark:bg-gray-700" />
+              <div class="flex-1 space-y-2 pt-1">
+                <div class="h-4 w-1/2 rounded bg-[#f0f0f2] dark:bg-gray-700" />
+                <div class="h-3 w-4/5 rounded bg-[#f0f0f2] dark:bg-gray-700" />
               </div>
-              <div class="flex gap-2">
-                <n-skeleton text width="70%" height="32px" />
-                <n-skeleton text width="30%" height="32px" />
-              </div>
+            </div>
+            <div class="mt-5 flex items-center justify-between">
+              <div class="h-3 w-24 rounded bg-[#f0f0f2] dark:bg-gray-700" />
+              <div class="h-5 w-14 rounded-full bg-[#f0f0f2] dark:bg-gray-700" />
+            </div>
+            <div class="mt-4 pt-4 border-t border-black/[0.05] dark:border-gray-700 flex gap-2">
+              <div class="h-8 flex-1 rounded-lg bg-[#f0f0f2] dark:bg-gray-700" />
+              <div class="w-8 h-8 rounded-full bg-[#f0f0f2] dark:bg-gray-700" />
+              <div class="w-8 h-8 rounded-full bg-[#f0f0f2] dark:bg-gray-700" />
+              <div class="w-8 h-8 rounded-full bg-[#f0f0f2] dark:bg-gray-700" />
             </div>
           </div>
         </div>
 
         <!-- Error state -->
-        <div v-if="!loading && loadError" class="py-16 text-center" data-testid="workflow-load-error">
+        <div v-if="!loading && loadError" class="rounded-2xl border border-black/[0.07] dark:border-gray-700 bg-white dark:bg-gray-800 py-14" data-testid="workflow-load-error">
           <n-result status="error" :title="t('workflow.loadFailed')" :description="loadErrorMsg">
             <template #footer>
               <n-button type="primary" @click="loadWorkflows">{{ t('common.retry') }}</n-button>
@@ -69,24 +69,27 @@
         </div>
 
         <!-- Empty state：搜索无命中（≠ 空库，不劝创建） -->
-        <div v-else-if="!loadError && !loading && filteredWorkflows.length === 0 && hasActiveSearch" class="py-16 text-center" data-testid="workflow-search-empty">
-          <n-empty :description="t('workflow.searchEmpty')">
-            <template #extra>
-              <div class="space-y-3">
-                <p class="text-sm text-gray-400">{{ t('workflow.searchEmptyDesc', { query: searchKeyword.trim() }) }}</p>
-                <n-button type="primary" ghost @click="clearSearch">{{ t('workflow.clearSearch') }}</n-button>
-              </div>
-            </template>
-          </n-empty>
+        <div v-else-if="!loadError && !loading && filteredWorkflows.length === 0 && hasActiveSearch" class="rounded-2xl border border-black/[0.07] dark:border-gray-700 bg-white dark:bg-gray-800 px-6 py-16 text-center" data-testid="workflow-search-empty">
+          <div class="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-[14px] bg-[#f5f5f7] dark:bg-gray-700">
+            <n-icon size="22" class="text-[#86868b]"><SearchOutline /></n-icon>
+          </div>
+          <h3 class="text-[17px] font-semibold text-[#1d1d1f] dark:text-white">{{ t('workflow.searchEmpty') }}</h3>
+          <p class="mx-auto mt-1.5 max-w-md text-[13px] leading-relaxed text-[#6e6e73] dark:text-gray-400">
+            {{ t('workflow.searchEmptyDesc', { query: searchKeyword.trim() }) }}
+          </p>
+          <n-button class="mt-5" secondary @click="clearSearch">{{ t('workflow.clearSearch') }}</n-button>
         </div>
 
         <!-- Empty state：空库 → 创建引导 -->
-        <div v-else-if="!loadError && filteredWorkflows.length === 0 && !loading" class="py-16 text-center" data-testid="workflow-empty">
-          <n-empty :description="t('workflow.empty')">
-            <template #extra>
-              <n-button type="primary" @click="createNewWorkflow">{{ t('workflow.createFirst') }}</n-button>
-            </template>
-          </n-empty>
+        <div v-else-if="!loadError && filteredWorkflows.length === 0 && !loading" class="rounded-2xl border border-black/[0.07] dark:border-gray-700 bg-white dark:bg-gray-800 px-6 py-16 text-center" data-testid="workflow-empty">
+          <div class="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-[14px] bg-[#eef6ff] dark:bg-blue-900/30">
+            <n-icon size="22" class="text-[#0071e3]"><GitBranchOutline /></n-icon>
+          </div>
+          <h3 class="text-[17px] font-semibold text-[#1d1d1f] dark:text-white">{{ t('workflow.empty') }}</h3>
+          <p class="mx-auto mt-1.5 max-w-md text-[13px] leading-relaxed text-[#6e6e73] dark:text-gray-400">
+            {{ t('workflow.emptyDesc') }}
+          </p>
+          <n-button class="mt-5" type="primary" @click="createNewWorkflow">{{ t('workflow.createFirst') }}</n-button>
         </div>
 
         <div v-else class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -95,81 +98,77 @@
             :key="item.id"
             data-testid="workflow-card"
             :data-workflow-id="item.id"
-            class="group bg-white dark:bg-gray-800 rounded-xl border border-gray-200 dark:border-gray-700 hover:border-blue-300 dark:hover:border-blue-500 hover:shadow-lg transition-all overflow-hidden"
+            class="group flex flex-col bg-white dark:bg-gray-800 rounded-2xl border border-black/[0.07] dark:border-gray-700 shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:border-black/[0.12] dark:hover:border-gray-600 hover:shadow-[0_12px_30px_-16px_rgba(0,0,0,0.28)] transition-all duration-200"
           >
-              <!-- 节点预览：列表响应不含 flow_data（workflow.py:57-72，B7），
-                   无从推导节点构成 → 不渲染任何节点/空态断言（旧文案「空白工作流」
-                   对非空工作流是谎报），只保留中性占位图标 -->
-              <div class="h-24 bg-gradient-to-br from-gray-100 to-gray-200 dark:from-gray-700 dark:to-gray-800 flex items-center justify-center gap-2 overflow-hidden px-4">
-                <template v-if="item.flow_data?.nodes?.length">
-                  <div
-                    v-for="node in item.flow_data.nodes.slice(0, 5)"
-                    :key="node.id"
-                    class="w-10 h-10 rounded-lg flex items-center justify-center text-lg"
-                    :class="getNodePreviewClass(node.type)"
-                  >
-                    <n-icon size="18"><component :is="getNodeIcon(node.type)" /></n-icon>
-                  </div>
-                  <div v-if="item.flow_data.nodes.length > 5" class="text-gray-400 text-sm">
-                    +{{ item.flow_data.nodes.length - 5 }}
-                  </div>
-                </template>
-                <n-icon v-else size="28" class="text-gray-300 dark:text-gray-600"><AppsOutline /></n-icon>
-              </div>
-
             <!-- 内容 -->
-            <div class="p-4">
-              <div class="flex items-start justify-between">
+            <div class="p-5 flex-1 flex flex-col">
+              <div class="flex items-start gap-3">
+                <!-- 列表响应不含 flow_data，无节点预览时只显示中性工作流图标，不谎报节点构成 -->
+                <div class="w-11 h-11 shrink-0 rounded-[12px] bg-[#eef6ff] dark:bg-blue-900/30 flex items-center justify-center">
+                  <n-icon v-if="item.flow_data?.nodes?.length" size="20" class="text-[#0071e3]">
+                    <component :is="getNodeIcon(item.flow_data.nodes[0].type)" />
+                  </n-icon>
+                  <n-icon v-else size="20" class="text-[#0071e3]"><GitBranchOutline /></n-icon>
+                </div>
+
                 <div class="flex-1 min-w-0">
-                  <h3 class="font-semibold text-gray-800 dark:text-white text-lg truncate">{{ item.name }}</h3>
-                  <p class="text-sm text-gray-500 dark:text-gray-400 mt-1 line-clamp-2">{{ item.description || '暂无描述' }}</p>
+                  <h3 class="font-semibold text-[16px] leading-snug tracking-[-0.01em] text-[#1d1d1f] dark:text-white truncate">{{ item.name }}</h3>
+                  <p class="text-[13px] leading-relaxed text-[#6e6e73] dark:text-gray-400 mt-1 line-clamp-2 min-h-[38px]">{{ item.description || t('common.noDescription') }}</p>
                 </div>
 
                 <n-dropdown :options="getActionOptions(item.id)" trigger="click">
-                  <n-button quaternary size="small">
+                  <n-button quaternary circle size="small" class="-mr-1 -mt-1" :aria-label="t('workflow.moreActions')" :title="t('workflow.moreActions')">
                     <template #icon><n-icon><EllipsisVertical /></n-icon></template>
                   </n-button>
                 </n-dropdown>
               </div>
 
               <!-- 元信息 -->
-              <div class="flex items-center justify-between mt-3 pt-3 border-t border-gray-100 dark:border-gray-700">
-                <div class="flex items-center gap-3 text-xs text-gray-400">
-                  <span class="flex items-center gap-1">
-                    <n-icon><TimeOutline /></n-icon>
+              <div class="mt-4 flex items-center justify-between gap-2">
+                <div class="flex items-center gap-3 text-[12px] text-[#86868b] dark:text-gray-500 min-w-0">
+                  <span class="flex items-center gap-1 whitespace-nowrap">
+                    <n-icon size="13"><TimeOutline /></n-icon>
                     {{ formatDate(item.updated_at) }}
                   </span>
-                  <span v-if="item.flow_data?.nodes?.length" class="flex items-center gap-1">
-                    <n-icon><GitNetworkOutline /></n-icon>
-                    {{ item.flow_data.nodes.length }} 节点
+                  <span v-if="item.flow_data?.nodes?.length" class="flex items-center gap-1 whitespace-nowrap">
+                    <n-icon size="13"><GitNetworkOutline /></n-icon>
+                    {{ t('workflow.nodeCount', { n: item.flow_data.nodes.length }) }}
                   </span>
                 </div>
-                <n-tag v-if="item.is_active" type="success" size="small">
-                  <template #icon><n-icon><CheckmarkCircleOutline /></n-icon></template>
-                  启用
-                </n-tag>
+                <span
+                  class="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-[3px] text-[11px] font-medium leading-4"
+                  :class="item.is_active
+                    ? 'bg-[#eaf7ee] text-[#1a7f42] dark:bg-emerald-900/30 dark:text-emerald-300'
+                    : 'bg-[#f5f5f7] text-[#6e6e73] dark:bg-gray-700 dark:text-gray-300'"
+                >
+                  <n-icon size="12">
+                    <CheckmarkCircleOutline v-if="item.is_active" />
+                    <PauseCircleOutline v-else />
+                  </n-icon>
+                  {{ item.is_active ? t('workflow.enabled') : t('workflow.disabled') }}
+                </span>
               </div>
+            </div>
 
-              <!-- 操作按钮 -->
-              <div class="flex gap-2 mt-3">
-                <n-button size="small" type="primary" class="flex-1" data-testid="workflow-edit" :data-workflow-id="item.id" @click="openEditor(item.id)">
-                  <template #icon><n-icon><CreateOutline /></n-icon></template>
-                  编辑
-                </n-button>
-                <n-button size="small" :aria-label="t('workflow.history.button')" :title="t('workflow.history.button')" data-testid="workflow-history" :data-workflow-id="item.id" @click="openHistory(item.id)">
-                  <template #icon><n-icon><TimeOutline /></n-icon></template>
-                </n-button>
-                <n-button size="small" :aria-label="t('workflow.triggers.button')" :title="t('workflow.triggers.button')" data-testid="workflow-triggers" :data-workflow-id="item.id" @click="openTriggers(item)">
-                  <template #icon><n-icon><FlashOutline /></n-icon></template>
-                </n-button>
-                <n-button size="small" @click="duplicateWorkflow(item)">
-                  <template #icon><n-icon><CopyOutline /></n-icon></template>
-                </n-button>
-              </div>
+            <!-- 操作按钮 -->
+            <div class="flex items-center gap-2 border-t border-black/[0.05] dark:border-gray-700/70 px-5 py-3.5">
+              <n-button size="small" type="primary" class="flex-1" data-testid="workflow-edit" :data-workflow-id="item.id" @click="openEditor(item.id)">
+                <template #icon><n-icon><CreateOutline /></n-icon></template>
+                {{ t('common.edit') }}
+              </n-button>
+              <n-button size="small" secondary circle :aria-label="t('workflow.history.button')" :title="t('workflow.history.button')" data-testid="workflow-history" :data-workflow-id="item.id" @click="openHistory(item.id)">
+                <template #icon><n-icon><TimeOutline /></n-icon></template>
+              </n-button>
+              <n-button size="small" secondary circle :aria-label="t('workflow.triggers.button')" :title="t('workflow.triggers.button')" data-testid="workflow-triggers" :data-workflow-id="item.id" @click="openTriggers(item)">
+                <template #icon><n-icon><FlashOutline /></n-icon></template>
+              </n-button>
+              <n-button size="small" secondary circle :aria-label="t('workflow.duplicate')" :title="t('workflow.duplicate')" data-testid="workflow-duplicate" :data-workflow-id="item.id" @click="duplicateWorkflow(item)">
+                <template #icon><n-icon><CopyOutline /></n-icon></template>
+              </n-button>
             </div>
           </div>
         </div>
-      </n-spin>
+      </div>
     </div>
 
     <n-drawer v-model:show="showHistory" :width="560" placement="right">
@@ -341,7 +340,6 @@ import {
   useDialog,
   NEmpty,
   NResult,
-  NSkeleton,
   NModal,
   NCard
 } from 'naive-ui'
@@ -352,7 +350,7 @@ import {
   AddOutline, CreateOutline, TrashOutline, GitBranchOutline, SearchOutline,
   TimeOutline, GitNetworkOutline, CheckmarkCircleOutline, EllipsisVertical, CopyOutline, ServerOutline,
   HardwareChipOutline, ChatbubbleEllipsesOutline, VolumeHighOutline, EnterOutline, ExitOutline,
-  CompassOutline, AppsOutline, FlashOutline
+  CompassOutline, AppsOutline, FlashOutline, PauseCircleOutline
 } from '@vicons/ionicons5'
 import { getWorkflows, getWorkflow, deleteWorkflow as deleteWorkflowApi, createWorkflow, getExecutions, getExecution, getPausedExecutions, resumeWorkflowExecution, rejectWorkflowExecution, type WorkflowConfig, type ExecutionSummary, type NodeResultItem, type PausedExecution } from '@/api/workflow'
 import { apiUnwrap } from '@/utils/apiUnwrap'
@@ -624,7 +622,7 @@ const openExecutionDetail = async (executionId: number) => {
 
 const getActionOptions = (id: number) => [
   {
-    label: '编辑',
+    label: t('common.edit'),
     key: 'edit',
     icon: () => h(NIcon, null, { default: () => h(CreateOutline) }),
     props: {
@@ -632,7 +630,7 @@ const getActionOptions = (id: number) => [
     }
   },
   {
-    label: '复制',
+    label: t('common.copy'),
     key: 'duplicate',
     icon: () => h(NIcon, null, { default: () => h(CopyOutline) }),
     props: {
@@ -647,11 +645,11 @@ const getActionOptions = (id: number) => [
     key: 'd1'
   },
   {
-    label: '删除',
+    label: t('common.delete'),
     key: 'delete',
     icon: () => h(NIcon, null, { default: () => h(TrashOutline) }),
     props: {
-      style: 'color: #ef4444',
+      style: 'color: #dc2626',
       onClick: () => deleteWorkflow(id)
     }
   }
@@ -666,20 +664,6 @@ const getNodeIcon = (type: string) => {
     memory: ServerOutline
   }
   return iconMap[type] || AppsOutline
-}
-
-const getNodePreviewClass = (type: string) => {
-  const classMap: Record<string, string> = {
-    input: 'bg-blue-100 dark:bg-blue-900/30',
-    output: 'bg-emerald-100 dark:bg-emerald-900/30',
-    llm_openai: 'bg-green-100 dark:bg-green-900/30',
-    llm_deepseek: 'bg-blue-100 dark:bg-blue-900/30',
-    llm_qwen: 'bg-orange-100 dark:bg-orange-900/30',
-    tool_search: 'bg-amber-100 dark:bg-amber-900/30',
-    tool_tts: 'bg-slate-100 dark:bg-slate-800/40',
-    condition: 'bg-cyan-100 dark:bg-cyan-900/30'
-  }
-  return classMap[type] || 'bg-gray-100 dark:bg-gray-700'
 }
 
 const formatDate = (date: string) => {

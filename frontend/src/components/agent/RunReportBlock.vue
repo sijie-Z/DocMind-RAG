@@ -58,7 +58,7 @@ function handleExport() {
 .run-report-export {
   margin-top: 6px;
   font-size: 10px;
-  color: #3b82f6;
+  color: #0071e3;
   background: none;
   border: none;
   cursor: pointer;
@@ -67,6 +67,6 @@ function handleExport() {
   transition: all 0.15s;
 }
 .run-report-export:hover {
-  background: rgba(59, 130, 246, 0.1);
+  background: rgba(0, 113, 227, 0.1);
 }
 </style>

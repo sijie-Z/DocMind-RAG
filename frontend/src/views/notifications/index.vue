@@ -400,12 +400,12 @@ onUnmounted(() => {
 <style scoped>
 :deep(.notification-realtime-highlight td) {
   animation: fadeHighlight 3s ease;
-  background: rgba(59, 130, 246, 0.08);
+  background: rgba(0, 113, 227, 0.08);
 }
 
 @keyframes fadeHighlight {
   0% {
-    background: rgba(59, 130, 246, 0.22);
+    background: rgba(0, 113, 227, 0.22);
   }
   100% {
     background: transparent;

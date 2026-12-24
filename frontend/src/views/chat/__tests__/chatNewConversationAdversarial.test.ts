@@ -479,7 +479,7 @@ describe('independent adversarial review: initial route snapshot', () => {
       title: id,
       created_at: '2026-10-26T00:00:00',
       updated_at: '2026-10-26T00:00:01',
-      message_count: 0,
+      message_count: 2,
     })
     // 新代次先完成，旧响应最后到达；最终仍只能看到新代次列表。
     pending[1](listResponse([item('new-list')]))
@@ -789,7 +789,7 @@ describe('direct A to B login without Chat remount', () => {
       title: id,
       created_at: '2026-10-26T00:00:00',
       updated_at: '2026-10-26T00:00:01',
-      message_count: 0,
+      message_count: 2,
     })
 
     await loginAsB(context.userStore)

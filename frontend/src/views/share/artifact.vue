@@ -167,7 +167,7 @@ function download() {
   justify-content: center;
   padding: 6px;
   border-radius: 8px;
-  background: #1d4ed8;
+  background: #0066cc;
   color: #fff;
 }
 
@@ -197,10 +197,10 @@ function download() {
 
 .public-artifact-download {
   padding: 4px 10px;
-  border: 1px solid #2563eb;
+  border: 1px solid #0071e3;
   border-radius: 6px;
   background: none;
-  color: #2563eb;
+  color: #0071e3;
   font-size: 12px;
   cursor: pointer;
 }

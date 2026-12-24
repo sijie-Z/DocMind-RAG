@@ -1,54 +1,61 @@
 <template>
-  <div class="graph-page h-full min-h-0 flex flex-col bg-gray-50 dark:bg-gray-950">
+  <div class="graph-page flex h-full min-h-0 flex-col bg-transparent dark:bg-gray-950">
     <!-- T9 定位三件套：面包屑（DocMind / 知识库 / 知识图谱）+ 返回出口（→ 知识库） -->
-    <div class="border-b border-[var(--c-border)] bg-[var(--c-surface)] px-5 py-2">
+    <div class="border-b border-black/[0.05] px-5 py-2 dark:border-gray-800">
       <PageBreadcrumb :show-back="true" />
     </div>
 
     <!-- Header -->
-    <div class="flex items-center justify-between px-6 py-4 border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900">
-      <div class="flex items-center gap-3">
-        <div class="w-9 h-9 rounded-xl bg-blue-500/10 flex items-center justify-center">
-          <n-icon size="20" class="text-blue-500"><GitNetworkOutline /></n-icon>
+    <div class="px-5 pt-5 lg:px-8 lg:pt-7">
+      <div class="mx-auto flex w-full max-w-[1600px] flex-col gap-4 md:flex-row md:items-end md:justify-between">
+        <div class="flex items-center gap-3.5">
+          <div class="flex h-11 w-11 items-center justify-center rounded-[14px] bg-[#eef6ff] dark:bg-blue-900/30">
+            <n-icon size="22" class="text-[#0071e3] dark:text-blue-400"><GitNetworkOutline /></n-icon>
+          </div>
+          <div>
+            <h1 class="text-[24px] leading-tight font-semibold tracking-[-0.02em] text-[#1d1d1f] dark:text-white">{{ t('router.knowledgeGraph') }}</h1>
+            <p class="mt-1 text-sm text-[#6e6e73] dark:text-gray-400">{{ t('knowledge.graph.subtitle') }}</p>
+          </div>
         </div>
-        <div>
-          <h1 class="text-base font-semibold text-gray-900 dark:text-white">{{ t('router.knowledgeGraph') }}</h1>
-          <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('knowledge.graph.subtitle') }}</p>
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="w-52 sm:w-64">
+            <n-input
+              v-model:value="searchQuery"
+              placeholder="搜索实体..."
+              clearable
+              round
+              size="medium"
+              class="w-full"
+              @keyup.enter="fetchGraph"
+            >
+              <template #prefix><n-icon class="text-[#86868b]"><SearchOutline /></n-icon></template>
+            </n-input>
+          </div>
+          <n-button secondary size="medium" @click="fetchGraph" :loading="loading">
+            <template #icon><n-icon><RefreshOutline /></n-icon></template>
+            刷新
+          </n-button>
         </div>
-      </div>
-      <div class="flex items-center gap-3">
-        <n-input
-          v-model:value="searchQuery"
-          placeholder="搜索实体..."
-          clearable
-          round
-          size="small"
-          class="w-48"
-          @keyup.enter="fetchGraph"
-        >
-          <template #prefix><n-icon><SearchOutline /></n-icon></template>
-        </n-input>
-        <n-button size="small" @click="fetchGraph" :loading="loading">
-          <template #icon><n-icon><RefreshOutline /></n-icon></template>
-          刷新
-        </n-button>
       </div>
     </div>
 
     <!-- Content -->
-    <div class="flex-1 flex min-h-0">
+    <div class="mx-auto flex min-h-0 w-full max-w-[1600px] flex-1 flex-col gap-4 p-5 lg:flex-row lg:px-8 lg:pb-8">
       <!-- Graph Canvas -->
-      <div class="flex-1 relative" ref="canvasContainer">
+      <div
+        class="relative min-h-[420px] flex-1 overflow-hidden rounded-2xl border border-black/[0.06] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-gray-700 dark:bg-gray-900"
+        ref="canvasContainer"
+      >
         <canvas
           ref="canvas"
-          class="w-full h-full cursor-grab active:cursor-grabbing"
+          class="h-full w-full cursor-grab active:cursor-grabbing"
           @mousedown="onMouseDown"
           @mousemove="onMouseMove"
           @mouseup="onMouseUp"
           @wheel.prevent="onWheel"
         />
         <!-- 缩放控件：放大 / 缩小 / 复位（fitView 自动适配） -->
-        <div class="absolute top-4 left-4 flex flex-col gap-1 bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-xl border border-gray-200 dark:border-gray-700 p-1">
+        <div class="absolute top-4 left-4 z-10 flex flex-col gap-0.5 rounded-xl border border-black/[0.06] bg-white/95 p-1 shadow-[0_4px_16px_-8px_rgba(0,0,0,0.22)] backdrop-blur dark:border-gray-700 dark:bg-gray-800/95">
           <n-button
             size="tiny"
             quaternary
@@ -84,38 +91,47 @@
           </n-button>
         </div>
         <!-- Legend -->
-        <div class="absolute bottom-4 left-4 bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-xl border border-gray-200 dark:border-gray-700 p-3 text-xs">
-          <div class="font-medium text-gray-700 dark:text-gray-300 mb-2">实体类型</div>
-          <div class="flex flex-wrap gap-2">
-            <div v-for="(color, type) in typeColors" :key="type" class="flex items-center gap-1">
-              <span class="w-3 h-3 rounded-full" :style="{ backgroundColor: color }"></span>
-              <span class="text-gray-600 dark:text-gray-400">{{ typeLabels[type] || type }}</span>
+        <div class="absolute bottom-4 left-4 z-10 max-w-[calc(100%-2rem)] rounded-xl border border-black/[0.06] bg-white/95 p-3 text-xs shadow-[0_4px_16px_-8px_rgba(0,0,0,0.22)] backdrop-blur dark:border-gray-700 dark:bg-gray-800/95">
+          <div class="mb-2 font-medium text-[#6e6e73] dark:text-gray-300">实体类型</div>
+          <div class="flex max-w-[420px] flex-wrap gap-x-3 gap-y-1.5">
+            <div v-for="(color, type) in typeColors" :key="type" class="flex items-center gap-1.5">
+              <span class="h-2 w-2 rounded-full" :style="{ backgroundColor: color }"></span>
+              <span class="text-[#424245] dark:text-gray-400">{{ typeLabels[type] || type }}</span>
             </div>
           </div>
         </div>
         <!-- Stats -->
-        <div class="absolute top-4 right-4 bg-white/90 dark:bg-gray-800/90 backdrop-blur rounded-xl border border-gray-200 dark:border-gray-700 p-3 text-xs">
-          <div class="flex gap-4">
-            <div><span class="text-gray-500">节点:</span> <span class="font-bold text-blue-600">{{ graphNodes.length }}</span></div>
-            <div><span class="text-gray-500">关系:</span> <span class="font-bold text-blue-600">{{ graphEdges.length }}</span></div>
+        <div class="absolute top-4 right-4 z-10 flex items-center gap-3 rounded-xl border border-black/[0.06] bg-white/95 px-3.5 py-2 text-xs shadow-[0_4px_16px_-8px_rgba(0,0,0,0.22)] backdrop-blur dark:border-gray-700 dark:bg-gray-800/95">
+          <div class="flex items-center gap-1.5">
+            <span class="text-[#6e6e73] dark:text-gray-400">节点</span>
+            <span class="font-semibold tabular-nums text-[#1d1d1f] dark:text-white">{{ graphNodes.length }}</span>
+          </div>
+          <span class="h-3 w-px bg-black/10 dark:bg-gray-700"></span>
+          <div class="flex items-center gap-1.5">
+            <span class="text-[#6e6e73] dark:text-gray-400">关系</span>
+            <span class="font-semibold tabular-nums text-[#1d1d1f] dark:text-white">{{ graphEdges.length }}</span>
           </div>
         </div>
         <!-- 诚实空态 / 错误态：不再以"白画布"代替数据状态 -->
         <div
           v-if="!loading && !loadFailed && graphNodes.length === 0"
-          class="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none bg-white/60 dark:bg-gray-950/60"
+          class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-white/80 px-6 text-center backdrop-blur-[2px] dark:bg-gray-900/80"
         >
-          <n-icon size="56" class="text-gray-300 dark:text-gray-600 mb-4"><GitNetworkOutline /></n-icon>
-          <p class="font-medium text-gray-500 dark:text-gray-400">{{ t('knowledge.graph.emptyTitle') }}</p>
-          <p class="text-sm text-gray-400 dark:text-gray-500 mt-1">{{ t('knowledge.graph.emptyDesc') }}</p>
+          <div class="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-[#f5f5f7] dark:bg-gray-800">
+            <n-icon size="30" class="text-[#86868b] dark:text-gray-500"><GitNetworkOutline /></n-icon>
+          </div>
+          <p class="text-[17px] font-semibold text-[#1d1d1f] dark:text-gray-100">{{ t('knowledge.graph.emptyTitle') }}</p>
+          <p class="mt-1.5 max-w-sm text-sm leading-relaxed text-[#6e6e73] dark:text-gray-400">{{ t('knowledge.graph.emptyDesc') }}</p>
         </div>
         <div
           v-else-if="loadFailed"
-          class="absolute inset-0 flex flex-col items-center justify-center text-center bg-white/70 dark:bg-gray-950/70"
+          class="absolute inset-0 flex flex-col items-center justify-center bg-white/85 px-6 text-center backdrop-blur-[2px] dark:bg-gray-900/85"
         >
-          <n-icon size="56" class="text-gray-300 dark:text-gray-600 mb-4"><WarningOutline /></n-icon>
-          <p class="font-medium text-gray-500 dark:text-gray-400">{{ t('knowledge.graph.loadFailed') }}</p>
-          <n-button size="small" class="mt-4" @click="fetchGraph">
+          <div class="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-[#fff1f0] dark:bg-red-900/20">
+            <n-icon size="28" class="text-red-500"><WarningOutline /></n-icon>
+          </div>
+          <p class="text-[15px] font-medium text-[#1d1d1f] dark:text-gray-100">{{ t('knowledge.graph.loadFailed') }}</p>
+          <n-button size="small" secondary class="mt-4" @click="fetchGraph">
             <template #icon><n-icon><RefreshOutline /></n-icon></template>
             {{ t('common.refresh') }}
           </n-button>
@@ -123,46 +139,49 @@
       </div>
 
       <!-- Side Panel -->
-      <div v-if="selectedNode" class="w-72 border-l border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4 overflow-y-auto">
-        <div class="flex items-center justify-between mb-4">
-          <h3 class="font-semibold text-gray-900 dark:text-white text-sm">实体详情</h3>
-          <n-button size="tiny" quaternary circle @click="selectedNode = null">
+      <div
+        v-if="selectedNode"
+        class="w-full shrink-0 overflow-y-auto rounded-2xl border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-gray-700 dark:bg-gray-900 lg:w-72"
+      >
+        <div class="mb-4 flex items-center justify-between">
+          <h3 class="text-[15px] font-semibold text-[#1d1d1f] dark:text-white">实体详情</h3>
+          <n-button size="tiny" quaternary circle :aria-label="t('common.close')" @click="selectedNode = null">
             <template #icon><n-icon><CloseOutline /></n-icon></template>
           </n-button>
         </div>
-        <div class="space-y-3">
+        <div class="space-y-4">
           <div>
-            <div class="text-xs text-gray-500 dark:text-gray-400 mb-1">名称</div>
-            <div class="text-sm font-medium text-gray-900 dark:text-white">{{ selectedNode.id }}</div>
+            <div class="mb-1 text-xs text-[#86868b] dark:text-gray-400">名称</div>
+            <div class="break-words text-sm font-medium text-[#1d1d1f] dark:text-white">{{ selectedNode.id }}</div>
           </div>
           <div>
-            <div class="text-xs text-gray-500 dark:text-gray-400 mb-1">类型</div>
-            <n-tag size="small" :bordered="false" :style="{ backgroundColor: typeColors[selectedNode.type] + '20', color: typeColors[selectedNode.type] }">
+            <div class="mb-1 text-xs text-[#86868b] dark:text-gray-400">类型</div>
+            <n-tag size="small" :bordered="false" round :style="{ backgroundColor: typeColors[selectedNode.type] + '20', color: typeColors[selectedNode.type] }">
               {{ typeLabels[selectedNode.type] || selectedNode.type }}
             </n-tag>
           </div>
           <div v-if="selectedNode.description">
-            <div class="text-xs text-gray-500 dark:text-gray-400 mb-1">描述</div>
-            <div class="text-sm text-gray-700 dark:text-gray-300">{{ selectedNode.description }}</div>
+            <div class="mb-1 text-xs text-[#86868b] dark:text-gray-400">描述</div>
+            <div class="text-sm leading-6 text-[#424245] dark:text-gray-300">{{ selectedNode.description }}</div>
           </div>
           <div>
-            <div class="text-xs text-gray-500 dark:text-gray-400 mb-1">出现次数</div>
-            <div class="text-sm font-medium text-gray-900 dark:text-white">{{ selectedNode.occurrences }}</div>
+            <div class="mb-1 text-xs text-[#86868b] dark:text-gray-400">出现次数</div>
+            <div class="text-sm font-medium tabular-nums text-[#1d1d1f] dark:text-white">{{ selectedNode.occurrences }}</div>
           </div>
           <div>
-            <div class="text-xs text-gray-500 dark:text-gray-400 mb-2">关联实体</div>
-            <div class="space-y-1">
+            <div class="mb-2 text-xs text-[#86868b] dark:text-gray-400">关联实体</div>
+            <div class="space-y-1.5">
               <div
                 v-for="edge in connectedEdges"
                 :key="edge.source + edge.target"
-                class="flex items-center gap-2 text-xs p-2 rounded-lg bg-gray-50 dark:bg-gray-800"
+                class="flex items-center gap-2 rounded-lg bg-[#f5f5f7] px-2.5 py-2 text-xs dark:bg-gray-800"
               >
-                <span class="text-gray-500">{{ edge.relation }}</span>
-                <span class="font-medium text-gray-700 dark:text-gray-300">
+                <span class="text-[#6e6e73] dark:text-gray-400">{{ edge.relation }}</span>
+                <span class="font-medium text-[#1d1d1f] dark:text-gray-300">
                   {{ edge.source === selectedNode.id ? edge.target : edge.source }}
                 </span>
               </div>
-              <div v-if="connectedEdges.length === 0" class="text-xs text-gray-400">无关联实体</div>
+              <div v-if="connectedEdges.length === 0" class="text-xs text-[#86868b] dark:text-gray-500">无关联实体</div>
             </div>
           </div>
         </div>
@@ -171,53 +190,59 @@
       <!-- 检索路径/证据面板（批次五十四）：只读；ACL 已在后端取 chunk 前过滤 -->
       <div
         v-if="retrievalPath"
-        class="w-80 border-l border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900 p-4 overflow-y-auto"
+        class="w-full shrink-0 overflow-y-auto rounded-2xl border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-gray-700 dark:bg-gray-900 lg:w-80"
         data-testid="graph-retrieval-path"
       >
-        <div class="flex items-center justify-between mb-3">
-          <h3 class="font-semibold text-gray-900 dark:text-white text-sm">{{ t('knowledge.graph.path.title') }}</h3>
-          <n-tag size="small" :bordered="false" :type="retrievalPath.enabled ? 'success' : 'default'">
+        <div class="mb-2 flex items-center justify-between gap-2">
+          <h3 class="text-[15px] font-semibold text-[#1d1d1f] dark:text-white">{{ t('knowledge.graph.path.title') }}</h3>
+          <n-tag size="small" :bordered="false" round :type="retrievalPath.enabled ? 'success' : 'default'">
             {{ retrievalPath.enabled ? t('knowledge.graph.path.enabled') : t('knowledge.graph.path.disabled') }}
           </n-tag>
         </div>
-        <p class="text-xs text-gray-500 dark:text-gray-400 mb-3">{{ t('knowledge.graph.path.subtitle') }}</p>
+        <p class="mb-3 text-xs leading-5 text-[#6e6e73] dark:text-gray-400">{{ t('knowledge.graph.path.subtitle') }}</p>
         <div class="mb-3">
-          <div class="text-xs text-gray-500 dark:text-gray-400 mb-1">{{ t('knowledge.graph.path.queryEntities') }}</div>
+          <div class="mb-1.5 text-xs text-[#86868b] dark:text-gray-400">{{ t('knowledge.graph.path.queryEntities') }}</div>
           <div class="flex flex-wrap gap-1">
-            <n-tag v-for="name in retrievalPath.query_entities" :key="name" size="small" :bordered="false">{{ name }}</n-tag>
-            <span v-if="retrievalPath.query_entities.length === 0" class="text-xs text-gray-400">
+            <n-tag v-for="name in retrievalPath.query_entities" :key="name" size="small" :bordered="false" round>{{ name }}</n-tag>
+            <span v-if="retrievalPath.query_entities.length === 0" class="text-xs text-[#86868b] dark:text-gray-500">
               {{ t('knowledge.graph.path.noEntities') }}
             </span>
           </div>
         </div>
-        <div class="grid grid-cols-2 gap-2 mb-3 text-xs text-gray-600 dark:text-gray-300">
-          <div><span class="text-gray-500">{{ t('knowledge.graph.path.hops') }}:</span> {{ retrievalPath.max_hops }}</div>
-          <div><span class="text-gray-500">{{ t('knowledge.graph.path.visited') }}:</span> {{ retrievalPath.visited_entities }}</div>
+        <div class="mb-3 grid grid-cols-2 gap-2">
+          <div class="rounded-xl bg-[#f5f5f7] px-3 py-2 text-xs dark:bg-gray-800">
+            <div class="text-[#86868b] dark:text-gray-400">{{ t('knowledge.graph.path.hops') }}</div>
+            <div class="mt-0.5 text-sm font-semibold tabular-nums text-[#1d1d1f] dark:text-gray-200">{{ retrievalPath.max_hops }}</div>
+          </div>
+          <div class="rounded-xl bg-[#f5f5f7] px-3 py-2 text-xs dark:bg-gray-800">
+            <div class="text-[#86868b] dark:text-gray-400">{{ t('knowledge.graph.path.visited') }}</div>
+            <div class="mt-0.5 text-sm font-semibold tabular-nums text-[#1d1d1f] dark:text-gray-200">{{ retrievalPath.visited_entities }}</div>
+          </div>
         </div>
-        <div class="text-xs text-gray-500 dark:text-gray-400 mb-2">{{ t('knowledge.graph.path.evidence') }}</div>
+        <div class="mb-2 text-xs text-[#86868b] dark:text-gray-400">{{ t('knowledge.graph.path.evidence') }}</div>
         <div class="space-y-2">
           <div
             v-for="item in retrievalPath.evidence"
             :key="item.chunk_id + item.entity"
-            class="rounded-lg border border-gray-200 dark:border-gray-700 p-2"
+            class="rounded-xl border border-black/[0.06] p-2.5 dark:border-gray-700"
           >
             <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-medium text-gray-800 dark:text-gray-200 truncate">{{ item.filename }}</span>
-              <span class="text-[11px] text-gray-400 shrink-0">
+              <span class="truncate text-xs font-medium text-[#1d1d1f] dark:text-gray-200">{{ item.filename }}</span>
+              <span class="shrink-0 text-[11px] tabular-nums text-[#86868b] dark:text-gray-400">
                 #{{ item.chunk_index }} · {{ Math.round(item.confidence * 100) }}%
               </span>
             </div>
-            <div class="text-[11px] text-gray-500 dark:text-gray-400 mt-1">
+            <div class="mt-1 text-[11px] text-[#6e6e73] dark:text-gray-400">
               {{ item.path.join(' → ') }}
               <span v-if="item.relations.length">({{ item.relations.join(' / ') }})</span>
             </div>
-            <div class="text-xs text-gray-700 dark:text-gray-300 mt-1">{{ item.quote }}</div>
+            <div class="mt-1.5 text-xs leading-5 text-[#424245] dark:text-gray-300">{{ item.quote }}</div>
           </div>
-          <div v-if="retrievalPath.evidence.length === 0" class="text-xs text-gray-400">
+          <div v-if="retrievalPath.evidence.length === 0" class="text-xs text-[#86868b] dark:text-gray-500">
             {{ t('knowledge.graph.path.noEvidence') }}
           </div>
         </div>
-        <div v-if="retrievalPath.truncated" class="text-[11px] text-gray-400 mt-2">
+        <div v-if="retrievalPath.truncated" class="mt-2 text-[11px] text-[#86868b] dark:text-gray-500">
           {{ t('knowledge.graph.path.truncated') }}
         </div>
       </div>
@@ -250,7 +275,7 @@ const retrievalPath = ref<GraphRetrievalPath | null>(null)
 
 const typeColors: Record<string, string> = {
   PERSON: '#F59E0B',
-  ORGANIZATION: '#3B82F6',
+  ORGANIZATION: '#0071e3',
   LOCATION: '#10B981',
   EVENT: '#EF4444',
   CONCEPT: '#0EA5E9',

@@ -350,16 +350,16 @@ watch(() => [props.conversationId, props.taskId, props.refreshKey], loadList)
 }
 
 .rail-item.active {
-  border-color: #3b82f6;
-  background: rgba(59, 130, 246, 0.08);
+  border-color: #0071e3;
+  background: rgba(0, 113, 227, 0.08);
 }
 
 .item-kind {
   font-size: 9px;
   font-weight: 600;
   text-transform: uppercase;
-  color: #3b82f6;
-  background: rgba(59, 130, 246, 0.12);
+  color: #0071e3;
+  background: rgba(0, 113, 227, 0.12);
   border-radius: 4px;
   padding: 1px 4px;
 }
@@ -421,8 +421,8 @@ watch(() => [props.conversationId, props.taskId, props.refreshKey], loadList)
 }
 
 .detail-btn.active {
-  border-color: #3b82f6;
-  color: #3b82f6;
+  border-color: #0071e3;
+  color: #0071e3;
 }
 
 .artifact-source,
@@ -480,7 +480,7 @@ watch(() => [props.conversationId, props.taskId, props.refreshKey], loadList)
 }
 
 .version-chip.active {
-  border-color: #3b82f6;
-  color: #3b82f6;
+  border-color: #0071e3;
+  color: #0071e3;
 }
 </style>

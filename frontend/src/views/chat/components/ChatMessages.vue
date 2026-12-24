@@ -1,22 +1,22 @@
 <template>
   <div
     ref="chatContainer"
-    class="flex-1 overflow-y-auto px-4 pt-20 pb-40 scroll-smooth relative"
+    class="chat-scroll flex-1 overflow-y-auto px-4 sm:px-6 pt-20 pb-40 scroll-smooth relative"
     :style="isLoading ? 'padding-bottom: 216px' : undefined"
     @scroll="$emit('scroll')"
   >
-    <div class="max-w-3xl mx-auto space-y-6">
+    <div class="max-w-3xl mx-auto">
       <!-- Welcome screen（E7：历史加载中不显示空态欢迎屏，避免「加载中」与「新会话」混淆）
            纸面式首屏：小字品牌眉题 + 标题 + 任务卡，不再用大色块/彩色阴影抢占输入区焦点。 -->
-      <div v-if="messages.length === 0 && !isLoadingHistory" class="mt-4 animate-fade-in sm:mt-10 md:mt-16">
+      <div v-if="messages.length === 0 && !isLoadingHistory" class="mt-2 animate-fade-in sm:mt-8 md:mt-14">
         <div class="max-w-2xl">
-          <div class="mb-4 text-[11px] font-semibold uppercase tracking-[0.16em] text-slate-500 dark:text-slate-400">
+          <div class="mb-4 inline-flex items-center gap-1.5 rounded-full border border-[#0071e3]/15 bg-[#e8f1ff]/70 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-[#0066cc] dark:border-blue-800/40 dark:bg-blue-900/20 dark:text-blue-300">
             DocMind
           </div>
-          <h2 class="mb-3 text-2xl font-semibold tracking-tight text-slate-900 dark:text-white md:text-3xl" style="text-wrap: balance">
+          <h2 class="mb-3 text-[28px] font-semibold leading-[1.18] tracking-[-0.02em] text-[#1d1d1f] dark:text-white md:text-[32px]" style="text-wrap: balance">
             {{ t('chat.welcome') }}
           </h2>
-          <p class="mb-6 max-w-xl text-base leading-relaxed text-slate-600 dark:text-slate-400 sm:mb-8">
+          <p class="mb-6 max-w-xl text-[15px] leading-relaxed text-[#6e6e73] dark:text-slate-400 sm:mb-8">
             {{ t('chat.welcomeDesc') }}
           </p>
         </div>
@@ -24,17 +24,18 @@
           <button
             v-for="(suggestion, index) in suggestions"
             :key="index"
-            class="group flex items-start gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-left transition-colors duration-200 hover:border-slate-300 hover:bg-slate-50/70 sm:py-3.5 dark:border-slate-700/70 dark:bg-slate-900 dark:hover:border-slate-600 dark:hover:bg-slate-800/60"
+            type="button"
+            class="group flex items-start gap-3 rounded-2xl border border-black/[0.06] bg-white px-4 py-3.5 text-left shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-all duration-200 hover:border-[#0071e3]/25 hover:shadow-[0_6px_18px_-8px_rgba(0,0,0,0.12)] dark:border-slate-700/70 dark:bg-slate-900 dark:hover:border-slate-600 dark:hover:bg-slate-800/60"
             @click="$emit('useSuggestion', suggestion)"
           >
-            <n-icon class="mt-0.5 shrink-0 text-slate-400 transition-colors group-hover:text-blue-600 dark:group-hover:text-blue-400" size="18">
-              <ArrowForwardOutline />
-            </n-icon>
+            <span class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[10px] bg-[#f5f5f7] text-[#6e6e73] transition-colors group-hover:bg-[#e8f1ff] group-hover:text-[#0071e3] dark:bg-slate-800 dark:text-slate-400 dark:group-hover:bg-blue-900/40 dark:group-hover:text-blue-300">
+              <n-icon size="16"><ArrowForwardOutline /></n-icon>
+            </span>
             <span class="min-w-0">
-              <span class="mb-1 block text-sm font-medium text-slate-800 dark:text-slate-200">
+              <span class="mb-1 block text-sm font-medium text-[#1d1d1f] dark:text-slate-200">
                 {{ suggestion.title }}
               </span>
-              <span class="block text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              <span class="block text-xs leading-relaxed text-[#6e6e73] dark:text-slate-400">
                 {{ suggestion.desc }}
               </span>
             </span>
@@ -44,15 +45,15 @@
 
       <!-- E7：历史加载态 —— 与生成态严格分离（独立指示，不出现停止按钮/生成
            loading/流式光标；loadConversation 不再复用 isLoading） -->
-      <div v-if="isLoadingHistory" data-testid="history-loading" class="flex items-center gap-3 py-2 text-sm text-gray-500 dark:text-gray-400 animate-pulse">
-        <div class="w-10 h-10 bg-white dark:bg-gray-800 rounded-2xl border border-gray-200 dark:border-gray-700 flex items-center justify-center shadow-sm">
-          <n-icon size="20" class="text-primary-600 dark:text-primary-400 animate-spin-slow"><SparklesOutline /></n-icon>
+      <div v-if="isLoadingHistory" data-testid="history-loading" class="flex items-center gap-3 py-2 text-sm text-[#6e6e73] dark:text-gray-400 animate-pulse">
+        <div class="w-8 h-8 bg-white dark:bg-gray-800 rounded-[10px] border border-black/[0.06] dark:border-gray-700 flex items-center justify-center">
+          <n-icon size="18" class="text-[#0071e3] dark:text-blue-400 animate-spin-slow"><SparklesOutline /></n-icon>
         </div>
         <span>{{ t('chat.loadingHistory') }}</span>
       </div>
 
       <!-- 批次七十七：历史 keyset 分页——只加载最近一页，向上按需加载更早。 -->
-      <div v-if="hasMoreHistory" class="flex justify-center" data-testid="chat-load-older-wrap">
+      <div v-if="hasMoreHistory" class="flex justify-center py-1" data-testid="chat-load-older-wrap">
         <n-button
           text
           size="small"
@@ -78,33 +79,39 @@
           :index="index"
           :data-index="index"
         >
+          <!-- 间距放在 DynamicScrollerItem 内部：虚拟滚动按该项内容高度测量，
+               若用子元素 margin 会折叠到测量盒之外，导致相邻消息 0 间距/错位。 -->
+          <div class="pb-6 sm:pb-7">
           <div
-            class="flex gap-4 animate-slide-in-bottom group mb-4"
+            class="flex gap-3.5 animate-slide-in-bottom group"
             :class="{ 'flex-row-reverse': message.messageType === 'user' }"
             data-testid="chat-message"
             :data-message-role="message.messageType"
             :data-message-id="String(message.id)"
           >
             <div
-              class="flex-shrink-0 w-10 h-10 rounded-2xl flex items-center justify-center overflow-hidden shadow-lg mt-1 transform transition-all duration-300 group-hover:scale-110 group-hover:shadow-blue-500/20"
-              :class="message.messageType === 'user' ? 'bg-gradient-to-br from-gray-800 to-black' : 'bg-white dark:bg-gray-800 border border-gray-100 dark:border-gray-700'"
+              class="flex-shrink-0 w-8 h-8 flex items-center justify-center overflow-hidden mt-0.5"
+              :class="message.messageType === 'user'
+                ? 'rounded-full bg-[#e8f1ff] border border-[#0071e3]/15 dark:bg-blue-900/40 dark:border-blue-800/50'
+                : 'rounded-[10px] bg-white dark:bg-gray-800 border border-black/[0.07] dark:border-gray-700'"
             >
               <n-avatar
-                v-if="message.messageType === 'user'"
+                v-if="message.messageType === 'user' && userAvatar"
                 :src="userAvatar"
                 :fallback-src="'/default-avatar.png'"
-                size="small"
+                :size="32"
                 class="bg-transparent"
               />
-              <DocMindMark v-else :size="20" class="text-slate-600 dark:text-slate-400" />
+              <n-icon v-else-if="message.messageType === 'user'" size="16" class="text-[#0071e3] dark:text-blue-300"><PersonOutline /></n-icon>
+              <DocMindMark v-else :size="18" class="text-[#0071e3] dark:text-slate-300" />
             </div>
 
-            <div class="max-w-[85%] relative group/bubble">
+            <div class="relative group/bubble min-w-0" :class="message.messageType === 'user' ? 'max-w-[78%]' : 'flex-1'">
               <div
-                class="px-6 py-4 rounded-[1.5rem] shadow-sm text-[15px] leading-relaxed tracking-wide transition-all duration-300"
+                class="text-[15px] leading-[1.7] transition-colors duration-200"
                 :class="message.messageType === 'user'
-                  ? 'bg-gradient-to-br from-slate-600 to-blue-600 text-white rounded-tr-md'
-                  : 'bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-200 rounded-tl-md border border-gray-100 dark:border-gray-700'"
+                  ? 'user-bubble px-4 py-2.5 rounded-[18px] rounded-br-[6px] bg-[#e8f1ff] text-[#1d1d1f] border border-[#0071e3]/10 dark:bg-blue-900/30 dark:text-slate-100 dark:border-blue-800/40'
+                  : 'assistant-bubble px-5 py-4 rounded-[18px] rounded-tl-[6px] bg-white text-[#1d1d1f] border border-black/[0.06] shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:bg-gray-800 dark:text-gray-100 dark:border-gray-700'"
               >
                 <!-- P1 双渲染修复（UI 验收 round2 待办#1）：原结构中光标 span 的
                      v-if 劫持了 v-else 的配对——loading 结束后 v-else=true，
@@ -171,7 +178,7 @@
                     </span>
                   </div>
                 </template>
-                <div v-else class="whitespace-pre-wrap">{{ message.content }}</div>
+                <div v-else class="whitespace-pre-wrap break-words">{{ message.content }}</div>
 
                 <!-- Agent 模式（useAgent）PER 事件（issue #289）：run_report 折叠块
                      + retry_hint 提示行 + 计划树 + reflection，与 Agent 页复用同一
@@ -197,9 +204,9 @@
                   />
                 </template>
 
-                <div v-if="message.sources && message.sources.length > 0" class="mt-3 pt-3 border-t border-gray-100 dark:border-gray-700">
-                  <div class="flex items-center gap-1.5 mb-1.5">
-                    <span class="text-xs text-gray-500 dark:text-gray-400 font-medium">{{ t('chat.sourcesLabel') }}</span>
+                <div v-if="message.sources && message.sources.length > 0" class="mt-4 pt-3.5 border-t border-black/[0.06] dark:border-gray-700">
+                  <div class="flex items-center gap-1.5 mb-2">
+                    <span class="text-xs text-[#6e6e73] dark:text-gray-400 font-medium">{{ t('chat.sourcesLabel') }}</span>
                     <!-- T4（第二轮 §7.2④）：示例对话来源是写死的假分数（demo 标记），
                          角标如实标注「演示数据」；分数数字保留（体验价值），只标注不隐藏 -->
                     <span
@@ -225,8 +232,8 @@
                           data-testid="chat-citation"
                           :data-document-id="source.documentId || ''"
                           :data-citation-rank="citationRank(source, Number(idx))"
-                          class="bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 transition-colors"
-                          :class="source.documentId ? 'cursor-pointer hover:bg-blue-100 dark:hover:bg-blue-900/50' : 'cursor-default opacity-70'"
+                          class="bg-[#f5f5f7] dark:bg-gray-900/60 text-[#424245] dark:text-gray-300 border border-black/[0.05] dark:border-gray-700 transition-colors"
+                          :class="source.documentId ? 'cursor-pointer hover:bg-[#e8f1ff] hover:text-[#0066cc] dark:hover:bg-blue-900/40 dark:hover:text-blue-300' : 'cursor-default opacity-70'"
                           :role="source.documentId ? 'button' : undefined"
                           :tabindex="source.documentId ? 0 : undefined"
                           @click="source.documentId && $emit('openSource', source)"
@@ -299,12 +306,16 @@
 
               <!-- T11：键盘/触屏可达的操作排——hover 显隐只在支持 hover 的设备上生效，
                    键盘 :focus-visible 与无 hover 设备常显（样式见 scoped CSS） -->
-              <div v-if="message.messageType === 'assistant' && !(isLoading && index === messages.length - 1)" class="msg-actions flex items-center gap-1 mt-2" data-testid="message-actions">
+              <div v-if="message.messageType === 'assistant' && !(isLoading && index === messages.length - 1)" class="msg-actions flex items-center gap-1.5 mt-2" data-testid="message-actions">
                 <n-tooltip trigger="hover">
                   <template #trigger>
-                    <n-button size="tiny" quaternary circle
-                      :class="message.feedback === 1 ? 'text-green-600 bg-green-50 dark:bg-green-900/30' : 'text-gray-400 hover:text-green-600'"
-                      @click="$emit('feedback', message, 1)"
+                    <n-button size="small" quaternary circle
+                      data-testid="msg-feedback-up"
+                      :title="t('chat.useful')"
+                      :aria-label="t('chat.useful')"
+                      :aria-pressed="message.feedback === 1"
+                      :class="message.feedback === 1 ? 'text-green-600 bg-green-50 dark:bg-green-900/30' : 'text-slate-500 hover:text-green-600'"
+                      @click.stop="$emit('feedback', message, 1)"
                     >
                       <template #icon><n-icon><ThumbsUpOutline /></n-icon></template>
                     </n-button>
@@ -313,22 +324,37 @@
                 </n-tooltip>
                 <n-tooltip trigger="hover">
                   <template #trigger>
-                    <n-button size="tiny" quaternary circle
-                      :class="message.feedback === -1 ? 'text-red-600 bg-red-50 dark:bg-red-900/30' : 'text-gray-400 hover:text-red-600'"
-                      @click="$emit('feedback', message, -1)"
+                    <n-button size="small" quaternary circle
+                      data-testid="msg-feedback-down"
+                      :title="t('chat.notUseful')"
+                      :aria-label="t('chat.notUseful')"
+                      :aria-pressed="message.feedback === -1"
+                      :class="message.feedback === -1 ? 'text-red-600 bg-red-50 dark:bg-red-900/30' : 'text-slate-500 hover:text-red-600'"
+                      @click.stop="$emit('feedback', message, -1)"
                     >
                       <template #icon><n-icon><ThumbsDownOutline /></n-icon></template>
                     </n-button>
                   </template>
                   {{ t('chat.notUseful') }}
                 </n-tooltip>
-                <n-button size="tiny" quaternary circle class="text-gray-400" @click="$emit('copy', message.content)">
+                <n-button size="small" quaternary circle
+                  data-testid="msg-copy"
+                  class="text-slate-500 hover:text-blue-600"
+                  :title="t('common.copy')"
+                  :aria-label="t('common.copy')"
+                  @click.stop="$emit('copy', message.content)"
+                >
                   <template #icon><n-icon><CopyOutline /></n-icon></template>
                 </n-button>
                 <n-tooltip v-if="index === messages.length - 1 && message.messageType === 'assistant'" trigger="hover">
                   <template #trigger>
-                    <n-button size="tiny" quaternary circle class="text-gray-400 hover:text-blue-600"
-                      @click="$emit('regenerate', message)">
+                    <n-button size="small" quaternary circle
+                      data-testid="msg-regenerate"
+                      class="text-slate-500 hover:text-blue-600"
+                      :title="t('chat.regenerate')"
+                      :aria-label="t('chat.regenerate')"
+                      @click.stop="$emit('regenerate', message)"
+                    >
                       <template #icon><n-icon><RefreshOutline /></n-icon></template>
                     </n-button>
                   </template>
@@ -337,47 +363,33 @@
               </div>
             </div>
           </div>
+          </div>
         </DynamicScrollerItem>
       </DynamicScroller>
 
       <!-- Loading indicator（E7：生成态专用，历史加载走上方 history-loading）。
            已有流式 assistant 占位消息时不再重复显示（否则会出现「气泡内光标 +
            全局 sparkles 三点」两套等待指示）。 -->
-      <div v-if="showGenerationLoading" data-testid="generation-loading" class="flex gap-4 animate-pulse">
-        <div class="w-10 h-10 bg-white dark:bg-gray-800 rounded-2xl border border-gray-200 dark:border-gray-700 flex items-center justify-center shadow-sm">
-          <n-icon size="20" class="text-primary-600 dark:text-primary-400 animate-spin-slow"><SparklesOutline /></n-icon>
+      <div v-if="showGenerationLoading" data-testid="generation-loading" class="flex gap-3.5 pb-6 animate-pulse">
+        <div class="w-8 h-8 bg-white dark:bg-gray-800 rounded-[10px] border border-black/[0.07] dark:border-gray-700 flex items-center justify-center">
+          <n-icon size="18" class="text-[#0071e3] dark:text-blue-400 animate-spin-slow"><SparklesOutline /></n-icon>
         </div>
-        <div class="flex items-center h-10">
+        <div class="flex items-center h-8">
           <div class="flex space-x-1.5">
-            <div class="w-2 h-2 bg-slate-400 rounded-full animate-bounce" style="animation-delay: 0ms"></div>
-            <div class="w-2 h-2 bg-slate-400 rounded-full animate-bounce" style="animation-delay: 150ms"></div>
-            <div class="w-2 h-2 bg-slate-400 rounded-full animate-bounce" style="animation-delay: 300ms"></div>
+            <div class="w-1.5 h-1.5 bg-[#86868b] rounded-full animate-bounce" style="animation-delay: 0ms"></div>
+            <div class="w-1.5 h-1.5 bg-[#86868b] rounded-full animate-bounce" style="animation-delay: 150ms"></div>
+            <div class="w-1.5 h-1.5 bg-[#86868b] rounded-full animate-bounce" style="animation-delay: 300ms"></div>
           </div>
         </div>
       </div>
     </div>
-
-    <!-- Back to bottom button -->
-    <transition name="fade">
-      <div v-if="showBackToBottom" class="absolute bottom-32 left-1/2 -translate-x-1/2 z-20">
-        <n-button
-          round
-          size="small"
-          class="shadow-xl bg-white/80 dark:bg-gray-800/80 backdrop-blur-md border border-gray-200 dark:border-gray-700 text-primary-600 dark:text-primary-400 font-bold"
-          @click="$emit('scrollToBottom', 'smooth', true)"
-        >
-          <template #icon><n-icon><ArrowDownOutline /></n-icon></template>
-          {{ t('chat.backToBottom') }}
-        </n-button>
-      </div>
-    </transition>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { SparklesOutline, ArrowForwardOutline, ArrowDownOutline, ThumbsUpOutline, ThumbsDownOutline, CopyOutline, DocumentTextOutline, RefreshOutline, ChevronDownOutline, ChevronForwardOutline, StopCircleOutline, AlertCircleOutline, WarningOutline } from '@vicons/ionicons5'
+import { SparklesOutline, ArrowForwardOutline, PersonOutline, ThumbsUpOutline, ThumbsDownOutline, CopyOutline, DocumentTextOutline, RefreshOutline, ChevronDownOutline, ChevronForwardOutline, StopCircleOutline, AlertCircleOutline, WarningOutline } from '@vicons/ionicons5'
 import DocMindMark from '@/components/brand/DocMindMark.vue'
 import { NPopover, NAvatar, NButton, NIcon, NTag, NTooltip } from 'naive-ui'
 // 首屏瘦身（E5）：虚拟滚动只在聊天页使用——从全局注册（main.ts）改为本组件局部引入，
@@ -488,6 +500,82 @@ const handleCitation = (message: ChatMessage, index: number) => {
   animation: blink 0.8s step-end infinite;
 }
 
+/* 阅读体验：回答正文 15px / 1.72 行高，表格圆角细边、不撑破气泡 */
+.assistant-bubble :deep(.markdown-body) {
+  font-size: 15px;
+  line-height: 1.72;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+.assistant-bubble :deep(.markdown-body > :first-child) {
+  margin-top: 0;
+}
+.assistant-bubble :deep(.markdown-body > :last-child) {
+  margin-bottom: 0;
+}
+.assistant-bubble :deep(.markdown-body h1),
+.assistant-bubble :deep(.markdown-body h2),
+.assistant-bubble :deep(.markdown-body h3) {
+  margin-top: 1.25em;
+  margin-bottom: 0.5em;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: #1d1d1f;
+}
+.assistant-bubble :deep(.markdown-body h1) { font-size: 1.25rem; }
+.assistant-bubble :deep(.markdown-body h2) { font-size: 1.125rem; }
+.assistant-bubble :deep(.markdown-body h3) { font-size: 1rem; }
+.dark .assistant-bubble :deep(.markdown-body h1),
+.dark .assistant-bubble :deep(.markdown-body h2),
+.dark .assistant-bubble :deep(.markdown-body h3) {
+  color: #f5f5f7;
+}
+.assistant-bubble :deep(.markdown-body p) {
+  margin-bottom: 0.75em;
+}
+.assistant-bubble :deep(.markdown-body table) {
+  width: 100%;
+  margin: 0.9rem 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.assistant-bubble :deep(.markdown-body th),
+.assistant-bubble :deep(.markdown-body td) {
+  border: none;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  padding: 8px 11px;
+  vertical-align: top;
+  text-align: left;
+}
+.assistant-bubble :deep(.markdown-body th + th),
+.assistant-bubble :deep(.markdown-body td + td) {
+  border-left: 1px solid rgba(0, 0, 0, 0.05);
+}
+.assistant-bubble :deep(.markdown-body tr:last-child td) {
+  border-bottom: none;
+}
+.assistant-bubble :deep(.markdown-body th) {
+  background: #f5f5f7;
+  font-weight: 600;
+  color: #1d1d1f;
+  white-space: nowrap;
+}
+.dark .assistant-bubble :deep(.markdown-body th) {
+  background: rgba(31, 41, 55, 0.6);
+  color: #f3f4f6;
+}
+.dark .assistant-bubble :deep(.markdown-body th),
+.dark .assistant-bubble :deep(.markdown-body td),
+.dark .assistant-bubble :deep(.markdown-body th + th),
+.dark .assistant-bubble :deep(.markdown-body td + td) {
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
 /* T11 消息操作排显隐（键盘 / 触屏可达，鼠标行为不回退）：
    - 默认隐藏，保持界面干净；
    - 键盘聚焦 :has(:focus-visible) 常显（媒体查询之外，任何设备都生效）；
@@ -496,7 +584,7 @@ const handleCitation = (message: ChatMessage, index: number) => {
    - hover 显隐只在支持 hover 的设备上生效，触屏不依赖它；
    - 无 hover 能力的设备（触屏）常显，保证可点可达。 */
 .msg-actions {
-  opacity: 0.55;
+  opacity: 1;
   transition: opacity 0.2s ease;
 }
 .msg-actions:has(:focus-visible) {

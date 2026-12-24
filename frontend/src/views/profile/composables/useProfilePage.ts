@@ -668,7 +668,7 @@ const initCharts = () => {
         itemStyle: { borderRadius: 10, borderColor: isDark ? '#111827' : '#fff', borderWidth: 2 },
         label: { show: false },
         data: [
-          { value: storageUsedBytes.value, name: t('profile.storageChart.used'), itemStyle: { color: '#3b82f6' } },
+          { value: storageUsedBytes.value, name: t('profile.storageChart.used'), itemStyle: { color: '#0071e3' } },
           { value: Math.max(0, storageLimitBytes.value - storageUsedBytes.value), name: t('profile.storageChart.available'), itemStyle: { color: isDark ? '#374151' : '#e2e8f0' } }
         ]
       }]
@@ -712,11 +712,11 @@ const initCharts = () => {
         data: stats.activityTrend || [0, 0, 0, 0, 0, 0, 0],
         symbol: 'circle',
         symbolSize: 8,
-        itemStyle: { color: '#3b82f6' },
+        itemStyle: { color: '#0071e3' },
         areaStyle: {
           color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-            { offset: 0, color: 'rgba(59, 130, 246, 0.3)' },
-            { offset: 1, color: 'rgba(59, 130, 246, 0)' }
+            { offset: 0, color: 'rgba(0, 113, 227, 0.3)' },
+            { offset: 1, color: 'rgba(0, 113, 227, 0)' }
           ])
         }
       }]
