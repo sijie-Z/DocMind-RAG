@@ -363,7 +363,7 @@
           :max-zoom="4"
           :snap-to-grid="true"
           :snap-grid="[20, 20]"
-          :connection-line-style="{ strokeWidth: 2, stroke: '#3b82f6' }"
+          :connection-line-style="{ strokeWidth: 2, stroke: '#0071e3' }"
           :default-edge-options="defaultEdgeOptions"
           @node-click="onNodeClick"
           @edge-click="onEdgeClick"

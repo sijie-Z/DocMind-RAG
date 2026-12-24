@@ -1327,7 +1327,7 @@ onBeforeUnmount(() => {
   min-height: 32px;
 }
 [data-item-heading]:focus {
-  outline: 2px solid #2563eb;
+  outline: 2px solid #0071e3;
   outline-offset: 4px;
   border-radius: 4px;
 }

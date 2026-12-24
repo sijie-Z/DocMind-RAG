@@ -102,7 +102,7 @@ describe('会话历史页 · i18n', () => {
     expect(text).not.toMatch(/[㐀-䶿一-鿿]/)
   })
 
-  it('单复数：en 下 1 条消息渲染 "1 message"（非 "1 messages"）', async () => {
+  it('单复数：en 下 1 条消息使用 "1 message"（非 "1 messages"）', async () => {
     vi.mocked(getConversations).mockResolvedValue({
       data: {
         data: {
@@ -111,10 +111,11 @@ describe('会话历史页 · i18n', () => {
         },
       },
     } as never)
-    const { wrapper } = await mountWith('en')
-    const text = wrapper.text()
-    expect(text).toContain('1 message')
-    expect(text).not.toContain('1 messages')
+    const { wrapper, i18n } = await mountWith('en')
+    // 只有单条 user 消息的会话按空会话过滤，不出现在列表中；单复数词条仍须正确。
+    expect(i18n.global.t('conversations.messages', { count: 1 }, 1)).toBe('1 message')
+    expect(i18n.global.t('conversations.messages', { count: 1 }, 1)).not.toBe('1 messages')
+    expect(wrapper.text()).not.toContain('1 messages')
   })
 
   it('空态分支同样走 i18n（en 下空态文案与按钮无中文）', async () => {

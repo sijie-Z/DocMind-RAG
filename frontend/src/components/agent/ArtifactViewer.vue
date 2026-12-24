@@ -97,7 +97,7 @@ function handleDownload() {
 
 .artifact-download {
   font-size: 10px;
-  color: #3b82f6;
+  color: #0071e3;
   background: none;
   border: none;
   cursor: pointer;
@@ -107,7 +107,7 @@ function handleDownload() {
 }
 
 .artifact-download:hover {
-  background: rgba(59, 130, 246, 0.1);
+  background: rgba(0, 113, 227, 0.1);
 }
 
 .artifact-code,

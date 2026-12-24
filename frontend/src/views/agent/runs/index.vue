@@ -1250,7 +1250,7 @@ defineExpose({ loadRuns, openRun, applyFilters, resetFilters, goPage, exportRuns
 .page-size select:focus-visible,
 .btn:focus-visible,
 .run-row:focus-visible {
-  outline: 2px solid #2563eb;
+  outline: 2px solid #0071e3;
   outline-offset: 2px;
 }
 
@@ -1282,14 +1282,14 @@ defineExpose({ loadRuns, openRun, applyFilters, resetFilters, goPage, exportRuns
 }
 
 .btn-primary {
-  border-color: #2563eb;
-  background: #2563eb;
+  border-color: #0071e3;
+  background: #0071e3;
   color: #ffffff;
 }
 
 .btn-primary:hover:not(:disabled) {
-  border-color: #1d4ed8;
-  background: #1d4ed8;
+  border-color: #0066cc;
+  background: #0066cc;
 }
 
 .btn-small {
@@ -1415,8 +1415,8 @@ defineExpose({ loadRuns, openRun, applyFilters, resetFilters, goPage, exportRuns
 }
 
 .status-running {
-  color: var(--c-primary, #2563eb);
-  background: var(--c-primary-soft, #eff6ff);
+  color: var(--c-primary, #0071e3);
+  background: var(--c-primary-soft, #eef6ff);
 }
 
 .status-waiting_approval,

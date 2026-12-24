@@ -103,17 +103,17 @@ function downloadExport() {
 <style scoped>
 .command-card {
   margin: 6px 0;
-  border: 1px solid rgba(59, 130, 246, 0.3);
-  border-left: 3px solid #3b82f6;
+  border: 1px solid rgba(0, 113, 227, 0.3);
+  border-left: 3px solid #0071e3;
   border-radius: 8px;
-  background: rgba(59, 130, 246, 0.05);
+  background: rgba(0, 113, 227, 0.05);
   padding: 8px 12px;
   font-size: 12px;
 }
 
 .dark .command-card {
-  background: rgba(59, 130, 246, 0.12);
-  border-color: rgba(59, 130, 246, 0.4);
+  background: rgba(0, 113, 227, 0.12);
+  border-color: rgba(0, 113, 227, 0.4);
 }
 
 .command-card-header {
@@ -125,11 +125,11 @@ function downloadExport() {
 .command-card-title {
   font-family: 'Cascadia Code', 'Fira Code', 'JetBrains Mono', monospace;
   font-weight: 600;
-  color: #1d4ed8;
+  color: #0066cc;
 }
 
 .dark .command-card-title {
-  color: #93c5fd;
+  color: #80c4ff;
 }
 
 .command-status {
@@ -182,9 +182,9 @@ function downloadExport() {
 }
 
 .command-export-btn {
-  border: 1px solid rgba(37, 99, 235, 0.4);
-  color: #2563eb;
-  background: rgba(37, 99, 235, 0.06);
+  border: 1px solid rgba(0, 113, 227, 0.4);
+  color: #0071e3;
+  background: rgba(0, 113, 227, 0.06);
   border-radius: 6px;
   font-size: 12px;
   padding: 3px 10px;
@@ -192,6 +192,6 @@ function downloadExport() {
 }
 
 .command-export-btn:hover {
-  background: rgba(37, 99, 235, 0.14);
+  background: rgba(0, 113, 227, 0.14);
 }
 </style>

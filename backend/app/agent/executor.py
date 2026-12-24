@@ -2313,6 +2313,19 @@ class Executor:
                 if tool_allows_model_recovery(schema["function"]["name"])
             ] or None
 
+        # 文件导出步骤（planner file_export 模板）要求模型必须真正调用
+        # generate_report(format=docx)，不能只在正文里写报告文本；对这类步骤
+        # 用 tool_choice 强制首个工具调用。其它步骤仍为 auto。
+        forced_tool_choice: Any = "auto" if tools else None
+        if (
+            tools
+            and not recovery_mode
+            and step.tool_hint == "generate_report"
+            and "format 必须为" in (step.description or "")
+            and any(t.get("function", {}).get("name") == "generate_report" for t in tools)
+        ):
+            forced_tool_choice = {"type": "function", "function": {"name": "generate_report"}}
+
         try:
             # Trace LLM generation
             llm_span = None
@@ -2374,7 +2387,7 @@ class Executor:
                 model=self.config.resolve_agent_model("quick"),
                 messages=messages,
                 tools=tools if tools else None,
-                tool_choice="auto" if tools else None,
+                tool_choice=forced_tool_choice,
                 temperature=self.config.temperature,
                 max_tokens=self.config.max_tokens,
             )

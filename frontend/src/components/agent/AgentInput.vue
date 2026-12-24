@@ -539,8 +539,8 @@ defineExpose({ clear: () => { inputText.value = ''; selectedDocs.value = []; clo
 }
 
 .agent-textarea:focus {
-  border-color: #3b82f6;
-  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.15);
+  border-color: #0071e3;
+  box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.15);
 }
 
 .agent-textarea:disabled {
@@ -559,24 +559,24 @@ defineExpose({ clear: () => { inputText.value = ''; selectedDocs.value = []; clo
 }
 
 .send-btn {
-  background: #3b82f6;
+  background: #0071e3;
   color: white;
 }
 
-.send-btn:hover:not(:disabled) { background: #2563eb; }
+.send-btn:hover:not(:disabled) { background: #0071e3; }
 .send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* A：运行中转向——蓝色系（与"停止"的红形成动作区分），深色下同色仍达标 */
 .steer-btn {
-  background: #2563eb;
+  background: #0071e3;
   color: white;
 }
 
-.steer-btn:hover:not(:disabled) { background: #1d4ed8; }
+.steer-btn:hover:not(:disabled) { background: #0066cc; }
 .steer-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
-.dark .steer-btn { background: #60a5fa; }
-.dark .steer-btn:hover:not(:disabled) { background: #2563eb; }
+.dark .steer-btn { background: #4da8ff; }
+.dark .steer-btn:hover:not(:disabled) { background: #0071e3; }
 
 .stop-btn {
   background: #ef4444;
@@ -664,7 +664,7 @@ defineExpose({ clear: () => { inputText.value = ''; selectedDocs.value = []; clo
 .ref-option:hover,
 .cmd-option.active,
 .cmd-option:hover {
-  background: rgba(59, 130, 246, 0.1);
+  background: rgba(0, 113, 227, 0.1);
 }
 
 .ref-option-icon { flex-shrink: 0; }
@@ -681,7 +681,7 @@ defineExpose({ clear: () => { inputText.value = ''; selectedDocs.value = []; clo
   font-family: 'Cascadia Code', 'Fira Code', 'JetBrains Mono', monospace;
   font-size: 11px;
   font-weight: 600;
-  color: #3b82f6;
+  color: #0071e3;
 }
 
 .cmd-desc {
@@ -698,13 +698,13 @@ defineExpose({ clear: () => { inputText.value = ''; selectedDocs.value = []; clo
   padding: 0 5px;
   border-radius: 4px;
   line-height: 16px;
-  color: #1d4ed8;
-  background: rgba(59, 130, 246, 0.12);
+  color: #0066cc;
+  background: rgba(0, 113, 227, 0.12);
 }
 
 .dark .cmd-kind {
-  color: #93c5fd;
-  background: rgba(59, 130, 246, 0.2);
+  color: #80c4ff;
+  background: rgba(0, 113, 227, 0.2);
 }
 
 .cmd-state-error {
@@ -729,9 +729,9 @@ defineExpose({ clear: () => { inputText.value = ''; selectedDocs.value = []; clo
   max-width: 240px;
   padding: 3px 6px 3px 8px;
   border-radius: 8px;
-  background: rgba(59, 130, 246, 0.1);
-  border: 1px solid rgba(59, 130, 246, 0.35);
-  color: #1d4ed8;
+  background: rgba(0, 113, 227, 0.1);
+  border: 1px solid rgba(0, 113, 227, 0.35);
+  color: #0066cc;
   font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -739,8 +739,8 @@ defineExpose({ clear: () => { inputText.value = ''; selectedDocs.value = []; clo
 }
 
 .dark .ref-chip {
-  background: rgba(59, 130, 246, 0.18);
-  color: #93c5fd;
+  background: rgba(0, 113, 227, 0.18);
+  color: #80c4ff;
 }
 
 .ref-chip-remove {
@@ -755,6 +755,6 @@ defineExpose({ clear: () => { inputText.value = ''; selectedDocs.value = []; clo
 }
 
 .ref-chip-remove:hover {
-  background: rgba(59, 130, 246, 0.2);
+  background: rgba(0, 113, 227, 0.2);
 }
 </style>

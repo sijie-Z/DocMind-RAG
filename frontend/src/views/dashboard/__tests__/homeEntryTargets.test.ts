@@ -50,6 +50,18 @@ vi.mock('@/api/conversation', async (importOriginal) => {
   return { ...actual, getConversations: vi.fn() }
 })
 vi.mock('@/api/demo', () => ({ seedDemoData: vi.fn() }))
+vi.mock('@/api/knowledge', () => ({
+  getKnowledgeBases: vi.fn().mockResolvedValue({ data: { success: true, data: { data: [], total: 0, page: 1, page_size: 5 } } }),
+}))
+vi.mock('@/api/reviews', () => ({
+  reviewsApi: { list: vi.fn().mockResolvedValue({ data: { success: true, data: { items: [], total: 0 } } }) },
+}))
+vi.mock('@/api/prompt', () => ({
+  getPrompts: vi.fn().mockResolvedValue({ data: [] }),
+}))
+vi.mock('@/api/workflow', () => ({
+  getWorkflows: vi.fn().mockResolvedValue({ data: { success: true, data: { items: [], total: 0 } } }),
+}))
 vi.mock('naive-ui', async (importOriginal) => {
   const actual = await importOriginal<typeof import('naive-ui')>()
   return {

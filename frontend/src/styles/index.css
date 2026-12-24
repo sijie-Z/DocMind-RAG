@@ -7,45 +7,80 @@
 
 html, body {
   height: 100%;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'Inter', 'Helvetica Neue', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+html {
+  background: var(--c-bg);
+}
+
+body {
+  background: var(--c-bg);
+  color: var(--c-text-1);
+}
+
+button, input, select, textarea {
+  font-family: inherit;
+}
+
+::selection {
+  background: rgba(0, 113, 227, 0.18);
 }
 
 #app {
   height: 100%;
 }
 
-/* ===== 纸墨 · 证据蓝：全局设计令牌 =====
-   视图层（面包屑/图谱/首屏等）消费 var(--c-*)，此前只有首屏局部定义 surface/border，
-   --c-primary / --c-text-2 / --c-text-4 全仓无定义导致 hover 与灰阶静默失效。
-   这里给出 light/dark 两套完整令牌，作为全站唯一真源。 */
+/* ===== Apple-like 浅色语言 · 全局设计令牌 =====
+   纸面 #f5f5f7 / 纯白卡片 / 发丝线边框 / 克制的单一动作蓝 #0071e3。
+   视图层（面包屑/图谱/首屏等）消费 var(--c-*)，这里是全站唯一真源。 */
 :root {
-  --c-bg: #f6f7f9;
+  --c-bg: #f5f5f7;
   --c-surface: #ffffff;
-  --c-surface-subtle: #f1f5f9;
-  --c-border: rgba(15, 23, 42, 0.1);
-  --c-border-strong: rgba(15, 23, 42, 0.2);
-  --c-text-1: #0f172a;
-  --c-text-2: #334155;
-  --c-text-3: #475569;
-  --c-text-4: #64748b;
-  --c-primary: #2563eb;
-  --c-primary-strong: #1d4ed8;
-  --c-primary-soft: rgba(37, 99, 235, 0.08);
-  --c-success: #047857;
-  --c-success-bg: #ecfdf5;
-  --c-warning: #b45309;
-  --c-warning-bg: #fffbeb;
-  --c-danger: #b91c1c;
-  --c-danger-bg: #fef2f2;
-  --c-info: #0369a1;
-  --c-info-bg: #f0f9ff;
-  --c-ink: #0b1526;
-  --c-on-ink: #f8fafc;
-  --c-scroll-thumb: rgba(15, 23, 42, 0.22);
-  --c-scroll-thumb-hover: rgba(15, 23, 42, 0.38);
-  --shadow-1: 0 1px 2px rgba(15, 23, 42, 0.06), 0 1px 1px rgba(15, 23, 42, 0.04);
-  --shadow-2: 0 8px 24px -8px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
-  --shadow-3: 0 24px 48px -16px rgba(15, 23, 42, 0.22);
+  --c-surface-subtle: #f5f5f7;
+  --c-surface-2: #f8f8fa;
+  --c-hover: rgba(0, 0, 0, 0.035);
+  --c-border: rgba(0, 0, 0, 0.07);
+  --c-border-strong: rgba(0, 0, 0, 0.14);
+  --c-hairline: rgba(0, 0, 0, 0.06);
+  --c-text-1: #1d1d1f;
+  --c-text-2: #424245;
+  --c-text-3: #6e6e73;
+  --c-text-4: #86868b;
+  --c-text-5: #a1a1a6;
+  --c-primary: #0071e3;
+  --c-primary-strong: #0066cc;
+  --c-primary-soft: rgba(0, 113, 227, 0.09);
+  --c-primary-softer: rgba(0, 113, 227, 0.06);
+  --c-accent-bg: #eef6ff;
+  --c-success: #1a7f37;
+  --c-success-bg: #effaf2;
+  --c-warning: #9a6700;
+  --c-warning-bg: #fff8e5;
+  --c-danger: #c62828;
+  --c-danger-bg: #fff1f0;
+  --c-info: #0071e3;
+  --c-info-bg: rgba(0, 113, 227, 0.08);
+  --c-ink: #1d1d1f;
+  --c-on-ink: #fbfbfd;
+  --c-sidebar-bg: #f2f2f5;
+  --c-sidebar-border: rgba(0, 0, 0, 0.07);
+  --c-sidebar-active: #ffffff;
+  --c-sidebar-hover: rgba(0, 0, 0, 0.045);
+  --c-scroll-thumb: rgba(0, 0, 0, 0.16);
+  --c-scroll-thumb-hover: rgba(0, 0, 0, 0.3);
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.03), 0 1px 1px rgba(0, 0, 0, 0.02);
+  --shadow-2: 0 8px 24px -8px rgba(0, 0, 0, 0.1), 0 2px 6px rgba(0, 0, 0, 0.04);
+  --shadow-3: 0 24px 48px -16px rgba(0, 0, 0, 0.16);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.03), 0 8px 24px -18px rgba(0, 0, 0, 0.12);
+  --shadow-pill: 0 1px 2px rgba(0, 0, 0, 0.06), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
   --dur-1: 120ms;
   --dur-2: 200ms;
   --dur-3: 360ms;
@@ -56,38 +91,50 @@ html, body {
 }
 
 .dark {
-  --c-bg: #0b1220;
-  --c-surface: #101a2c;
-  --c-surface-subtle: #16233a;
-  --c-border: rgba(226, 232, 240, 0.1);
-  --c-border-strong: rgba(226, 232, 240, 0.2);
-  --c-text-1: #f1f5f9;
-  --c-text-2: #cbd5e1;
-  --c-text-3: #94a3b8;
-  --c-text-4: #8fa0b8;
-  --c-primary: #60a5fa;
-  --c-primary-strong: #93c5fd;
-  --c-primary-soft: rgba(96, 165, 250, 0.12);
+  --c-bg: #000000;
+  --c-surface: #1c1c1e;
+  --c-surface-subtle: #2c2c2e;
+  --c-surface-2: #242426;
+  --c-hover: rgba(255, 255, 255, 0.055);
+  --c-border: rgba(255, 255, 255, 0.1);
+  --c-border-strong: rgba(255, 255, 255, 0.2);
+  --c-hairline: rgba(255, 255, 255, 0.07);
+  --c-text-1: #f5f5f7;
+  --c-text-2: #d1d1d6;
+  --c-text-3: #98989d;
+  --c-text-4: #8e8e93;
+  --c-text-5: #6e6e73;
+  --c-primary: #2997ff;
+  --c-primary-strong: #64b5ff;
+  --c-primary-soft: rgba(41, 151, 255, 0.14);
+  --c-primary-softer: rgba(41, 151, 255, 0.09);
+  --c-accent-bg: rgba(41, 151, 255, 0.14);
   --c-success: #34d399;
   --c-success-bg: rgba(16, 185, 129, 0.12);
   --c-warning: #fbbf24;
   --c-warning-bg: rgba(245, 158, 11, 0.12);
   --c-danger: #f87171;
   --c-danger-bg: rgba(239, 68, 68, 0.12);
-  --c-info: #38bdf8;
-  --c-info-bg: rgba(14, 165, 233, 0.12);
+  --c-info: #2997ff;
+  --c-info-bg: rgba(41, 151, 255, 0.12);
   --c-ink: #060b16;
   --c-on-ink: #f8fafc;
+  --c-sidebar-bg: #161618;
+  --c-sidebar-border: rgba(255, 255, 255, 0.08);
+  --c-sidebar-active: #26262a;
+  --c-sidebar-hover: rgba(255, 255, 255, 0.06);
   --c-scroll-thumb: rgba(226, 232, 240, 0.22);
   --c-scroll-thumb-hover: rgba(226, 232, 240, 0.4);
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
   --shadow-2: 0 8px 24px -8px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.35);
   --shadow-3: 0 24px 48px -16px rgba(0, 0, 0, 0.65);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px -16px rgba(0, 0, 0, 0.5);
+  --shadow-pill: 0 1px 2px rgba(0, 0, 0, 0.4), 0 0 0 0.5px rgba(255, 255, 255, 0.06);
 }
 
 /* 全局可见焦点：Naive 组件自带焦点样式，这里补原生控件与自定义元素的缺口 */
 :where(a, button, input, select, textarea, [tabindex]):focus-visible {
-  outline: 2px solid #2563eb;
+  outline: 2px solid #0071e3;
   outline-offset: 2px;
 }
 
@@ -97,9 +144,9 @@ html, body {
   left: 12px;
   top: -56px;
   z-index: 100;
-  padding: 8px 12px;
-  border-radius: 6px;
-  background: #1d4ed8;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: #0071e3;
   color: #ffffff;
   font-size: 13px;
   font-weight: 600;
@@ -157,6 +204,154 @@ html, body {
 /* 暗色主题 */
 .dark {
   color-scheme: dark;
+}
+
+/* ===== Naive UI 全局质感收敛 =====
+   统一圆角/发丝边框/克制阴影/悬停与焦点反馈，让默认组件融入 Apple-like 纸面。 */
+
+/* 按钮：轻量过渡、主按钮微阴影、按压反馈 */
+body .n-button {
+  font-weight: 500;
+  letter-spacing: 0;
+  transition:
+    background-color var(--dur-2) var(--ease-out),
+    border-color var(--dur-2) var(--ease-out),
+    color var(--dur-2) var(--ease-out),
+    box-shadow var(--dur-2) var(--ease-out),
+    transform var(--dur-1) var(--ease-out);
+}
+
+body .n-button:not(.n-button--disabled):active {
+  transform: scale(0.985);
+}
+
+body .n-button--primary-type:not(.n-button--disabled) .n-button__icon {
+  color: inherit;
+}
+
+body .n-button:focus-visible {
+  outline: 2px solid #0071e3;
+  outline-offset: 2px;
+}
+
+/* 输入框 / 选择器：圆角与焦点环一致 */
+body .n-input .n-input__border,
+body .n-input .n-input__state-border {
+  border-radius: inherit;
+}
+
+body .n-input .n-input__textarea-el,
+body .n-input .n-input__input-el {
+  letter-spacing: 0;
+}
+
+body .n-base-selection,
+body .n-base-selection .n-base-selection-label,
+body .n-base-selection .n-base-selection-input {
+  border-radius: 10px;
+}
+
+/* 卡片：发丝边框 + 柔和层级 */
+body .n-card {
+  transition:
+    border-color var(--dur-2) var(--ease-out),
+    box-shadow var(--dur-2) var(--ease-out);
+}
+
+body .n-card > .n-card-header .n-card-header__main {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+/* 标签：中等字重、紧凑圆角 */
+body .n-tag {
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+/* 表单标签 */
+body .n-form-item-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--c-text-2);
+}
+
+body .n-form-item-feedback-wrapper {
+  font-size: 12px;
+}
+
+/* 表格：表头轻灰、行悬停柔和、发丝分隔 */
+body .n-data-table .n-data-table-th {
+  font-size: 12.5px;
+  letter-spacing: 0.01em;
+}
+
+body .n-data-table .n-data-table-wrapper,
+body .n-data-table .n-data-table-base-table {
+  border-radius: 12px;
+}
+
+/* 浮层：发丝边框 + 克制投影 */
+body .n-popover {
+  border: 1px solid var(--c-hairline);
+}
+
+body .n-popover.n-popover--tooltip {
+  border: none;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+body .n-dropdown-menu {
+  padding: 5px;
+}
+
+body .n-dropdown-option-body {
+  border-radius: 8px;
+  transition: background-color var(--dur-1) ease;
+}
+
+body .n-dropdown-option-body__label {
+  font-size: 13.5px;
+}
+
+/* 弹窗 / 确认框 */
+body .n-modal-mask {
+  background-color: rgba(0, 0, 0, 0.32) !important;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+body .n-dialog__title {
+  letter-spacing: -0.01em;
+}
+
+body .n-dialog__content {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--c-text-2);
+}
+
+body .n-popconfirm__body {
+  padding: 14px 16px 10px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--c-text-2);
+}
+
+body .n-popconfirm__action {
+  padding: 6px 14px 12px;
+}
+
+/* 全局消息提示 */
+body .n-message {
+  border-radius: 12px;
+  font-weight: 500;
+}
+
+/* 进度条轨道 */
+body .n-progress .n-progress-graph-line-rail {
+  border-radius: 999px;
 }
 
 /* 工具类 */
@@ -354,4 +549,3 @@ html, body {
     animation: none;
   }
 }
-

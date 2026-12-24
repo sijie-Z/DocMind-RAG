@@ -633,13 +633,13 @@ defineExpose({ handleUpload })
 }
 
 .ws-file.active {
-  background: var(--bg-accent, #eff6ff);
-  color: #1d4ed8;
+  background: var(--bg-accent, #eef6ff);
+  color: #0066cc;
 }
 
 .dark .ws-file.active {
   background: #172554;
-  color: #bfdbfe;
+  color: #b3dcff;
 }
 
 .ws-caret {
@@ -699,7 +699,7 @@ defineExpose({ handleUpload })
 .ws-text-btn {
   border: none;
   background: transparent;
-  color: #2563eb;
+  color: #0071e3;
   font-size: 12px;
   cursor: pointer;
 }

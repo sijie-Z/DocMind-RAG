@@ -1,17 +1,71 @@
 <template>
-  <div class="p-4 md:p-6">
+  <div class="min-h-screen bg-transparent p-5 md:p-8" data-testid="reviews-page">
     <div class="max-w-7xl mx-auto">
-      <div class="mb-6 flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-        <div>
-          <h1 class="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100 md:text-[28px]">
+      <!-- 页头 -->
+      <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+        <div class="min-w-0">
+          <h1 class="text-[28px] leading-tight font-semibold tracking-[-0.02em] text-[#1d1d1f] dark:text-slate-100">
             {{ t('menu.reviews') }}
           </h1>
-          <p class="text-slate-500 dark:text-slate-400 mt-1 text-sm flex items-center gap-2">
-            <span class="w-6 h-0.5 bg-blue-600 rounded-full"></span>
+          <p class="mt-1.5 max-w-2xl text-[15px] leading-relaxed text-[#6e6e73] dark:text-slate-400">
             {{ t('reviews.subtitle') }}
           </p>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex shrink-0 items-center gap-2">
+          <n-button type="primary" round class="create-case-btn" data-testid="create-case-open" @click="createVisible = true">
+            <template #icon><n-icon><AddOutline /></n-icon></template>
+            {{ t('reviews.createCase') }}
+          </n-button>
+        </div>
+      </div>
+
+      <!-- 二级资源入口 -->
+      <nav class="mt-4 flex flex-wrap items-center gap-1.5">
+        <n-button
+          secondary
+          round
+          size="small"
+          class="template-lib-btn"
+          data-testid="reviews-templates-open"
+          @click="router.push('/reviews/templates')"
+        >
+          {{ t('reviewTemplates.templateOpenManager') }}
+        </n-button>
+        <n-button
+          secondary
+          round
+          size="small"
+          class="template-lib-btn"
+          data-testid="reviews-rubrics-open"
+          @click="router.push('/eval/rubrics')"
+        >
+          {{ t('rubricEval.library.navEntry') }}
+        </n-button>
+        <n-button
+          secondary
+          round
+          size="small"
+          class="template-lib-btn"
+          data-testid="reviews-answer-quality-open"
+          @click="router.push('/eval/answer-quality/runs')"
+        >
+          {{ t('answerQualityEval.navEntry') }}
+        </n-button>
+        <n-button
+          secondary
+          round
+          size="small"
+          class="template-lib-btn"
+          data-testid="reviews-evaluation-open"
+          @click="router.push('/evaluation')"
+        >
+          {{ t('evaluationPlatform.navEntry') }}
+        </n-button>
+      </nav>
+
+      <!-- 筛选工具栏 -->
+      <div class="mt-5 rounded-[18px] border border-black/[0.06] bg-white p-3 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700/70 dark:bg-slate-900/70">
+        <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
           <n-input
             v-model:value="searchInput"
             :placeholder="t('reviews.searchPlaceholder')"
@@ -24,87 +78,70 @@
             @keydown.enter="onSearchEnter"
           >
             <template #prefix>
-              <n-icon class="text-slate-400"><SearchOutline /></n-icon>
+              <n-icon class="text-[#86868b]"><SearchOutline /></n-icon>
             </template>
           </n-input>
-          <n-select
-            v-model:value="statusFilter"
-            :options="statusOptions"
-            :placeholder="t('reviews.allStatuses')"
-            :aria-label="t('reviews.statusColumn')"
-            clearable
-            class="reviews-filter w-44"
-            @update:value="applyFilter"
-          />
-          <n-select
-            v-model:value="archivedFilter"
-            :options="archivedOptions"
-            :aria-label="t('reviews.archivedFilterLabel')"
-            class="reviews-filter w-32"
-            data-testid="archived-filter"
-            @update:value="applyFilter"
-          />
-          <n-button
-            secondary
-            round
-            class="template-lib-btn"
-            data-testid="reviews-templates-open"
-            @click="router.push('/reviews/templates')"
-          >
-            {{ t('reviewTemplates.templateOpenManager') }}
-          </n-button>
-          <n-button
-            secondary
-            round
-            class="template-lib-btn"
-            data-testid="reviews-rubrics-open"
-            @click="router.push('/eval/rubrics')"
-          >
-            {{ t('rubricEval.library.navEntry') }}
-          </n-button>
-          <n-button
-            secondary
-            round
-            class="template-lib-btn"
-            data-testid="reviews-answer-quality-open"
-            @click="router.push('/eval/answer-quality/runs')"
-          >
-            {{ t('answerQualityEval.navEntry') }}
-          </n-button>
-          <n-button
-            secondary
-            round
-            class="template-lib-btn"
-            data-testid="reviews-evaluation-open"
-            @click="router.push('/evaluation')"
-          >
-            {{ t('evaluationPlatform.navEntry') }}
-          </n-button>
-          <n-button type="primary" round class="create-case-btn" data-testid="create-case-open" @click="createVisible = true">
-            {{ t('reviews.createCase') }}
-          </n-button>
+          <div class="flex flex-wrap items-center gap-2">
+            <n-select
+              v-model:value="statusFilter"
+              :options="statusOptions"
+              :placeholder="t('reviews.allStatuses')"
+              :aria-label="t('reviews.statusColumn')"
+              clearable
+              class="reviews-filter w-full sm:w-44"
+              @update:value="applyFilter"
+            />
+            <n-select
+              v-model:value="archivedFilter"
+              :options="archivedOptions"
+              :aria-label="t('reviews.archivedFilterLabel')"
+              class="reviews-filter w-full sm:w-32"
+              data-testid="archived-filter"
+              @update:value="applyFilter"
+            />
+          </div>
         </div>
       </div>
 
-      <n-alert v-if="loadError" type="error" class="mb-4" :bordered="false">
+      <n-alert v-if="loadError" type="error" class="mt-5 rounded-xl" :bordered="false">
         {{ t('reviews.loadFailed') }}
         <n-button text type="primary" class="ml-2" @click="load">{{ t('reviews.retry') }}</n-button>
       </n-alert>
 
-      <n-spin :show="loading">
+      <div class="mt-5">
         <div
-          v-if="!loading && !loadError && rows.length === 0"
-          class="flex flex-col items-center justify-center py-20 px-6 rounded-2xl border border-dashed border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900"
+          v-if="loading"
+          data-testid="reviews-loading-skeleton"
+          aria-hidden="true"
+          class="overflow-hidden rounded-[18px] border border-black/[0.06] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700/70 dark:bg-slate-900/70"
+        >
+          <div class="flex items-center gap-4 border-b border-black/[0.05] bg-[#fafafa] px-5 py-3 dark:border-slate-700/60 dark:bg-slate-800/40">
+            <div class="h-3 w-24 rounded bg-slate-100 dark:bg-slate-800" />
+            <div class="h-3 w-16 rounded bg-slate-100 dark:bg-slate-800" />
+            <div class="ml-auto h-3 w-20 rounded bg-slate-100 dark:bg-slate-800" />
+          </div>
+          <div v-for="i in 4" :key="i" class="flex items-center gap-4 border-b border-black/[0.04] px-5 py-4 last:border-b-0 dark:border-slate-800/70">
+            <div class="min-w-0 flex-1">
+              <div class="h-4 w-1/2 rounded bg-slate-100 dark:bg-slate-800" />
+              <div class="mt-2 h-3 w-1/4 rounded bg-slate-100 dark:bg-slate-800" />
+            </div>
+            <div class="h-3 w-16 rounded bg-slate-100 dark:bg-slate-800" />
+            <div class="h-3 w-24 rounded bg-slate-100 dark:bg-slate-800" />
+          </div>
+        </div>
+        <div
+          v-else-if="!loadError && rows.length === 0"
+          class="flex flex-col items-center justify-center rounded-[18px] border border-black/[0.06] bg-white px-6 py-20 text-center shadow-[0_8px_30px_-20px_rgba(0,0,0,0.18)] dark:border-slate-700/70 dark:bg-slate-900/70"
           data-testid="reviews-empty-state"
         >
-          <div class="mb-5 flex h-16 w-16 items-center justify-center rounded-2xl border border-slate-200 bg-slate-50 dark:border-slate-700 dark:bg-slate-800">
-            <n-icon size="30" class="text-slate-500 dark:text-slate-400"><DocumentTextOutline /></n-icon>
+          <div class="mb-5 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#eef6ff] text-[#0071e3] dark:bg-blue-900/40 dark:text-blue-400">
+            <n-icon size="26"><DocumentTextOutline /></n-icon>
           </div>
           <template v-if="hasActiveFilters">
-            <h2 class="text-lg font-semibold text-slate-800 dark:text-slate-100 mb-2">
+            <h2 class="text-[17px] font-semibold tracking-[-0.01em] text-[#1d1d1f] dark:text-slate-100 mb-2">
               {{ t('reviews.emptyFiltered') }}
             </h2>
-            <p class="text-slate-500 dark:text-slate-400 mb-6 max-w-sm text-center text-sm leading-relaxed">
+            <p class="mb-6 max-w-sm text-center text-sm leading-relaxed text-[#6e6e73] dark:text-slate-400">
               {{ t('reviews.emptyFilteredHint') }}
             </p>
             <n-button type="primary" round data-testid="reviews-clear-filters" @click="clearFilters">
@@ -112,10 +149,10 @@
             </n-button>
           </template>
           <template v-else>
-            <h2 class="text-lg font-semibold text-slate-800 dark:text-slate-100 mb-2">
+            <h2 class="text-[17px] font-semibold tracking-[-0.01em] text-[#1d1d1f] dark:text-slate-100 mb-2">
               {{ archivedFilter === 'archived' ? t('reviews.emptyArchived') : t('reviews.empty') }}
             </h2>
-            <p class="text-slate-500 dark:text-slate-400 mb-6 max-w-sm text-center text-sm leading-relaxed">
+            <p class="mb-6 max-w-sm text-center text-sm leading-relaxed text-[#6e6e73] dark:text-slate-400">
               {{
                 archivedFilter === 'archived'
                   ? t('reviews.emptyArchivedHint')
@@ -130,65 +167,69 @@
               data-testid="create-case-empty"
               @click="createVisible = true"
             >
+              <template #icon><n-icon><AddOutline /></n-icon></template>
               {{ t('reviews.createCase') }}
             </n-button>
           </template>
         </div>
 
         <template v-else-if="rows.length > 0">
-          <!-- 移动端：卡片列表（<768），避免宽表格被压成竖排 -->
+          <!-- 移动端：卡片列表（<1200），避免宽表格被压成竖排 -->
           <div v-if="isCompact" class="space-y-3">
             <div
               v-for="row in rows"
               :key="row.id"
-              class="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900"
+              class="rounded-[16px] border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700/70 dark:bg-slate-900/70"
               :data-testid="`review-card-${row.id}`"
             >
               <div class="flex items-start justify-between gap-3">
                 <a
                   :href="`/reviews/${row.id}`"
-                  class="min-w-0 text-sm font-semibold text-slate-900 hover:text-blue-600 dark:text-slate-100 dark:hover:text-blue-400"
+                  class="min-w-0 text-[15px] font-semibold text-[#1d1d1f] hover:text-[#0071e3] dark:text-slate-100 dark:hover:text-blue-400"
                   @click.prevent="open(row)"
                 >
                   {{ row.title }}
                 </a>
-                <n-button size="tiny" type="primary" secondary class="review-card-open" @click="open(row)">
+                <n-button size="tiny" type="primary" secondary round class="review-card-open" @click="open(row)">
                   {{ t('reviews.open') }}
                 </n-button>
               </div>
               <div class="mt-2 flex flex-wrap items-center gap-1">
-                <n-tag :type="statusTagType[row.status]" size="small">
-                  {{ statusLabel[row.status] }}
+                <n-tag :type="statusTagType[row.status]" size="small" round :bordered="false">
+                  <span class="inline-flex items-center gap-1.5">
+                    <span class="h-1.5 w-1.5 rounded-full" :class="statusDotClass[row.status]"></span>
+                    {{ statusLabel[row.status] }}
+                  </span>
                 </n-tag>
-                <n-tag v-if="row.archived_at" size="small" data-testid="row-archived-tag">
+                <n-tag v-if="row.archived_at" size="small" round :bordered="false" data-testid="row-archived-tag">
                   {{ t('reviews.archived') }}
                 </n-tag>
               </div>
-              <dl class="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+              <dl class="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs text-[#86868b] dark:text-slate-500">
                 <div class="flex justify-between gap-2">
                   <dt>{{ t('reviews.baseVersion') }}</dt>
-                  <dd class="text-slate-700 dark:text-slate-300">{{ row.base_version_label || '—' }}</dd>
+                  <dd class="font-medium text-[#424245] dark:text-slate-300">{{ row.base_version_label || '—' }}</dd>
                 </div>
                 <div class="flex justify-between gap-2">
                   <dt>{{ t('reviews.revisedVersion') }}</dt>
-                  <dd class="text-slate-700 dark:text-slate-300">{{ row.revised_version_label || '—' }}</dd>
+                  <dd class="font-medium text-[#424245] dark:text-slate-300">{{ row.revised_version_label || '—' }}</dd>
                 </div>
                 <div class="col-span-2 flex justify-between gap-2">
                   <dt>{{ t('reviews.progressColumn') }}</dt>
-                  <dd class="text-slate-700 dark:text-slate-300">{{ progressText(row) }}</dd>
+                  <dd class="tabular-nums text-[#424245] dark:text-slate-300">{{ progressText(row) }}</dd>
                 </div>
                 <div class="col-span-2 flex justify-between gap-2">
                   <dt>{{ t('reviews.diffSummaryLabel') }}</dt>
-                  <dd class="text-slate-700 dark:text-slate-300">{{ diffSummary(row) }}</dd>
+                  <dd class="text-[#424245] dark:text-slate-300">{{ diffSummary(row) }}</dd>
                 </div>
                 <div class="col-span-2 flex justify-between gap-2">
                   <dt>{{ t('reviews.createdAt') }}</dt>
-                  <dd class="text-slate-700 dark:text-slate-300">{{ formatDateTime(row.created_at) }}</dd>
+                  <dd class="tabular-nums text-[#424245] dark:text-slate-300">{{ formatDateTime(row.created_at) }}</dd>
                 </div>
               </dl>
               <div
                 v-if="row.blocking_reasons.length"
-                class="mt-2 text-xs text-red-600 dark:text-red-400"
+                class="mt-2 text-xs text-[#d70015] dark:text-red-400"
                 :title="row.blocking_reasons.join(' · ')"
               >
                 {{ t('reviews.blockedReasons') }}: {{ reasonsLabel(t, row.blocking_reasons) }}
@@ -197,12 +238,12 @@
           </div>
 
           <!-- 桌面端：表格 -->
-          <div v-else>
+          <div v-else class="reviews-table-card overflow-hidden rounded-[18px] border border-black/[0.06] bg-white shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-slate-700/70 dark:bg-slate-900/70">
             <n-data-table
               :columns="columns"
               :data="rows"
               :bordered="false"
-              :single-line="false"
+              :single-line="true"
               :row-props="rowProps"
               :scroll-x="1120"
             />
@@ -219,7 +260,7 @@
             />
           </div>
         </template>
-      </n-spin>
+      </div>
     </div>
     <CreateCaseModal v-model:show="createVisible" @created="onCreated" />
   </div>
@@ -239,10 +280,9 @@ import {
   NDataTable,
   NIcon,
   NSelect,
-  NSpin,
   type DataTableColumns
 } from 'naive-ui'
-import { DocumentTextOutline, SearchOutline } from '@vicons/ionicons5'
+import { AddOutline, DocumentTextOutline, SearchOutline } from '@vicons/ionicons5'
 import { reviewsApi, type ReviewCaseStatus, type ReviewCaseSummary } from '@/api/reviews'
 import { apiUnwrap } from '@/utils/apiUnwrap'
 import { reasonsLabel } from './reviewReasons'
@@ -291,6 +331,12 @@ const statusTagType: Record<ReviewCaseStatus, 'error' | 'info' | 'warning' | 'su
   ready: 'info',
   in_review: 'warning',
   completed: 'success'
+}
+const statusDotClass: Record<ReviewCaseStatus, string> = {
+  blocked: 'bg-[#d70015]',
+  ready: 'bg-[#0071e3]',
+  in_review: 'bg-[#b25000]',
+  completed: 'bg-[#248a3d]'
 }
 const archivedOptions = computed(() => [
   { value: 'active', label: t('reviews.filterActive') },
@@ -415,12 +461,13 @@ const columns = computed<DataTableColumns<ReviewCaseSummary>>(() => [
     key: 'title',
     minWidth: 240,
     render: (row: ReviewCaseSummary) =>
-      h('div', [
+      h('div', { class: 'min-w-0' }, [
         h(
           'a',
           {
             href: `/reviews/${row.id}`,
-            class: 'font-medium text-gray-800 hover:text-blue-600 dark:text-gray-100 dark:hover:text-blue-400',
+            class:
+              'text-[14px] font-medium text-[#1d1d1f] hover:text-[#0071e3] dark:text-slate-100 dark:hover:text-blue-400',
             onClick: (event: MouseEvent) => {
               event.preventDefault()
               open(row)
@@ -428,21 +475,33 @@ const columns = computed<DataTableColumns<ReviewCaseSummary>>(() => [
           },
           row.title
         ),
-        h('div', { class: 'text-xs text-gray-500 dark:text-gray-400 tabular-nums' }, row.id.slice(0, 8))
+        h(
+          'div',
+          { class: 'mt-0.5 text-[11px] text-[#86868b] dark:text-slate-500 tabular-nums' },
+          row.id.slice(0, 8)
+        )
       ])
   },
   {
     title: t('reviews.statusColumn'),
     key: 'status',
-    minWidth: 90,
+    minWidth: 104,
     render: (row: ReviewCaseSummary) =>
-      h('div', { class: 'flex flex-wrap gap-1' }, [
-        h(NTag, { type: statusTagType[row.status], size: 'small' }, {
-          default: () => statusLabel.value[row.status]
-        }),
+      h('div', { class: 'flex flex-wrap gap-1.5' }, [
+        h(
+          NTag,
+          { type: statusTagType[row.status], size: 'small', round: true, bordered: false },
+          {
+            default: () =>
+              h('span', { class: 'inline-flex items-center gap-1.5' }, [
+                h('span', { class: ['h-1.5 w-1.5 rounded-full', statusDotClass[row.status]] }),
+                statusLabel.value[row.status]
+              ])
+          }
+        ),
         row.archived_at
           ? h('span', { 'data-testid': 'row-archived-tag' }, [
-              h(NTag, { type: 'default', size: 'small' }, {
+              h(NTag, { type: 'default', size: 'small', round: true, bordered: false }, {
                 default: () => t('reviews.archived')
               })
             ])
@@ -452,44 +511,58 @@ const columns = computed<DataTableColumns<ReviewCaseSummary>>(() => [
   {
     title: t('reviews.progressColumn'),
     key: 'progress',
-    minWidth: 150,
+    minWidth: 160,
     render: (row: ReviewCaseSummary) =>
       h('div', [
         h(
           'div',
-          { class: 'text-sm tabular-nums text-slate-700 dark:text-slate-300' },
+          { class: 'text-[13px] font-medium tabular-nums text-[#1d1d1f] dark:text-slate-200' },
           progressText(row)
         ),
-        h('div', { class: 'text-xs text-slate-500 dark:text-slate-400' }, diffSummary(row))
+        h(
+          'div',
+          { class: 'mt-0.5 text-[11px] text-[#86868b] dark:text-slate-500' },
+          diffSummary(row)
+        )
       ])
   },
   {
     title: t('reviews.baseVersion'),
     key: 'base_version_label',
-    minWidth: 90,
-    render: (row: ReviewCaseSummary) => row.base_version_label || '—'
+    minWidth: 112,
+    render: (row: ReviewCaseSummary) =>
+      h(
+        'span',
+        { class: 'text-[13px] text-[#424245] dark:text-slate-300' },
+        row.base_version_label || '—'
+      )
   },
   {
     title: t('reviews.revisedVersion'),
     key: 'revised_version_label',
-    minWidth: 90,
-    render: (row: ReviewCaseSummary) => row.revised_version_label || '—'
+    minWidth: 112,
+    render: (row: ReviewCaseSummary) =>
+      h(
+        'span',
+        { class: 'text-[13px] text-[#424245] dark:text-slate-300' },
+        row.revised_version_label || '—'
+      )
   },
   {
     title: t('reviews.blockedReasons'),
     key: 'blocking_reasons',
-    minWidth: 160,
+    minWidth: 180,
     render: (row: ReviewCaseSummary) =>
       row.blocking_reasons.length
         ? h(
             'span',
             {
-              class: 'text-xs text-red-600 dark:text-red-400',
+              class: 'text-xs leading-5 text-[#d70015] dark:text-red-400',
               title: row.blocking_reasons.join(' · ')
             },
             reasonsLabel(t, row.blocking_reasons)
           )
-        : '—'
+        : h('span', { class: 'text-[#c7c7cc] dark:text-slate-600' }, '—')
   },
   {
     title: t('reviews.createdAt'),
@@ -497,16 +570,34 @@ const columns = computed<DataTableColumns<ReviewCaseSummary>>(() => [
     align: 'right',
     minWidth: 150,
     render: (row: ReviewCaseSummary) =>
-      h('span', { class: 'tabular-nums' }, formatDateTime(row.created_at))
+      h(
+        'span',
+        { class: 'tabular-nums text-[13px] text-[#6e6e73] dark:text-slate-400' },
+        formatDateTime(row.created_at)
+      )
   },
   {
     title: '',
     key: 'actions',
-    minWidth: 64,
+    minWidth: 72,
+    align: 'right',
     render: (row: ReviewCaseSummary) =>
-      h(NButton, { text: true, type: 'primary', onClick: () => open(row) }, {
-        default: () => t('reviews.open')
-      })
+      h(
+        NButton,
+        {
+          text: true,
+          type: 'primary',
+          size: 'small',
+          class: 'font-medium',
+          onClick: (event: MouseEvent) => {
+            event.stopPropagation()
+            open(row)
+          }
+        },
+        {
+          default: () => t('reviews.open')
+        }
+      )
   }
 ])
 
@@ -624,8 +715,9 @@ onUnmounted(() => {
 
 <style scoped>
 .reviews-search {
-  width: 15rem;
-  flex: none;
+  width: auto;
+  flex: 1 1 18rem;
+  min-width: 0;
 }
 /* 非聚焦态边界需可辨识（WCAG 1.4.11 非文本对比 3:1）；仅本页搜索框加深。 */
 .reviews-search :deep(.n-input__border) {
@@ -634,9 +726,47 @@ onUnmounted(() => {
 .reviews-search :deep(.n-input__input-el) {
   font-size: 14px;
 }
+/* 桌面表格：Apple 风格表头/行距/悬停 */
+.reviews-table-card :deep(.n-data-table) {
+  --n-merged-th-color: #fafafa;
+  --n-merged-td-color: transparent;
+  background: transparent;
+  font-size: 13px;
+}
+.reviews-table-card :deep(.n-data-table-th) {
+  padding: 11px 16px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #6e6e73;
+  background: #fafafa;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.05) !important;
+}
+.reviews-table-card :deep(.n-data-table-td) {
+  padding: 14px 16px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.04) !important;
+  vertical-align: middle;
+}
+.reviews-table-card :deep(.n-data-table-tr:last-child .n-data-table-td) {
+  border-bottom: none !important;
+}
+.reviews-table-card :deep(.n-data-table-tr:hover .n-data-table-td) {
+  background-color: rgba(0, 0, 0, 0.02);
+}
+:global(.dark) .reviews-table-card :deep(.n-data-table-th) {
+  color: #94a3b8;
+  background: rgba(30, 41, 59, 0.4);
+  border-bottom-color: rgba(51, 65, 85, 0.6) !important;
+}
+:global(.dark) .reviews-table-card :deep(.n-data-table-td) {
+  border-bottom-color: rgba(51, 65, 85, 0.55) !important;
+}
+:global(.dark) .reviews-table-card :deep(.n-data-table-tr:hover .n-data-table-td) {
+  background-color: rgba(30, 41, 59, 0.35);
+}
 @media (max-width: 1199.98px) {
   .reviews-search {
     width: 100%;
+    flex: none;
   }
   /* NInput 根节点自身就是 .n-input，--n-height 必须落在根上。 */
   .reviews-search.n-input {

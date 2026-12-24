@@ -211,8 +211,8 @@ async function copySnippet() {
   color: #e2e8f0;
 }
 .public-kb-btn.primary {
-  border-color: #2563eb;
-  background: #2563eb;
+  border-color: #0071e3;
+  background: #0071e3;
   color: #fff;
 }
 .public-kb-embed-snippet {

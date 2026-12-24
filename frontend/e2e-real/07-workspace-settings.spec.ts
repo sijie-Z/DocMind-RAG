@@ -49,6 +49,8 @@ test.describe('session workspace and settings pages', () => {
   test('IM gateway and MCP settings pages are reachable', async ({ page }) => {
     await page.goto('/organization-settings')
     await expect(page.locator('[data-testid="org-settings-page"]')).toBeVisible()
+    // 组织设置按分区懒挂载：集成与通知在独立 Tab 内按需渲染。
+    await page.locator('[data-testid="org-tab-integrations"]').click()
     await expect(page.locator('[data-testid="im-gateway-card"]')).toBeVisible({
       timeout: 30_000,
     })

@@ -134,7 +134,7 @@ function fmtTime(iso: string): string {
 
 .task-state-dot.state-running,
 .task-state-dot.state-waiting_tool {
-  background: #2563eb;
+  background: #0071e3;
 }
 
 .task-state-dot.state-waiting_approval,
@@ -171,9 +171,9 @@ function fmtTime(iso: string): string {
 
 .task-replay-btn {
   flex-shrink: 0;
-  border: 1px solid rgba(37, 99, 235, 0.4);
-  color: #2563eb;
-  background: rgba(37, 99, 235, 0.06);
+  border: 1px solid rgba(0, 113, 227, 0.4);
+  color: #0071e3;
+  background: rgba(0, 113, 227, 0.06);
   border-radius: 6px;
   font-size: 12px;
   padding: 2px 10px;
@@ -192,7 +192,7 @@ function fmtTime(iso: string): string {
 }
 
 .task-replay-btn:hover {
-  background: rgba(37, 99, 235, 0.14);
+  background: rgba(0, 113, 227, 0.14);
 }
 
 .task-no-replay {
@@ -216,8 +216,8 @@ function fmtTime(iso: string): string {
 }
 
 .dark .task-replay-btn {
-  color: #93c5fd;
-  border-color: rgba(59, 130, 246, 0.5);
-  background: rgba(59, 130, 246, 0.12);
+  color: #80c4ff;
+  border-color: rgba(0, 113, 227, 0.5);
+  background: rgba(0, 113, 227, 0.12);
 }
 </style>

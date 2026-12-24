@@ -141,7 +141,7 @@ function statusLabel(status: string): string {
 .replay-dock {
   margin: 0 16px;
   border: 1px solid var(--border-color, #e5e7eb);
-  border-left: 4px solid #2563eb;
+  border-left: 4px solid #0071e3;
   border-radius: 8px;
   background: var(--card-bg, #f8fafc);
   flex-shrink: 0;
@@ -167,8 +167,8 @@ function statusLabel(status: string): string {
 
 .replay-task-id {
   font-size: 11px;
-  color: #2563eb;
-  background: rgba(37, 99, 235, 0.08);
+  color: #0071e3;
+  background: rgba(0, 113, 227, 0.08);
   border-radius: 4px;
   padding: 1px 6px;
 }
@@ -316,8 +316,8 @@ function statusLabel(status: string): string {
 
 .step-tool {
   font-size: 11px;
-  color: #2563eb;
-  background: rgba(37, 99, 235, 0.08);
+  color: #0071e3;
+  background: rgba(0, 113, 227, 0.08);
   border-radius: 4px;
   padding: 0 6px;
 }
@@ -397,7 +397,7 @@ function statusLabel(status: string): string {
 }
 
 .item-src {
-  color: #2563eb;
+  color: #0071e3;
   font-size: 11px;
   margin-right: 4px;
 }
@@ -406,7 +406,7 @@ function statusLabel(status: string): string {
 .dark .replay-dock {
   background: var(--card-bg-dark, #1f2937);
   border-color: var(--border-color-dark, #374151);
-  border-left-color: #3b82f6;
+  border-left-color: #0071e3;
 }
 
 .dark .replay-header {
@@ -420,8 +420,8 @@ function statusLabel(status: string): string {
 }
 
 .dark .replay-task-id {
-  color: #93c5fd;
-  background: rgba(59, 130, 246, 0.15);
+  color: #80c4ff;
+  background: rgba(0, 113, 227, 0.15);
 }
 
 .dark .replay-chip {
@@ -444,8 +444,8 @@ function statusLabel(status: string): string {
 }
 
 .dark .step-tool {
-  color: #93c5fd;
-  background: rgba(37, 99, 235, 0.2);
+  color: #80c4ff;
+  background: rgba(0, 113, 227, 0.2);
 }
 
 .dark .step-meta,

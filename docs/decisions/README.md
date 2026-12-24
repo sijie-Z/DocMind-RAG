@@ -33,6 +33,7 @@
 | `ADR-005-webhook-runtime.md` | **正式 ADR**（2026-10-23，#478）：入站 Webhook 的 Standard Webhooks 验签、Fernet secret、幂等状态机、DB outbox（SKIP LOCKED）与有界重试；含否决方案与对接/排查手册 |
 | `ADR-006-terminal-pty.md` | **正式 ADR**（2026-10-23，#477）：容器持久 PTY（一终端一容器 + docker exec）、一次性 WS 票据、配额/回收/多 worker、Docker socket 威胁模型；含否决方案、实测与未验证项 |
 | `ADR-008-acp-adapter.md` | **正式 ADR**（2026-10-23，#481）：ACP v1 stdio 适配器——方法面/能力声明、AgentEvent→session/update 映射、审批/取消与计划审批策略、stdout 纯净与身份注入、被否决方案与残余风险 |
+| `ADR-009-docmind-v2-architecture-blueprint.md` | **正式 ADR**（2026-12）：DocMind v2 架构演进蓝图——统一 LLMGateway、Hybrid RAG（ES+RRF+独立 Reranker）、Kafka 主链路 + Redis Streams Lite/降级双模队列、持久化执行语义 v2、评测闭环与 Phase 0–4 实施路线图 |
 
 两份文档是同一次排查的产物，**含大量 `文件:行号` 证据**，可直接复核。
 
