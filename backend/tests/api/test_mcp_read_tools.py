@@ -781,7 +781,11 @@ async def test_invalid_params_are_bounded_tool_errors_not_500(env):
         assert "INTERNAL" not in text
     assert "greater than or equal to 1" in _tool_text(bad_size)
     assert "greater than or equal to 1" in _tool_text(bad_page)
-    assert "archived" in _tool_text(bad_status)
+    # pydantic 2.14 不再在校验错误里回显非法输入值；断言字段名与合法枚举值即可
+    # 证明这是有界的参数校验错误（2.13 仍会附带输入值 "archived"）。
+    bad_status_text = _tool_text(bad_status)
+    assert "status" in bad_status_text
+    assert "archived" in bad_status_text or "indexed" in bad_status_text
 
 
 # ── 批次六十一：检索工具组织预算闸门 ─────────────────────────────────────
