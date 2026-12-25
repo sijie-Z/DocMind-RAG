@@ -14,10 +14,14 @@
  *   文字对比度 ≥ 4.5，顶栏/主按钮/品牌图标等硬编码亮底有暗色覆盖。
  *
  * 观测手法：静态读取 SFC 源码，解析 <style> 块中的扁平声明并做对比度计算。
+ *
+ * 变异点：恢复 CSS 嵌套/低对比色/缺失断点 → 静态用例红；ErrorBoundary 移除
+ * route?.fullPath 监听或 handleGoHome resetError / 后台 error 仍锁死 / 缺 !router 判空 /
+ * 卸载未清理同一监听引用 → Phase 1B 用例红。
  */
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 const ROOT = process.cwd()
 
@@ -269,5 +273,136 @@ describe('触控与证据网格断点（UI 收口批）', () => {
     const reviews = read('src/views/reviews/detail.vue')
     expect(reviews).toContain('lg:grid-cols-2 xl:grid-cols-3')
     expect(reviews).not.toContain('md:grid-cols-2 xl:grid-cols-3')
+  })
+})
+
+describe('Phase 1B · ErrorBoundary 可恢复与不因后台 unhandledrejection/error 锁死全站', () => {
+  /**
+   * 变异点：
+   * - 移除 route?.fullPath 监听或 handleGoHome 的 resetError → 切路由 / 返回首页 / 已在首页仍显示错误页（红）；
+   * - unhandledrejection 或 window error 仍调 triggerError → 后台错误锁死全站（红）；
+   * - 未判空 router 导致无路由上下文崩溃 → 无 router 挂载用例红；
+   * - 卸载未注销同一 handler 引用 → removeEventListener 引用恒等断言红。
+   */
+  it('子组件渲染异常触发错误页后，切路由/返回首页/已在首页均可复位；error 与 unhandledrejection 不锁死且卸载清理同一引用', async () => {
+    const { mount, flushPromises } = await import('@vue/test-utils')
+    const { defineComponent, h, ref } = await import('vue')
+    const { createRouter, createMemoryHistory } = await import('vue-router')
+    const ErrorBoundary = (await import('@/components/common/ErrorBoundary.vue')).default
+
+    const Dummy = defineComponent({ render: () => h('div', 'ok') })
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: Dummy },
+        { path: '/page-a', component: Dummy },
+        { path: '/page-b', component: Dummy },
+      ],
+    })
+    await router.push('/page-a')
+    await router.isReady()
+
+    const shouldThrow = ref(false)
+    const Bomb = defineComponent({
+      setup() {
+        return () => {
+          if (shouldThrow.value) throw new Error('boom child render')
+          return h('div', { 'data-testid': 'healthy-slot' }, 'healthy child')
+        }
+      },
+    })
+
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const addSpy = vi.spyOn(window, 'addEventListener')
+    const removeSpy = vi.spyOn(window, 'removeEventListener')
+
+    const wrapper = mount(ErrorBoundary, {
+      slots: { default: () => h(Bomb) },
+      global: { plugins: [router] },
+    })
+    const addedRejHandler = addSpy.mock.calls.find(([type]) => type === 'unhandledrejection')?.[1]
+    const addedErrHandler = addSpy.mock.calls.find(([type]) => type === 'error')?.[1]
+    expect(typeof addedRejHandler).toBe('function')
+    expect(typeof addedErrHandler).toBe('function')
+    expect(wrapper.find('[data-testid="healthy-slot"]').exists()).toBe(true)
+
+    // 1) 后台 unhandledrejection 与全局 error 事件均不得锁死页面（M5a）
+    const rejEvent =
+      typeof PromiseRejectionEvent === 'function'
+        ? new PromiseRejectionEvent('unhandledrejection', {
+            promise: Promise.resolve(),
+            reason: new Error('bg promise failed'),
+          })
+        : Object.assign(new Event('unhandledrejection'), { reason: new Error('bg promise failed') })
+    window.dispatchEvent(rejEvent)
+    window.dispatchEvent(new ErrorEvent('error', { message: 'global script error' }))
+    await flushPromises()
+    expect(wrapper.find('.error-page').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="healthy-slot"]').exists()).toBe(true)
+
+    // NIT #4：卸载必须移除与 addEventListener 完全相同的引用
+    wrapper.unmount()
+    expect(removeSpy).toHaveBeenCalledWith('unhandledrejection', addedRejHandler)
+    expect(removeSpy).toHaveBeenCalledWith('error', addedErrHandler)
+
+    // 2) 子组件渲染异常触发错误边界
+    shouldThrow.value = true
+    const Host = defineComponent({
+      setup() {
+        return () => h(ErrorBoundary, null, { default: () => h(Bomb) })
+      },
+    })
+    const hostWrapper = mount(Host, { global: { plugins: [router] } })
+    await flushPromises()
+    expect(hostWrapper.find('.error-page').exists()).toBe(true)
+
+    // 切路由前先把炸弹关掉，路由切换自动复位 hasError
+    shouldThrow.value = false
+    await router.push('/page-b')
+    await flushPromises()
+    expect(hostWrapper.find('.error-page').exists()).toBe(false)
+    expect(hostWrapper.find('[data-testid="healthy-slot"]').exists()).toBe(true)
+
+    // 再次触发错误后点「返回首页」也能直接复位并回首页
+    hostWrapper.unmount()
+    shouldThrow.value = true
+    const hostWrapper2 = mount(Host, { global: { plugins: [router] } })
+    await flushPromises()
+    expect(hostWrapper2.find('.error-page').exists()).toBe(true)
+
+    shouldThrow.value = false
+    await hostWrapper2.find('.btn--ghost').trigger('click')
+    await flushPromises()
+    expect(hostWrapper2.find('.error-page').exists()).toBe(false)
+    expect(router.currentRoute.value.path).toBe('/')
+
+    // M5b：已在 '/' 时发生错误，点击「返回首页」依然能复位恢复
+    hostWrapper2.unmount()
+    shouldThrow.value = true
+    const hostOnHome = mount(Host, { global: { plugins: [router] } })
+    await flushPromises()
+    expect(hostOnHome.find('.error-page').exists()).toBe(true)
+    shouldThrow.value = false
+    await hostOnHome.find('.btn--ghost').trigger('click')
+    await flushPromises()
+    expect(hostOnHome.find('.error-page').exists()).toBe(false)
+    expect(hostOnHome.find('[data-testid="healthy-slot"]').exists()).toBe(true)
+    hostOnHome.unmount()
+
+    // I5：无 router 上下文时安全挂载并可点击「返回首页」触发 resetError 恢复
+    shouldThrow.value = true
+    const noRouterWrapper = mount(Host)
+    await flushPromises()
+    expect(noRouterWrapper.find('.error-page').exists()).toBe(true)
+    shouldThrow.value = false
+    await noRouterWrapper.find('.btn--ghost').trigger('click')
+    await flushPromises()
+    expect(noRouterWrapper.find('.error-page').exists()).toBe(false)
+    expect(noRouterWrapper.find('[data-testid="healthy-slot"]').exists()).toBe(true)
+    noRouterWrapper.unmount()
+
+    consoleErrorSpy.mockRestore()
+    addSpy.mockRestore()
+    removeSpy.mockRestore()
   })
 })

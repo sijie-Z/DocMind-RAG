@@ -1,5 +1,9 @@
 import request from '@/utils/request'
-import { getToken } from '@/utils/auth'
+import {
+  consumeSSEStream,
+  createSSEFrameParser,
+  fetchWithAuthRefresh,
+} from '@/utils/streamClient'
 import { quotaMessageKey } from '@/utils/quotaI18n'
 import i18n from '@/locales'
 
@@ -271,33 +275,13 @@ export interface WorkflowSSEFrame {
  * 故不做 SSE 规范的多行 data 拼接）。坏 JSON 帧跳过（同 sseService 策略）。
  */
 export function createWorkflowSSEFrameParser() {
-  let buffer = ''
-  let currentEvent = 'message'
-
+  const parser = createSSEFrameParser<Record<string, unknown>>({
+    defaultEvent: 'message',
+    skipDoneSentinel: false,
+  })
   return {
     push(chunk: string): WorkflowSSEFrame[] {
-      buffer += chunk
-      const lines = buffer.split('\n')
-      buffer = lines.pop() || ''
-      const frames: WorkflowSSEFrame[] = []
-      for (const rawLine of lines) {
-        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
-        if (line.startsWith('event:')) {
-          currentEvent = line.slice(6).trim()
-          continue
-        }
-        if (line.startsWith('data:')) {
-          const jsonStr = line.slice(5).trim()
-          if (!jsonStr) continue
-          try {
-            frames.push({ event: currentEvent, data: JSON.parse(jsonStr) })
-          } catch {
-            // 坏帧跳过（与 sseService post() 的 catch 同策略）
-          }
-          currentEvent = 'message'
-        }
-      }
-      return frames
+      return parser.push(chunk).map((frame) => ({ event: frame.event, data: frame.data }))
     },
   }
 }
@@ -309,22 +293,20 @@ export const executeWorkflowStream = (
   onClose?: () => void,
 ) => {
   const abortController = new AbortController()
-  const parser = createWorkflowSSEFrameParser()
 
   const run = async () => {
     try {
-      // token 解析口径与 sseService.post 一致
-      const token = (localStorage.getItem('docmind_token') || localStorage.getItem('paicongming_token') || getToken())?.replace(/"/g, '')
-      const response = await fetch(`/api/v1/workflows/${id}/execute?stream=true`, {
+      const response = await fetchWithAuthRefresh(`/api/v1/workflows/${id}/execute?stream=true`, {
         method: 'POST',
         headers: {
           'Accept': 'text/event-stream',
           'Content-Type': 'application/json',
-          ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
         },
         body: JSON.stringify(inputData),
         signal: abortController.signal,
       })
+
+      if (abortController.signal.aborted) return
 
       if (!response.ok) {
         // 批次十四：429 配额用尽不是普通 HTTP 错误——解析后端 error_code/detail，
@@ -361,21 +343,22 @@ export const executeWorkflowStream = (
         return
       }
 
-      const reader = response.body?.getReader()
-      if (!reader) {
+      if (!response.body) {
         onEvent('error', { error: '响应体不可读（环境不支持流式读取）' })
         return
       }
 
-      const decoder = new TextDecoder()
-      for (;;) {
-        if (abortController.signal.aborted) { reader.cancel(); break }
-        const { done, value } = await reader.read()
-        if (done) break
-        for (const frame of parser.push(decoder.decode(value, { stream: true }))) {
-          onEvent(frame.event, frame.data as ExecutionResult | NodeResultItem)
-        }
-      }
+      await consumeSSEStream<ExecutionResult | NodeResultItem>(
+        response,
+        (frame) => {
+          onEvent(frame.event, frame.data)
+        },
+        {
+          defaultEvent: 'message',
+          skipDoneSentinel: false,
+          signal: abortController.signal,
+        },
+      )
     } catch {
       // abort 或网络异常：静默结束（未识别帧交 onEvent 语义处理；
       // 业务级失败由后端以 `event: error` 帧下发，经 onEvent 派发）

@@ -42,6 +42,7 @@ export function useChatSend(
   debugEnabled?: { value: boolean },
   debugData?: { value: RetrievalDebugData | null },
   getGeneration: () => string = () => '',
+  selectedKnowledgeBaseId?: { value: string | null },
 ) {
   const message = useDedupedMessage()
   const { t } = useI18n()
@@ -66,6 +67,7 @@ export function useChatSend(
   // E3：当前活动流的落屏节流器（同一时刻至多一个流）。stopGeneration 时冲刷
   // 挂起的一帧，组件卸载时取消，避免尾部内容丢失或在卸载后写入状态。
   let activeStream: { flush: () => void; cancel: () => void } | null = null
+  let activeSendSeq = 0
 
   // 停止按钮最短可见窗口（见 MIN_STOP_BUTTON_VISIBLE_MS）：仅影响按钮是否渲染，
   // 不拖延 isLoading / 终态内容落屏，产品语义（生成态判定）保持不变。
@@ -135,6 +137,24 @@ export function useChatSend(
     return parts.join('\n\n---\n\n')
   }
 
+  const resolveAttachmentId = (file: AttachedFile): string | undefined => {
+    const id = file.id || (file as { fileId?: string }).fileId
+    return typeof id === 'string' && id.trim() ? id : undefined
+  }
+
+  const collectReadyFileIds = (files: AttachedFile[]): string[] => {
+    const seen = new Set<string>()
+    for (const f of files) {
+      if (f.status !== 'done') continue
+      const id = resolveAttachmentId(f)
+      if (id) seen.add(id)
+    }
+    for (const id of attachedFileIds.value) {
+      if (typeof id === 'string' && id.trim()) seen.add(id)
+    }
+    return Array.from(seen)
+  }
+
   const handleSSESend = async (
     preprocessedMessage?: string,
     options?: { regenerateTarget?: ChatMessage }
@@ -146,13 +166,15 @@ export function useChatSend(
     const ownsGeneration = () => generation === getGeneration()
     let userMessage = preprocessedMessage ?? inputMessage.value.trim()
     const currentFiles = [...attachedFiles.value]
+    const readyFileIds = collectReadyFileIds(currentFiles)
     const hasParsedContent = currentFiles.some(f => f.parsedContent)
 
     // 如果有即时解析的文件但用户没打字，自动生成提示
-    if (!userMessage && (attachedFileIds.value.length > 0 || hasParsedContent)) {
-      userMessage = t('chat.analyzeFiles', { n: currentFiles.length })
+    if (!userMessage && (readyFileIds.length > 0 || hasParsedContent)) {
+      userMessage = t('chat.analyzeFiles', { n: Math.max(currentFiles.length, readyFileIds.length) })
     }
     if (!userMessage) return
+    const sendSeq = ++activeSendSeq
 
     // 只有没经过 handleSend 预处理的消息才在这里注入文件内容
     if (!preprocessedMessage) {
@@ -211,10 +233,10 @@ export function useChatSend(
       regenerateTarget.sources = undefined
     }
     let terminalReceived = false
-    // 同一 generation 内也可能存在被 Stop 中止、因重试退避而迟到的旧流；
-    // 只有仍持有当前 regenerate 占位（普通发送恒真）的流可以改 UI。
+    // 同一 generation 内也可能存在被 Stop 中止、因重试退避或 abort 返回 false 而迟到的旧流；
+    // 只有仍持有当前 sendSeq 与 regenerate 占位的流可以改 UI。
     const ownsActiveStream = () =>
-      !isRegenerate || activeRegenerate?.placeholderId === aiMsgId
+      sendSeq === activeSendSeq && (!isRegenerate || activeRegenerate?.placeholderId === aiMsgId)
 
     sseService.off('chunk')
     sseService.off('message')
@@ -433,10 +455,11 @@ export function useChatSend(
       const sent = await sseService.post('stream', {
         content: userMessage,
         conversationId: chatStore.currentConversation?.id,
-        fileIds: currentFiles.filter(f => f.status === 'done' && f.id).map(f => f.id!),
+        fileIds: readyFileIds,
         // issue #508：Chat 不再发送 useAgent（深度分析已迁至 /agent 工作台）。
         // 旧客户端若仍发 useAgent=true，后端显式返回 DEEP_ANALYSIS_MOVED_TO_AGENT。
         debug: debugEnabled?.value ?? false,
+        ...(selectedKnowledgeBaseId?.value ? { knowledgeBaseId: selectedKnowledgeBaseId.value } : {}),
         payload: {
           strictMode: strictMode.value,
           privacyMode: privacyMode.value,
@@ -498,12 +521,13 @@ export function useChatSend(
     }
 
     const currentFiles = [...attachedFiles.value]
+    const readyFileIds = collectReadyFileIds(currentFiles)
     const hasParsedContent = currentFiles.some(f => f.parsedContent)
-    const hasFileIds = currentFiles.some(f => f.status === 'done' && f.id)
+    const hasFileIds = readyFileIds.length > 0
 
     let userMessage = inputMessage.value.trim()
     if (!userMessage && (hasFileIds || hasParsedContent)) {
-      userMessage = t('chat.analyzeFiles', { n: currentFiles.length })
+      userMessage = t('chat.analyzeFiles', { n: Math.max(currentFiles.length, readyFileIds.length) })
     } else if (!userMessage && currentFiles.length > 0 && !hasFileIds && !hasParsedContent) {
       message.warning(t('chat.attachmentsNotReady'))
       return
@@ -546,13 +570,22 @@ export function useChatSend(
     armStopButtonWindow()
 
     try {
-      const sent = wsService.send(
-        userMessage,
-        chatStore.currentConversation?.id,
-        currentFiles.filter(f => f.status === 'done' && f.id).map(f => f.id!),
-        strictMode.value,
-        privacyMode.value
-      )
+      const sent = selectedKnowledgeBaseId?.value
+        ? wsService.send(
+            userMessage,
+            chatStore.currentConversation?.id,
+            readyFileIds,
+            strictMode.value,
+            privacyMode.value,
+            selectedKnowledgeBaseId.value,
+          )
+        : wsService.send(
+            userMessage,
+            chatStore.currentConversation?.id,
+            readyFileIds,
+            strictMode.value,
+            privacyMode.value,
+          )
       if (!sent) {
         // Keep a more specific terminal error (e.g. ORG_TOKEN_QUOTA_EXCEEDED)
         // emitted by sseService; `post` returns false for those as well.
@@ -598,9 +631,10 @@ export function useChatSend(
   }
 
   const resetSendState = () => {
-    // 取消当前页面的落屏帧和网络流；事件回调另有 generation 门，abort 不是唯一防线。
+    // 取消当前页面的落屏帧和网络流；事件回调另有 generation 与 sendSeq 门，abort 不是唯一防线。
     activeStream?.cancel()
     activeStream = null
+    activeSendSeq += 1
     sseService.abort()
     hideStopButton()
     isLoading.value = false
@@ -620,6 +654,7 @@ export function useChatSend(
     // E3：手动停止时冲刷挂起的一帧（节流窗口内累积的内容不丢），再中止传输
     activeStream?.flush()
     activeStream = null
+    activeSendSeq += 1
     sseService.abort()
     wsService.sendStop()
     // E7：仅在实际生成中停止时给最后一条 assistant 消息打「已停止」标记
@@ -632,8 +667,8 @@ export function useChatSend(
     isLoading.value = false
     isRetrieving.value = false
     if (useSSE.value) sseStatus.value = 'idle'
-    // abort 会让 sseService.post 正常返回；必须在这里恢复被隐藏的旧答案，
-    // 否则停止生成后旧气泡永久空白。
+    // abort 会让 sseService.post 返回 false（由 activeSendSeq 围栏拦截）；必须在这里
+    // 恢复被隐藏的旧答案，否则停止生成后旧气泡永久空白。
     cleanupActiveRegenerate()
   }
 
@@ -642,6 +677,7 @@ export function useChatSend(
     // E3：取消挂起的节流落屏，避免卸载后写状态
     activeStream?.cancel()
     activeStream = null
+    activeSendSeq += 1
     hideStopButton()
     sseService.abort()
     sseService.off('chunk')

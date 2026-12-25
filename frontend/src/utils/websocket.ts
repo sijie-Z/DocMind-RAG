@@ -31,6 +31,7 @@ interface WebSocketMessage {
   messageId?: string
   sources?: WebSocketSource[]
   fileIds?: string[]
+  knowledgeBaseId?: string | null
   payload?: Record<string, unknown>
   is_cached?: boolean
 }
@@ -175,8 +176,15 @@ class WebSocketService {
     this.messageHandlers.delete(event)
   }
 
-  // 传递 fileIds, strictMode 和 privacyMode 参数给后端
-  send(message: string, conversationId?: number | string, fileIds?: string[], strictMode: boolean = false, privacyMode: boolean = true) {
+  // 传递 fileIds, strictMode, privacyMode 和可选 knowledgeBaseId 参数给后端
+  send(
+    message: string,
+    conversationId?: number | string,
+    fileIds?: string[],
+    strictMode: boolean = false,
+    privacyMode: boolean = true,
+    knowledgeBaseId?: string | null,
+  ) {
     if (this.connectionStatus !== 'connected' || !this.ws) {
       // WebSocket not connected
       return false
@@ -188,7 +196,8 @@ class WebSocketService {
         content: message,
         conversationId,
         fileIds: fileIds || [],
-        payload: { strictMode, privacyMode }
+        payload: { strictMode, privacyMode },
+        ...(knowledgeBaseId ? { knowledgeBaseId } : {}),
       }
       this.ws.send(JSON.stringify(messageData))
       return true

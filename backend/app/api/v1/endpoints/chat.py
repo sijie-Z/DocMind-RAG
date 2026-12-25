@@ -12,6 +12,7 @@ from fastapi import (
     Depends,
     File,
     Form,
+    HTTPException,
     Query,
     Request,
     Response,
@@ -1216,10 +1217,39 @@ async def websocket_endpoint(
                 payload_data = msg_data.get("payload", {})
                 # B3：payload.systemPrompt 是历史死字段（后端从未读取，前端已停发）。
                 # 旧客户端若仍携带，继续忽略；勿接线。
-                strict_mode = payload_data.get("strictMode", False)
-                privacy_mode = payload_data.get("privacyMode", True)
+                strict_mode = (
+                    payload_data.get("strictMode", False)
+                    if isinstance(payload_data, dict)
+                    else False
+                )
+                privacy_mode = (
+                    payload_data.get("privacyMode", True)
+                    if isinstance(payload_data, dict)
+                    else True
+                )
                 # 重新生成走与 SSE 相同的原地替换契约；内容以库中 user 行为准。
                 regenerate = bool(msg_data.get("regenerate", False))
+                raw_kb_id = msg_data.get("knowledgeBaseId")
+                if raw_kb_id is None and isinstance(payload_data, dict):
+                    raw_kb_id = payload_data.get("knowledgeBaseId")
+                if raw_kb_id is not None and (
+                    not isinstance(raw_kb_id, str) or len(raw_kb_id) > 64
+                ):
+                    await manager.send_personal_message(
+                        json.dumps(
+                            {
+                                "type": "error",
+                                "content": "目标知识库参数无效",
+                                "conversationId": current_conv_id or "",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        websocket,
+                    )
+                    continue
+                knowledge_base_id = (
+                    raw_kb_id.strip() if isinstance(raw_kb_id, str) and raw_kb_id.strip() else None
+                )
 
                 if not user_content and not regenerate:
                     continue
@@ -1298,6 +1328,7 @@ async def websocket_endpoint(
                                 llm_resolution.model if llm_resolution.source == "user" else None
                             ),
                             cache_scope=llm_cache_scope,
+                            knowledge_base_id=knowledge_base_id,
                         )
                     )
 
@@ -1652,6 +1683,19 @@ async def chat_stream_endpoint(
     # 防御式读取：直接调用端点的测试替身可能没有 headers 属性。
     replay_headers = getattr(request, "headers", None)
     is_replay_request = bool(replay_headers.get("Last-Event-ID") if replay_headers else None)
+    payload_kb: str | None = None
+    if (
+        body.knowledgeBaseId is None
+        and isinstance(body.payload, dict)
+        and "knowledgeBaseId" in body.payload
+    ):
+        raw_payload_kb = body.payload.get("knowledgeBaseId")
+        if raw_payload_kb is not None and (
+            not isinstance(raw_payload_kb, str) or len(raw_payload_kb) > 64
+        ):
+            raise HTTPException(status_code=422, detail="目标知识库参数无效")
+        payload_kb = raw_payload_kb
+    effective_kb_id = body.knowledgeBaseId if body.knowledgeBaseId is not None else payload_kb
     is_deep_analysis_redirect = DEEP_ANALYSIS_GUARD_ENABLED and body.useAgent
     if not is_replay_request and not is_deep_analysis_redirect:
         await organization_settings_service.ensure_monthly_quota(
@@ -2208,6 +2252,7 @@ async def chat_stream_endpoint(
                             llm_resolution.model if llm_resolution.source == "user" else None
                         ),
                         cache_scope=llm_cache_scope,
+                        knowledge_base_id=effective_kb_id,
                     )
                 )
 

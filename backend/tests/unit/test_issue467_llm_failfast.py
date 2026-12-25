@@ -377,3 +377,641 @@ async def test_post_connect_transport_error_is_retried_not_unreachable(monkeypat
     healthy = _RecordingClient([object()])
     await create_chat_completion(healthy, read_timeout=8.0, model="m", messages=[])
     assert healthy.attempts == 1
+
+
+# ── Phase 1A：统一 LLMGateway 契约 ────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_gateway_utility_tier_disables_thinking_for_deepseek_thinking_models_only():
+    """utility 档只对支持 thinking 参数的模型注入 disabled，不污染其它模型或入参字典。"""
+    from app.core.llm_gateway import gateway_chat_completion
+
+    captured: list[dict] = []
+
+    async def _transport(
+        _client, *, read_timeout, allow_failover=True, attribution_sink=None, **kw
+    ):
+        captured.append(kw)
+        return SimpleNamespace(usage=None)
+
+    caller_extra = {"custom": "keep-me"}
+    for model in (
+        "deepseek-v4-flash",
+        "deepseek-flash",
+        "deepseek-reasoner",
+        "deepseek-r1",
+        "deepseek/deepseek-v4-flash",
+    ):
+        await gateway_chat_completion(
+            object(),
+            read_timeout=5.0,
+            tier="utility",
+            _transport=_transport,
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            extra_body=caller_extra,
+        )
+    assert caller_extra == {"custom": "keep-me"}, "不得原地修改调用方传入的 extra_body"
+    assert len(captured) == 5
+    for call_kwargs in captured:
+        assert call_kwargs["extra_body"] == {
+            "custom": "keep-me",
+            "thinking": {"type": "disabled"},
+        }
+
+    captured.clear()
+    for non_thinking_model in ("deepseek-chat", "gpt-4o", "test-model"):
+        await gateway_chat_completion(
+            object(),
+            read_timeout=5.0,
+            tier="utility",
+            _transport=_transport,
+            model=non_thinking_model,
+            messages=[{"role": "user", "content": "hi"}],
+        )
+    for call_kwargs in captured:
+        assert "extra_body" not in call_kwargs, (
+            f"非推理模型 {call_kwargs['model']} 不得被强塞 extra_body.thinking"
+        )
+
+
+@pytest.mark.asyncio
+async def test_gateway_reasoning_tier_enables_thinking_and_respects_explicit_override():
+    from app.core.llm_gateway import gateway_chat_completion
+
+    captured: list[dict] = []
+
+    async def _transport(
+        _client, *, read_timeout, allow_failover=True, attribution_sink=None, **kw
+    ):
+        captured.append(kw)
+        return SimpleNamespace(usage=None)
+
+    await gateway_chat_completion(
+        object(),
+        read_timeout=5.0,
+        tier="reasoning",
+        _transport=_transport,
+        model="deepseek-v4-flash",
+        messages=[{"role": "user", "content": "solve"}],
+    )
+    assert captured[0]["extra_body"] == {"thinking": {"type": "enabled"}}
+
+    explicit = {"thinking": {"type": "disabled"}}
+    await gateway_chat_completion(
+        object(),
+        read_timeout=5.0,
+        tier="reasoning",
+        _transport=_transport,
+        model="deepseek-v4-flash",
+        messages=[{"role": "user", "content": "solve"}],
+        extra_body=explicit,
+    )
+    assert captured[1]["extra_body"] == {"thinking": {"type": "disabled"}}
+
+    await gateway_chat_completion(
+        object(),
+        read_timeout=5.0,
+        tier="standard",
+        _transport=_transport,
+        model="deepseek-v4-flash",
+        messages=[{"role": "user", "content": "chat"}],
+    )
+    assert "extra_body" not in captured[2], "standard 档不得向推理模型强塞 extra_body.thinking"
+
+
+def test_gateway_extract_usage_metrics_deepseek_and_openai_cache():
+    from app.core.llm_gateway import extract_usage_metrics
+
+    ds_resp = SimpleNamespace(
+        usage=SimpleNamespace(
+            prompt_tokens=1000,
+            completion_tokens=50,
+            total_tokens=1050,
+            prompt_cache_hit_tokens=800,
+            prompt_cache_miss_tokens=200,
+            completion_tokens_details=SimpleNamespace(reasoning_tokens=30),
+        )
+    )
+    ds_metrics = extract_usage_metrics(ds_resp)
+    assert ds_metrics.prompt_tokens == 1000
+    assert ds_metrics.completion_tokens == 50
+    assert ds_metrics.total_tokens == 1050
+    assert ds_metrics.cached_prompt_tokens == 800
+    assert ds_metrics.uncached_prompt_tokens == 200
+    assert ds_metrics.reasoning_tokens == 30
+    assert ds_metrics.cache_hit_ratio == pytest.approx(0.8)
+
+    oai_resp = SimpleNamespace(
+        usage={
+            "prompt_tokens": 500,
+            "completion_tokens": 40,
+            "total_tokens": 540,
+            "prompt_tokens_details": {"cached_tokens": 300},
+        }
+    )
+    oai_metrics = extract_usage_metrics(oai_resp)
+    assert oai_metrics.cached_prompt_tokens == 300
+    assert oai_metrics.uncached_prompt_tokens == 200
+    assert oai_metrics.cache_hit_ratio == pytest.approx(0.6)
+
+
+def test_gateway_extract_usage_metrics_defensive_edges():
+    from unittest.mock import MagicMock
+
+    from app.core.llm_gateway import UsageMetrics, extract_usage_metrics, resolve_model_profile
+
+    assert extract_usage_metrics(None) == UsageMetrics()
+    assert extract_usage_metrics(SimpleNamespace(usage=None)) == UsageMetrics()
+    mock_metrics = extract_usage_metrics(MagicMock())
+    assert mock_metrics == UsageMetrics()
+    assert mock_metrics.cache_hit_ratio == 0.0
+
+    # bool (subclass of int!) and negative ints rejected
+    dirty = SimpleNamespace(
+        usage=SimpleNamespace(
+            prompt_tokens=True,
+            completion_tokens=-7,
+            prompt_cache_hit_tokens=True,
+            prompt_cache_miss_tokens=-3,
+            completion_tokens_details=SimpleNamespace(reasoning_tokens=True),
+        )
+    )
+    assert extract_usage_metrics(dirty) == UsageMetrics()
+
+    # Object-style prompt_tokens_details + ds_hit=0 default + overflow clamping
+    obj_oai = SimpleNamespace(
+        usage=SimpleNamespace(
+            prompt_tokens=100,
+            completion_tokens=25,
+            prompt_cache_hit_tokens=0,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=150),
+        )
+    )
+    m = extract_usage_metrics(obj_oai)
+    assert m.total_tokens == 125
+    assert m.cached_prompt_tokens == 100
+    assert m.uncached_prompt_tokens == 0
+    assert m.cache_hit_ratio == pytest.approx(1.0)
+
+    assert resolve_model_profile(MagicMock()).family == "generic"
+    assert resolve_model_profile(123).family == "generic"  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_gateway_stream_injects_include_usage_and_falls_back_on_400():
+    from app.core.llm_gateway import gateway_chat_completion
+
+    calls: list[dict] = []
+
+    async def _transport(
+        _client, *, read_timeout, allow_failover=True, attribution_sink=None, **kw
+    ):
+        calls.append(dict(kw))
+        if len(calls) == 1:
+            raise openai.BadRequestError(
+                "Unrecognized request argument supplied: stream_options",
+                response=httpx.Response(400, request=_request()),
+                body=None,
+            )
+        return "fallback-stream-ok"
+
+    res = await gateway_chat_completion(
+        object(),
+        read_timeout=10.0,
+        tier="standard",
+        _transport=_transport,
+        model="custom-compat-model",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+    )
+    assert res == "fallback-stream-ok"
+    assert len(calls) == 2
+    assert calls[0].get("stream_options") == {"include_usage": True}
+    assert "stream_options" not in calls[1]
+
+
+@pytest.mark.asyncio
+async def test_gateway_stream_options_and_thinking_400_guards():
+    from app.core.llm_gateway import gateway_chat_completion
+
+    calls: list[dict] = []
+
+    async def _ok_transport(_c, *, read_timeout, allow_failover=True, attribution_sink=None, **kw):
+        calls.append(dict(kw))
+        return "ok"
+
+    # (1) non-streaming must NOT inject stream_options
+    await gateway_chat_completion(
+        object(), read_timeout=5.0, _transport=_ok_transport, model="gpt-4o", messages=[]
+    )
+    assert "stream_options" not in calls[-1]
+
+    # (2) include_stream_usage=False must NOT inject stream_options
+    await gateway_chat_completion(
+        object(),
+        read_timeout=5.0,
+        include_stream_usage=False,
+        _transport=_ok_transport,
+        model="gpt-4o",
+        messages=[],
+        stream=True,
+    )
+    assert "stream_options" not in calls[-1]
+
+    # (3) caller-supplied stream_options must NOT be overwritten or retried on 400
+    explicit_calls = 0
+
+    async def _fail_400_stream_opts(
+        _c, *, read_timeout, allow_failover=True, attribution_sink=None, **kw
+    ):
+        nonlocal explicit_calls
+        explicit_calls += 1
+        assert kw["stream_options"] == {"include_usage": False}
+        raise openai.BadRequestError(
+            "invalid stream_options", response=httpx.Response(400, request=_request()), body=None
+        )
+
+    with pytest.raises(openai.BadRequestError):
+        await gateway_chat_completion(
+            object(),
+            read_timeout=5.0,
+            _transport=_fail_400_stream_opts,
+            model="gpt-4o",
+            messages=[],
+            stream=True,
+            stream_options={"include_usage": False},
+        )
+    assert explicit_calls == 1
+
+    # (4) unrelated 400 and (5) 500 mentioning stream_options must NOT retry
+    for exc in (
+        openai.BadRequestError(
+            "context_length_exceeded", response=httpx.Response(400, request=_request()), body=None
+        ),
+        openai.InternalServerError(
+            "upstream stream_options failure",
+            response=httpx.Response(500, request=_request()),
+            body=None,
+        ),
+    ):
+        attempts = 0
+
+        async def _fail(
+            _c, *, read_timeout, allow_failover=True, attribution_sink=None, _exc=exc, **kw
+        ):
+            nonlocal attempts
+            attempts += 1
+            raise _exc
+
+        with pytest.raises(openai.APIStatusError):
+            await gateway_chat_completion(
+                object(),
+                read_timeout=5.0,
+                _transport=_fail,
+                model="gpt-4o",
+                messages=[],
+                stream=True,
+            )
+        assert attempts == 1, f"Must not retry on {exc.status_code}: {exc}"
+
+    # (6) Ollama/non-DeepSeek endpoint rejecting gateway-injected thinking falls back once
+    think_calls: list[dict] = []
+
+    async def _reject_thinking_once(
+        _c, *, read_timeout, allow_failover=True, attribution_sink=None, **kw
+    ):
+        think_calls.append(dict(kw))
+        if len(think_calls) == 1:
+            raise openai.BadRequestError(
+                "Unknown field: thinking",
+                response=httpx.Response(400, request=_request()),
+                body=None,
+            )
+        return "thinking-fallback-ok"
+
+    res_think = await gateway_chat_completion(
+        object(),
+        read_timeout=5.0,
+        tier="utility",
+        _transport=_reject_thinking_once,
+        model="deepseek-r1:7b",
+        messages=[{"role": "user", "content": "hi"}],
+        extra_body={"keep": "val"},
+    )
+    assert res_think == "thinking-fallback-ok"
+    assert len(think_calls) == 2
+    assert think_calls[0]["extra_body"] == {"keep": "val", "thinking": {"type": "disabled"}}
+    assert think_calls[1]["extra_body"] == {"keep": "val"}
+
+    # (7) caller-supplied thinking must NOT trigger retry on 400
+    caller_think_attempts = 0
+
+    async def _reject_caller_thinking(
+        _c, *, read_timeout, allow_failover=True, attribution_sink=None, **kw
+    ):
+        nonlocal caller_think_attempts
+        caller_think_attempts += 1
+        raise openai.BadRequestError(
+            "Unknown field: thinking", response=httpx.Response(400, request=_request()), body=None
+        )
+
+    with pytest.raises(openai.BadRequestError):
+        await gateway_chat_completion(
+            object(),
+            read_timeout=5.0,
+            tier="utility",
+            _transport=_reject_caller_thinking,
+            model="deepseek-r1:7b",
+            messages=[{"role": "user", "content": "hi"}],
+            extra_body={"thinking": {"type": "enabled"}},
+        )
+    assert caller_think_attempts == 1
+
+    # (8) unrelated HTTP 400 when gateway injected thinking must NOT retry (kills I-NEW-1 mutant)
+    unrelated_think_attempts = 0
+
+    async def _reject_unrelated_400(
+        _c, *, read_timeout, allow_failover=True, attribution_sink=None, **kw
+    ):
+        nonlocal unrelated_think_attempts
+        unrelated_think_attempts += 1
+        raise openai.BadRequestError(
+            "context_length_exceeded",
+            response=httpx.Response(400, request=_request()),
+            body=None,
+        )
+
+    with pytest.raises(openai.BadRequestError):
+        await gateway_chat_completion(
+            object(),
+            read_timeout=5.0,
+            tier="utility",
+            _transport=_reject_unrelated_400,
+            model="deepseek-r1:7b",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+    assert unrelated_think_attempts == 1
+
+    # (9) sole-key thinking removal on 400 drops extra_body completely instead of sending {}
+    sole_think_calls: list[dict] = []
+
+    async def _reject_sole_thinking_once(
+        _c, *, read_timeout, allow_failover=True, attribution_sink=None, **kw
+    ):
+        sole_think_calls.append(dict(kw))
+        if len(sole_think_calls) == 1:
+            raise openai.BadRequestError(
+                "Unknown field: thinking",
+                response=httpx.Response(400, request=_request()),
+                body=None,
+            )
+        return "sole-thinking-fallback-ok"
+
+    res_sole = await gateway_chat_completion(
+        object(),
+        read_timeout=5.0,
+        tier="utility",
+        _transport=_reject_sole_thinking_once,
+        model="deepseek-r1:7b",
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    assert res_sole == "sole-thinking-fallback-ok"
+    assert len(sole_think_calls) == 2
+    assert sole_think_calls[0]["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert "extra_body" not in sole_think_calls[1]
+
+
+@pytest.mark.asyncio
+async def test_gateway_enforces_byok_no_failover_and_eval_call_sites(monkeypatch):
+    import json as _json
+
+    from app.core.llm_failures import mark_user_llm_client
+    from app.core.llm_gateway import gateway_chat_completion
+    from app.rag.evaluator import EvalJudgeUnavailableError, RAGEvaluator
+    from app.services.rubric_eval_service import RubricJudgeUnavailableError, make_llm_verdict_fn
+
+    llm_failfast_mod._provider_unavailable_until.clear()
+    llm_failfast_mod._provider_clients.clear()
+    llm_failfast_mod._failover_parse_cache.clear()
+    try:
+        # (1) gateway_chat_completion enforces allow_failover=False for marked user client
+        seen_allow: list[bool] = []
+
+        async def _capture_meta(
+            _c, *, read_timeout, allow_failover=True, attribution_sink=None, **kw
+        ):
+            seen_allow.append(allow_failover)
+            return "ok"
+
+        byok = _RecordingClient([_status_error(503)])
+        mark_user_llm_client(byok)
+        await gateway_chat_completion(
+            byok,
+            read_timeout=5.0,
+            tier="utility",
+            allow_failover=True,
+            _transport=_capture_meta,
+            model="deepseek-v4-flash",
+            messages=[{"role": "user", "content": "secret prompt"}],
+        )
+        assert seen_allow == [False], "个人模型客户端必须强制 allow_failover=False"
+
+        # (2) Real failover enabled: RAGEvaluator & make_llm_verdict_fn must NOT reach backup
+        monkeypatch.setattr(settings, "LLM_FAILOVER_ENABLED", True)
+        monkeypatch.setattr(
+            settings,
+            "LLM_FAILOVER_CHAIN",
+            _json.dumps(
+                [
+                    {
+                        "name": "backup",
+                        "base_url": "http://backup.invalid/v1",
+                        "api_key": "sk-backup",
+                        "model": "gpt-4o-mini",
+                    }
+                ]
+            ),
+        )
+        monkeypatch.setattr(settings, "LLM_TRANSIENT_MAX_RETRIES", 0)
+        backup_client = _RecordingClient([SimpleNamespace(choices=[], usage=None)])
+        monkeypatch.setattr(llm_failfast_mod, "_get_provider_client", lambda _p: backup_client)
+
+        evaluator = RAGEvaluator(client=byok, model="deepseek-v4-flash")
+        with pytest.raises(EvalJudgeUnavailableError):
+            await evaluator._score("private evaluation prompt")
+        assert backup_client.attempts == 0
+        assert byok.attempts == 1
+
+        verdict_fn = make_llm_verdict_fn(byok, "deepseek-v4-flash")
+        with pytest.raises(RubricJudgeUnavailableError):
+            await verdict_fn(
+                {"answer": "private candidate answer"},
+                [{"key": "q1", "question": "Does it comply?", "strictness": "neutral"}],
+            )
+        assert backup_client.attempts == 0
+        assert byok.attempts == 2
+    finally:
+        llm_failfast_mod._provider_unavailable_until.clear()
+        llm_failfast_mod._provider_clients.clear()
+        llm_failfast_mod._failover_parse_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_gateway_failover_adapts_deepseek_fields_for_backup_model(monkeypatch):
+    import json as _json
+
+    from app.core.llm_gateway import gateway_chat_completion, normalize_assistant_tool_message
+
+    llm_failfast_mod._provider_unavailable_until.clear()
+    llm_failfast_mod._provider_clients.clear()
+    llm_failfast_mod._failover_parse_cache.clear()
+    try:
+        monkeypatch.setattr(settings, "LLM_FAILOVER_ENABLED", True)
+        monkeypatch.setattr(settings, "LLM_TRANSIENT_MAX_RETRIES", 0)
+
+        primary = _RecordingClient([_status_error(503)] * 3)
+        backup_oai = _RecordingClient(["ok-from-openai", "ok-from-openai-no-extra"])
+        backup_ds = _RecordingClient(["ok-from-deepseek"])
+
+        messages = [
+            {"role": "user", "content": "hi"},
+            normalize_assistant_tool_message(
+                [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
+                reasoning_content="internal chain",
+            ),
+            {"role": "tool", "tool_call_id": "c1", "content": "obs"},
+        ]
+
+        # Non-DeepSeek backup must strip extra_body.thinking AND reasoning_content from messages
+        monkeypatch.setattr(
+            settings,
+            "LLM_FAILOVER_CHAIN",
+            _json.dumps(
+                [
+                    {
+                        "name": "openai-backup",
+                        "base_url": "http://oai.invalid/v1",
+                        "api_key": "sk-oai",
+                        "model": "gpt-4o-mini",
+                    }
+                ]
+            ),
+        )
+        monkeypatch.setattr(llm_failfast_mod, "_get_provider_client", lambda _p: backup_oai)
+
+        res_oai = await gateway_chat_completion(
+            primary,
+            read_timeout=5.0,
+            tier="utility",
+            model="deepseek-v4-flash",
+            messages=messages,
+            extra_body={"custom": 1},
+        )
+        assert res_oai == "ok-from-openai"
+        assert primary.create_calls[0]["extra_body"] == {
+            "custom": 1,
+            "thinking": {"type": "disabled"},
+        }
+        assert primary.create_calls[0]["messages"][1]["reasoning_content"] == "internal chain"
+        assert backup_oai.create_calls[0]["extra_body"] == {"custom": 1}
+        assert "thinking" not in backup_oai.create_calls[0]["extra_body"]
+        assert "reasoning_content" not in backup_oai.create_calls[0]["messages"][1]
+
+        res_oai_sole = await gateway_chat_completion(
+            primary,
+            read_timeout=5.0,
+            tier="utility",
+            model="deepseek-v4-flash",
+            messages=messages,
+        )
+        assert res_oai_sole == "ok-from-openai-no-extra"
+        assert primary.create_calls[1]["extra_body"] == {"thinking": {"type": "disabled"}}
+        assert "extra_body" not in backup_oai.create_calls[1]
+
+        # DeepSeek thinking backup preserves extra_body.thinking AND reasoning_content
+        llm_failfast_mod._provider_unavailable_until.clear()
+        llm_failfast_mod._failover_parse_cache.clear()
+        monkeypatch.setattr(
+            settings,
+            "LLM_FAILOVER_CHAIN",
+            _json.dumps(
+                [
+                    {
+                        "name": "ds-backup",
+                        "base_url": "http://ds.invalid/v1",
+                        "api_key": "sk-ds",
+                        "model": "deepseek-reasoner",
+                    }
+                ]
+            ),
+        )
+        monkeypatch.setattr(llm_failfast_mod, "_get_provider_client", lambda _p: backup_ds)
+
+        res_ds = await gateway_chat_completion(
+            primary,
+            read_timeout=5.0,
+            tier="utility",
+            model="deepseek-v4-flash",
+            messages=messages,
+        )
+        assert res_ds == "ok-from-deepseek"
+        assert backup_ds.create_calls[0]["extra_body"] == {"thinking": {"type": "disabled"}}
+        assert backup_ds.create_calls[0]["messages"][1]["reasoning_content"] == "internal chain"
+    finally:
+        llm_failfast_mod._provider_unavailable_until.clear()
+        llm_failfast_mod._provider_clients.clear()
+        llm_failfast_mod._failover_parse_cache.clear()
+
+
+def test_utility_call_sites_route_through_llm_gateway():
+    import ast
+    from pathlib import Path
+
+    backend_root = Path(__file__).resolve().parents[2]
+    expected_utility_call_counts = {
+        "app/rag/query_processor.py": 4,
+        "app/rag/reranker.py": 1,
+        "app/rag/evaluator.py": 1,
+        "app/services/document_parser.py": 1,
+        "app/services/session_fork_service.py": 1,
+        "app/services/graph_rag_service.py": 2,
+        "app/services/rubric_eval_service.py": 2,
+        "app/agent/context.py": 1,
+        "app/agent/tools/translation.py": 1,
+        "app/agent/core_tools.py": 4,
+    }
+
+    def _is_raw_create(node: ast.Call) -> bool:
+        if not isinstance(node.func, ast.Attribute) or node.func.attr != "create":
+            return False
+        comp = node.func.value
+        if not isinstance(comp, ast.Attribute) or comp.attr != "completions":
+            return False
+        chat = comp.value
+        return isinstance(chat, ast.Attribute) and chat.attr == "chat"
+
+    for rel, expected_count in expected_utility_call_counts.items():
+        tree = ast.parse((backend_root / rel).read_text(encoding="utf-8"))
+        gw_calls: list[ast.Call] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            assert not _is_raw_create(node), f"{rel}:{node.lineno} raw chat.completions.create"
+            assert not (
+                isinstance(node.func, ast.Name) and node.func.id == "create_chat_completion"
+            ), f"{rel}:{node.lineno} bypassed gateway_chat_completion via create_chat_completion"
+            if isinstance(node.func, ast.Name) and node.func.id == "gateway_chat_completion":
+                gw_calls.append(node)
+
+        assert len(gw_calls) == expected_count, (
+            f"{rel}: expected {expected_count} gateway_chat_completion calls, got {len(gw_calls)}"
+        )
+        for call in gw_calls:
+            tier_kw = next((kw for kw in call.keywords if kw.arg == "tier"), None)
+            assert (
+                tier_kw is not None
+                and isinstance(tier_kw.value, ast.Constant)
+                and tier_kw.value.value == "utility"
+            ), f"{rel}:{call.lineno} must pass tier='utility'"

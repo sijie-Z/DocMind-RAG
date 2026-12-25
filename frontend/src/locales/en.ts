@@ -447,6 +447,8 @@ export default {
     },
     defaultTitle: 'New Chat',
     confirmDelete: 'Are you sure you want to delete this conversation?',
+    allKnowledgeBases: 'All knowledge bases',
+    selectKnowledgeBase: 'Select knowledge base',
     sseError: 'SSE Error',
     userLlmRequestFailed: 'Personal model request failed. Check the API key / base URL in Settings → Preferences → AI model settings, or try again later.',
     sseWarning: 'Server notice: this response may be incomplete',
@@ -844,6 +846,7 @@ export default {
     dragHint: 'Supports PDF, Word, TXT, Markdown, images and more',
     fileTitle: 'Title (Optional)',
     addTags: 'Add tags (Enter to confirm)',
+    defaultKnowledgeBasePlaceholder: 'Default (unassigned)',
     fileDesc: 'Description (Optional)',
     status: {
       uploading: 'Uploading',

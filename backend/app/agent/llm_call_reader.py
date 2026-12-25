@@ -53,6 +53,8 @@ _ALLOWED_FIELDS = (
     # 批次五十九：failover 归因（只在切换时写出）。
     "llm_provider",
     "llm_failover",
+    # Phase 1A：KV Prefix Cache 命中计数（只在 >0 时写出）。
+    "cached_prompt_tokens",
 )
 
 DEFAULT_MAX_LINES = 10_000

@@ -680,3 +680,130 @@ async def test_legacy_agent_empty_answer_none_save_is_not_a_warning(client, monk
     assert resp.status_code == 200
     frames = _parse_frames(resp.text)
     assert not [f for f in frames if f["event"] == "warning"], frames
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_forwards_knowledge_base_id_and_rejects_oversized(client, monkeypatch):
+    """Phase 1B (I7): SSE 透传 top-level/payload knowledgeBaseId 并拒绝超长或非法类型。"""
+    from app.services.chat_service import RAGEvent
+
+    monkeypatch.setattr(chat_api, "DEEP_ANALYSIS_GUARD_ENABLED", True)
+    monkeypatch.setattr(chat_api, "AsyncSessionLocal", lambda: _FakeSessionCtx())
+
+    calls: list[dict] = []
+
+    async def _fake_rag_pipeline(**kwargs):
+        calls.append(dict(kwargs))
+        await kwargs["event_queue"].put(
+            RAGEvent(type="message", content="ok", conversation_id="c-kb", message_id="m-kb")
+        )
+
+    monkeypatch.setattr(chat_api, "run_rag_pipeline", _fake_rag_pipeline)
+
+    resp_top = await client.post(
+        STREAM_URL,
+        json={"content": "查知识库", "knowledgeBaseId": "kb-42"},
+    )
+    assert resp_top.status_code == 200
+    assert calls[-1]["knowledge_base_id"] == "kb-42"
+
+    resp_payload = await client.post(
+        STREAM_URL,
+        json={"content": "查知识库", "payload": {"knowledgeBaseId": "kb-from-payload"}},
+    )
+    assert resp_payload.status_code == 200
+    assert calls[-1]["knowledge_base_id"] == "kb-from-payload"
+
+    calls_before_reject = len(calls)
+    resp_over = await client.post(
+        STREAM_URL,
+        json={"content": "超长", "knowledgeBaseId": "k" * 65},
+    )
+    assert resp_over.status_code == 422
+
+    resp_payload_over = await client.post(
+        STREAM_URL,
+        json={"content": "超长payload", "payload": {"knowledgeBaseId": "k" * 65}},
+    )
+    assert resp_payload_over.status_code == 422
+
+    resp_payload_type = await client.post(
+        STREAM_URL,
+        json={"content": "非法类型payload", "payload": {"knowledgeBaseId": 12345}},
+    )
+    assert resp_payload_type.status_code == 422
+    assert len(calls) == calls_before_reject
+
+
+def test_ws_forwards_knowledge_base_id_and_rejects_invalid(ws_test_client, monkeypatch):
+    """Phase 1B (I7): WS 去除首尾空白后透传 knowledgeBaseId，并在检索前拒绝非法类型或原始超长值。"""
+    from app.services.auth_service import auth_service
+    from app.services.chat_service import RAGEvent
+
+    monkeypatch.setattr(
+        "app.core.ws_auth.auth_service.is_token_blacklisted",
+        AsyncMock(return_value=False),
+    )
+    token = auth_service.create_access_token(
+        {"sub": "ws-kb-test", "user_id": 1, "role": "user", "organization_id": 1}
+    )
+
+    handshake_db = MagicMock()
+    handshake_result = MagicMock()
+    handshake_result.first = MagicMock(
+        return_value=SimpleNamespace(id=1, is_active=True, organization_id=1)
+    )
+    handshake_db.execute = AsyncMock(return_value=handshake_result)
+    handshake_db.close = AsyncMock()
+
+    async def _override_get_db():
+        yield handshake_db
+
+    class _Ctx:
+        async def __aenter__(self):
+            return MagicMock()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    async def _resolve(_db, _user):
+        return SimpleNamespace(source="server", client=None, model="server-model")
+
+    seen_kb_ids: list[str | None] = []
+
+    async def _fake_rag(**kwargs):
+        seen_kb_ids.append(kwargs.get("knowledge_base_id"))
+        await kwargs["event_queue"].put(
+            RAGEvent(type="message", content="ok", conversation_id="c-ws", message_id="m-ws")
+        )
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        with (
+            patch(
+                "app.api.v1.endpoints.chat.load_active_ws_user",
+                new=AsyncMock(
+                    return_value=SimpleNamespace(id=1, is_active=True, organization_id=1)
+                ),
+            ),
+            patch("app.api.v1.endpoints.chat.AsyncSessionLocal", new=lambda: _Ctx()),
+            patch("app.api.v1.endpoints.chat.resolve_for_user", new=_resolve),
+            patch("app.api.v1.endpoints.chat.cache_scope", new=lambda *_a, **_k: None),
+            patch("app.api.v1.endpoints.chat.run_rag_pipeline", new=_fake_rag),
+            ws_test_client.websocket_connect(
+                "/api/v1/chat/ws", subprotocols=[f"auth.{token}"]
+            ) as ws,
+        ):
+            ws.send_json({"content": "合法 KB", "knowledgeBaseId": " kb-ws "})
+            ok_payload = ws.receive_json()
+            assert ok_payload["type"] == "message", ok_payload
+
+            for bad_kb in (12345, "k" * 65, "  " + "k" * 63):
+                ws.send_json({"content": "非法 KB", "knowledgeBaseId": bad_kb})
+                err_payload = ws.receive_json()
+                assert err_payload["type"] == "error", (bad_kb, err_payload)
+                assert err_payload["content"] == "目标知识库参数无效", (bad_kb, err_payload)
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+    assert seen_kb_ids == ["kb-ws"]

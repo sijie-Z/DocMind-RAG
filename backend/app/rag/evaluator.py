@@ -240,12 +240,19 @@ class RAGEvaluator:
             raise EvalJudgeUnavailableError("LLM judge client not configured")
 
         try:
-            response = await self.client.chat.completions.create(
-                model=self.model or "deepseek-v4-flash",
+            from app.core.config import settings as app_settings
+            from app.core.llm_failures import is_user_llm_client
+            from app.core.llm_gateway import gateway_chat_completion
+
+            response = await gateway_chat_completion(
+                self.client,
+                read_timeout=30.0,
+                tier="utility",
+                allow_failover=not is_user_llm_client(self.client),
+                model=self.model or app_settings.DEEPSEEK_MODEL,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.0,
                 max_tokens=200,
-                timeout=30,
             )
             # 先记账再解析：即使输出不可解析（契约违规）甚至 choices 形状异常，
             # 这次真实调用消耗的 token 也必须计入（失败条目同样计费）。

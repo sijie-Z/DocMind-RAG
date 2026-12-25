@@ -18,7 +18,8 @@
  * - loadConversation 改回复用 isLoading → 「加载历史不出现停止生成」红；
  * - 去掉 thinking 折叠块 → thinking 渲染/展开用例红；
  * - 去掉 stopped 渲染，或停止时不打标 → 已停止用例红；
- * - 停止改回 useChatConnection 版本（不 abort SSE / 不落标记）→ 停止用例红。
+ * - 停止改回 useChatConnection 版本（不 abort SSE / 不落标记）→ 停止用例红；
+ * - ChatPage 未透传 knowledgeBaseId 或切组织未清选择/未丢弃过期响应 → Phase 1B 用例红。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
@@ -79,12 +80,17 @@ vi.mock('@/api/knowledge', () => ({
   getDocumentChunk: vi.fn(),
 }))
 
+vi.mock('@/api/knowledgeBases', () => ({
+  listKnowledgeBases: vi.fn().mockResolvedValue({ data: [] }),
+}))
+
 import ChatMessages from '../components/ChatMessages.vue'
 import ChatInput from '../components/ChatInput.vue'
 import ChatPage from '../index.vue'
 import { useChatSend } from '../composables/useChatSend'
 import { sseService } from '@/utils/sseService'
 import { getConversationMessages } from '@/api/chat'
+import { listKnowledgeBases } from '@/api/knowledgeBases'
 import { useUserStore } from '@/stores/user'
 import type { ChatMessage } from '@/types/chat'
 
@@ -448,7 +454,10 @@ describe('E7 · 聊天页历史加载：不出现「停止生成」', () => {
 
 describe('E7 · useChatSend 停止生成落标记', () => {
   let messages!: Ref<ChatMessage[]>
+  let attachedFiles!: Ref<Array<{ name: string; status: string; id?: string }>>
   let isLoading!: Ref<boolean>
+  let sseStatus!: Ref<string>
+  let chatError!: Ref<string>
   let stop!: () => void
   let send!: (text: string) => Promise<void>
   let wrapper!: VueWrapper
@@ -457,25 +466,29 @@ describe('E7 · useChatSend 停止生成落标记', () => {
     setup() {
       messages = ref<ChatMessage[]>([])
       isLoading = ref(false)
-      const attachedFiles = ref([])
+      attachedFiles = ref<Array<{ name: string; status: string; id?: string }>>([])
       const attachedFileIds = ref<string[]>([])
       const isRetrieving = ref(false)
-      const sseStatus = ref('disconnected')
+      sseStatus = ref('disconnected')
       const useSSE = ref(true)
       const useStream = ref(true)
-      const { handleSSESend, stopGeneration } = useChatSend(
-        messages, attachedFiles, attachedFileIds,
+      const api = useChatSend(
+        messages, attachedFiles as never, attachedFileIds,
         () => {}, async () => {},
         isLoading, isRetrieving, sseStatus, useSSE, useStream,
       )
-      send = (text: string) => handleSSESend(text)
-      stop = stopGeneration
+      chatError = api.chatError
+      send = (text: string) => api.handleSSESend(text)
+      stop = api.stopGeneration
       return () => h('div')
     },
   })
 
   beforeEach(() => {
     setActivePinia(createPinia())
+    vi.mocked(sseService.post).mockReset()
+    vi.mocked(sseService.post).mockResolvedValue(true)
+    messageSpies.error.mockClear()
     for (const k of Object.keys(sseHandlers)) delete sseHandlers[k]
     wrapper = mount(Host, { global: { plugins: [i18n] } })
   })
@@ -497,6 +510,57 @@ describe('E7 · useChatSend 停止生成落标记', () => {
     const last = messages.value[messages.value.length - 1]
     expect(last.messageType).toBe('assistant')
     expect(last.stopped).toBe(true)
+  })
+
+  it('R1 回归：stopGeneration 中止普通 SSE 流后 sseService.post 返回 false，不误报 SEND_FAILED 或恢复附件', async () => {
+    let resolvePost!: (ok: boolean) => void
+    vi.mocked(sseService.post).mockReturnValueOnce(new Promise<boolean>((resolve) => {
+      resolvePost = resolve
+    }))
+    attachedFiles.value = [{ name: 'a.pdf', status: 'done', id: 'f1' }]
+
+    const sendPromise = send('带附件提问')
+    await nextTick()
+    expect(isLoading.value).toBe(true)
+    expect(attachedFiles.value).toEqual([])
+
+    stop()
+    resolvePost(false)
+    await sendPromise
+    await flushPromises()
+
+    expect(chatError.value).toBe('')
+    expect(sseStatus.value).toBe('idle')
+    expect(attachedFiles.value).toEqual([])
+    expect(messageSpies.error).not.toHaveBeenCalled()
+    const last = messages.value[messages.value.length - 1]
+    expect(last.messageType).toBe('assistant')
+    expect(last.stopped).toBe(true)
+  })
+
+  it('R1 回归：被新请求 #2 取代的旧请求 #1 返回 false，不污染请求 #2 状态', async () => {
+    let resolvePost1!: (ok: boolean) => void
+    let resolvePost2!: (ok: boolean) => void
+    vi.mocked(sseService.post)
+      .mockReturnValueOnce(new Promise<boolean>((resolve) => { resolvePost1 = resolve }))
+      .mockReturnValueOnce(new Promise<boolean>((resolve) => { resolvePost2 = resolve }))
+
+    const req1 = send('旧问题')
+    await nextTick()
+    const req2 = send('新问题')
+    await nextTick()
+
+    resolvePost1(false)
+    await req1
+    await flushPromises()
+
+    expect(isLoading.value).toBe(true)
+    expect(sseStatus.value).not.toBe('error')
+    expect(chatError.value).toBe('')
+    expect(messageSpies.error).not.toHaveBeenCalled()
+
+    resolvePost2(true)
+    await req2
   })
 
   it('未处于生成态时停止：不给历史消息打标（避免误标）', async () => {
@@ -551,5 +615,129 @@ describe('E7 · useChatSend 停止生成落标记', () => {
     const last = messages.value[messages.value.length - 1]
     expect(last.messageType).toBe('assistant')
     expect(last.degraded).toBe(true)
+  })
+})
+
+describe('Phase 1B · ChatPage 知识库选择透传与切组织竞态丢弃（M8a & C2）', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    for (const k of Object.keys(sseHandlers)) delete sseHandlers[k]
+    localStorage.setItem('docmind_token', 'tok')
+  })
+
+  it('页面选定知识库后透传给 sseService.post；快速切组织清选择并丢弃乱序旧组织响应', async () => {
+    const mockedListKBs = vi.mocked(listKnowledgeBases)
+    let resolveOrg1!: (value: unknown) => void
+    let resolveOrg2!: (value: unknown) => void
+    let callIdx = 0
+    mockedListKBs.mockImplementation(() => {
+      callIdx += 1
+      if (callIdx === 1) {
+        return new Promise((resolve) => { resolveOrg1 = resolve }) as never
+      }
+      if (callIdx === 2) {
+        return new Promise((resolve) => { resolveOrg2 = resolve }) as never
+      }
+      return Promise.resolve({ data: [] }) as never
+    })
+
+    vi.mocked(getConversationMessages).mockResolvedValue({
+      data: {
+        success: true,
+        data: { id: 'conv-1', title: '测试', messages: [], created_at: '', updated_at: '' },
+      },
+    } as never)
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/chat', name: 'Chat', component: { template: '<div />' } },
+        { path: '/login', name: 'Login', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/chat')
+    await router.isReady()
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const userStore = useUserStore()
+    userStore.token = 'tok'
+    userStore.userInfo = { id: 1, username: 'u', organization_id: 1 } as never
+
+    const ChatHeaderStub = defineComponent({
+      name: 'ChatHeader',
+      props: {
+        knowledgeBases: { type: Array, default: () => [] },
+        selectedKnowledgeBaseId: { type: String, default: null },
+      },
+      emits: ['update:selectedKnowledgeBaseId'],
+      setup(props) {
+        return () =>
+          h('div', {
+            'data-testid': 'header-kb-count',
+            'data-selected': props.selectedKnowledgeBaseId ?? '',
+            'data-ids': (props.knowledgeBases as Array<{ id: string }>).map((k) => k.id).join(','),
+          })
+      },
+    })
+
+    const Host = defineComponent({
+      render: () => h(NDialogProvider, null, { default: () => h(ChatPage) }),
+    })
+    const wrapper = mount(Host, {
+      global: {
+        plugins: [naive, pinia, router, i18n],
+        components: { DynamicScroller, DynamicScrollerItem },
+        stubs: {
+          ChatSidebar: true,
+          ChatHeader: ChatHeaderStub,
+          DocumentPreviewModal: true,
+          DebugPanel: true,
+          Markdown: MarkdownStub,
+          PlanTree: true,
+          ReflectionBanner: true,
+          RetryHintLine: true,
+          RunReportBlock: true,
+        },
+      },
+    })
+    await flushPromises()
+    expect(mockedListKBs).toHaveBeenCalledTimes(1)
+
+    // 快速切到组织 2（此时组织 1 请求仍在飞）
+    userStore.userInfo = { id: 1, username: 'u', organization_id: 2 } as never
+    await nextTick()
+    expect(mockedListKBs).toHaveBeenCalledTimes(2)
+
+    // 组织 2 先返回
+    resolveOrg2({ data: [{ id: 'kb-org2', organization_id: 2, name: '二号库', created_at: '' }] })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="header-kb-count"]').attributes('data-ids')).toBe('kb-org2')
+
+    // 组织 1 乱序晚到：必须被丢弃，不得覆盖组织 2 列表
+    resolveOrg1({ data: [{ id: 'kb-org1-stale', organization_id: 1, name: '旧库', created_at: '' }] })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="header-kb-count"]').attributes('data-ids')).toBe('kb-org2')
+
+    // 选中组织 2 的知识库并发送，断言透传给 sseService.post
+    wrapper.findComponent(ChatHeaderStub).vm.$emit('update:selectedKnowledgeBaseId', 'kb-org2')
+    await nextTick()
+    const vm = wrapper.findComponent(ChatPage).vm as unknown as {
+      inputMessage: string
+      handleSend: () => Promise<void>
+    }
+    vm.inputMessage = '查组织二库'
+    await vm.handleSend()
+    await flushPromises()
+
+    expect(sseService.post).toHaveBeenCalledTimes(1)
+    expect((vi.mocked(sseService.post).mock.calls[0][1] as Record<string, unknown>).knowledgeBaseId).toBe('kb-org2')
+
+    // 再次切回组织 3：选中项必须同步清空
+    userStore.userInfo = { id: 1, username: 'u', organization_id: 3 } as never
+    await nextTick()
+    expect(wrapper.find('[data-testid="header-kb-count"]').attributes('data-selected')).toBe('')
+    expect(wrapper.find('[data-testid="header-kb-count"]').attributes('data-ids')).toBe('')
+    wrapper.unmount()
   })
 })

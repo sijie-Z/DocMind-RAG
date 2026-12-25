@@ -452,6 +452,8 @@ export default {
     },
     defaultTitle: '新对话',
     confirmDelete: '确认删除此对话吗？',
+    allKnowledgeBases: '全部知识库',
+    selectKnowledgeBase: '选择知识库',
     sseError: 'SSE错误',
     userLlmRequestFailed: '个人模型调用失败。请在个人设置的 AI 模型设置中检查 API Key / Base URL，或稍后重试。',
     sseWarning: '服务端提示，本轮回答可能不完整',
@@ -851,6 +853,7 @@ export default {
     dragHint: '支持 PDF, Word, TXT, Markdown, 图片 等格式',
     fileTitle: '文件标题 (选填，默认为文件名)',
     addTags: '添加标签 (回车确认)',
+    defaultKnowledgeBasePlaceholder: '默认知识库（不指定）',
     fileDesc: '文件描述 (选填)',
     status: {
       uploading: '上传中',

@@ -1318,11 +1318,48 @@ function scrollToBottom() {
   })
 }
 
+function buildSessionlessHistory(
+  msgs: typeof agentStore.messages,
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  const pairs: Array<{ role: 'user' | 'assistant'; content: string }> = []
+  let pendingUser: { role: 'user'; content: string } | null = null
+  for (const m of msgs) {
+    if (m.role === 'user') {
+      const trimmed = typeof m.content === 'string' ? m.content.trim() : ''
+      pendingUser =
+        trimmed.length > 0 && !trimmed.startsWith('/') && !m.isCommand
+          ? { role: 'user', content: m.content }
+          : null
+      continue
+    }
+    if (m.role === 'assistant' && pendingUser) {
+      const trimmed = typeof m.content === 'string' ? m.content.trim() : ''
+      const hasFailedEvent = Array.isArray(m.events)
+        ? m.events.some((e) => e.type === 'error' || e.type === 'run_cancelled')
+        : false
+      if (
+        !m.loading &&
+        !m.isCommand &&
+        !m.clientTerminal &&
+        trimmed.length > 0 &&
+        !hasFailedEvent
+      ) {
+        pairs.push(pendingUser, { role: 'assistant', content: m.content })
+      }
+      pendingUser = null
+    }
+  }
+  return pairs.slice(-20)
+}
+
 async function handleSend(query: string, refs?: ReferencedDoc[]) {
   if (agentStore.isLoading || !query.trim()) return
   const runEpoch = agentStore.identityEpoch
 
-  agentStore.clearMessages()
+  const priorHistory = agentStore.currentSessionId
+    ? []
+    : buildSessionlessHistory(agentStore.messages)
+
   agentStore.resetTask()
   stopping.value = false
   lastRunHasReplay.value = null
@@ -1371,6 +1408,7 @@ async function handleSend(query: string, refs?: ReferencedDoc[]) {
       {
         signal: chatController.signal,
         sessionId: agentStore.currentSessionId || undefined,
+        ...(priorHistory.length > 0 ? { history: priorHistory } : {}),
         enableTools: agentStore.config.enable_tools,
         enablePlanning: agentStore.config.enable_planning,
         enableReflection: agentStore.config.enable_reflection,
@@ -1392,6 +1430,7 @@ async function handleSend(query: string, refs?: ReferencedDoc[]) {
     if (e instanceof DOMException && e.name === 'AbortError') {
       agentStore.updateLastAssistant((msg) => {
         if (!msg.content) msg.content = t('agent.run.stoppedContent')
+        msg.clientTerminal = 'stopped'
         msg.loading = false
         msg.endedAt = Date.now()  // 计时：客户端断流也是终态
       })
@@ -1399,6 +1438,7 @@ async function handleSend(query: string, refs?: ReferencedDoc[]) {
       const errMsg = e instanceof Error ? e.message : String(e)
       agentStore.updateLastAssistant((msg) => {
         msg.content = t('agent.run.errorMessage', { message: errMsg || t('agent.run.connectFailed') })
+        msg.clientTerminal = 'error'
         msg.loading = false
         msg.endedAt = Date.now()  // 计时：连接失败也是终态
       })
@@ -1456,6 +1496,7 @@ function fallbackAbort(expectedEpoch = agentStore.identityEpoch) {
   agentStore.updateLastAssistant((msg) => {
     msg.loading = false
     msg.endedAt = Date.now()  // 计时：硬断流也是终态
+    msg.clientTerminal = 'stopped'
   })
 }
 
@@ -1934,6 +1975,7 @@ async function handleSessionDelete(sessionId: string) {
     agentStore.setSessions(agentStore.sessions.filter((s) => s.id !== sessionId))
     if (agentStore.currentSessionId === sessionId) {
       agentStore.setCurrentSession(null)
+      agentStore.clearMessages()
     }
     message.success(t('agent.run.sessionDeleted'))
   } catch (e) {

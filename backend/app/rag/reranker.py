@@ -41,6 +41,7 @@ from typing import Any
 
 from app.core.config import settings
 from app.core.llm_failfast import LLMUnreachableError, create_chat_completion
+from app.core.llm_gateway import gateway_chat_completion
 from app.core.llm_usage import record_response_usage, record_usage_tokens
 
 logger = logging.getLogger(__name__)
@@ -493,11 +494,13 @@ async def _rerank_llm(
         '{"index": 2, "score": 0}]'
     )
     try:
-        rsp = await create_chat_completion(
+        rsp = await gateway_chat_completion(
             llm_client,
             # issue #467：重排是检索链的可选增强——端点不可达时立即降级
             # （不再等满 RAG_RERANK_TIMEOUT_SECONDS）；连接阶段另有独立短超时。
             read_timeout=settings.RAG_RERANK_TIMEOUT_SECONDS,
+            tier="utility",
+            _transport=create_chat_completion,
             model=model_name,
             messages=[
                 {"role": "system", "content": "你是严格输出JSON数组的重排器。"},

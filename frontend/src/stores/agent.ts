@@ -559,12 +559,17 @@ export const useAgentStore = defineStore('agent', () => {
     })
   }
 
-  /** 新一轮发送前复位任务现场（保留 pendingApproval 由 approval_required 重建）。 */
+  /** 新一轮发送前复位任务现场（保留 pendingApproval 由 approval_required 重建，保留多轮 messages）。 */
   function resetTask() {
     setTaskId(null)
     taskState.value = 'running'
     pendingApproval.value = null
     pendingPlanApproval.value = null
+    planSteps.value = []
+    planId.value = ''
+    overallProgress.value = 0
+    isThinking.value = false
+    currentToolName.value = ''
   }
 
   function loadPersistedTaskId(): string | null {

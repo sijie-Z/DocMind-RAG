@@ -6,7 +6,9 @@
  *  - 「删除会话」：未确认 → 不调 agentApi.deleteSession，会话列表保持；确认后才删除；
  *  - 两处均经 Naive UI dialog.warning 弹出，清空文案写明范围（当前会话）。
  *
- * 变异点：去掉确认（直接清空 / 直接删）→ 对应用例红。
+ * 变异点：去掉确认（直接清空 / 直接删）→ 对应用例红；
+ * handleSend 调 clearMessages / 无会话漏传或未裁剪清洗 history / 持久会话仍传 client history /
+ * 删除当前会话未清空消息 / 第二轮未重置 task 状态 → Phase 1B 用例红。
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -183,11 +185,13 @@ describe('Agent 页 · 破坏性操作二次确认（E2）', () => {
     expect(store.sessions.map((s) => s.id)).toEqual(['s1'])
   })
 
-  it('正相（确认）：删除会话调用接口并移出列表', async () => {
+  it('正相（确认）：删除当前激活会话调用接口、移出列表并清空消息', async () => {
     const { pinia, store } = seedPinia()
     const wrapper = await mountView(pinia)
-    // 初始化加载会重写 sessions——在挂载完成后再种入待删会话
+    // 初始化加载会重写 sessions——在挂载完成后再种入待删会话并设为当前会话
     store.setSessions([{ ...SESSION }] as never)
+    store.setCurrentSession('s1')
+    expect(store.messages).toHaveLength(1)
     const vm = wrapper.findComponent(AgentView).vm as unknown as {
       handleSessionDelete: (id: string) => Promise<void>
     }
@@ -199,5 +203,138 @@ describe('Agent 页 · 破坏性操作二次确认（E2）', () => {
     expect(dialogWarning).toHaveBeenCalledTimes(1)
     expect(mockedDeleteSession).toHaveBeenCalledWith('s1')
     expect(store.sessions).toHaveLength(0)
+    expect(store.currentSessionId).toBeNull()
+    expect(store.messages).toHaveLength(0)
+  })
+})
+
+describe('Agent 页 · 多轮发送不清空上下文（Phase 1B）', () => {
+  /** 变异点：handleSend 调 clearMessages / 漏传或未裁剪清洗 history / 持久会话仍传 history / 未重置 task 状态 → 本组断言红。 */
+  it('首轮不传 history；第二轮保留气泡、重置 task 状态并随请求上送首轮历史', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useAgentStore()
+    const mockedChat = vi.mocked(agentApi.chat)
+    mockedChat.mockImplementationOnce(async (_q, onEvent) => {
+      onEvent({ type: 'chunk', content: '本轮回答' } as never)
+      onEvent({ type: 'done', content: '', task_state: 'completed' } as never)
+      return { abort: vi.fn() }
+    })
+
+    const wrapper = await mountView(pinia)
+    const vm = wrapper.findComponent(AgentView).vm as unknown as {
+      handleSend: (query: string) => Promise<void>
+    }
+    const clearSpy = vi.spyOn(store, 'clearMessages')
+
+    await vm.handleSend('第一轮问题')
+    await flushPromises()
+    expect(store.messages.map((m) => m.role)).toEqual(['user', 'assistant'])
+    expect(store.messages[1].content).toBe('本轮回答')
+    const firstCallOpts = mockedChat.mock.calls[0][2] as { history?: unknown }
+    expect(firstCallOpts?.history).toBeUndefined()
+
+    // I2：人为写入上轮残留任务状态，第二轮发送时必须重置（但保留消息气泡）
+    store.planSteps = [{ id: 'p1', description: '旧步骤', status: 'completed' } as never]
+    store.planId = 'plan-old'
+    store.overallProgress = 0.8
+    store.isThinking = true
+    store.currentToolName = 'old_tool'
+
+    let snapshotInTurn2: {
+      planStepsLen: number
+      planId: string
+      overallProgress: number
+      isThinking: boolean
+      currentToolName: string
+    } | null = null
+    mockedChat.mockImplementationOnce(async (_q, onEvent) => {
+      snapshotInTurn2 = {
+        planStepsLen: store.planSteps.length,
+        planId: store.planId,
+        overallProgress: store.overallProgress,
+        isThinking: store.isThinking,
+        currentToolName: store.currentToolName,
+      }
+      onEvent({ type: 'chunk', content: '第二轮补充回答' } as never)
+      onEvent({ type: 'done', content: '', task_state: 'completed' } as never)
+      return { abort: vi.fn() }
+    })
+
+    await vm.handleSend('继续分析第二轮')
+    await flushPromises()
+
+    expect(clearSpy).not.toHaveBeenCalled()
+    expect(snapshotInTurn2).toEqual({
+      planStepsLen: 0,
+      planId: '',
+      overallProgress: 0,
+      isThinking: false,
+      currentToolName: '',
+    })
+    expect(store.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'assistant'])
+    expect(store.messages[0].content).toBe('第一轮问题')
+    expect(store.messages[2].content).toBe('继续分析第二轮')
+    expect(store.messages[3].content).toBe('第二轮补充回答')
+
+    const secondCallOpts = mockedChat.mock.calls[1][2] as { history?: Array<{ role: string; content: string }> }
+    expect(secondCallOpts?.history).toEqual([
+      { role: 'user', content: '第一轮问题' },
+      { role: 'assistant', content: '本轮回答' },
+    ])
+  })
+
+  it('M9 & C3：无会话历史清洗掉空白/命令/错误/取消/孤儿消息并截断至最近 20 条；持久会话不传 client history', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useAgentStore()
+    const mockedChat = vi.mocked(agentApi.chat)
+    mockedChat.mockImplementation(async (_q, onEvent) => {
+      onEvent({ type: 'chunk', content: 'ok' } as never)
+      onEvent({ type: 'done', content: '', task_state: 'completed' } as never)
+      return { abort: vi.fn() }
+    })
+
+    const wrapper = await mountView(pinia)
+    const vm = wrapper.findComponent(AgentView).vm as unknown as {
+      handleSend: (query: string) => Promise<void>
+    }
+
+    // 注入 12 轮干净配对（u-0/a-0 .. u-11/a-11）并在中间混入各类脏消息
+    for (let i = 0; i < 12; i += 1) {
+      store.addMessage({ role: 'user', content: `u-${i}`, events: [] } as never)
+      store.addMessage({ role: 'assistant', content: `a-${i}`, events: [], loading: false } as never)
+      if (i === 5) {
+        store.addMessage({ role: 'user', content: '   ', events: [] } as never)
+        store.addMessage({ role: 'assistant', content: 'blank-reply', events: [], loading: false } as never)
+        store.addMessage({ role: 'user', content: '/status', events: [] } as never)
+        store.addMessage({ role: 'assistant', content: 'cmd-reply', events: [], loading: false } as never)
+        store.addMessage({ role: 'user', content: 'err-q', events: [] } as never)
+        store.addMessage({ role: 'assistant', content: 'err-a', events: [{ type: 'error', content: 'boom' }], loading: false } as never)
+        store.addMessage({ role: 'user', content: 'cancel-q', events: [] } as never)
+        store.addMessage({ role: 'assistant', content: 'cancel-a', events: [{ type: 'run_cancelled', content: '' }], loading: false } as never)
+        store.addMessage({ role: 'user', content: 'stopped-q', events: [] } as never)
+        store.addMessage({ role: 'assistant', content: 'stopped-a', events: [], loading: false, clientTerminal: 'stopped' } as never)
+        store.addMessage({ role: 'user', content: 'orphan-q', events: [] } as never)
+      }
+    }
+
+    await vm.handleSend('最新一轮')
+    await flushPromises()
+
+    const sessionlessOpts = mockedChat.mock.calls[0][2] as { history?: Array<{ role: string; content: string }> }
+    const expected: Array<{ role: string; content: string }> = []
+    for (let i = 2; i < 12; i += 1) {
+      expected.push({ role: 'user', content: `u-${i}` }, { role: 'assistant', content: `a-${i}` })
+    }
+    expect(sessionlessOpts?.history).toHaveLength(20)
+    expect(sessionlessOpts?.history).toEqual(expected)
+
+    // 持久会话：由后端 DB 历史为准，前端必须省略 client history
+    store.setCurrentSession('s1')
+    await vm.handleSend('持久会话提问')
+    await flushPromises()
+    const persistedOpts = mockedChat.mock.calls[1][2] as { history?: unknown }
+    expect(persistedOpts?.history).toBeUndefined()
   })
 })

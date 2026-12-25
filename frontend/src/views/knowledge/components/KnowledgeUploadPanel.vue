@@ -47,6 +47,22 @@
               />
             </div>
 
+            <n-form-item
+              v-if="knowledgeBaseOptions && knowledgeBaseOptions.length > 0"
+              :label="t('knowledgeBases.title')"
+              path="knowledge_base_id"
+            >
+              <n-select
+                data-testid="knowledge-upload-kb-select"
+                :value="uploadForm.knowledge_base_id ?? null"
+                :options="knowledgeBaseOptions"
+                clearable
+                :placeholder="t('knowledge.defaultKnowledgeBasePlaceholder')"
+                round
+                @update:value="(v: string | null) => updateForm({ knowledge_base_id: v || null })"
+              />
+            </n-form-item>
+
             <n-form-item :label="t('knowledge.addTags')" path="tags">
               <n-select
                 :value="uploadForm.tags"
@@ -248,6 +264,7 @@ interface UploadForm {
   description: string
   visibility?: 'organization' | 'private'
   file?: File
+  knowledge_base_id?: string | null
 }
 
 interface UploadTask {
@@ -267,6 +284,7 @@ const props = defineProps<{
   tagOptions: readonly { readonly label: string; readonly value: string }[]
   canUpload: boolean
   activeTasks: UploadTask[]
+  knowledgeBaseOptions?: Array<{ label: string; value: string }>
 }>()
 
 const emit = defineEmits<{

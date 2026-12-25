@@ -455,6 +455,8 @@ export interface AgentChatMessage {
   endedAt?: number
   /** issue #476：服务端消息 id（历史加载/落库回执）——「从此处分叉」的边界标识 */
   serverMessageId?: string
+  /** 客户端断流/连接异常占位态（不进入 sessionless 多轮 history） */
+  clientTerminal?: 'stopped' | 'error'
   /** User Commands（#475）：本条 assistant 消息承载命令事件（忽略 chunk 兼容回显） */
   isCommand?: boolean
 }

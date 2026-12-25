@@ -56,6 +56,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.llm_failfast import create_chat_completion
+from app.core.llm_failures import is_user_llm_client
+from app.core.llm_gateway import gateway_chat_completion
 from app.exceptions import ConflictError, NotFoundError, ValidationError
 from app.models.eval_rubric import (
     RUBRIC_STRICTNESS_LEVELS,
@@ -1317,9 +1319,12 @@ def make_llm_verdict_fn(
         try:
             # 走仓库统一的连接级 fast-fail：端点不可达时 1s 内失败，
             # 而不是每道题都等满 60s 读超时（50 题会放大到 50 分钟）。
-            response = await create_chat_completion(
+            response = await gateway_chat_completion(
                 client,
                 read_timeout=60.0,
+                tier="utility",
+                allow_failover=not is_user_llm_client(client),
+                _transport=create_chat_completion,
                 model=model,
                 messages=messages,
                 temperature=0.0,
@@ -1332,9 +1337,12 @@ def make_llm_verdict_fn(
             if not content.strip():
                 # 推理模型偶发把预算全花在 reasoning_content 上：重试一次再判失败，
                 # 避免单次空响应把整次运行打成 contract violation。
-                retry = await create_chat_completion(
+                retry = await gateway_chat_completion(
                     client,
                     read_timeout=60.0,
+                    tier="utility",
+                    allow_failover=not is_user_llm_client(client),
+                    _transport=create_chat_completion,
                     model=model,
                     messages=messages,
                     temperature=0.0,
