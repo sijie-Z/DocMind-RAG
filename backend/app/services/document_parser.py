@@ -28,6 +28,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
+from app.core.llm_gateway import gateway_chat_completion
 from app.core.llm_usage import (
     LLMUsageAttribution,
     llm_usage_attribution,
@@ -3193,7 +3194,10 @@ class DocumentParser:
             model = (
                 settings.LOCAL_LLM_MODEL if settings.ENABLE_LOCAL_LLM else settings.DEEPSEEK_MODEL
             )
-            resp = await rag_service.openai_client.chat.completions.create(
+            resp = await gateway_chat_completion(
+                rag_service.openai_client,
+                read_timeout=30.0,
+                tier="utility",
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.3,

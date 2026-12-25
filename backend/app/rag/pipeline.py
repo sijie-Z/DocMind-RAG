@@ -26,6 +26,7 @@ from app.core.llm_failures import (
     UserLLMRequestError,  # noqa: F401 — 兼容既有导入路径
     is_user_llm_client,
 )
+from app.core.llm_gateway import extract_usage_metrics, gateway_chat_completion
 from app.core.llm_usage import LLMUsageAttribution, llm_usage_attribution
 from app.core.prometheus import (
     LLM_LATENCY,
@@ -1254,7 +1255,7 @@ class RAGPipeline:
             model = model_override or (
                 settings.LOCAL_LLM_MODEL if settings.ENABLE_LOCAL_LLM else settings.DEEPSEEK_MODEL
             )
-            stream = await create_chat_completion(
+            stream = await gateway_chat_completion(
                 llm_client,
                 # issue #467：连接阶段短超时（默认 1.5s）独立于流式读预算——
                 # LLM 端点不可达时不再等满 AI_STREAM_TIMEOUT（120s）或 SDK 重试。
@@ -1263,6 +1264,9 @@ class RAGPipeline:
                 # 批次五十九：个人模型客户端禁用 failover（跨租户提示词外泄）；
                 # 服务端客户端保持批次四十七的切换链。
                 allow_failover=not user_provider,
+                tier="standard",
+                include_stream_usage=True,
+                _transport=create_chat_completion,
                 model=model,
                 messages=messages,
                 stream=True,
@@ -1270,11 +1274,19 @@ class RAGPipeline:
                 max_tokens=settings.AI_MAX_TOKENS,
             )
             first_token = True
+            stream_prompt_tokens = 0
+            stream_completion_tokens = 0
             # 安全加固：流式输出前对 chunk 掩码（编号继续递增，PII 不离开服务器）；
             # 模型新生成的 PII 占位符不参与最终还原，仅 context/query 的占位符可还原。
             response_mask_mapping: dict[str, str] = {}
             try:
                 async for chunk in stream:
+                    if getattr(chunk, "usage", None) is not None:
+                        usage_metrics = extract_usage_metrics(chunk)
+                        if usage_metrics.prompt_tokens > 0:
+                            stream_prompt_tokens = usage_metrics.prompt_tokens
+                        if usage_metrics.completion_tokens > 0:
+                            stream_completion_tokens = usage_metrics.completion_tokens
                     if chunk.choices and chunk.choices[0].delta.content:
                         content = chunk.choices[0].delta.content
                         full_response += content
@@ -1302,15 +1314,23 @@ class RAGPipeline:
                 with anyio.CancelScope(shield=True):
                     await _close_async_stream(stream)
                 # 用量记账也放进 finally：正常完成、上游失败、客户端断连都
-                # 会得到一次（且仅一次）token 估算，避免断连绕过配额计量。
+                # 会得到一次（且仅一次）token 计量（优先真实 usage，缺失回退估算）。
                 try:
-                    input_text = "".join(
-                        str(m.get("content", "")) for m in messages if m.get("content")
-                    )
-                    self.report_tokens(
-                        max(1, int(len(input_text) / 1.5)),
-                        max(1, int(len(full_response) / 1.5)),
-                    )
+                    if stream_prompt_tokens > 0:
+                        reported_in = stream_prompt_tokens
+                    else:
+                        input_text = "".join(
+                            str(m.get("content", "")) for m in messages if m.get("content")
+                        )
+                        reported_in = max(1, int(len(input_text) / 1.5))
+
+                    if stream_completion_tokens > 0:
+                        reported_out = stream_completion_tokens
+                    elif full_response or stream_prompt_tokens <= 0:
+                        reported_out = max(1, int(len(full_response) / 1.5))
+                    else:
+                        reported_out = 0
+                    self.report_tokens(reported_in, reported_out)
                 except Exception:
                     logger.exception("post-stream token bookkeeping failed after stream end")
 

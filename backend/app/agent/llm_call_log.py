@@ -360,6 +360,7 @@ def build_llm_call_record(
     experiment_id: str | None = None,
     llm_provider: str | None = None,
     llm_failover: bool | None = None,
+    cached_prompt_tokens: int | None = None,
 ) -> dict[str, Any]:
     """组装一行记录。默认键集固定为 10 个；可选字段只在传入时加入。"""
     if prompt_hash is None:
@@ -408,6 +409,12 @@ def build_llm_call_record(
         record["llm_provider"] = _text_or_none(llm_provider)
     if llm_failover is not None:
         record["llm_failover"] = bool(llm_failover)
+    if (
+        isinstance(cached_prompt_tokens, int)
+        and not isinstance(cached_prompt_tokens, bool)
+        and cached_prompt_tokens > 0
+    ):
+        record["cached_prompt_tokens"] = cached_prompt_tokens
     return record
 
 

@@ -543,6 +543,11 @@ async def _create_with_failover(
             continue
         provider_kwargs = dict(kwargs)
         provider_kwargs["model"] = provider.model
+        from app.core.llm_gateway import adapt_kwargs_for_failover_model
+
+        provider_kwargs = adapt_kwargs_for_failover_model(
+            provider_kwargs, provider.model, primary_model=primary_model
+        )
         provider_read_timeout = (
             provider.timeout_seconds if provider.timeout_seconds is not None else read_timeout
         )

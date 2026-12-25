@@ -111,10 +111,15 @@ async def translate_text(
             # 包裹，注入指令不得改变翻译任务或外发内容。
             {"role": "user", "content": untrusted.wrap_untrusted(text[:4000], "tool")},
         ]
+        from app.core.llm_gateway import gateway_chat_completion
+
         llm_started = time.perf_counter()
         call_attempted = True
         model_name = settings.DEEPSEEK_MODEL
-        resp = await pipeline.openai_client.chat.completions.create(
+        resp = await gateway_chat_completion(
+            pipeline.openai_client,
+            read_timeout=60.0,
+            tier="utility",
             model=settings.DEEPSEEK_MODEL,
             messages=llm_messages,
             temperature=0.1,
