@@ -110,11 +110,11 @@ const FALLBACK_NODES: NodeDefinition[] = [
   { id: 0, node_type: 'tool_search', name: '知识库检索', category: 'tool', description: 'RAG检索增强' },
   { id: 0, node_type: 'input', name: '输入节点', category: 'io', description: '工作流入口' },
   { id: 0, node_type: 'output', name: '输出节点', category: 'io', description: '工作流出口' },
-  { id: 0, node_type: 'condition', name: '条件分支', category: 'logic', description: '按输入关键词路由' },
+  { id: 0, node_type: 'condition', name: '条件分支', category: 'logic', description: '支持表达式与关键词路由' },
   { id: 0, node_type: 'memory', name: '记忆节点', category: 'data', description: '存储/检索记忆' },
   { id: 0, node_type: 'code', name: '代码执行', category: 'data', description: '执行Python代码' },
   { id: 0, node_type: 'api_call', name: 'API调用', category: 'data', description: 'HTTP请求' },
-  { id: 0, node_type: 'transform', name: '数据转换', category: 'data', description: 'JSON/文本处理' },
+  { id: 0, node_type: 'transform', name: '数据转换', category: 'data', description: 'JSON/文本/模板/表达式转换' },
   { id: 0, node_type: 'approval', name: '人工审批', category: 'logic', description: '暂停等待人工通过/拒绝（HITL）' },
   { id: 0, node_type: 'loop', name: '循环', category: 'logic', description: '有界循环（maxIterations）' },
   { id: 0, node_type: 'subworkflow', name: '子流程', category: 'data', description: '调用另一个工作流并按映射回传结果' },
@@ -165,12 +165,6 @@ const httpMethods = [
 // 批次六十九：引擎只支持 Python（language != python 会显式失败），
 // 面板不再提供 JavaScript 选项。
 const codeLanguages = [{ label: 'Python', value: 'python' }]
-
-const transformTypes = [
-  { label: 'JSON提取', value: 'json_extract' },
-  { label: '文本截取', value: 'text_slice' },
-  { label: '正则提取', value: 'regex_extract' }
-]
 
 // ── 参数定义接口（Input/LLM/Output 节点共用）──
 interface ParamDef {
@@ -397,7 +391,10 @@ const nodeColor = (node: { type?: string }) => {
     memory: '#0071e3',
     code: '#f43f5e',
     api_call: '#0ea5e9',
-    transform: '#14b8a6'
+    transform: '#14b8a6',
+    approval: '#f59e0b',
+    loop: '#0ea5e9',
+    subworkflow: '#10b981',
   }
   return colorMap[node.type ?? ''] || '#6b7280'
 }
@@ -571,6 +568,8 @@ const buildNode = (
     memoryType: 'short_term', action: 'store',
     method: 'GET', url: '', timeout: 30,
     language: 'python', code: '', transformType: 'json_extract',
+    inputSource: 'last', jsonPath: '$', startIndex: 0, endIndex: null,
+    pattern: '', template: '', expression: '',
     inputParams: [], outputParams: [],  // 参数引用系统（input/output 节点使用）
     // 批次七十一：HITL / 循环 / 子流程节点默认配置。
     reason: '', timeoutSeconds: 86400, maxIterations: 3,
@@ -1469,6 +1468,13 @@ export function useWorkflowEditor() {
   userStore = useUserStore()
   doFitView = useVueFlow().fitView
   t = useI18n().t
+  const transformTypes = computed(() => [
+    { label: t('workflow.editor.transformTypes.json_extract'), value: 'json_extract' },
+    { label: t('workflow.editor.transformTypes.text_slice'), value: 'text_slice' },
+    { label: t('workflow.editor.transformTypes.regex_extract'), value: 'regex_extract' },
+    { label: t('workflow.editor.transformTypes.template'), value: 'template' },
+    { label: t('workflow.editor.transformTypes.expression'), value: 'expression' },
+  ])
   dialog = useDialog()
   // 新编辑器实例：已持久化节点数从未知开始（加载/保存路径会刷新）
   lastPersistedNodeCount = 0

@@ -422,6 +422,15 @@
           <template #node-transform="nodeProps">
             <TransformNode :data="nodeProps.data" :selected="selectedNodeId === nodeProps.id" :executing="executingNodeId === nodeProps.id" />
           </template>
+          <template #node-approval="nodeProps">
+            <ApprovalNode :data="nodeProps.data" :selected="selectedNodeId === nodeProps.id" :executing="executingNodeId === nodeProps.id" />
+          </template>
+          <template #node-loop="nodeProps">
+            <LoopNode :data="nodeProps.data" :selected="selectedNodeId === nodeProps.id" :executing="executingNodeId === nodeProps.id" />
+          </template>
+          <template #node-subworkflow="nodeProps">
+            <SubworkflowNode :data="nodeProps.data" :selected="selectedNodeId === nodeProps.id" :executing="executingNodeId === nodeProps.id" />
+          </template>
 
           <Background :gap="20" :size="1" pattern-color="#aaa" />
           <Controls />
@@ -504,7 +513,7 @@
           <n-icon size="48" class="mb-2 opacity-30"><LocateOutline /></n-icon>
           <p>{{ t('workflow.editor.emptySelectionHint') }}</p>
         </div>
-        <div v-else class="space-y-4">
+        <div v-else :key="selectedNode.id" class="space-y-4">
           <!-- 节点基本信息 -->
           <div class="flex items-center gap-2 pb-3 border-b border-gray-200 dark:border-gray-700">
             <n-icon size="24"><component :is="getNodeIconComponent(selectedNode.type)" /></n-icon>
@@ -699,17 +708,27 @@
             </div>
           </template>
 
-          <!-- 条件分支配置：引擎按输入文本关键词路由，condition 字段不参与判定 -->
+          <!-- 条件分支配置：支持安全表达式、branches 与兼容关键词路由 -->
           <template v-if="selectedNode.type === 'condition'">
-            <n-alert type="info" title="条件节点按输入文本关键词路由">
-              新节点默认 <code>condition=auto</code>，引擎匹配 <code>translate</code> /
-              <code>summarize</code> / <code>code</code> / <code>analyze</code>，其余走
-              <code>default</code> 分支；表达式本身不会被求值（字段已移除，避免误导）。
+            <n-alert type="info" :title="t('workflow.editor.conditionExpressionTitle')">
+              {{ t('workflow.editor.conditionExpressionHint') }}
             </n-alert>
+            <div>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                {{ t('workflow.editor.conditionExpressionLabel') }}
+              </label>
+              <n-input
+                :value="nodeData.condition ?? ''"
+                type="textarea"
+                data-testid="condition-expression-input"
+                :placeholder="t('workflow.editor.conditionExpressionPlaceholder')"
+                :autosize="{ minRows: 2, maxRows: 5 }"
+                class="mt-1 font-mono"
+                @update:value="(val: string) => { nodeData.condition = val }"
+              />
+            </div>
             <div class="p-2 bg-cyan-50 dark:bg-cyan-900/20 rounded text-xs mt-3">
-              <div class="font-medium mb-1">连接多条边时：</div>
-              <div>• 使用边的 label 标记分支名</div>
-              <div>• 分支名必须用引擎关键词：translate / summarize / code / analyze / default</div>
+              {{ t('workflow.editor.conditionBranchesHint') }}
             </div>
           </template>
           <!-- 路由节点：引擎读 routes 配置，但编辑器不提供 routes 编辑（隐藏于节点面板） -->
@@ -845,16 +864,98 @@
           <!-- 数据转换节点配置 -->
           <template v-if="selectedNode?.type === 'transform'">
             <div>
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                {{ t('workflow.editor.transformInputSourceLabel') }}
+              </label>
+              <n-input
+                :value="nodeData.inputSource ?? 'last'"
+                data-testid="transform-input-source"
+                :placeholder="t('workflow.editor.transformInputSourcePlaceholder')"
+                class="mt-1"
+                @update:value="(val: string) => { nodeData.inputSource = val }"
+              />
+            </div>
+            <div>
               <label class="text-sm font-medium text-gray-600 dark:text-gray-300">转换类型</label>
-              <n-select v-model:value="nodeData.transformType" :options="transformTypes" class="mt-1" />
+              <n-select
+                :value="nodeData.transformType || 'json_extract'"
+                :options="transformTypes"
+                class="mt-1"
+                @update:value="(val: string) => { nodeData.transformType = val }"
+              />
             </div>
-            <div v-if="nodeData?.transformType === 'json_extract'">
+            <div v-if="(nodeData?.transformType || 'json_extract') === 'json_extract'">
               <label class="text-sm font-medium text-gray-600 dark:text-gray-300">JSON路径</label>
-              <n-input v-model:value="nodeData.jsonPath" placeholder="$.data.result" class="mt-1" />
+              <n-input
+                :value="nodeData.jsonPath ?? '$'"
+                placeholder="$.data.result"
+                class="mt-1"
+                @update:value="(val: string) => { nodeData.jsonPath = val }"
+              />
             </div>
+            <template v-if="nodeData?.transformType === 'text_slice'">
+              <div>
+                <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                  {{ t('workflow.editor.transformStartIndexLabel') }}
+                </label>
+                <n-input-number
+                  :value="nodeData.startIndex ?? 0"
+                  :precision="0"
+                  data-testid="transform-start-index"
+                  class="mt-1 w-full"
+                  @update:value="(val: number | null) => { nodeData.startIndex = val ?? 0 }"
+                />
+              </div>
+              <div>
+                <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                  {{ t('workflow.editor.transformEndIndexLabel') }}
+                </label>
+                <n-input-number
+                  :value="nodeData.endIndex ?? null"
+                  :precision="0"
+                  data-testid="transform-end-index"
+                  :clearable="true"
+                  class="mt-1 w-full"
+                  @update:value="(val: number | null) => { nodeData.endIndex = val }"
+                />
+              </div>
+            </template>
             <div v-if="nodeData?.transformType === 'regex_extract'">
               <label class="text-sm font-medium text-gray-600 dark:text-gray-300">正则表达式</label>
-              <n-input v-model:value="nodeData.pattern" placeholder="[0-9]+" class="mt-1" />
+              <n-input
+                :value="nodeData.pattern ?? ''"
+                placeholder="[0-9]+"
+                class="mt-1"
+                @update:value="(val: string) => { nodeData.pattern = val }"
+              />
+            </div>
+            <div v-if="nodeData?.transformType === 'template'">
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                {{ t('workflow.editor.transformTemplateLabel') }}
+              </label>
+              <n-input
+                :value="nodeData.template ?? ''"
+                type="textarea"
+                data-testid="transform-template-input"
+                :placeholder="t('workflow.editor.transformTemplatePlaceholder')"
+                :autosize="{ minRows: 2, maxRows: 5 }"
+                class="mt-1 font-mono"
+                @update:value="(val: string) => { nodeData.template = val }"
+              />
+            </div>
+            <div v-if="nodeData?.transformType === 'expression'">
+              <label class="text-sm font-medium text-gray-600 dark:text-gray-300">
+                {{ t('workflow.editor.transformExpressionLabel') }}
+              </label>
+              <n-input
+                :value="nodeData.expression ?? ''"
+                type="textarea"
+                data-testid="transform-expression-input"
+                :placeholder="t('workflow.editor.transformExpressionPlaceholder')"
+                :autosize="{ minRows: 2, maxRows: 5 }"
+                class="mt-1 font-mono"
+                @update:value="(val: string) => { nodeData.expression = val }"
+              />
             </div>
           </template>
 
@@ -1115,6 +1216,9 @@ import MemoryNode from './nodes/MemoryNode.vue'
 import CodeNode from './nodes/CodeNode.vue'
 import ApiNode from './nodes/ApiNode.vue'
 import TransformNode from './nodes/TransformNode.vue'
+import ApprovalNode from './nodes/ApprovalNode.vue'
+import LoopNode from './nodes/LoopNode.vue'
+import SubworkflowNode from './nodes/SubworkflowNode.vue'
 import { parseApiDate } from '@/utils/format'
 import {
   NAlert,

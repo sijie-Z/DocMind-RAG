@@ -7,6 +7,7 @@ Agent 工作流引擎
 import asyncio
 import copy
 import hashlib
+import json
 import logging
 import math
 import re
@@ -23,6 +24,13 @@ from langgraph.graph import END, StateGraph
 
 from app.agent.tools.docker_sandbox import _docker_available, run_in_docker
 from app.core.config import settings
+from app.core.workflow_expr import (
+    extract_json_path,
+    render_safe_template,
+    safe_eval_expr,
+    safe_regex_extract,
+    strip_private_data,
+)
 from app.exceptions import QuotaExceededError
 from app.schemas.workflow import NodeResult, WorkflowConfig, WorkflowEdge, WorkflowNode
 from app.services.workflow_graph import (
@@ -35,8 +43,6 @@ from app.services.workflow_provenance import (
     is_reserved_input_key,
     strip_reserved_input_keys,
 )
-
-logger = logging.getLogger(__name__)
 
 logger = logging.getLogger(__name__)
 
@@ -195,12 +201,12 @@ def resolve_conditional_target(
                 return edge["target"]
         for edge in targets:
             label = edge.get("label")
-            if isinstance(label, str) and label.lower() == value.lower():
+            if isinstance(label, str) and label.strip().lower() == value.lower():
                 return edge["target"]
 
     for edge in targets:
         label = edge.get("label")
-        if isinstance(label, str) and label.lower() == "default":
+        if isinstance(label, str) and label.strip().lower() == "default":
             return edge["target"]
 
     raise ValueError("条件分支无匹配目标：请为分支连线设置 label 或 default 边")
@@ -695,7 +701,7 @@ class LLMNodeExecutor(NodeExecutor):
         return {
             "messages": [response],
             "node_outputs": {self.node.id: {"content": response.content, "model": model_type}},
-            "context": {"last_response": response.content},
+            "context": {"last_response": response.content, "last_output": response.content},
         }
 
 
@@ -810,11 +816,25 @@ class KnowledgeSearchNodeExecutor(NodeExecutor):
 class ConditionNodeExecutor(NodeExecutor):
     """条件分支节点执行器"""
 
+    _LEGACY_KEYWORDS = frozenset({"auto", "translate", "summarize", "code", "analyze"})
+
+    @staticmethod
+    def _parse_default_branch(raw_default: Any) -> str:
+        if raw_default is None:
+            return "default"
+        if not isinstance(raw_default, str):
+            raise ValueError("条件节点 defaultBranch 必须是字符串")
+        return raw_default.strip() or "default"
+
     async def execute(self, state: WorkflowState) -> dict[str, Any]:
         condition = self.node.data.get("condition", "")
-        context = state.get("context", {})
-        messages = state.get("messages", [])
-        input_text = state.get("input", {}).get("text", "")
+        branches = self.node.data.get("branches")
+        default_branch = self._parse_default_branch(self.node.data.get("defaultBranch"))
+        context = state.get("context", {}) or {}
+        node_outputs = state.get("node_outputs", {}) or {}
+        messages = state.get("messages", []) or []
+        input_data = state.get("input", {}) or {}
+        input_text = input_data.get("text", "") if isinstance(input_data, dict) else ""
 
         # 获取最后一条消息
         last_message = ""
@@ -823,52 +843,125 @@ class ConditionNodeExecutor(NodeExecutor):
                 last_message = msg.content
                 break
 
-        # 条件判断逻辑
-        result = self._evaluate_condition(
-            condition, {"text": input_text, "last_message": last_message, "context": context}
-        )
+        env = {
+            "text": input_text,
+            "last_message": last_message,
+            "input": input_data,
+            "context": context,
+            "node_outputs": node_outputs,
+        }
+
+        # 结构化多分支优先：按顺序求值 branches[].expression
+        if branches is not None:
+            if not isinstance(branches, list):
+                raise ValueError("条件节点 branches 必须是数组")
+            if len(branches) > 0:
+                result = self._evaluate_branches(branches, env, default_branch)
+                return {
+                    "context": {"condition_result": result},
+                    "node_outputs": {self.node.id: {"condition_result": result}},
+                }
+            # branches == []：若 condition 为空或 UI 默认 'auto'，直接回退 default_branch；
+            # 若作者显式写了表达式，继续对 condition 求值。
+            if condition is None or (
+                isinstance(condition, str) and condition.strip().lower() in ("", "auto")
+            ):
+                return {
+                    "context": {"condition_result": default_branch},
+                    "node_outputs": {self.node.id: {"condition_result": default_branch}},
+                }
+
+        # 条件判断逻辑（保留旧关键词兼容 + 安全 AST 表达式求值）
+        result = self._evaluate_condition(condition, env, default_branch=default_branch)
 
         return {
             "context": {"condition_result": result},
             "node_outputs": {self.node.id: {"condition_result": result}},
         }
 
-    def _evaluate_condition(self, condition: str, variables: dict[str, Any]) -> str:
-        """评估条件表达式"""
-        if not condition:
-            return "default"
+    def _evaluate_branches(
+        self, branches: list[Any], env: dict[str, Any], default_branch: str
+    ) -> str:
+        for branch in branches:
+            if not isinstance(branch, dict):
+                raise ValueError("条件节点 branch 项必须是对象")
+            label = branch.get("label")
+            if not isinstance(label, str) or not label.strip():
+                raise ValueError("条件节点 branch 必须提供非空 label")
+            expression = branch.get("expression")
+            if safe_eval_expr(expression, env):
+                return label.strip()
+        return default_branch
 
-        text = variables.get("text", "")
-        last_message = variables.get("last_message", "")
-        combined_text = f"{text} {last_message}".lower()
+    def _evaluate_condition(
+        self, condition: Any, variables: dict[str, Any], *, default_branch: str = "default"
+    ) -> str:
+        """评估条件表达式（兼容旧关键词路由，其余走安全 AST 求值）。"""
+        if condition is None:
+            return default_branch
+        if not isinstance(condition, str):
+            raise ValueError("条件表达式必须是字符串")
+        stripped = condition.strip()
+        if not stripped:
+            return default_branch
 
-        # 支持的条件函数
-        condition.lower()
+        if stripped.lower() in self._LEGACY_KEYWORDS:
+            text = str(variables.get("text", "") or "")
+            last_message = str(variables.get("last_message", "") or "")
+            combined_text = f"{text} {last_message}".lower()
+            if "翻译" in combined_text or "translate" in combined_text:
+                return "translate"
+            if "总结" in combined_text or "摘要" in combined_text or "summarize" in combined_text:
+                return "summarize"
+            if "代码" in combined_text or "编程" in combined_text or "code" in combined_text:
+                return "code"
+            if "分析" in combined_text or "analyze" in combined_text:
+                return "analyze"
+            return default_branch
 
-        if "翻译" in combined_text or "translate" in combined_text:
-            return "translate"
-        if "总结" in combined_text or "摘要" in combined_text or "summarize" in combined_text:
-            return "summarize"
-        if "代码" in combined_text or "编程" in combined_text or "code" in combined_text:
-            return "code"
-        if "分析" in combined_text or "analyze" in combined_text:
-            return "analyze"
-        return "default"
+        evaluated = safe_eval_expr(stripped, variables)
+        if isinstance(evaluated, bool):
+            return "true" if evaluated else "false"
+        if isinstance(evaluated, str):
+            return evaluated.strip() or default_branch
+        return "true" if evaluated else "false"
 
 
 class OutputNodeExecutor(NodeExecutor):
     """输出节点执行器"""
 
+    @staticmethod
+    def _stringify_output(value: Any) -> str:
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (dict, list, tuple)):
+            try:
+                return json.dumps(value, ensure_ascii=False)
+            except (TypeError, ValueError):
+                return str(value)
+        return str(value)
+
     async def execute(self, state: WorkflowState) -> dict[str, Any]:
         messages = state.get("messages", [])
-        context = state.get("context", {})
+        context = state.get("context", {}) or {}
         output = ""
 
-        # 优先从上下文获取最终输出
+        # 优先从上下文获取最终输出，其次最近节点输出/转换结果，最后回退 AI 消息
         if context.get("final_output"):
             output = context["final_output"]
+        elif "last_output" in context:
+            output = (
+                ""
+                if context["last_output"] is None
+                else self._stringify_output(context["last_output"])
+            )
+        elif "transformed_data" in context:
+            output = (
+                ""
+                if context["transformed_data"] is None
+                else self._stringify_output(context["transformed_data"])
+            )
         else:
-            # 从消息中获取最后的 AI 回复
             for msg in reversed(messages):
                 if isinstance(msg, AIMessage):
                     output = msg.content
@@ -1305,56 +1398,115 @@ class APICallNodeExecutor(NodeExecutor):
 class TransformNodeExecutor(NodeExecutor):
     """数据转换节点执行器"""
 
+    @staticmethod
+    def _as_text(value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value
+        if isinstance(value, dict):
+            for key in ("result", "content", "output", "text"):
+                if isinstance(value.get(key), str):
+                    return value[key]
+            try:
+                return json.dumps(value, ensure_ascii=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"无法将字典序列化为文本: {exc}") from exc
+        if isinstance(value, (list, tuple)):
+            try:
+                return json.dumps(value, ensure_ascii=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"无法将序列序列化为文本: {exc}") from exc
+        return str(value)
+
+    @staticmethod
+    def _coerce_slice_index(value: Any, name: str) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, (bool, float)):
+            raise ValueError(f"{name} 必须是整数")
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            try:
+                return int(stripped)
+            except ValueError as exc:
+                raise ValueError(f"{name} 必须是整数") from exc
+        raise ValueError(f"{name} 必须是整数")
+
+    @staticmethod
+    def _normalize_input_source(raw_source: Any) -> str:
+        if raw_source is None:
+            return "last"
+        if not isinstance(raw_source, str):
+            raise ValueError("inputSource 必须是字符串")
+        return raw_source.strip() or "last"
+
     async def execute(self, state: WorkflowState) -> dict[str, Any]:
-        transform_type = self.node.data.get("transformType", "json_extract")
+        transform_type = self.node.data.get("transformType") or "json_extract"
+        context = state.get("context", {}) or {}
+        node_outputs = state.get("node_outputs", {}) or {}
+        input_data = state.get("input", {}) or {}
+        input_source = self._normalize_input_source(self.node.data.get("inputSource", "last"))
 
-        context = state.get("context", {})
-        input_data = state.get("node_outputs", {})
-        last_output = self.node.data.get("inputSource", "last")
-
-        # 获取输入数据
-        if last_output == "last":
-            source_data = context.get("last_response", "")
-
-            # JSON 提取
-            if transform_type == "json_extract":
-                json_path = self.node.data.get("jsonPath", "$")
-                try:
-                    import json
-
-                    data = json.loads(source_data) if isinstance(source_data, str) else source_data
-                    # 简单路径解析
-                    for key in json_path.split(".")[1:]:
-                        if key.isdigit():
-                            data = data[int(key)]
-                        elif key in data:
-                            data = data[key]
-                        else:
-                            break
-                    result = data
-                except Exception as e:
-                    result = {"error": str(e)}
-
-            # 文本截取
-            elif transform_type == "text_slice":
-                start = self.node.data.get("startIndex", 0)
-                end = self.node.data.get("endIndex", len(str(source_data)))
-                result = str(source_data)[start:end]
-
-            # 正则提取
-            elif transform_type == "regex_extract":
-                pattern = self.node.data.get("pattern", "")
-                matches = re.findall(pattern, str(source_data))
-                result = matches[0] if matches else ""
-
+        # 统一解析数据源（last / input / 显式节点 ID），之后统一执行转换逻辑
+        if input_source == "last":
+            if "last_output" in context:
+                source_data: Any = context["last_output"]
+            elif "last_response" in context and context["last_response"] is not None:
+                source_data = context["last_response"]
+            elif "transformed_data" in context and context["transformed_data"] is not None:
+                source_data = context["transformed_data"]
             else:
-                result = source_data
+                source_data = input_data.get("text", "") if isinstance(input_data, dict) else ""
+        elif input_source == "input":
+            source_data = input_data
+        else:
+            source_data = node_outputs.get(input_source, {})
+
+        env = {
+            "source": source_data,
+            "input": input_data,
+            "context": context,
+            "node_outputs": node_outputs,
+        }
+
+        if transform_type == "json_extract":
+            json_path = self.node.data.get("jsonPath", "$")
+            try:
+                data = json.loads(source_data) if isinstance(source_data, str) else source_data
+                found, extracted = extract_json_path(data, json_path)
+                result: Any = extracted if found else None
+            except Exception as e:
+                result = {"error": str(e)}
+
+        elif transform_type == "text_slice":
+            text = self._as_text(source_data)
+            start = self._coerce_slice_index(self.node.data.get("startIndex", 0), "startIndex")
+            end = self._coerce_slice_index(self.node.data.get("endIndex", None), "endIndex")
+            result = text[0 if start is None else start : end]
+
+        elif transform_type == "regex_extract":
+            pattern = self.node.data.get("pattern", "")
+            text = self._as_text(source_data)
+            result = await asyncio.to_thread(safe_regex_extract, pattern, text)
+
+        elif transform_type == "template":
+            template = self.node.data.get("template", "")
+            result = render_safe_template(template, env)
+
+        elif transform_type == "expression":
+            expression = self.node.data.get("expression", "")
+            result = safe_eval_expr(expression, env)
 
         else:
-            result = input_data.get(last_output, {})
+            result = strip_private_data(source_data)
 
         return {
-            "context": {"transformed_data": result},
+            "context": {"transformed_data": result, "last_output": result},
             "node_outputs": {self.node.id: {"result": result}},
         }
 
@@ -2633,6 +2785,9 @@ class WorkflowEngine:
             edge_type = analysis.edge_types.get(edge.id, "normal")
             if use_error_edges:
                 self._edge_status[edge.id] = "fired" if edge_type == "error" else "skipped"
+            elif node.type in CONDITION_SOURCE_TYPES or edge_type == "condition":
+                # 条件/路由/循环节点失败时严禁 fail-open 同时激活所有分支（C5）。
+                self._edge_status[edge.id] = "skipped"
             else:
                 self._edge_status[edge.id] = "skipped" if edge_type == "error" else "fired"
 

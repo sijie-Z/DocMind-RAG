@@ -7,7 +7,10 @@ condition_result/route_result，label 为 None 时在路由场景可 `.lower()` 
 变异点：
 - 把 resolve_conditional_target 改回「默认返回 tgts[0]」→ 用例 1/2 红；
 - 去掉 route_result 与 edge.target 的匹配 → 用例 3 红；
-- 去掉 None 安全处理 → 用例 4 红。
+- 去掉 None 安全处理 → 用例 4 红；
+- 去掉 label.strip() → 空白包裹标签用例红；
+- 条件节点失败时仍 fire condition 边（C5）→ E2E fail-closed 用例红；
+- Transform 空字符串输出回退到 input.text 或 OutputNode 忽略 last_output → 串联用例红。
 """
 
 from __future__ import annotations
@@ -72,3 +75,212 @@ class TestConditionalTargetResolution:
         targets = _targets(("n-default", "default"), ("n-code", "code"))
         state = {"context": {"condition_result": "unknown"}}
         assert resolve_conditional_target(targets, state) == "n-default"
+
+    def test_stripped_edge_label_and_default_branch(self):
+        """I7：与 workflow_graph._edge_label 一致，前后空白的边标签也能命中。"""
+        targets = _targets(("n-true", " true "), ("n-default", " default "))
+        assert (
+            resolve_conditional_target(targets, {"context": {"condition_result": "true"}})
+            == "n-true"
+        )
+        assert (
+            resolve_conditional_target(targets, {"context": {"condition_result": "unknown"}})
+            == "n-default"
+        )
+
+
+class TestConditionBranchEndToEnd:
+    @pytest.mark.asyncio
+    async def test_condition_expression_routes_dag_to_matching_branch(self):
+        """Phase 1C 端到端判别性测试：input -> condition -> [true/false] -> output。"""
+        from app.schemas.workflow import WorkflowConfig, WorkflowEdge, WorkflowNode
+        from app.services.workflow_engine import WorkflowEngine
+
+        config = WorkflowConfig(
+            nodes=[
+                WorkflowNode(
+                    id="input_1", type="input", data={"prompt": ""}, position={"x": 0, "y": 0}
+                ),
+                WorkflowNode(
+                    id="cond_1",
+                    type="condition",
+                    data={"condition": "'紧急' in text"},
+                    position={"x": 200, "y": 0},
+                ),
+                WorkflowNode(
+                    id="node_urgent",
+                    type="transform",
+                    data={
+                        "transformType": "template",
+                        "inputSource": "input",
+                        "template": "URGENT:{{input.text}}",
+                    },
+                    position={"x": 400, "y": -80},
+                ),
+                WorkflowNode(
+                    id="node_normal",
+                    type="transform",
+                    data={
+                        "transformType": "template",
+                        "inputSource": "input",
+                        "template": "NORMAL:{{input.text}}",
+                    },
+                    position={"x": 400, "y": 80},
+                ),
+                WorkflowNode(id="output_1", type="output", data={}, position={"x": 600, "y": 0}),
+            ],
+            edges=[
+                WorkflowEdge(id="e1", source="input_1", target="cond_1"),
+                WorkflowEdge(id="e2", source="cond_1", target="node_urgent", label="true"),
+                WorkflowEdge(id="e3", source="cond_1", target="node_normal", label="false"),
+                WorkflowEdge(id="e4", source="node_urgent", target="output_1"),
+                WorkflowEdge(id="e5", source="node_normal", target="output_1"),
+            ],
+        )
+
+        urgent_res = await WorkflowEngine(config).execute({"text": "紧急故障"})
+        assert urgent_res["success"] is True
+        assert urgent_res["node_outputs"]["node_urgent"]["result"] == "URGENT:紧急故障"
+        assert urgent_res["output"] == "URGENT:紧急故障"
+        assert "node_normal" not in urgent_res["node_outputs"]
+
+        normal_res = await WorkflowEngine(config).execute({"text": "普通咨询"})
+        assert normal_res["success"] is True
+        assert normal_res["node_outputs"]["node_normal"]["result"] == "NORMAL:普通咨询"
+        assert normal_res["output"] == "NORMAL:普通咨询"
+        assert "node_urgent" not in normal_res["node_outputs"]
+
+    @pytest.mark.asyncio
+    async def test_failed_condition_fails_closed_without_firing_branches(self):
+        """C5 回归：default continue 策略下条件求值失败严禁同时激活 true/false 分支。"""
+        from app.schemas.workflow import WorkflowConfig, WorkflowEdge, WorkflowNode
+        from app.services.workflow_engine import WorkflowEngine
+
+        config = WorkflowConfig(
+            failure_strategy="continue",
+            nodes=[
+                WorkflowNode(
+                    id="input_1", type="input", data={"prompt": ""}, position={"x": 0, "y": 0}
+                ),
+                WorkflowNode(
+                    id="cond_1",
+                    type="condition",
+                    data={"condition": '"".__class__'},
+                    position={"x": 200, "y": 0},
+                ),
+                WorkflowNode(
+                    id="b_true",
+                    type="transform",
+                    data={
+                        "transformType": "template",
+                        "inputSource": "input",
+                        "template": "TRUE",
+                    },
+                    position={"x": 400, "y": -80},
+                ),
+                WorkflowNode(
+                    id="b_false",
+                    type="transform",
+                    data={
+                        "transformType": "template",
+                        "inputSource": "input",
+                        "template": "FALSE",
+                    },
+                    position={"x": 400, "y": 80},
+                ),
+                WorkflowNode(id="output_1", type="output", data={}, position={"x": 600, "y": 0}),
+            ],
+            edges=[
+                WorkflowEdge(id="e1", source="input_1", target="cond_1"),
+                WorkflowEdge(id="e2", source="cond_1", target="b_true", label="true"),
+                WorkflowEdge(id="e3", source="cond_1", target="b_false", label="false"),
+                WorkflowEdge(id="e4", source="b_true", target="output_1"),
+                WorkflowEdge(id="e5", source="b_false", target="output_1"),
+            ],
+        )
+
+        res = await WorkflowEngine(config).execute({"text": "hello"})
+        assert res["success"] is False
+        assert "b_true" not in res["node_outputs"]
+        assert "b_false" not in res["node_outputs"]
+        assert "output_1" not in res["node_outputs"]
+
+    @pytest.mark.asyncio
+    async def test_chained_transform_empty_output_reaches_downstream_and_output_node(self):
+        """I4/I5 回归：Transform1 返回空串时，下游 last 与 OutputNode 必须保留空串语义。"""
+        from app.schemas.workflow import WorkflowConfig, WorkflowEdge, WorkflowNode
+        from app.services.workflow_engine import WorkflowEngine
+
+        config = WorkflowConfig(
+            nodes=[
+                WorkflowNode(
+                    id="input_1", type="input", data={"prompt": ""}, position={"x": 0, "y": 0}
+                ),
+                WorkflowNode(
+                    id="tf_1",
+                    type="transform",
+                    data={
+                        "transformType": "regex_extract",
+                        "inputSource": "last",
+                        "pattern": r"\d+",
+                    },
+                    position={"x": 200, "y": 0},
+                ),
+                WorkflowNode(
+                    id="tf_2",
+                    type="transform",
+                    data={
+                        "transformType": "template",
+                        "inputSource": "last",
+                        "template": "got={{source}}",
+                    },
+                    position={"x": 400, "y": 0},
+                ),
+                WorkflowNode(id="output_1", type="output", data={}, position={"x": 600, "y": 0}),
+            ],
+            edges=[
+                WorkflowEdge(id="e1", source="input_1", target="tf_1"),
+                WorkflowEdge(id="e2", source="tf_1", target="tf_2"),
+                WorkflowEdge(id="e3", source="tf_2", target="output_1"),
+            ],
+        )
+
+        res = await WorkflowEngine(config).execute({"text": "no digits here"})
+        assert res["success"] is True
+        assert res["node_outputs"]["tf_1"]["result"] == ""
+        assert res["node_outputs"]["tf_2"]["result"] == "got="
+        assert res["output"] == "got="
+
+    @pytest.mark.asyncio
+    async def test_direct_empty_transform_output_preserved_by_output_node(self):
+        """N-R2-4 / I5：Transform 直接连 OutputNode 返回空串时不得回退到旧消息或输入。"""
+        from app.schemas.workflow import WorkflowConfig, WorkflowEdge, WorkflowNode
+        from app.services.workflow_engine import WorkflowEngine
+
+        config = WorkflowConfig(
+            nodes=[
+                WorkflowNode(
+                    id="input_1", type="input", data={"prompt": ""}, position={"x": 0, "y": 0}
+                ),
+                WorkflowNode(
+                    id="tf_1",
+                    type="transform",
+                    data={
+                        "transformType": "regex_extract",
+                        "inputSource": "last",
+                        "pattern": r"\d+",
+                    },
+                    position={"x": 200, "y": 0},
+                ),
+                WorkflowNode(id="output_1", type="output", data={}, position={"x": 400, "y": 0}),
+            ],
+            edges=[
+                WorkflowEdge(id="e1", source="input_1", target="tf_1"),
+                WorkflowEdge(id="e2", source="tf_1", target="output_1"),
+            ],
+        )
+
+        res = await WorkflowEngine(config).execute({"text": "no digits"})
+        assert res["success"] is True
+        assert res["node_outputs"]["tf_1"]["result"] == ""
+        assert res["output"] == ""

@@ -15,14 +15,16 @@
  *
  * 变异点：
  *  - 恢复「LLM配置」按钮或「使用全局配置」开关 → UI 断言红；
- *  - 恢复挂载时 llmConfigStore.fetchAll() → 请求断言红。
+ *  - 恢复挂载时 llmConfigStore.fetchAll() → 请求断言红；
+ *  - 移除 transformTypes 中 template/expression、破坏 v-model 双向绑定、删去
+ *    buildNode transform 默认值或去掉 :key="selectedNode.id" → Phase 1C 用例红。
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { defineComponent, h, nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory, type Router } from 'vue-router'
-import naive, { NMessageProvider, NDialogProvider } from 'naive-ui'
+import naive, { NMessageProvider, NDialogProvider, NSelect, NInputNumber } from 'naive-ui'
 import { createI18n } from 'vue-i18n'
 
 if (!('ResizeObserver' in globalThis)) {
@@ -56,6 +58,7 @@ vi.mock('@/api/workflow', () => ({
         { id: 5, node_type: 'router', name: '智能路由', category: 'logic', description: '' },
         { id: 6, node_type: 'tool_tts', name: '语音合成', category: 'tool', description: '' },
         { id: 7, node_type: 'condition', name: '条件分支', category: 'logic', description: '' },
+        { id: 8, node_type: 'transform', name: '数据转换', category: 'data', description: '' },
       ],
     },
   }),
@@ -178,24 +181,204 @@ describe('批次六十九 · 工作流编辑器不再展示死控件', () => {
     expect(text).not.toContain('Prompt 中可使用')
   })
 
-  it('条件节点不再展示不会被求值的表达式/函数', async () => {
+  it('Phase 1C：条件/转换面板支持双向绑定、全模式选项、互斥显隐、默认参数及旧节点不串值', async () => {
     const wrapper = await mountEditor()
     const store = useWorkflowStore()
-    const node = {
+
+    // 1. 条件节点：初始值渲染 + 双向绑定写回 store
+    const condNode = {
       id: 'cond_x',
       type: 'condition',
       position: { x: 0, y: 0 },
-      data: { label: '条件分支', condition: '' },
+      data: { label: '条件分支', condition: 'len(text) > 5' },
     }
-    store.setNodes([node] as never)
-    store.selectNode(node as never)
+    store.setNodes([condNode] as never)
+    store.selectNode(condNode as never)
     await nextTick()
     await flushPromises()
 
-    const text = wrapper.text()
-    expect(text).toContain('translate')
-    expect(text).not.toContain('条件表达式')
-    expect(text).not.toContain('contains()')
+    const condInput = wrapper.find('[data-testid="condition-expression-input"] textarea')
+    expect(condInput.exists()).toBe(true)
+    expect((condInput.element as HTMLTextAreaElement).value).toBe('len(text) > 5')
+    await condInput.setValue('context.score > 0.5')
+    expect(store.selectedNode?.data?.condition).toBe('context.score > 0.5')
+
+    // 2. transformTypes 选项包含全部 5 种模式
+    const tfNodeA = {
+      id: 'tf_a',
+      type: 'transform',
+      position: { x: 100, y: 0 },
+      data: {
+        label: '数据转换',
+        inputSource: 'node_1',
+        transformType: 'text_slice',
+        startIndex: 2,
+        endIndex: 10,
+      },
+    }
+    store.setNodes([tfNodeA] as never)
+    store.selectNode(tfNodeA as never)
+    await nextTick()
+    await flushPromises()
+
+    const typeSelect = wrapper.findAllComponents(NSelect).find(c => {
+      const opts = c.props('options') as Array<{ value?: string | number }> | undefined
+      return Array.isArray(opts) && opts.some(o => o.value === 'json_extract')
+    })
+    expect(typeSelect).toBeTruthy()
+    expect(
+      (typeSelect!.props('options') as Array<{ value: string }>).map(o => o.value)
+    ).toEqual(['json_extract', 'text_slice', 'regex_extract', 'template', 'expression'])
+
+    // inputSource 双向绑定 + text_slice 互斥显隐 + 数值绑定
+    const sourceInput = wrapper.find('[data-testid="transform-input-source"] input')
+    expect((sourceInput.element as HTMLInputElement).value).toBe('node_1')
+    await sourceInput.setValue('node_2')
+    expect(store.selectedNode?.data?.inputSource).toBe('node_2')
+
+    const startNum = wrapper.find('[data-testid="transform-start-index"]').findComponent(NInputNumber)
+    const endNum = wrapper.find('[data-testid="transform-end-index"]').findComponent(NInputNumber)
+    expect(startNum.exists()).toBe(true)
+    expect(endNum.exists()).toBe(true)
+    expect(startNum.props('precision')).toBe(0)
+    expect(endNum.props('precision')).toBe(0)
+    startNum.vm.$emit('update:value', 4)
+    endNum.vm.$emit('update:value', 12)
+    await nextTick()
+    expect(store.selectedNode?.data?.startIndex).toBe(4)
+    expect(store.selectedNode?.data?.endIndex).toBe(12)
+    expect(wrapper.find('[data-testid="transform-template-input"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="transform-expression-input"]').exists()).toBe(false)
+
+    // 3. I8 回归：切到缺字段的旧 text_slice 节点时必须重建面板且不得残留上一节点的值
+    const startElBefore = wrapper.find('[data-testid="transform-start-index"]').element
+    const legacySliceNode = {
+      id: 'tf_legacy_slice',
+      type: 'transform',
+      position: { x: 200, y: 0 },
+      data: { label: '旧转换', transformType: 'text_slice' },
+    }
+    store.setNodes([tfNodeA, legacySliceNode] as never)
+    store.selectNode(legacySliceNode as never)
+    await nextTick()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="transform-start-index"]').element).not.toBe(startElBefore)
+    expect(
+      (wrapper.find('[data-testid="transform-input-source"] input').element as HTMLInputElement).value
+    ).toBe('last')
+    expect(
+      wrapper.find('[data-testid="transform-start-index"]').findComponent(NInputNumber).props('value')
+    ).toBe(0)
+    expect(
+      wrapper.find('[data-testid="transform-end-index"]').findComponent(NInputNumber).props('value')
+    ).toBeNull()
+
+    // 3b. 切换 transformType 到 regex_extract 并验证 pattern 双向绑定
+    const sliceTypeSelect = wrapper.findAllComponents(NSelect).find(c => {
+      const opts = c.props('options') as Array<{ value?: string | number }> | undefined
+      return Array.isArray(opts) && opts.some(o => o.value === 'json_extract')
+    })
+    expect(sliceTypeSelect).toBeTruthy()
+    sliceTypeSelect!.vm.$emit('update:value', 'regex_extract')
+    await nextTick()
+    await flushPromises()
+    expect(store.selectedNode?.data?.transformType).toBe('regex_extract')
+    const patternInput = wrapper.find('input[placeholder="[0-9]+"]')
+    expect(patternInput.exists()).toBe(true)
+    await patternInput.setValue('\\d+')
+    expect(store.selectedNode?.data?.pattern).toBe('\\d+')
+
+    // 4. template / expression 双向绑定与互斥显隐
+    const tplNode = {
+      id: 'tf_tpl',
+      type: 'transform',
+      position: { x: 240, y: 0 },
+      data: { label: '模板', inputSource: 'last', transformType: 'template', template: 'hi={{input.text}}' },
+    }
+    store.setNodes([tplNode] as never)
+    store.selectNode(tplNode as never)
+    await nextTick()
+    await flushPromises()
+    const tplInput = wrapper.find('[data-testid="transform-template-input"] textarea')
+    expect((tplInput.element as HTMLTextAreaElement).value).toBe('hi={{input.text}}')
+    await tplInput.setValue('v={{source}}')
+    expect(store.selectedNode?.data?.template).toBe('v={{source}}')
+    expect(wrapper.find('[data-testid="transform-start-index"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="transform-end-index"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="transform-expression-input"]').exists()).toBe(false)
+
+    const exprNode = {
+      id: 'tf_expr',
+      type: 'transform',
+      position: { x: 280, y: 0 },
+      data: { label: '表达式', inputSource: 'last', transformType: 'expression', expression: 'upper(source)' },
+    }
+    store.setNodes([exprNode] as never)
+    store.selectNode(exprNode as never)
+    await nextTick()
+    await flushPromises()
+    const exprInput = wrapper.find('[data-testid="transform-expression-input"] textarea')
+    expect((exprInput.element as HTMLTextAreaElement).value).toBe('upper(source)')
+    await exprInput.setValue('strip(source)')
+    expect(store.selectedNode?.data?.expression).toBe('strip(source)')
+    expect(wrapper.find('[data-testid="transform-template-input"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="transform-start-index"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="transform-end-index"]').exists()).toBe(false)
+
+    // 5. 缺 transformType 与 transformType="" 的旧转换节点均默认 json_extract 且 jsonPath 双向绑定
+    const legacyDefaultNode = {
+      id: 'tf_legacy_default',
+      type: 'transform',
+      position: { x: 320, y: 0 },
+      data: { label: '旧默认转换' },
+    }
+    store.setNodes([legacyDefaultNode] as never)
+    store.selectNode(legacyDefaultNode as never)
+    await nextTick()
+    await flushPromises()
+    const legacySelect = wrapper.findAllComponents(NSelect).find(c => {
+      const opts = c.props('options') as Array<{ value?: string | number }> | undefined
+      return Array.isArray(opts) && opts.some(o => o.value === 'json_extract')
+    })
+    expect(legacySelect?.props('value')).toBe('json_extract')
+    const jsonPathInput = wrapper.find('input[placeholder="$.data.result"]')
+    expect(jsonPathInput.exists()).toBe(true)
+    expect((jsonPathInput.element as HTMLInputElement).value).toBe('$')
+    await jsonPathInput.setValue('$.x')
+    expect(store.selectedNode?.data?.jsonPath).toBe('$.x')
+
+    const legacyEmptyTypeNode = {
+      id: 'tf_legacy_empty_type',
+      type: 'transform',
+      position: { x: 340, y: 0 },
+      data: { label: '空类型', transformType: '' },
+    }
+    store.setNodes([legacyEmptyTypeNode] as never)
+    store.selectNode(legacyEmptyTypeNode as never)
+    await nextTick()
+    await flushPromises()
+    const emptyTypeSelect = wrapper.findAllComponents(NSelect).find(c => {
+      const opts = c.props('options') as Array<{ value?: string | number }> | undefined
+      return Array.isArray(opts) && opts.some(o => o.value === 'json_extract')
+    })
+    expect(emptyTypeSelect?.props('value')).toBe('json_extract')
+    expect(wrapper.find('input[placeholder="$.data.result"]').exists()).toBe(true)
+
+    // 6. 新建转换节点默认值完整
+    await wrapper.get('[data-testid="node-card-transform"]').trigger('click')
+    await nextTick()
+    const created = store.nodes.find(n => n.id !== 'tf_legacy_empty_type' && n.type === 'transform')
+    expect(created).toBeTruthy()
+    expect(created?.data).toMatchObject({
+      transformType: 'json_extract',
+      inputSource: 'last',
+      jsonPath: '$',
+      startIndex: 0,
+      endIndex: null,
+      pattern: '',
+      template: '',
+      expression: '',
+    })
   })
 
   it('新建条件节点默认 condition=auto，避免引擎短路到 default', async () => {
