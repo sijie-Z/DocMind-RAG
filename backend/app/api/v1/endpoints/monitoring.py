@@ -116,7 +116,9 @@ async def get_monitoring_dashboard(db: AsyncSession = Depends(get_db)):
 
             read_index = resolve_read_index_name()
             stats = await es_client.indices.stats(index=read_index, metric="store")
-            indices = stats.get("indices", {}) if isinstance(stats, dict) else {}
+            stats_body = getattr(stats, "body", stats)
+            raw_indices = stats_body.get("indices", {}) if isinstance(stats_body, dict) else {}
+            indices = raw_indices if isinstance(raw_indices, dict) else {}
             if read_index in indices:
                 size_bytes = (
                     indices[read_index].get("total", {}).get("store", {}).get("size_in_bytes", 0)

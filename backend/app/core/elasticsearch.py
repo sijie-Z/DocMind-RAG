@@ -202,14 +202,21 @@ def _v2_retrieval_mapping_properties() -> dict:
     }
 
 
+def _as_response_dict(response: object) -> dict:
+    """Unwrap ``elastic_transport.ObjectApiResponse`` (not a ``dict``/``Mapping`` subclass) to its body dict."""
+    body = getattr(response, "body", response)
+    return body if isinstance(body, dict) else {}
+
+
 def _extract_mapping_entries(mapping: object, index_name: str) -> list[tuple[str, dict]]:
     """Extract ``(physical_index_name, entry_dict)`` pairs for both concrete indices and aliases."""
-    if not isinstance(mapping, dict) or not mapping:
+    body = _as_response_dict(mapping)
+    if not body:
         return []
-    direct = mapping.get(index_name)
+    direct = body.get(index_name)
     if isinstance(direct, dict):
         return [(index_name, direct)]
-    return [(k, v) for k, v in mapping.items() if isinstance(v, dict)]
+    return [(k, v) for k, v in body.items() if isinstance(v, dict)]
 
 
 def _knowledge_index_mapping() -> dict:
@@ -492,7 +499,7 @@ async def ensure_v2_additive_mapping(
 
     if additions:
         response = await client.indices.put_mapping(index=target, properties=additions)
-        if not response or response.get("acknowledged") is not True:
+        if _as_response_dict(response).get("acknowledged") is not True:
             raise RuntimeError(f"additive put_mapping 未获确认：{response!r}")
 
     readback = await client.indices.get_mapping(index=target)
@@ -589,8 +596,9 @@ async def atomic_swap_aliases(
         if is_alias:
             try:
                 alias_info = await client.indices.get_alias(name=alias)
-                if isinstance(alias_info, dict):
-                    existing_indices = list(alias_info.keys())
+                alias_body = _as_response_dict(alias_info)
+                if alias_body:
+                    existing_indices = list(alias_body.keys())
             except NotFoundError:
                 existing_indices = []
 
@@ -610,7 +618,7 @@ async def atomic_swap_aliases(
         )
 
     response = await client.indices.update_aliases(actions=actions)
-    if not response or response.get("acknowledged") is not True:
+    if _as_response_dict(response).get("acknowledged") is not True:
         raise RuntimeError(f"update_aliases 未获确认：{response!r}")
 
     for item in results:

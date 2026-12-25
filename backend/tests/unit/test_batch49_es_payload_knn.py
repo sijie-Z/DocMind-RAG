@@ -905,5 +905,169 @@ async def test_es_v2_alias_migration_and_update_validator_guards(monkeypatch):
         await engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_es_v2_helpers_unwrap_object_api_response(monkeypatch):
+    """Real elastic_transport.ObjectApiResponse is not a dict/Mapping subclass; all ES v2 helpers must unwrap .body."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from elastic_transport import ApiResponseMeta, ObjectApiResponse
+
+    from app.api.v1.endpoints import monitoring as monitoring_mod
+    from app.core import elasticsearch as es_mod
+    from app.services.document_status import require_update_by_query_response
+
+    meta = ApiResponseMeta(200, "1.1", {}, 0.0, None)
+    monkeypatch.setattr(settings, "VECTOR_DIMENSION", 1024)
+    monkeypatch.setattr(es_mod, "resolve_embedding_model", lambda: "same-model")
+
+    # 1. _extract_mapping_entries & _validate_index_mapping (concrete + alias-backed ObjectApiResponse)
+    direct_resp = ObjectApiResponse(
+        {
+            "docmind_eval": {
+                "mappings": {
+                    "_meta": {"embedding_model": "same-model", "vector_dimension": 1024},
+                    "properties": {"embedding": {"dims": 1024}},
+                }
+            }
+        },
+        meta,
+    )
+    assert not isinstance(direct_resp, dict)
+    assert [k for k, _ in es_mod._extract_mapping_entries(direct_resp, "docmind_eval")] == [
+        "docmind_eval"
+    ]
+    alias_resp = ObjectApiResponse(
+        {
+            "backing_v2": {
+                "mappings": {
+                    "_meta": {"embedding_model": "same-model", "vector_dimension": 1024},
+                    "properties": {"embedding": {"dims": 1024}},
+                }
+            }
+        },
+        meta,
+    )
+    assert [k for k, _ in es_mod._extract_mapping_entries(alias_resp, "read_alias")] == [
+        "backing_v2"
+    ]
+
+    class _ObjIndices:
+        def __init__(self):
+            self.added = False
+            self.swap_actions: list[list[dict]] = []
+
+        async def exists(self, index=None):
+            return index in ("docmind_eval", "new_v2")
+
+        async def exists_alias(self, name=None):
+            return name == "read_a"
+
+        async def get_alias(self, name=None):
+            return ObjectApiResponse({"old_v1": {"aliases": {name: {}}}}, meta)
+
+        async def get_mapping(self, index=None):
+            if index == "read_a":
+                return alias_resp
+            props = {"embedding": {"dims": 1024}}
+            if self.added or index == "new_v2":
+                props["knowledge_base_id"] = {"type": "keyword"}
+                props["acl_principals"] = {"type": "keyword"}
+            return ObjectApiResponse(
+                {
+                    index: {
+                        "mappings": {
+                            "_meta": {"embedding_model": "same-model", "vector_dimension": 1024},
+                            "properties": props,
+                        }
+                    }
+                },
+                meta,
+            )
+
+        async def put_mapping(self, index=None, properties=None):
+            self.added = True
+            return ObjectApiResponse({"acknowledged": True}, meta)
+
+        async def update_aliases(self, actions=None):
+            self.swap_actions.append(actions)
+            return ObjectApiResponse({"acknowledged": True}, meta)
+
+    obj_indices = _ObjIndices()
+    obj_client = SimpleNamespace(indices=obj_indices)
+    await es_mod._validate_index_mapping(obj_client, "read_a")
+
+    # 2. ensure_v2_additive_mapping with ObjectApiResponse get_mapping + put_mapping
+    added = await es_mod.ensure_v2_additive_mapping(obj_client, "docmind_eval")
+    assert added == ["acl_principals", "knowledge_base_id"]
+
+    # 3. atomic_swap_aliases with ObjectApiResponse get_mapping + get_alias + update_aliases
+    swap_res = await es_mod.atomic_swap_aliases(
+        obj_client,
+        alias_specs=[("read_a", None)],
+        target_index="new_v2",
+        require_v2_fields=True,
+    )
+    assert swap_res["swaps"][0]["removed_indices"] == ["old_v1"]
+    assert obj_indices.swap_actions == [
+        [
+            {"remove": {"index": "old_v1", "alias": "read_a"}},
+            {"add": {"index": "new_v2", "alias": "read_a"}},
+        ]
+    ]
+
+    # 4. require_update_by_query_response with ObjectApiResponse
+    ubq_resp = ObjectApiResponse(
+        {"updated": 4, "failures": [], "timed_out": False, "version_conflicts": 0}, meta
+    )
+    assert require_update_by_query_response(ubq_resp, context="obj-ubq") == 4
+
+    # 5. monitoring.get_monitoring_dashboard unwraps ObjectApiResponse indices.stats
+    fake_es = SimpleNamespace(
+        cluster=SimpleNamespace(
+            health=AsyncMock(return_value=ObjectApiResponse({"status": "green"}, meta))
+        ),
+        indices=SimpleNamespace(
+            stats=AsyncMock(
+                return_value=ObjectApiResponse(
+                    {
+                        "indices": {
+                            "backing_v2": {"total": {"store": {"size_in_bytes": 2 * 1024 * 1024}}}
+                        }
+                    },
+                    meta,
+                )
+            )
+        ),
+    )
+    fake_scalar = MagicMock()
+    fake_scalar.scalar.return_value = 3
+    fake_db = AsyncMock()
+    fake_db.execute = AsyncMock(return_value=fake_scalar)
+    monkeypatch.setattr(settings, "ELASTICSEARCH_READ_ALIAS", "read_a")
+    monkeypatch.setattr(monitoring_mod, "get_elasticsearch", AsyncMock(return_value=fake_es))
+    monkeypatch.setattr(
+        monitoring_mod.metrics_collector,
+        "get_stats",
+        AsyncMock(
+            return_value={
+                "active_connections": 0,
+                "request_count": 0,
+                "error_count": 0,
+                "response_time": 0.0,
+                "error_rate_percent": 0.0,
+                "p95_response_time_ms": 0.0,
+                "p99_response_time_ms": 0.0,
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        monitoring_mod.system_metrics_sampler, "get_history", AsyncMock(return_value=[])
+    )
+    dash = await monitoring_mod.get_monitoring_dashboard(db=fake_db)
+    assert dash["current"]["application"]["elasticsearch_health"] == "green"
+    assert dash["current"]["knowledge_base"]["index_size_mb"] == 2.0
+
+
 async def _async_val(value):
     return value
