@@ -263,6 +263,7 @@ class _SingleResult:
 
 class _WriteSession:
     def __init__(self):
+        self.doc = _DocRow()
         self.added: list = []
         self.committed = False
 
@@ -273,7 +274,7 @@ class _WriteSession:
         return False
 
     async def execute(self, *_args, **_kwargs):
-        return _SingleResult(_DocRow())
+        return _SingleResult(self.doc)
 
     async def commit(self):
         self.committed = True
@@ -293,6 +294,7 @@ async def test_legacy_process_document_writes_original_and_provenance(monkeypatc
     async def _parse(self, _path, _organization_id):
         return {
             "content_length": 10,
+            "outline_json": {"schema_version": 1, "nodes": [{"title": "第一章"}], "total_nodes": 1},
             "chunks": [
                 {
                     "chunk_index": 0,
@@ -302,6 +304,8 @@ async def test_legacy_process_document_writes_original_and_provenance(monkeypatc
                     "chunk_length": len(E_SENTINEL),
                     "start_pos": 0,
                     "end_pos": 10,
+                    "section_path": "x" * 600,
+                    "anchor_bboxes": [{"page": 1, "x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.2}],
                     "metadata": {"page_number": 1},
                 },
                 {
@@ -353,6 +357,13 @@ async def test_legacy_process_document_writes_original_and_provenance(monkeypatc
     attested, legacy, unmarked, blank_o, nonstr_o = session.added
     assert attested.original_text == O_SENTINEL
     assert attested.meta_data["text_provenance"] == PARSER_ORIGINAL
+    assert attested.section_path == "x" * 500
+    assert attested.anchor_bboxes == [{"page": 1, "x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.2}]
+    assert session.doc.outline_json == {
+        "schema_version": 1,
+        "nodes": [{"title": "第一章"}],
+        "total_nodes": 1,
+    }
     # 「列非空 ⟹ 写入方已证实」不变式：未证实/空白/非字符串 O 一律不写列
     assert legacy.original_text is None
     assert legacy.meta_data["text_provenance"] == LEGACY_UNVERIFIED

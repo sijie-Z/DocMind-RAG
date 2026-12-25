@@ -612,6 +612,8 @@ class DocumentProcessor:
             # 下游 chunk meta_data 来自 chunk["metadata"]：强制把实际档位注入，
             # 兼容 parser 替身/旧实现不写该字段的情况（无 DB migration）。
             profile_used = parse_result.get("parse_profile_used", profile)
+            if parse_result.get("outline_json") is not None:
+                doc.outline_json = parse_result["outline_json"]
             for chunk_info in parse_result.get("chunks", []):
                 chunk_meta = chunk_info.get("metadata")
                 if isinstance(chunk_meta, dict):
@@ -1022,6 +1024,10 @@ class DocumentProcessor:
             row_metadata = {**metadata, "text_provenance": text_provenance}
             if role == "parent":
                 row_metadata["role"] = "parent"
+            raw_section_path = chunk_data.get("section_path") or metadata.get("section_path")
+            raw_bboxes = chunk_data.get("anchor_bboxes")
+            if raw_bboxes is None:
+                raw_bboxes = metadata.get("anchor_bboxes")
             chunk_rows.append(
                 DocumentChunk(
                     id=chunk_id,
@@ -1038,6 +1044,8 @@ class DocumentProcessor:
                     end_pos=chunk_data.get("end_pos"),
                     page_number=metadata.get("page_number"),
                     section_title=metadata.get("section_title"),
+                    section_path=(str(raw_section_path)[:500] if raw_section_path else None),
+                    anchor_bboxes=raw_bboxes if isinstance(raw_bboxes, list) else None,
                     meta_data=row_metadata,
                 )
             )
@@ -1055,13 +1063,17 @@ class DocumentProcessor:
         async with AsyncSessionLocal() as session:
             # 版本序/内容指纹必须与 chunk 替换同一事务提交：否则「新 chunk +
             # 旧版本」会让下一次重建误判内容未变，或让引用校验指向错误版本。
+            doc_update_values: dict[str, Any] = {
+                "version_seq": doc.version_seq,
+                "content_sha256": doc.content_sha256,
+            }
+            outline_json = getattr(doc, "outline_json", None)
+            if outline_json is not None:
+                doc_update_values["outline_json"] = outline_json
             await session.execute(
                 update(Document)
                 .where(Document.id == doc.id)
-                .values(
-                    version_seq=doc.version_seq,
-                    content_sha256=doc.content_sha256,
-                )
+                .values(**doc_update_values)
                 .execution_options(synchronize_session=False)
             )
             await session.execute(delete(DocumentChunk).where(DocumentChunk.document_id == doc.id))

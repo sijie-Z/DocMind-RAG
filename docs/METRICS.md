@@ -12,7 +12,7 @@
 
 | 指标 | 值 | 口径 | 命令 | 日期 | 备注 |
 |---|---|---|---|---|---|
-| registered_tools | 33 | live：未隐藏（`hidden=False`）的 `@register_tool(name=...)`（`core_tools.py` 11 + `tools/` 22；批次七新增 `create_artifact`（扩展面，`enabled_predicate`）；批次五十八新增 1 个统一 `workspace` 工具（action=list/read/write/delete/rename，扩展面）；不含 MCP 动态工具与未接线模块；issue #509 合并/降级的旧名以 hidden 保留注册，仍可经别名调用但不计入本口径） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-10 | `docs/facts.json` 同值；源码 `backend/app/agent/` |
+| registered_tools | 37 | live：未隐藏（`hidden=False`）的 `@register_tool(name=...)`（`core_tools.py` 11 + `tools/` 26；批次七新增 `create_artifact`（扩展面，`enabled_predicate`）；批次五十八新增 1 个统一 `workspace` 工具（action=list/read/write/delete/rename，扩展面）；Phase 2B-1 新增 4 个 DocIR 文档导航工具（`get_document_outline`/`read_document_section`/`grep_document`/`inspect_document_page`，扩展面）；不含 MCP 动态工具与未接线模块；issue #509 合并/降级的旧名以 hidden 保留注册，仍可经别名调用但不计入本口径） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-25 | `docs/facts.json` 同值；源码 `backend/app/agent/` |
 | default_tools | 10 | live：**默认 AgentConfig + 默认环境**（`TERMINAL_ENABLED=false`、未配置飞书凭据、MCP 未连接）下实际注入 schema 的工具数（非 hidden、未声明 `enabled_predicate`、且不在 `DEFAULT_DISABLED_TOOLS`；issue #509 目标常驻档 10–12，schema ≤1,500 tokens）。显式开启门控会按族增加：terminal +6 / 飞书 +1 / 委派 +1 / 扩展面按非空 `tool_tags` 解锁 | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-10-25 | `docs/facts.json` 同值；运行时 token 实测 1,464（cl100k，2026-10-25） |
 | sse_event_types | 25 | live：`EventType = Literal[...]` 闭集（含 agent 事件子集 17；不含 `ThinkingType` 等非事件 Literal；批次七新增 `artifact`） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-11-25 | `docs/facts.json` 同值；源码 `backend/app/agent/events.py` |
 | endpoint_modules | 45 | live：`ROUTER_SPECS` 字典键（声明顺序、去重；不含嵌套 router 内部子模块；批次十新增 org_skills；批次十三新增 public_kb / public_kb_public 公开知识库两面；批次二十新增 knowledge_sources；批次五十七新增 im_gateway；批次五十八新增 workspaces；批次六十新增 skill_drafts；批次六十三新增 prompt_playground；批次七十二新增 workflow_triggers / workflow_hooks；批次七十三新增 evaluation） | `cd backend && python scripts/check_doc_facts.py --print-derived` | 2026-12-12 | `docs/facts.json` 同值；源码 `backend/app/api/v1/router.py` |
@@ -60,6 +60,6 @@
 ## 4. 引用与边界
 
 - 文档引用写法：数字旁标注 `（见 docs/METRICS.md）`；同一文档同一指标只能出现一个数字，漂移由 `backend/scripts/check_doc_facts.py` 校验（多数字先告警，facts 不一致则红）。
-- 父目录 `AI_projects/CLAUDE.md` 不在本仓库内，其 `25+ tools` 表述无法在本仓库修订；本仓库对外一律以本表 `registered_tools=33` / `default_tools=10`（2026-12-12）为准。
+- 父目录 `AI_projects/CLAUDE.md` 不在本仓库内，其 `25+ tools` 表述无法在本仓库修订；本仓库对外一律以本表 `registered_tools=37` / `default_tools=10`（2026-12-25）为准。
 - `docs/USER_GUIDE*.md` 已同步 Eval v1.5（80 条，PR #617）。
 - 本表不是 CI 实时结果；测试与评测的实时真源是 CI artifact / 报告。

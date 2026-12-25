@@ -32,8 +32,11 @@ def extract_clause_fields(text: str) -> dict[str, list]:
     clause_nos: list[int] = []
     section_nos: list[str] = []
     for label in clause_definitions(text or ""):
-        # clause_definitions 的标签已归一化为「第N条」（N 为阿拉伯数字）或「§X.Y」
-        if label.startswith("第") and label.endswith("条"):
+        # clause_definitions 的标签已归一化为「第N条」、「第N条之M」或「§X.Y」
+        if label.startswith("第") and "条之" in label:
+            if label not in section_nos:
+                section_nos.append(label)
+        elif label.startswith("第") and label.endswith("条"):
             try:
                 n = int(label[1:-1])
             except ValueError:  # pragma: no cover - 归一化保证是阿拉伯数字

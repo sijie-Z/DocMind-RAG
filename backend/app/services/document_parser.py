@@ -1905,6 +1905,7 @@ class DocumentParser:
             result["file_extension"] = extension
             result["organization_id"] = organization_id
             self._stamp_parse_profile(result, profile)
+            self._ensure_doc_ir(result)
 
             logger.info(f"文档解析成功: {file_path}")
             return result
@@ -1972,6 +1973,29 @@ class DocumentParser:
             if isinstance(chunk_meta, dict):
                 chunk_meta["parse_profile"] = profile
 
+    @staticmethod
+    def _ensure_doc_ir(result: dict[str, Any]) -> None:
+        """Guarantee outline_json and chunk DocIR fields on every parse result without mutating text."""
+        from app.ingestion.outline import build_outline_tree, section_path_at_offset
+
+        metadata = result.setdefault("metadata", {})
+        outline_json = result.get("outline_json")
+        if outline_json is None:
+            existing_meta_outline = metadata.get("outline_json")
+            if isinstance(existing_meta_outline, dict):
+                outline_json = existing_meta_outline
+            else:
+                outline_json = build_outline_tree(result.get("content") or "")
+        result["outline_json"] = outline_json
+        if isinstance(metadata, dict):
+            metadata["outline_json"] = outline_json
+        for chunk in result.get("chunks", []):
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("section_path") is None:
+                chunk["section_path"] = section_path_at_offset(outline_json, chunk.get("start_pos"))
+            chunk.setdefault("anchor_bboxes", [])
+
     async def parse_local_file(
         self,
         file_path: str,
@@ -2035,6 +2059,7 @@ class DocumentParser:
             result["file_extension"] = extension
             result["organization_id"] = str(org_id)
             self._stamp_parse_profile(result, profile)
+            self._ensure_doc_ir(result)
 
             return result
         finally:
@@ -2240,7 +2265,23 @@ class DocumentParser:
                                 limit_type="max_extracted_chars",
                                 limit=_MAX_EXTRACTED_CHARS,
                             )
-                        pages.append({"text": page_text, "table_mds": table_mds})
+                        line_bboxes: list[dict[str, Any]] = []
+                        if not skip_tables and width > 0 and height > 0:
+                            from app.ingestion.pdf_bbox import extract_pdf_page_line_bboxes
+
+                            line_bboxes = extract_pdf_page_line_bboxes(
+                                page,
+                                page_number=page_index + 1,
+                                width=width,
+                                height=height,
+                            )
+                        pages.append(
+                            {
+                                "text": page_text,
+                                "table_mds": table_mds,
+                                "line_bboxes": line_bboxes,
+                            }
+                        )
                     return pages
         finally:
             if pdfium_doc is not None:
@@ -2267,6 +2308,7 @@ class DocumentParser:
             # #197：拼接 text_content 时记录每页的字符区间，供切分器把
             # chunk 的起始位置映射成页码（页信息不再只停在文档级 metadata）。
             page_ranges: list[tuple[int, int, int]] = []
+            page_line_bboxes: dict[int, list[dict[str, Any]]] = {}
 
             # H-04：pdfplumber 的逐页 extract_text/extract_tables 是同步 CPU/IO
             # 工作。放进线程池后，超大/畸形 PDF 只占一个 worker 线程，不会阻塞
@@ -2284,6 +2326,9 @@ class DocumentParser:
             for page_num, payload in enumerate(page_payloads, 1):
                 page_text: str = payload["text"]
                 table_mds: list[str] = payload["table_mds"]
+                line_bboxes = payload.get("line_bboxes") or []
+                if line_bboxes:
+                    page_line_bboxes[page_num] = line_bboxes
 
                 # 如果文本太少，尝试 OCR (扫描件识别)
                 #    渲染用 pypdfium2（纯 wheel，无 poppler 依赖），识别用
@@ -2336,12 +2381,21 @@ class DocumentParser:
                     "未提取到有效文本内容：可能是扫描件（OCR 依赖 pytesseract/pdf2image 不可用），或文件本身为空"
                 )
 
+            from app.ingestion.outline import build_outline_tree
+
+            outline_json = build_outline_tree(text_content, page_ranges=page_ranges)
+            metadata["outline_json"] = outline_json
+
             return {
                 "content": text_content.strip(),
                 "content_length": len(text_content),
                 "metadata": metadata,
+                "outline_json": outline_json,
                 "chunks": await self._create_contextual_chunks(
-                    text_content, page_ranges=page_ranges
+                    text_content,
+                    page_ranges=page_ranges,
+                    page_line_bboxes=page_line_bboxes,
+                    outline_json=outline_json,
                 ),
             }
         except DocumentResourceLimitError:
@@ -3216,6 +3270,9 @@ class DocumentParser:
         text_content: str,
         page_ranges: list[tuple[int, int, int]] | None = None,
         chunk_config: Any = None,
+        *,
+        page_line_bboxes: dict[int, list[dict[str, Any]]] | None = None,
+        outline_json: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """实现上下文增强分块 (Contextual Retrieval)，融合 per-KB 切块策略。
 
@@ -3229,10 +3286,19 @@ class DocumentParser:
         ``parse_document`` 注入的 KB 配置），否则使用历史默认配置
         （lexical_hash/1200/0/2400）——默认路径与旧实现逐字一致。
         """
+        from app.ingestion.outline import build_outline_tree, section_path_at_offset
+        from app.ingestion.pdf_bbox import match_chunk_bboxes
+
         if chunk_config is not None:
             config = resolve_chunk_config(chunk_config)
         else:
             config = resolve_chunk_config(_CURRENT_CHUNK_CONFIG.get())
+
+        active_outline = (
+            outline_json
+            if isinstance(outline_json, dict)
+            else build_outline_tree(text_content, page_ranges=page_ranges)
+        )
 
         # 1. 生成文档级摘要
         summary = await self._generate_summary(text_content)
@@ -3271,6 +3337,14 @@ class DocumentParser:
             role = chunk_meta.get("role") or "child"
             parent_chunk_index = chunk_meta.get("parent_chunk_index")
             chunk_type = chunk_meta.get("type") or "contextual_semantic_split"
+            start_pos = chunk_meta.get("start_pos")
+            page_number = chunk_meta.get("page_number")
+            section_path = section_path_at_offset(active_outline, start_pos)
+            anchor_bboxes = (
+                match_chunk_bboxes(chunk_text, page_line_bboxes, page_number=page_number)
+                if page_line_bboxes
+                else []
+            )
 
             # 3. 增强文本：[背景摘要] + 原文本
             if summary:
@@ -3283,8 +3357,10 @@ class DocumentParser:
                 "has_summary": bool(summary),
                 "section_title": section_title or chunk_meta.get("section_title"),
                 # #197：PDF 页码；非 PDF 为 None
-                "page_number": chunk_meta.get("page_number"),
+                "page_number": page_number,
                 "chunk_strategy": config.strategy,
+                "section_path": section_path,
+                "anchor_bboxes": anchor_bboxes,
             }
             if role == "parent":
                 chunk_metadata["role"] = "parent"
@@ -3301,8 +3377,10 @@ class DocumentParser:
                 "text_provenance": PARSER_ORIGINAL,
                 "chunk_length": len(enhanced_text),
                 # #197：块在原文中的字符区间（document_chunks.start_pos/end_pos）
-                "start_pos": chunk_meta.get("start_pos"),
+                "start_pos": start_pos,
                 "end_pos": chunk_meta.get("end_pos"),
+                "section_path": section_path,
+                "anchor_bboxes": anchor_bboxes,
                 "role": role,
                 "metadata": chunk_metadata,
             }
@@ -3350,6 +3428,8 @@ class DocumentParser:
                     document.content_length = parse_result["content_length"]  # type: ignore
                     document.chunk_count = len(parse_result["chunks"])  # type: ignore
                     document.parsed_at = utcnow()  # type: ignore
+                    if parse_result.get("outline_json") is not None:
+                        document.outline_json = parse_result["outline_json"]  # type: ignore[attr-defined]
 
                     # 保存文档分块（与 worker 写 DB 的口径一致：原文列 + 写入方
                     # provenance 标记；缺标记/空原文一律 legacy，不冒充原文）。
@@ -3399,6 +3479,12 @@ class DocumentParser:
                             chunk_index,
                             evidence_texts[i],
                         )
+                        raw_section_path = chunk_data.get("section_path") or metadata.get(
+                            "section_path"
+                        )
+                        raw_bboxes = chunk_data.get("anchor_bboxes")
+                        if raw_bboxes is None:
+                            raw_bboxes = metadata.get("anchor_bboxes")
                         chunk = DocumentChunk(
                             id=chunk_id,
                             document_id=document_id,
@@ -3418,6 +3504,10 @@ class DocumentParser:
                             end_pos=chunk_data.get("end_pos"),
                             page_number=metadata.get("page_number"),
                             section_title=metadata.get("section_title"),
+                            section_path=(
+                                str(raw_section_path)[:500] if raw_section_path else None
+                            ),
+                            anchor_bboxes=raw_bboxes if isinstance(raw_bboxes, list) else None,
                             meta_data={**metadata, "text_provenance": provenance},
                         )
                         session.add(chunk)

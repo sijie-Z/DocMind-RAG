@@ -173,7 +173,11 @@ def _wildcard_terms(query: str) -> list[str]:
 # 「第X条」跨度（X = 阿拉伯数字或中文数词；允许「第 9 条」空格写法）。
 # 中文数词集与 evals/clauses.py 的条号口径一致（零〇两 + 一-九 + 十百千）；
 # 未纳入「廿」（语料与查询均未出现，扩集需同步 evals 口径并显式更新本注释）。
-_CLAUSE_NUM_SPAN_RE = re.compile(r"第[ \t]*([0-9０-９〇零一二三四五六七八九十百千两]+)[ \t]*条")
+_CLAUSE_NUM_SPAN_RE = re.compile(
+    r"第[ \t]*([0-9０-９〇零一二三四五六七八九十百千两]+)[ \t]*条"
+    r"(?:[ \t]*之[ \t]*([0-9０-９〇零一二三四五六七八九十百千两]+)"
+    r"(?![0-9０-９〇零一二三四五六七八九十百千两]|[ \t]*之|[.．][0-9０-９〇零一二三四五六七八九十百千两])|(?![ \t]*之))"
+)
 _CN_DIGITS = {
     "零": 0,
     "〇": 0,
@@ -240,8 +244,8 @@ def _numeral_clause_variants(query: str) -> list[str]:
 
     实验事实：cjk bigram 分词下 `第七` ≠ `第7`，中文数词查询的 gold 连候选
     都进不去（clause_chinese_7 / clause_chinese_12）；语料条号以阿拉伯写作
-    （第7条/第12条）。本函数对查询里每个「第X条」跨度生成阿拉伯形与中文形
-    两个改写变体（X 可解析且 ≥1 才参与；解析失败/越界的跨度原样保留），
+    （第7条/第12条）。本函数对查询里每个「第X条」/「第X条之Y」跨度生成阿拉伯形与中文形
+    两个改写变体（X/Y 可解析且 ≥1 才参与；解析失败/越界的跨度原样保留），
     随本地改写变体一同进入 keyword 臂的「每变体一次检索 → 合并取最高分」，
     **不改索引、不重 seed**（同物理索引 before/after 可对照）。
 
@@ -263,12 +267,18 @@ def _numeral_clause_variants(query: str) -> list[str]:
             pieces.append(query[last : m.start()])
             replacement = None
             n = _parse_clause_number(m.group(1))
-            if n is not None and n >= 1:
+            sub_raw = m.group(2)
+            sub = _parse_clause_number(sub_raw) if sub_raw is not None else None
+            if n is not None and n >= 1 and (sub_raw is None or (sub is not None and sub >= 1)):
                 if to_arabic:
-                    replacement = f"第{n}条"
+                    replacement = f"第{n}条之{sub}" if sub is not None else f"第{n}条"
                 else:
                     cn = _int_to_cn_clause_number(n)
-                    if cn is not None:
+                    if sub is not None:
+                        cn_sub = _int_to_cn_clause_number(sub)
+                        if cn is not None and cn_sub is not None:
+                            replacement = f"第{cn}条之{cn_sub}"
+                    elif cn is not None:
                         replacement = f"第{cn}条"
             if replacement is None:
                 pieces.append(m.group(0))
@@ -293,18 +303,26 @@ _SECTION_REF_RE = re.compile(r"§[ \t]*(\d+(?:\.\d+)+)")
 def _is_clause_lookup_query(query: str) -> bool:
     """条号直查类查询的确定性判据（#208 Phase 2 决策 e）。
 
-    判据：查询含「第X条」式条号引用（中文/阿拉伯数词、允许空格，同 `_CLAUSE_NUM_SPAN_RE`）
+    判据：查询含「第X条」/「第X条之Y」式条号引用（中文/阿拉伯数词、允许空格，且编号 ≥1）
     或「§X.Y」式章节引用。此类查询的目标是**精确定位**某一条/节，与 MMR 的多样性
     惩罚相斥——实验实测（hybrid 反事实）：clause_arabic_3 的 gold 分数在场却被
     `_mmr_select` 从 top5 剔出，post-process 根本没收到它。
 
-    边界（负判）：`第一章`（须以 条 收尾）、`第3.5条`、裸 `2.3`（章节需带 §，
+    边界（负判）：`第一章`（须以 条 收尾）、`第3.5条`、`第0条`/`第10条之0`、裸 `2.3`（章节需带 §，
     避免与版本号/数值混淆）、空串。判据按查询文本模式判定，与路由/语料无关；
     负难例 `第99条…`（语料中不存在的条号）同样命中此判据（它是「直查」语义）。
     """
     if not query:
         return False
-    return bool(_CLAUSE_NUM_SPAN_RE.search(query) or _SECTION_REF_RE.search(query))
+    if _SECTION_REF_RE.search(query):
+        return True
+    for m in _CLAUSE_NUM_SPAN_RE.finditer(query):
+        n = _parse_clause_number(m.group(1))
+        sub_raw = m.group(2)
+        sub = _parse_clause_number(sub_raw) if sub_raw is not None else None
+        if n is not None and n >= 1 and (sub_raw is None or (sub is not None and sub >= 1)):
+            return True
+    return False
 
 
 # ---- #187：文档级多样性预算（帽从 rerank 之前移到 rerank 之后） ----
@@ -398,9 +416,11 @@ _EXACT_ARM_MAX_SIZE = 20
 
 
 def _query_target_clauses(query: str) -> list[int]:
-    """查询中「第X条」的目标条号（中文/阿拉伯形归一化为整数，去重保序）。"""
+    """查询中「第X条」的目标条号（中文/阿拉伯形归一化为整数，去重保序；跳过「第X条之Y」）。"""
     targets: list[int] = []
     for m in _CLAUSE_NUM_SPAN_RE.finditer(query or ""):
+        if m.group(2) is not None:
+            continue
         n = _parse_clause_number(m.group(1))
         if n is not None and 1 <= n <= _MAX_CLAUSE_NO and n not in targets:
             targets.append(n)
@@ -408,12 +428,26 @@ def _query_target_clauses(query: str) -> list[int]:
 
 
 def _query_target_sections(query: str) -> list[str]:
-    """查询中「§X.Y」的目标章节编号（如 ``["2.3"]``，去重保序）。"""
+    """查询中「§X.Y」与「第X条之Y」的目标编号（去重保序）。"""
     targets: list[str] = []
     for m in _SECTION_REF_RE.finditer(query or ""):
         value = m.group(1)
         if value and value not in targets:
             targets.append(value)
+    for m in _CLAUSE_NUM_SPAN_RE.finditer(query or ""):
+        if m.group(2) is None:
+            continue
+        n = _parse_clause_number(m.group(1))
+        sub = _parse_clause_number(m.group(2))
+        if (
+            n is not None
+            and sub is not None
+            and 1 <= n <= _MAX_CLAUSE_NO
+            and 1 <= sub <= _MAX_CLAUSE_NO
+        ):
+            label = f"第{n}条之{sub}"
+            if label not in targets:
+                targets.append(label)
     return targets
 
 

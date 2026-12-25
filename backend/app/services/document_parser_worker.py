@@ -68,6 +68,25 @@ def run_payload(payload: dict, *, write_result) -> None:
             if chunk_config is not None
             else contextlib.nullcontext()
         )
+        if payload.get("op") == "render_page_png":
+            from app.agent.tools.doc_navigation import _render_pdf_page_png_b64
+
+            png_b64, render_err = _render_pdf_page_png_b64(
+                str(payload.get("file_path") or ""),
+                int(payload.get("page_number") or 0),
+            )
+            if render_err or not png_b64:
+                write_result(
+                    {
+                        "kind": "error",
+                        "error_type": "RenderError",
+                        "message": str(render_err or "Failed to render PDF page")[:500],
+                    }
+                )
+            else:
+                write_result({"kind": "ok", "png_b64": png_b64})
+            return
+
         with attribution_ctx, collect_usage_records() as usage_records, config_ctx:
             result = asyncio.run(
                 DocumentParser()._parse_pdf(
