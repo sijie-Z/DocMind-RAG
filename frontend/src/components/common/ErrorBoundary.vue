@@ -45,9 +45,10 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onErrorCaptured } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, watch, onErrorCaptured, onBeforeUnmount } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
+const route = useRoute()
 const router = useRouter()
 const hasError = ref(false)
 const errorMessage = ref('')
@@ -65,6 +66,18 @@ function triggerError(msg: string) {
   hasError.value = true
 }
 
+function resetError() {
+  hasError.value = false
+  errorMessage.value = ''
+}
+
+watch(
+  () => route?.fullPath,
+  () => {
+    if (hasError.value) resetError()
+  },
+)
+
 // Vue 组件渲染错误
 onErrorCaptured((err, instance, info) => {
   console.error('[ErrorBoundary] 渲染错误:', err, info)
@@ -72,20 +85,26 @@ onErrorCaptured((err, instance, info) => {
   return false
 })
 
-// 全局 JS 错误（在 setup 阶段立即注册，不等 onMounted）
-window.addEventListener('error', (event: ErrorEvent) => {
+// 全局 JS 错误：仅记录日志，避免后台异步异常锁死整页 UI
+const handleWindowError = (event: ErrorEvent) => {
   // 过滤浏览器良性 ResizeObserver 警告，不影响功能
   if (event.message?.includes('ResizeObserver loop completed with undelivered notifications')) {
     console.warn('[ErrorBoundary] 忽略 ResizeObserver 良性警告')
     return
   }
   console.error('[ErrorBoundary] 全局错误:', event)
-  triggerError(`GlobalError: ${event.message}\n  at ${event.filename}:${event.lineno}:${event.colno}`)
-})
+}
 
-window.addEventListener('unhandledrejection', (event: PromiseRejectionEvent) => {
+const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
   console.error('[ErrorBoundary] 未处理的 Promise 拒绝:', event.reason)
-  triggerError(`UnhandledRejection: ${formatError(event.reason)}`)
+}
+
+window.addEventListener('error', handleWindowError)
+window.addEventListener('unhandledrejection', handleUnhandledRejection)
+
+onBeforeUnmount(() => {
+  window.removeEventListener('error', handleWindowError)
+  window.removeEventListener('unhandledrejection', handleUnhandledRejection)
 })
 
 const handleReload = () => {
@@ -93,9 +112,27 @@ const handleReload = () => {
 }
 
 const handleGoHome = () => {
-  router.push('/').catch(() => {
+  if (!router) {
+    resetError()
     window.location.href = '/'
-  })
+    return
+  }
+  if (route?.path === '/') {
+    resetError()
+    return
+  }
+  router.push('/').then(
+    (failure) => {
+      if (failure) {
+        window.location.href = '/'
+      } else {
+        resetError()
+      }
+    },
+    () => {
+      window.location.href = '/'
+    },
+  )
 }
 </script>
 

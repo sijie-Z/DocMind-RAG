@@ -538,6 +538,8 @@ export default {
       policy: 'Rechercher dans les politiques',
       policyDesc: 'Trouver les passages sources par thème avec références'
     },
+    allKnowledgeBases: 'Toutes les bases de connaissances',
+    selectKnowledgeBase: 'Sélectionner une base de connaissances',
     sseError: 'Erreur SSE',
     userLlmRequestFailed: "Échec de l'appel au modèle personnel. Vérifiez la clé API / l'URL de base dans Paramètres → Préférences → Paramètres du modèle IA, ou réessayez plus tard.",
     feedbackLiked: 'Merci pour votre retour !',
@@ -882,6 +884,7 @@ export default {
     dragHint: 'Supporte les formats PDF, Word, TXT, Markdown, images, etc.',
     fileTitle: 'Titre (Optionnel)',
     addTags: 'Ajouter des tags (Entrée pour confirmer)',
+    defaultKnowledgeBasePlaceholder: 'Par défaut (non assigné)',
     fileDesc: 'Description (Optionnel)',
     status: {
       uploading: 'Téléchargement',

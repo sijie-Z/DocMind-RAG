@@ -152,6 +152,7 @@ export interface SSEMessage {
   sources?: KnowledgeSourceRef[]
   title?: string
   fileIds?: string[]
+  knowledgeBaseId?: string | null
   rateLimit?: RateLimitInfo
   request_id?: string
   thinkingType?: string

@@ -555,6 +555,7 @@
           :tag-options="tagOptions"
           :can-upload="canUpload"
           :active-tasks="activeTasks"
+          :knowledge-base-options="knowledgeBaseOptions"
           @upload="uploadFile"
           @remove-task="removeUploadTask"
           @clear-finished="clearFinishedTasks"
@@ -654,6 +655,7 @@ import {
   setDocumentAuthorizedUsers
 } from '@/api/knowledge'
 import type { KnowledgeBase, KnowledgeBaseListResponse, DocumentDetail, DocumentContent } from '@/api/knowledge'
+import { listKnowledgeBases } from '@/api/knowledgeBases'
 import { formatDateTime } from '@/utils/format'
 import { apiUnwrap } from '@/utils/apiUnwrap'
 import { getErrorMessage } from '@/utils/apiError'
@@ -675,6 +677,7 @@ interface UploadForm {
   description: string
   visibility?: 'organization' | 'private'
   file?: File
+  knowledge_base_id?: string | null
 }
 
 const message = useDedupedMessage()
@@ -816,8 +819,40 @@ const uploadForm = ref<UploadForm>({
   title: '',
   tags: [],
   description: '',
-  visibility: 'organization'
+  visibility: 'organization',
+  knowledge_base_id: null,
 })
+
+const knowledgeBaseOptions = ref<Array<{ label: string; value: string }>>([])
+let kbLoadSeq = 0
+let viewActive = true
+const loadKnowledgeBaseOptions = async () => {
+  const seq = ++kbLoadSeq
+  const expectedOrgId = userStore.currentOrgId
+  if (!userStore.isLoggedIn || !expectedOrgId) {
+    knowledgeBaseOptions.value = []
+    uploadForm.value.knowledge_base_id = null
+    return
+  }
+  try {
+    const res = await listKnowledgeBases({ silent: true, pageSize: 100 })
+    if (seq !== kbLoadSeq || !viewActive || userStore.currentOrgId !== expectedOrgId) {
+      return
+    }
+    const list = Array.isArray(res?.data) ? res.data : []
+    knowledgeBaseOptions.value = list.map((kb) => ({ label: kb.name, value: kb.id }))
+    if (
+      uploadForm.value.knowledge_base_id &&
+      !list.some((kb) => kb.id === uploadForm.value.knowledge_base_id)
+    ) {
+      uploadForm.value.knowledge_base_id = null
+    }
+  } catch {
+    if (seq !== kbLoadSeq || !viewActive) return
+    knowledgeBaseOptions.value = []
+    uploadForm.value.knowledge_base_id = null
+  }
+}
 
 // Polling for processing items
 let pollTimer: number | null = null
@@ -1001,6 +1036,9 @@ const uploadFile = async () => {
     formData.append('tags', JSON.stringify(uploadForm.value.tags))
     formData.append('description', uploadForm.value.description)
     formData.append('visibility', uploadForm.value.visibility || 'organization')
+    if (uploadForm.value.knowledge_base_id) {
+      formData.append('knowledge_base_id', uploadForm.value.knowledge_base_id)
+    }
     // 移除硬编码的 organization_id，后端会从 Form 默认值或 User Context 获取
 
     const res = await uploadKnowledgeBase(formData, (progressEvent) => {
@@ -1040,7 +1078,8 @@ const uploadFile = async () => {
       title: '',
       tags: [],
       description: '',
-      visibility: 'organization'
+      visibility: 'organization',
+      knowledge_base_id: null,
     }
     fileList.value = []
 
@@ -1254,7 +1293,17 @@ const fileTileColor = (fileType: string | null | undefined): string =>
 
 onMounted(() => {
   loadKnowledgeBases()
+  void loadKnowledgeBaseOptions()
 })
+
+watch(
+  () => userStore.currentOrgId,
+  () => {
+    knowledgeBaseOptions.value = []
+    uploadForm.value.knowledge_base_id = null
+    void loadKnowledgeBaseOptions()
+  },
+)
 
 let searchTimer: number | null = null
 /** 清除搜索时立即回载，跳过防抖 watcher 的重复触发。 */
@@ -1294,6 +1343,7 @@ watch(filteredKnowledgeBases, (list) => {
 })
 
 onUnmounted(() => {
+  viewActive = false
   stopPolling()
   if (searchTimer) {
     clearTimeout(searchTimer)

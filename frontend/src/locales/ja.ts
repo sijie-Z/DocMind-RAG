@@ -537,6 +537,8 @@ export default {
       policy: '規程・ポリシーを検索',
       policyDesc: 'テーマ別に原文を検索し出典を提示します'
     },
+    allKnowledgeBases: 'すべてのナレッジベース',
+    selectKnowledgeBase: 'ナレッジベースを選択',
     sseError: 'SSEエラー',
     userLlmRequestFailed: '個人モデルの呼び出しに失敗しました。個人設定の AI モデル設定で API キー / Base URL を確認するか、しばらくしてから再試行してください。',
     feedbackLiked: '高評価を受け付けました。フィードバックありがとうございます！',
@@ -881,6 +883,7 @@ export default {
     dragHint: 'PDF, Word, TXT, Markdown、画像などに対応',
     fileTitle: 'タイトル（任意）',
     addTags: 'タグを追加（Enterで確定）',
+    defaultKnowledgeBasePlaceholder: 'デフォルト（未指定）',
     fileDesc: '説明（任意）',
     status: {
       uploading: 'アップロード中',

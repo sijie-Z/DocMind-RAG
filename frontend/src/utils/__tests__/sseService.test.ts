@@ -12,13 +12,26 @@
  *   此前不在白名单被静默丢弃；新增用例钉住「warning 白名单放行 → handler 抵达」。
  *
  * 变异点：post() 的 includes 判断改坏 → 命名事件用例红；retry emit 删除 →
- * G4 用例红；从 SSE_EVENT_TYPES 删 'warning' → ISS-3 用例红。
+ * G4 用例红；从 SSE_EVENT_TYPES 删 'warning' → ISS-3 用例红；
+ * 无 event: 行帧被强制覆写为 message → M4 用例红；删除 flush() 或未防 data: null →
+ * 尾帧/空 JSON 用例红；401 后空 token 仍重试或 abort/旧请求覆盖新请求报错 → M7a/C1 用例红。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { sseService } from '../sseService'
+import { silentRefreshAccessToken } from '@/utils/request'
 import i18n from '@/locales'
 import en from '@/locales/en'
 import type { SSEMessage } from '@/types/api'
+
+vi.mock('@/utils/request', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/utils/request')>()
+  return {
+    ...actual,
+    silentRefreshAccessToken: vi.fn(),
+  }
+})
+
+const mockedSilentRefresh = vi.mocked(silentRefreshAccessToken)
 
 function makeStreamResponse(chunks: string[]) {
   const encoder = new TextEncoder()
@@ -305,3 +318,195 @@ describe('sseService · ORG_TOKEN_QUOTA_EXCEEDED', () => {
     sseService.off('retry')
   })
 })
+
+describe('sseService · HTTP 401 静默刷新重放（Phase 1B streamClient）', () => {
+  beforeEach(() => {
+    localStorage.setItem('docmind_token', 'tok-expired')
+    sseService.setRetryOptions({ maxRetries: 2, retryDelay: 5 })
+    ;(i18n.global.locale as unknown as { value: string }).value = 'zh'
+    for (const t of REGISTERED) sseService.off(t)
+    mockedSilentRefresh.mockReset()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+    for (const t of REGISTERED) sseService.off(t)
+  })
+
+  it('401 后静默刷新成功：只刷新一次并用新 Bearer 重放（带 Last-Event-ID 断线重连场景亦保留）', async () => {
+    mockedSilentRefresh.mockResolvedValueOnce('tok-fresh')
+    const encoder = new TextEncoder()
+    let dropRead = 0
+    const droppedStreamResp = {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      body: {
+        getReader: () => ({
+          read: async () => {
+            dropRead += 1
+            if (dropRead === 1) {
+              return {
+                done: false,
+                value: encoder.encode('id: evt-41\nevent: chunk\ndata: {"type":"chunk","content":"前段"}\n\n'),
+              }
+            }
+            throw new Error('stream drop')
+          },
+          cancel: vi.fn(),
+        }),
+      },
+    }
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(droppedStreamResp)
+      .mockResolvedValueOnce({ ok: false, status: 401, headers: { get: () => null } })
+      .mockResolvedValueOnce(makeStreamResponse([
+        'event: chunk\ndata: {"type":"chunk","content":"续传段"}\n\n',
+      ]))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const chunks: SSEMessage[] = []
+    sseService.on('chunk', (d: SSEMessage) => chunks.push(d))
+
+    const ok = await sseService.post('stream', { content: 'hi' })
+
+    expect(ok).toBe(true)
+    expect(mockedSilentRefresh).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    const retryHeaders = fetchMock.mock.calls[2][1].headers as Record<string, string>
+    expect(retryHeaders.Authorization).toBe('Bearer tok-fresh')
+    expect(retryHeaders['Last-Event-ID']).toBe('evt-41')
+    expect(chunks.map((c) => c.content)).toEqual(['前段', '续传段'])
+  })
+
+  it('401 后静默刷新失败：不死循环重试，派发 error 并返回 false', async () => {
+    mockedSilentRefresh.mockRejectedValueOnce(new Error('refresh rejected'))
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      headers: { get: () => null },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const errors: SSEMessage[] = []
+    sseService.on('error', (d: SSEMessage) => errors.push(d))
+
+    const ok = await sseService.post('stream', { content: 'hi' })
+
+    expect(ok).toBe(false)
+    expect(mockedSilentRefresh).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(errors).toHaveLength(1)
+  })
+
+  it('M4：无 event: 行的 data 帧按 data.type=chunk 派发，不被强制改写为 message', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(makeStreamResponse([
+      'data: {"type":"chunk","content":"纯data帧"}\n\n',
+    ])))
+    const chunks: SSEMessage[] = []
+    const messages: SSEMessage[] = []
+    sseService.on('chunk', (d: SSEMessage) => chunks.push(d))
+    sseService.on('message', (d: SSEMessage) => messages.push(d))
+
+    const ok = await sseService.post('stream', { content: 'hi' })
+
+    expect(ok).toBe(true)
+    expect(chunks.map((c) => c.content)).toEqual(['纯data帧'])
+    expect(messages).toHaveLength(0)
+  })
+
+  it('M7b & I3：无尾部空行的尾帧通过 flush 送达，且 data: null 不崩溃、不阻断后续帧', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(makeStreamResponse([
+      'data: null\n\n',
+      'event: chunk\ndata: {"type":"chunk","content":"尾帧"}',
+    ])))
+    const chunks: SSEMessage[] = []
+    const errors: SSEMessage[] = []
+    sseService.on('chunk', (d: SSEMessage) => chunks.push(d))
+    sseService.on('error', (d: SSEMessage) => errors.push(d))
+
+    const ok = await sseService.post('stream', { content: 'hi' })
+
+    expect(ok).toBe(true)
+    expect(chunks.map((c) => c.content)).toEqual(['尾帧'])
+    expect(errors).toHaveLength(0)
+  })
+
+  it('M7a：401 刷新返回空字符串 token → 只请求一次、返回 false 并派发 error', async () => {
+    mockedSilentRefresh.mockResolvedValueOnce('')
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      headers: { get: () => null },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const errors: SSEMessage[] = []
+    sseService.on('error', (d: SSEMessage) => errors.push(d))
+
+    const ok = await sseService.post('stream', { content: 'hi' })
+
+    expect(ok).toBe(false)
+    expect(mockedSilentRefresh).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(errors).toHaveLength(1)
+  })
+
+  it('C1：401 在途刷新期间 abort() → 不重放、不派发 error', async () => {
+    let rejectRefresh!: (err: Error) => void
+    mockedSilentRefresh.mockReturnValueOnce(new Promise<string>((_, reject) => {
+      rejectRefresh = reject
+    }))
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      headers: { get: () => null },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const errors: SSEMessage[] = []
+    sseService.on('error', (d: SSEMessage) => errors.push(d))
+
+    const pending = sseService.post('stream', { content: 'hi' })
+    await vi.waitFor(() => expect(mockedSilentRefresh).toHaveBeenCalledTimes(1))
+    sseService.abort()
+    rejectRefresh(new Error('refresh failed after abort'))
+    const ok = await pending
+
+    expect(ok).toBe(false)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(errors).toHaveLength(0)
+  })
+
+  it('C1：旧请求 #1 被新请求 #2 取代后刷新失败 → 不污染新请求状态或派发 error', async () => {
+    let rejectReq1Refresh!: (err: Error) => void
+    mockedSilentRefresh.mockReturnValueOnce(new Promise<string>((_, reject) => {
+      rejectReq1Refresh = reject
+    }))
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 401, headers: { get: () => null } })
+      .mockResolvedValueOnce(makeStreamResponse([
+        'event: chunk\ndata: {"type":"chunk","content":"新请求内容"}\n\n',
+      ]))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const errors: SSEMessage[] = []
+    const chunks: SSEMessage[] = []
+    sseService.on('error', (d: SSEMessage) => errors.push(d))
+    sseService.on('chunk', (d: SSEMessage) => chunks.push(d))
+
+    const req1 = sseService.post('stream', { content: 'old' })
+    await vi.waitFor(() => expect(mockedSilentRefresh).toHaveBeenCalledTimes(1))
+    const req2 = sseService.post('stream', { content: 'new' })
+    const ok2 = await req2
+    rejectReq1Refresh(new Error('stale refresh failed'))
+    const ok1 = await req1
+
+    expect(ok2).toBe(true)
+    expect(ok1).toBe(false)
+    expect(chunks.map((c) => c.content)).toEqual(['新请求内容'])
+    expect(errors).toHaveLength(0)
+  })
+})
+

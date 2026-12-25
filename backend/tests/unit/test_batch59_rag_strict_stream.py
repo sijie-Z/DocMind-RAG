@@ -12,7 +12,9 @@
 - 恢复 ``yield "系统处理异常，请重试"`` → test_chat_service_* / pipeline 用例红；
 - 删除 strict 空证据拒答 → test_strict_no_evidence_* 红；
 - strict 无引用回退 ``sources_list[:3]`` → test_strict_citation_* 红；
-- 不写 degradation_sink / 不发 warning → test_degradation_* 红。
+- 不写 degradation_sink / 不发 warning → test_degradation_* 红；
+- knowledge_base_id 未绕过语义缓存 / 未透传 / 漏白名单错误文案 / 未拦非法长度类型 /
+  与 file_ids 分支参数冲突 → Phase 1B KB 用例红。
 """
 
 from __future__ import annotations
@@ -607,3 +609,317 @@ async def test_server_client_override_interruption_is_typed_and_maps_completion_
 
     mapped = _map_generation_error(LLMStreamInterruptedError(partial_chars=0))
     assert mapped.error_code == "COMPLETION_INTERRUPTED"
+
+
+@pytest.mark.asyncio
+async def test_run_rag_pipeline_with_knowledge_base_id_validates_bypasses_cache_and_filters(
+    monkeypatch,
+):
+    """Phase 1B: knowledge_base_id 校验租户归属、绕过组织全量语义缓存并透传检索。"""
+    from app.core.config import settings
+    from app.services.knowledge_base_service import knowledge_base_service
+
+    # semantic cache 仅在 compat 模式启用；先跑对照组证明缓存链路真处于激活态。
+    monkeypatch.setattr(settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
+
+    class _RecordingFakeRag(_FakeRag):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.search_kwargs: list[dict] = []
+
+        async def get_embedding(self, _text):
+            return [0.1, 0.2, 0.3]
+
+        async def search_knowledge_base(self, *args, **kwargs):
+            self.search_kwargs.append(dict(kwargs))
+            return await super().search_knowledge_base(*args, **kwargs)
+
+    class _TrackingCache(_RecordingSemanticCache):
+        def __init__(self, hit_value=None):
+            super().__init__()
+            self.get_calls: list = []
+            self._hit_value = hit_value
+
+        async def get(self, *args, **kwargs):
+            self.get_calls.append((args, kwargs))
+            return self._hit_value
+
+    # 对照组：不指定 knowledge_base_id 时语义缓存确实被读、被写。
+    control_rag = _RecordingFakeRag(hits=[_hit()])
+    control_cache = _TrackingCache(hit_value=None)
+    control_session, _ = _mock_session()
+    with (
+        patch("app.services.chat_service.rag_service", new=control_rag),
+        patch("app.services.chat_service._semantic_cache", new=control_cache),
+        patch(
+            "app.services.chat_service.get_memory_system",
+            new=MagicMock(return_value=_FakeMemory()),
+        ),
+    ):
+        await run_rag_pipeline(
+            session=control_session,
+            user_content="合同违约金条款是什么",
+            user_id=1,
+            search_org_id=1,
+            organization_id=1,
+            conversation_id=None,
+            file_ids=[],
+            strict_mode=False,
+            privacy_mode=False,
+            event_queue=asyncio.Queue(),
+            knowledge_base_id=None,
+        )
+    assert len(control_cache.get_calls) == 1, "对照组必须命中组织级语义缓存读取路径"
+    assert len(control_cache.set_calls) == 1, "对照组必须命中组织级语义缓存写入路径"
+
+    # 实验组：指定 knowledge_base_id 时不得读写组织级语义缓存，且校验租户与透传检索。
+    kb_get = AsyncMock(return_value=SimpleNamespace(id="kb-1", organization_id=1))
+    monkeypatch.setattr(knowledge_base_service, "get", kb_get)
+
+    fake_rag = _RecordingFakeRag(hits=[_hit()])
+    fake_cache = _TrackingCache(hit_value={"answer": "stale org cache answer", "sources": []})
+    session, _added = _mock_session()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    with (
+        patch("app.services.chat_service.rag_service", new=fake_rag),
+        patch("app.services.chat_service._semantic_cache", new=fake_cache),
+        patch(
+            "app.services.chat_service.get_memory_system",
+            new=MagicMock(return_value=_FakeMemory()),
+        ),
+    ):
+        await run_rag_pipeline(
+            session=session,
+            user_content="合同违约金条款是什么",
+            user_id=1,
+            search_org_id=1,
+            organization_id=1,
+            conversation_id=None,
+            file_ids=[],
+            strict_mode=False,
+            privacy_mode=False,
+            event_queue=queue,
+            knowledge_base_id="kb-1",
+        )
+
+    kb_get.assert_awaited_once_with(session, 1, "kb-1")
+    assert fake_cache.get_calls == [], "指定 knowledge_base_id 时不得读取组织全量语义缓存"
+    assert fake_cache.set_calls == [], "指定 knowledge_base_id 时不得写入组织全量语义缓存"
+    assert len(fake_rag.search_kwargs) == 1
+    assert fake_rag.search_kwargs[0].get("knowledge_base_id") == "kb-1"
+
+
+@pytest.mark.asyncio
+async def test_run_rag_pipeline_cross_org_or_missing_kb_fails_closed(monkeypatch):
+    """Phase 1B: 跨组织或不存在的 knowledge_base_id 必须在检索前拒绝且错误文案在白名单内。"""
+    from app.api.v1.endpoints.chat import rag_error_sse_payload
+    from app.exceptions import NotFoundError
+    from app.services.knowledge_base_service import knowledge_base_service
+
+    kb_get = AsyncMock(side_effect=NotFoundError("知识库不存在"))
+    monkeypatch.setattr(knowledge_base_service, "get", kb_get)
+
+    fake_rag = _FakeRag(hits=[_hit()])
+    session, added = _mock_session()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    with (
+        patch("app.services.chat_service.rag_service", new=fake_rag),
+        patch("app.services.chat_service._semantic_cache", new=_RecordingSemanticCache()),
+        patch(
+            "app.services.chat_service.get_memory_system",
+            new=MagicMock(return_value=_FakeMemory()),
+        ),
+    ):
+        await run_rag_pipeline(
+            session=session,
+            user_content="合同违约金条款是什么",
+            user_id=1,
+            search_org_id=1,
+            organization_id=1,
+            conversation_id=None,
+            file_ids=[],
+            strict_mode=False,
+            privacy_mode=False,
+            event_queue=queue,
+            knowledge_base_id="kb-other-org",
+        )
+
+    events = []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+
+    errors = [e for e in events if e.type == "error"]
+    assert fake_rag.search_calls == 0, "跨组织/非法知识库不得触发任何检索"
+    assert fake_rag.chat_stream_calls == 0
+    assert _assistant_messages(added) == []
+    assert len(errors) == 1
+    assert errors[0].content == "目标知识库不存在或无访问权限"
+    assert errors[0].debug_data == {"error_code": "KNOWLEDGE_BASE_NOT_FOUND"}
+    assert rag_error_sse_payload(errors[0])["content"] == "目标知识库不存在或无访问权限"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_kb_id", [12345, "k" * 65, "  " + "k" * 63])
+async def test_run_rag_pipeline_invalid_kb_id_fails_closed_with_whitelisted_error(
+    monkeypatch, bad_kb_id
+):
+    """Phase 1B (I7): 非字符串或原始长度 >64 的 knowledge_base_id 在校验/检索前拒绝。"""
+    from app.api.v1.endpoints.chat import rag_error_sse_payload
+    from app.services.knowledge_base_service import knowledge_base_service
+
+    kb_get = AsyncMock()
+    monkeypatch.setattr(knowledge_base_service, "get", kb_get)
+
+    fake_rag = _FakeRag(hits=[_hit()])
+    session, added = _mock_session()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    with (
+        patch("app.services.chat_service.rag_service", new=fake_rag),
+        patch("app.services.chat_service._semantic_cache", new=_RecordingSemanticCache()),
+        patch(
+            "app.services.chat_service.get_memory_system",
+            new=MagicMock(return_value=_FakeMemory()),
+        ),
+    ):
+        await run_rag_pipeline(
+            session=session,
+            user_content="合同违约金条款是什么",
+            user_id=1,
+            search_org_id=1,
+            organization_id=1,
+            conversation_id=None,
+            file_ids=[],
+            strict_mode=False,
+            privacy_mode=False,
+            event_queue=queue,
+            knowledge_base_id=bad_kb_id,
+        )
+
+    events = []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+
+    errors = [e for e in events if e.type == "error"]
+    assert kb_get.await_count == 0
+    assert fake_rag.search_calls == 0
+    assert fake_rag.chat_stream_calls == 0
+    assert _assistant_messages(added) == []
+    assert len(errors) == 1
+    assert errors[0].content == "目标知识库参数无效"
+    assert errors[0].debug_data == {"error_code": "INVALID_KNOWLEDGE_BASE_ID"}
+    assert rag_error_sse_payload(errors[0])["content"] == "目标知识库参数无效"
+
+
+@pytest.mark.asyncio
+async def test_run_rag_pipeline_file_ids_with_knowledge_base_id_validates_without_colliding_kwarg(
+    monkeypatch,
+):
+    """Phase 1B (I6): 同时传 file_ids 与 knowledge_base_id 时校验 KB，按 document_ids 检索且不重复传参。"""
+    from app.services.knowledge_base_service import knowledge_base_service
+
+    class _RecordingFakeRag(_FakeRag):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.search_kwargs: list[dict] = []
+
+        async def search_knowledge_base(self, *args, **kwargs):
+            self.search_kwargs.append(dict(kwargs))
+            return await super().search_knowledge_base(*args, **kwargs)
+
+    kb_get = AsyncMock(return_value=SimpleNamespace(id="kb-1", organization_id=1))
+    monkeypatch.setattr(knowledge_base_service, "get", kb_get)
+
+    fake_rag = _RecordingFakeRag(hits=[_hit()])
+    session, _added = _mock_session()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    with (
+        patch("app.services.chat_service.rag_service", new=fake_rag),
+        patch("app.services.chat_service._semantic_cache", new=_RecordingSemanticCache()),
+        patch(
+            "app.services.chat_service.get_memory_system",
+            new=MagicMock(return_value=_FakeMemory()),
+        ),
+    ):
+        await run_rag_pipeline(
+            session=session,
+            user_content="文档要点",
+            user_id=1,
+            search_org_id=1,
+            organization_id=1,
+            conversation_id=None,
+            file_ids=["doc-1"],
+            strict_mode=False,
+            privacy_mode=False,
+            event_queue=queue,
+            knowledge_base_id="kb-1",
+        )
+
+    kb_get.assert_awaited_once_with(session, 1, "kb-1")
+    assert len(fake_rag.search_kwargs) == 1
+    assert fake_rag.search_kwargs[0].get("document_ids") == ["doc-1"]
+    assert "knowledge_base_id" not in fake_rag.search_kwargs[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bad_org_id", "expected_content", "expected_debug"),
+    [
+        (None, "当前用户未加入任何组织，无法进行知识库问答；请先加入组织后重试", None),
+        (0, "目标知识库不存在或无访问权限", {"error_code": "KNOWLEDGE_BASE_NOT_FOUND"}),
+        (False, "目标知识库不存在或无访问权限", {"error_code": "KNOWLEDGE_BASE_NOT_FOUND"}),
+        (True, "目标知识库不存在或无访问权限", {"error_code": "KNOWLEDGE_BASE_NOT_FOUND"}),
+    ],
+)
+async def test_run_rag_pipeline_kb_without_valid_org_fails_closed(
+    monkeypatch, bad_org_id, expected_content, expected_debug
+):
+    """Phase 1B: knowledge_base_id 搭配非法/缺失 search_org_id 时必须 fail-closed 且零 DB/检索调用。"""
+    from app.api.v1.endpoints.chat import rag_error_sse_payload
+    from app.services.knowledge_base_service import knowledge_base_service
+
+    kb_get = AsyncMock()
+    monkeypatch.setattr(knowledge_base_service, "get", kb_get)
+
+    fake_rag = _FakeRag(hits=[_hit()])
+    session, added = _mock_session()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    with (
+        patch("app.services.chat_service.rag_service", new=fake_rag),
+        patch("app.services.chat_service._semantic_cache", new=_RecordingSemanticCache()),
+        patch(
+            "app.services.chat_service.get_memory_system",
+            new=MagicMock(return_value=_FakeMemory()),
+        ),
+    ):
+        await run_rag_pipeline(
+            session=session,
+            user_content="合同违约金条款是什么",
+            user_id=1,
+            search_org_id=bad_org_id,
+            organization_id=1,
+            conversation_id=None,
+            file_ids=[],
+            strict_mode=False,
+            privacy_mode=False,
+            event_queue=queue,
+            knowledge_base_id="kb-1",
+        )
+
+    events = []
+    while not queue.empty():
+        events.append(queue.get_nowait())
+
+    errors = [e for e in events if e.type == "error"]
+    assert kb_get.await_count == 0
+    assert fake_rag.search_calls == 0
+    assert fake_rag.chat_stream_calls == 0
+    assert _assistant_messages(added) == []
+    assert len(errors) == 1
+    assert errors[0].content == expected_content
+    assert errors[0].debug_data == expected_debug
+    assert rag_error_sse_payload(errors[0])["content"] == expected_content
