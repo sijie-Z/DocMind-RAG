@@ -13,7 +13,9 @@
  * useWorkflowEditor()，由 <script setup> 同步调用。
  *
  * 变异点：把 `message` 恢复为模块顶层获取（或把 onMounted 移回模块层）→
- * 对应用例红 —— 见提交说明与 _uiw_crash_mutation.txt。
+ * 对应用例红 —— 见提交说明与 _uiw_crash_mutation.txt；
+ * Phase 1C：删去 ApprovalNode/LoopNode/SubworkflowNode 插槽/import 或 nodeColor
+ * 条目 → 17 插槽与 nodeColor/节点渲染用例红。
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -91,7 +93,7 @@ const Host = defineComponent({
 })
 
 /**
- * 渲染全部 node-* 具名插槽的 VueFlow 替身：模板里 14 个
+ * 渲染全部 node-* 具名插槽的 VueFlow 替身：模板里 17 个
  * <template #node-xxx="nodeProps"> 委托给本 stub 逐一渲染。
  * 未注册的节点组件会退化为裸元素（Failed to resolve component），
  * findComponent(真实组件) 即不存在 → 判别注册是否真实生效。
@@ -199,10 +201,13 @@ describe('workflow/editor 挂载与快速模板（A_sweep 崩溃回归）', () =
 })
 
 describe('workflow/editor 画布节点组件注册（C_polish「九节点 import 断裂」回归）', () => {
-  it('14 个 node-* 具名插槽全部解析到真实节点组件（修复前全部 Failed to resolve component）', async () => {
+  it('17 个 node-* 具名插槽全部解析到真实节点组件（修复前全部 Failed to resolve component）', async () => {
+    const ApprovalNode = (await import('../nodes/ApprovalNode.vue')).default
+    const LoopNode = (await import('../nodes/LoopNode.vue')).default
+    const SubworkflowNode = (await import('../nodes/SubworkflowNode.vue')).default
     const wrapper = await mountEditor('', { resolveCanvasSlots: true })
 
-    // 与 editor.vue 模板 14 个 <template #node-*> 一一对应
+    // 与 editor.vue 模板 17 个 <template #node-*> 一一对应
     const cases: Array<[string, unknown]> = [
       ['node-input', InputNode],
       ['node-output', OutputNode],
@@ -218,6 +223,9 @@ describe('workflow/editor 画布节点组件注册（C_polish「九节点 import
       ['node-code', CodeNode],
       ['node-api_call', ApiNode],
       ['node-transform', TransformNode],
+      ['node-approval', ApprovalNode],
+      ['node-loop', LoopNode],
+      ['node-subworkflow', SubworkflowNode],
     ]
     for (const [slotName, component] of cases) {
       const holder = wrapper.find(`.slot-${slotName}`)
@@ -227,6 +235,117 @@ describe('workflow/editor 画布节点组件注册（C_polish「九节点 import
         `${slotName} 未解析到真实组件（组件未 import 注册）`
       ).toBe(true)
     }
+
+    const editorVm = wrapper.findComponent(WorkflowEditor).vm as unknown as {
+      nodeColor: (node: { type?: string }) => string
+    }
+    expect(editorVm.nodeColor({ type: 'approval' })).toBe('#f59e0b')
+    expect(editorVm.nodeColor({ type: 'loop' })).toBe('#0ea5e9')
+    expect(editorVm.nodeColor({ type: 'subworkflow' })).toBe('#10b981')
+
+    const localI18n = createI18n({
+      legacy: false,
+      locale: 'zh',
+      missingWarn: false,
+      fallbackWarn: false,
+      messages: {
+        zh: {
+          workflow: {
+            editor: {
+              transformNodeTitle: '数据转换',
+              conditionExpressionTitle: '条件表达式 / 关键词路由',
+              conditionBranchCount: '{count} 个分支',
+              subworkflowIdPlaceholder: '例如：12',
+              loopMaxIterationsLabel: '最大循环次数',
+              transformTypes: {
+                json_extract: 'JSON 提取',
+                text_slice: '文本截取',
+                regex_extract: '正则提取',
+                template: '模板渲染',
+                expression: '表达式计算',
+              },
+            },
+          },
+        },
+      },
+    })
+
+    const approval = mount(ApprovalNode, {
+      props: { data: { label: '主管审批', reason: '超额预算' } },
+      global: { plugins: [localI18n] },
+    })
+    expect(approval.text()).toContain('主管审批')
+    expect(approval.text()).toContain('超额预算')
+
+    const loop = mount(LoopNode, {
+      props: { data: { max_iterations: 7 } },
+      global: { plugins: [localI18n] },
+    })
+    expect(loop.text()).toContain('7')
+    const loopCamel = mount(LoopNode, {
+      props: { data: { maxIterations: 5 } },
+      global: { plugins: [localI18n] },
+    })
+    expect(loopCamel.text()).toContain('5')
+    const loopDefault = mount(LoopNode, {
+      props: { data: {} },
+      global: { plugins: [localI18n] },
+    })
+    expect(loopDefault.text()).toContain('3')
+
+    const sub = mount(SubworkflowNode, {
+      props: { data: { workflow_id: 42 } },
+      global: { plugins: [localI18n] },
+    })
+    expect(sub.text()).toContain('#42')
+    const subCamel = mount(SubworkflowNode, {
+      props: { data: { workflowId: 9 } },
+      global: { plugins: [localI18n] },
+    })
+    expect(subCamel.text()).toContain('#9')
+    const subEmpty = mount(SubworkflowNode, {
+      props: { data: {} },
+      global: { plugins: [localI18n] },
+    })
+    expect(subEmpty.text()).toContain('例如：12')
+
+    const tfTemplate = mount(TransformNode, {
+      props: { data: { transformType: 'template' } },
+      global: { plugins: [localI18n] },
+    })
+    expect(tfTemplate.text()).toContain('数据转换')
+    expect(tfTemplate.text()).toContain('模板渲染')
+
+    const tfDefault = mount(TransformNode, {
+      props: { data: {} },
+      global: { plugins: [localI18n] },
+    })
+    expect(tfDefault.text()).toContain('JSON 提取')
+
+    const tfUnknown = mount(TransformNode, {
+      props: { data: { transformType: 'custom_mode' } },
+      global: { plugins: [localI18n] },
+    })
+    expect(tfUnknown.text()).toContain('custom_mode')
+
+    const condExpr = mount(ConditionNode, {
+      props: { data: { condition: 'len(text) > 5' } },
+      global: { plugins: [localI18n] },
+    })
+    expect(condExpr.text()).toContain('len(text) > 5')
+
+    const condBranches = mount(ConditionNode, {
+      props: { data: { condition: 'auto', branches: [{ label: 'a' }, { label: 'b' }] } },
+      global: { plugins: [localI18n] },
+    })
+    expect(condBranches.text()).toContain('2 个分支')
+    expect(condBranches.text()).not.toContain('auto')
+
+    const condEmpty = mount(ConditionNode, {
+      props: { data: {} },
+      global: { plugins: [localI18n] },
+    })
+    expect(condEmpty.text()).toContain('条件表达式 / 关键词路由')
   })
 })
 
