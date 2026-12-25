@@ -1122,13 +1122,20 @@ class TestTransformNodeExecutor:
 
         # C-R3-2：render_safe_template 不得在限长前无界 deep-copy strip_private_data
         import time
+        from unittest.mock import patch
 
         from app.core.workflow_expr import WorkflowExpressionError, render_safe_template
 
         t_tpl = time.monotonic()
-        with pytest.raises(WorkflowExpressionError, match="maximum size limit"):
+        with (
+            patch(
+                "app.core.workflow_expr.strip_private_data",
+                side_effect=AssertionError("strip_private_data must not be called"),
+            ),
+            pytest.raises(WorkflowExpressionError, match="maximum size limit"),
+        ):
             render_safe_template("{{source}}", {"source": [[""] * 10000] * 5000})
-        assert time.monotonic() - t_tpl < 0.1
+        assert time.monotonic() - t_tpl < 1.0
 
     @pytest.mark.asyncio
     async def test_expression_transform_and_security(self):
