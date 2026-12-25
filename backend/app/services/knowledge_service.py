@@ -122,8 +122,13 @@ class KnowledgeService:
     """知识库服务 - 企业级RAG核心实现"""
 
     def __init__(self):
-        self.index_name = settings.ELASTICSEARCH_INDEX_NAME
         self.file_upload_service = FileUploadService()
+
+    @property
+    def index_name(self) -> str:
+        from app.core.elasticsearch import resolve_write_index_name
+
+        return resolve_write_index_name()
 
     async def build_knowledge_base(self, document_id: str) -> "bool | DeferredOutcome":
         """Build knowledge base through the unified document processor.

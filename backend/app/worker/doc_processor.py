@@ -852,7 +852,14 @@ class DocumentProcessor:
             await session.commit()
 
     @staticmethod
-    def _build_es_source(doc: Document, chunk_id: str, chunk_index: int, chunk_data: dict) -> dict:
+    def _build_es_source(
+        doc: Document,
+        chunk_id: str,
+        chunk_index: int,
+        chunk_data: dict,
+        *,
+        acl_principals: list[str] | None = None,
+    ) -> dict:
         """构造写入 ES 的单条 chunk ``_source``（#188：顶层结构化字段）。
 
         收口 #188 的三重断链：``section_title`` / ``chunk_index`` / ``chunk_id``
@@ -874,15 +881,28 @@ class DocumentProcessor:
 
         ``embedding`` 由调用方注入（本 helper 不关心向量来源，便于单测）。
         """
+        from app.services.document_acl import build_document_acl_principals
+
         metadata = chunk_data.get("metadata", {}) or {}
         original_text, text_provenance = _original_text_and_provenance(chunk_data)
         # 条款兼容可以回退到 chunk_text；持久化 original 绝不能使用该 fallback。
         clause_fields = extract_clause_fields(original_text or chunk_data["chunk_text"])
+        effective_acl = (
+            list(acl_principals)
+            if acl_principals is not None
+            else build_document_acl_principals(
+                doc.organization_id,
+                getattr(doc, "visibility", None),
+                getattr(doc, "uploaded_by", None),
+            )
+        )
         source = {
             "content": chunk_data["chunk_text"],
             "chunk_text": chunk_data["chunk_text"],
             "text_provenance": text_provenance,
             "organization_id": str(doc.organization_id),
+            "knowledge_base_id": getattr(doc, "knowledge_base_id", None),
+            "acl_principals": effective_acl,
             "document_id": doc.id,
             # 文档级启停：检索 filter 读这个字段（旧索引无此字段时按 True 兜底）
             "is_enabled": bool(getattr(doc, "is_enabled", True)),
@@ -929,6 +949,59 @@ class DocumentProcessor:
         if original_text is not None:
             source["original_text"] = original_text
         return source
+
+    async def _read_authoritative_es_scope(
+        self, doc: Document
+    ) -> tuple[str | None, list[str], bool]:
+        """Re-read authoritative ``(knowledge_base_id, acl_principals)`` from DB for ES indexing.
+
+        Returns ``(kb_id, acl_principals, loaded_from_db)``. Minimal unit-test DB stubs
+        whose ``execute()`` returns ``None`` fall back gracefully to in-memory ``doc`` fields.
+        """
+        from app.models.document import DocumentAcl
+        from app.services.document_acl import build_document_acl_principals
+
+        fallback_kb = getattr(doc, "knowledge_base_id", None)
+        fallback_vis = getattr(doc, "visibility", None)
+        fallback_owner = getattr(doc, "uploaded_by", None)
+
+        async with AsyncSessionLocal() as scope_session:
+            res = await scope_session.execute(
+                select(
+                    Document.visibility,
+                    Document.uploaded_by,
+                    Document.knowledge_base_id,
+                ).where(Document.id == doc.id)
+            )
+            if res is None:
+                return (
+                    fallback_kb,
+                    build_document_acl_principals(
+                        doc.organization_id, fallback_vis, fallback_owner
+                    ),
+                    False,
+                )
+            row = res.first()
+            if row is not None:
+                vis, uploaded_by, kb_id = row
+            else:
+                vis, uploaded_by, kb_id = fallback_vis, fallback_owner, fallback_kb
+
+            vis_val = vis.value if hasattr(vis, "value") else str(vis or "")
+            grants: list[Any] = []
+            if vis_val.lower() == "private":
+                acl_res = await scope_session.execute(
+                    select(DocumentAcl.subject_id).where(
+                        DocumentAcl.document_id == doc.id,
+                        DocumentAcl.subject_type == "user",
+                    )
+                )
+                if acl_res is not None:
+                    grants = list(acl_res.scalars().all())
+            principals = build_document_acl_principals(
+                doc.organization_id, vis, uploaded_by, grants
+            )
+            return kb_id, principals, True
 
     async def _replace_document_state(
         self, doc: Document, chunks_data: list[dict], embeddings: list[list[float]]
@@ -1012,6 +1085,12 @@ class DocumentProcessor:
                     parent_id = id_by_index[target_idx]
             chunk_data["parent_id"] = parent_id
 
+        # ADR-009 D3：先写入基础 ES source；权威 knowledge_base_id / acl_principals 在
+        # delete_by_query 之后、bulk_index_documents 之前即时重读，并在 bulk 后复核收敛（C2）。
+        from app.core.elasticsearch import resolve_write_index_name
+
+        write_index = resolve_write_index_name()
+
         for i, chunk_data in enumerate(chunks_data):
             chunk_index = chunk_data.get("chunk_index", i)
             chunk_id = chunk_ids[i]
@@ -1046,7 +1125,7 @@ class DocumentProcessor:
                 source["embedding"] = embedding_by_position[i]
                 es_docs.append(
                     {
-                        "_index": settings.ELASTICSEARCH_INDEX_NAME,
+                        "_index": write_index,
                         "_id": f"{doc.id}_{chunk_id}",
                         "_source": source,
                     }
@@ -1089,7 +1168,7 @@ class DocumentProcessor:
         # 严格解析与知识库删除链共用同一实现（document_status），避免再次漂移。
         doc._es_delete_started = True
         delete_response = await client.delete_by_query(
-            index=settings.ELASTICSEARCH_INDEX_NAME,
+            index=write_index,
             query={"term": {"document_id": doc.id}},
             refresh=True,
         )
@@ -1100,7 +1179,7 @@ class DocumentProcessor:
         # 即使响应看似成功，也必须在 bulk 前回读确认旧 chunk 已清零；否则
         # 「部分删除 + 部分 bulk」可能碰巧达到预期总数并混入旧版。
         remaining_response = await client.count(
-            index=settings.ELASTICSEARCH_INDEX_NAME,
+            index=write_index,
             query={"term": {"document_id": doc.id}},
         )
         remaining = require_count_response(
@@ -1113,6 +1192,11 @@ class DocumentProcessor:
                 f"{remaining} old chunk(s) remain"
             )
 
+        kb_id_before, acl_before, scope_from_db = await self._read_authoritative_es_scope(doc)
+        for action in es_docs:
+            action["_source"]["knowledge_base_id"] = kb_id_before
+            action["_source"]["acl_principals"] = list(acl_before)
+
         try:
             bulk_stats = await ElasticsearchTools.bulk_index_documents(es_docs)
             logger.info(
@@ -1122,6 +1206,15 @@ class DocumentProcessor:
                 (bulk_stats or {}).get("batches"),
                 (bulk_stats or {}).get("retried"),
             )
+            # C2: reconcile scope drift BEFORE _verify_indexed calls refresh so newly indexed
+            # chunks carrying stale acl_before are overwritten in place prior to becoming searchable.
+            if scope_from_db and es_docs:
+                kb_id_after, acl_after, _ = await self._read_authoritative_es_scope(doc)
+                if (kb_id_after, acl_after) != (kb_id_before, acl_before):
+                    for action in es_docs:
+                        action["_source"]["knowledge_base_id"] = kb_id_after
+                        action["_source"]["acl_principals"] = list(acl_after)
+                    await ElasticsearchTools.bulk_index_documents(es_docs)
         except Exception:
             _set_error_code(IndexErrorCode.INDEX_WRITE_FAILED)
             raise

@@ -1091,11 +1091,14 @@ async def _knowledge_base_health() -> tuple[str, dict]:
     # ES 查询同时取 chunk 总数与去重 document_id 数。只看 count 不够 ——
     # 1 条 chunk 也能让「10 篇声称 INDEXED」看起来有数据（#223）。
     # 带 query 时用于「本库 document_id 集合」的作用域查询（共享索引安全）。
+    from app.core.elasticsearch import resolve_read_index_name
+
+    read_index = resolve_read_index_name()
     client = await get_elasticsearch()
 
     async def _search_stats(query: dict | None = None) -> tuple[int, int]:
         kwargs: dict = {
-            "index": settings.ELASTICSEARCH_INDEX_NAME,
+            "index": read_index,
             "size": 0,
             "track_total_hits": True,
         }
@@ -1121,7 +1124,7 @@ async def _knowledge_base_health() -> tuple[str, dict]:
         return int(hits_total.get("value") or 0), int(documents_agg.get("value") or 0)
 
     total_chunks, total_docs = await _search_stats()
-    details["index_name"] = settings.ELASTICSEARCH_INDEX_NAME
+    details["index_name"] = read_index
     details["index_total_chunks"] = total_chunks
     details["index_total_documents"] = total_docs
     indexed_chunks, indexed_docs = total_chunks, total_docs
@@ -1225,17 +1228,17 @@ async def _knowledge_base_health() -> tuple[str, dict]:
     if extra_docs:
         if claimed == 0:
             details["scope_note"] = (
-                f"索引 {settings.ELASTICSEARCH_INDEX_NAME} 中另有 {extra_docs} 篇文档，"
+                f"索引 {read_index} 中另有 {extra_docs} 篇文档，"
                 "但本库没有声称 INDEXED 的文档（不计入缺失判定）"
             )
         elif details.get("scope") == "document_ids":
             details["scope_note"] = (
-                f"索引 {settings.ELASTICSEARCH_INDEX_NAME} 中另有 {extra_docs} 篇不属于本库"
+                f"索引 {read_index} 中另有 {extra_docs} 篇不属于本库"
                 "状态基线的文档（共享索引/陈旧数据），已按本库 document_id 作用域排除"
             )
         else:
             details["scope_note"] = (
-                f"索引 {settings.ELASTICSEARCH_INDEX_NAME} 中另有 {extra_docs} 篇不属于本库"
+                f"索引 {read_index} 中另有 {extra_docs} 篇不属于本库"
                 "状态基线的文档；当前按全索引口径对账（本库文档数超过作用域上限）"
             )
     if details.get("empty_indexed_documents"):
@@ -1251,8 +1254,7 @@ async def _knowledge_base_health() -> tuple[str, dict]:
     if indexed_chunks == 0:
         # 状态在撒谎 —— 这正是「检索恒返回 0 条却没人在意」的根源（#183）
         details["mismatch"] = (
-            f"{claimed} 篇文档状态为 INDEXED，但索引 {settings.ELASTICSEARCH_INDEX_NAME} "
-            f"中找不到这些文档的任何 chunk"
+            f"{claimed} 篇文档状态为 INDEXED，但索引 {read_index} 中找不到这些文档的任何 chunk"
         )
         return "unhealthy", details
 
@@ -1269,7 +1271,7 @@ async def _knowledge_base_health() -> tuple[str, dict]:
 
     if doc_shortfall:
         details["mismatch"] = (
-            f"{claimed} 篇文档状态为 INDEXED，索引 {settings.ELASTICSEARCH_INDEX_NAME} 中"
+            f"{claimed} 篇文档状态为 INDEXED，索引 {read_index} 中"
             f"只找到 {indexed_docs} 篇的 chunk —— {claimed - indexed_docs} 篇文档完全检索不到"
             + (f"（索引另有 {extra_docs} 篇非本库文档，已排除）" if extra_docs else "")
         )
@@ -1285,7 +1287,7 @@ async def _knowledge_base_health() -> tuple[str, dict]:
 
     if coverage_ratio < _KB_COVERAGE_THRESHOLD:
         details["mismatch"] = (
-            f"索引 {settings.ELASTICSEARCH_INDEX_NAME} chunk 覆盖率 "
+            f"索引 {read_index} chunk 覆盖率 "
             f"{coverage_ratio:.1%} 低于阈值 {_KB_COVERAGE_THRESHOLD:.0%}"
             f"（文档表声称 {expected_chunks} 个 chunk，索引中 {indexed_chunks} 个）"
         )
@@ -1293,7 +1295,7 @@ async def _knowledge_base_health() -> tuple[str, dict]:
 
     if coverage_ratio < 1.0:
         details["mismatch"] = (
-            f"索引 {settings.ELASTICSEARCH_INDEX_NAME} chunk 覆盖率 {coverage_ratio:.1%}"
+            f"索引 {read_index} chunk 覆盖率 {coverage_ratio:.1%}"
             f"（文档表声称 {expected_chunks} 个 chunk，索引中 {indexed_chunks} 个）—— "
             f"部分 chunk 未入索引"
         )

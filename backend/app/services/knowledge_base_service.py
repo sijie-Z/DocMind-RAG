@@ -255,7 +255,25 @@ class KnowledgeBaseService:
                 .values(knowledge_base_id=None)
             )
             await db.delete(kb)
-            await db.commit()
+            await db.flush()
+            from app.core.config import settings
+            from app.rag.knowledge_base_filter import sync_kb_deleted_in_es
+
+            es_synced = await sync_kb_deleted_in_es(
+                organization_id,
+                knowledge_base_id,
+                strict=bool(getattr(settings, "ES_IN_PLACE_KB_FILTER_ENABLED", False)),
+            )
+            try:
+                await db.commit()
+            except Exception:
+                if es_synced:
+                    logger.error(
+                        "知识库删除 DB 提交失败但 ES 已解除归属，请立即对账（org=%s, kb=%s）",
+                        organization_id,
+                        knowledge_base_id,
+                    )
+                raise
             # 批次四十九：知识库删除会解除文档归属（可见范围变化），推进组织
             # ACL 代次，使按知识库范围缓存的旧结果立即不可达。
             try:

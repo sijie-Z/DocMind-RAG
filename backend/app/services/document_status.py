@@ -17,7 +17,6 @@ worker 主链（``app.worker.doc_processor``）复用 ``verify_indexed``；demo 
 import logging
 from datetime import UTC, datetime
 
-from app.core.config import settings
 from app.core.elasticsearch import get_elasticsearch
 from app.models.document import Document, DocumentStatus
 
@@ -77,6 +76,51 @@ def require_delete_by_query_response(response, *, context: str) -> int:
             f"failed_shards={failed_shards}, timed_out={timed_out}"
         )
     return deleted
+
+
+def require_update_by_query_response(
+    response, *, context: str, allow_conflicts: bool = False
+) -> int:
+    """Return the updated count only when an ``update_by_query`` response is trustworthy."""
+    if not response:
+        raise RuntimeError(f"{context}: empty/false response")
+    try:
+        updated = response["updated"]
+        failures = response["failures"]
+        timed_out = response["timed_out"]
+        version_conflicts = response.get("version_conflicts", 0)
+        shards = response.get("_shards")
+        if shards is None:
+            shard_failures = []
+            failed_shards = 0
+        else:
+            shard_failures = shards.get("failures", [])
+            failed_shards = shards.get("failed", 0)
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError) as e:
+        raise RuntimeError(f"{context}: missing or invalid update response") from e
+
+    if not isinstance(failures, list) or not isinstance(shard_failures, list):
+        raise RuntimeError(f"{context}: invalid failure details")
+    if not isinstance(timed_out, bool):
+        raise RuntimeError(f"{context}: invalid timed_out={timed_out!r}")
+    if isinstance(failed_shards, bool) or not isinstance(failed_shards, int) or failed_shards < 0:
+        raise RuntimeError(f"{context}: invalid failed_shards={failed_shards!r}")
+    if isinstance(updated, bool) or not isinstance(updated, int) or updated < 0:
+        raise RuntimeError(f"{context}: invalid updated={updated!r}")
+    if (
+        isinstance(version_conflicts, bool)
+        or not isinstance(version_conflicts, int)
+        or version_conflicts < 0
+    ):
+        raise RuntimeError(f"{context}: invalid version_conflicts={version_conflicts!r}")
+    if failures or shard_failures or failed_shards or timed_out:
+        raise RuntimeError(
+            f"{context}: failures={failures!r}, shard_failures={shard_failures!r}, "
+            f"failed_shards={failed_shards}, timed_out={timed_out}"
+        )
+    if version_conflicts and not allow_conflicts:
+        raise RuntimeError(f"{context}: version_conflicts={version_conflicts}")
+    return updated
 
 
 def require_count_response(response, *, context: str) -> int:
@@ -156,7 +200,9 @@ async def verify_indexed(
 
     返回实际索引到的条数（便于调用方记录）。
     """
-    index_name = settings.ELASTICSEARCH_INDEX_NAME
+    from app.core.elasticsearch import resolve_write_index_name
+
+    index_name = resolve_write_index_name()
     count_context = f"索引校验失败：文档 {document_id} 的 count 回读"
     await client.indices.refresh(index=index_name)
 
