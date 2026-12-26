@@ -72,8 +72,9 @@ def test_default_schema_budget_and_resident_set():
 
 
 def test_step1_gating_surface_budget():
-    """第一步口径（仅门控 terminal/feishu/delegate，扩展面仍可见）≤3,500 tokens。"""
+    """第一步口径（仅门控 terminal/feishu/delegate，旧扩展面仍可见）≤3,500 tokens。"""
     from app.agent.config import DEFAULT_DISABLED_TOOLS
+    from app.agent.registry import extended_surface_enabled
 
     first_step_gated = {
         "terminal_open",
@@ -85,10 +86,30 @@ def test_step1_gating_surface_budget():
         "feishu_bitable_query",
         "delegate_subtask",
     }
+    # Phase 2B-1 added four extended-surface-only document navigation tools after #509 step 1;
+    # keep the historical step-1 baseline unchanged while verifying their gating & size cap.
+    post_step1_extended = {
+        "get_document_outline",
+        "read_document_section",
+        "grep_document",
+        "inspect_document_page",
+    }
+    all_entries = tool_registry.list_tools()
+    ext_entries = [entry for entry in all_entries if entry.name in post_step1_extended]
+    assert {entry.name for entry in ext_entries} == post_step1_extended
+    for entry in ext_entries:
+        assert entry.enabled_predicate is extended_surface_enabled, (
+            f"{entry.name} 必须通过 extended_surface_enabled 门控"
+        )
+    ext_tokens = _schema_tokens([entry.to_openai_schema() for entry in ext_entries])
+    assert ext_tokens <= 600, f"文档导航扩展工具 schema {ext_tokens} tokens 超出预算（≤600）"
+
     schemas = [
         entry.to_openai_schema()
-        for entry in tool_registry.list_tools()
-        if entry.name not in DEFAULT_DISABLED_TOOLS and entry.name not in first_step_gated
+        for entry in all_entries
+        if entry.name not in DEFAULT_DISABLED_TOOLS
+        and entry.name not in first_step_gated
+        and entry.name not in post_step1_extended
     ]
     tokens = _schema_tokens(schemas)
     assert tokens <= 3500, f"第一步 schema {tokens} tokens 超出预算（≤3,500）"
