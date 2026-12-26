@@ -253,6 +253,7 @@ async def test_rerank_full_chain_surfaces_unreachable_reason(monkeypatch):
     """全链视角：本地重排关闭 + 智谱无凭据 + LLM 不可达 → degraded 且原因可判。"""
     monkeypatch.setattr(settings, "RAG_ENABLE_RERANKER", True)
     monkeypatch.setattr(settings, "RERANK_USE_LOCAL", False)
+    monkeypatch.setattr(settings, "RERANK_ALLOW_LLM_FALLBACK", True)
     monkeypatch.setattr(settings, "RERANK_API_KEY", None)
     monkeypatch.setattr(settings, "RERANK_API_URL", None)
     monkeypatch.setattr(settings, "RAG_RERANK_API_KEY", None)

@@ -228,6 +228,9 @@ class AISettings(BaseSettings):
     EMBEDDING_API_KEY: str | None = None
     EMBEDDING_API_URL: str = "http://localhost:11434/v1"
     EMBEDDING_MODEL: str = "nomic-embed-text"
+    # ADR-009 D3：非对称检索查询指令前缀。None=按模型族自动选择
+    # （Qwen3-Embedding / BGE-zh / E5），""=强制关闭，非空=自定义前缀。
+    EMBEDDING_QUERY_INSTRUCTION: str | None = None
 
     # issue #196：embedding 一致性契约。
     # - SEND_DIMENSIONS 默认关闭：请求服务端截断会掩盖「VECTOR_DIMENSION 已过期」
@@ -322,6 +325,9 @@ class AISettings(BaseSettings):
     # Docker build --build-arg INSTALL_RERANK=true）。
     RERANK_USE_LOCAL: bool = True
     RERANK_LOCAL_MODEL: str = "BAAI/bge-reranker-base"
+    # ADR-009 D3：禁止在缺失本地依赖或未配专用 Rerank API 时静默回退到昂贵
+    # 对话模型跑 Top-20 重排；必须显式开启才允许 LLM 重排后备。
+    RERANK_ALLOW_LLM_FALLBACK: bool = False
 
     # Reranker API fallback — None = disabled, only use local BGE
     RERANK_API_KEY: str | None = None
@@ -339,11 +345,15 @@ class AISettings(BaseSettings):
     # Elasticsearch
     ELASTICSEARCH_VERIFY_CERTS: bool = False
     ELASTICSEARCH_REPLICAS: int = 0
-    # 批次四十九：向量臂可选 kNN（HNSW）。mapping 已支持 index=true/cosine；
-    # 实测 668 chunks（240/组织）时 kNN 与 script_score 排序一致、延迟无优势
-    # （甚至受过滤选择性影响更慢），故默认关闭，待 10k+ chunks 评测后再启用。
-    # 开启后 mapping 不支持时自动回退 script_score（60s 冷却）。
-    ES_VECTOR_KNN_ENABLED: bool = False
+    # ADR-009 D3：ES v2 主分片数（仅新建索引生效）、读写分离别名与原位过滤开关。
+    ELASTICSEARCH_SHARDS: int = Field(default=1, ge=1, le=64)
+    ELASTICSEARCH_READ_ALIAS: str = ""
+    ELASTICSEARCH_WRITE_ALIAS: str = ""
+    ES_IN_PLACE_KB_FILTER_ENABLED: bool = False
+    ES_IN_PLACE_ACL_ENABLED: bool = False
+    # ADR-009 D3：默认开启 HNSW kNN 向量臂；若底层旧索引 mapping 不支持，
+    # retriever 会自动进入 60s 冷却并回退 script_score。
+    ES_VECTOR_KNN_ENABLED: bool = True
 
     # Retrieval cache + retry
     RAG_ENABLE_CACHE: bool = True

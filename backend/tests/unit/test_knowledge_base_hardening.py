@@ -656,8 +656,539 @@ class TestViewerZeroWithKbFilter:
         assert blocked_calls == [(1, 0)]
         assert seen["blocked_document_ids"] == []
         assert seen["document_ids"] == ["doc-org1"]
+        assert "knowledge_base_id" not in seen
+        assert "acl_principals" not in seen
+        assert "viewer_user_id" not in seen
         assert pipeline.cache.get_calls, "viewer 0 的 scoped 查询要走 reader cache"
         assert pipeline.cache.set_calls
         # _MemoryExactCache key index 7 = viewer_acl_fingerprint.
         assert all(key[7] == "fp-viewer-0" for key, _ in pipeline.cache.set_calls)
         assert all(key[7] is not None for key in pipeline.cache.get_calls)
+
+
+class TestInPlaceKbFilterAndGraphParity:
+    @pytest.mark.asyncio
+    async def test_in_place_kb_filter_breaks_10k_scan_limit_and_enforces_org_isolation(
+        self, kb_db, monkeypatch
+    ):
+        """ES_IN_PLACE_KB_FILTER_ENABLED=True 时不再扫 documents 表拼 10k terms。"""
+        from app.rag.errors import RetrievalUnavailableError
+        from app.rag.knowledge_base_filter import verify_knowledge_base_exists
+        from app.rag.retriever import build_retrieval_filters
+
+        monkeypatch.setattr(settings, "ES_IN_PLACE_KB_FILTER_ENABLED", True)
+        monkeypatch.setattr(settings, "RAG_ENABLE_RERANKER", False)
+
+        # build_retrieval_filters emits term(knowledge_base_id) without document_id terms
+        filters = build_retrieval_filters(1, knowledge_base_id="kb-org1")
+        assert {"term": {"knowledge_base_id": "kb-org1"}} in filters
+        assert not any("terms" in f and "document_id" in f["terms"] for f in filters)
+
+        pipeline = RAGPipeline()
+        pipeline.cache = _MemoryExactCache()
+        seen: dict = {}
+
+        async def _fake_retrieve(*args, **kwargs):
+            seen.update(kwargs)
+            seen["document_ids"] = args[3] if len(args) > 3 else kwargs.get("document_ids")
+            return [], [], None, []
+
+        pipeline.retriever.retrieve = AsyncMock(side_effect=_fake_retrieve)
+
+        with (
+            patch("app.core.database.AsyncSessionLocal", side_effect=lambda: kb_db()),
+            patch(
+                "app.rag.knowledge_base_filter.resolve_knowledge_base_document_ids",
+                new=AsyncMock(side_effect=AssertionError("must not scan documents table")),
+            ),
+        ):
+            await pipeline.search_knowledge_base(
+                "q", 1, top_k=5, knowledge_base_id="kb-org1", debug=True
+            )
+            assert seen["knowledge_base_id"] == "kb-org1"
+            assert seen["document_ids"] is None
+
+            # Foreign-org / missing KB early-returns [] without calling retrieve
+            pipeline.retriever.retrieve.reset_mock()
+            res_foreign, dbg_foreign = await pipeline.search_knowledge_base(
+                "q", 1, top_k=5, knowledge_base_id="kb-org2", debug=True
+            )
+            assert res_foreign == []
+            assert dbg_foreign["knowledge_base_filter"]["matched_document_ids"] == []
+            pipeline.retriever.retrieve.assert_not_awaited()
+
+        # DB failure in verify_knowledge_base_exists fails closed
+        broken_db = AsyncMock()
+        broken_db.execute = AsyncMock(side_effect=RuntimeError("db down"))
+        with pytest.raises(RetrievalUnavailableError):
+            await verify_knowledge_base_exists(broken_db, 1, "kb-org1")
+
+    @pytest.mark.asyncio
+    async def test_kb_delete_syncs_es_in_place_field(self, kb_db, monkeypatch):
+        """ES_IN_PLACE_KB_FILTER_ENABLED=True 时删 KB 必须在 flush 后、提交前严格同步 ES，冲突/失败回滚。"""
+        from app.exceptions import AppError
+
+        monkeypatch.setattr(settings, "ES_IN_PLACE_KB_FILTER_ENABLED", True)
+
+        events: list[str] = []
+
+        async def _fake_update(**kwargs):
+            events.append("es_sync")
+            return {"updated": 1, "failures": [], "timed_out": False, "version_conflicts": 0}
+
+        update_mock = AsyncMock(side_effect=_fake_update)
+        with (
+            patch(
+                "app.core.elasticsearch.ElasticsearchTools.update_documents_by_query", update_mock
+            ),
+            patch("app.rag.cache.clear_all_for_org", AsyncMock(return_value=1)),
+        ):
+            async with kb_db() as session:
+                real_flush = session.flush
+
+                async def _tracked_flush(*args, **kwargs):
+                    events.append("flush")
+                    return await real_flush(*args, **kwargs)
+
+                session.flush = _tracked_flush
+                await knowledge_base_service.delete(session, 1, "kb-org1")
+        update_mock.assert_awaited_once()
+        assert events.index("flush") < events.index("es_sync")
+        assert update_mock.await_args.kwargs["conflicts"] == "abort"
+        assert update_mock.await_args.kwargs["script"] == {
+            "source": "ctx._source.knowledge_base_id = null"
+        }
+        call_query = update_mock.await_args.kwargs["query"]
+        assert {"term": {"organization_id": "1"}} in call_query["bool"]["filter"]
+        assert {"term": {"knowledge_base_id": "kb-org1"}} in call_query["bool"]["filter"]
+
+        # ES exception rolls back DB delete and raises AppError
+        with patch(
+            "app.core.elasticsearch.ElasticsearchTools.update_documents_by_query",
+            AsyncMock(side_effect=RuntimeError("es down")),
+        ):
+            async with kb_db() as session:
+                with pytest.raises(AppError):
+                    await knowledge_base_service.delete(session, 2, "kb-org2")
+                still_there = (
+                    await session.execute(
+                        select(KnowledgeBase).where(KnowledgeBase.id == "kb-org2")
+                    )
+                ).scalar_one_or_none()
+                assert still_there is not None
+
+        # HTTP 200 with version_conflicts > 0 must also raise AppError and roll back DB delete
+        with patch(
+            "app.core.elasticsearch.ElasticsearchTools.update_documents_by_query",
+            AsyncMock(
+                return_value={
+                    "updated": 1,
+                    "failures": [],
+                    "timed_out": False,
+                    "version_conflicts": 1,
+                }
+            ),
+        ):
+            async with kb_db() as session:
+                with pytest.raises(AppError):
+                    await knowledge_base_service.delete(session, 2, "kb-org2")
+                still_there = (
+                    await session.execute(
+                        select(KnowledgeBase).where(KnowledgeBase.id == "kb-org2")
+                    )
+                ).scalar_one_or_none()
+                assert still_there is not None
+
+    @pytest.mark.asyncio
+    async def test_graph_retriever_respects_in_place_kb_and_viewer_acl(self, kb_db, monkeypatch):
+        """GraphRetriever 与 visible_entity_ids 按 KB、ACL 授权、visibility=None 与 viewer=0 严格过滤。"""
+        from app.models.document import DocumentAcl, DocumentChunk
+        from app.models.graph import GraphEntity, GraphEntityMention, GraphRelation
+        from app.rag.graph_retriever import GraphRetriever
+        from app.rag.graph_visibility import visible_entity_ids
+
+        monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+        monkeypatch.setattr(settings, "GRAPH_RAG_MIN_CONFIDENCE", 0.1)
+
+        async with kb_db() as session:
+            # kb-org1 doc (org-visible) + private doc in kb-org1 owned by user 7 (granted to user 55)
+            # + doc with visibility=None in kb-org1 + doc in kb-org1b
+            session.add(
+                User(
+                    id=55,
+                    username="kb-acl-grantee",
+                    email="kb-acl-grantee@example.invalid",
+                    hashed_password="not-used",
+                    organization_id=1,
+                )
+            )
+            session.add(KnowledgeBase(id="kb-org1b", organization_id=1, name="Org1 KB B"))
+            session.add(
+                Document(
+                    id="doc-priv",
+                    filename="priv.txt",
+                    title="priv",
+                    file_path="1/priv.txt",
+                    file_size=1,
+                    file_type=DocumentType.TXT,
+                    status=DocumentStatus.INDEXED,
+                    organization_id=1,
+                    uploaded_by=7,
+                    knowledge_base_id="kb-org1",
+                    visibility=DocumentVisibility.PRIVATE,
+                )
+            )
+            session.add(
+                Document(
+                    id="doc-null-vis",
+                    filename="null_vis.txt",
+                    title="null_vis",
+                    file_path="1/null_vis.txt",
+                    file_size=1,
+                    file_type=DocumentType.TXT,
+                    status=DocumentStatus.INDEXED,
+                    organization_id=1,
+                    uploaded_by=7,
+                    knowledge_base_id="kb-org1",
+                    visibility=None,
+                )
+            )
+            session.add(_doc("doc-kb-b", 1, "kb-org1b"))
+            await session.flush()
+            session.add(
+                DocumentAcl(
+                    id="acl-doc-priv-55",
+                    document_id="doc-priv",
+                    subject_type="user",
+                    subject_id=55,
+                )
+            )
+            # Group ACL row colliding with viewer user_id=99 must NOT grant access
+            session.add(
+                DocumentAcl(
+                    id="acl-doc-priv-grp-99",
+                    document_id="doc-priv",
+                    subject_type="group",
+                    subject_id=99,
+                )
+            )
+            session.add_all(
+                [
+                    DocumentChunk(
+                        id="c-pub",
+                        document_id="doc-org1",
+                        chunk_index=0,
+                        chunk_text="alpha links beta",
+                        original_text="alpha links beta",
+                        chunk_length=16,
+                        meta_data={"text_provenance": PARSER_ORIGINAL},
+                    ),
+                    DocumentChunk(
+                        id="c-priv",
+                        document_id="doc-priv",
+                        chunk_index=0,
+                        chunk_text="alpha secret gamma beta-priv",
+                        original_text="alpha secret gamma beta-priv",
+                        chunk_length=28,
+                        meta_data={"text_provenance": PARSER_ORIGINAL},
+                    ),
+                    DocumentChunk(
+                        id="c-null-vis",
+                        document_id="doc-null-vis",
+                        chunk_index=0,
+                        chunk_text="alpha legacy epsilon",
+                        original_text="alpha legacy epsilon",
+                        chunk_length=20,
+                        meta_data={"text_provenance": PARSER_ORIGINAL},
+                    ),
+                    DocumentChunk(
+                        id="c-kbb",
+                        document_id="doc-kb-b",
+                        chunk_index=0,
+                        chunk_text="alpha other delta beta-kbb",
+                        original_text="alpha other delta beta-kbb",
+                        chunk_length=26,
+                        meta_data={"text_provenance": PARSER_ORIGINAL},
+                    ),
+                ]
+            )
+            e_alpha = GraphEntity(
+                id=101,
+                organization_id=1,
+                canonical_name="Alpha",
+                normalized_name="alpha",
+                entity_type="ORG",
+                aliases=[],
+            )
+            e_beta = GraphEntity(
+                id=102,
+                organization_id=1,
+                canonical_name="Beta",
+                normalized_name="beta",
+                entity_type="ORG",
+                aliases=[],
+            )
+            e_gamma = GraphEntity(
+                id=103,
+                organization_id=1,
+                canonical_name="Gamma",
+                normalized_name="gamma",
+                entity_type="ORG",
+                aliases=[],
+            )
+            e_delta = GraphEntity(
+                id=104,
+                organization_id=1,
+                canonical_name="Delta",
+                normalized_name="delta",
+                entity_type="ORG",
+                aliases=[],
+            )
+            e_epsilon = GraphEntity(
+                id=105,
+                organization_id=1,
+                canonical_name="Epsilon",
+                normalized_name="epsilon",
+                entity_type="ORG",
+                aliases=[],
+            )
+            session.add_all([e_alpha, e_beta, e_gamma, e_delta, e_epsilon])
+            await session.flush()
+            m_pub = GraphEntityMention(
+                id=201,
+                organization_id=1,
+                entity_id=102,
+                document_id="doc-org1",
+                chunk_id="c-pub",
+                quote="beta",
+                confidence=0.9,
+            )
+            m_pub_a = GraphEntityMention(
+                id=202,
+                organization_id=1,
+                entity_id=101,
+                document_id="doc-org1",
+                chunk_id="c-pub",
+                quote="alpha",
+                confidence=0.9,
+            )
+            m_priv = GraphEntityMention(
+                id=203,
+                organization_id=1,
+                entity_id=103,
+                document_id="doc-priv",
+                chunk_id="c-priv",
+                quote="gamma",
+                confidence=0.9,
+            )
+            m_kbb = GraphEntityMention(
+                id=204,
+                organization_id=1,
+                entity_id=104,
+                document_id="doc-kb-b",
+                chunk_id="c-kbb",
+                quote="delta",
+                confidence=0.9,
+            )
+            # Query 3 traps: visible entity e_beta (102) mentioned in private doc & other KB
+            m_beta_priv = GraphEntityMention(
+                id=205,
+                organization_id=1,
+                entity_id=102,
+                document_id="doc-priv",
+                chunk_id="c-priv",
+                quote="beta-priv",
+                confidence=0.9,
+            )
+            m_beta_kbb = GraphEntityMention(
+                id=206,
+                organization_id=1,
+                entity_id=102,
+                document_id="doc-kb-b",
+                chunk_id="c-kbb",
+                quote="beta-kbb",
+                confidence=0.9,
+            )
+            m_null_vis = GraphEntityMention(
+                id=207,
+                organization_id=1,
+                entity_id=105,
+                document_id="doc-null-vis",
+                chunk_id="c-null-vis",
+                quote="epsilon",
+                confidence=0.9,
+            )
+            session.add_all([m_pub, m_pub_a, m_priv, m_kbb, m_beta_priv, m_beta_kbb, m_null_vis])
+            await session.flush()
+            session.add_all(
+                [
+                    GraphRelation(
+                        id=301,
+                        organization_id=1,
+                        source_entity_id=101,
+                        target_entity_id=102,
+                        relation_type="REL",
+                        weight=1.0,
+                        evidence_mention_id=201,
+                    ),
+                    GraphRelation(
+                        id=302,
+                        organization_id=1,
+                        source_entity_id=101,
+                        target_entity_id=103,
+                        relation_type="REL",
+                        weight=1.0,
+                        evidence_mention_id=203,
+                    ),
+                    GraphRelation(
+                        id=303,
+                        organization_id=1,
+                        source_entity_id=101,
+                        target_entity_id=104,
+                        relation_type="REL",
+                        weight=1.0,
+                        evidence_mention_id=204,
+                    ),
+                    # Query 2 traps: higher weights than 301 so they SHADOW 301 if Query 2
+                    # KB/ACL filters are removed (prevents lower-ID public edge from masking bugs).
+                    GraphRelation(
+                        id=304,
+                        organization_id=1,
+                        source_entity_id=101,
+                        target_entity_id=102,
+                        relation_type="SECRET_REL",
+                        weight=5.0,
+                        evidence_mention_id=205,
+                    ),
+                    GraphRelation(
+                        id=305,
+                        organization_id=1,
+                        source_entity_id=101,
+                        target_entity_id=102,
+                        relation_type="OTHER_KB_REL",
+                        weight=4.0,
+                        evidence_mention_id=206,
+                    ),
+                    GraphRelation(
+                        id=306,
+                        organization_id=1,
+                        source_entity_id=101,
+                        target_entity_id=105,
+                        relation_type="LEGACY_REL",
+                        weight=1.0,
+                        evidence_mention_id=207,
+                    ),
+                ]
+            )
+            await session.commit()
+
+            # Viewer 99 (unauthorized for doc-priv; colliding group row ignored) in kb-org1 sees Alpha/Beta/Epsilon
+            vis_99 = await visible_entity_ids(
+                session, 1, knowledge_base_id="kb-org1", viewer_user_id=99
+            )
+            assert vis_99 == {101, 102, 105}
+
+            # Viewer 0 (falsy int, must NOT be treated as None) gets same restriction as viewer 99
+            vis_0 = await visible_entity_ids(
+                session, 1, knowledge_base_id="kb-org1", viewer_user_id=0
+            )
+            assert vis_0 == {101, 102, 105}
+
+            # ACL grantee 55 and owner 7 in kb-org1 see Alpha/Beta/Gamma/Epsilon (NOT Delta from kb-org1b)
+            vis_55 = await visible_entity_ids(
+                session, 1, knowledge_base_id="kb-org1", viewer_user_id=55
+            )
+            assert vis_55 == {101, 102, 103, 105}
+            vis_7 = await visible_entity_ids(
+                session, 1, knowledge_base_id="kb-org1", viewer_user_id=7
+            )
+            assert vis_7 == {101, 102, 103, 105}
+
+        retriever = GraphRetriever(session_factory=kb_db)
+        res_99 = await retriever.retrieve(
+            "Alpha",
+            1,
+            blocked_document_ids=[],
+            knowledge_base_id="kb-org1",
+            viewer_user_id=99,
+        )
+        assert {h["_source"]["document_id"] for h in res_99.hits} == {"doc-org1", "doc-null-vis"}
+        hits_text_99 = " ".join(str(h) for h in res_99.hits)
+        assert "SECRET_REL" not in hits_text_99
+        assert "OTHER_KB_REL" not in hits_text_99
+        assert "beta-priv" not in hits_text_99
+        assert "beta-kbb" not in hits_text_99
+        assert "SECRET_REL" not in str(res_99.seeds)
+        assert "OTHER_KB_REL" not in str(res_99.seeds)
+
+        res_0 = await retriever.retrieve(
+            "Alpha",
+            1,
+            blocked_document_ids=[],
+            knowledge_base_id="kb-org1",
+            viewer_user_id=0,
+        )
+        assert {h["_source"]["document_id"] for h in res_0.hits} == {"doc-org1", "doc-null-vis"}
+        hits_text_0 = " ".join(str(h) for h in res_0.hits)
+        assert "SECRET_REL" not in hits_text_0
+        assert "OTHER_KB_REL" not in hits_text_0
+        assert "SECRET_REL" not in str(res_0.seeds)
+        assert "OTHER_KB_REL" not in str(res_0.seeds)
+
+        res_55 = await retriever.retrieve(
+            "Alpha",
+            1,
+            blocked_document_ids=[],
+            knowledge_base_id="kb-org1",
+            viewer_user_id=55,
+        )
+        assert {h["_source"]["document_id"] for h in res_55.hits} == {
+            "doc-org1",
+            "doc-priv",
+            "doc-null-vis",
+        }
+
+    @pytest.mark.asyncio
+    async def test_hybrid_retriever_forwards_in_place_filters_and_graph_args(self, monkeypatch):
+        """HybridRetriever.retrieve 必须把 KB/ACL filter 注入关键词与向量臂，并向 GraphRetriever 透传 viewer=0。"""
+        from app.rag.graph_retriever import GraphArmResult
+        from app.rag.retriever import HybridRetriever
+
+        monkeypatch.setattr(settings, "GRAPH_RAG_ENABLED", True)
+
+        fake_graph = MagicMock()
+        fake_graph.retrieve = AsyncMock(return_value=GraphArmResult())
+        retriever = HybridRetriever(graph_retriever=fake_graph)
+
+        captured_kw: dict = {}
+        captured_vec: dict = {}
+
+        async def _fake_kw(query, filters, candidate_size, **kwargs):
+            captured_kw["filters"] = filters
+            return []
+
+        async def _fake_vec(query, filters, candidate_size, **kwargs):
+            captured_vec["filters"] = filters
+            return [], [0.1, 0.2], None
+
+        with (
+            patch.object(retriever, "_keyword_hits", side_effect=_fake_kw),
+            patch.object(retriever, "_vector_hits", side_effect=_fake_vec),
+        ):
+            await retriever.retrieve(
+                "alpha",
+                1,
+                top_k=5,
+                search_mode="hybrid",
+                knowledge_base_id="kb-1",
+                acl_principals=["org:1", "user:0"],
+                viewer_user_id=0,
+            )
+
+        for arm_filters in (captured_kw["filters"], captured_vec["filters"]):
+            assert {"term": {"knowledge_base_id": "kb-1"}} in arm_filters
+            assert {"terms": {"acl_principals": ["org:1", "user:0"]}} in arm_filters
+
+        fake_graph.retrieve.assert_awaited_once()
+        assert fake_graph.retrieve.await_args.kwargs["knowledge_base_id"] == "kb-1"
+        assert fake_graph.retrieve.await_args.kwargs["viewer_user_id"] == 0

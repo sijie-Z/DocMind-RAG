@@ -444,7 +444,11 @@ def _hit_defines_target(hit: dict, target_clauses: set[int], target_sections: se
 
 
 def build_retrieval_filters(
-    organization_id: int, document_ids: list[str] | None = None
+    organization_id: int,
+    document_ids: list[str] | None = None,
+    *,
+    knowledge_base_id: str | None = None,
+    acl_principals: list[str] | None = None,
 ) -> list[dict]:
     """构造检索 filter（**唯一出口**，便于单测与口径统一）。
 
@@ -452,9 +456,9 @@ def build_retrieval_filters(
     DSL，实测 ES 8.11 直接 400）；bool.must_not 对「字段缺失」的旧索引文档
     是匹配的——迁移前写入的 chunk 仍会召回，不漏。
 
-    文档级 ACL（visibility=private）同样在这里收口：私有文档只有
-    is_private_public 标记为 true（索引期按「该 chunk 是否对所有人可见」
-    写入）或被 document_ids 显式指定时才召回——具体收口在 ACL 批次接入。
+    ADR-009 D3：显式传入 ``knowledge_base_id`` 时原位按 ``term`` 过滤；
+    显式传入 ``acl_principals``（含空列表 ``[]``）时原位按 ``terms`` 正向
+    白名单过滤（空列表保持 fail-closed，绝不省略为组织级放行）。
     """
     filters: list[dict] = [
         {"term": {"organization_id": str(organization_id)}},
@@ -464,6 +468,11 @@ def build_retrieval_filters(
     from app.services.document_acl import with_chunk_enabled_filter
 
     filters = with_chunk_enabled_filter(filters)
+    if knowledge_base_id:
+        filters.append({"term": {"knowledge_base_id": str(knowledge_base_id)}})
+    if acl_principals is not None:
+        cleaned_principals = [str(p) for p in acl_principals if p]
+        filters.append({"terms": {"acl_principals": cleaned_principals}})
     if document_ids:
         doc_ids = [str(d) for d in document_ids if d]
         if doc_ids:
@@ -1301,6 +1310,10 @@ class HybridRetriever:
         doc_cap: int | None = DOC_CAP_DEFAULT,
         blocked_document_ids: list[str] | None = None,
         enable_llm_rewrite: bool = True,
+        *,
+        knowledge_base_id: str | None = None,
+        acl_principals: list[str] | None = None,
+        viewer_user_id: int | None = None,
     ) -> tuple[list[dict], list[float], dict | None, list[str]]:
         """Execute adaptive retrieval and return (results, query_vector, debug_info, degraded).
 
@@ -1326,7 +1339,12 @@ class HybridRetriever:
         When debug=True, returns intermediate retrieval results for visualization.
         """
         degraded: list[str] = []
-        filters = build_retrieval_filters(organization_id, document_ids)
+        filters = build_retrieval_filters(
+            organization_id,
+            document_ids,
+            knowledge_base_id=knowledge_base_id,
+            acl_principals=acl_principals,
+        )
         # 文档级 ACL：私有文档中 viewer 无权看的 ID 由上层从 DB 解析后传入。
         # 必须包在 bool 内（裸 must_not 是非法 ES DSL，会 400）。
         if blocked_document_ids:
@@ -1404,12 +1422,18 @@ class HybridRetriever:
         async def _safe_graph_retrieve() -> GraphArmResult:
             """可选臂兜底：任何异常都降级为空，绝不拖垮 keyword/vector。"""
             assert self.graph_retriever is not None  # 调用前已确保实例
+            graph_extra: dict[str, object] = {}
+            if knowledge_base_id is not None:
+                graph_extra["knowledge_base_id"] = knowledge_base_id
+            if viewer_user_id is not None:
+                graph_extra["viewer_user_id"] = viewer_user_id
             try:
                 return await self.graph_retriever.retrieve(
                     query,
                     organization_id,
                     blocked_document_ids=blocked_document_ids,
                     document_ids=document_ids,
+                    **graph_extra,
                 )
             except Exception as exc:  # noqa: BLE001 — 可选臂失败必须降级
                 logger.warning("GraphRAG arm failed outside its own guard: %s", type(exc).__name__)

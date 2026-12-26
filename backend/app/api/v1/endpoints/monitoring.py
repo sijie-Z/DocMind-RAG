@@ -112,12 +112,23 @@ async def get_monitoring_dashboard(db: AsyncSession = Depends(get_db)):
         health = await es_client.cluster.health()
         es_health = health.get("status", "unknown")
         try:
-            stats = await es_client.indices.stats(
-                index=settings.ELASTICSEARCH_INDEX_NAME, metric="store"
-            )
-            indices = stats.get("indices", {}) if isinstance(stats, dict) else {}
-            index_stats = indices.get(settings.ELASTICSEARCH_INDEX_NAME, {})
-            size_bytes = index_stats.get("total", {}).get("store", {}).get("size_in_bytes", 0)
+            from app.core.elasticsearch import resolve_read_index_name
+
+            read_index = resolve_read_index_name()
+            stats = await es_client.indices.stats(index=read_index, metric="store")
+            stats_body = getattr(stats, "body", stats)
+            raw_indices = stats_body.get("indices", {}) if isinstance(stats_body, dict) else {}
+            indices = raw_indices if isinstance(raw_indices, dict) else {}
+            if read_index in indices:
+                size_bytes = (
+                    indices[read_index].get("total", {}).get("store", {}).get("size_in_bytes", 0)
+                )
+            else:
+                size_bytes = sum(
+                    (idx_stats or {}).get("total", {}).get("store", {}).get("size_in_bytes", 0)
+                    for idx_stats in indices.values()
+                    if isinstance(idx_stats, dict)
+                )
             index_size_mb = round(float(size_bytes or 0) / (1024 * 1024), 2)
         except Exception:
             # 索引不存在或无权限时降级

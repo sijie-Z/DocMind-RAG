@@ -240,6 +240,12 @@ def test_mapping_is_additive_and_retrieval_fields_are_unchanged():
         "dims": settings.VECTOR_DIMENSION,
         "index": True,
         "similarity": "cosine",
+        # ADR-009 D3 ES v2：显式声明 HNSW 索引参数（与 kNN 默认开启对齐）。
+        "index_options": {
+            "type": "hnsw",
+            "m": 16,
+            "ef_construction": 100,
+        },
     }
     assert mappings["_meta"]["vector_dimension"] == settings.VECTOR_DIMENSION
     assert DocumentChunk.__table__.c.original_text.nullable is True
