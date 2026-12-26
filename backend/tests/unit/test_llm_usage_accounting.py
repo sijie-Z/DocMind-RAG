@@ -435,6 +435,7 @@ async def test_composite_skill_inner_calls_counted_into_ctx(monkeypatch):
     llm_client.chat.completions.create = _create
 
     search_modes = []
+    seen_viewers: list[int | None] = []
     # 批次 79：strict 引用核验回读 document_chunks 的 parser 原文；合成检索结果
     # 必须提供真实存储源（fake DB state），不得为测试放宽核验。
     from app.rag.citation_integrity import chunk_text_sha256, document_process_fingerprint
@@ -468,8 +469,11 @@ async def test_composite_skill_inner_calls_counted_into_ctx(monkeypatch):
 
     monkeypatch.setattr("app.core.database.AsyncSessionLocal", lambda: _FakeSession())
 
-    async def _search_kb(*, query, organization_id, top_k, document_ids=None, search_mode=None):
+    async def _search_kb(
+        *, query, organization_id, top_k, document_ids=None, search_mode=None, viewer_user_id=None
+    ):
         search_modes.append(search_mode)
+        seen_viewers.append(viewer_user_id)
         # snippet 带 "ID: doc1" → 技能会把它解析成内层 extract_insights 的入参
         return (
             [
@@ -537,6 +541,7 @@ async def test_composite_skill_inner_calls_counted_into_ctx(monkeypatch):
 
     assert out and "Error" not in out, f"技能应正常执行，实际: {out[:200]}"
     assert search_modes == ["hybrid"]
+    assert seen_viewers == [0]
     assert ctx.total_tokens == 1100, (
         f"内层 extract_insights 400 + generate_report 700 应经透传入账，"
         f"实际 {ctx.total_tokens}（删任一内层 run_context 透传 → 本断言红）"
