@@ -19,6 +19,7 @@ from app.agent.tools import (
     curated_skill_tools,  # noqa: F401  — 技能工具（issue #200 接线）
     data_analysis,  # noqa: F401
     delegation,  # noqa: F401  — 子代理委派（issue #199 接线）
+    doc_navigation,  # noqa: F401  — DocIR 文档导航四工具（Phase 2B-1；扩展面）
     feishu,  # noqa: F401
     mcp_bridge,  # noqa: F401
     skills,  # noqa: F401

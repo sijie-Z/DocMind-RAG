@@ -30,9 +30,10 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
-# 条号允许的字符：阿拉伯数字 + 中文数词（含「零〇两」）
-_NUM_CHARS = "0-9〇零一二三四五六七八九十百千两"
+# 条号允许的字符：阿拉伯数字（含全角）+ 中文数词（含「零〇两」）
+_NUM_CHARS = "0-9０-９〇零一二三四五六七八九十百千两"
 
 _CN_DIGITS = {
     "零": 0,
@@ -50,10 +51,14 @@ _CN_DIGITS = {
 }
 _CN_UNITS = {"十": 10, "百": 100, "千": 1000}
 
-# 行首条号定义位；允许 markdown 前缀 #、空白与行首缩进（最多 3 空格）
-_CLAUSE_DEF_RE = re.compile(rf"^[ \t]{{0,3}}(?:#{{1,6}}[ \t]*)?第[ \t]*([{_NUM_CHARS}]+)[ \t]*条")
+# 行首条号定义位；允许 markdown 前缀 #、空白与行首缩进（最多 3 空格），
+# 并支持「第X条之Y」（拒绝「第10条之」残缺形、「第10条之7.5」小数形及「之X之Y」链式形）。
+_SUB_CLAUSE_OPT = rf"(?:[ \t]*之[ \t]*([{_NUM_CHARS}]+)(?![{_NUM_CHARS}]|[ \t]*之|[.．][{_NUM_CHARS}])|(?![ \t]*之))"
+_CLAUSE_DEF_RE = re.compile(
+    rf"^[ \t]{{0,3}}(?:#{{1,6}}[ \t]*)?第[ \t]*([{_NUM_CHARS}]+)[ \t]*条{_SUB_CLAUSE_OPT}"
+)
 # 任意位置条号（诊断用）
-_CLAUSE_ANY_RE = re.compile(rf"第[ \t]*([{_NUM_CHARS}]+)[ \t]*条")
+_CLAUSE_ANY_RE = re.compile(rf"第[ \t]*([{_NUM_CHARS}]+)[ \t]*条{_SUB_CLAUSE_OPT}")
 
 # 行首章节编号定义位（至少一个小数点）；编号后必须跟分隔符或行尾
 _SECTION_DEF_RE = re.compile(
@@ -64,7 +69,9 @@ _SECTION_DEF_RE = re.compile(
 _SECTION_REF_RE = re.compile(r"§[ \t]*(\d+(?:\.\d+)+)(?![\d.])")
 
 # golden set 中条号引用的完整形式
-_CLAUSE_REF_FULL_RE = re.compile(rf"^第[ \t]*([{_NUM_CHARS}]+)[ \t]*条$")
+_CLAUSE_REF_FULL_RE = re.compile(
+    rf"^第[ \t]*([{_NUM_CHARS}]+)[ \t]*条(?:[ \t]*之[ \t]*([{_NUM_CHARS}]+))?$"
+)
 _SECTION_REF_FULL_RE = re.compile(r"^§?[ \t]*(\d+(?:\.\d+)+)$")
 
 
@@ -75,7 +82,10 @@ def parse_cn_number(text: str) -> int | None:
     """
     if not text:
         return None
-    if text.isdigit():  # 纯阿拉伯数字（含全角，int() 可直读）
+    text = unicodedata.normalize("NFKC", text).strip()
+    if not text:
+        return None
+    if text.isdigit():  # 纯阿拉伯数字（全角已 NFKC 归一）
         try:
             return int(text)
         except ValueError:
@@ -93,10 +103,23 @@ def parse_cn_number(text: str) -> int | None:
     return total + current
 
 
+def _format_clause_label(main_raw: str, sub_raw: str | None) -> str | None:
+    n = parse_cn_number(main_raw)
+    if n is None or n < 1:
+        return None
+    if sub_raw is not None:
+        sub = parse_cn_number(sub_raw)
+        if sub is None or sub < 1:
+            return None
+        return f"第{n}条之{sub}"
+    return f"第{n}条"
+
+
 def normalize_clause_ref(raw: str) -> str | None:
     """把 golden set 里手写的条号引用归一化为规范形式。
 
     接受：``第七条`` / ``第7条`` / ``第 7 条`` → ``第7条``；
+    ``第十条之一`` / ``第 10 条 之 二`` → ``第10条之1`` / ``第10条之2``；
     ``§2.3`` / ``2.3`` → ``§2.3``。其余（如裸整数 ``7``）返回 None，
     由加载器给出明确报错（避免「7 是条号还是章节号」的歧义）。
     """
@@ -106,8 +129,7 @@ def normalize_clause_ref(raw: str) -> str | None:
     if s.startswith("第"):
         m = _CLAUSE_REF_FULL_RE.match(s)
         if m:
-            n = parse_cn_number(m.group(1))
-            return f"第{n}条" if n is not None else None
+            return _format_clause_label(m.group(1), m.group(2))
         return None  # 「第…」开头但不符合条号格式（如「第7.5条」）→ 明确拒绝
     m = _SECTION_REF_FULL_RE.match(s)
     if m:
@@ -123,9 +145,9 @@ def clause_definitions(text: str) -> set[str]:
     for line in text.splitlines():
         m = _CLAUSE_DEF_RE.match(line)
         if m:
-            n = parse_cn_number(m.group(1))
-            if n is not None:
-                ids.add(f"第{n}条")
+            label = _format_clause_label(m.group(1), m.group(2))
+            if label is not None:
+                ids.add(label)
         m = _SECTION_DEF_RE.match(line)
         if m:
             ids.add(f"§{m.group(1)}")
@@ -138,9 +160,9 @@ def clause_mentions(text: str) -> set[str]:
     if not text:
         return ids
     for m in _CLAUSE_ANY_RE.finditer(text):
-        n = parse_cn_number(m.group(1))
-        if n is not None:
-            ids.add(f"第{n}条")
+        label = _format_clause_label(m.group(1), m.group(2))
+        if label is not None:
+            ids.add(label)
     for m in _SECTION_REF_RE.finditer(text):
         ids.add(f"§{m.group(1)}")
     return ids

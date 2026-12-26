@@ -1,6 +1,6 @@
 # DocMind 面试口径手册（Cheat Sheet）
 
-> 事实基线：`origin/develop` @ `5bb72971`（2026-12-14；迁移 head 086）。当前口径：Eval v1.5 80 条、33 registered / 10 default、后端 674 个测试文件 / 前端 333 个测试文件（见 `docs/METRICS.md`）。
+> 事实基线：`origin/develop` @ `5bb72971`（2026-12-14；迁移 head 086）。当前口径：Eval v1.5 80 条、37 registered / 10 default、后端 674 个测试文件 / 前端 333 个测试文件（见 `docs/METRICS.md`）。
 > **历史快照**：本手册早期版本基于 `653715d2`（2026-10-24），当时为 28 条 golden、39/36 工具；引用任何历史数字前先核对 METRICS，勿把旧快照当当前态。
 > 用法：每题按 **承认 → 根因 → 止损（已合并 PR / issue）→ 未完成（issue 链接）→ 教训** 五段回答。先承认，永远比被戳穿强。
 > 禁止：把目标态写成已完成；写未复测的并发 / 延迟数字；使用"精通 / 企业级 / 高并发"等无证据形容词。
@@ -125,9 +125,9 @@
 - **未完成**：cancel 延迟没有 <2s 的证据，不写；ACP 扩展冻结，先修再谈。
 - **教训**：协议适配器的验收是"真实进程 + stdout 0 字节 + cancel 后状态 CANCELLED + 负向测试全绿"。
 
-### Q9. "33 个工具怎么选？会不会选错？"
+### Q9. "37 个工具怎么选？会不会选错？"
 
-- **承认**：当前注册 **33** 个工具（`docs/facts.json`；`check_doc_facts.py --print-derived`），默认注入 10 个；默认 schema 实测 1,464 tokens（2026-10-25）。历史口径（PR #534 前）为 39/36：39 工具 schema 19,001 chars，默认 36 个约 17,592 chars ≈ 5,026 tok/步——那是旧债，不是当前数。
+- **承认**：当前注册 **37** 个工具（`docs/facts.json`；`check_doc_facts.py --print-derived`），默认注入 10 个；默认 schema 实测 1,464 tokens（2026-10-25）。历史口径（PR #534 前）为 39/36：39 工具 schema 19,001 chars，默认 36 个约 17,592 chars ≈ 5,026 tok/步——那是旧债，不是当前数。
 - **根因**：功能按"再加一个工具"扩展，没有常驻 schema 预算；审批又按模型原始名判定，别名可绕过。
 - **止损**：issue #509 已合入：`enabled_predicate` + 统一 `build_tool_schemas`（loop / executor / planner / 端点同源）；默认关 terminal / feishu / delegate；语义同族合并 + 低风险 `utility` 伞形；别名在 executor 入口 canonicalize 后再走审批——常驻面从 36 降到 10。
 - **未完成**：无（#509 已关闭）；常驻目标 **10–12** 已达成 10（不是 8；8 会破坏审批 / 沙箱语义）。
@@ -295,5 +295,5 @@
 | S11 | 14 merged / 11 项目 | GitHub Search API 查询（`_scratch/career-gh/opensource_merged.json`） |
 | S12 | pnpm #12284 / storybook #35055 的 review | GitHub Reviews API（`_scratch/career-gh/reviews_pnpm_pnpm_12284.json`、`reviews_storybookjs_storybook_35055.json`） |
 | S13 | MiqroForge 241 / 188（待确认） | `_scratch/audit/REDTEAM_FINDINGS.md` §2；本次核查 repo 404 / search 0 |
-| S14 | 33 工具 / 默认 10 / 默认 schema 1,464 tokens（历史 39/36 与 5,026 tok/步为 PR #534 前口径） | `docs/facts.json`；`backend/scripts/check_doc_facts.py --print-derived`；测量记录见 `_scratch/audit/STRATEGY.md` §4.2 / `REDTEAM_FINDINGS.md` B3 |
+| S14 | 37 工具 / 默认 10 / 默认 schema 1,464 tokens（历史 39/36 与 5,026 tok/步为 PR #534 前口径） | `docs/facts.json`；`backend/scripts/check_doc_facts.py --print-derived`；测量记录见 `_scratch/audit/STRATEGY.md` §4.2 / `REDTEAM_FINDINGS.md` B3 |
 | S15 | 23 个 RBAC 权限点 / 缓存键不含 user_id | `backend/app/models/rbac.py:24-92`；`backend/app/rag/cache.py:330-338` |

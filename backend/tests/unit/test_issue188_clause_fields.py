@@ -453,3 +453,83 @@ class TestGoldenSetClauseCoverage:
                     f"gold 定位 {item.id}:{loc.label()} 无法由索引侧抽取覆盖——"
                     "顶层 clause_no/section_no 写入后精确腿仍会漏掉该 gold"
                 )
+
+
+class TestSubClauseVariants:
+    """Phase 2B-1: 第X条之一 sub-clause normalization, routing, and boundaries."""
+
+    def test_evals_clauses_normalizes_sub_clauses_without_polluting_parent(self):
+        from evals.clauses import clause_definitions, clause_mentions, normalize_clause_ref
+
+        assert normalize_clause_ref("第十条之一") == "第10条之1"
+        assert normalize_clause_ref("第 10 条 之 二") == "第10条之2"
+        assert normalize_clause_ref("第10条之1") == "第10条之1"
+        assert normalize_clause_ref("第１０条之２") == "第10条之2"
+        assert normalize_clause_ref("第10条之") is None
+        assert normalize_clause_ref("第7.5条") is None
+        assert normalize_clause_ref("第十条之七.5") is None
+        assert normalize_clause_ref("第10条之12.5") is None
+        assert normalize_clause_ref("第10条之一之一") is None
+        assert normalize_clause_ref("第10条之0") is None
+        assert normalize_clause_ref("第0条之1") is None
+
+        defs = clause_definitions(
+            "第十条之一 补充规定\n第１０条之２ 全角补充\n第10条之 残缺\n"
+            "第十条之七.5 小数\n第10条之十二.5 多字小数\n第10条之二十一.5 多字小数\n"
+            "第10条之十二．5 全角点\n第10条之七.五 中文小数\n"
+            "第10条之一之一 链式\n第10条之0 零号\n正文提及第10条之2与第5条。"
+        )
+        assert defs == {"第10条之1", "第10条之2"}
+        assert "第10条" not in defs
+
+        mentions = clause_mentions(
+            "第十条之一 补充规定\n正文提及第10条之2、第10条之 残缺、第十条之七.5、"
+            "第10条之12.5、第10条之十二.5、第10条之二十一.5、第10条之十二．5、"
+            "第10条之七.五、第10条之一之一。"
+        )
+        assert {"第10条之1", "第10条之2"} <= mentions
+        assert "第10条" not in mentions
+        assert "第10条之7" not in mentions
+        assert "第10条之10" not in mentions
+        assert "第10条之12" not in mentions
+        assert "第10条之20" not in mentions
+
+    def test_clause_refs_routes_sub_clauses_to_section_no(self):
+        refs = _clause_refs()
+        fields = refs.extract_clause_fields("第十条之一 补充规定\n第１０条之２ 附则\n具体内容。")
+        assert fields["clause_no"] == []
+        assert fields["section_no"] == ["第10条之1", "第10条之2"]
+
+    def test_retriever_handles_sub_clause_variants_and_targets(self):
+        variants = retriever_mod._numeral_clause_variants("第十条之一规定什么")
+        assert "第10条之1规定什么" in variants
+        ar_variants = retriever_mod._numeral_clause_variants("第10条之1规定什么")
+        assert "第十条之一规定什么" in ar_variants
+        assert retriever_mod._query_target_clauses("第十条之一规定什么") == []
+        assert retriever_mod._query_target_clauses("第10条之规定什么") == []
+        assert retriever_mod._query_target_sections("第十条之一规定什么") == ["第10条之1"]
+        assert retriever_mod._query_target_sections("第１０条之２规定什么") == ["第10条之2"]
+        assert retriever_mod._query_target_sections("第10条之七.5规定什么") == []
+        assert retriever_mod._query_target_sections("第10条之十二.5规定什么") == []
+        assert retriever_mod._query_target_sections("第10条之二十一.5规定什么") == []
+        assert retriever_mod._numeral_clause_variants("第10条之十二.5") == []
+        assert retriever_mod._query_target_sections("第10条之一之一规定什么") == []
+        assert retriever_mod._query_target_sections("第10条之99999999999") == []
+        assert retriever_mod._is_clause_lookup_query("第十条之一") is True
+        assert retriever_mod._is_clause_lookup_query("第10条之") is False
+        assert retriever_mod._is_clause_lookup_query("第10条之十二.5") is False
+        assert retriever_mod._is_clause_lookup_query("第10条之0") is False
+        assert retriever_mod._is_clause_lookup_query("第0条之1") is False
+
+    def test_semantic_chunker_splits_at_sub_clause_heading(self):
+        from app.services.semantic_chunker import CLAUSE_PATTERNS, find_clause_boundaries
+
+        text = "前文说明。第十条之一 补充内容。第10条之2 继续说明。第十条之七.5 不应切分"
+        boundaries = find_clause_boundaries(text)
+        assert text.index("第十条之一") in boundaries
+        assert text.index("第10条之2") in boundaries
+        assert text.index("第十条之七.5") not in boundaries
+        assert CLAUSE_PATTERNS[0].match("第10条之 附则") is None
+        assert CLAUSE_PATTERNS[0].match("第10条之十二.5 附则") is None
+        assert CLAUSE_PATTERNS[0].match("第10条之一之一 附则") is None
+        assert CLAUSE_PATTERNS[0].match("第１０条之２ 附则") is not None

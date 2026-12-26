@@ -2,6 +2,8 @@
 
 import os
 import tempfile
+from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -582,3 +584,254 @@ class TestParseImage:
         assert "12345" in normalized
         assert result["metadata"]["ocr_engine"] == "rapidocr-onnxruntime"
         assert 0.0 < result["metadata"]["ocr_avg_score"] <= 1.0
+
+
+class TestDocIrOutlineAndBBox:
+    """Phase 2B-1: unified DocIR, outline tree, PDF bbox normalization, and parser wiring."""
+
+    def test_bbox_clamping_and_doc_ir_serialization(self):
+        from app.ingestion.doc_ir import BBox, DocIR, OutlineNode, ParsedBlock
+
+        box = BBox(page=1, x0=1.2, y0=0.8, x1=-0.2, y1=0.2)
+        d = box.to_dict()
+        assert d["page"] == 1
+        assert 0.0 <= d["x0"] <= d["x1"] <= 1.0
+        assert 0.0 <= d["y0"] <= d["y1"] <= 1.0
+
+        # Mutants: page < 1, NaN coordinate, and y clamping out of [0, 1]
+        bad_box = BBox(page=0, x0=float("nan"), y0=1.5, x1=0.5, y1=-0.3).to_dict()
+        assert bad_box == {"page": 1, "x0": 0.0, "y0": 0.0, "x1": 0.5, "y1": 1.0}
+
+        ir = DocIR(
+            schema_version=1,
+            outline=[OutlineNode(node_id="n1", title="第一章", level=1, section_path="第一章")],
+            blocks=[ParsedBlock(text="正文", page=1, block_type="paragraph", bbox=box)],
+        )
+        payload = ir.to_dict()
+        assert payload["schema_version"] == 1
+        assert payload["outline"][0]["section_path"] == "第一章"
+        assert payload["blocks"][0]["bbox"]["page"] == 1
+
+    def test_outline_tree_nesting_truncation_and_offset_lookup(self):
+        from app.ingestion.outline import (
+            build_outline_tree,
+            classify_heading,
+            section_path_at_offset,
+        )
+
+        text = (
+            "第一章 总则\n"
+            "总则说明内容很长很长。\n"
+            "1.1 适用范围\n"
+            "范围详情。\n"
+            "第十条之一 补充规定\n"
+            "补充详情。\n"
+            "# 附录\n"
+            "附录内容。\n"
+        )
+        appendix_idx = text.index("# 附录")
+        tree = build_outline_tree(
+            text, page_ranges=[(1, 0, appendix_idx), (2, appendix_idx, len(text))]
+        )
+        assert tree["schema_version"] == 1
+        assert tree["truncated"] is False
+        assert tree["total_nodes"] >= 3
+        assert len(tree["nodes"]) == 2
+        assert tree["nodes"][0]["end_pos"] == appendix_idx
+        assert tree["nodes"][0]["page_start"] == 1
+        assert tree["nodes"][0]["page_end"] == 1
+        assert tree["nodes"][1]["title"] == "附录"
+        assert tree["nodes"][1]["page_start"] == 2
+        assert tree["nodes"][1]["page_end"] == 2
+        sub_offset = text.index("补充详情")
+        path = section_path_at_offset(tree, sub_offset)
+        assert path is not None and "第十条之一" in path
+        assert "第一章" in path
+        assert section_path_at_offset(tree, appendix_idx) == "附录"
+        assert section_path_at_offset(tree, len(text)) is None
+        assert section_path_at_offset(tree, -1) is None
+        assert section_path_at_offset(tree, True) is None  # type: ignore[arg-type]
+        assert classify_heading("第１０条之２ 附则") == (3, "第１０条之２ 附则")
+
+        # max_nodes bound
+        tiny = build_outline_tree(text, max_nodes=2)
+        assert tiny["truncated"] is True
+        assert tiny["total_nodes"] == 2
+
+    def test_pdf_bbox_extracts_normalized_lines_ignores_rotated_and_never_fabricates(self):
+        from app.ingestion.pdf_bbox import extract_pdf_page_line_bboxes, match_chunk_bboxes
+
+        class _FakePage:
+            def extract_words(self, **_kwargs):
+                return [
+                    {
+                        "text": "Alpha",
+                        "x0": 50,
+                        "top": 100,
+                        "x1": 120,
+                        "bottom": 120,
+                        "upright": True,
+                    },
+                    {
+                        "text": "Beta",
+                        "x0": 130,
+                        "top": 101,
+                        "x1": 200,
+                        "bottom": 121,
+                        "upright": True,
+                    },
+                    {
+                        "text": "Rotated",
+                        "x0": 10,
+                        "top": 10,
+                        "x1": 30,
+                        "bottom": 90,
+                        "upright": False,
+                    },
+                    {
+                        "text": "NanWord",
+                        "x0": float("nan"),
+                        "top": 50,
+                        "x1": 80,
+                        "bottom": 60,
+                        "upright": True,
+                    },
+                    {
+                        "text": "Degenerate",
+                        "x0": 50,
+                        "top": 80,
+                        "x1": 50,
+                        "bottom": 90,
+                        "upright": True,
+                    },
+                    {
+                        "text": "Second",
+                        "x0": 50,
+                        "top": 140,
+                        "x1": 150,
+                        "bottom": 160,
+                        "upright": True,
+                    },
+                ]
+
+        assert (
+            extract_pdf_page_line_bboxes(_FakePage(), page_number=1, width=0.0, height=100.0) == []
+        )
+        assert (
+            extract_pdf_page_line_bboxes(_FakePage(), page_number=1, width=500.0, height=-1.0) == []
+        )
+        assert (
+            extract_pdf_page_line_bboxes(
+                _FakePage(), page_number=1, width=float("nan"), height=1000.0
+            )
+            == []
+        )
+        assert (
+            extract_pdf_page_line_bboxes(
+                _FakePage(), page_number=1, width=float("inf"), height=1000.0
+            )
+            == []
+        )
+
+        lines = extract_pdf_page_line_bboxes(
+            _FakePage(), page_number=2, width=500.0, height=1000.0, max_words=100, max_lines=10
+        )
+        assert len(lines) == 2
+        assert lines[0]["text"] == "Alpha Beta"
+        assert lines[0]["page"] == 2
+        assert lines[0]["x0"] == pytest.approx(0.1)
+        assert lines[0]["x1"] == pytest.approx(0.4)
+        assert lines[0]["y0"] == pytest.approx(0.1)
+        assert lines[0]["y1"] == pytest.approx(0.121)
+
+        matched = match_chunk_bboxes("Alpha Beta\nSecond", {2: lines}, page_number=2)
+        assert len(matched) == 1  # contiguous close lines merged (gap=0.019 <= 0.05)
+        assert matched[0]["y0"] == pytest.approx(0.1)
+        assert matched[0]["y1"] == pytest.approx(0.16)
+
+        # Short 2-char header must not match inside long chunk, and distant lines must not merge
+        gap_lines = [
+            {"text": "甲方", "page": 2, "x0": 0.1, "y0": 0.05, "x1": 0.2, "y1": 0.07},
+            {"text": "LineOne", "page": 2, "x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.12},
+            {"text": "GapUnmatched", "page": 2, "x0": 0.1, "y0": 0.2, "x1": 0.5, "y1": 0.22},
+            {"text": "LineFar", "page": 2, "x0": 0.1, "y0": 0.5, "x1": 0.5, "y1": 0.52},
+        ]
+        assert match_chunk_bboxes("甲方签署了较长的合同正文", {2: gap_lines}, page_number=2) == []
+        non_contig = match_chunk_bboxes("LineOne\nLineFar", {2: gap_lines}, page_number=2)
+        assert len(non_contig) == 2
+        assert (
+            len(match_chunk_bboxes("LineOne\nLineFar", {2: gap_lines}, page_number=2, max_boxes=1))
+            == 1
+        )
+        # Two adjacent indices separated by huge vertical gap (> 0.05) stay separate
+        far_adj = [
+            {"text": "HeaderLine", "page": 2, "x0": 0.1, "y0": 0.05, "x1": 0.5, "y1": 0.07},
+            {"text": "FooterLine", "page": 2, "x0": 0.1, "y0": 0.50, "x1": 0.5, "y1": 0.52},
+        ]
+        assert len(match_chunk_bboxes("HeaderLine\nFooterLine", {2: far_adj}, page_number=2)) == 2
+
+        # Unmatched chunk must return [] rather than fabricating coordinates
+        assert match_chunk_bboxes("Completely unrelated text", {2: lines}, page_number=2) == []
+
+    @pytest.mark.asyncio
+    async def test_parse_local_file_and_pdf_emit_docir_without_mutating_original_text(
+        self, tmp_path, monkeypatch
+    ):
+        parser = DocumentParser()
+        monkeypatch.setattr(parser, "_generate_summary", AsyncMock(return_value="合同摘要"))
+
+        md_text = "第一章 总则\n第一条 目的\n为了规范管理。\n\n1.1 范围\n适用于全体员工。\n"
+        md_path = tmp_path / "policy.md"
+        md_path.write_text(md_text, encoding="utf-8")
+
+        res = await parser.parse_local_file(str(md_path), "1")
+        assert res["outline_json"]["total_nodes"] >= 2
+        assert res["metadata"]["outline_json"] == res["outline_json"]
+        assert any(c.get("section_path") for c in res["chunks"])
+        for c in res["chunks"]:
+            assert "【文档背景：" in c["chunk_text"]
+            assert "【文档背景" not in c["original_text"]
+            assert c["original_text"] != c["chunk_text"]
+            assert c["anchor_bboxes"] == []
+
+        # parse_document must also invoke _ensure_doc_ir
+        pd_res = await parser.parse_document(str(md_path), "1")
+        assert pd_res["outline_json"]["total_nodes"] >= 2
+        assert pd_res["metadata"]["outline_json"] == pd_res["outline_json"]
+
+        # skip_tables=True (rotated-char page) skips line_bboxes extraction
+        from unittest.mock import MagicMock, patch
+
+        rotated_chars = [{"upright": False}] * 25
+        fake_page = MagicMock()
+        fake_page.width = 500.0
+        fake_page.height = 800.0
+        fake_page.chars = rotated_chars
+        fake_page.extract_text.return_value = "rotated"
+        fake_page.filter.return_value.extract_text.return_value = ""
+        fake_pdf = MagicMock()
+        fake_pdf.pages = [fake_page]
+        fake_pdf.__enter__.return_value = fake_pdf
+        fake_pdf.__exit__.return_value = False
+        bbox_spy = MagicMock(return_value=[{"text": "bad"}])
+        with (
+            patch("app.services.document_parser._preflight_pdf_streams"),
+            patch("app.services.document_parser._open_pdfium_document", return_value=None),
+            patch("app.services.document_parser.pdfplumber.open", return_value=fake_pdf),
+            patch("app.ingestion.pdf_bbox.extract_pdf_page_line_bboxes", bbox_spy),
+        ):
+            pages = parser._collect_pdf_pages("dummy.pdf", "auto")
+        assert pages[0]["line_bboxes"] == []
+        bbox_spy.assert_not_called()
+
+        pdf = Path(__file__).resolve().parents[3] / "docs" / "evidence" / "QUALITY-1page.pdf"
+        assert pdf.exists(), "QUALITY-1page.pdf fixture missing"
+        from app.core.config import settings
+
+        monkeypatch.setattr(settings, "DOCUMENT_PDF_ISOLATION_ENABLED", False)
+        pdf_res = await parser._parse_pdf(str(pdf))
+        assert isinstance(pdf_res.get("outline_json"), dict)
+        assert pdf_res["outline_json"].get("schema_version") == 1
+        assert pdf_res["metadata"]["outline_json"] == pdf_res["outline_json"]
+        assert pdf_res["chunks"]
+        assert any(c.get("anchor_bboxes") for c in pdf_res["chunks"])

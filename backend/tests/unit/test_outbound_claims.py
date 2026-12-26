@@ -237,7 +237,7 @@ def test_product_definition_image_capability_matches_code():
 
 
 def test_architecture_numbers_match_code():
-    """架构页数字与代码一致：33 个内置工具（默认注入 10 个）、45 个路由模块，且不得虚报 Celery。"""
+    """架构页数字与代码一致：37 个内置工具（默认注入 10 个）、45 个路由模块，且不得虚报 Celery。"""
     _assert_absent(
         "docs/architecture.html",
         [
@@ -286,7 +286,7 @@ def test_architecture_numbers_match_code():
     _assert_present(
         "docs/architecture.html",
         [
-            "33 个内置工具",
+            "37 个内置工具",
             "默认注入 10 个工具",
             "基础工具（11 个）",
             "45 API 模块",
@@ -307,8 +307,8 @@ def test_architecture_numbers_match_code():
     spec.loader.exec_module(checker)
     agent_dir = _REPO_ROOT / "backend" / "app" / "agent"
     registered = checker.derive_registered_tool_names(agent_dir)
-    assert len(registered) == 33, (
-        f"内置工具注册数不再是 33（非隐藏）；请同步更新 README/docs/index.html/架构页: {registered}"
+    assert len(registered) == 37, (
+        f"内置工具注册数不再是 37（非隐藏）；请同步更新 README/docs/index.html/架构页: {registered}"
     )
     default_tools = checker.derive_default_tool_names(agent_dir, agent_dir / "config.py")
     assert len(default_tools) == 10, (
@@ -349,7 +349,7 @@ def test_index_page_stats_are_current():
             str(_TOTAL_TEST_FILES),
             "静态派生",
             'stat-num">29<',
-            'stat-num">33<',
+            'stat-num">37<',
             'stat-num">45<',
         ],
     )

@@ -143,6 +143,10 @@ class Document(Base):
     content_sha256: Mapped[str | None] = mapped_column(
         String(64), comment="当前版本规范化证据文本指纹；旧文档为 NULL"
     )
+    # Phase 2B-1 (DocIR)：嵌套章节大纲树（schema_version/nodes/total_nodes/truncated）。
+    outline_json: Mapped[Any | None] = mapped_column(
+        JSON, nullable=True, comment="DocIR 文档大纲树 JSON；旧文档为 NULL"
+    )
 
     # 权限和归属
     organization_id: Mapped[int] = mapped_column(
@@ -274,6 +278,13 @@ class DocumentChunk(Base):
     end_pos: Mapped[int | None] = mapped_column(Integer, comment="在原文中的结束位置")
     page_number: Mapped[int | None] = mapped_column(Integer, comment="页码（PDF等格式）")
     section_title: Mapped[str | None] = mapped_column(String(500), comment="章节标题")
+    # Phase 2B-1 (DocIR)：层级章节路径与归一化 PDF 行包围盒。
+    section_path: Mapped[str | None] = mapped_column(
+        String(500), nullable=True, comment="DocIR 层级章节路径；旧分块为 NULL"
+    )
+    anchor_bboxes: Mapped[Any | None] = mapped_column(
+        JSON, nullable=True, comment="DocIR 归一化 PDF 行包围盒 JSON；非 PDF 或旧分块为 NULL"
+    )
 
     # 向量嵌入（用于相似度搜索）
     embedding_id: Mapped[str | None] = mapped_column(

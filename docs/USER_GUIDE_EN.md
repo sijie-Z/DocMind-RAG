@@ -4,7 +4,7 @@
 >
 > This guide only *references* the sources of truth:
 > - ports, credentials, and service orchestration: `backend/docker-compose.yml` and `backend/.env.docker.example`;
-> - headline numbers (33 built-in tools / 10 tools injected by default / 45 endpoint modules / 60 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
+> - headline numbers (37 built-in tools / 10 tools injected by default / 45 endpoint modules / 60 frontend routes / 25 SSE event types): `docs/facts.json`; existing anchors in README/architecture pages are checked on every PR by `backend/scripts/check_doc_facts.py`, and this guide mirrors them (its tool/endpoint/route/SSE anchors are now also checked);
 > - architecture and design rationale: `README.md`, `AGENT_ARCHITECTURE.md`, `docs/decisions/`.
 >
 > 中文版：[USER_GUIDE.md](USER_GUIDE.md)
@@ -399,7 +399,7 @@ ADR-001 once froze "organization = knowledge base" as the product semantic (`doc
 
 ### 3.4 Tools and HITL approval
 
-**Tools**: every tool self-registers via `@register_tool(name=...)`. There are **33 built-in tools** (`docs/facts.json` → `registered_tools`; 11 in `core_tools.py`, 21 in `tools/`; 10 tools injected by default), plus dynamic MCP tools. Parameters use JSON Schema and are converted to OpenAI function-calling format; `tags` drive configuration filtering, and sensitive tools are disabled by default in `DEFAULT_DISABLED_TOOLS`.
+**Tools**: every tool self-registers via `@register_tool(name=...)`. There are **37 built-in tools** (`docs/facts.json` → `registered_tools`; 11 in `core_tools.py`, 26 in `tools/`; 10 tools injected by default), plus dynamic MCP tools. Parameters use JSON Schema and are converted to OpenAI function-calling format; `tags` drive configuration filtering, and sensitive tools are disabled by default in `DEFAULT_DISABLED_TOOLS`.
 
 **HITL (human-in-the-loop)** lets the agent pause before a risky next action:
 

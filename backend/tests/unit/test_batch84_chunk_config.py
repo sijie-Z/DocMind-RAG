@@ -519,3 +519,236 @@ class TestIngestionWiring:
         assert all(c["metadata"]["chunk_strategy"] == "parent_child" for c in chunks)
         assert any(c["metadata"]["type"] == "parent_child_parent" for c in chunks)
         assert any(c["metadata"]["type"] == "parent_child_child" for c in chunks)
+
+
+class TestDocIrMigration089:
+    """Phase 2B-1: migration 089_doc_ir_outline idempotency and single-head check."""
+
+    def test_migration_089_upgrade_downgrade_upgrade_idempotent(self, tmp_path):
+        import importlib.util
+
+        import sqlalchemy as sa
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
+
+        mig_path = (
+            Path(__file__).resolve().parents[2] / "alembic" / "versions" / "089_doc_ir_outline.py"
+        )
+        assert mig_path.exists(), "migration 089_doc_ir_outline.py must exist"
+        spec = importlib.util.spec_from_file_location("mig_089_doc_ir_outline", mig_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        assert mod.revision == "089_doc_ir_outline"
+        assert mod.down_revision == "088_kb_chunk_config"
+
+        engine = sa.create_engine(f"sqlite:///{tmp_path}/mig089.db")
+        try:
+            with engine.begin() as conn:
+                conn.execute(sa.text("CREATE TABLE documents (id VARCHAR(36) PRIMARY KEY)"))
+                conn.execute(sa.text("CREATE TABLE document_chunks (id VARCHAR(36) PRIMARY KEY)"))
+                ctx = MigrationContext.configure(conn)
+                ops = Operations(ctx)
+                orig_op = mod.op
+                mod.op = ops
+                try:
+                    mod.upgrade()
+                    mod.upgrade()  # idempotent
+                    doc_cols = {c["name"] for c in sa.inspect(conn).get_columns("documents")}
+                    chunk_cols = {
+                        c["name"] for c in sa.inspect(conn).get_columns("document_chunks")
+                    }
+                    assert "outline_json" in doc_cols
+                    assert {"section_path", "anchor_bboxes"} <= chunk_cols
+
+                    mod.downgrade()
+                    mod.downgrade()  # idempotent
+                    doc_cols_down = {c["name"] for c in sa.inspect(conn).get_columns("documents")}
+                    chunk_cols_down = {
+                        c["name"] for c in sa.inspect(conn).get_columns("document_chunks")
+                    }
+                    assert "outline_json" not in doc_cols_down
+                    assert "section_path" not in chunk_cols_down
+                    assert "anchor_bboxes" not in chunk_cols_down
+
+                    mod.upgrade()
+                    doc_cols_re = {c["name"] for c in sa.inspect(conn).get_columns("documents")}
+                    assert "outline_json" in doc_cols_re
+                finally:
+                    mod.op = orig_op
+        finally:
+            engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_doc_processor_persists_docir_fields(self, kb_db, monkeypatch):
+        from sqlalchemy import select
+
+        from app.models.document import Document, DocumentChunk, DocumentStatus, DocumentType
+
+        async with kb_db() as s:
+            s.add(
+                Document(
+                    id="doc-ir-1",
+                    filename="ir.pdf",
+                    file_path="1/ir.pdf",
+                    file_size=10,
+                    file_type=DocumentType.PDF,
+                    status=DocumentStatus.INDEXED,
+                    organization_id=1,
+                    uploaded_by=7,
+                )
+            )
+            await s.commit()
+            doc = await s.get(Document, "doc-ir-1")
+
+        doc.outline_json = {"schema_version": 1, "nodes": [{"title": "第一章"}], "total_nodes": 1}
+        fake_es = SimpleNamespace(
+            delete_by_query=AsyncMock(
+                return_value={"deleted": 0, "failures": [], "timed_out": False}
+            ),
+            count=AsyncMock(return_value={"count": 0}),
+        )
+        monkeypatch.setattr(doc_processor_mod, "AsyncSessionLocal", kb_db)
+        monkeypatch.setattr(doc_processor_mod, "create_index_if_not_exists", AsyncMock())
+        monkeypatch.setattr(doc_processor_mod, "get_elasticsearch", AsyncMock(return_value=fake_es))
+        monkeypatch.setattr(doc_processor_mod, "_verify_indexed", AsyncMock(return_value=1))
+        monkeypatch.setattr(
+            doc_processor_mod.ElasticsearchTools,
+            "bulk_index_documents",
+            AsyncMock(return_value={"indexed": 1, "batches": 1, "retried": 0}),
+        )
+        monkeypatch.setattr("app.rag.cache.bump_acl_generation", AsyncMock(return_value=1))
+
+        await DocumentProcessor()._replace_document_state(
+            doc,
+            [
+                {
+                    "chunk_index": 0,
+                    "chunk_text": "第一章 总则 内容",
+                    "original_text": "第一章 总则 内容",
+                    "chunk_length": 9,
+                    "section_path": "第一章 总则",
+                    "anchor_bboxes": [{"page": 1, "x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.2}],
+                    "metadata": {"page_number": 1},
+                }
+            ],
+            [[0.1, 0.2]],
+        )
+        async with kb_db() as check_s:
+            saved_doc = await check_s.get(Document, "doc-ir-1")
+            saved_chunk = (
+                await check_s.execute(
+                    select(DocumentChunk).where(DocumentChunk.document_id == "doc-ir-1")
+                )
+            ).scalar_one()
+        assert saved_doc.outline_json == doc.outline_json
+        assert saved_chunk.section_path == "第一章 总则"
+        assert saved_chunk.anchor_bboxes == [
+            {"page": 1, "x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.2}
+        ]
+
+        # Re-run with outline_json=None must NOT overwrite existing outline_json,
+        # section_path must cap at 500 chars, metadata fallback works, and non-list bboxes drop.
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+
+        alembic_cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+        alembic_cfg.set_main_option(
+            "script_location", str(Path(__file__).resolve().parents[2] / "alembic")
+        )
+        assert ScriptDirectory.from_config(alembic_cfg).get_heads() == ["089_doc_ir_outline"]
+
+        preserved_outline = dict(doc.outline_json)
+        doc.outline_json = None
+        await DocumentProcessor()._replace_document_state(
+            doc,
+            [
+                {
+                    "chunk_index": 0,
+                    "chunk_text": "回退元数据测试",
+                    "original_text": "回退元数据测试",
+                    "chunk_length": 7,
+                    "anchor_bboxes": "not-a-list",
+                    "metadata": {"page_number": 1, "section_path": "p" * 600},
+                }
+            ],
+            [[0.1, 0.2]],
+        )
+        async with kb_db() as check_s2:
+            saved_doc2 = await check_s2.get(Document, "doc-ir-1")
+            saved_chunk2 = (
+                await check_s2.execute(
+                    select(DocumentChunk).where(DocumentChunk.document_id == "doc-ir-1")
+                )
+            ).scalar_one()
+        assert saved_doc2.outline_json == preserved_outline
+        assert saved_chunk2.section_path == "p" * 500
+        assert saved_chunk2.anchor_bboxes is None
+
+        # Verify _process_document_impl / parse_result propagation of outline_json
+        seen_outline: list = []
+
+        async def _capture_replace(target_doc, _chunks, _embs):
+            seen_outline.append(getattr(target_doc, "outline_json", None))
+
+        doc_p = DocumentProcessor()
+        monkeypatch.setattr(
+            doc_p.parser,
+            "parse_document",
+            AsyncMock(
+                return_value={
+                    "outline_json": {"schema_version": 1, "nodes": [], "total_nodes": 0},
+                    "chunks": [
+                        {
+                            "chunk_index": 0,
+                            "chunk_text": "hello",
+                            "original_text": "hello",
+                            "chunk_length": 5,
+                            "metadata": {},
+                        }
+                    ],
+                }
+            ),
+        )
+        monkeypatch.setattr(doc_p, "_get_embeddings", AsyncMock(return_value=[[0.1, 0.2]]))
+        monkeypatch.setattr(doc_p, "_replace_document_state", _capture_replace)
+        monkeypatch.setattr(doc_p, "_mark_success", AsyncMock())
+        monkeypatch.setattr(doc_p, "_extract_graph_safely", AsyncMock())
+        monkeypatch.setattr(doc_p, "_resolve_chunk_config", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            "app.services.organization_settings_service.enforce_organization_quota",
+            AsyncMock(return_value=None),
+        )
+        from app.models.document import Document as DocModel
+
+        async with kb_db() as s3:
+            s3.add(
+                DocModel(
+                    id="doc-ir-2",
+                    filename="ir2.md",
+                    file_path="1/ir2.md",
+                    file_size=5,
+                    file_type=DocumentType.TXT,
+                    status=DocumentStatus.PENDING,
+                    organization_id=1,
+                    uploaded_by=7,
+                )
+            )
+            await s3.commit()
+        monkeypatch.setattr(doc_p, "_acquire_processing_lock", AsyncMock(return_value=None))
+        monkeypatch.setattr(doc_p, "_release_processing_lock", AsyncMock())
+        monkeypatch.setattr(
+            doc_p,
+            "_load_and_mark_parsing",
+            AsyncMock(return_value=await _get_doc(kb_db, "doc-ir-2")),
+        )
+        monkeypatch.setattr(doc_p, "_checkpoint", lambda *_a, **_kw: None)
+        await doc_p.process("doc-ir-2")
+        assert seen_outline == [{"schema_version": 1, "nodes": [], "total_nodes": 0}]
+
+
+async def _get_doc(maker, doc_id: str):
+    from app.models.document import Document
+
+    async with maker() as s:
+        return await s.get(Document, doc_id)

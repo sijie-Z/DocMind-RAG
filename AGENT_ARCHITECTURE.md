@@ -2,7 +2,7 @@
 
 ## 概览
 
-DocMind Agent 是一个 **Planning-Execution-Reflection (PER)** 三阶段自主智能体系统，集成了 33 个生产级工具（默认注入 10 个工具，其余按 settings / 显式 `tool_tags` 门控）、四层记忆系统和实时 SSE 流式事件协议。架构设计参考了学术界和工业界的主流 Agent 范式，面向企业 RAG 知识库场景深度定制。
+DocMind Agent 是一个 **Planning-Execution-Reflection (PER)** 三阶段自主智能体系统，集成了 37 个生产级工具（默认注入 10 个工具，其余按 settings / 显式 `tool_tags` 门控）、四层记忆系统和实时 SSE 流式事件协议。架构设计参考了学术界和工业界的主流 Agent 范式，面向企业 RAG 知识库场景深度定制。
 
 > 数字口径：本文件引用的工具数、SSE 事件数与测试快照统一登记在 `docs/METRICS.md`（值 / 口径 / 命令 / 日期 / 备注）；本文件只引用同值数字，不另行定义口径。
 
@@ -159,7 +159,7 @@ Reflector.reflect(plan, results)
           }
 ```
 
-## 工具生态（33 个内置 + MCP 动态；默认注入 10 个工具）
+## 工具生态（37 个内置 + MCP 动态；默认注入 10 个工具）
 
 ### 核心工具 (11) — `core_tools.py`
 
@@ -181,7 +181,7 @@ Reflector.reflect(plan, results)
 
 > 旧名 `vector_search` / `summarize_document` / `get_current_time` 已合并（hidden 保留注册，经 `TOOL_ALIASES` 路由到规范名，不再进 schema）。
 
-### 工具包工具 (22) — `tools/` 包
+### 工具包工具 (26) — `tools/` 包
 
 > 下表为功能示意，非完整清单（完整注册列表见 `GET /api/v1/agent/tools`）。
 
@@ -332,7 +332,7 @@ SSE 客户端 (api/agent.ts)
 | 执行 | Thought→Action→Observe 循环 | 按计划步骤顺序执行 | ReAct 循环 | **步骤级重试 (3x) + 指数退避** |
 | 反思 | 无（Observation 即反馈） | 无 | LLM 自我反思 + 长期记忆 | **目标达成度评估 + pass/retry/replan** |
 | 记忆 | 无 | 无 | 向量数据库长期记忆 | **四层：STM/LTM/Work/Reflective** |
-| 工具 | 预定义工具集 | 预定义工具集 | 预定义工具集 | **33 个自注册工具 + tags 分类 + 安全分级** |
+| 工具 | 预定义工具集 | 预定义工具集 | 预定义工具集 | **37 个自注册工具 + tags 分类 + 安全分级** |
 | 流式 | 取决于实现 | 取决于实现 | 取决于实现 | **25 种 SSE 事件类型, 前端可视化** |
 | 多步依赖 | 不支持 | 线性依赖 | 不支持 | **完整 DAG 依赖管理** |
 | 失败恢复 | 无 | 无 | 基本反思 | **步骤级重试 + 错误上下文传递** |
@@ -447,7 +447,7 @@ backend/app/agent/
   ├── subagent.py        # 子代理委托
   ├── service.py         # AgentService 入口
   ├── core_tools.py      # 核心工具（11 个）
-  └── tools/             # 工具包（22 个）
+  └── tools/             # 工具包（26 个）
       ├── web_search.py
       ├── code_execution.py
       ├── data_analysis.py

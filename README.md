@@ -33,7 +33,7 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 三个典型用法：
 
 - **带出处的知识问答** — 上传 PDF/Word/Excel/PowerPoint/TXT/Markdown、扫描件（OCR），系统解析、分块、混合检索（BM25 + 向量 + RRF）、重排后流式回答；引用来自**未加工的解析原文**（parser_original），可溯源到条款/页码/字符区间。默认 `strict` 模式只允许 parser 原文作为证据；`compat` 是显式迁移开关，尚未重建的 legacy 文档可能回退到检索文本并**显式标记 `legacy_unverified`**，无原文的文档在 strict 下显式返回 409 `SOURCE_ORIGINAL_UNAVAILABLE`，绝不把检索文本伪装成原文。
-- **能规划、能执行、能自检的 Agent** — PER（Plan → Execute → Reflect）循环，可调用 33 个工具完成多步任务；每轮运行产出 RunReport（做了什么、为何这么做、结果如何），支持执行回放与经验记忆。
+- **能规划、能执行、能自检的 Agent** — PER（Plan → Execute → Reflect）循环，可调用 37 个工具完成多步任务；每轮运行产出 RunReport（做了什么、为何这么做、结果如何），支持执行回放与经验记忆。
 - **合同核验（垂直场景）** — 把「制度/模板 + 合同 V1 + V2」绑成核验案件：文档版本身份与内容哈希、readiness 门禁、原文证据快照、确定性条款抽取与差异对齐，最后交付带覆盖范围与免责声明的核验单。这是本仓库最「产品化」的一块，见下文。
 
 > **项目状态**：公开项目，功能完整度高于稳定度，适合学习、二次开发与本地演示；生产部署前请按自己的合规要求加固。工程纪律先于功能数量：**数字带口径、修复带证据、退化拦在合并前**（见「工程质量」）。
@@ -49,7 +49,7 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 │  FastAPI · JWT + RBAC · SSE · WebSocket · 请求 ID    │
 ├── AI Agent 核心 ────────────────────────────────────┤
 │  PER Loop (Planner → Executor → Reflector)          │
-│  Tool Registry (33) · RunReport · Hooks · 回放        │
+│  Tool Registry (37) · RunReport · Hooks · 回放        │
 ├── RAG 管线 ─────────────────────────────────────────┤
 │  HybridRetriever (BM25 + 向量 + RRF) · Reranker      │
 │  二级缓存 · PII 掩码 · 原文/检索文本分离(O/E)          │
@@ -79,15 +79,15 @@ DocMind 不是一个「聊天框套壳」：它把企业知识库当成一套**�
 | 方向 | 能力 | 关键事实 |
 |------|------|----------|
 | 知识库 / RAG | 多格式解析（含 OCR）、词法哈希边界分块（非神经语义：边界检测用确定性字符 n-gram 哈希向量，最终 chunk 向量仍由正式 embedding 模型生成）、混合检索、重排、查询改写/HyDE、语义缓存、严格模式、分块浏览与人工纠正、bad case 一键存为评测用例 | 检索评分按增强文本、**证据出口默认 strict（只放 parser 原文；compat 显式开关下 legacy 回退必须标记）**；不可用文档显式 `SOURCE_ORIGINAL_UNAVAILABLE`；人工修正只写独立审计行并标 `manual_override`，永不覆盖原文/证据哈希；评测用例按组织内 query+金标集合去重，重复保存幂等返回既有用例 |
-| Agent | PER 三阶段循环、DAG 并行调度、超时/重试/回退、对抗式 Reviewer、RunReport、执行回放、经验记忆 | **33 个内置工具**（默认注入 10 个工具，终端/飞书/委派按门控开放） |
+| Agent | PER 三阶段循环、DAG 并行调度、超时/重试/回退、对抗式 Reviewer、RunReport、执行回放、经验记忆 | **37 个内置工具**（默认注入 10 个工具，终端/飞书/委派按门控开放） |
 | 合同核验 | 文档角色/版本族/版本序/内容哈希、readiness、核验案件、原文证据快照、确定性抽取与对齐 | 只输出文本事实与差异类型（modified/renumbered/…），不输出任何法律结论；未识别不猜值 |
 | 平台化 | 多租户组织隔离、RBAC + API Key scope、审计日志、Prometheus/Grafana、OpenTelemetry、25 种 SSE 事件 | 组织隔离贯穿检索/会话/文档/缓存/WS；失败语义可判定（4xx + error_code） |
 | 企业身份 | 企业 SSO（OIDC BFF，JIT 开户、IdP 角色映射、RP-initiated logout）；SCIM 2.0 Users + Groups 供应（组织 Bearer 令牌、创建/更新/软禁用、组成员与组→角色） | SCIM 令牌库中只存 sha256 + 展示前缀，明文仅创建时返回一次；`/scim/v2` 与令牌管理 API 由 `SCIM_ENABLED` 门控；Groups 优先使用组织级 SCIM 组→角色映射，未配置时回退 SSO 映射（都没有则只同步成员、不改角色） |
 
 <details>
-<summary><b>33 个内置工具一览</b>（点击展开）</summary>
+<summary><b>37 个内置工具一览</b>（点击展开）</summary>
 
-`core_tools.py` 11 个 + `tools/` 22 个，默认注入 10 个；口径见 `docs/METRICS.md`。兼容口径：`disabled_tools` 中的旧工具名按**能力粒度**生效（如 `calculate` 只禁用 `utility` 的 calculate operation），写规范名则禁用整个工具。
+`core_tools.py` 11 个 + `tools/` 26 个，默认注入 10 个；口径见 `docs/METRICS.md`。兼容口径：`disabled_tools` 中的旧工具名按**能力粒度**生效（如 `calculate` 只禁用 `utility` 的 calculate operation），写规范名则禁用整个工具。
 
 **企业身份（SSO / SCIM）**：SSO 走 `/api/v1/auth/sso/*`（OIDC BFF，JIT 只接受显式域名白名单）。SCIM 2.0 在应用根提供 `/scim/v2/ServiceProviderConfig`、`/scim/v2/Users` 与 `/scim/v2/Groups`（`GET` 列表/单个、`POST`、`PUT`、`PATCH`、`DELETE`；Users 的 `DELETE` 是**软禁用**，不删除用户/文档/会话），令牌由组织管理员在 `/api/v1/organizations/{id}/scim/tokens` 生成/列表/撤销，明文只展示一次。令牌即组织边界：跨组织 id/userName/displayName/externalId 一律 404/409，组成员只能是令牌组织内的用户；owner、平台超管与最后一名 active 组织管理员不可被禁用或降权；禁用后登录与刷新由既有 `is_active` 校验立即拒绝。Groups 组名 `displayName` 上限 128 字符（与映射键上限一致）。组→角色映射独立于 SSO 配置：组织管理员可在 `/api/v1/organizations/{id}/scim/settings` 维护 SCIM 组映射（`SCIM_ENABLED` 门控；空对象/null 清除）；同步时优先级为 **SCIM 设置映射 > SSO `group_role_mapping` > 无映射**——SCIM 映射非空时按用户所有 SCIM 组中的最高角色同步、未命中降为 `user`；未配置 SCIM 映射时回退 SSO 映射；两者都为空时**只同步成员关系、不改角色**。组改名/成员变化/删除后重算受影响用户。角色写入只走 `permission_service.set_org_admin`，`users.role` 仅作展示标签，绝不写 `is_superuser`。
 
@@ -231,7 +231,7 @@ DocMind/
 │   │   ├── agent/                   # PER Agent：loop / planner / executor / reflector
 │   │   │   ├── events.py            #   SSE 事件类型（25 种）
 │   │   │   ├── core_tools.py        #   基础工具（11 个）
-│   │   │   └── tools/               #   扩展工具（22 个；合计 33 个内置工具）
+│   │   │   └── tools/               #   扩展工具（26 个；合计 37 个内置工具）
 │   │   ├── rag/                     # 检索管线：retriever / reranker / pipeline / cache
 │   │   ├── api/v1/
 │   │   │   ├── router.py            # 主路由（注册 45 个模块）
