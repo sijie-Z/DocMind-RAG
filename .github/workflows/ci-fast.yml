@@ -305,10 +305,9 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
       (github.event_name == 'pull_request' && github.base_ref == 'develop')
     runs-on: ubuntu-latest
-    # 30 → 45 → 60：批次三十三加入真实 MinIO/Kafka E2E 后曾于 30 分钟被
-    # cancel；PR #848 审计 p95 41.6 分钟，45 分钟余量不足。保留完整 tests/
-    # 单进程语义，只放宽墙钟预算，不删除/不 deselect 测试。
-    timeout-minutes: 60
+    # ADR-009 解耦后仅运行 tests/integration/ 及同进程 #160 日志守护单测（预期 <10 分钟），
+    # 墙钟上限从 60 收紧为 30，仍保留充分余量。
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -470,16 +469,18 @@ jobs:
           alembic upgrade head
           python scripts/check_schema.py
 
-      # 整份 tests/ 一起跑，而不是只跑 tests/integration/（issue #160）：
-      # 「跨套件污染」只有把所有套件放进**同一个进程**才暴露——integration 进程内跑
-      # alembic env.py 时 fileConfig() 默认 disable_existing_loggers=True，会把既有
-      # logger 的 disabled 旗标置 True 并全进程残留，害得后面 unit 用例的日志断言集体
-      # 假红；拆成两个 job 跑时任何一边都看不见这种时序缺陷。该 job 只在 develop 推送
-      # （即合并）上运行，PR 门禁仍由 backend-tests 的 sqlite 快跑负责。
-      - name: Run full test suite (all suites in one process)
+      # ADR-009 解耦：tests/unit/、tests/api/、tests/behavior/ 已在 backend-tests
+      # （Python 3.11 + 3.12 矩阵）与 coverage-report（42% 门禁）中完整执行；在带
+      # 5 个真实服务容器的 integration job 里单进程重跑全部 8,100+ 用例已突破 60 分钟
+      # 超时红线（develop 8fac248 与 PR #879 均在 ~91% 零失败处被 60m 超时截断）。
+      # 本步骤只跑真实服务集成套件 tests/integration/，并在**同一进程内紧随其后**执行
+      # issue #160/#161 的跨套件日志隔离守护测试（test_init_db_create_all_gating.py /
+      # test_schema_guard.py），同时保持真实服务 E2E 与进程内 alembic fileConfig 日志
+      # 隔离不变式，将 integration 墙钟压到 <10 分钟。
+      - name: Run integration tests and cross-suite logging guard
         working-directory: backend
         run: |
-          python -m pytest tests/ -v --tb=short --cov=app --cov-report=xml --cov-report=term
+          python -m pytest tests/integration/ tests/unit/test_init_db_create_all_gating.py tests/unit/test_schema_guard.py -v --tb=short --cov=app --cov-report=xml --cov-report=term
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7

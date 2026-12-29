@@ -20,7 +20,8 @@ def _workflow() -> dict:
 def test_ci_pass_gates_integration_job():
     workflow = _workflow()
     integration = workflow["jobs"]["integration"]
-    assert integration["timeout-minutes"] == 60
+    # ADR-009 解耦后不再在 integration 内重跑整套 8,100+ 快速测试，超时从 60 收紧为 30。
+    assert integration["timeout-minutes"] == 30
     gate = workflow["jobs"]["ci-pass"]
     assert "integration" in gate["needs"], "ci-pass 必须依赖 integration"
     script = "\n".join(step.get("run", "") for step in gate["steps"])
@@ -35,3 +36,18 @@ def test_integration_job_still_develop_scoped():
     condition = workflow["jobs"]["integration"]["if"]
     assert "refs/heads/develop" in condition
     assert "base_ref == 'develop'" in condition
+
+
+def test_integration_job_preserves_issue160_same_process_order():
+    workflow = _workflow()
+    steps = workflow["jobs"]["integration"]["steps"]
+    pytest_runs = [s.get("run", "") for s in steps if "python -m pytest" in s.get("run", "")]
+    assert len(pytest_runs) == 1, "integration job 必须在单个 pytest 步骤内保持同进程顺序"
+    run = pytest_runs[0]
+    assert "python -m pytest tests/ " not in run, "不得退化回重跑整套 tests/"
+    integ_idx = run.index("python -m pytest tests/integration/")
+    gating_idx = run.index("tests/unit/test_init_db_create_all_gating.py")
+    guard_idx = run.index("tests/unit/test_schema_guard.py")
+    assert integ_idx < gating_idx and integ_idx < guard_idx, (
+        "tests/integration/ 必须先于 issue #160 日志隔离守护单测在同进程执行"
+    )

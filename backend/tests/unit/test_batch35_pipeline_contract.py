@@ -5,7 +5,8 @@
 
 1. ``ci-fast.yml`` / ``ci-nightly.yml`` 的 pipeline 契约：integration job 必须
    同时提供 MySQL/Redis/ES/MinIO/Kafka，并设置 ``RUN_INTEGRATION=1`` /
-   ``REQUIRE_MINIO_KAFKA=1``；测试步骤必须会收集 ``tests/``（含新 E2E）。
+   ``REQUIRE_MINIO_KAFKA=1``；ci-fast 测试步骤只跑 ``tests/integration/``（含新
+   E2E）及同进程 issue #160 日志隔离守护测试，不再重复执行整套 ``tests/``。
 2. **哨兵元测试**：``REQUIRE_MINIO_KAFKA=1``、**不设** ``RUN_INTEGRATION``、
    五类服务均不可达时，pipeline 哨兵节点必须返回非零并输出原因。
 3. 确定性 embedding 替身的维度/稳定性/非零契约。
@@ -102,9 +103,12 @@ def test_ci_fast_pipeline_services_contract():
     assert env["DATABASE_URL"].startswith("mysql+aiomysql://")
 
     runs = "\n".join(step.get("run", "") for step in job["steps"])
-    assert "python -m pytest tests/" in runs, (
-        "integration job 必须跑 tests/ 全集，否则新 E2E 不会被 CI 收集"
+    assert "python -m pytest tests/integration/" in runs, (
+        "integration job 必须跑 tests/integration/，否则新 E2E 不会被 CI 收集"
     )
+    assert "tests/unit/test_init_db_create_all_gating.py" in runs
+    assert "tests/unit/test_schema_guard.py" in runs
+    assert "python -m pytest tests/ " not in runs, "不得在 integration job 中重跑整套快速测试"
 
 
 def test_ci_nightly_pipeline_services_contract():
