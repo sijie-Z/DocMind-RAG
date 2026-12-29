@@ -66,3 +66,64 @@ async def resolve_knowledge_base_document_ids(
             f"知识库内文档超过 {MAX_KB_FILTER_SCAN} 篇，检索已拒绝；请缩小范围"
         )
     return [str(doc_id) for doc_id in rows]
+
+
+async def verify_knowledge_base_exists(
+    db: AsyncSession, organization_id: int, knowledge_base_id: str
+) -> bool:
+    """Confirm ``knowledge_base_id`` exists within ``organization_id`` (fail-closed on DB errors)."""
+    try:
+        kb = (
+            await db.execute(
+                select(KnowledgeBase.id).where(
+                    KnowledgeBase.id == knowledge_base_id,
+                    KnowledgeBase.organization_id == organization_id,
+                )
+            )
+        ).scalar_one_or_none()
+        return kb is not None
+    except Exception as exc:  # noqa: BLE001 — fail closed，过滤故障不得变成越权检索
+        from app.rag.errors import RetrievalUnavailableError
+
+        raise RetrievalUnavailableError("知识库归属校验失败，检索已拒绝") from exc
+
+
+async def sync_kb_deleted_in_es(
+    organization_id: int,
+    knowledge_base_id: str,
+    *,
+    strict: bool = False,
+) -> bool:
+    """Clear ``knowledge_base_id`` on ES chunks when a knowledge base is deleted."""
+    import logging
+
+    from app.core.elasticsearch import ElasticsearchTools, es_client
+    from app.exceptions import AppError
+    from app.services.document_status import require_update_by_query_response
+
+    if not strict and not bool(es_client):
+        return False
+    try:
+        response = await ElasticsearchTools.update_documents_by_query(
+            query={
+                "bool": {
+                    "filter": [
+                        {"term": {"organization_id": str(organization_id)}},
+                        {"term": {"knowledge_base_id": str(knowledge_base_id)}},
+                    ]
+                }
+            },
+            script={"source": "ctx._source.knowledge_base_id = null"},
+            conflicts="abort" if strict else "proceed",
+        )
+        require_update_by_query_response(
+            response,
+            context=f"ES KB delete sync for kb {knowledge_base_id}",
+            allow_conflicts=not strict,
+        )
+        return True
+    except Exception as exc:
+        if strict:
+            raise AppError("同步知识库删除至检索索引失败，请稍后重试") from exc
+        logging.getLogger(__name__).warning("同步知识库删除至检索索引失败（非严格模式忽略）")
+        return False

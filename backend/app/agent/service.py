@@ -146,7 +146,7 @@ async def build_referenced_document_context(
         if doc.organization_id != organization_id:
             warnings.append(f"引用文档无权访问（不属于当前组织），已忽略：{did}")
             continue
-        if viewer_user_id:
+        if viewer_user_id is not None:
             from app.services.document_acl import get_blocked_document_ids
 
             async with AsyncSessionLocal() as acl_db:
@@ -163,7 +163,7 @@ async def build_referenced_document_context(
         if pipeline is not None:
             try:
                 retrieval_kwargs: dict[str, object] = {}
-                if viewer_user_id:
+                if viewer_user_id is not None:
                     retrieval_kwargs["viewer_user_id"] = viewer_user_id
                 results, _ = await pipeline.search_knowledge_base(
                     query,

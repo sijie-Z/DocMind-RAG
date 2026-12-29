@@ -123,6 +123,102 @@ def with_acl_filter(filters: list[dict[str, Any]], blocked_ids: list[str]) -> li
     return [*filters, {"bool": {"must_not": [{"terms": {"document_id": blocked_ids}}]}}]
 
 
+def acl_org_principal(organization_id: int | str) -> str:
+    return f"org:{organization_id}"
+
+
+def acl_user_principal(user_id: int | str) -> str:
+    return f"user:{user_id}"
+
+
+def viewer_acl_principals(organization_id: int | str, viewer_user_id: int | str) -> list[str]:
+    return [acl_org_principal(organization_id), acl_user_principal(viewer_user_id)]
+
+
+def build_document_acl_principals(
+    organization_id: int | str,
+    visibility: Any,
+    uploaded_by: int | str | None,
+    authorized_user_ids: Any = (),
+) -> list[str]:
+    """Compute canonical ES ``acl_principals`` for a document.
+
+    - Non-private (organization/None): ``["org:<org_id>"]``.
+    - Private: sorted unique ``user:<id>`` for owner + explicitly granted users (NO ``org:<id>``).
+    """
+    vis_value = visibility.value if hasattr(visibility, "value") else str(visibility or "")
+    if vis_value.lower() != "private":
+        return [acl_org_principal(organization_id)]
+    principals: set[str] = set()
+    if uploaded_by is not None and str(uploaded_by) != "":
+        principals.add(acl_user_principal(uploaded_by))
+    for uid in authorized_user_ids or ():
+        if uid is not None and str(uid) != "":
+            principals.add(acl_user_principal(uid))
+    return sorted(principals)
+
+
+def with_in_place_acl_filter(
+    filters: list[dict[str, Any]],
+    organization_id: int | str,
+    viewer_user_id: int | str | None,
+) -> list[dict[str, Any]]:
+    """Append positive in-place ``acl_principals`` filter when viewer is specified."""
+    if viewer_user_id is None:
+        return filters
+    return [
+        *filters,
+        {"terms": {"acl_principals": viewer_acl_principals(organization_id, viewer_user_id)}},
+    ]
+
+
+async def sync_document_acl_in_es(
+    document_id: str,
+    acl_principals: list[str],
+    *,
+    strict: bool = False,
+    skip_if_uninitialized: bool = True,
+    require_no_conflicts: bool | None = None,
+) -> bool:
+    """Sync ``acl_principals`` onto all ES chunks of a document.
+
+    When ``strict=True`` (in-place ACL filtering enabled), any sync failure,
+    shard failure, timeout, or version conflict raises ``AppError`` so DB commit
+    cannot diverge from ES visibility. When ``strict=False``, missing ES client
+    (unless ``skip_if_uninitialized=False``) or sync errors log a warning and
+    return ``False``. Setting ``require_no_conflicts=True`` enforces
+    ``conflicts="abort"`` and rejects ``version_conflicts > 0`` even when
+    ``strict=False`` (used by compensating rollbacks).
+    """
+    from app.core.elasticsearch import ElasticsearchTools, es_client
+    from app.exceptions import AppError
+    from app.services.document_status import require_update_by_query_response
+
+    if not strict and skip_if_uninitialized and not bool(es_client):
+        return False
+    enforce_no_conflicts = strict if require_no_conflicts is None else bool(require_no_conflicts)
+    try:
+        response = await ElasticsearchTools.update_documents_by_query(
+            query={"term": {"document_id": document_id}},
+            script={
+                "source": "ctx._source.acl_principals = params.acl_principals",
+                "params": {"acl_principals": list(acl_principals)},
+            },
+            conflicts="abort" if enforce_no_conflicts else "proceed",
+        )
+        require_update_by_query_response(
+            response,
+            context=f"ES ACL sync for document {document_id}",
+            allow_conflicts=not enforce_no_conflicts,
+        )
+        return True
+    except Exception as exc:
+        if strict:
+            raise AppError("同步文档权限索引失败，请稍后重试") from exc
+        logger.warning("同步文档权限索引失败（非严格模式忽略）")
+        return False
+
+
 async def viewer_acl_fingerprint(
     db: AsyncSession,
     organization_id: int,

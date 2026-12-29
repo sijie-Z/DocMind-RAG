@@ -122,8 +122,13 @@ def _configured_fallback_provider() -> tuple[str | None, str | None]:
     api_url = _resolve_api_url()
     if api_key and api_url:
         return "zhipu", None
-    if getattr(settings, "DEEPSEEK_API_KEY", None) or getattr(settings, "ENABLE_LOCAL_LLM", False):
-        return "llm", None
+    has_llm = bool(
+        getattr(settings, "DEEPSEEK_API_KEY", None) or getattr(settings, "ENABLE_LOCAL_LLM", False)
+    )
+    if has_llm:
+        if bool(getattr(settings, "RERANK_ALLOW_LLM_FALLBACK", False)):
+            return "llm", None
+        return None, "llm_fallback_disabled"
     return None, "no_fallback_provider_configured"
 
 
@@ -320,7 +325,13 @@ async def _rerank_zhipu(
 
         documents = [_hit_passage(h) for h in candidates]
         async with httpx.AsyncClient() as client:
-            url = f"{api_url.rstrip('/')}/rerank"
+            from urllib.parse import urlsplit, urlunsplit
+
+            parsed = urlsplit(api_url)
+            path = parsed.path.rstrip("/")
+            if not path.endswith("/rerank"):
+                path = f"{path}/rerank"
+            url = urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment))
             resp = await client.post(
                 url,
                 headers={"Authorization": f"Bearer {api_key}"},
@@ -358,27 +369,38 @@ async def _rerank_zhipu(
                 model=_resolve_api_model(),
             )
 
-            results = payload.get("results", [])
+            results = payload.get("results")
+            if results is None:
+                results = payload.get("data", [])
+            if not isinstance(results, list):
+                return None, "zhipu_bad_results"
             ordered: list[dict] = []
             used: set[int] = set()
             for res in results:
                 if not isinstance(res, dict):
                     continue
                 idx = res.get("index")
-                if idx is not None and 0 <= idx < len(candidates):
+                if (
+                    not isinstance(idx, bool)
+                    and isinstance(idx, int)
+                    and 0 <= idx < len(candidates)
+                    and idx not in used
+                ):
                     hit = candidates[idx]
                     # issue #190：relevance_score 不再丢弃，作为绝对分落盘。
-                    # 单条分数异常（非数值）只丢该条分数，不让整条 zhipu 路径降级。
-                    score = res.get("relevance_score")
-                    if score is not None:
-                        try:
-                            hit["rerank_score"] = float(score)
-                        except (TypeError, ValueError):
+                    # 兼容 OpenAI/SiliconFlow 风格的 score 字段；拒绝 bool / NaN / Inf，
+                    # 避免污染 JSON 序列化与拒答闸门，同时保留合法 0.0。
+                    raw_rel = res.get("relevance_score")
+                    raw_score = raw_rel if raw_rel is not None else res.get("score")
+                    if raw_score is not None:
+                        coerced = _coerce_llm_score(raw_score)
+                        if coerced is not None:
+                            hit["rerank_score"] = coerced
+                        else:
                             logger.warning(
-                                "Zhipu rerank returned non-numeric relevance_score "
-                                "for index %s: %r",
+                                "Zhipu rerank returned invalid relevance_score for index %s: %r",
                                 idx,
-                                score,
+                                raw_score,
                             )
                     ordered.append(hit)
                     used.add(idx)
@@ -626,11 +648,14 @@ async def rerank(
             ordered, reason = await _rerank_zhipu(query, candidates, top_n)
             attempts.append({"path": "zhipu", "ok": ordered is not None, "reason": reason})
 
-        # Strategy 3: LLM-based (paid)
+        # Strategy 3: LLM-based (paid, opt-in only per ADR-009 D3)
         if ordered is None:
-            ordered, reason = await _rerank_llm(
-                query, candidates, top_n, llm_client or rerank_client
-            )
+            if bool(getattr(settings, "RERANK_ALLOW_LLM_FALLBACK", False)):
+                ordered, reason = await _rerank_llm(
+                    query, candidates, top_n, llm_client or rerank_client
+                )
+            else:
+                reason = "llm_fallback_disabled"
             attempts.append({"path": "llm", "ok": ordered is not None, "reason": reason})
 
         info["attempts"] = attempts

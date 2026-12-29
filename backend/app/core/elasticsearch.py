@@ -182,14 +182,53 @@ def _source_provenance_mapping_properties() -> dict:
     }
 
 
+def resolve_read_index_name() -> str:
+    """Resolve ES read target: explicit read alias when configured, else ELASTICSEARCH_INDEX_NAME."""
+    alias = (getattr(settings, "ELASTICSEARCH_READ_ALIAS", "") or "").strip()
+    return alias or settings.ELASTICSEARCH_INDEX_NAME
+
+
+def resolve_write_index_name() -> str:
+    """Resolve ES write target: explicit write alias when configured, else ELASTICSEARCH_INDEX_NAME."""
+    alias = (getattr(settings, "ELASTICSEARCH_WRITE_ALIAS", "") or "").strip()
+    return alias or settings.ELASTICSEARCH_INDEX_NAME
+
+
+def _v2_retrieval_mapping_properties() -> dict:
+    """ADR-009 D3 additive v2 retrieval fields (in-place KB and ACL filtering)."""
+    return {
+        "knowledge_base_id": {"type": "keyword"},
+        "acl_principals": {"type": "keyword"},
+    }
+
+
+def _as_response_dict(response: object) -> dict:
+    """Unwrap ``elastic_transport.ObjectApiResponse`` (not a ``dict``/``Mapping`` subclass) to its body dict."""
+    body = getattr(response, "body", response)
+    return body if isinstance(body, dict) else {}
+
+
+def _extract_mapping_entries(mapping: object, index_name: str) -> list[tuple[str, dict]]:
+    """Extract ``(physical_index_name, entry_dict)`` pairs for both concrete indices and aliases."""
+    body = _as_response_dict(mapping)
+    if not body:
+        return []
+    direct = body.get(index_name)
+    if isinstance(direct, dict):
+        return [(index_name, direct)]
+    return [(k, v) for k, v in body.items() if isinstance(v, dict)]
+
+
 def _knowledge_index_mapping() -> dict:
     analyzer = _holder.es_analyzer
     search_analyzer = _holder.es_search_analyzer
+    shards = min(64, max(1, int(getattr(settings, "ELASTICSEARCH_SHARDS", 1) or 1)))
     return {
         "mappings": {
             # issue #196：把 embedding 模型写进索引元数据。维度相同但模型不同的
             # 向量空间同样不可混用；没有这条元数据，换模型后检索会静默失真。
             "_meta": {
+                "schema_version": 2,
                 "embedding_model": resolve_embedding_model(),
                 "vector_dimension": settings.VECTOR_DIMENSION,
             },
@@ -205,6 +244,7 @@ def _knowledge_index_mapping() -> dict:
                     "search_analyzer": search_analyzer,
                 },
                 **_source_provenance_mapping_properties(),
+                **_v2_retrieval_mapping_properties(),
                 "chunk_id": {"type": "keyword"},
                 "chunk_index": {"type": "integer"},
                 "section_title": {"type": "text"},
@@ -234,13 +274,18 @@ def _knowledge_index_mapping() -> dict:
                     "dims": settings.VECTOR_DIMENSION,
                     "index": True,
                     "similarity": "cosine",
+                    "index_options": {
+                        "type": "hnsw",
+                        "m": 16,
+                        "ef_construction": 100,
+                    },
                 },
                 "metadata": {"type": "object", "enabled": False},
             },
         },
         # 安全修复：副本数由配置控制（生产建议 ≥1，避免节点故障丢数据）
         "settings": {
-            "number_of_shards": 1,
+            "number_of_shards": shards,
             "number_of_replicas": int(getattr(settings, "ELASTICSEARCH_REPLICAS", 0)),
         },
     }
@@ -260,124 +305,348 @@ async def _count_index_docs(client: AsyncElasticsearch, index_name: str) -> int:
         return -1
 
 
+async def _validate_index_mapping(client: AsyncElasticsearch, index_name: str) -> None:
+    """Validate dims/model compatibility across every backing index behind ``index_name``."""
+    mapping = await client.indices.get_mapping(index=index_name)
+    entries = _extract_mapping_entries(mapping, index_name)
+    if not entries:
+        doc_count = await _count_index_docs(client, index_name)
+        raise IndexConfigError(
+            f"索引 {index_name} 存在但读不到 mapping（空响应）。"
+            f"索引现有 {doc_count} 篇文档，**不自动重建**。"
+        )
+
+    current_model = resolve_embedding_model()
+    for backing_name, entry in entries:
+        mappings_body = entry.get("mappings", {}) or {}
+        props = mappings_body.get("properties", {}) or {}
+        current_dims = (props.get("embedding") or {}).get("dims")
+
+        if current_dims is None:
+            doc_count = await _count_index_docs(client, backing_name)
+            raise IndexConfigError(
+                f"索引 {backing_name} 存在但读不到 embedding 维度（mapping 缺该字段）。"
+                f"索引现有 {doc_count} 篇文档，**不自动重建**。"
+                f"确认可以丢弃这些数据后，显式调用 recreate_knowledge_index(confirm=True)。"
+            )
+
+        if current_dims != settings.VECTOR_DIMENSION:
+            doc_count = await _count_index_docs(client, backing_name)
+            raise IndexConfigError(
+                f"向量维度不匹配：索引里是 {current_dims}，配置（VECTOR_DIMENSION）是 "
+                f"{settings.VECTOR_DIMENSION}。索引现有 {doc_count} 篇文档，**不自动重建**。"
+                f"处理方式二选一："
+                f"① 把 VECTOR_DIMENSION 改回 {current_dims} —— 不动数据，立刻恢复；"
+                f"② 确认可以丢弃这 {doc_count} 篇索引后，显式调用 "
+                f"recreate_knowledge_index(confirm=True)，**并重新索引全部文档**。"
+            )
+
+        # issue #196：模型一致性——维度相同不代表向量空间相同。
+        index_meta = mappings_body.get("_meta") or {}
+        index_model = index_meta.get("embedding_model")
+        if index_model is None:
+            logger.warning(
+                "索引 %s 未记录 embedding 模型（旧索引），无法验证与当前模型 %r 的一致性。"
+                "若曾更换 embedding 模型，请重建索引并重新索引全部文档"
+                "（recreate_knowledge_index + scripts/reconcile_knowledge_index.py --reindex）。",
+                log_safe(backing_name),
+                current_model,
+            )
+        elif index_model != current_model:
+            doc_count = await _count_index_docs(client, backing_name)
+            raise IndexConfigError(
+                f"embedding 模型不匹配：索引 {backing_name} 建于模型 {index_model!r}，"
+                f"当前配置解析为 {current_model!r}。不同模型的向量空间不可混用"
+                f"（即使维度相同，检索结果也会失真）。索引现有 {doc_count} 篇文档，"
+                f"**不自动重建**。处理方式二选一："
+                f"① 把 embedding 配置改回 {index_model!r} —— 不动数据，立刻恢复；"
+                f"② 确认可以丢弃这 {doc_count} 篇索引后，显式调用 "
+                f"recreate_knowledge_index(confirm=True)，并运行 "
+                f"scripts/reconcile_knowledge_index.py --reindex 重新索引全部文档。"
+            )
+
+        missing_structured = [f for f in ("clause_no", "section_no") if f not in props]
+        if missing_structured:
+            logger.warning(
+                "索引 %s 缺少结构化条款字段 %s —— 条号/章节精确检索腿不会生效。"
+                "迁移方式：确认可重建后调用 recreate_knowledge_index(confirm=True)，"
+                "并重新索引全部文档（文档处理链会写入这些字段）。",
+                log_safe(backing_name),
+                missing_structured,
+            )
+
+        missing_provenance = [
+            field for field in _source_provenance_mapping_properties() if field not in props
+        ]
+        if missing_provenance:
+            logger.warning(
+                "索引 %s 缺少原文溯源字段 %s —— 请显式运行 "
+                "scripts/add_rag_source_provenance_mapping.py（仅 additive put_mapping，"
+                "不会创建或重建索引）。",
+                log_safe(backing_name),
+                missing_provenance,
+            )
+
+        missing_v2 = [field for field in _v2_retrieval_mapping_properties() if field not in props]
+        if missing_v2:
+            logger.warning(
+                "索引 %s 缺少 ES v2 原位过滤字段 %s —— 请显式运行 "
+                "scripts/migrate_es_v2_index.py --mode additive（仅 additive put_mapping，"
+                "不会创建或重建索引）。",
+                log_safe(backing_name),
+                missing_v2,
+            )
+
+
 async def _create_index_if_not_exists(client: AsyncElasticsearch):
     """索引不存在则创建；**存在则只校验，永不删除**。
 
     维度或 mapping 不一致时抛 `IndexConfigError`，由调用方决定怎么处理。
     这个函数**不会**销毁已有数据 —— 删除必须显式发起（见 recreate_knowledge_index）。
-
-    此前的行为是「不匹配就重建」，等于**改一次 VECTOR_DIMENSION 就清空整个知识库**，
-    而且它挂在每次文档处理都会走到的路径上。
     """
-    index_name = settings.ELASTICSEARCH_INDEX_NAME
+    explicit_write_alias = (getattr(settings, "ELASTICSEARCH_WRITE_ALIAS", "") or "").strip()
+    write_index = resolve_write_index_name()
+    read_index = resolve_read_index_name()
 
     try:
-        exists = await client.indices.exists(index=index_name)
+        exists = await client.indices.exists(index=write_index)
     except Exception as e:  # noqa: BLE001 — 连不上 ES 是另一类问题，由 initialize 处理
-        logger.error(f"检查索引 {index_name} 是否存在失败: {e}")
+        logger.error("检查索引 %s 是否存在失败: %s", log_safe(write_index), type(e).__name__)
         return
 
     if not exists:
-        logger.info(f"Creating index: {index_name}")
+        if explicit_write_alias:
+            raise IndexConfigError(
+                f"写别名 {write_index!r} 尚未绑定底层物理索引；拒绝自动创建同名具体索引，"
+                "请运行 scripts/migrate_es_v2_index.py --mode blue-green。"
+            )
+        logger.info("Creating index: %s", log_safe(write_index))
         mapping = _knowledge_index_mapping()
         try:
             await client.indices.create(
-                index=index_name, mappings=mapping["mappings"], settings=mapping["settings"]
+                index=write_index, mappings=mapping["mappings"], settings=mapping["settings"]
             )
         except Exception as e:
-            # 多副本首次启动竞态：另一个进程刚建好同名索引。这不是配置错误，
-            # 不能让 index_error 闩锁把本进程的检索永久拒掉——改走已存在校验。
             if "resource_already_exists" not in str(e):
                 raise
             logger.warning(
                 "索引 %s 并发创建竞态（resource_already_exists），改走已存在校验",
-                index_name,
+                log_safe(write_index),
             )
         else:
             logger.info("Index created")
             _holder.index_error = None
             return
 
-    mapping = await client.indices.get_mapping(index=index_name)
-    props = mapping.get(index_name, {}).get("mappings", {}).get("properties", {})
-    current_dims = (props.get("embedding") or {}).get("dims")
+    await _validate_index_mapping(client, write_index)
 
-    if current_dims is None:
-        doc_count = await _count_index_docs(client, index_name)
-        raise IndexConfigError(
-            f"索引 {index_name} 存在但读不到 embedding 维度（mapping 缺该字段）。"
-            f"索引现有 {doc_count} 篇文档，**不自动重建**。"
-            f"确认可以丢弃这些数据后，显式调用 recreate_knowledge_index(confirm=True)。"
-        )
+    if read_index != write_index:
+        try:
+            read_exists = await client.indices.exists(index=read_index)
+        except Exception as e:  # noqa: BLE001 — 读别名探测失败不应掩盖写校验结果
+            logger.warning("检查读别名 %s 是否存在失败: %s", log_safe(read_index), type(e).__name__)
+            read_exists = False
+        if read_exists:
+            await _validate_index_mapping(client, read_index)
+        else:
+            logger.warning(
+                "读别名 %s 不存在；不会自动创建同名具体索引，请通过 "
+                "scripts/migrate_es_v2_index.py --mode blue-green 绑定别名。",
+                log_safe(read_index),
+            )
 
-    if current_dims != settings.VECTOR_DIMENSION:
-        doc_count = await _count_index_docs(client, index_name)
-        raise IndexConfigError(
-            f"向量维度不匹配：索引里是 {current_dims}，配置（VECTOR_DIMENSION）是 "
-            f"{settings.VECTOR_DIMENSION}。索引现有 {doc_count} 篇文档，**不自动重建**。"
-            f"处理方式二选一："
-            f"① 把 VECTOR_DIMENSION 改回 {current_dims} —— 不动数据，立刻恢复；"
-            f"② 确认可以丢弃这 {doc_count} 篇索引后，显式调用 "
-            f"recreate_knowledge_index(confirm=True)，**并重新索引全部文档**。"
-        )
-
-    # issue #196：模型一致性——维度相同不代表向量空间相同。
-    # 索引 _meta 记录了建索引时的模型；与当前解析出的模型不一致时拒绝使用该索引
-    # （绝不自动重建：删除必须由人显式发起，见 recreate_knowledge_index）。
-    index_meta = mapping.get(index_name, {}).get("mappings", {}).get("_meta") or {}
-    index_model = index_meta.get("embedding_model")
-    current_model = resolve_embedding_model()
-    if index_model is None:
-        # 旧索引没有模型元数据：无法证明一致，也不能凭空判定不一致。
-        # 显式告警，让「索引可能建于另一个模型」这件事可被发现。
-        logger.warning(
-            f"索引 {index_name} 未记录 embedding 模型（旧索引），"
-            f"无法验证与当前模型 {current_model!r} 的一致性。"
-            f"若曾更换 embedding 模型，请重建索引并重新索引全部文档"
-            f"（recreate_knowledge_index + scripts/reconcile_knowledge_index.py --reindex）。"
-        )
-    elif index_model != current_model:
-        doc_count = await _count_index_docs(client, index_name)
-        raise IndexConfigError(
-            f"embedding 模型不匹配：索引 {index_name} 建于模型 {index_model!r}，"
-            f"当前配置解析为 {current_model!r}。不同模型的向量空间不可混用"
-            f"（即使维度相同，检索结果也会失真）。索引现有 {doc_count} 篇文档，"
-            f"**不自动重建**。处理方式二选一："
-            f"① 把 embedding 配置改回 {index_model!r} —— 不动数据，立刻恢复；"
-            f"② 确认可以丢弃这 {doc_count} 篇索引后，显式调用 "
-            f"recreate_knowledge_index(confirm=True)，并运行 "
-            f"scripts/reconcile_knowledge_index.py --reindex 重新索引全部文档。"
-        )
-
-    # 校验通过：闩锁反映「最近一次校验结果」——此前的瞬时错误/旧配置错误应被解除，
-    # 否则查询侧 gate 会把一次启动抖动放大成永久拒检（issue #196 评审）。
+    # 校验通过：闩锁反映「最近一次校验结果」。
     _holder.index_error = None
-    logger.info(f"Index exists with matching dims: {index_name} (dims={current_dims})")
+    logger.info(
+        "Index validated with matching dims: %s (dims=%s)",
+        log_safe(write_index),
+        settings.VECTOR_DIMENSION,
+    )
 
-    # #188：结构化条款字段是后加字段——旧索引不会自动拥有它们。缺字段时不阻断
-    # （写入照旧、查询侧精确腿自然无命中），但必须给出可执行的迁移提示，
-    # 否则「条号精确检索没效果」会表现成沉默的质量问题。
-    missing_structured = [f for f in ("clause_no", "section_no") if f not in props]
-    if missing_structured:
-        logger.warning(
-            "索引 %s 缺少结构化条款字段 %s —— 条号/章节精确检索腿不会生效。"
-            "迁移方式：确认可重建后调用 recreate_knowledge_index(confirm=True)，"
-            "并重新索引全部文档（文档处理链会写入这些字段）。",
-            index_name,
-            missing_structured,
+
+async def ensure_v2_additive_mapping(
+    client: AsyncElasticsearch, index_name: str | None = None
+) -> list[str]:
+    """Add missing ES v2 fields (``knowledge_base_id``, ``acl_principals``) via additive put_mapping."""
+    target = index_name or resolve_write_index_name()
+    exists = await client.indices.exists(index=target)
+    if not exists:
+        raise IndexConfigError(f"索引 {target!r} 不存在；additive 迁移不会创建或重建索引。")
+
+    expected = _v2_retrieval_mapping_properties()
+    current_mapping = await client.indices.get_mapping(index=target)
+    entries = _extract_mapping_entries(current_mapping, target)
+    if not entries:
+        raise IndexConfigError(f"索引 {target!r} 无法读取 mapping。")
+
+    additions: dict = {}
+    for backing_name, entry in entries:
+        props = (entry.get("mappings") or {}).get("properties") or {}
+        for field, wanted in expected.items():
+            if field in props:
+                actual = props[field] or {}
+                mismatches = {
+                    k: {"expected": v, "actual": actual.get(k)}
+                    for k, v in wanted.items()
+                    if actual.get(k) != v
+                }
+                if mismatches:
+                    raise IndexConfigError(
+                        f"索引 {backing_name} 的字段 {field!r} 已存在但 mapping 不兼容：{mismatches}"
+                    )
+            else:
+                additions[field] = wanted
+
+    if additions:
+        response = await client.indices.put_mapping(index=target, properties=additions)
+        if _as_response_dict(response).get("acknowledged") is not True:
+            raise RuntimeError(f"additive put_mapping 未获确认：{response!r}")
+
+    readback = await client.indices.get_mapping(index=target)
+    rb_entries = _extract_mapping_entries(readback, target)
+    if not rb_entries:
+        raise RuntimeError(f"索引 {target!r} mapping 读回为空")
+    for backing_name, entry in rb_entries:
+        persisted = (entry.get("mappings") or {}).get("properties") or {}
+        for field, wanted in expected.items():
+            if field not in persisted:
+                raise RuntimeError(f"索引 {backing_name} mapping 读回仍缺字段 {field!r}")
+            actual = persisted[field] or {}
+            if actual.get("type") != wanted["type"]:
+                raise IndexConfigError(
+                    f"索引 {backing_name} 字段 {field!r} 读回类型不兼容：actual={actual.get('type')!r}"
+                )
+    return sorted(additions)
+
+
+async def create_versioned_index(
+    client: AsyncElasticsearch,
+    physical_index_name: str,
+    *,
+    mapping: dict | None = None,
+) -> str:
+    """Create a new versioned physical v2 index (refuses to overwrite an existing index)."""
+    name = (physical_index_name or "").strip()
+    if not name:
+        raise IndexConfigError("physical_index_name 不能为空")
+    if await client.indices.exists(index=name):
+        raise IndexConfigError(f"物理索引 {name!r} 已存在；拒绝覆盖。")
+    body = mapping or _knowledge_index_mapping()
+    await client.indices.create(index=name, mappings=body["mappings"], settings=body["settings"])
+    logger.info("Created versioned ES index: %s", log_safe(name))
+    return name
+
+
+async def atomic_swap_aliases(
+    client: AsyncElasticsearch,
+    *,
+    alias_specs: list[tuple[str, bool | None]],
+    target_index: str,
+    require_v2_fields: bool = False,
+) -> dict:
+    """Atomically swap one or more aliases onto ``target_index`` in one ES ``update_aliases`` call."""
+    target = (target_index or "").strip()
+    if not target:
+        raise IndexConfigError("target_index 不能为空")
+    if not alias_specs:
+        raise IndexConfigError("alias_specs 不能为空")
+
+    normalized_specs: list[tuple[str, bool | None]] = []
+    seen_aliases: set[str] = set()
+    for raw_alias, is_write_index in alias_specs:
+        alias = (raw_alias or "").strip()
+        if not alias:
+            raise IndexConfigError("alias_name 与 target_index 均不能为空")
+        if alias == target:
+            raise IndexConfigError("alias_name 不能与 target_index 同名")
+        if alias in seen_aliases:
+            raise IndexConfigError(f"重复的 alias_name: {alias!r}")
+        seen_aliases.add(alias)
+        normalized_specs.append((alias, is_write_index))
+
+    if await client.indices.exists_alias(name=target):
+        raise IndexConfigError(f"目标 {target!r} 本身是别名而非物理索引；拒绝嵌套别名切换。")
+    if not await client.indices.exists(index=target):
+        raise IndexConfigError(f"目标索引 {target!r} 不存在，拒绝切换别名")
+    await _validate_index_mapping(client, target)
+    if require_v2_fields:
+        expected = _v2_retrieval_mapping_properties()
+        target_mapping = await client.indices.get_mapping(index=target)
+        entries = _extract_mapping_entries(target_mapping, target)
+        if not entries:
+            raise IndexConfigError(f"目标索引 {target!r} 无法读取 mapping。")
+        for backing_name, entry in entries:
+            props = (entry.get("mappings") or {}).get("properties") or {}
+            for field, wanted in expected.items():
+                actual = props.get(field)
+                if not isinstance(actual, dict) or actual.get("type") != wanted["type"]:
+                    raise IndexConfigError(
+                        f"目标索引 {backing_name} 缺少兼容的 v2 字段 {field!r} ({wanted['type']})"
+                    )
+
+    # Validate every alias upfront before submitting any mutation.
+    actions: list[dict] = []
+    results: list[dict] = []
+    for alias, is_write_index in normalized_specs:
+        is_alias = await client.indices.exists_alias(name=alias)
+        if not is_alias and await client.indices.exists(index=alias):
+            raise IndexConfigError(f"名称 {alias!r} 已是具体索引而非别名；拒绝覆盖或删除既有索引。")
+
+        existing_indices: list[str] = []
+        if is_alias:
+            try:
+                alias_info = await client.indices.get_alias(name=alias)
+                alias_body = _as_response_dict(alias_info)
+                if alias_body:
+                    existing_indices = list(alias_body.keys())
+            except NotFoundError:
+                existing_indices = []
+
+        removed = sorted(idx for idx in existing_indices if idx != target)
+        actions.extend({"remove": {"index": idx, "alias": alias}} for idx in removed)
+        add_spec: dict = {"index": target, "alias": alias}
+        if is_write_index is not None:
+            add_spec["is_write_index"] = bool(is_write_index)
+        actions.append({"add": add_spec})
+        results.append(
+            {
+                "alias": alias,
+                "target_index": target,
+                "removed_indices": removed,
+                "is_write_index": is_write_index,
+            }
         )
 
-    missing_provenance = [
-        field for field in _source_provenance_mapping_properties() if field not in props
-    ]
-    if missing_provenance:
-        logger.warning(
-            "索引 %s 缺少原文溯源字段 %s —— 请显式运行 "
-            "scripts/add_rag_source_provenance_mapping.py（仅 additive put_mapping，"
-            "不会创建或重建索引）。",
-            index_name,
-            missing_provenance,
+    response = await client.indices.update_aliases(actions=actions)
+    if _as_response_dict(response).get("acknowledged") is not True:
+        raise RuntimeError(f"update_aliases 未获确认：{response!r}")
+
+    for item in results:
+        logger.info(
+            "Atomic alias swap ok: alias=%s target=%s removed_count=%d",
+            log_safe(item["alias"]),
+            log_safe(target),
+            len(item["removed_indices"]),
         )
+    return {"target_index": target, "swaps": results}
+
+
+async def atomic_swap_alias(
+    client: AsyncElasticsearch,
+    *,
+    alias_name: str,
+    target_index: str,
+    is_write_index: bool | None = None,
+    require_v2_fields: bool = False,
+) -> dict:
+    """Atomically point ``alias_name`` to ``target_index`` without deleting any old index."""
+    res = await atomic_swap_aliases(
+        client,
+        alias_specs=[(alias_name, is_write_index)],
+        target_index=target_index,
+        require_v2_fields=require_v2_fields,
+    )
+    return res["swaps"][0]
 
 
 async def create_index_if_not_exists():
@@ -421,9 +690,28 @@ async def recreate_knowledge_index(*, confirm: bool = False) -> bool:
         )
         return False
 
+    read_alias = (getattr(settings, "ELASTICSEARCH_READ_ALIAS", "") or "").strip()
+    write_alias = (getattr(settings, "ELASTICSEARCH_WRITE_ALIAS", "") or "").strip()
+    if read_alias or write_alias:
+        logger.error(
+            "recreate_knowledge_index() 拒绝执行：已配置读写别名（read=%s write=%s）。"
+            "请改用 create_versioned_index + atomic_swap_alias 零停机切换。",
+            log_safe(read_alias),
+            log_safe(write_alias),
+        )
+        return False
+
     client = await get_elasticsearch()
     index_name = settings.ELASTICSEARCH_INDEX_NAME
     try:
+        exists_alias = getattr(client.indices, "exists_alias", None)
+        if callable(exists_alias) and await exists_alias(name=index_name):
+            logger.error(
+                "recreate_knowledge_index() 拒绝执行：目标 %s 是别名而非物理索引。"
+                "请改用 create_versioned_index + atomic_swap_alias。",
+                log_safe(index_name),
+            )
+            return False
         exists = await client.indices.exists(index=index_name)
         if exists:
             doc_count = await _count_index_docs(client, index_name)
@@ -711,15 +999,13 @@ class ElasticsearchTools:
     @staticmethod
     async def index_document(doc_id: str, document: dict):
         client = await get_elasticsearch()
-        return await client.index(
-            index=settings.ELASTICSEARCH_INDEX_NAME, id=doc_id, document=document
-        )
+        return await client.index(index=resolve_write_index_name(), id=doc_id, document=document)
 
     @staticmethod
     async def get_document(doc_id: str):
         client = await get_elasticsearch()
         try:
-            return await client.get(index=settings.ELASTICSEARCH_INDEX_NAME, id=doc_id)
+            return await client.get(index=resolve_read_index_name(), id=doc_id)
         except NotFoundError:
             return None
 
@@ -734,31 +1020,34 @@ class ElasticsearchTools:
         """
         client = await get_elasticsearch()
         return await client.update(
-            index=settings.ELASTICSEARCH_INDEX_NAME,
+            index=resolve_write_index_name(),
             id=doc_id,
             doc=document,
             refresh=refresh,
         )
 
     @staticmethod
-    async def update_documents_by_query(query: dict, script: dict) -> dict:
+    async def update_documents_by_query(
+        query: dict, script: dict, *, conflicts: str = "proceed"
+    ) -> dict:
         """按查询批量更新（不重写文档、不重算向量，只改字段）。
 
-        文档级启停用它把 ``is_enabled`` 刷到该文档的全部 chunk 上。
+        文档级启停用它把 ``is_enabled`` 刷到该文档的全部 chunk 上；严格 ACL/KB
+        同步路径传入 ``conflicts="abort"`` 并配合 ``require_update_by_query_response``。
         """
         client = await get_elasticsearch()
         return await client.update_by_query(
-            index=settings.ELASTICSEARCH_INDEX_NAME,
+            index=resolve_write_index_name(),
             query=query,
             script=script,
-            conflicts="proceed",
+            conflicts=conflicts,
             refresh=True,
         )
 
     @staticmethod
     async def delete_document(doc_id: str):
         client = await get_elasticsearch()
-        return await client.delete(index=settings.ELASTICSEARCH_INDEX_NAME, id=doc_id)
+        return await client.delete(index=resolve_write_index_name(), id=doc_id)
 
     @staticmethod
     async def search_documents(query: dict):
@@ -766,7 +1055,7 @@ class ElasticsearchTools:
         # ES 缺省查询即 match_all；不再无条件注入 `query`——批次四十九的 kNN 臂
         # 需要「只有 knn 子句」的形状，否则 match_all 的 1.0 分会与 knn 分相加，
         # 破坏与 script_score 臂（cosine+1）可比的分数量纲。
-        search_params: dict = {"index": settings.ELASTICSEARCH_INDEX_NAME}
+        search_params: dict = {"index": resolve_read_index_name()}
         for key in [
             "query",
             "knn",
@@ -797,7 +1086,7 @@ class ElasticsearchTools:
         try:
             client = await get_elasticsearch()
             result = await client.mget(
-                index=settings.ELASTICSEARCH_INDEX_NAME,
+                index=resolve_read_index_name(),
                 ids=ids,
                 source_includes=["embedding"],
             )

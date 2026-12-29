@@ -335,6 +335,7 @@ def test_knowledge_index_mapping_records_embedding_model(monkeypatch):
 
     mapping = es_mod._knowledge_index_mapping()["mappings"]
     assert mapping["_meta"] == {
+        "schema_version": 2,
         "embedding_model": "model-A",
         "vector_dimension": 1024,
     }
@@ -577,3 +578,220 @@ def test_resource_already_exists_race_still_rejects_incompatible_index(monkeypat
 
     with pytest.raises(es_mod.IndexConfigError):
         _run(es_mod._create_index_if_not_exists(client))
+
+
+@pytest.mark.asyncio
+async def test_asymmetric_query_instruction_prefix(monkeypatch):
+    """ADR-009 D3：查询侧按模型族自动加非对称指令前缀；文档侧保持原文，且支持显式覆盖/禁用。"""
+    from app.services import embedding_service as emb_mod
+
+    qwen_prefix = (
+        "Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery: "
+    )
+    assert emb_mod.format_query_for_embedding("什么是违约金", "Qwen3-Embedding-4B") == (
+        f"{qwen_prefix}什么是违约金"
+    )
+    assert emb_mod.format_query_for_embedding("什么是违约金", "Qwen3-Embedding-8B") == (
+        f"{qwen_prefix}什么是违约金"
+    )
+    assert emb_mod.format_query_for_embedding("什么是违约金", "qwen3-embedding:0.6b") == (
+        f"{qwen_prefix}什么是违约金"
+    )
+    # 不重复添加
+    assert (
+        emb_mod.format_query_for_embedding(f"{qwen_prefix}什么是违约金", "Qwen3-Embedding-4B")
+        == f"{qwen_prefix}什么是违约金"
+    )
+    assert (
+        emb_mod.format_query_for_embedding("违约责任", "bge-large-zh-v1.5")
+        == "为这个句子生成表示以用于检索相关文章：违约责任"
+    )
+    assert (
+        emb_mod.format_query_for_embedding("termination clause", "intfloat/multilingual-e5-large")
+        == "query: termination clause"
+    )
+    # 既有对称/兼容模型不加前缀
+    for sym_model in ("bge-m3", "nomic-embed-text", "text-embedding-3-small"):
+        assert emb_mod.format_query_for_embedding("违约责任", sym_model) == "违约责任"
+    # 显式空串关闭自动前缀；显式非空串使用自定义前缀
+    assert emb_mod.format_query_for_embedding("违约责任", "Qwen3-Embedding-4B", "") == "违约责任"
+    assert (
+        emb_mod.format_query_for_embedding(
+            "违约责任", "Qwen3-Embedding-4B", "Instruct: Retrieve contract clauses\nQuery:"
+        )
+        == "Instruct: Retrieve contract clauses\nQuery: 违约责任"
+    )
+
+    seen_inputs: list[list[str]] = []
+
+    class _FakeEmbeddings:
+        async def create(self, **kwargs):
+            batch = kwargs["input"]
+            seen_inputs.append(list(batch))
+            return SimpleNamespace(
+                data=[SimpleNamespace(embedding=[0.1, 0.2]) for _ in batch],
+                usage=None,
+            )
+
+    cfg = emb_mod.EmbeddingConfig(
+        client=SimpleNamespace(embeddings=_FakeEmbeddings()),
+        model="Qwen3-Embedding-4B",
+        dimension=2,
+        source="online",
+    )
+    monkeypatch.setattr(settings, "EMBEDDING_QUERY_INSTRUCTION", None)
+    svc = emb_mod.EmbeddingService(cfg)
+    await svc.embed_query("付款周期")
+    await svc.get_embeddings(["合同正文第一条"])
+    assert seen_inputs[0] == [f"{qwen_prefix}付款周期"]
+    assert seen_inputs[1] == ["合同正文第一条"]
+
+
+def test_create_index_validates_alias_backed_mapping_and_detects_drift(monkeypatch):
+    """别名指向物理索引时 get_mapping 键为物理名，校验必须遍历底层索引并拒绝漂移。"""
+    from app.core import elasticsearch as es_mod
+
+    monkeypatch.setattr(settings, "VECTOR_DIMENSION", 1024)
+    monkeypatch.setattr(settings, "ELASTICSEARCH_WRITE_ALIAS", "docmind_kb_write")
+    monkeypatch.setattr(settings, "ELASTICSEARCH_READ_ALIAS", "docmind_kb_read")
+    monkeypatch.setattr(es_mod, "resolve_embedding_model", lambda: "same-model")
+    monkeypatch.setattr(es_mod._holder, "index_error", "old error")
+
+    ok_mapping = {
+        "docmind_kb_v2_20261225": {
+            "mappings": {
+                "_meta": {"embedding_model": "same-model", "vector_dimension": 1024},
+                "properties": {
+                    "embedding": {"dims": 1024},
+                    "knowledge_base_id": {"type": "keyword"},
+                    "acl_principals": {"type": "keyword"},
+                },
+            }
+        }
+    }
+    client = SimpleNamespace(indices=_FakeIndexMappingIndices(ok_mapping))
+    _run(es_mod._create_index_if_not_exists(client))
+    assert es_mod._holder.index_error is None
+
+    # 任一底层索引漂移 → 必须抛 IndexConfigError
+    drift_mapping = {
+        "docmind_kb_v2_old": ok_mapping["docmind_kb_v2_20261225"],
+        "docmind_kb_v2_bad": {
+            "mappings": {
+                "_meta": {"embedding_model": "other-model", "vector_dimension": 1024},
+                "properties": {"embedding": {"dims": 1024}},
+            }
+        },
+    }
+    drift_client = SimpleNamespace(indices=_FakeIndexMappingIndices(drift_mapping))
+    with pytest.raises(es_mod.IndexConfigError, match="other-model"):
+        _run(es_mod._create_index_if_not_exists(drift_client))
+
+
+@pytest.mark.asyncio
+async def test_embed_query_forwards_explicit_instruction_and_edge_cases(monkeypatch):
+    """Kills I-M4 and N3: embed_query honors settings.EMBEDDING_QUERY_INSTRUCTION, CRLF, whitespace, empty body."""
+    from app.services import embedding_service as emb_mod
+
+    qwen_prefix = (
+        "Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery: "
+    )
+    assert emb_mod.format_query_for_embedding("   ", "Qwen3-Embedding-4B") == ""
+    assert emb_mod.format_query_for_embedding("违约责任", "Qwen3-Embedding-4B", "   ") == "违约责任"
+    assert (
+        emb_mod.format_query_for_embedding(
+            f"  {qwen_prefix.replace(chr(10), chr(13) + chr(10))}付款\n周期", "Qwen3-Embedding-4B"
+        )
+        == f"{qwen_prefix}付款 周期"
+    )
+    assert emb_mod.format_query_for_embedding("query:   ", "intfloat/multilingual-e5-large") == ""
+    assert emb_mod.format_query_for_embedding("违约", "qwen3_embedding:4b").startswith(qwen_prefix)
+    assert emb_mod.format_query_for_embedding("hi", "e5-large-v2") == "query: hi"
+
+    seen: list[list[str]] = []
+
+    class _FakeEmbeddings:
+        async def create(self, **kwargs):
+            batch = kwargs["input"]
+            seen.append(list(batch))
+            return SimpleNamespace(
+                data=[SimpleNamespace(embedding=[0.1, 0.2]) for _ in batch],
+                usage=None,
+            )
+
+    cfg = emb_mod.EmbeddingConfig(
+        client=SimpleNamespace(embeddings=_FakeEmbeddings()),
+        model="Qwen3-Embedding-4B",
+        dimension=2,
+        source="online",
+    )
+    svc = emb_mod.EmbeddingService(cfg)
+
+    monkeypatch.setattr(settings, "EMBEDDING_QUERY_INSTRUCTION", "")
+    await svc.embed_query("付款\n周期")
+    assert seen[-1] == ["付款 周期"]
+
+    monkeypatch.setattr(settings, "EMBEDDING_QUERY_INSTRUCTION", "Custom:")
+    await svc.embed_query("违约")
+    assert seen[-1] == ["Custom: 违约"]
+
+
+def test_read_alias_drift_and_missing_explicit_write_alias_refused(monkeypatch):
+    """Kills I1 and I-M5: read alias validated distinctly; missing explicit write alias never creates concrete index."""
+    from app.core import elasticsearch as es_mod
+
+    monkeypatch.setattr(settings, "VECTOR_DIMENSION", 1024)
+    monkeypatch.setattr(settings, "ELASTICSEARCH_WRITE_ALIAS", "docmind_kb_write")
+    monkeypatch.setattr(settings, "ELASTICSEARCH_READ_ALIAS", "docmind_kb_read")
+    monkeypatch.setattr(es_mod, "resolve_embedding_model", lambda: "same-model")
+
+    class _PerIndexIndices:
+        def __init__(self, *, write_exists=True, read_exists=True, read_model="same-model"):
+            self.write_exists = write_exists
+            self.read_exists = read_exists
+            self.read_model = read_model
+            self.created = False
+
+        async def exists(self, index=None):
+            if index == "docmind_kb_write":
+                return self.write_exists
+            if index == "docmind_kb_read":
+                return self.read_exists
+            return False
+
+        async def create(self, **kwargs):
+            self.created = True
+
+        async def get_mapping(self, index=None):
+            model = "same-model" if index == "docmind_kb_write" else self.read_model
+            return {
+                f"phys_{index}": {
+                    "mappings": {
+                        "_meta": {"embedding_model": model, "vector_dimension": 1024},
+                        "properties": {
+                            "embedding": {"dims": 1024},
+                            "knowledge_base_id": {"type": "keyword"},
+                            "acl_principals": {"type": "keyword"},
+                        },
+                    }
+                }
+            }
+
+        async def count(self, index=None):
+            return {"count": 0}
+
+    # Read alias drift raises IndexConfigError even when write alias is valid
+    drift_indices = _PerIndexIndices(read_model="drifted-model")
+    with pytest.raises(es_mod.IndexConfigError, match="drifted-model"):
+        _run(es_mod._create_index_if_not_exists(SimpleNamespace(indices=drift_indices)))
+
+    # Missing read alias warns without creating a concrete index
+    missing_read = _PerIndexIndices(read_exists=False)
+    _run(es_mod._create_index_if_not_exists(SimpleNamespace(indices=missing_read)))
+    assert missing_read.created is False
+
+    # Missing explicit write alias refuses to auto-create concrete index (I1)
+    missing_write = _PerIndexIndices(write_exists=False)
+    with pytest.raises(es_mod.IndexConfigError, match="docmind_kb_write"):
+        _run(es_mod._create_index_if_not_exists(SimpleNamespace(indices=missing_write)))
+    assert missing_write.created is False

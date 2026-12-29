@@ -1074,7 +1074,10 @@ async def put_document_authorized_users(
         existing = set(
             (
                 await db.execute(
-                    sa_select(DocumentAcl.subject_id).where(DocumentAcl.document_id == document_id)
+                    sa_select(DocumentAcl.subject_id).where(
+                        DocumentAcl.document_id == document_id,
+                        DocumentAcl.subject_type == "user",
+                    )
                 )
             )
             .scalars()
@@ -1086,6 +1089,7 @@ async def put_document_authorized_users(
             await db.execute(
                 sa_delete(DocumentAcl).where(
                     DocumentAcl.document_id == document_id,
+                    DocumentAcl.subject_type == "user",
                     DocumentAcl.subject_id.in_(to_remove),
                 )
             )
@@ -1098,7 +1102,71 @@ async def put_document_authorized_users(
                     subject_id=uid,
                 )
             )
-        await db.commit()
+        from app.services.document_acl import (
+            build_document_acl_principals,
+            sync_document_acl_in_es,
+        )
+
+        old_principals = build_document_acl_principals(
+            doc.organization_id, doc.visibility, doc.uploaded_by, existing
+        )
+        new_principals = build_document_acl_principals(
+            doc.organization_id, doc.visibility, doc.uploaded_by, wanted
+        )
+        strict_acl_sync = bool(getattr(settings, "ES_IN_PLACE_ACL_ENABLED", False))
+        # C3: flush before touching ES so FK/unique violations abort cleanly without ES divergence.
+        await db.flush()
+        try:
+            synced = await sync_document_acl_in_es(
+                document_id,
+                new_principals,
+                strict=strict_acl_sync,
+            )
+        except Exception:
+            await db.rollback()
+            if strict_acl_sync:
+                from app.core.log_safety import log_safe
+
+                granted_added = set(new_principals) - set(old_principals)
+                if granted_added:
+                    comp_ok = await sync_document_acl_in_es(
+                        document_id,
+                        old_principals,
+                        strict=False,
+                        skip_if_uninitialized=False,
+                        require_no_conflicts=True,
+                    )
+                    if not comp_ok:
+                        logger.error(
+                            "文档授权 ES 严格同步失败且补偿回滚失败，可能存在部分授权漂移，请立即对账（document_id=%s）",
+                            log_safe(document_id),
+                        )
+                else:
+                    logger.error(
+                        "文档授权 ES 严格同步失败，已回滚 DB；若存在部分批次写入请立即对账（document_id=%s）",
+                        log_safe(document_id),
+                    )
+            raise
+        try:
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            if synced:
+                comp_ok = await sync_document_acl_in_es(
+                    document_id,
+                    old_principals,
+                    strict=False,
+                    skip_if_uninitialized=False,
+                    require_no_conflicts=True,
+                )
+                if not comp_ok:
+                    from app.core.log_safety import log_safe
+
+                    logger.error(
+                        "文档授权 DB 提交失败且 ES 补偿回滚失败，请立即对账（document_id=%s）",
+                        log_safe(document_id),
+                    )
+            raise
 
         # ACL 撤权/授权后必须让旧检索与答案缓存退出命中：无 viewer 的组织级
         # 条目此前只靠 TTL 过期，撤权后仍可能命中含私有 chunk 的结果。

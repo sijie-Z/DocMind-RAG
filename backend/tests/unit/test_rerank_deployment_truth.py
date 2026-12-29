@@ -252,3 +252,196 @@ def test_health_and_readyz_endpoints_include_reranker(monkeypatch):
     assert ready_body["rerank_provider"] == "zhipu"
     assert ready_body["rerank_degraded"] is False
     assert ready_body["reranker"]["model"] == "rerank"
+
+
+@pytest.mark.asyncio
+async def test_missing_local_deps_never_silently_calls_llm_by_default(monkeypatch):
+    """ADR-009 D3：缺本地依赖且未配专用 Rerank API 时，默认不得静默调昂贵对话模型。"""
+    _isolate(monkeypatch, missing=["torch", "sentence_transformers"])
+    monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", "sk-test")
+    assert getattr(settings, "RERANK_ALLOW_LLM_FALLBACK", None) is False
+
+    status = rerank_runtime_status()
+    assert status["provider"] == "degraded"
+    assert status["rerank_degraded"] is True
+    assert "llm_fallback_disabled" in (status["reason"] or "")
+
+    class _SpyClient:
+        def with_options(self, **kwargs):
+            raise AssertionError("must not call chat LLM by default")
+
+    hits = _hits()
+    ordered, info = await rerank("alpha", hits, llm_client=_SpyClient())
+    assert ordered is hits
+    assert info["status"] == "degraded"
+    assert info["provider"] == "degraded"
+    assert info["attempts"][-1] == {
+        "path": "llm",
+        "ok": False,
+        "reason": "llm_fallback_disabled",
+    }
+
+
+@pytest.mark.asyncio
+async def test_explicit_llm_fallback_opt_in_calls_llm(monkeypatch):
+    """显式开启 RERANK_ALLOW_LLM_FALLBACK=True 时才允许走 LLM 后备。"""
+    _isolate(monkeypatch, missing=["torch", "sentence_transformers"])
+    monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", "sk-test")
+    monkeypatch.setattr(settings, "RERANK_ALLOW_LLM_FALLBACK", True)
+
+    status = rerank_runtime_status()
+    assert status["provider"] == "llm"
+    assert status["rerank_degraded"] is False
+
+    async def _fake_llm(query, candidates, top_n, llm_client):
+        return list(reversed(candidates)), None
+
+    monkeypatch.setattr(reranker_module, "_rerank_llm", _fake_llm)
+    ordered, info = await rerank("alpha", _hits(), llm_client=object())
+    assert info["status"] == "ok"
+    assert info["provider"] == "llm"
+    assert [h["chunk_id"] for h in ordered] == ["b", "a"]
+
+
+@pytest.mark.asyncio
+async def test_rerank_api_url_trailing_rerank_not_duplicated_and_score_fallback(monkeypatch):
+    """专用 Rerank API URL 已含 /rerank 时不重复拼接，且兼容 data/score 与索引去重。"""
+    import sys
+    import types
+
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "RERANK_API_URL", "https://api.siliconflow.cn/v1/rerank")
+    monkeypatch.setattr(settings, "RAG_RERANK_API_KEY", None)
+    monkeypatch.setattr(settings, "RAG_RERANK_API_URL", None)
+
+    captured_urls: list[str] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "data": [
+                    {"index": 1, "score": 0.91},
+                    {"index": 1, "score": 0.5},  # duplicate index ignored
+                    {"index": 0, "score": 0.22},
+                ]
+            }
+
+    class _FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None, timeout=None):
+            captured_urls.append(url)
+            return _FakeResp()
+
+    monkeypatch.setitem(sys.modules, "httpx", types.SimpleNamespace(AsyncClient=_FakeClient))
+
+    ordered, reason = await reranker_module._rerank_zhipu("alpha", _hits(), top_n=2)
+    assert reason is None
+    assert captured_urls == ["https://api.siliconflow.cn/v1/rerank"]
+    assert [h["chunk_id"] for h in ordered] == ["b", "a"]
+    assert ordered[0]["rerank_score"] == pytest.approx(0.91)
+    assert ordered[1]["rerank_score"] == pytest.approx(0.22)
+
+
+@pytest.mark.asyncio
+async def test_rerank_api_edge_cases_scores_indices_and_urls(monkeypatch):
+    """Kills surviving mutations: results=[] vs None, score=0.0, bool/NaN/Inf, invalid idx, query string URL."""
+    import sys
+    import types
+
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "RAG_RERANK_API_KEY", None)
+    monkeypatch.setattr(settings, "RAG_RERANK_API_URL", None)
+
+    def _mock_httpx(payload, urls):
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return payload
+
+        class _Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, headers=None, json=None, timeout=None):
+                urls.append(url)
+                return _Resp()
+
+        monkeypatch.setitem(sys.modules, "httpx", types.SimpleNamespace(AsyncClient=_Client))
+
+    # 1. Explicit empty results=[] must NOT fall back to data
+    urls: list[str] = []
+    monkeypatch.setattr(settings, "RERANK_API_URL", "https://api.example.com/v1/")
+    _mock_httpx({"results": [], "data": [{"index": 1, "score": 0.99}]}, urls)
+    ordered, reason = await reranker_module._rerank_zhipu("alpha", _hits(), top_n=2)
+    assert reason is None
+    assert urls == ["https://api.example.com/v1/rerank"]
+    assert [h["chunk_id"] for h in ordered] == ["a", "b"]
+    assert all("rerank_score" not in h for h in ordered)
+
+    # 2. relevance_score=0.0 preserved; relevance_score=None falls back to score; query string preserved
+    urls = []
+    monkeypatch.setattr(settings, "RERANK_API_URL", "https://api.example.com/v1?api-version=1")
+    _mock_httpx(
+        {
+            "results": [
+                {"index": 0, "relevance_score": 0.0, "score": 0.9},
+                {"index": 1, "relevance_score": None, "score": 0.7},
+            ]
+        },
+        urls,
+    )
+    ordered, reason = await reranker_module._rerank_zhipu("alpha", _hits(), top_n=2)
+    assert reason is None
+    assert urls == ["https://api.example.com/v1/rerank?api-version=1"]
+    assert ordered[0]["rerank_score"] == pytest.approx(0.0)
+    assert ordered[1]["rerank_score"] == pytest.approx(0.7)
+
+    # 3. Reject bool/NaN/Inf scores and bool/negative/out-of-range/str indices
+    for bad_score in ("NaN", float("inf"), False, True):
+        urls = []
+        _mock_httpx(
+            {
+                "results": [
+                    {"index": True, "score": 0.99},
+                    {"index": -1, "score": 0.99},
+                    {"index": 99, "score": 0.99},
+                    {"index": "0", "score": 0.99},
+                    {"index": 1, "relevance_score": bad_score},
+                ]
+            },
+            urls,
+        )
+        ordered, reason = await reranker_module._rerank_zhipu("alpha", _hits(), top_n=2)
+        assert reason is None
+        assert [h["chunk_id"] for h in ordered] == ["b", "a"]
+        assert "rerank_score" not in ordered[0]
+        assert "rerank_score" not in ordered[1]
+
+    # 4. Malformed non-list results payload must fail honestly instead of returning status=ok
+    _mock_httpx({"results": "bad"}, [])
+    ordered_bad, reason_bad = await reranker_module._rerank_zhipu("alpha", _hits(), top_n=2)
+    assert ordered_bad is None
+    assert reason_bad == "zhipu_bad_results"
+
+
+def test_runtime_status_local_llm_respects_allow_flag(monkeypatch):
+    _isolate(monkeypatch, missing=["torch", "sentence_transformers"])
+    monkeypatch.setattr(settings, "ENABLE_LOCAL_LLM", True)
+    monkeypatch.setattr(settings, "RERANK_ALLOW_LLM_FALLBACK", False)
+    status_off = rerank_runtime_status()
+    assert status_off["provider"] == "degraded"
+    assert "llm_fallback_disabled" in (status_off["reason"] or "")
+
+    monkeypatch.setattr(settings, "RERANK_ALLOW_LLM_FALLBACK", True)
+    assert rerank_runtime_status()["provider"] == "llm"

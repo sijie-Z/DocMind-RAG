@@ -315,12 +315,11 @@ async def get_system_status(organization_id: int | None = None, **_: Any) -> str
 
     # ES status —— 你所在组织的已索引 chunk 数（共享索引，按 organization_id 过滤）
     try:
-        from app.core.config import settings
-        from app.core.elasticsearch import es_client
+        from app.core.elasticsearch import es_client, resolve_read_index_name
 
         if es_client:
             res = await es_client.count(
-                index=settings.ELASTICSEARCH_INDEX_NAME,
+                index=resolve_read_index_name(),
                 query={"bool": {"filter": [{"term": {"organization_id": str(organization_id)}}]}},
             )
             status["elasticsearch"] = {

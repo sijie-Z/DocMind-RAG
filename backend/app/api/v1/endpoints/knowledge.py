@@ -89,14 +89,14 @@ async def _diagnose_empty_results(organization_id: int) -> tuple[str, int | None
       `ok`           —— 你所在组织索引里有数据，只是这次没匹配到
       `unknown`      —— 诊断本身失败（不掩盖，如实报）
     """
-    from app.core.elasticsearch import get_index_error
+    from app.core.elasticsearch import get_index_error, resolve_read_index_name
 
     if get_index_error():
         return "index_error", None
     try:
         client = await get_elasticsearch()
         res = await client.count(
-            index=settings.ELASTICSEARCH_INDEX_NAME,
+            index=resolve_read_index_name(),
             query={"bool": {"filter": [{"term": {"organization_id": str(organization_id)}}]}},
         )
         n = int(res.get("count", 0))

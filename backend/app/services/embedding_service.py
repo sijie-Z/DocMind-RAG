@@ -88,6 +88,47 @@ def resolve_embedding_config() -> EmbeddingConfig:
     )
 
 
+_QWEN3_QUERY_INSTRUCTION = (
+    "Instruct: Given a search query, retrieve relevant passages that answer the query\nQuery: "
+)
+_BGE_ZH_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
+_E5_QUERY_INSTRUCTION = "query: "
+
+
+def resolve_query_instruction(model: str, explicit_instruction: str | None = None) -> str:
+    """Resolve query-side asymmetric instruction prefix for known embedding model families."""
+    if explicit_instruction is not None:
+        return explicit_instruction
+    lower = (model or "").strip().lower()
+    if "qwen3-embedding" in lower or "qwen3_embedding" in lower:
+        return _QWEN3_QUERY_INSTRUCTION
+    if "bge-" in lower and "-zh" in lower:
+        return _BGE_ZH_QUERY_INSTRUCTION
+    if lower.startswith("e5-") or "/e5-" in lower or "multilingual-e5" in lower:
+        return _E5_QUERY_INSTRUCTION
+    return ""
+
+
+def format_query_for_embedding(
+    text: str, model: str, explicit_instruction: str | None = None
+) -> str:
+    """Format a retrieval query with model-specific instruction without mutating document text."""
+    raw = (text or "").replace("\r\n", "\n")
+    if not raw.strip():
+        return ""
+    prefix = resolve_query_instruction(model, explicit_instruction)
+    if not prefix or not prefix.strip():
+        return raw.replace("\n", " ")
+    leading = raw.lstrip()
+    if leading.startswith(prefix):
+        body = leading[len(prefix) :].replace("\n", " ")
+        return f"{prefix}{body}" if body.strip() else ""
+    cleaned = raw.replace("\n", " ")
+    if prefix.endswith((" ", "\n", "\t", "：")):
+        return f"{prefix}{cleaned}"
+    return f"{prefix} {cleaned}"
+
+
 class EmbeddingService:
     def __init__(self, config: EmbeddingConfig | None = None):
         cfg = config or resolve_embedding_config()
@@ -307,10 +348,14 @@ class EmbeddingService:
 
     async def embed_query(self, text: str) -> list[float]:
         """检索期单条 embedding —— 与索引期共用同一 client/model/维度校验。"""
-        cleaned = (text or "").replace("\n", " ")
-        if not cleaned.strip():
+        formatted = format_query_for_embedding(
+            text,
+            self.model,
+            getattr(settings, "EMBEDDING_QUERY_INSTRUCTION", None),
+        )
+        if not formatted:
             return []
-        vectors = await self._embed_batch_with_retry([cleaned])
+        vectors = await self._embed_batch_with_retry([formatted])
         return vectors[0] if vectors else []
 
     async def probe(self) -> int:

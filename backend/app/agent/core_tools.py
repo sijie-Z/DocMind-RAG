@@ -282,7 +282,7 @@ async def search_knowledge_base(
             top_k=min(top_k, 20),
             document_ids=document_ids,
             search_mode="hybrid",
-            **({"viewer_user_id": user_id} if user_id else {}),
+            **({"viewer_user_id": user_id} if user_id is not None else {}),
         )
     except SourceProvenanceUnavailableError as e:
         return _provenance_failure(e)
@@ -442,25 +442,36 @@ async def _vector_search_impl(
     if not query_vector:
         return "Embedding service unavailable."
 
-    from app.core.elasticsearch import ElasticsearchTools
-    from app.rag.context_compressor import compress, get_prompt_text
-
     # issue #509 评审修正：规范入口同时暴露 document_ids，vector 模式不得静默
     # 丢弃它（否则“限定这些文档”实际变成全组织检索）。
     # 与主检索共用 build_retrieval_filters：停用文档在 Agent 纯向量模式下同样
     # 不得召回（此前自建 filters 漏了启停过滤，与 hybrid 口径不一致）。
+    from app.core.config import settings
+    from app.core.elasticsearch import ElasticsearchTools
+    from app.rag.context_compressor import compress, get_prompt_text
     from app.rag.retriever import _HIT_SOURCE_FIELDS, build_retrieval_filters
 
-    filters: list[dict[str, Any]] = build_retrieval_filters(organization_id, document_ids)
-    # 私有文档 ACL：向量臂自建 filters，必须显式带 viewer 可见集
-    if viewer_user_id:
-        from app.core.database import AsyncSessionLocal
-        from app.services.document_acl import get_blocked_document_ids
+    # 私有文档 ACL：向量臂自建 filters，必须显式带 viewer 可见集（含 viewer_user_id=0）
+    if viewer_user_id is not None and bool(getattr(settings, "ES_IN_PLACE_ACL_ENABLED", False)):
+        from app.services.document_acl import viewer_acl_principals
 
-        async with AsyncSessionLocal() as acl_session:
-            blocked = await get_blocked_document_ids(acl_session, organization_id, viewer_user_id)
-        if blocked:
-            filters.append({"bool": {"must_not": [{"terms": {"document_id": blocked}}]}})
+        filters: list[dict[str, Any]] = build_retrieval_filters(
+            organization_id,
+            document_ids,
+            acl_principals=viewer_acl_principals(organization_id, viewer_user_id),
+        )
+    else:
+        filters = build_retrieval_filters(organization_id, document_ids)
+        if viewer_user_id is not None:
+            from app.core.database import AsyncSessionLocal
+            from app.services.document_acl import get_blocked_document_ids
+
+            async with AsyncSessionLocal() as acl_session:
+                blocked = await get_blocked_document_ids(
+                    acl_session, organization_id, viewer_user_id
+                )
+            if blocked:
+                filters.append({"bool": {"must_not": [{"terms": {"document_id": blocked}}]}})
 
     es_query = {
         "size": top_k,

@@ -501,16 +501,32 @@ class RAGPipeline:
                     return cached, debug_info
                 RAG_CACHE_MISSES.inc()
 
-            # 文档级 ACL：仅在精确缓存未命中后解析（缓存键已含 viewer ACL 指纹 +
-            # acl_generation，命中路径无需 DB 扫描）。未命中时解析的 blocked_ids
-            # 只用于本次检索；结果写回 viewer 分域键，绝不进入共享键。
+            # 文档级 ACL / 知识库过滤：优先按 ES v2 原位字段开关决定是否跳过 DB 扫描；
+            # 默认关闭时逐字保持旧路径（blocked_ids + resolve_knowledge_base_document_ids）。
             blocked_ids: list[str] = []
             acl_enabled = viewer_user_id is not None
             kb_scoped = bool(knowledge_base_id)
-            if acl_enabled or metadata_filters or knowledge_base_id:
+            use_in_place_acl = acl_enabled and bool(
+                getattr(settings, "ES_IN_PLACE_ACL_ENABLED", False)
+            )
+            use_in_place_kb = kb_scoped and bool(
+                getattr(settings, "ES_IN_PLACE_KB_FILTER_ENABLED", False)
+            )
+            in_place_acl_principals: list[str] | None = None
+            in_place_kb_id: str | None = None
+            if use_in_place_acl and viewer_user_id is not None:
+                from app.services.document_acl import viewer_acl_principals
+
+                in_place_acl_principals = viewer_acl_principals(organization_id, viewer_user_id)
+
+            need_filter_db = (
+                (acl_enabled and not use_in_place_acl) or bool(metadata_filters) or kb_scoped
+            )
+            if need_filter_db:
                 from app.core.database import AsyncSessionLocal
                 from app.rag.knowledge_base_filter import (
                     resolve_knowledge_base_document_ids,
+                    verify_knowledge_base_exists,
                 )
                 from app.rag.metadata_filter import (
                     _NO_MATCH,
@@ -520,7 +536,7 @@ class RAGPipeline:
                 from app.services.document_acl import get_blocked_document_ids
 
                 async with AsyncSessionLocal() as session:
-                    if acl_enabled:
+                    if acl_enabled and not use_in_place_acl:
                         blocked_ids = await get_blocked_document_ids(
                             session, organization_id, viewer_user_id
                         )
@@ -538,25 +554,45 @@ class RAGPipeline:
                             return [], debug_info
                         document_ids = narrowed
                     if knowledge_base_id:
-                        # 知识库只是另一种收窄：跨组织/空库返回 []，走同一个早退分支。
-                        kb_ids = await resolve_knowledge_base_document_ids(
-                            session, organization_id, knowledge_base_id
-                        )
-                        narrowed = intersect_document_ids(document_ids, kb_ids)
-                        if narrowed is _NO_MATCH:
+                        if use_in_place_kb:
+                            kb_exists = await verify_knowledge_base_exists(
+                                session, organization_id, knowledge_base_id
+                            )
+                            if not kb_exists:
+                                if debug and debug_info is not None:
+                                    debug_info["knowledge_base_filter"] = {
+                                        "knowledge_base_id": knowledge_base_id,
+                                        "mode": "in_place_es",
+                                        "matched_document_ids": [],
+                                    }
+                                await _write_negative_cache()
+                                return [], debug_info
+                            in_place_kb_id = knowledge_base_id
                             if debug and debug_info is not None:
                                 debug_info["knowledge_base_filter"] = {
                                     "knowledge_base_id": knowledge_base_id,
-                                    "matched_document_ids": [],
+                                    "mode": "in_place_es",
                                 }
-                            await _write_negative_cache()
-                            return [], debug_info
-                        document_ids = narrowed
-                        if debug and debug_info is not None:
-                            debug_info["knowledge_base_filter"] = {
-                                "knowledge_base_id": knowledge_base_id,
-                                "matched_document_ids": list(document_ids or []),
-                            }
+                        else:
+                            # 知识库只是另一种收窄：跨组织/空库返回 []，走同一个早退分支。
+                            kb_ids = await resolve_knowledge_base_document_ids(
+                                session, organization_id, knowledge_base_id
+                            )
+                            narrowed = intersect_document_ids(document_ids, kb_ids)
+                            if narrowed is _NO_MATCH:
+                                if debug and debug_info is not None:
+                                    debug_info["knowledge_base_filter"] = {
+                                        "knowledge_base_id": knowledge_base_id,
+                                        "matched_document_ids": [],
+                                    }
+                                await _write_negative_cache()
+                                return [], debug_info
+                            document_ids = narrowed
+                            if debug and debug_info is not None:
+                                debug_info["knowledge_base_filter"] = {
+                                    "knowledge_base_id": knowledge_base_id,
+                                    "matched_document_ids": list(document_ids or []),
+                                }
 
             # SemanticCache 是轻量命名空间配置；真实实例按本次 mode 选择，
             # 测试替身/自定义实现保持原对象。避免 strict 子集写入 compat 域。
@@ -706,10 +742,19 @@ class RAGPipeline:
             # 只保留子查询索引和异常，不留存/回显查询原文（可能含个人信息/凭据）。
             failed_sub_queries: list[tuple[int, BaseException]] = []
             degraded_reasons: list[str] = []
-            # F5 兼容：仅在显式关闭时向 retriever 传新关键字。
-            retrieve_kwargs: dict[str, bool] = (
+            # F5 兼容：仅在显式关闭改写或开启 ES v2 原位过滤时向 retriever 传新关键字，
+            # 确保未接 **kwargs 的既有单测替身签名保持兼容。
+            retrieve_kwargs: dict[str, Any] = (
                 {} if enable_llm_rewrite else {"enable_llm_rewrite": False}
             )
+            if in_place_kb_id is not None:
+                retrieve_kwargs["knowledge_base_id"] = in_place_kb_id
+            if in_place_acl_principals is not None:
+                retrieve_kwargs["acl_principals"] = in_place_acl_principals
+            if (
+                in_place_kb_id is not None or in_place_acl_principals is not None
+            ) and viewer_user_id is not None:
+                retrieve_kwargs["viewer_user_id"] = viewer_user_id
             for sq_index, sq in enumerate(sub_queries):
                 sq_result = []
                 sq_error: BaseException | None = None

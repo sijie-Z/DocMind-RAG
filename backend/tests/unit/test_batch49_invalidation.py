@@ -136,7 +136,9 @@ class _FakeSession:
         return False
 
     async def execute(self, _stmt):
-        return MagicMock()
+        res = MagicMock()
+        res.first.return_value = None
+        return res
 
     def add_all(self, rows) -> None:
         self.added.extend(rows)
