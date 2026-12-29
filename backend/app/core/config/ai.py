@@ -298,6 +298,8 @@ class AISettings(BaseSettings):
     # legacy 检索文本永不作为证据展示/导出。compat 仅为显式迁移开关——它仍会
     # 输出 ``legacy_unverified`` 标记，绝不冒充原文。默认 strict。
     RAG_SOURCE_PROVENANCE_MODE: Literal["compat", "strict"] = "strict"
+    # Phase 3A (ADR-009 D5)：逐断言引用核验开关（纯规则核验，零额外 LLM 调用）。
+    RAG_CLAIM_GROUNDING_ENABLED: bool = True
 
     # Query rewrite (multi-query expansion)
     RAG_ENABLE_QUERY_REWRITE: bool = True

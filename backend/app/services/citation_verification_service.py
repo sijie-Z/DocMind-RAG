@@ -144,6 +144,10 @@ _PARENT_KEYS = (
     "context_source",
     "parent_original_text",
     "parent_truncated",
+    "anchor_bboxes",
+    "anchorBboxes",
+    "section_path",
+    "sectionPath",
 )
 
 
@@ -371,9 +375,17 @@ async def verify_retrieval_results(
                 verified_result["start_pos"] = state_for_result.get("start_pos")
             if state_for_result.get("end_pos") is not None:
                 verified_result["end_pos"] = state_for_result.get("end_pos")
-            # Never trust parent/context fields from the retrieval snapshot.
+            # Never trust parent/context/bbox fields from the retrieval snapshot.
             for key in _PARENT_KEYS:
                 verified_result.pop(key, None)
+            from app.services.document_preview import normalize_anchor_bboxes
+
+            auth_section_path = state_for_result.get("section_path")
+            if auth_section_path:
+                verified_result["section_path"] = str(auth_section_path)
+            auth_bboxes = normalize_anchor_bboxes(state_for_result.get("anchor_bboxes"))
+            if auth_bboxes:
+                verified_result["anchor_bboxes"] = auth_bboxes
             verified_result["citation_verification"] = "verified"
             verified_results.append(verified_result)
 

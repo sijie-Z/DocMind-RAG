@@ -1092,6 +1092,8 @@ async def get_conversation(
                         msg_dict["sources"] = meta["sources"]
                     if "is_cached" in meta:
                         msg_dict["isCached"] = meta["is_cached"]
+                    if isinstance(meta.get("claim_grounding"), dict):
+                        msg_dict["claimGrounding"] = meta["claim_grounding"]
             formatted_messages.append(msg_dict)
 
         # 批次 66：历史引用按当前 chunk hash/版本标注 stale；旧记录显式
@@ -1351,17 +1353,18 @@ async def websocket_endpoint(
                                 )
                             elif event.type == "message":
                                 ws_sample_message = event
+                                ws_msg_payload: dict = {
+                                    "type": "message",
+                                    "content": event.content,
+                                    "conversationId": event.conversation_id,
+                                    "messageId": event.message_id,
+                                    "sources": event.sources,
+                                    "is_cached": event.is_cached,
+                                }
+                                if event.claim_grounding is not None:
+                                    ws_msg_payload["claimGrounding"] = event.claim_grounding
                                 await manager.send_personal_message(
-                                    json.dumps(
-                                        {
-                                            "type": "message",
-                                            "content": event.content,
-                                            "conversationId": event.conversation_id,
-                                            "messageId": event.message_id,
-                                            "sources": event.sources,
-                                            "is_cached": event.is_cached,
-                                        }
-                                    ),
+                                    json.dumps(ws_msg_payload),
                                     websocket,
                                 )
                             elif event.type == "warning":
@@ -1399,17 +1402,20 @@ async def websocket_endpoint(
                                     event = queue.get_nowait()
                                     if event.type == "message":
                                         ws_sample_message = event
+                                        ws_drain_payload: dict = {
+                                            "type": "message",
+                                            "content": event.content,
+                                            "conversationId": event.conversation_id,
+                                            "messageId": event.message_id,
+                                            "sources": event.sources,
+                                            "is_cached": event.is_cached,
+                                        }
+                                        if event.claim_grounding is not None:
+                                            ws_drain_payload["claimGrounding"] = (
+                                                event.claim_grounding
+                                            )
                                         await manager.send_personal_message(
-                                            json.dumps(
-                                                {
-                                                    "type": "message",
-                                                    "content": event.content,
-                                                    "conversationId": event.conversation_id,
-                                                    "messageId": event.message_id,
-                                                    "sources": event.sources,
-                                                    "is_cached": event.is_cached,
-                                                }
-                                            ),
+                                            json.dumps(ws_drain_payload),
                                             websocket,
                                         )
                                     elif event.type == "warning":
@@ -2279,16 +2285,16 @@ async def chat_stream_endpoint(
                             yield await emitter.emit("chunk", sse_data)
                         elif event.type == "message":
                             sample_message = event
-                            yield await emitter.emit(
-                                "message",
-                                {
-                                    "content": event.content,
-                                    "conversationId": event.conversation_id,
-                                    "messageId": event.message_id,
-                                    "sources": event.sources,
-                                    "is_cached": event.is_cached,
-                                },
-                            )
+                            sse_msg_payload: dict = {
+                                "content": event.content,
+                                "conversationId": event.conversation_id,
+                                "messageId": event.message_id,
+                                "sources": event.sources,
+                                "is_cached": event.is_cached,
+                            }
+                            if event.claim_grounding is not None:
+                                sse_msg_payload["claimGrounding"] = event.claim_grounding
+                            yield await emitter.emit("message", sse_msg_payload)
                         elif event.type == "warning":
                             # 回答已生成但落库失败：如实告知，不静默。
                             # 批次五十九：结构化降级/引用字段由统一投影给出。
@@ -2307,16 +2313,16 @@ async def chat_stream_endpoint(
                                 event = queue.get_nowait()
                                 if event.type == "message":
                                     sample_message = event
-                                    yield await emitter.emit(
-                                        "message",
-                                        {
-                                            "content": event.content,
-                                            "conversationId": event.conversation_id,
-                                            "messageId": event.message_id,
-                                            "sources": event.sources,
-                                            "is_cached": event.is_cached,
-                                        },
-                                    )
+                                    sse_drain_payload: dict = {
+                                        "content": event.content,
+                                        "conversationId": event.conversation_id,
+                                        "messageId": event.message_id,
+                                        "sources": event.sources,
+                                        "is_cached": event.is_cached,
+                                    }
+                                    if event.claim_grounding is not None:
+                                        sse_drain_payload["claimGrounding"] = event.claim_grounding
+                                    yield await emitter.emit("message", sse_drain_payload)
                                 elif event.type == "warning":
                                     yield await emitter.emit(
                                         "warning", rag_warning_sse_payload(event)

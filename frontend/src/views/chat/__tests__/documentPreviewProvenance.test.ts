@@ -125,3 +125,95 @@ describe('DocumentPreviewModal 在新页打开', () => {
     expect(wrapper.emitted('openInPage')).toHaveLength(1)
   })
 })
+
+/**
+ * 变异点（Phase 3A PDF bbox 分屏高亮抽屉）：
+ * - 未按当前 pageNumber 过滤 anchorBboxes → 误绘制跨页高亮框；
+ * - 未 clamp [0, 1] 百分比定位 → 叠框溢出 PDF 画布；
+ * - 未校验 PNG base64 内容 → 恶意字符串注入 <img src=...>；
+ * - 视图切换 / 缩放 / 翻页未生效或未 emit changePage → 抽屉交互失效；
+ * - anchorBboxes 为空时伪造高亮框或缺失诚实提示 → 误导用户。
+ */
+describe('DocumentPreviewModal Phase 3A PDF bbox 分屏高亮抽屉', () => {
+  const samplePdfImage = {
+    document_id: 'doc-pdf',
+    page_number: 2,
+    page_count: 5,
+    width: 1000,
+    height: 1400,
+    content_type: 'image/png' as const,
+    image_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+  }
+
+  it('仅渲染匹配当前页码的归一化 bbox 高亮框并展示章节路径面包屑', async () => {
+    const wrapper = await mountModal({
+      doc: { id: 'doc-pdf', filename: 'contract.pdf', file_type: 'pdf' },
+      content: '违约金为 5%',
+      textProvenance: 'parser_original',
+      pageNumber: 2,
+      sectionPath: '第三章 > 第五条',
+      pdfPageImage: samplePdfImage,
+      anchorBboxes: [
+        { page: 2, x0: 0.1, y0: 0.2, x1: 0.6, y1: 0.25 },
+        { page: 3, x0: 0.1, y0: 0.4, x1: 0.8, y1: 0.45 }, // other page -> hidden
+        { page: 2, x0: -0.2, y0: 0.8, x1: 1.5, y1: 0.9 }, // clamped
+      ],
+    })
+
+    expect(wrapper.find('[data-testid="preview-section-path"]').text()).toContain('第三章 > 第五条')
+    expect(wrapper.find('[data-testid="pdf-bbox-stage"]').exists()).toBe(true)
+    const boxes = wrapper.findAll('[data-testid="pdf-bbox-highlight"]')
+    expect(boxes).toHaveLength(2)
+    expect(boxes[0].attributes('style')).toContain('left: 10%')
+    expect(boxes[0].attributes('style')).toContain('top: 20%')
+    expect(boxes[0].attributes('style')).toContain('width: 50%')
+    expect(boxes[0].attributes('style')).toContain('height: 5%')
+    expect(boxes[1].attributes('style')).toContain('left: 0%')
+    expect(boxes[1].attributes('style')).toContain('width: 100%')
+  })
+
+  it('支持视图切换（split/pdf/text）、缩放与翻页事件', async () => {
+    const wrapper = await mountModal({
+      doc: { id: 'doc-pdf', filename: 'contract.pdf', file_type: 'pdf' },
+      content: '合同正文',
+      textProvenance: 'parser_original',
+      pageNumber: 2,
+      pdfPageImage: samplePdfImage,
+      anchorBboxes: [],
+    })
+
+    expect(wrapper.find('[data-testid="preview-view-mode"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="pdf-no-bbox-hint"]').exists()).toBe(true)
+
+    await wrapper.find('[data-testid="pdf-page-next"]').trigger('click')
+    expect(wrapper.emitted('changePage')?.[0]).toEqual([3])
+    await wrapper.find('[data-testid="pdf-page-prev"]').trigger('click')
+    expect(wrapper.emitted('changePage')?.[1]).toEqual([1])
+
+    await wrapper.find('[data-testid="pdf-zoom-in"]').trigger('click')
+    expect(wrapper.find('[data-testid="pdf-zoom-value"]').text()).toContain('125%')
+    await wrapper.find('[data-testid="pdf-zoom-out"]').trigger('click')
+    expect(wrapper.find('[data-testid="pdf-zoom-value"]').text()).toContain('100%')
+
+    await wrapper.find('[data-testid="preview-mode-text"]').trigger('click')
+    expect(wrapper.find('[data-testid="pdf-bbox-stage"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="preview-mode-pdf"]').trigger('click')
+    expect(wrapper.find('[data-testid="pdf-bbox-stage"]').exists()).toBe(true)
+  })
+
+  it('拒绝非法非 base64 图片载荷（XSS 守门）', async () => {
+    const wrapper = await mountModal({
+      doc: { id: 'doc-pdf', filename: 'contract.pdf', file_type: 'pdf' },
+      content: '合同正文',
+      textProvenance: 'parser_original',
+      pageNumber: 2,
+      pdfPageImage: {
+        ...samplePdfImage,
+        image_base64: '" onerror="alert(1)',
+      },
+    })
+
+    expect(wrapper.find('img').exists()).toBe(false)
+  })
+})
+

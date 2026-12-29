@@ -346,3 +346,151 @@ def test_100_citation_validation_p95_increment_under_20ms():
     p95 = ordered[max(0, int(len(ordered) * 0.95) - 1)]
     # 校验必须远低于 20ms；固定阈值覆盖 CI 抖动，同时能抓住 O(n²)/重复 DB 查询。
     assert p95 < 0.020, f"100 条引用校验 P95={p95 * 1000:.2f}ms ≥ 20ms"
+
+
+# ── Phase 3A: Claim-Level Grounding 逐断言证据核验 ──────────────────────────
+
+
+def test_claim_grounding_supported_zh_and_en():
+    from app.rag.claim_grounding import verify_answer_claims
+
+    sources = [
+        {
+            "rank": 1,
+            "verified": True,
+            "stale": False,
+            "textProvenance": "parser_original",
+            "quote": "合同约定逾期违约金为每日合同总额的5%，且最高不超过20%。",
+        },
+        {
+            "rank": 2,
+            "verified": True,
+            "stale": False,
+            "textProvenance": "parser_original",
+            "quote": "The Vendor shall deliver the software package within 30 calendar days.",
+        },
+    ]
+    answer = (
+        "逾期违约金为每日合同总额的5%，最高不超过20% [1]。"
+        "The vendor must deliver the software package within 30 calendar days [2]."
+    )
+    out = verify_answer_claims(answer, sources, mode="strict")
+    assert out["status"] == "verified"
+    assert out["total_claims"] == 2
+    assert out["supported_count"] == 2
+    assert out["partial_count"] == 0
+    assert out["unsupported_count"] == 0
+    assert out["truncated"] is False
+    assert all(
+        item["status"] == "supported" and item["reason"] == "grounded" for item in out["claims"]
+    )
+
+    post_punct = verify_answer_claims(
+        "合同约定逾期违约金为每日合同总额的5%。[1]", sources, mode="strict"
+    )
+    assert post_punct["total_claims"] == 1
+    assert post_punct["claims"][0]["cited_ranks"] == [1]
+    assert post_punct["claims"][0]["status"] == "supported"
+
+
+def test_claim_grounding_numeric_mismatch_overrides_high_lexical_overlap():
+    from app.rag.claim_grounding import extract_factual_anchors, verify_answer_claims
+
+    assert "15%" in extract_factual_anchors("逾期违约金为15% [1]")
+    sources = [
+        {
+            "rank": 1,
+            "verified": True,
+            "stale": False,
+            "textProvenance": "parser_original",
+            "quote": "逾期违约金为合同总额的5%，甲方可按周扣款。",
+        }
+    ]
+    out = verify_answer_claims(
+        "逾期违约金为合同总额的15%，甲方可按周扣款 [1]。", sources, mode="strict"
+    )
+    assert out["status"] == "unverified"
+    assert out["claims"][0]["status"] == "unsupported"
+    assert out["claims"][0]["reason"] == "numeric_mismatch"
+    assert "15%" in out["claims"][0]["unmatched_anchors"]
+
+    cjk_num_sources = [
+        {
+            "rank": 1,
+            "verified": True,
+            "stale": False,
+            "textProvenance": "parser_original",
+            "quote": "乙方需在收到通知后10个工作日内完成整改。",
+        }
+    ]
+    cjk_num_out = verify_answer_claims(
+        "乙方需在收到通知后20个工作日内完成整改 [1]。", cjk_num_sources, mode="strict"
+    )
+    assert cjk_num_out["claims"][0]["status"] == "unsupported"
+    assert cjk_num_out["claims"][0]["reason"] == "numeric_mismatch"
+    assert "20" in cjk_num_out["claims"][0]["unmatched_anchors"]
+
+
+def test_claim_grounding_strict_vs_compat_uncited_and_bad_sources():
+    from app.rag.claim_grounding import verify_answer_claims
+
+    sources = [
+        {
+            "rank": 1,
+            "verified": True,
+            "stale": False,
+            "textProvenance": "parser_original",
+            "quote": "乙方需在收到通知后10个工作日内完成整改。",
+        },
+        {
+            "rank": 2,
+            "verified": False,
+            "stale": False,
+            "textProvenance": "legacy_unverified",
+            "quote": "旧版归档说明提到保密期限为三年。",
+        },
+    ]
+    uncited = "乙方需在收到通知后10个工作日内完成整改。"
+    strict_res = verify_answer_claims(uncited, sources, mode="strict")
+    assert strict_res["claims"][0]["status"] == "unsupported"
+    assert strict_res["claims"][0]["reason"] == "missing_citation"
+
+    compat_res = verify_answer_claims(uncited, sources, mode="compat")
+    assert compat_res["claims"][0]["status"] == "partially_supported"
+    assert compat_res["claims"][0]["reason"] == "uncited_but_matched"
+
+    unverified_res = verify_answer_claims("保密期限为三年 [2]。", sources, mode="strict")
+    assert unverified_res["claims"][0]["status"] == "unsupported"
+    assert unverified_res["claims"][0]["reason"] == "unverified_source"
+
+    invalid_res = verify_answer_claims("不存在的引用条款内容如下 [99]。", sources, mode="strict")
+    assert invalid_res["claims"][0]["status"] == "unsupported"
+    assert invalid_res["claims"][0]["reason"] == "invalid_citation"
+
+
+def test_claim_grounding_skips_code_headings_disclaimers_and_caps_40():
+    from app.rag.claim_grounding import MAX_CLAIMS, split_claims, verify_answer_claims
+
+    assert MAX_CLAIMS == 40
+    trivial = "# 标题\n```python\nx = 1\n```\n好的。\n希望这能帮到您。"
+    assert split_claims(trivial) == []
+    empty_out = verify_answer_claims(trivial, [], mode="strict")
+    assert empty_out["status"] == "no_claims"
+    assert empty_out["total_claims"] == 0
+
+    long_answer = "。".join(f"第{i}条规定乙方应当在{i}日内履行合同义务 [1]" for i in range(1, 55))
+    capped = verify_answer_claims(
+        long_answer,
+        [
+            {
+                "rank": 1,
+                "verified": True,
+                "stale": False,
+                "textProvenance": "parser_original",
+                "quote": "合同义务",
+            }
+        ],
+        mode="strict",
+    )
+    assert capped["total_claims"] == 40
+    assert capped["truncated"] is True

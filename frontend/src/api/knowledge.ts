@@ -1,6 +1,7 @@
 import request from '@/utils/request'
 import type { AxiosResponse } from 'axios'
 import type { ApiResponse } from '@/types/common'
+import type { AnchorBBox } from '@/types/chat'
 
 /**
  * 结构化索引阶段/错误（闭集，后端 app/services/index_progress.py）。
@@ -181,6 +182,8 @@ export interface DocumentChunkPreview {
   start_pos?: number | null
   end_pos?: number | null
   section_title?: string | null
+  section_path?: string | null
+  anchor_bboxes?: AnchorBBox[]
 }
 
 export interface DocumentChunkBrowserItem {

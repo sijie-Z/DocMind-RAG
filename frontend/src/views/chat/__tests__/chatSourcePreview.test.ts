@@ -55,15 +55,21 @@ vi.mock('@/api/knowledge', () => ({
   getDocumentChunk: vi.fn(),
 }))
 
+vi.mock('@/api/documentPreview', () => ({
+  getDocumentPageImage: vi.fn(),
+}))
+
 import ChatPage from '../index.vue'
 import ChatMessages from '../components/ChatMessages.vue'
 import { getDocumentDetail, getDocumentContent, getDocumentChunk } from '@/api/knowledge'
+import { getDocumentPageImage } from '@/api/documentPreview'
 import { useUserStore } from '@/stores/user'
 import type { ChatMessage, KnowledgeSource } from '@/types/chat'
 
 const mockedGetDocument = vi.mocked(getDocumentDetail)
 const mockedGetDocumentContent = vi.mocked(getDocumentContent)
 const mockedGetDocumentChunk = vi.mocked(getDocumentChunk)
+const mockedGetPageImage = vi.mocked(getDocumentPageImage)
 
 // 真实来源形状（chat_service.build_sources_list 逐键对应）：documentId 是文档 id，
 // 无 fileId 键——实现按 fileId 取值会在此精确红（实机曾踩：vitest 自造 fileId 掩盖）。
@@ -243,8 +249,14 @@ const PreviewStub = defineComponent({
     textProvenance: String,
     truncated: Boolean,
     focusText: String,
+    pageNumber: Number,
+    anchorBboxes: Array,
+    sectionPath: String,
+    pdfPageImage: Object,
+    pdfLoading: Boolean,
+    pdfError: String,
   },
-  emits: ['update:show', 'download'],
+  emits: ['update:show', 'download', 'changePage'],
   setup() {
     return () => h('div', { class: 'preview-stub' })
   },
@@ -566,4 +578,163 @@ describe('W2-T7 · chat 页来源卡 → 原文预览接通', () => {
     expect(modal.props('content')).toBe('新文档正文')
     expect(messageSpies.error).not.toHaveBeenCalled()
   })
+
+  it('PDF 来源点击拉取原页图并透传 bbox/sectionPath，快速切页丢弃慢响应', async () => {
+    let resolveSlowPage!: (value: unknown) => void
+    const slowPage = new Promise((resolve) => { resolveSlowPage = resolve })
+    mockedGetDocument.mockResolvedValue({
+      data: { success: true, data: { id: 'doc-pdf', filename: 'contract.pdf', file_type: 'pdf' } },
+    } as never)
+    mockedGetDocumentContent.mockResolvedValue({
+      data: { success: true, data: { content: '全文', text_provenance: 'parser_original' } },
+    } as never)
+    mockedGetDocumentChunk.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          text: '违约金条款',
+          text_provenance: 'parser_original',
+          page_number: 2,
+          section_path: '第三章 > 第五条',
+          anchor_bboxes: [{ page: 2, x0: 0.1, y0: 0.2, x1: 0.7, y1: 0.3 }],
+        },
+      },
+    } as never)
+    mockedGetPageImage.mockImplementation(((_docId: string, page: number) =>
+      page === 2
+        ? slowPage
+        : Promise.resolve({
+            data: {
+              success: true,
+              data: {
+                document_id: 'doc-pdf',
+                page_number: 3,
+                page_count: 5,
+                width: 800,
+                height: 1200,
+                content_type: 'image/png',
+                image_base64: 'iVBORw0KGgo=',
+              },
+            },
+          })) as never)
+
+    const wrapper = await mountChat()
+    wrapper.findComponent(MsgStub).vm.$emit('openSource', {
+      ...SOURCE,
+      documentId: 'doc-pdf',
+      filename: 'contract.pdf',
+      chunkId: 'c1',
+      pageNumber: 2,
+    })
+    await flushPromises()
+    await flushPromises()
+
+    const modal = wrapper.findComponent(PreviewStub)
+    expect(mockedGetPageImage).toHaveBeenCalledWith('doc-pdf', 2, { silent: true })
+    expect(modal.props('sectionPath')).toBe('第三章 > 第五条')
+    expect(modal.props('anchorBboxes')).toEqual([{ page: 2, x0: 0.1, y0: 0.2, x1: 0.7, y1: 0.3 }])
+
+    modal.vm.$emit('changePage', 3)
+    await flushPromises()
+    resolveSlowPage({
+      data: {
+        success: true,
+        data: {
+          document_id: 'doc-pdf',
+          page_number: 2,
+          page_count: 5,
+          width: 800,
+          height: 1200,
+          content_type: 'image/png',
+          image_base64: 'OLD_PAGE_IMG',
+        },
+      },
+    })
+    await flushPromises()
+    expect(modal.props('pageNumber')).toBe(3)
+    expect((modal.props('pdfPageImage') as { page_number?: number })?.page_number).toBe(3)
+  })
 })
+
+/**
+ * 变异点（Phase 3A ChatMessages 逐断言证据核验徽标与面板）：
+ * - 未渲染 claim-grounding-badge 或漏计 supported/partial/unsupported 计数；
+ * - 点击徽标未展开 claim-grounding-panel；
+ * - 面板内点击 [n] 未 emit openSource 定位对应来源。
+ */
+describe('Phase 3A · ChatMessages 逐断言核验徽标与面板', () => {
+  it('显示核验汇总徽标，展开展示每条断言状态并支持点击 [n] 打开来源', async () => {
+    const src1: KnowledgeSource = { ...SOURCE, rank: 1, documentId: 'doc-1', filename: '合同.pdf' }
+    const msg: ChatMessage = {
+      id: 'm-ground',
+      content: '违约金为 5% [1]。',
+      messageType: 'assistant',
+      conversationId: 1,
+      sources: [src1],
+      claimGrounding: {
+        status: 'partial',
+        mode: 'strict',
+        total_claims: 2,
+        supported_count: 1,
+        partial_count: 0,
+        unsupported_count: 1,
+        truncated: false,
+        claims: [
+          {
+            index: 1,
+            text: '违约金为 5%',
+            status: 'supported',
+            reason: 'grounded',
+            cited_ranks: [1],
+            matched_ranks: [1],
+            overlap: 0.85,
+            unmatched_anchors: [],
+          },
+          {
+            index: 2,
+            text: '赔付上限为 20%',
+            status: 'unsupported',
+            reason: 'numeric_mismatch',
+            cited_ranks: [1],
+            matched_ranks: [],
+            overlap: 0.6,
+            unmatched_anchors: ['20%'],
+          },
+        ],
+      },
+    }
+    const wrapper = mount(ChatMessages, {
+      props: {
+        messages: [msg],
+        isLoading: false,
+        showBackToBottom: false,
+        suggestions: [],
+      },
+      global: {
+        plugins: [naive, messagesI18n],
+        stubs: {
+          Markdown: true,
+          NTag: NTagStub,
+          NPopover: NPopoverStub,
+          NTooltip: { template: '<div><slot name="trigger" /><slot /></div>' },
+        },
+      },
+    })
+    await flushPromises()
+
+    const badge = wrapper.find('[data-testid="claim-grounding-badge"]')
+    expect(badge.exists()).toBe(true)
+    expect(wrapper.find('[data-testid="claim-grounding-panel"]').exists()).toBe(false)
+
+    await badge.trigger('click')
+    await nextTick()
+    const panel = wrapper.find('[data-testid="claim-grounding-panel"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('违约金为 5%')
+    expect(panel.text()).toContain('赔付上限为 20%')
+
+    await panel.find('[data-testid="claim-citation-link"]').trigger('click')
+    expect(wrapper.emitted('openSource')?.[0]).toEqual([src1])
+  })
+})
+

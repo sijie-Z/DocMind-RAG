@@ -307,3 +307,112 @@ async def test_search_endpoint_passes_db_into_verification(monkeypatch):
     assert out["results"] == [], (
         "端点漏传 db=db 时服务层无法回读存储原文，篡改快照会被当作 verified 结果返回"
     )
+
+
+# ── Phase 3A: anchor_bboxes/section_path 权威透传与 claim_grounding 接线 ──
+
+
+@pytest.mark.asyncio
+async def test_verify_retrieval_results_uses_authoritative_bboxes_and_strips_forged(monkeypatch):
+    """变异点：
+    - 核验通过行未用 DB 的 anchor_bboxes/section_path 覆盖快照值 → 伪造坐标框被前端绘制；
+    - 降级行未剥离快照 anchor_bboxes/section_path → legacy 行误带高亮坐标框。
+    """
+    from app.rag.citation_integrity import chunk_text_sha256, document_process_fingerprint
+    from app.services import chat_service, citation_verification_service
+
+    text = "违约金为每日合同金额的5%。"
+    chash = chunk_text_sha256(text)
+    fp = document_process_fingerprint(2, "c" * 64)
+    db_bbox = [{"page": 3, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.25}]
+    forged_bbox = [{"page": 1, "x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}]
+
+    monkeypatch.setattr(
+        citation_verification_service,
+        "load_current_chunk_state",
+        AsyncMock(
+            return_value={
+                CHUNK_ID: {
+                    "chunk_sha256": chash,
+                    "document_id": DOC_ID,
+                    "document_version": 2,
+                    "original_text": text,
+                    "chunk_text": text,
+                    "document_content_sha256": "c" * 64,
+                    "document_process_fingerprint": fp,
+                    "role": "child",
+                    "chunk_index": 0,
+                    "section_path": "第四章 > 第十二条",
+                    "anchor_bboxes": db_bbox,
+                }
+            }
+        ),
+    )
+
+    good_snap = {
+        "document_id": DOC_ID,
+        "chunk_id": CHUNK_ID,
+        "document_version": 2,
+        "chunk_sha256": chash,
+        "document_process_fingerprint": fp,
+        "original_text": text,
+        "text_provenance": "parser_original",
+        "section_path": "伪造章节",
+        "anchor_bboxes": forged_bbox,
+        "page_number": 3,
+    }
+    verified = await citation_verification_service.verify_retrieval_results(
+        [good_snap],
+        query="违约金",
+        mode="strict",
+        organization_id=1,
+        db=_VerificationOnlySession(),
+    )
+    assert len(verified) == 1
+    assert verified[0]["section_path"] == "第四章 > 第十二条"
+    assert verified[0]["anchor_bboxes"] == db_bbox
+
+    # build_sources_list 仅对 parser_original 输出 anchorBboxes / sectionPath
+    sources = chat_service.build_sources_list(verified, query="违约金")
+    assert sources[0]["anchorBboxes"] == db_bbox
+    assert sources[0]["sectionPath"] == "第四章 > 第十二条"
+
+    legacy_snap = {
+        "document_id": DOC_ID,
+        "chunk_id": "legacy-c1",
+        "text": "旧文本",
+        "text_provenance": "legacy_unverified",
+        "section_path": "伪造章节",
+        "anchor_bboxes": forged_bbox,
+    }
+    demoted = await citation_verification_service.verify_retrieval_results(
+        [legacy_snap],
+        query="旧",
+        mode="compat",
+        organization_id=1,
+        db=_VerificationOnlySession(),
+    )
+    assert len(demoted) == 1
+    assert "anchor_bboxes" not in demoted[0]
+    assert "section_path" not in demoted[0]
+    assert chat_service.build_sources_list([legacy_snap], query="旧") == []
+    monkeypatch.setattr(chat_service.settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
+    legacy_sources = chat_service.build_sources_list([legacy_snap], query="旧")
+    assert legacy_sources[0]["anchorBboxes"] == []
+    assert legacy_sources[0]["sectionPath"] is None
+
+
+def test_rag_event_and_share_snapshot_claim_grounding_boundary():
+    """变异点：
+    - RAGEvent 缺少 claim_grounding 字段 → SSE/WS 无法下发逐断言核验结果；
+    - 公开分享 allowlist 泄露 claimGrounding → 破坏公开链接最小字段白名单。
+    """
+    import inspect
+
+    from app.api.v1.endpoints import chat as chat_api
+    from app.services.chat_service import RAGEvent
+
+    evt = RAGEvent(type="message", content="ok", claim_grounding={"status": "verified"})
+    assert evt.claim_grounding == {"status": "verified"}
+    share_src = inspect.getsource(chat_api.get_shared_conversation)
+    assert "claimGrounding" not in share_src

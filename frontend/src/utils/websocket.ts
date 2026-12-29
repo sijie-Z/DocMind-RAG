@@ -1,3 +1,5 @@
+import type { ClaimGroundingSummary } from '@/types/chat'
+
 interface WebSocketSource {
   fileId?: number
   filename?: string
@@ -30,6 +32,7 @@ interface WebSocketMessage {
   conversationId?: number | string
   messageId?: string
   sources?: WebSocketSource[]
+  claimGrounding?: ClaimGroundingSummary
   fileIds?: string[]
   knowledgeBaseId?: string | null
   payload?: Record<string, unknown>

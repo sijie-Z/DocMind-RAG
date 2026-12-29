@@ -1,5 +1,7 @@
 // API 响应类型定义
 
+import type { ClaimGroundingSummary } from '@/types/chat'
+
 // ── 通用 ──────────────────────────────────────────────
 
 export interface ApiError {
@@ -150,6 +152,7 @@ export interface SSEMessage {
   conversationId?: string | number
   messageId?: string
   sources?: KnowledgeSourceRef[]
+  claimGrounding?: ClaimGroundingSummary
   title?: string
   fileIds?: string[]
   knowledgeBaseId?: string | null

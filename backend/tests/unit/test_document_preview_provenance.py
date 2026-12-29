@@ -436,3 +436,204 @@ async def test_load_document_chunk_falls_back_to_chunk_index_for_legacy_demo_ids
         assert await load_document_chunk(session, "doc-demo", "99") is None
         # 非本文档前缀的复合 id 不剥离，也不会按序号解析。
         assert await load_document_chunk(session, "doc-demo", "other-doc_1") is None
+
+
+# ── Phase 3A: PDF bbox 归一化、chunk 透出与 /page-image 渲染端点 ──────────
+
+
+def test_normalize_anchor_bboxes_filters_clamps_and_caps():
+    """变异点：
+    - 放行 NaN/Inf/零面积/非 dict/page<=0 → 产出脏坐标框；
+    - 未 clamp 到 [0, 1] 或未排序 x0<=x1, y0<=y1 → 前端叠框越界；
+    - 未限制 MAX_ANCHOR_BBOXES=32 → 超大 JSON 拖垮浏览器渲染。
+    """
+    from app.services.document_preview import MAX_ANCHOR_BBOXES, normalize_anchor_bboxes
+
+    assert MAX_ANCHOR_BBOXES == 32
+    raw = [
+        {"page": 1, "x0": -0.2, "y0": 0.6, "x1": 1.4, "y1": 0.2},  # clamp + swap
+        {"page": 2, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.3},  # valid
+        {"page": 0, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.3},  # bad page
+        {"page": True, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.3},  # bool page
+        {"page": 1, "x0": float("nan"), "y0": 0.2, "x1": 0.5, "y1": 0.3},  # NaN
+        {"page": 1, "x0": 0.1, "y0": float("inf"), "x1": 0.5, "y1": 0.3},  # Inf
+        {"page": 1, "x0": 0.5, "y0": 0.2, "x1": 0.5, "y1": 0.3},  # zero width
+        {"page": 1, "x0": 0.1, "y0": 0.3, "x1": 0.5, "y1": 0.3},  # zero height
+        "not-a-dict",
+        {"page": 1, "x0": "bad", "y0": 0.2, "x1": 0.5, "y1": 0.3},
+    ]
+    normalized = normalize_anchor_bboxes(raw)
+    assert normalized == [
+        {"page": 1, "x0": 0.0, "y0": 0.2, "x1": 1.0, "y1": 0.6},
+        {"page": 2, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.3},
+    ]
+    many = [{"page": 1, "x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.5}] * 50
+    assert len(normalize_anchor_bboxes(many)) == 32
+    assert normalize_anchor_bboxes(None) == []
+    assert normalize_anchor_bboxes("bad") == []
+
+
+@pytest.mark.asyncio
+async def test_load_document_chunk_and_endpoint_expose_section_path_and_bboxes(
+    session_factory, monkeypatch
+):
+    """变异点：
+    - load_document_chunk 未 select section_path / anchor_bboxes → 字段恒为空；
+    - /documents/{id}/chunk 响应未透出 section_path / anchor_bboxes → 前端无坐标可高亮。
+    """
+    from types import SimpleNamespace
+
+    from app.api.v1.endpoints import documents as docs_api
+
+    doc_id = "doc-bbox"
+    await _seed_document(session_factory, doc_id)
+    async with session_factory() as session:
+        chunk = _chunk(doc_id, 0, "增强", "原文")
+        chunk.section_path = "第三章 违约责任 > 第五条"
+        chunk.anchor_bboxes = [
+            {"page": 2, "x0": 0.1, "y0": 0.2, "x1": 0.9, "y1": 0.25},
+            {"page": 0, "x0": 0.1, "y0": 0.2, "x1": 0.9, "y1": 0.25},  # dropped
+        ]
+        session.add(chunk)
+        await session.commit()
+        cid = chunk.id
+
+    async with session_factory() as session:
+        got = await load_document_chunk(session, doc_id, cid)
+        assert got is not None
+        assert got.section_path == "第三章 违约责任 > 第五条"
+        assert got.anchor_bboxes == [{"page": 2, "x0": 0.1, "y0": 0.2, "x1": 0.9, "y1": 0.25}]
+
+    fake_doc = SimpleNamespace(id=doc_id, organization_id=1)
+    monkeypatch.setattr(docs_api, "get_document_for_user", AsyncMock(return_value=fake_doc))
+    async with session_factory() as session:
+        resp = await docs_api.get_document_chunk(
+            document_id=doc_id,
+            chunk_id=cid,
+            db=session,
+            current_user=SimpleNamespace(id=1, organization_id=1),
+        )
+    assert resp["success"] is True
+    assert resp["data"]["section_path"] == "第三章 违约责任 > 第五条"
+    assert resp["data"]["anchor_bboxes"] == [
+        {"page": 2, "x0": 0.1, "y0": 0.2, "x1": 0.9, "y1": 0.25}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_document_page_image_endpoint_contract_and_guards(monkeypatch):
+    """变异点：
+    - 未校验 PDF 类型 → 非 PDF 文档进入渲染器；
+    - 未映射 page_out_of_range / validation_error → 400，payload_too_large → 413；
+    - 跨组织/无权访问未调用 get_document_for_user → 泄露他租户原页；
+    - 渲染失败直接回传原始异常/路径 → 信息泄露。
+    """
+    from types import SimpleNamespace
+
+    from app.api.v1.endpoints import documents as docs_api
+    from app.exceptions import AppError, NotFoundError, PayloadTooLargeError, ValidationError
+    from app.models.document import DocumentType
+
+    pdf_doc = SimpleNamespace(
+        id="doc-pdf",
+        filename="contract.pdf",
+        file_type=DocumentType.PDF,
+        file_path="uploads/contract.pdf",
+        organization_id=1,
+    )
+    user = SimpleNamespace(id=1, organization_id=1)
+    monkeypatch.setattr(docs_api, "get_document_for_user", AsyncMock(return_value=pdf_doc))
+    monkeypatch.setattr(
+        docs_api,
+        "render_stored_pdf_page",
+        AsyncMock(
+            return_value=(
+                {
+                    "png_b64": "iVBORw0KGgo=",
+                    "page_number": 2,
+                    "page_count": 5,
+                    "width": 1200,
+                    "height": 1600,
+                },
+                None,
+                None,
+            )
+        ),
+    )
+
+    resp = await docs_api.get_document_page_image(
+        document_id="doc-pdf", page=2, db=AsyncMock(), current_user=user
+    )
+    assert resp == {
+        "success": True,
+        "data": {
+            "document_id": "doc-pdf",
+            "page_number": 2,
+            "page_count": 5,
+            "width": 1200,
+            "height": 1600,
+            "content_type": "image/png",
+            "image_base64": "iVBORw0KGgo=",
+        },
+    }
+
+    # 非 PDF 拒绝 400
+    txt_doc = SimpleNamespace(
+        id="doc-txt",
+        filename="notes.txt",
+        file_type=DocumentType.TXT,
+        file_path="uploads/notes.txt",
+        organization_id=1,
+    )
+    monkeypatch.setattr(docs_api, "get_document_for_user", AsyncMock(return_value=txt_doc))
+    with pytest.raises(ValidationError) as exc_txt:
+        await docs_api.get_document_page_image(
+            document_id="doc-txt", page=1, db=AsyncMock(), current_user=user
+        )
+    assert exc_txt.value.status_code == 400
+
+    # 越界页码 / 非 %PDF- -> 400
+    monkeypatch.setattr(docs_api, "get_document_for_user", AsyncMock(return_value=pdf_doc))
+    for code in ("page_out_of_range", "validation_error"):
+        monkeypatch.setattr(
+            docs_api,
+            "render_stored_pdf_page",
+            AsyncMock(return_value=(None, code, "invalid page or pdf")),
+        )
+        with pytest.raises(ValidationError):
+            await docs_api.get_document_page_image(
+                document_id="doc-pdf", page=99, db=AsyncMock(), current_user=user
+            )
+
+    # 超大 PDF -> 413
+    monkeypatch.setattr(
+        docs_api,
+        "render_stored_pdf_page",
+        AsyncMock(return_value=(None, "payload_too_large", "too large")),
+    )
+    with pytest.raises(PayloadTooLargeError) as exc_413:
+        await docs_api.get_document_page_image(
+            document_id="doc-pdf", page=1, db=AsyncMock(), current_user=user
+        )
+    assert exc_413.value.status_code == 413
+
+    # 内部渲染失败不得泄露底层路径
+    monkeypatch.setattr(
+        docs_api,
+        "render_stored_pdf_page",
+        AsyncMock(return_value=(None, "render_failed", "/secret/path/boom.pdf")),
+    )
+    with pytest.raises(AppError) as exc_500:
+        await docs_api.get_document_page_image(
+            document_id="doc-pdf", page=1, db=AsyncMock(), current_user=user
+        )
+    assert "/secret/path" not in exc_500.value.message
+
+    # 无权/跨组织原样透传 404
+    monkeypatch.setattr(
+        docs_api, "get_document_for_user", AsyncMock(side_effect=NotFoundError("not found"))
+    )
+    with pytest.raises(NotFoundError):
+        await docs_api.get_document_page_image(
+            document_id="doc-other", page=1, db=AsyncMock(), current_user=user
+        )

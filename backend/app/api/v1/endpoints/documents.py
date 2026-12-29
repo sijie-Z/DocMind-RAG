@@ -15,10 +15,12 @@ from sqlalchemy import delete as sa_delete
 from sqlalchemy import select as sa_select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.tools.doc_navigation import render_stored_pdf_page
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.elasticsearch import ElasticsearchTools
 from app.core.kafka_client import kafka_producer
+from app.core.log_safety import log_safe
 from app.core.minio_client import minio_client, normalize_object_name
 from app.core.security import (
     get_current_user,
@@ -618,6 +620,8 @@ async def get_document_chunk(
                 "start_pos": chunk.start_pos,
                 "end_pos": chunk.end_pos,
                 "section_title": chunk.section_title,
+                "section_path": chunk.section_path,
+                "anchor_bboxes": chunk.anchor_bboxes,
             },
         }
     except (NotFoundError, AuthorizationError):
@@ -625,6 +629,76 @@ async def get_document_chunk(
     except Exception as e:
         logger.error(f"Get document chunk failed: {type(e).__name__}: {e}")
         raise AppError("获取文档分块失败") from e
+
+
+@router.get(
+    "/{document_id}/page-image",
+    response_model=dict,
+    dependencies=[
+        Depends(require_scope("knowledge:read")),
+        Depends(permission_required([PermissionType.DOCUMENT_READ])),
+    ],
+)
+async def get_document_page_image(
+    document_id: str,
+    page: int = Query(1, ge=1, le=5000, description="1-based PDF 页码"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Render a single PDF page as PNG base64 for citation bbox preview."""
+    try:
+        doc = await get_document_for_user(db, current_user, document_id)
+        file_type = getattr(doc, "file_type", None)
+        filename = str(getattr(doc, "filename", "") or "")
+        is_pdf = (
+            file_type == DocumentType.PDF
+            or (isinstance(file_type, str) and file_type.lower() == DocumentType.PDF.value)
+            or filename.lower().endswith(".pdf")
+        )
+        if not is_pdf:
+            raise ValidationError("仅支持 PDF 文档原页预览", error_code="NOT_A_PDF_DOCUMENT")
+
+        meta, err_code, err_msg = await render_stored_pdf_page(doc.file_path, page)
+        if err_code is not None or meta is None:
+            if err_code in {"page_out_of_range", "validation_error"}:
+                raise ValidationError(
+                    err_msg or "页码或 PDF 参数无效",
+                    error_code=err_code.upper(),
+                )
+            if err_code == "payload_too_large":
+                raise PayloadTooLargeError(
+                    err_msg or "PDF 文件过大，无法渲染原页预览",
+                    error_code="PDF_TOO_LARGE",
+                )
+            logger.error(
+                "PDF page render failed for doc=%s page=%s code=%s",
+                log_safe(doc.id),
+                log_safe(page),
+                log_safe(err_code),
+            )
+            raise AppError("PDF 页面渲染失败，请稍后重试", error_code="PDF_RENDER_FAILED")
+
+        return {
+            "success": True,
+            "data": {
+                "document_id": doc.id,
+                "page_number": meta["page_number"],
+                "page_count": meta["page_count"],
+                "width": meta["width"],
+                "height": meta["height"],
+                "content_type": "image/png",
+                "image_base64": meta["png_b64"],
+            },
+        }
+    except (NotFoundError, AuthorizationError, ValidationError, PayloadTooLargeError, AppError):
+        raise
+    except Exception as e:
+        logger.error(
+            "Get document page image failed for doc=%s: %s",
+            log_safe(document_id),
+            log_safe(type(e).__name__),
+        )
+        raise AppError("PDF 页面渲染失败，请稍后重试", error_code="PDF_RENDER_FAILED") from e
 
 
 class ChunkOverrideUpdate(BaseModel):

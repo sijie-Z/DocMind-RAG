@@ -22,7 +22,9 @@ PR4 的第一片（预览）：``/documents/{id}/content`` 之前直接拼接检
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -42,9 +44,63 @@ PREVIEW_MAX_CHARS = 1_000_000
 PREVIEW_MAX_CHUNKS = 5_000
 # ES 回退只取一页；命中总数大于本页即 truncated=True。
 ES_PREVIEW_SIZE = 1_000
+MAX_ANCHOR_BBOXES = 32
 
 TEXT_PROVENANCE_NONE = "none"
 TEXT_PROVENANCE_MIXED = "mixed"
+
+
+def _clamp01_finite(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    if num < 0.0:
+        return 0.0
+    if num > 1.0:
+        return 1.0
+    return num
+
+
+def normalize_anchor_bboxes(
+    raw: Any, *, max_boxes: int = MAX_ANCHOR_BBOXES
+) -> list[dict[str, Any]]:
+    """Validate, clamp [0, 1], sort endpoints, drop zero-area/invalid items, and cap count."""
+    if not isinstance(raw, list) or max_boxes <= 0:
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw:
+        if len(out) >= max_boxes:
+            break
+        if not isinstance(entry, dict):
+            continue
+        page_raw = entry.get("page")
+        if isinstance(page_raw, bool) or not isinstance(page_raw, int) or page_raw < 1:
+            continue
+        x0 = _clamp01_finite(entry.get("x0"))
+        y0 = _clamp01_finite(entry.get("y0"))
+        x1 = _clamp01_finite(entry.get("x1"))
+        y1 = _clamp01_finite(entry.get("y1"))
+        if x0 is None or y0 is None or x1 is None or y1 is None:
+            continue
+        lx0, lx1 = min(x0, x1), max(x0, x1)
+        ly0, ly1 = min(y0, y1), max(y0, y1)
+        if lx1 <= lx0 or ly1 <= ly0:
+            continue
+        out.append(
+            {
+                "page": page_raw,
+                "x0": round(lx0, 4),
+                "y0": round(ly0, 4),
+                "x1": round(lx1, 4),
+                "y1": round(ly1, 4),
+            }
+        )
+    return out
 
 
 @dataclass(frozen=True)
@@ -72,6 +128,8 @@ class DocumentChunkPreview:
     start_pos: int | None
     end_pos: int | None
     section_title: str | None
+    section_path: str | None = None
+    anchor_bboxes: list[dict[str, Any]] = field(default_factory=list)
 
 
 def normalize_chunk_id(document_id: str, chunk_id: str) -> str:
@@ -113,6 +171,8 @@ async def load_document_chunk(
         DocumentChunk.start_pos,
         DocumentChunk.end_pos,
         DocumentChunk.section_title,
+        DocumentChunk.section_path,
+        DocumentChunk.anchor_bboxes,
     )
     row = (
         await db.execute(
@@ -148,6 +208,8 @@ async def load_document_chunk(
         start_pos,
         end_pos,
         section_title,
+        section_path,
+        anchor_bboxes,
     ) = row
     return DocumentChunkPreview(
         chunk_id=row_id,
@@ -160,6 +222,8 @@ async def load_document_chunk(
         start_pos=start_pos,
         end_pos=end_pos,
         section_title=section_title,
+        section_path=str(section_path) if section_path else None,
+        anchor_bboxes=normalize_anchor_bboxes(anchor_bboxes),
     )
 
 

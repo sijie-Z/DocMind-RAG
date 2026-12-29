@@ -6,7 +6,7 @@ import { useUserStore } from '@/stores/user'
 import { wsService } from '@/utils/websocket'
 import { sseService } from '@/utils/sseService'
 import { quotaMessageKey } from '@/utils/quotaI18n'
-import type { ChatMessage, AttachedFile, KnowledgeSource, RetrievalDebugData } from '@/types/chat'
+import type { ChatMessage, AttachedFile, ClaimGroundingSummary, KnowledgeSource, RetrievalDebugData } from '@/types/chat'
 import type { SSEMessage } from '@/types/api'
 
 /**
@@ -100,6 +100,7 @@ export function useChatSend(
     content: string
     sources?: KnowledgeSource[]
     isCached?: boolean
+    claimGrounding?: ClaimGroundingSummary
   }
   let activeRegenerate: {
     placeholderId: string
@@ -118,6 +119,7 @@ export function useChatSend(
     state.target.content = state.backup.content
     state.target.sources = state.backup.sources
     state.target.isCached = state.backup.isCached
+    state.target.claimGrounding = state.backup.claimGrounding
   }
 
   const settleActiveRegenerateSuccess = (placeholderId: string) => {
@@ -227,10 +229,12 @@ export function useChatSend(
           content: regenerateTarget.content,
           sources: regenerateTarget.sources,
           isCached: regenerateTarget.isCached,
+          claimGrounding: regenerateTarget.claimGrounding,
         },
       }
       regenerateTarget.content = ''
       regenerateTarget.sources = undefined
+      regenerateTarget.claimGrounding = undefined
     }
     let terminalReceived = false
     // 同一 generation 内也可能存在被 Stop 中止、因重试退避或 abort 返回 false 而迟到的旧流；
@@ -338,6 +342,7 @@ export function useChatSend(
       if (lastMsg && lastMsg.id === aiMsgId) {
         lastMsg.content = data.content || fullContent
         if (data.sources) lastMsg.sources = data.sources as KnowledgeSource[]
+        if (data.claimGrounding) lastMsg.claimGrounding = data.claimGrounding
         if (data.is_cached) lastMsg.isCached = true
         // 采用服务端真实消息 id：否则新回答的点赞/点踩会以本地 sse-* id 404。
         if (data.messageId) lastMsg.id = data.messageId

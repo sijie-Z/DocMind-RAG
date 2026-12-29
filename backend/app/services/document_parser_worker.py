@@ -69,13 +69,13 @@ def run_payload(payload: dict, *, write_result) -> None:
             else contextlib.nullcontext()
         )
         if payload.get("op") == "render_page_png":
-            from app.agent.tools.doc_navigation import _render_pdf_page_png_b64
+            from app.agent.tools.doc_navigation import _render_pdf_page_with_meta
 
-            png_b64, render_err = _render_pdf_page_png_b64(
+            meta, render_err = _render_pdf_page_with_meta(
                 str(payload.get("file_path") or ""),
                 int(payload.get("page_number") or 0),
             )
-            if render_err or not png_b64:
+            if render_err or not meta:
                 write_result(
                     {
                         "kind": "error",
@@ -84,7 +84,7 @@ def run_payload(payload: dict, *, write_result) -> None:
                     }
                 )
             else:
-                write_result({"kind": "ok", "png_b64": png_b64})
+                write_result({"kind": "ok", **meta})
             return
 
         with attribution_ctx, collect_usage_records() as usage_records, config_ctx:

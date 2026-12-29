@@ -128,6 +128,8 @@ async def load_current_chunk_state(
                     DocumentChunk.parent_id,
                     DocumentChunk.start_pos,
                     DocumentChunk.end_pos,
+                    DocumentChunk.section_path,
+                    DocumentChunk.anchor_bboxes,
                     Document.version_seq,
                     Document.content_sha256,
                 )
@@ -135,6 +137,8 @@ async def load_current_chunk_state(
                 .where(*conditions)
             )
         ).all()
+        from app.services.document_preview import normalize_anchor_bboxes
+
         for row in rows:
             text = row.original_text if row.original_text else row.chunk_text
             # 当前版本以 Document.version_seq 为准：重建后即使旧 chunk 行仍被
@@ -144,6 +148,7 @@ async def load_current_chunk_state(
             if version is None:
                 version = row.document_version
             chunk_hash = row.chunk_sha256 or chunk_text_sha256(text)
+            raw_section_path = getattr(row, "section_path", None)
             state[str(row.id)] = {
                 "chunk_sha256": chunk_hash,
                 "document_id": row.document_id,
@@ -161,6 +166,9 @@ async def load_current_chunk_state(
                 "chunk_index": getattr(row, "chunk_index", None),
                 "start_pos": getattr(row, "start_pos", None),
                 "end_pos": getattr(row, "end_pos", None),
+                # Phase 3A：权威 DocIR 章节路径与 PDF 归一化坐标框。
+                "section_path": str(raw_section_path) if raw_section_path else None,
+                "anchor_bboxes": normalize_anchor_bboxes(getattr(row, "anchor_bboxes", None)),
             }
     return state
 

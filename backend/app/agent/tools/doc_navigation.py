@@ -276,7 +276,9 @@ def _safe_pdf_object_name(file_path: Any) -> str | None:
     return name
 
 
-def _render_pdf_page_png_b64(file_path: str, page_number: int) -> tuple[str | None, str | None]:
+def _render_pdf_page_with_meta(
+    file_path: str, page_number: int
+) -> tuple[dict[str, Any] | None, str | None]:
     """Render one PDF page under decode preflight and strict finite 4MP pixel cap."""
     import pypdfium2 as pdfium
 
@@ -307,9 +309,19 @@ def _render_pdf_page_png_b64(file_path: str, page_number: int) -> tuple[str | No
             return None, "PDF page exceeds rendering pixel budget"
         bitmap = page.render(scale=scale)
         pil_img = bitmap.to_pil()
+        img_w, img_h = pil_img.size
         buf = io.BytesIO()
         pil_img.save(buf, format="PNG")
-        return base64.b64encode(buf.getvalue()).decode("ascii"), None
+        return (
+            {
+                "png_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+                "page_number": int(page_number),
+                "page_count": int(page_count),
+                "width": int(img_w),
+                "height": int(img_h),
+            },
+            None,
+        )
     finally:
         if pil_img is not None:
             with contextlib.suppress(Exception):
@@ -324,10 +336,18 @@ def _render_pdf_page_png_b64(file_path: str, page_number: int) -> tuple[str | No
             pdf.close()
 
 
-async def _render_pdf_page_isolated(
+def _render_pdf_page_png_b64(file_path: str, page_number: int) -> tuple[str | None, str | None]:
+    """Return base64 PNG only (wrapper over :func:`_render_pdf_page_with_meta`)."""
+    meta, err = _render_pdf_page_with_meta(file_path, page_number)
+    if err or not meta:
+        return None, err
+    return str(meta["png_b64"]), None
+
+
+async def render_pdf_page_image_isolated(
     file_path: str, page_number: int
-) -> tuple[str | None, str | None]:
-    """Render one PDF page inside the existing isolated worker subprocess with RLIMIT_AS."""
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Render one PDF page with dimensions inside the isolated worker subprocess."""
     from app.services.document_parser import _pdf_worker_env, _terminate_pdf_worker
 
     payload = {
@@ -363,11 +383,102 @@ async def _render_pdf_page_isolated(
         except (OSError, ValueError, TypeError):
             return None, "PDF render worker returned no valid result"
         if msg.get("kind") == "ok" and isinstance(msg.get("png_b64"), str):
-            return msg["png_b64"], None
+            return (
+                {
+                    "png_b64": msg["png_b64"],
+                    "page_number": int(msg.get("page_number") or page_number),
+                    "page_count": int(msg.get("page_count") or 0),
+                    "width": int(msg.get("width") or 0),
+                    "height": int(msg.get("height") or 0),
+                },
+                None,
+            )
         return None, str(msg.get("message") or "PDF page render failed")[:500]
     finally:
         with contextlib.suppress(OSError):
             os.remove(result_path)
+
+
+async def _render_pdf_page_isolated(
+    file_path: str, page_number: int
+) -> tuple[str | None, str | None]:
+    """Render one PDF page inside the existing isolated worker subprocess with RLIMIT_AS."""
+    meta, err = await render_pdf_page_image_isolated(file_path, page_number)
+    if err or not meta:
+        return None, err
+    return str(meta["png_b64"]), None
+
+
+async def render_stored_pdf_page(
+    file_path_or_object: Any, page_number: int
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Fetch a stored PDF from MinIO under safety caps and render one page as PNG.
+
+    Returns ``(meta_dict, error_code, error_message)`` where ``error_code`` is one of
+    ``validation_error``, ``payload_too_large``, ``page_out_of_range``, ``render_failed``.
+    """
+    from app.core.log_safety import log_safe
+    from app.core.minio_client import minio_client
+    from app.services.document_parser import _pdf_isolation_enabled
+
+    if isinstance(page_number, bool) or not isinstance(page_number, int) or page_number < 1:
+        return None, "validation_error", "page_number must be an integer >= 1"
+    object_name = _safe_pdf_object_name(file_path_or_object)
+    if not object_name:
+        return None, "validation_error", "PDF 文件路径缺失或非法"
+
+    temp_path: str | None = None
+    try:
+        stat = await asyncio.to_thread(
+            minio_client.stat_object,
+            object_name,
+            bucket_name=settings.MINIO_BUCKET_NAME,
+        )
+        obj_size = getattr(stat, "size", None)
+        if isinstance(obj_size, int) and obj_size > _INSPECT_MAX_PDF_BYTES:
+            return None, "payload_too_large", "PDF 文件超过原页预览大小上限"
+
+        fd, temp_path = tempfile.mkstemp(suffix=".pdf")
+        os.close(fd)
+        await asyncio.to_thread(
+            minio_client.fget_object,
+            settings.MINIO_BUCKET_NAME,
+            object_name,
+            temp_path,
+        )
+        file_size = await asyncio.to_thread(os.path.getsize, temp_path)
+        if file_size > _INSPECT_MAX_PDF_BYTES:
+            return None, "payload_too_large", "PDF 文件超过原页预览大小上限"
+        with open(temp_path, "rb") as fh:
+            header = fh.read(5)
+        if not header.startswith(b"%PDF-"):
+            return None, "validation_error", "文件内容不是有效的 PDF"
+
+        if _pdf_isolation_enabled():
+            meta, render_err = await render_pdf_page_image_isolated(temp_path, page_number)
+        else:
+            meta, render_err = await asyncio.to_thread(
+                _render_pdf_page_with_meta, temp_path, page_number
+            )
+        if render_err or not meta:
+            err_text = str(render_err or "Failed to render PDF page")
+            if "out of range" in err_text:
+                return None, "page_out_of_range", err_text[:300]
+            if "Invalid PDF" in err_text or "pixel budget" in err_text:
+                return None, "validation_error", err_text[:300]
+            return None, "render_failed", err_text[:300]
+        return meta, None, None
+    except Exception as exc:  # noqa: BLE001 — fail closed without leaking paths/secrets
+        logger.warning(
+            "render_stored_pdf_page failed page=%s err=%s",
+            log_safe(page_number),
+            log_safe(type(exc).__name__),
+        )
+        return None, "render_failed", f"PDF 页面渲染失败（{type(exc).__name__}）"
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            with contextlib.suppress(OSError):
+                os.remove(temp_path)
 
 
 def _find_matches_in_chunks(
