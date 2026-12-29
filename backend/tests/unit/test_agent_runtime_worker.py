@@ -1383,3 +1383,87 @@ async def test_queue_continuation_saves_under_task_owner_not_approving_admin(mon
     assert len(saved_calls) == 1
     assert saved_calls[0]["user_id"] == 42, "必须以任务所有者（42）落库，不能写成审批管理员（99）"
     assert saved_calls[0]["bypass_org"] is False, "代审批且未传超管所有者对象时不得开启 bypass_org"
+
+
+# ── Phase 2C: worker 主动取消监听（区别于真实 lease_lost）────────────────────
+
+
+async def test_worker_actively_cancels_inflight_run_and_seals_cancelled(env, monkeypatch):
+    """变异点：
+    - worker 不轮询取消旗 → 阻塞的 run_agent 永远不返回（超时红）；
+    - 取消触发的 CancelledError 误报 lease_lost → outcome!='sealed' 或 DB 非 CANCELLED（红）。
+    """
+    import time
+
+    from app.agent.active_runs import active_run_registry
+
+    fake, factory = env
+    task_id = await _prepare_owned(factory)
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+
+    async def blocking_agent(
+        *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+    ):
+        handle = active_run_registry.register(task_id)
+        try:
+            started.set()
+            yield AgentEvent(type="thinking", content="开始执行", task_id=task_id)
+            await never_set.wait()
+        finally:
+            active_run_registry.unregister(task_id, handle)
+
+    worker_task = asyncio.create_task(
+        agent_worker.execute_run(
+            task_id,
+            worker_id="w1",
+            run_agent=blocking_agent,
+            resolve_llm=_no_llm,
+        )
+    )
+    assert await asyncio.wait_for(started.wait(), timeout=5)
+    t0 = time.perf_counter()
+    await checkpoint.request_cancel(task_id)
+    result = await asyncio.wait_for(worker_task, timeout=1.5)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.8, f"worker 主动取消应在 <0.8s 内收敛（实际 {elapsed:.3f}s）"
+    assert result.outcome == "sealed"
+    assert result.task_state == "cancelled"
+    row = await _row(factory, task_id)
+    assert row.status == TaskStatus.CANCELLED
+    entries = await _stream(fake, task_id)
+    assert entries[-1][2]["task_state"] == "cancelled"
+    assert entries[-1][1]["terminal"] == "1"
+
+
+async def test_worker_genuine_lease_loss_still_returns_lease_lost(env, monkeypatch):
+    """对照变异点：把任意 cancelled 信号都当用户取消 → 真实租约丢失误写 CANCELLED（红）。"""
+    _, factory = env
+    task_id = await _prepare_owned(factory)
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+
+    async def blocking_agent(
+        *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+    ):
+        started.set()
+        yield AgentEvent(type="thinking", content="开始执行", task_id=task_id)
+        await never_set.wait()
+
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr(store, "renew_lease", AsyncMock(return_value=False))
+
+    worker_task = asyncio.create_task(
+        agent_worker.execute_run(
+            task_id,
+            worker_id="w1",
+            run_agent=blocking_agent,
+            resolve_llm=_no_llm,
+        )
+    )
+    assert await asyncio.wait_for(started.wait(), timeout=5)
+    result = await asyncio.wait_for(worker_task, timeout=2.0)
+
+    assert result.outcome == "lease_lost"
+    assert await _status(factory, task_id) != TaskStatus.CANCELLED

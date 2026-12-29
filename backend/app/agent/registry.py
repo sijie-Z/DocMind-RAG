@@ -673,9 +673,10 @@ class ToolRegistry:
     ) -> list[ToolEntry]:
         """按 tag 过滤列出工具（默认不含 hidden 旧名；管理面可显式包含）。"""
         tools = [t for t in self._tools.values() if include_hidden or not t.hidden]
-        if not tags:
-            return tools
-        return [t for t in tools if any(tag in t.tags for tag in tags)]
+        if tags:
+            tools = [t for t in tools if any(tag in t.tags for tag in tags)]
+        tools.sort(key=lambda entry: entry.name)
+        return tools
 
     @staticmethod
     def _disabled_names(config: Any) -> set[str]:
@@ -716,6 +717,7 @@ class ToolRegistry:
             if not entry.is_enabled(config):
                 continue
             active.append(entry)
+        active.sort(key=lambda entry: entry.name)
         return active
 
     def build_tool_schemas(self, config: Any) -> list[dict[str, Any]]:

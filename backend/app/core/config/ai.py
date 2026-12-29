@@ -45,6 +45,13 @@ def unified_final_enabled() -> bool:
     return bool(getattr(settings, "AGENT_UNIFIED_FINAL_ENABLED", False))
 
 
+def intent_router_fast_skip_enabled() -> bool:
+    """意图路由快跳过规划开关（ADR-009 D4）：默认关闭，开启后简单问答跳过规划 LLM。"""
+    from app.core.config import settings
+
+    return bool(getattr(settings, "AGENT_INTENT_ROUTER_FAST_SKIP_PLANNING", False))
+
+
 def _auto_tier_defaults(
     *,
     explicitly_set: set[str] | frozenset[str] | None = None,
@@ -486,6 +493,9 @@ class AISettings(BaseSettings):
     # 最终综合与质量链，不代表 final-only resume、done.final_answer 或会话迁移
     # 已经实现，也不得据此在真实环境默认启用。
     AGENT_UNIFIED_FINAL_ENABLED: bool = False
+    # 意图路由快跳过规划开关（ADR-009 D4）。默认 False，保持既有规划行为不变；
+    # 开启后，低复杂度 fast_rag / direct_chat 请求跳过规划 LLM 调用直出单步计划。
+    AGENT_INTENT_ROUTER_FAST_SKIP_PLANNING: bool = False
 
     # Observability — Langfuse
     # Deprecated candidate（issue #510 第三步待仓库所有者批准删除；未获批准前

@@ -37,6 +37,7 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent import checkpoint, steering
+from app.agent.active_runs import active_run_registry
 from app.agent.commands import (
     CommandContext,
     command_registry,
@@ -2103,9 +2104,10 @@ async def cancel_agent_task(
                 f"任务已处于终态 {fresh.status.value}，无法取消",
                 detail={"task_id": task_id, "state": fresh.status.value},
             )
-        # Approval won and the run is active again: cooperative cancel request.
+        # Approval won and the run is active again: cooperative + active cancel request.
         if not await checkpoint.request_cancel(task_id):
             raise ServiceUnavailableError("取消通道暂不可用（协调存储不可达），请稍后重试")
+        active_interrupted = active_run_registry.cancel(task_id, reason="user_cancelled")
         return JSONResponse(
             status_code=202,
             content={
@@ -2113,6 +2115,7 @@ async def cancel_agent_task(
                 "data": {
                     "task_id": task_id,
                     "state": "cancel_requested",
+                    "active_interrupted": active_interrupted,
                     "message": "审批已受理、任务已继续；取消请求将在下一个检查点收敛",
                 },
             },
@@ -2148,9 +2151,10 @@ async def cancel_agent_task(
             pass
         await notify_task_terminal(task_id, TaskStatus.CANCELLED)
         return {"success": True, "data": {"task_id": task_id, "state": "cancelled"}}
-    # 活跃运行期：置旗，等 run 在检查点收敛（202 = 已受理，未完成）。
+    # 活跃运行期：置旗，并在同进程命中活跃句柄时立即中断在途调用（202 = 已受理）。
     if not await checkpoint.request_cancel(task_id):
         raise ServiceUnavailableError("取消通道暂不可用（协调存储不可达），请稍后重试")
+    active_interrupted = active_run_registry.cancel(task_id, reason="user_cancelled")
     return JSONResponse(
         status_code=202,
         content={
@@ -2158,7 +2162,8 @@ async def cancel_agent_task(
             "data": {
                 "task_id": task_id,
                 "state": "cancel_requested",
-                "message": "已发出取消请求；运行中的任务将在下一个检查点收敛为 cancelled",
+                "active_interrupted": active_interrupted,
+                "message": "已发出取消请求；运行中的任务将立即中断并在检查点收敛为 cancelled",
             },
         },
     )

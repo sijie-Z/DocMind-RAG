@@ -41,6 +41,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from app.agent import checkpoint
+from app.agent.active_runs import active_run_registry
 from app.agent.config import AgentConfig
 from app.agent.events import AgentEvent, FinalAnswerAccumulator
 from app.agent.runtime import claim as runtime_claim
@@ -788,7 +789,29 @@ async def execute_run(
                 if org_id is not None:
                     await store.renew_org_slot(org_id, ttl_seconds=slot_ttl)
 
+        cancel_poll = max(float(_s("AGENT_WORKER_CANCEL_POLL_SECONDS", 0.15)), 0.02)
+        cancel_triggered = False
+
+        async def _cancel_watcher() -> None:
+            nonlocal cancel_triggered
+            while True:
+                await asyncio.sleep(cancel_poll)
+                try:
+                    if await checkpoint.is_cancel_requested(task_id):
+                        cancel_triggered = True
+                        hit = active_run_registry.cancel(task_id, reason="user_cancelled")
+                        if not hit and not producer.done():
+                            producer.cancel()
+                        return
+                except Exception as exc:  # noqa: BLE001 — transient Redis hiccup must not kill run
+                    logger.debug(
+                        "worker 取消监听暂不可用（task=%s）: %s",
+                        log_safe(task_id),
+                        log_safe(exc),
+                    )
+
         beat_task = asyncio.create_task(_heartbeat())
+        cancel_watch_task = asyncio.create_task(_cancel_watcher())
         try:
             while True:
                 kind, payload = await run_queue.get()
@@ -796,12 +819,26 @@ async def execute_run(
                     acc.add(payload)
                     await _publish(task_id, payload)
                 elif kind == "cancelled":
+                    if cancel_triggered:
+                        if await store.lease_owned(task_id, token):
+                            cur_state = await runtime_claim.read_task_state(task_id)
+                            if cur_state == "running":
+                                await checkpoint.mark_terminal(
+                                    task_id,
+                                    TaskStatus.CANCELLED,
+                                    error="用户取消（worker 主动取消在途执行）",
+                                    error_type="user_cancelled",
+                                )
+                        break
                     raise LeaseLost("lease lost")
                 elif kind == "error":
                     raise payload
                 else:
                     break
         finally:
+            cancel_watch_task.cancel()
+            with contextlib.suppress(BaseException):
+                await cancel_watch_task
             beat_task.cancel()
             with contextlib.suppress(BaseException):
                 await beat_task
@@ -813,7 +850,16 @@ async def execute_run(
         # 5) seal with the authoritative DB state (final-commit pause preserved)
         state = await runtime_claim.read_task_state(task_id)
         if state == "running":
-            state = await _settle_running(task_id)
+            if cancel_triggered:
+                await checkpoint.mark_terminal(
+                    task_id,
+                    TaskStatus.CANCELLED,
+                    error="用户取消（worker 主动取消在途执行）",
+                    error_type="user_cancelled",
+                )
+                state = await runtime_claim.read_task_state(task_id)
+            else:
+                state = await _settle_running(task_id)
         if state in PAUSED_STATES:
             # HITL pause: episode ends, run does not.  Ownership/config stay for
             # the approval endpoint to re-arm the continuation (batch 53).

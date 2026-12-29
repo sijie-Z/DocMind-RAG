@@ -663,7 +663,8 @@ class TestExecutor:
             assert "execute_python" not in names
             assert "execute_sql" not in names
 
-    def test_get_step_tools_prioritizes_hint(self):
+    def test_get_step_tools_keeps_canonical_prefix_order(self):
+        """ADR-009 D4 变异点：恢复 tools.insert(0, tools.pop(i)) 按 hint 重排工具 → 本用例红。"""
         from app.agent.config import AgentConfig
         from app.agent.executor import Executor
         from app.agent.memory_bridge import AgentMemoryBridge
@@ -672,13 +673,17 @@ class TestExecutor:
         mock_client = MagicMock()
         memory = AgentMemoryBridge(agent_id="test", organization_id=1, user_id=0)
         executor = Executor(mock_client, AgentConfig(), memory)
-        step = PlanStep(id="s1", description="test", tool_hint="search_knowledge_base")
-        tools = executor._get_step_tools(step)
-        names = [t.get("function", {}).get("name") for t in (tools or [])]
-        if "search_knowledge_base" in names and len(names) > 1:
-            # Hinted tool should come first (guard: registry state varies with
-            # test collection order because tool_registry is a module singleton)
-            assert names[0] == "search_knowledge_base"
+        tools_a = executor._get_step_tools(
+            PlanStep(id="s1", description="test", tool_hint="search_knowledge_base")
+        )
+        tools_b = executor._get_step_tools(
+            PlanStep(id="s2", description="test", tool_hint="list_documents")
+        )
+        names_a = [t.get("function", {}).get("name") for t in (tools_a or [])]
+        names_b = [t.get("function", {}).get("name") for t in (tools_b or [])]
+        assert len(names_a) > 1
+        assert names_a == sorted(names_a), "工具 schema 必须按规范名字典序固定（KV Cache 前缀稳定）"
+        assert names_a == names_b, "不同 tool_hint 的步骤必须产生字节一致的工具顺序"
 
 
 # ── Reflector ──────────────────────────────────────────────────────────────
@@ -828,3 +833,320 @@ class TestMemoryBridge:
         bridge.store_step_result("s1", {"result": "data"})
         bridge.reset_working()
         assert bridge.get_all_results() == {}
+
+
+# ── Phase 2C: Prefix-Stable Kernel & <10ms Intent Router ────────────────────
+
+
+class TestPhase2CPrefixStabilityAndIntentRouter:
+    """ADR-009 D4 变异点覆盖：工具排序、静态前缀锁定、<10ms 意图路由与快跳过门控。"""
+
+    def test_registry_sorts_tools_canonically(self):
+        """变异点：移除 list_tools / list_active_tools 的按名排序 → 返回插入顺序（红）。"""
+        from app.agent.config import AgentConfig
+        from app.agent.registry import ToolRegistry, ToolResult
+
+        reg = ToolRegistry()
+
+        async def _noop():
+            return ToolResult.ok(data="ok")
+
+        for name in ("z_tool", "a_tool", "m_tool"):
+            reg.register(
+                name=name,
+                description=f"{name} desc",
+                parameters={"type": "object", "properties": {}},
+                handler=_noop,
+            )
+
+        assert [t.name for t in reg.list_tools()] == ["a_tool", "m_tool", "z_tool"]
+        assert [t.name for t in reg.list_active_tools(AgentConfig())] == [
+            "a_tool",
+            "m_tool",
+            "z_tool",
+        ]
+        assert [s["function"]["name"] for s in reg.build_tool_schemas(AgentConfig())] == [
+            "a_tool",
+            "m_tool",
+            "z_tool",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_executor_static_prefix_identical_across_steps(self):
+        """变异点：把 step_description/tool_hint/memory_context 插回静态前缀之前 → 前缀分叉（红）。"""
+        from types import SimpleNamespace
+
+        from app.agent.config import AgentConfig
+        from app.agent.executor import EXECUTION_SYSTEM_PREFIX, Executor
+        from app.agent.memory_bridge import AgentMemoryBridge
+        from app.agent.planner import Plan, PlanStep
+
+        captured: list[list[dict]] = []
+
+        async def _create(*, messages, tools=None, **kwargs):
+            captured.append(messages)
+            msg = SimpleNamespace(content="done", tool_calls=None, role="assistant")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+            )
+
+        client = MagicMock()
+        client.chat.completions.create = _create
+        cfg = AgentConfig(enable_planning=False, enable_reflection=False, enable_skills=False)
+        mem = AgentMemoryBridge(agent_id="pfx", organization_id=1, user_id=0)
+        ex = Executor(client, cfg, mem)
+
+        s1 = PlanStep(
+            id="s1", description="第一步：搜索财务数据", tool_hint="search_knowledge_base"
+        )
+        s2 = PlanStep(id="s2", description="第二步：列出合同清单", tool_hint="list_documents")
+        plan = Plan(id="p-pfx", goal="g", steps=[s1, s2])
+
+        ex.human_guidance = ""
+        ex.document_context = ""
+        async for _ in ex._execute_step_once(
+            step=s1,
+            plan=plan,
+            history=None,
+            organization_id=1,
+            user_id=0,
+            enable_thinking=False,
+            error_context="",
+        ):
+            pass
+
+        mem.store_step_result("s1", {"result": "前置结果 Alpha"})
+        ex.human_guidance = "人工指导 Beta"
+        ex.document_context = "引用文档 Gamma"
+        async for _ in ex._execute_step_once(
+            step=PlanStep(
+                id="s2",
+                description="第二步：列出合同清单",
+                tool_hint="list_documents",
+                dependencies=["s1"],
+            ),
+            plan=plan,
+            history=None,
+            organization_id=1,
+            user_id=0,
+            enable_thinking=False,
+            error_context="上次错误 Delta",
+        ):
+            pass
+
+        sys1 = captured[0][0]["content"]
+        sys2 = captured[1][0]["content"]
+        assert sys1.startswith(EXECUTION_SYSTEM_PREFIX)
+        assert sys2.startswith(EXECUTION_SYSTEM_PREFIX)
+        prefix_len = len(EXECUTION_SYSTEM_PREFIX)
+        assert sys1[:prefix_len] == sys2[:prefix_len]
+        tail2 = sys2[prefix_len:]
+        assert "第二步：列出合同清单" in tail2
+        assert "list_documents" in tail2
+        assert "前置结果 Alpha" in tail2
+        assert "人工指导 Beta" in tail2
+        assert "引用文档 Gamma" in tail2
+        assert "上次错误 Delta" in tail2
+
+    def test_loop_build_messages_locks_static_prefix_before_dynamic_context(self):
+        """变异点：memory_context/context_docs 排在 personality/skills_index 之前 → 前缀不一致（红）。"""
+        from app.agent.config import AgentConfig
+        from app.agent.loop import DEFAULT_SYSTEM_PROMPT, PERAgentLoop
+
+        cfg = AgentConfig(enable_tools=False, enable_skills=False, personality="precise")
+        loop = PERAgentLoop(openai_client=MagicMock(), config=cfg, organization_id=1, user_id=7)
+        m1 = loop._build_messages(
+            "问题一",
+            history=None,
+            context_docs=[{"id": "d1", "filename": "a.pdf", "content": "甲内容"}],
+            memory_context="记忆一",
+        )
+        m2 = loop._build_messages(
+            "问题二",
+            history=None,
+            context_docs=[{"id": "d2", "filename": "b.pdf", "content": "乙内容"}],
+            memory_context="记忆二",
+        )
+        s1, s2 = m1[0]["content"], m2[0]["content"]
+        assert s1.startswith(DEFAULT_SYSTEM_PROMPT)
+        assert s2.startswith(DEFAULT_SYSTEM_PROMPT)
+        dyn1 = min(s1.index("记忆一"), s1.index("a.pdf"))
+        dyn2 = min(s2.index("记忆二"), s2.index("b.pdf"))
+        assert dyn1 == dyn2
+        assert s1[:dyn1] == s2[:dyn2]
+        assert "请给出准确、简洁、直接的回答" in s1[:dyn1]
+
+    @pytest.mark.asyncio
+    async def test_synthesis_places_static_persona_and_policy_before_step_description(self):
+        """变异点：把 step_description 放回 CANONICAL_POLICY_BLOCK 之前 → 静态前缀被打断（红）。"""
+        from types import SimpleNamespace
+
+        from app.agent import untrusted_content as untrusted
+        from app.agent.config import AgentConfig
+        from app.agent.executor import Executor
+        from app.agent.memory_bridge import AgentMemoryBridge
+
+        captured: list[list[dict]] = []
+
+        async def _create(*, messages, **kwargs):
+            captured.append(messages)
+            msg = SimpleNamespace(content="合成完成", tool_calls=None, role="assistant")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+            )
+
+        client = MagicMock()
+        client.chat.completions.create = _create
+        ex = Executor(
+            client, AgentConfig(), AgentMemoryBridge(agent_id="s", organization_id=1, user_id=0)
+        )
+        await ex._synthesize_tool_results(
+            step_description="独特步骤描述XYZ",
+            tool_results=[{"tool": "search_knowledge_base", "result": "检索内容"}],
+            original_instruction="q",
+        )
+        sys_content = captured[0][0]["content"]
+        assert sys_content.index(untrusted.CANONICAL_POLICY_BLOCK) < sys_content.index(
+            "独特步骤描述XYZ"
+        )
+
+    def test_intent_router_classification_and_latency_budget(self):
+        """变异点：复杂意图（导出/对比/导航/多步/@引用/列文档）误判为 fast_rag 或超时（红）。"""
+        import time
+
+        from app.agent.intent_router import classify_intent
+
+        assert classify_intent("你好").route == "direct_chat"
+        assert classify_intent("谢谢！").skip_planning is True
+
+        simple = classify_intent("公司差旅报销标准是多少？")
+        assert simple.route == "fast_rag"
+        assert simple.skip_planning is True
+        assert simple.confidence >= 0.80
+
+        agent_cases = [
+            ("帮我生成一份合同审查 Word 报告", {}),
+            ("对比A公司和B公司的营收表现", {}),
+            ("请用 SWOT 框架分析这份方案", {}),
+            ("查看合同目录并定位第3条违约责任", {}),
+            ("写一段 python 代码计算 IRR", {}),
+            ("执行 SQL 查询上月订单数", {}),
+            ("先搜索政策，再整理要点", {}),
+            ("列出所有文档", {}),
+            ("结合这份文档说明要点", {"has_referenced_docs": True}),
+            ("如何看待当前市场变化" + "？" + "背景说明" * 40, {}),
+        ]
+        for query, kw in agent_cases:
+            decision = classify_intent(query, **kw)
+            assert decision.route == "agent_loop", f"应走 agent_loop: {query!r} -> {decision}"
+            assert decision.skip_planning is False
+
+        t0 = time.perf_counter()
+        for _ in range(100):
+            classify_intent("公司差旅报销标准是多少？")
+        total_ms = (time.perf_counter() - t0) * 1000
+        assert total_ms < 100.0, f"100 次路由判定必须 <100ms（实际 {total_ms:.2f}ms）"
+
+    @pytest.mark.asyncio
+    async def test_loop_intent_router_fast_skip_gate_and_safety_guards(self, monkeypatch):
+        """变异点：
+        - 未记录 intent_router 决策到 ctx.decisions → 红；
+        - 开启开关后简单 fast_rag 仍调用 planner.plan → 红；
+        - replan_feedback 或 plan_approval_mode=always 时误跳过 planner → 红。
+        """
+        from app.agent.config import AgentConfig
+        from app.agent.exec_context import ExecutionContext
+        from app.agent.intent_router import classify_intent
+        from app.agent.loop import PERAgentLoop
+        from app.core.config import ai as ai_config
+
+        cfg = AgentConfig(enable_planning=True, enable_tools=True, planning_mode="normal")
+        loop = PERAgentLoop(openai_client=MagicMock(), config=cfg, organization_id=1, user_id=7)
+        planner_called = 0
+
+        async def _fake_plan(**_kw):
+            nonlocal planner_called
+            planner_called += 1
+            if False:  # pragma: no cover
+                yield None
+
+        loop.planner.plan = _fake_plan  # type: ignore[method-assign]
+        loop._current_intent_decision = classify_intent("年假有多少天？")
+        loop._current_document_context = None
+
+        monkeypatch.setattr(ai_config, "intent_router_fast_skip_enabled", lambda: True)
+        ctx = ExecutionContext(query="年假有多少天？")
+        sink: list = []
+        async for _ in loop._plan_once("年假有多少天？", None, "", ctx, sink):
+            pass
+        assert planner_called == 0, "开关开启且简单 fast_rag 必须跳过规划 LLM"
+        assert len(sink) == 1 and len(sink[0].steps) == 1
+        assert sink[0].steps[0].tool_hint == "search_knowledge_base"
+        assert any(d.phase == "plan" and d.action == "intent_router_fast" for d in ctx.decisions)
+
+        # replan_feedback 非空 → 不得跳过 planner。
+        ctx2 = ExecutionContext(query="年假有多少天？")
+        sink2: list = []
+        async for _ in loop._plan_once(
+            "年假有多少天？", None, "", ctx2, sink2, replan_feedback="补全条款"
+        ):
+            pass
+        assert planner_called == 1
+
+        # plan_approval_mode=always → 不得跳过 planner。
+        loop.config = AgentConfig(
+            enable_planning=True,
+            enable_tools=True,
+            planning_mode="normal",
+            plan_approval_mode="always",
+        )
+        ctx3 = ExecutionContext(query="年假有多少天？")
+        sink3: list = []
+        async for _ in loop._plan_once("年假有多少天？", None, "", ctx3, sink3):
+            pass
+        assert planner_called == 2
+
+        # 开关关闭（默认）→ 仍调用 planner。
+        loop.config = AgentConfig(enable_planning=True, enable_tools=True, planning_mode="normal")
+        monkeypatch.setattr(ai_config, "intent_router_fast_skip_enabled", lambda: False)
+        ctx4 = ExecutionContext(query="年假有多少天？")
+        sink4: list = []
+        async for _ in loop._plan_once("年假有多少天？", None, "", ctx4, sink4):
+            pass
+        assert planner_called == 3
+
+        # PERAgentLoop.run() 入口必须记录 intent_router 决策到 ctx.decisions。
+        from types import SimpleNamespace
+
+        async def _plain_create(**_kw):
+            msg = SimpleNamespace(content="直接答复", tool_calls=None, role="assistant")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+            )
+
+        run_client = MagicMock()
+        run_client.chat.completions.create = _plain_create
+        run_loop = PERAgentLoop(
+            openai_client=run_client,
+            config=AgentConfig(
+                enable_planning=False,
+                enable_reflection=False,
+                enable_tools=False,
+                enable_memory=False,
+                enable_skills=False,
+                enable_checkpoint=False,
+            ),
+            organization_id=1,
+            user_id=7,
+        )
+        async for _ in run_loop.run("你好"):
+            pass
+        assert run_loop.last_intent_decision is not None
+        assert run_loop.last_intent_decision.route == "direct_chat"
+        assert any(
+            d.phase == "intent_router" and d.action == "direct_chat"
+            for d in run_loop.last_execution_context.decisions
+        )

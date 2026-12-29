@@ -111,21 +111,17 @@ def is_llm_auth_error(text: str | None) -> bool:
 # 路径因吞异常且零使用，已按 issue #467 整体删除。
 _LLM_BREAKER = CircuitBreaker(name="llm", failure_threshold=3, recovery_timeout=30)
 
-EXECUTION_SYSTEM_PROMPT = (
-    """你是 DocMind 智能助手。你的任务是执行计划中的当前步骤。
+WORKSPACE_OFFLOAD_THRESHOLD_CHARS = 4096
+WORKSPACE_OFFLOAD_PREVIEW_CHARS = 4096
 
-## 当前任务
-{step_description}
+EXECUTION_SYSTEM_PREFIX = (
+    """你是 DocMind 智能助手。你的任务是执行计划中的当前步骤。
 
 ## 执行指导
 - 使用可用的工具来完成当前步骤
-- 如果建议使用工具 {tool_hint}，请优先使用它
+- 若当前任务附带建议工具，请优先使用它
 - 只完成当前这一个步骤，不要做多余的事
 - 基于工具返回的结果，给出当前步骤的简洁结论
-
-## 上下文
-{memory_context}
-{previous_results}
 
 ## 约束
 - 只基于工具返回的数据回答，不编造信息
@@ -136,6 +132,19 @@ EXECUTION_SYSTEM_PROMPT = (
     + untrusted.INSTRUCTION_HIERARCHY
     + "\n\n"
     + untrusted.UNTRUSTED_POLICY
+)
+
+EXECUTION_SYSTEM_PROMPT = (
+    EXECUTION_SYSTEM_PREFIX
+    + """
+
+## 当前任务
+{step_description}
+建议工具：{tool_hint}
+
+## 上下文
+{memory_context}
+{previous_results}"""
 )
 
 
@@ -2157,43 +2166,47 @@ class Executor:
             memory_context = ""
         previous_results = self._get_previous_results(step.dependencies)
 
-        if self.config.system_prompt_override:
-            # 子代理等场景的整段自定义系统提示（issue #199 评审 B1）：此前
-            # override 只在 loop._build_messages 里被消费，而 executor 路径完全
-            # 无视它——子代理的身份指令与父上下文永远到不了子代理 LLM。
-            # 这里以 override 为主体，仍追加步骤级信息，保证执行上下文不丢。
-            system_prompt = self.config.system_prompt_override
-            system_prompt += (
-                f"\n\n## 当前步骤\n{step.description}\n工具提示：{step.tool_hint or '无建议'}"
-            )
-            if memory_context:
-                system_prompt += f"\n\n{memory_context}"
-            if previous_results:
-                system_prompt += f"\n\n## 前置结果\n{previous_results}"
-        else:
-            system_prompt = EXECUTION_SYSTEM_PROMPT.format(
-                step_description=step.description,
-                tool_hint=step.tool_hint or "无建议",
-                memory_context=memory_context,
-                previous_results=previous_results or "(无前置结果)",
-            )
-
         # 批次七十六（A17 残留）：自定义系统提示（子代理等）不得移除指令层级与
-        # 不可信数据策略。此前用 ``"不可信数据策略" not in system_prompt`` 去重，
-        # 用户可控 override 只要包含这个短语就能让策略整段消失。现在：
-        # - 默认模板自带规范策略（唯一一份）；
-        # - override 分支把规范策略放进**独立的 system 消息**，与 override 内容
-        #   解耦——override 无论包含什么短语都无法删除/伪造该消息。
+        # 不可信数据策略。override 分支把规范策略放进独立的 system 消息，
+        # 与 override 内容解耦——override 无论包含什么短语都无法删除/伪造该消息。
         append_canonical_policy_message = bool(self.config.system_prompt_override)
 
-        # 技能索引进执行器提示词（issue #200）：SKILL.md 此前从不进任何提示词，
-        # 执行器里承诺的 load_skill_reference 工具也不存在——模型无从知道技能存在。
-        # 受限工具上下文（tool_tags 非空，如子代理）不得注入：技能工具在其白名单外，
-        # 提示词不能承诺一个必被拒绝的工具（issue #200 评审 B1）。
+        # ADR-009 D4：先锁定会话级静态前缀（角色/规则/安全策略 + 技能索引），
+        # 再把每步变化的任务描述、记忆、前置结果、错误、人工指导与 @引用拼在尾部，
+        # 保持 DeepSeek KV Prefix Cache 跨步骤命中。
+        if self.config.system_prompt_override:
+            # 子代理等场景的整段自定义系统提示（issue #199 评审 B1）。
+            system_prompt = self.config.system_prompt_override
+        else:
+            system_prompt = EXECUTION_SYSTEM_PREFIX
+
+        # 技能索引进执行器提示词（issue #200）；受限工具上下文（tool_tags 非空）不得注入。
         if self.config.enable_skills and not self.config.tool_tags:
             skills_index = self._skills_index_text()
             if skills_index:
                 system_prompt += f"\n\n{skills_index}"
+
+        if self.config.system_prompt_override:
+            system_prompt += (
+                f"\n\n## 当前步骤\n{step.description}\n工具提示：{step.tool_hint or '无建议'}"
+            )
+        else:
+            system_prompt += (
+                f"\n\n## 当前任务\n{step.description}\n建议工具：{step.tool_hint or '无建议'}"
+            )
+        if memory_context or previous_results or not self.config.system_prompt_override:
+            context_parts: list[str] = []
+            if memory_context:
+                context_parts.append(memory_context)
+            if previous_results:
+                context_parts.append(f"## 前置结果\n{previous_results}")
+            elif not self.config.system_prompt_override:
+                context_parts.append("(无前置结果)")
+            if context_parts:
+                if self.config.system_prompt_override:
+                    system_prompt += "\n\n" + "\n\n".join(context_parts)
+                else:
+                    system_prompt += "\n\n## 上下文\n" + "\n\n".join(context_parts)
 
         if error_context:
             # 批次七十六：错误文本可能夹带工具/外部内容（异常消息、远端响应），
@@ -2210,10 +2223,7 @@ class Executor:
                 + self.human_guidance[:2000]
             )
 
-        # @引用（体验第四波缺陷修复）：用户显式引用的知识库文档段必须进步骤
-        # 提示词——此前只注入 planner/toolless，默认工具模式下执行器的答案
-        # 模型全程看不到引用正文（实机："只找到文档列表信息，没有拿到可总结
-        # 的正文"）。与 human_guidance/摘要段同法并入 system 段。
+        # @引用（体验第四波缺陷修复）：用户显式引用的知识库文档段必须进步骤提示词。
         if self.document_context:
             system_prompt += f"\n\n{self.document_context}"
 
@@ -3234,7 +3244,18 @@ class Executor:
                     # 溯源）；上下文副本在合成阶段截断后再加 spotlight 边界——
                     # 边界字符不占用工具结果的截断预算（既有截断语义不变）。
                     self._track_tool_output_untrusted(func.name, result)
-                    tool_results.append({"tool": func.name, "result": result})
+                    item: dict[str, Any] = {"tool": func.name, "result": result}
+                    offload_path = await self._maybe_offload_tool_output(
+                        tool_name=func.name,
+                        call_id=tool_call_id,
+                        result=result,
+                        organization_id=organization_id,
+                        user_id=user_id,
+                    )
+                    if offload_path:
+                        item["workspace_offload_path"] = offload_path
+                        item["original_chars"] = len(result)
+                    tool_results.append(item)
                     if ctx:
                         # 显式传 confidence：Finding.confidence 有消费方
                         # （ExecutionContext.to_dict() 会把它序列化进运行记录），
@@ -3368,10 +3389,70 @@ class Executor:
                     tokens=step_tokens,
                 )
 
+    async def _maybe_offload_tool_output(
+        self,
+        *,
+        tool_name: str,
+        call_id: str,
+        result: str,
+        organization_id: int,
+        user_id: int,
+    ) -> str | None:
+        """Persist oversized tool output to session workspace (best-effort, fail-open)."""
+        import re as _re
+
+        if (
+            not result
+            or len(result) <= WORKSPACE_OFFLOAD_THRESHOLD_CHARS
+            or self.workspace_access != "rw"
+            or not self.session_id
+            or not organization_id
+            or organization_id <= 0
+            or not user_id
+            or user_id <= 0
+            or canonical_tool_name(tool_name) == "workspace"
+        ):
+            return None
+        safe_tool = _re.sub(r"[^A-Za-z0-9_-]", "_", canonical_tool_name(tool_name))[:40] or "tool"
+        safe_call = (
+            _re.sub(r"[^A-Za-z0-9_-]", "_", str(call_id or ""))[:40] or uuid.uuid4().hex[:12]
+        )
+        path = f"tool_outputs/{safe_tool}_{safe_call}.txt"
+        try:
+            from app.core import database as db_mod
+            from app.services import workspace_service
+
+            payload = result.encode("utf-8")
+            async with db_mod.AsyncSessionLocal() as db:
+                row = await workspace_service.write_file(
+                    db,
+                    organization_id=organization_id,
+                    user_id=user_id,
+                    session_id=self.session_id,
+                    path=path,
+                    content=payload,
+                    created_by=user_id,
+                )
+                await db.commit()
+                try:
+                    await workspace_service.cleanup_replaced_object(db, row)
+                    await db.commit()
+                except Exception:  # noqa: BLE001 — old object left for orphan GC
+                    await db.rollback()
+                return str(getattr(row, "path", path) or path)
+        except Exception as exc:  # noqa: BLE001 — fail-open back to _smart_truncate
+            logger.debug(
+                "workspace offload skipped (tool=%s, call=%s): %s",
+                log_safe(tool_name),
+                log_safe(call_id),
+                log_safe(exc),
+            )
+            return None
+
     async def _synthesize_tool_results(
         self,
         step_description: str,
-        tool_results: list[dict[str, str]],
+        tool_results: list[dict[str, Any]],
         original_instruction: str,
         ctx=None,
     ) -> str:
@@ -3385,22 +3466,32 @@ class Executor:
 
         # 批次七十：逐结果 spotlight（先按既有结构截断，再包边界——边界字符
         # 不得挤占工具结果的截断预算）。来源由工具名映射，未知外部工具用 tool。
-        def _render_result(item: dict[str, str]) -> str:
+        def _render_result(item: dict[str, Any]) -> str:
             text = _smart_truncate(item["result"], item["tool"])
+            offload_path = item.get("workspace_offload_path")
+            if offload_path and len(text) > WORKSPACE_OFFLOAD_PREVIEW_CHARS:
+                text = f"{text[:3200]}\n...[完整内容已卸载至工作区]...\n{text[-600:]}"
             source = untrusted.source_for_tool(item["tool"]) or "tool"
-            return f"工具: {item['tool']}\n结果: {untrusted.wrap_untrusted(text, source)}"
+            rendered = f"工具: {item['tool']}\n结果: {untrusted.wrap_untrusted(text, source)}"
+            if offload_path:
+                original_chars = item.get("original_chars") or len(item["result"])
+                rendered += (
+                    f"\n[完整输出（{original_chars} 字符）已保存至工作区: {offload_path}"
+                    f'，可用 workspace(action="read", path="{offload_path}") 读取]'
+                )
+            return rendered
 
         results_text = "\n\n".join(_render_result(r) for r in tool_results)
 
-        # 合成阶段同样尊重 system_prompt_override（issue #199 评审 minor）：
-        # 否则子代理的"最终答复"又退回通用人设，override 只覆盖了工具循环那一段。
+        # 合成阶段同样尊重 system_prompt_override（issue #199 评审 minor），
+        # 且静态人设与规范策略固定在前、step_description 置于尾部以保前缀缓存。
         synthesis_persona = self.config.system_prompt_override or "你是 DocMind 智能助手。"
         messages = [
             {
                 "role": "system",
                 "content": (
                     f"{synthesis_persona}\n\n根据工具返回的结果，用自然语言回答用户的问题。\n\n"
-                    f"当前步骤: {step_description}\n\n{untrusted.CANONICAL_POLICY_BLOCK}"
+                    f"{untrusted.CANONICAL_POLICY_BLOCK}\n\n当前步骤: {step_description}"
                 ),
             },
             # 安全加固：工具返回内容视为不可信数据（可能含注入指令），
@@ -3499,23 +3590,14 @@ class Executor:
 
         issue #509：单一来源 = ``tool_registry.build_tool_schemas(config)``
         （tag ∩ 配置禁用 ∩ enabled_predicate；hidden 旧名永不注入）。
+        ADR-009 D4：保持规范名字典序，不按 ``step.tool_hint`` 重排工具数组，
+        确保多步骤之间工具 schema 前缀字节一致以命中 KV Prefix Cache；
+        建议工具通过步骤动态提示尾段传达。
         """
         if not self.config.enable_tools:
             return None
 
         tools = tool_registry.build_tool_schemas(self.config)
-        if not tools:
-            return None
-
-        # If step has a tool hint, prioritize by rearranging (hinted tool first).
-        # 旧名 hint 先 canonicalize（历史计划/学习技能可能仍带旧名）。
-        hint = canonical_tool_name(step.tool_hint) if step.tool_hint else ""
-        if hint:
-            for i, t in enumerate(tools):
-                if t.get("function", {}).get("name") == hint:
-                    tools.insert(0, tools.pop(i))
-                    break
-
         return tools if tools else None
 
     def _tool_timeout(self, name: str) -> float:

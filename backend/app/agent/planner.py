@@ -52,9 +52,6 @@ logger = logging.getLogger(__name__)
 PLANNING_SYSTEM_PROMPT = (
     """你是一个任务规划专家。你的职责是将用户的复杂请求拆解为可执行的步骤。
 
-## 可用工具
-{tools_description}
-
 ## 语义感知规划原则（必须遵守）
 1. 每步骤的工具选择必须匹配工具的**能力类型**:
    - read_only → 适合查询、检索、只读操作
@@ -75,7 +72,7 @@ PLANNING_SYSTEM_PROMPT = (
    - 涉及数据修改 → "medium" 或 "high"
    - 涉及删除/覆盖 → "high"
 
-5. 总步骤数不超过 {max_steps} 个
+5. 总步骤数不得超过本次规划给定的步骤上限
 6. 如果请求简单（无需多步），只生成 1-2 个步骤
 
 ## 输出格式
@@ -102,6 +99,12 @@ PLANNING_SYSTEM_PROMPT = (
     + untrusted.INSTRUCTION_HIERARCHY
     + "\n\n"
     + untrusted.UNTRUSTED_POLICY
+    + """
+
+## 本次可用工具与预算
+总步骤数不超过 {max_steps} 个
+{tools_description}
+"""
 )
 
 
