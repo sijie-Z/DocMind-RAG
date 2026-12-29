@@ -309,3 +309,301 @@ async def test_default_runner_passes_node_budget_into_child_config(monkeypatch):
     result = await orchestrator._default_runner(spec)
     assert result.summary
     assert captured["max_total_tokens"] == 123
+
+
+# ── Phase 2C: 原子共享预算预扣与释放 ────────────────────────────────────────
+
+
+async def test_parallel_explicit_budget_prevents_toctou_overspend(tmp_path):
+    """变异点：
+    - 移除 _budget_lock / _reserved_tokens 预扣 → 3 个并发节点全部以 60 放行（总额 180 > 100，红）；
+    - remaining=0 时仍返回 max(1, 0)=1 → 第 3 个节点不被跳过（红）。
+    """
+    import asyncio
+
+    engine, factory = await make_factory(tmp_path / "atomic_explicit.db")
+    await create_org(engine)
+    try:
+        entered = 0
+        both_entered = asyncio.Event()
+        third_skipped = asyncio.Event()
+        release = asyncio.Event()
+        seen_budgets: dict[str, int | None] = {}
+
+        async def barrier_runner(spec):
+            nonlocal entered
+            seen_budgets[spec.child_task_id] = spec.budget_tokens
+            entered += 1
+            if entered >= 2:
+                both_entered.set()
+            await release.wait()
+            return ChildExecutionResult(
+                summary=f"ok:{spec.child_task_id}", tokens_in=30, tokens_out=10
+            )
+
+        orch = _orch(factory, barrier_runner, budget_tokens=100)
+        orig_skip = orch._skip_node
+
+        async def _tracking_skip(node, **kw):
+            await orig_skip(node, **kw)
+            third_skipped.set()
+
+        orch._skip_node = _tracking_skip  # type: ignore[method-assign]
+        nodes = [
+            SubagentTaskNode(id="a", task="A", budget_tokens=60),
+            SubagentTaskNode(id="b", task="B", budget_tokens=60),
+            SubagentTaskNode(id="c", task="C", budget_tokens=60),
+        ]
+        run_task = asyncio.create_task(orch.run(build_plan(nodes), [SubagentRole(name="default")]))
+        await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+        await asyncio.wait_for(third_skipped.wait(), timeout=2.0)
+        release.set()
+        result = await asyncio.wait_for(run_task, timeout=5.0)
+
+        assert len(seen_budgets) == 2, f"只能放行 2 个并发节点，实际 {seen_budgets}"
+        assert sorted(seen_budgets.values()) == [40, 60], (
+            f"共享预算 100 下两节点预扣应为 [40, 60]，实际 {seen_budgets}"
+        )
+        by_id = as_dicts(result)
+        skipped = [nid for nid, item in by_id.items() if item["status"] == "skipped"]
+        assert len(skipped) == 1
+        assert by_id[skipped[0]]["error_type"] == "budget_exceeded"
+        assert orch._reserved_tokens == 0, "收尾后预扣账本必须归零"
+    finally:
+        await engine.dispose()
+
+
+async def test_parallel_unbounded_and_mixed_budget_splits(tmp_path):
+    """变异点：
+    - budget_tokens=None 返回 None → seen_budgets 含 None（红）；
+    - 3 路均分余数错误 → 1000 != [333, 333, 334]（红）；
+    - 未释放未用预扣 → 第二层拿不到剩余额度（红）；
+    - 混合 bounded+unbounded 时 unbounded 吃掉 explicit 兄弟池 → bounded 被跳过（红）。
+    """
+    import asyncio
+
+    engine, factory = await make_factory(tmp_path / "atomic_unbounded.db")
+    await create_org(engine)
+    try:
+        # 1) 3-way unbounded split 1000 → 333/333/334 + unused release to level 2
+        seen_3: dict[str, int | None] = {}
+        entered_3 = 0
+        all_3_entered = asyncio.Event()
+        release_3 = asyncio.Event()
+
+        async def runner_3(spec):
+            nonlocal entered_3
+            seen_3[spec.child_task_id] = spec.budget_tokens
+            if spec.child_task_id in ("a", "b", "c"):
+                entered_3 += 1
+                if entered_3 >= 3:
+                    all_3_entered.set()
+                await release_3.wait()
+            return ChildExecutionResult(
+                summary=f"ok:{spec.child_task_id}", tokens_in=10, tokens_out=10
+            )
+
+        orch = _orch(factory, runner_3, budget_tokens=1000)
+        nodes = [
+            SubagentTaskNode(id="a", task="A", budget_tokens=None),
+            SubagentTaskNode(id="b", task="B", budget_tokens=None),
+            SubagentTaskNode(id="c", task="C", budget_tokens=None),
+            SubagentTaskNode(id="d", task="D", depends_on=("a", "b", "c"), budget_tokens=None),
+        ]
+        t = asyncio.create_task(orch.run(build_plan(nodes), [SubagentRole(name="default")]))
+        await asyncio.wait_for(all_3_entered.wait(), timeout=2.0)
+        release_3.set()
+        result = await asyncio.wait_for(t, timeout=5.0)
+        assert result.outcome == "completed"
+        assert sorted(seen_3[k] for k in ("a", "b", "c")) == [333, 333, 334]
+        assert seen_3["d"] == 940
+        assert orch._reserved_tokens == 0
+
+        # 2) Mixed bounded + unbounded in the same level: explicit siblings never starved
+        seen_m: dict[str, int | None] = {}
+        entered_m = 0
+        all_entered_m = asyncio.Event()
+
+        async def _runner_mixed(spec):
+            nonlocal entered_m
+            seen_m[spec.child_task_id] = spec.budget_tokens
+            entered_m += 1
+            if entered_m == 3:
+                all_entered_m.set()
+            await asyncio.wait_for(all_entered_m.wait(), timeout=2.0)
+            return ChildExecutionResult(summary="ok", tokens_in=5, tokens_out=5)
+
+        orch_m = _orch(factory, _runner_mixed, budget_tokens=1000)
+        orch_m.parent_run_id = "p-mixed"
+        mixed_nodes = [
+            SubagentTaskNode(id="u1", task="U1", budget_tokens=None),
+            SubagentTaskNode(id="b1", task="B1", budget_tokens=400),
+            SubagentTaskNode(id="b2", task="B2", budget_tokens=400),
+        ]
+        res_m = await orch_m.run(build_plan(mixed_nodes), [SubagentRole(name="default")])
+        assert res_m.outcome == "completed"
+        assert seen_m["u1"] == 200
+        assert seen_m["b1"] == 400 and seen_m["b2"] == 400
+        assert orch_m._reserved_tokens == 0
+    finally:
+        await engine.dispose()
+
+
+async def _record_and_ok(spec, sink):
+    sink[spec.child_task_id] = spec.budget_tokens
+    return ChildExecutionResult(summary="ok", tokens_in=5, tokens_out=5)
+
+
+async def test_try_reserve_zero_remaining_and_node_zero_budget(tmp_path):
+    """变异点：
+    - _try_reserve_budget 放行 remaining=0 → allowed=True（红）；
+    - node.budget_tokens=0 未拦截 → 放行（红）。
+    """
+    engine, factory = await make_factory(tmp_path / "zero_rem.db")
+    await create_org(engine)
+    try:
+        orch = _orch(factory, FakeRunner(), budget_tokens=50)
+        orch._used_tokens = 50
+        assert await orch._try_reserve_budget(
+            SubagentTaskNode(id="a", task="A", budget_tokens=30)
+        ) == (False, 0, 0)
+        assert await orch._try_reserve_budget(
+            SubagentTaskNode(id="b", task="B", budget_tokens=None)
+        ) == (False, 0, 0)
+        assert (
+            orch._effective_child_budget(SubagentTaskNode(id="a", task="A", budget_tokens=30)) == 0
+        )
+        orch._used_tokens = 0
+        assert await orch._try_reserve_budget(
+            SubagentTaskNode(id="z", task="Z", budget_tokens=0)
+        ) == (False, 0, 0)
+        # budget_tokens=0（不限制父共享预算）仍正常放行
+        unlim = _orch(factory, FakeRunner(), budget_tokens=0)
+        assert await unlim._try_reserve_budget(
+            SubagentTaskNode(id="u", task="U", budget_tokens=None)
+        ) == (True, None, 0)
+    finally:
+        await engine.dispose()
+
+
+async def test_budget_single_settlement_with_inflight_sibling_and_db_error(tmp_path):
+    """变异点：
+    - 删除任意一处 budget_settled = True → 重复释放会扣减在飞兄弟预扣（_reserved_tokens != 50）或重复计入 _used_tokens（红）；
+    - _mark_node_terminal 抛 DB 异常时未保留 spent_tokens → _used_tokens 丢账为 0（红）。
+    """
+    import asyncio
+
+    engine, factory = await make_factory(tmp_path / "single_settle.db")
+    await create_org(engine)
+    try:
+        expected_used = {
+            "completed": 20,
+            "exception": 20,
+            "result_error": 20,
+            "over_budget": 60,
+            "lease_skip": 10,
+            "cancelled": 10,
+        }
+
+        async def _assert_sibling_unaffected(case_name: str, mode: str):
+            sibling_entered = asyncio.Event()
+            release_sibling = asyncio.Event()
+            observed_reserved: dict[str, int] = {}
+
+            async def runner(spec):
+                if spec.child_task_id == "hold":
+                    sibling_entered.set()
+                    await release_sibling.wait()
+                    return ChildExecutionResult(summary="ok", tokens_in=5, tokens_out=5)
+                await sibling_entered.wait()
+                if mode == "exception":
+                    spec.usage_sink["usage_by_model"] = {"m": (7, 3)}
+                    raise RuntimeError("boom")
+                if mode == "cancelled":
+                    spec.usage_sink["usage_by_model"] = {"m": (6, 4)}
+                    raise asyncio.CancelledError()
+                if mode == "result_error":
+                    return ChildExecutionResult(error="child err", tokens_in=6, tokens_out=4)
+                if mode == "over_budget":
+                    return ChildExecutionResult(summary="big", tokens_in=30, tokens_out=20)
+                return ChildExecutionResult(summary="ok", tokens_in=5, tokens_out=5)
+
+            orch = _orch(factory, runner, budget_tokens=200)
+            orch.parent_run_id = f"p-{case_name}"
+            nodes = [
+                SubagentTaskNode(id="hold", task="H", budget_tokens=50),
+                SubagentTaskNode(id="probe", task="P", budget_tokens=40),
+            ]
+            if mode == "lease_skip":
+                orig_upsert = orch._upsert_running
+
+                async def _skip_probe(node, role):
+                    if node.id == "probe":
+                        await sibling_entered.wait()
+                        return None
+                    return await orig_upsert(node, role)
+
+                orch._upsert_running = _skip_probe  # type: ignore[method-assign]
+
+            # 安装 hook 必须早于启动 orch.run，避免竞态窗口。
+            orig_settle = orch._settle_budget
+            probe_done = asyncio.Event()
+
+            async def _watch_settle(reserved, actual):
+                await orig_settle(reserved, actual)
+                if reserved == 40:
+                    probe_done.set()
+
+            orch._settle_budget = _watch_settle  # type: ignore[method-assign]
+            task = asyncio.create_task(orch.run(build_plan(nodes), [SubagentRole(name="default")]))
+            await asyncio.wait_for(sibling_entered.wait(), timeout=2.0)
+            if mode != "cancelled":
+                await asyncio.wait_for(probe_done.wait(), timeout=3.0)
+                await asyncio.sleep(0.02)
+                observed_reserved["after_probe"] = orch._reserved_tokens
+                release_sibling.set()
+                await asyncio.wait_for(task, timeout=5.0)
+                assert observed_reserved["after_probe"] == 50, (
+                    f"{case_name}: 兄弟 hold 预扣 50 被错误双释放（实测 {observed_reserved['after_probe']}）"
+                )
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=3.0)
+            assert orch._reserved_tokens == 0, f"{case_name}: 收尾后 _reserved_tokens 必须归零"
+            assert orch._used_tokens == expected_used[case_name], (
+                f"{case_name}: _used_tokens 异常（实测 {orch._used_tokens}，预期 {expected_used[case_name]}）"
+            )
+
+        for name in (
+            "completed",
+            "exception",
+            "result_error",
+            "over_budget",
+            "lease_skip",
+            "cancelled",
+        ):
+            await _assert_sibling_unaffected(name, name)
+
+        # _mark_node_terminal 抛 DB 异常时仍必须在 finally 计入 spent_tokens。
+        orch_db = _orch(
+            factory,
+            lambda _spec: asyncio.sleep(
+                0, result=ChildExecutionResult(summary="ok", tokens_in=12, tokens_out=8)
+            ),
+            budget_tokens=100,
+        )
+        orch_db.parent_run_id = "p-db-err"
+
+        async def _db_boom(*_a, **_kw):
+            raise RuntimeError("db write failed")
+
+        orch_db._mark_node_terminal = _db_boom  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="db write failed"):
+            await orch_db.run(
+                build_plan([SubagentTaskNode(id="d1", task="D", budget_tokens=40)]),
+                [SubagentRole(name="default")],
+            )
+        assert orch_db._reserved_tokens == 0
+        assert orch_db._used_tokens == 20, "DB 收尾失败不得丢弃已消耗的 spent_tokens"
+    finally:
+        await engine.dispose()

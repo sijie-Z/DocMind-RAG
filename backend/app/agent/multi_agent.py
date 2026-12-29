@@ -47,6 +47,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.agent.observability_masking import mask_report_field
+from app.core.log_safety import log_safe
 
 logger = logging.getLogger(__name__)
 
@@ -651,6 +652,8 @@ class MultiAgentOrchestrator:
         self.audit_enabled = audit_enabled
         self.request_audit = request_audit
         self._used_tokens = 0
+        self._reserved_tokens = 0
+        self._budget_lock = asyncio.Lock()
         self._running_children: set[int] = set()
         self._summaries: dict[str, str] = {}
         self._status_by_id: dict[str, str] = {}
@@ -874,11 +877,19 @@ class MultiAgentOrchestrator:
     async def _run_level(self, nodes: Sequence[SubagentTaskNode]) -> list[str]:
         semaphore = asyncio.Semaphore(MAX_PARALLEL_CHILDREN)
         failures: list[str] = []
+        # 共享可变状态（受 _budget_lock 保护）：保证同层混合 bounded + unbounded 时，
+        # 无显式预算节点不会吃掉显式预算兄弟的预留池；多个 unbounded 节点公平平分剩余。
+        level_state: dict[str, int] = {
+            "remaining_unbounded": sum(1 for n in nodes if n.budget_tokens is None),
+            "remaining_bounded_sum": sum(
+                max(0, int(n.budget_tokens)) for n in nodes if n.budget_tokens is not None
+            ),
+        }
 
         async def _guarded(node: SubagentTaskNode) -> None:
             async with semaphore:
                 try:
-                    await self._execute_node(node)
+                    await self._execute_node(node, level_state=level_state)
                 except _ChildNodeFailure as exc:
                     failures.append(exc.node_id)
 
@@ -889,6 +900,11 @@ class MultiAgentOrchestrator:
                 pending, timeout=0.25, return_when=asyncio.FIRST_COMPLETED
             )
             for task in done:
+                if task.cancelled():
+                    for leftover in pending:
+                        leftover.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    raise asyncio.CancelledError()
                 exc = task.exception()
                 if exc is not None:
                     for leftover in pending:
@@ -902,117 +918,206 @@ class MultiAgentOrchestrator:
                 raise MultiAgentCancelledError()
         return failures
 
-    async def _execute_node(self, node: SubagentTaskNode) -> None:
+    async def _try_reserve_budget(
+        self,
+        node: SubagentTaskNode,
+        *,
+        level_state: dict[str, int] | None = None,
+    ) -> tuple[bool, int | None, int]:
+        """原子预扣共享预算。返回 ``(allowed, effective_budget, reserved_tokens)``。"""
+        async with self._budget_lock:
+            if node.budget_tokens is not None and int(node.budget_tokens) <= 0:
+                return False, 0, 0
+            if node.budget_tokens is not None and level_state is not None:
+                level_state["remaining_bounded_sum"] = max(
+                    0, level_state["remaining_bounded_sum"] - max(0, int(node.budget_tokens))
+                )
+            slots = 1
+            reserved_for_bounded = 0
+            if node.budget_tokens is None and level_state is not None:
+                slots = max(1, level_state["remaining_unbounded"])
+                level_state["remaining_unbounded"] = max(0, level_state["remaining_unbounded"] - 1)
+                reserved_for_bounded = max(0, level_state["remaining_bounded_sum"])
+            if self.budget_tokens <= 0:
+                cap = int(node.budget_tokens) if node.budget_tokens is not None else None
+                return True, cap, 0
+            available = self.budget_tokens - self._used_tokens - self._reserved_tokens
+            if available <= 0:
+                return False, 0, 0
+            if node.budget_tokens is not None:
+                cap = min(int(node.budget_tokens), available)
+                if cap <= 0:
+                    return False, 0, 0
+            else:
+                unbounded_pool = max(0, available - reserved_for_bounded)
+                if unbounded_pool <= 0:
+                    return False, 0, 0
+                cap = min(unbounded_pool, max(1, unbounded_pool // slots))
+            self._reserved_tokens += cap
+            return True, cap, cap
+
+    async def _settle_budget(self, reserved: int, actual_tokens: int) -> None:
+        """原子释放预扣额度并计入实际消耗（未用完部分自动归还后续层）。"""
+        async with self._budget_lock:
+            self._reserved_tokens = max(0, self._reserved_tokens - max(0, reserved))
+            self._used_tokens += max(0, actual_tokens)
+
+    async def _execute_node(
+        self,
+        node: SubagentTaskNode,
+        *,
+        level_state: dict[str, int] | None = None,
+    ) -> None:
         if await self._cancelled():
             await self._cancel_unstarted_node(node, "父 run 已取消")
             raise MultiAgentCancelledError()
-        if self.budget_tokens > 0 and self._used_tokens >= self.budget_tokens:
+        allowed, effective_budget, reserved = await self._try_reserve_budget(
+            node, level_state=level_state
+        )
+        if not allowed:
+            err_msg = (
+                "节点 token 预算为 0，已跳过"
+                if node.budget_tokens is not None and int(node.budget_tokens) <= 0
+                else "子任务共享 token 预算已用尽"
+            )
             await self._skip_node(
                 node,
                 error_type="budget_exceeded",
-                error_message="子任务共享 token 预算已用尽",
+                error_message=err_msg,
             )
             return
-        role = self._resolve_role(node)
-        row = await self._upsert_running(node, role)
-        if row is None:
-            # 另一个执行者持有活跃租约：不重复执行，也不篡改其状态。
-            self._status_by_id[node.id] = "running"
-            logger.info("子任务 %s 由其他执行者持有活跃租约，跳过", node.id)
-            return
-        effective_budget = self._effective_child_budget(node)
-        self._running_children.add(int(row.id))
-        self._status_by_id[node.id] = "running"
-        context_block = build_context_block(self.parent_context, role.context_mode)
-        dep_block = self._dependency_block(node)
-        if dep_block:
-            context_block = f"{context_block}\n\n{dep_block}" if context_block else dep_block
-        spec = SubagentRunSpec(
-            parent_run_id=self.parent_run_id,
-            child_task_id=node.id,
-            child_run_id=str(row.child_run_id),
-            organization_id=self.organization_id,
-            user_id=self.user_id,
-            role=role,
-            task=node.task,
-            context_block=context_block,
-            allowed_tools=tuple(effective_allowed_tools(role, self.parent_tool_whitelist)),
-            model=role.model or self.default_model,
-            session_id=self.session_id,
-            workspace_access=self.workspace_access,
-            internal_system_task=self.internal_system_task,
-            budget_tokens=effective_budget,
-            parent_untrusted=self.parent_untrusted,
-            usage_sink={},
-        )
-        started = time.perf_counter()
-        heartbeat = asyncio.create_task(self._renew_lease(int(row.id)))
+        budget_settled = False
+        spent_tokens = 0
+        row: Any | None = None
         try:
+            role = self._resolve_role(node)
+            row = await self._upsert_running(node, role)
+            if row is None:
+                # 另一个执行者持有活跃租约：不重复执行，也不篡改其状态。
+                self._status_by_id[node.id] = "running"
+                logger.info("子任务 %s 由其他执行者持有活跃租约，跳过", log_safe(node.id))
+                return
+            self._running_children.add(int(row.id))
+            self._status_by_id[node.id] = "running"
+            context_block = build_context_block(self.parent_context, role.context_mode)
+            dep_block = self._dependency_block(node)
+            if dep_block:
+                context_block = f"{context_block}\n\n{dep_block}" if context_block else dep_block
+            spec = SubagentRunSpec(
+                parent_run_id=self.parent_run_id,
+                child_task_id=node.id,
+                child_run_id=str(row.child_run_id),
+                organization_id=self.organization_id,
+                user_id=self.user_id,
+                role=role,
+                task=node.task,
+                context_block=context_block,
+                allowed_tools=tuple(effective_allowed_tools(role, self.parent_tool_whitelist)),
+                model=role.model or self.default_model,
+                session_id=self.session_id,
+                workspace_access=self.workspace_access,
+                internal_system_task=self.internal_system_task,
+                budget_tokens=effective_budget,
+                parent_untrusted=self.parent_untrusted,
+                usage_sink={},
+            )
+            started = time.perf_counter()
+            heartbeat = asyncio.create_task(self._renew_lease(int(row.id)))
             try:
-                result = await self._runner(spec)
-            except asyncio.CancelledError:
-                tokens_in, tokens_out, cost, model = self._usage_from_sink(
-                    spec.usage_sink, spec.model
-                )
+                try:
+                    result = await self._runner(spec)
+                except asyncio.CancelledError:
+                    tokens_in, tokens_out, cost, model = self._usage_from_sink(
+                        spec.usage_sink, spec.model
+                    )
+                    spent_tokens = max(0, tokens_in) + max(0, tokens_out)
+                    cost = await self._record_child_usage(
+                        row,
+                        model=model,
+                        tokens_in=tokens_in,
+                        tokens_out=tokens_out,
+                        cost_usd=cost,
+                    )
+                    latency_ms = int((time.perf_counter() - started) * 1000)
+                    await self._mark_node_terminal(
+                        node,
+                        status="cancelled",
+                        error_type="cancelled",
+                        error_message="子任务被取消",
+                        tokens_in=tokens_in,
+                        tokens_out=tokens_out,
+                        cost_usd=cost,
+                        latency_ms=latency_ms,
+                        model=model,
+                    )
+                    await self._settle_budget(reserved, spent_tokens)
+                    budget_settled = True
+                    self._status_by_id[node.id] = "cancelled"
+                    raise
+                except Exception as exc:  # noqa: BLE001 — 子任务失败按策略处理
+                    message = mask_report_field(f"{type(exc).__name__}: {exc}")
+                    tokens_in, tokens_out, cost, model = self._usage_from_sink(
+                        spec.usage_sink, spec.model
+                    )
+                    spent_tokens = max(0, tokens_in) + max(0, tokens_out)
+                    cost = await self._record_child_usage(
+                        row,
+                        model=model,
+                        tokens_in=tokens_in,
+                        tokens_out=tokens_out,
+                        cost_usd=cost,
+                    )
+                    latency_ms = int((time.perf_counter() - started) * 1000)
+                    await self._mark_node_terminal(
+                        node,
+                        status="failed",
+                        error_type="child_error",
+                        error_message=message,
+                        tokens_in=tokens_in,
+                        tokens_out=tokens_out,
+                        cost_usd=cost,
+                        latency_ms=latency_ms,
+                        model=model,
+                    )
+                    await self._settle_budget(reserved, spent_tokens)
+                    budget_settled = True
+                    self._status_by_id[node.id] = "failed"
+                    self._running_children.discard(int(row.id))
+                    logger.warning("子任务 %s 失败: %s", log_safe(node.id), message)
+                    raise _ChildNodeFailure(node.id) from exc
+            finally:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+                if node.id in self._status_by_id and self._status_by_id[node.id] == "running":
+                    self._running_children.discard(int(row.id))
+
+            spent_tokens = max(0, result.tokens_in) + max(0, result.tokens_out)
+            if result.error:
+                message = mask_report_field(result.error)
                 cost = await self._record_child_usage(
                     row,
-                    model=model,
-                    tokens_in=tokens_in,
-                    tokens_out=tokens_out,
-                    cost_usd=cost,
+                    model=result.model or spec.model,
+                    tokens_in=result.tokens_in,
+                    tokens_out=result.tokens_out,
+                    cost_usd=result.cost_usd,
                 )
-                latency_ms = int((time.perf_counter() - started) * 1000)
-                await self._mark_node_terminal(
-                    node,
-                    status="cancelled",
-                    error_type="cancelled",
-                    error_message="子任务被取消",
-                    tokens_in=tokens_in,
-                    tokens_out=tokens_out,
-                    cost_usd=cost,
-                    latency_ms=latency_ms,
-                    model=model,
-                )
-                self._used_tokens += tokens_in + tokens_out
-                self._status_by_id[node.id] = "cancelled"
-                raise
-            except Exception as exc:  # noqa: BLE001 — 子任务失败按策略处理
-                message = mask_report_field(f"{type(exc).__name__}: {exc}")
-                tokens_in, tokens_out, cost, model = self._usage_from_sink(
-                    spec.usage_sink, spec.model
-                )
-                cost = await self._record_child_usage(
-                    row,
-                    model=model,
-                    tokens_in=tokens_in,
-                    tokens_out=tokens_out,
-                    cost_usd=cost,
-                )
-                latency_ms = int((time.perf_counter() - started) * 1000)
                 await self._mark_node_terminal(
                     node,
                     status="failed",
-                    error_type="child_error",
+                    error_type=result.error_type or "child_error",
                     error_message=message,
-                    tokens_in=tokens_in,
-                    tokens_out=tokens_out,
+                    tokens_in=result.tokens_in,
+                    tokens_out=result.tokens_out,
                     cost_usd=cost,
-                    latency_ms=latency_ms,
-                    model=model,
+                    latency_ms=result.latency_ms,
+                    model=result.model or spec.model,
                 )
-                self._used_tokens += tokens_in + tokens_out
                 self._status_by_id[node.id] = "failed"
-                self._running_children.discard(int(row.id))
-                logger.warning("子任务 %s 失败: %s", node.id, message)
-                raise _ChildNodeFailure(node.id) from exc
-        finally:
-            heartbeat.cancel()
-            await asyncio.gather(heartbeat, return_exceptions=True)
-            if node.id in self._status_by_id and self._status_by_id[node.id] == "running":
-                self._running_children.discard(int(row.id))
-
-        if result.error:
-            message = mask_report_field(result.error)
+                await self._settle_budget(reserved, spent_tokens)
+                budget_settled = True
+                raise _ChildNodeFailure(node.id)
+            latency_ms = result.latency_ms or int((time.perf_counter() - started) * 1000)
+            summary = (result.summary or "").strip()[:MAX_RESULT_SUMMARY]
             cost = await self._record_child_usage(
                 row,
                 model=result.model or spec.model,
@@ -1020,64 +1125,46 @@ class MultiAgentOrchestrator:
                 tokens_out=result.tokens_out,
                 cost_usd=result.cost_usd,
             )
+            actual_tokens = spent_tokens
+            if effective_budget is not None and actual_tokens > effective_budget:
+                # 批次八十 P1：per-node budget_tokens 此前只落库、从不执行。
+                # 默认 runner 会把预算传给子 PER 循环；自定义 runner 忽略预算时，
+                # 这里复核真实用量并如实失败（不把超预算结果伪装成成功）。
+                message = f"子任务 token 用量 {actual_tokens} 超过预算 {effective_budget}"
+                await self._mark_node_terminal(
+                    node,
+                    status="failed",
+                    error_type="budget_exceeded",
+                    error_message=message,
+                    tokens_in=result.tokens_in,
+                    tokens_out=result.tokens_out,
+                    cost_usd=cost,
+                    latency_ms=latency_ms,
+                    model=result.model or spec.model,
+                )
+                self._status_by_id[node.id] = "failed"
+                await self._settle_budget(reserved, actual_tokens)
+                budget_settled = True
+                self._running_children.discard(int(row.id))
+                raise _ChildNodeFailure(node.id)
             await self._mark_node_terminal(
                 node,
-                status="failed",
-                error_type=result.error_type or "child_error",
-                error_message=message,
-                tokens_in=result.tokens_in,
-                tokens_out=result.tokens_out,
-                cost_usd=cost,
-                latency_ms=result.latency_ms,
-                model=result.model or spec.model,
-            )
-            self._status_by_id[node.id] = "failed"
-            self._used_tokens += max(0, result.tokens_in) + max(0, result.tokens_out)
-            raise _ChildNodeFailure(node.id)
-        latency_ms = result.latency_ms or int((time.perf_counter() - started) * 1000)
-        summary = (result.summary or "").strip()[:MAX_RESULT_SUMMARY]
-        cost = await self._record_child_usage(
-            row,
-            model=result.model or spec.model,
-            tokens_in=result.tokens_in,
-            tokens_out=result.tokens_out,
-            cost_usd=result.cost_usd,
-        )
-        actual_tokens = max(0, result.tokens_in) + max(0, result.tokens_out)
-        if effective_budget is not None and actual_tokens > effective_budget:
-            # 批次八十 P1：per-node budget_tokens 此前只落库、从不执行。
-            # 默认 runner 会把预算传给子 PER 循环；自定义 runner 忽略预算时，
-            # 这里复核真实用量并如实失败（不把超预算结果伪装成成功）。
-            message = f"子任务 token 用量 {actual_tokens} 超过预算 {effective_budget}"
-            await self._mark_node_terminal(
-                node,
-                status="failed",
-                error_type="budget_exceeded",
-                error_message=message,
+                status="completed",
                 tokens_in=result.tokens_in,
                 tokens_out=result.tokens_out,
                 cost_usd=cost,
                 latency_ms=latency_ms,
                 model=result.model or spec.model,
+                summary=summary,
             )
-            self._status_by_id[node.id] = "failed"
-            self._used_tokens += actual_tokens
+            self._status_by_id[node.id] = "completed"
+            self._summaries[node.id] = summary
+            await self._settle_budget(reserved, actual_tokens)
+            budget_settled = True
             self._running_children.discard(int(row.id))
-            raise _ChildNodeFailure(node.id)
-        await self._mark_node_terminal(
-            node,
-            status="completed",
-            tokens_in=result.tokens_in,
-            tokens_out=result.tokens_out,
-            cost_usd=cost,
-            latency_ms=latency_ms,
-            model=result.model or spec.model,
-            summary=summary,
-        )
-        self._status_by_id[node.id] = "completed"
-        self._summaries[node.id] = summary
-        self._used_tokens += max(0, result.tokens_in) + max(0, result.tokens_out)
-        self._running_children.discard(int(row.id))
+        finally:
+            if not budget_settled:
+                await self._settle_budget(reserved, spent_tokens)
 
     # ── storage ───────────────────────────────────────────────────────
 
@@ -1169,15 +1256,17 @@ class MultiAgentOrchestrator:
     def _effective_child_budget(self, node: SubagentTaskNode) -> int | None:
         """本子任务实际 token 预算：节点预算与共享预算剩余量的较小值。
 
-        ``budget_tokens=None`` 表示仅受父 run 共享预算约束。节点预算存在时
-        还要收紧到共享预算剩余量，避免单个子任务提前吃掉其它分支的额度。
+        剩余量为 0 时严格返回 0（不再返回 ``max(1, 0)=1`` 导致超支）。
+        ``budget_tokens=None`` 在父 run 有共享预算时受剩余量上限约束。
         """
         budget = node.budget_tokens
+        if self.budget_tokens > 0:
+            remaining = max(0, self.budget_tokens - self._used_tokens - self._reserved_tokens)
+            if budget is None:
+                return remaining
+            return min(int(budget), remaining)
         if budget is None:
             return None
-        if self.budget_tokens > 0:
-            remaining = max(0, self.budget_tokens - self._used_tokens)
-            return max(1, min(int(budget), remaining))
         return int(budget)
 
     def _deps_blocked(self, node: SubagentTaskNode) -> bool:

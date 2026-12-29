@@ -1383,3 +1383,373 @@ async def test_queue_continuation_saves_under_task_owner_not_approving_admin(mon
     assert len(saved_calls) == 1
     assert saved_calls[0]["user_id"] == 42, "必须以任务所有者（42）落库，不能写成审批管理员（99）"
     assert saved_calls[0]["bypass_org"] is False, "代审批且未传超管所有者对象时不得开启 bypass_org"
+
+
+# ── Phase 2C: worker 主动取消监听（区别于真实 lease_lost）────────────────────
+
+
+def _fast_cancel_poll(monkeypatch, seconds: float = 0.05) -> None:
+    orig_s = agent_worker._s
+    monkeypatch.setattr(
+        agent_worker,
+        "_s",
+        lambda name, default: (
+            seconds if name == "AGENT_WORKER_CANCEL_POLL_SECONDS" else orig_s(name, default)
+        ),
+    )
+
+
+async def test_worker_actively_cancels_inflight_run_and_seals_cancelled(env, monkeypatch):
+    """变异点：
+    - worker 不轮询取消旗 → 阻塞的 run_agent 永远不返回（超时红）；
+    - 取消触发的 CancelledError 误报 lease_lost → outcome!='sealed' 或 DB 非 CANCELLED（红）。
+    """
+    import time
+
+    from app.agent.active_runs import active_run_registry
+
+    fake, factory = env
+    task_id = await _prepare_owned(factory)
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+
+    async def blocking_agent(
+        *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+    ):
+        handle = active_run_registry.register(task_id)
+        try:
+            started.set()
+            yield AgentEvent(type="thinking", content="开始执行", task_id=task_id)
+            await never_set.wait()
+        finally:
+            active_run_registry.unregister(task_id, handle)
+
+    _fast_cancel_poll(monkeypatch)
+    notify_spy = AsyncMock()
+    monkeypatch.setattr(agent_worker, "notify_task_terminal", notify_spy)
+
+    worker_task = asyncio.create_task(
+        agent_worker.execute_run(
+            task_id,
+            worker_id="w1",
+            run_agent=blocking_agent,
+            resolve_llm=_no_llm,
+        )
+    )
+    assert await asyncio.wait_for(started.wait(), timeout=5)
+    t0 = time.perf_counter()
+    await checkpoint.request_cancel(task_id)
+    result = await asyncio.wait_for(worker_task, timeout=2.0)
+    elapsed = time.perf_counter() - t0
+
+    # Design target is <200ms after poll; keep generous ceiling to avoid loaded-CI flakes.
+    assert elapsed < 1.2, f"worker 主动取消应在 <1.2s 内收敛（实际 {elapsed:.3f}s）"
+    assert result.outcome == "sealed"
+    assert result.task_state == "cancelled"
+    row = await _row(factory, task_id)
+    assert row.status == TaskStatus.CANCELLED
+    assert any(
+        call.args == (task_id, TaskStatus.CANCELLED) for call in notify_spy.await_args_list
+    ), "worker 取消终态成功后应发送通知"
+    entries = await _stream(fake, task_id)
+    assert entries[-1][2]["task_state"] == "cancelled"
+    assert entries[-1][1]["terminal"] == "1"
+
+
+async def test_worker_genuine_lease_loss_still_returns_lease_lost(env, monkeypatch):
+    """对照变异点：把任意 cancelled 信号都当用户取消 → 真实租约丢失误写 CANCELLED（红）。"""
+    _, factory = env
+    task_id = await _prepare_owned(factory)
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+
+    async def blocking_agent(
+        *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+    ):
+        started.set()
+        yield AgentEvent(type="thinking", content="开始执行", task_id=task_id)
+        await never_set.wait()
+
+    monkeypatch.setattr(settings, "AGENT_RUNTIME_HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr(store, "renew_lease", AsyncMock(return_value=False))
+
+    worker_task = asyncio.create_task(
+        agent_worker.execute_run(
+            task_id,
+            worker_id="w1",
+            run_agent=blocking_agent,
+            resolve_llm=_no_llm,
+        )
+    )
+    assert await asyncio.wait_for(started.wait(), timeout=5)
+    result = await asyncio.wait_for(worker_task, timeout=2.0)
+
+    assert result.outcome == "lease_lost"
+    assert await _status(factory, task_id) != TaskStatus.CANCELLED
+
+
+async def test_worker_cancel_when_agent_swallows_cancelled_error_still_seals_cancelled(
+    env, monkeypatch
+):
+    """变异点：kind=='done' 分支忽略 cancel_triggered → 吞掉 CancelledError 的 agent 误封 COMPLETED。"""
+    from app.agent.active_runs import active_run_registry
+
+    fake, factory = env
+    task_id = await _prepare_owned(factory)
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    _fast_cancel_poll(monkeypatch)
+    notify_spy = AsyncMock()
+    monkeypatch.setattr(agent_worker, "notify_task_terminal", notify_spy)
+
+    async def swallowing_agent(
+        *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+    ):
+        handle = active_run_registry.register(task_id)
+        try:
+            started.set()
+            yield AgentEvent(type="thinking", content="运行中", task_id=task_id)
+            try:
+                await never_set.wait()
+            except asyncio.CancelledError:
+                return
+        finally:
+            active_run_registry.unregister(task_id, handle)
+
+    worker_task = asyncio.create_task(
+        agent_worker.execute_run(
+            task_id, worker_id="w1", run_agent=swallowing_agent, resolve_llm=_no_llm
+        )
+    )
+    assert await asyncio.wait_for(started.wait(), timeout=5)
+    await checkpoint.request_cancel(task_id)
+    result = await asyncio.wait_for(worker_task, timeout=2.0)
+
+    assert result.outcome == "sealed"
+    assert result.task_state == "cancelled"
+    assert await _status(factory, task_id) == TaskStatus.CANCELLED
+    assert any(call.args == (task_id, TaskStatus.CANCELLED) for call in notify_spy.await_args_list)
+    entries = await _stream(fake, task_id)
+    assert entries[-1][2]["task_state"] == "cancelled"
+
+
+async def test_worker_cancel_with_lost_lease_returns_lease_lost_without_overwriting(
+    env, monkeypatch
+):
+    """变异点：取消收尾未校验 store.lease_owned → 过期 worker 误把他人任务标为 CANCELLED。"""
+    from app.agent.active_runs import active_run_registry
+
+    fake, factory = env
+    task_id = await _prepare_owned(factory)
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    _fast_cancel_poll(monkeypatch)
+    mark_spy = AsyncMock(wraps=checkpoint.mark_terminal)
+    monkeypatch.setattr(checkpoint, "mark_terminal", mark_spy)
+
+    async def blocking_agent(
+        *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+    ):
+        handle = active_run_registry.register(task_id)
+        try:
+            started.set()
+            yield AgentEvent(type="thinking", content="运行中", task_id=task_id)
+            await never_set.wait()
+        finally:
+            active_run_registry.unregister(task_id, handle)
+
+    worker_task = asyncio.create_task(
+        agent_worker.execute_run(
+            task_id, worker_id="w1", run_agent=blocking_agent, resolve_llm=_no_llm
+        )
+    )
+    assert await asyncio.wait_for(started.wait(), timeout=5)
+    monkeypatch.setattr(store, "lease_owned", AsyncMock(return_value=False))
+    await checkpoint.request_cancel(task_id)
+    result = await asyncio.wait_for(worker_task, timeout=2.0)
+
+    assert result.outcome == "lease_lost"
+    assert await _status(factory, task_id) != TaskStatus.CANCELLED
+    assert not any(
+        call.args[1] == TaskStatus.CANCELLED
+        for call in mark_spy.await_args_list
+        if len(call.args) > 1
+    )
+    entries = await _stream(fake, task_id)
+    assert not (entries and entries[-1][2].get("task_state") == "cancelled")
+
+
+@pytest.mark.parametrize(
+    ("delivery_state", "expected_outcome", "expected_state", "expected_db"),
+    [
+        (True, "sealed", "completed", TaskStatus.COMPLETED),
+        (None, "sealed", "paused", TaskStatus.RUNNING),
+    ],
+)
+async def test_worker_cancel_respects_final_delivery_state_and_settles_once(
+    env, monkeypatch, delivery_state, expected_outcome, expected_state, expected_db
+):
+    """变异点：
+    - 取消收尾忽略 read_final_delivery_state → 覆盖已提交 COMPLETED 或未知提交状态为 CANCELLED；
+    - 在 finally 前就调用 _settle_running_cancelled → delivery=None 时被调用两次。
+    """
+    from app.agent.active_runs import active_run_registry
+
+    _, factory = env
+    task_id = await _prepare_owned(factory)
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    _fast_cancel_poll(monkeypatch)
+    delivery_spy = AsyncMock(return_value=delivery_state)
+    monkeypatch.setattr(checkpoint, "read_final_delivery_state", delivery_spy)
+    notify_spy = AsyncMock()
+    monkeypatch.setattr(agent_worker, "notify_task_terminal", notify_spy)
+
+    async def blocking_agent(
+        *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+    ):
+        handle = active_run_registry.register(task_id)
+        try:
+            started.set()
+            yield AgentEvent(type="thinking", content="收尾中", task_id=task_id)
+            await never_set.wait()
+        finally:
+            active_run_registry.unregister(task_id, handle)
+
+    worker_task = asyncio.create_task(
+        agent_worker.execute_run(
+            task_id, worker_id="w1", run_agent=blocking_agent, resolve_llm=_no_llm
+        )
+    )
+    assert await asyncio.wait_for(started.wait(), timeout=5)
+    await checkpoint.request_cancel(task_id)
+    result = await asyncio.wait_for(worker_task, timeout=2.0)
+
+    assert result.outcome == expected_outcome
+    assert result.task_state == expected_state
+    row = await _row(factory, task_id)
+    assert row.status == expected_db
+    assert delivery_spy.await_count == 1, "取消收尾必须在 producer 关闭后仅判定一次"
+    if delivery_state is True:
+        assert any(
+            call.args == (task_id, TaskStatus.COMPLETED) for call in notify_spy.await_args_list
+        )
+    else:
+        assert row.last_error_type is None
+        assert notify_spy.await_count == 0
+
+
+async def test_worker_cancel_does_not_overwrite_already_terminal_row(env, monkeypatch):
+    """变异点：未校验 cur_state == 'running' → 覆盖已落库的 COMPLETED 为 CANCELLED。"""
+    from app.agent.active_runs import active_run_registry
+
+    _, factory = env
+    task_id = await _prepare_owned(factory)
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    _fast_cancel_poll(monkeypatch)
+
+    async def finishing_agent(
+        *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+    ):
+        handle = active_run_registry.register(task_id)
+        try:
+            started.set()
+            yield AgentEvent(type="thinking", content="准备完成", task_id=task_id)
+            await never_set.wait()
+        finally:
+            active_run_registry.unregister(task_id, handle)
+
+    worker_task = asyncio.create_task(
+        agent_worker.execute_run(
+            task_id, worker_id="w1", run_agent=finishing_agent, resolve_llm=_no_llm
+        )
+    )
+    assert await asyncio.wait_for(started.wait(), timeout=5)
+    assert await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED) is True
+    await checkpoint.request_cancel(task_id)
+    result = await asyncio.wait_for(worker_task, timeout=2.0)
+
+    assert result.outcome == "sealed"
+    assert result.task_state == "completed"
+    assert await _status(factory, task_id) == TaskStatus.COMPLETED
+
+
+async def test_worker_cancel_watcher_fallback_without_registry_closes_agen(env, monkeypatch):
+    """变异点：_cancel_watcher 在 active_run_registry 未命中时未回退取消 producer，或 _produce 未 aclose()。"""
+    _, factory = env
+    task_id = await _prepare_owned(factory)
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    closed = asyncio.Event()
+    _fast_cancel_poll(monkeypatch)
+
+    async def unregistered_agent(
+        *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+    ):
+        try:
+            started.set()
+            yield AgentEvent(type="thinking", content="未注册运行", task_id=task_id)
+            await never_set.wait()
+        finally:
+            closed.set()
+
+    worker_task = asyncio.create_task(
+        agent_worker.execute_run(
+            task_id, worker_id="w1", run_agent=unregistered_agent, resolve_llm=_no_llm
+        )
+    )
+    assert await asyncio.wait_for(started.wait(), timeout=5)
+    await checkpoint.request_cancel(task_id)
+    result = await asyncio.wait_for(worker_task, timeout=2.0)
+
+    assert closed.is_set() is True, "producer 取消后必须调用 agen.aclose()"
+    assert result.outcome == "sealed"
+    assert result.task_state == "cancelled"
+    assert await _status(factory, task_id) == TaskStatus.CANCELLED
+
+
+async def test_worker_cancel_watcher_tolerates_transient_redis_error(env, monkeypatch):
+    """变异点：_cancel_watcher 未吞掉瞬时 Redis 异常 → 监听任务死亡、取消永久失灵。"""
+    from app.agent.active_runs import active_run_registry
+
+    _, factory = env
+    task_id = await _prepare_owned(factory)
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    _fast_cancel_poll(monkeypatch)
+    calls = {"n": 0}
+
+    async def flaky_is_cancel(_tid: str) -> bool:
+        if not started.is_set():
+            return False
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient redis blip")
+        return True
+
+    monkeypatch.setattr(checkpoint, "is_cancel_requested", flaky_is_cancel)
+
+    async def blocking_agent(
+        *, task_id, cfg, resume_payload, fence, llm_client=None, llm_model=None
+    ):
+        handle = active_run_registry.register(task_id)
+        try:
+            started.set()
+            yield AgentEvent(type="thinking", content="监听韧性", task_id=task_id)
+            await never_set.wait()
+        finally:
+            active_run_registry.unregister(task_id, handle)
+
+    worker_task = asyncio.create_task(
+        agent_worker.execute_run(
+            task_id, worker_id="w1", run_agent=blocking_agent, resolve_llm=_no_llm
+        )
+    )
+    assert await asyncio.wait_for(started.wait(), timeout=5)
+    result = await asyncio.wait_for(worker_task, timeout=2.0)
+
+    assert calls["n"] >= 2
+    assert result.outcome == "sealed"
+    assert result.task_state == "cancelled"
+    assert await _status(factory, task_id) == TaskStatus.CANCELLED

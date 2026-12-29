@@ -11,7 +11,6 @@ Supports:
 
 import asyncio
 import dataclasses
-import functools
 import json
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -21,6 +20,7 @@ from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent import checkpoint
+from app.agent.active_runs import ActiveRunHandle, active_run_registry
 from app.agent.config import AgentConfig
 from app.agent.events import AgentEvent
 from app.agent.loop import PERAgentLoop
@@ -438,9 +438,15 @@ class AgentService:
 
     @staticmethod
     def _wire_cancel(agent: PERAgentLoop, task_id: str | None) -> None:
-        """HITL：给 loop 接上 task 级取消旗查询（无 task_id = 无取消通道，如实不接）。"""
+        """HITL：给 loop 接上进程内主动取消 + Redis 协作式取消旗查询。"""
         if task_id:
-            agent.cancel_check = functools.partial(checkpoint.is_cancel_requested, task_id)
+
+            async def _is_cancelled() -> bool:
+                return active_run_registry.is_cancelled(
+                    task_id
+                ) or await checkpoint.is_cancel_requested(task_id)
+
+            agent.cancel_check = _is_cancelled
 
     async def _resolve_tool_whitelist(
         self, db: AsyncSession | None, organization_id: int
@@ -585,6 +591,9 @@ class AgentService:
         # agent.run 循环。修复前 try 从 run 才开启：断连/取消落在这些
         # await / yield 上会直接逃逸（无任何 handler），任务行永停 RUNNING。
         agent: PERAgentLoop | None = None
+        run_handle: ActiveRunHandle | None = (
+            active_run_registry.register(task_id) if task_id else None
+        )
 
         # 成本归因：所有终止路径（正常 / 失败 / 取消 / 断流 / HITL 暂停 /
         # 提前 return）共用 finally 这一次 best-effort 收尾。async generator 的
@@ -669,16 +678,50 @@ class AgentService:
                     event.request_id = request_id
                 yield event
         except GeneratorExit:
+            if run_handle is not None and run_handle.cancel_requested and task_id:
+                await self._checkpoint_active_cancel(
+                    task_id, agent, release_lease=False, fence=fence
+                )
+                raise
             # 断流（客户端 abort / 生成器被关闭）：尽力落一次快照 + 收敛为
             # FAILED（可恢复的中断态）——修前 status 永停 RUNNING，产品面
             # 无续跑入口，实机表现为"进行中、无回放"（第四波修复）。
-            # T7：pre-run 段（@引用解析 await / warning 与 meta yield）同样
-            # 纳入此语义——此时 agent 可能尚未构造：快照无内容可落，
-            # 状态收敛照常执行（任务行不得悬挂）。
             await self._checkpoint_disconnect(task_id, agent, fence=fence)
             raise
         except asyncio.CancelledError:
-            # 请求被取消（uvicorn 断连取消任务）：同断流语义（快照 + 收敛）。
+            if run_handle is not None and run_handle.cancel_requested and task_id:
+                cur_task = asyncio.current_task()
+                if (
+                    run_handle.task_cancel_issued
+                    and cur_task is not None
+                    and run_handle.task is cur_task
+                    and hasattr(cur_task, "uncancel")
+                ):
+                    # 保持 task_cancel_issued=True：收尾期间若再遇 cancel()，不二次取消任务。
+                    cur_task.uncancel()
+                did_cancel, cancel_err = await self._checkpoint_active_cancel(
+                    task_id, agent, release_lease=False, fence=fence
+                )
+                external_cancel = (
+                    cur_task is not None
+                    and hasattr(cur_task, "cancelling")
+                    and cur_task.cancelling() > 0
+                )
+                if external_cancel:
+                    raise
+                if did_cancel:
+                    cancel_event = AgentEvent(type="run_cancelled", content="任务已取消")
+                    cancel_event.task_id = task_id
+                    if request_id:
+                        cancel_event.request_id = request_id
+                    yield cancel_event
+                if cancel_err is not None:
+                    cancel_err.task_id = task_id
+                    if request_id:
+                        cancel_err.request_id = request_id
+                    yield cancel_err
+                return
+            # 外部断连/租约丢失取消：保留既有断流收敛语义（FAILED/client_disconnect）。
             await self._checkpoint_disconnect(task_id, agent, fence=fence)
             raise
         except UserLLMRequestError as exc:
@@ -737,6 +780,8 @@ class AgentService:
                             finalize_event.request_id = request_id
                         yield finalize_event
         finally:
+            if run_handle is not None and task_id:
+                active_run_registry.unregister(task_id, run_handle)
             # 成本归因：所有终止路径（正常 / 失败 / 取消 / 断流 / 提前 return）
             # 共用这一次 best-effort 收尾（async generator 的 finally 至多一次）。
             await _flush_agent_cost()
@@ -880,6 +925,9 @@ class AgentService:
         )
         # HITL：取消旗接线（resume 流同样受协作式取消约束）。
         self._wire_cancel(agent, task_id)
+        run_handle: ActiveRunHandle | None = (
+            active_run_registry.register(task_id) if task_id else None
+        )
 
         # 同 chat 路径：resume 的 finally 至多执行一次，闭包唯一调用点在 finally，
         # 无需一次性旗标（变异评审 S3）。
@@ -906,9 +954,46 @@ class AgentService:
                     event.request_id = request_id
                 yield event
         except GeneratorExit:
+            if run_handle is not None and run_handle.cancel_requested and task_id:
+                await self._checkpoint_active_cancel(
+                    task_id, agent, release_lease=True, fence=fence
+                )
+                raise
             await self._checkpoint_disconnect(task_id, agent, release_lease=True, fence=fence)
             raise
         except asyncio.CancelledError:
+            if run_handle is not None and run_handle.cancel_requested and task_id:
+                cur_task = asyncio.current_task()
+                if (
+                    run_handle.task_cancel_issued
+                    and cur_task is not None
+                    and run_handle.task is cur_task
+                    and hasattr(cur_task, "uncancel")
+                ):
+                    # 保持 task_cancel_issued=True：收尾期间若再遇 cancel()，不二次取消任务。
+                    cur_task.uncancel()
+                did_cancel, cancel_err = await self._checkpoint_active_cancel(
+                    task_id, agent, release_lease=True, fence=fence
+                )
+                external_cancel = (
+                    cur_task is not None
+                    and hasattr(cur_task, "cancelling")
+                    and cur_task.cancelling() > 0
+                )
+                if external_cancel:
+                    raise
+                if did_cancel:
+                    cancel_event = AgentEvent(type="run_cancelled", content="任务已取消")
+                    cancel_event.task_id = task_id
+                    if request_id:
+                        cancel_event.request_id = request_id
+                    yield cancel_event
+                if cancel_err is not None:
+                    cancel_err.task_id = task_id
+                    if request_id:
+                        cancel_err.request_id = request_id
+                    yield cancel_err
+                return
             await self._checkpoint_disconnect(task_id, agent, release_lease=True, fence=fence)
             raise
         except UserLLMRequestError as exc:
@@ -932,8 +1017,10 @@ class AgentService:
             # 写失败必显形、run 级失败如实置 FAILED。
             # HITL：resume 流还可能再次暂停（多审批循环）/被取消——语义同 chat。
             # B：计划审批暂停（再次停在计划卡）同语义。
-            if getattr(agent, "paused_for_approval", False) or getattr(
-                agent, "paused_for_plan_approval", False
+            if (
+                getattr(agent, "paused_for_approval", False)
+                or getattr(agent, "paused_for_plan_approval", False)
+                or getattr(agent, "paused_for_final_commit", False)
             ):
                 pass
             elif getattr(agent, "run_cancelled", False):
@@ -956,10 +1043,85 @@ class AgentService:
                         finalize_event.request_id = request_id
                     yield finalize_event
         finally:
+            if run_handle is not None and task_id:
+                active_run_registry.unregister(task_id, run_handle)
             # resume 同样覆盖所有终止路径（含失败/取消/断流）；只落一次成本。
             await _flush_resume_cost()
 
     # ── Checkpoint 兜底（断流 / 异常；二者都不得改变既有语义）──────────────
+
+    async def _checkpoint_active_cancel(
+        self,
+        task_id: str | None,
+        agent: PERAgentLoop | None,
+        *,
+        release_lease: bool = False,
+        fence: Callable[[], Awaitable[bool]] | None = None,
+    ) -> tuple[bool, AgentEvent | None]:
+        """主动取消收尾（单受保护单元：fence/final_ready 校验 → save → finalize → release）。
+
+        返回 ``(did_cancel, err_event)``：``did_cancel=False`` 表示围栏拒绝或
+        ``final_ready``/未知提交结果阻止取消（调用方绝不伪造 ``run_cancelled``）。
+        """
+        if not task_id:
+            return False, None
+        if not await _fence_allows(fence):
+            logger.warning("runtime fence: 拒绝过期 worker 的取消收尾 (task=%s)", log_safe(task_id))
+            return False, None
+
+        async def _release_best_effort() -> None:
+            if not release_lease:
+                return
+            try:
+                await checkpoint.release_task(task_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "checkpoint lease release on cancel failed (task=%s): %s",
+                    log_safe(task_id),
+                    log_safe(exc),
+                )
+
+        async def _save_cancel_release() -> tuple[bool, AgentEvent | None]:
+            final_ready = _is_final_ready_live(agent)
+            paused_commit = agent is not None and getattr(agent, "paused_for_final_commit", False)
+            if paused_commit or final_ready:
+                committed = await checkpoint.read_final_delivery_state(task_id)
+                if committed is True:
+                    ok = await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+                    if ok:
+                        await notify_task_terminal(task_id, TaskStatus.COMPLETED)
+                    await _release_best_effort()
+                    return False, None
+                if committed is None or paused_commit:
+                    await _release_best_effort()
+                    return False, None
+            try:
+                await checkpoint.save_from_live(
+                    task_id=task_id,
+                    live=agent.checkpoint_live if agent is not None else None,
+                    trigger="cancelled",
+                )
+            except Exception as exc:  # noqa: BLE001 — snapshot must not block terminal CANCELLED
+                logger.warning(
+                    "checkpoint cancelled save failed (task=%s): %s",
+                    log_safe(task_id),
+                    log_safe(exc),
+                )
+            err_event = await self._finalize_task_cancelled(
+                task_id, final_ready=final_ready, fence=fence
+            )
+            await _release_best_effort()
+            return True, err_event
+
+        try:
+            return await asyncio.shield(_save_cancel_release())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "checkpoint active cancel interrupted (task=%s): %s",
+                log_safe(task_id),
+                log_safe(exc),
+            )
+            return False, None
 
     async def _checkpoint_disconnect(
         self,

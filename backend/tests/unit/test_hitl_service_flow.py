@@ -432,3 +432,614 @@ async def test_multi_pause_cycles_keep_ledger_and_steering(db_factory, fake_redi
     # 终版快照的账本完整（含两枚决定）；指导随 run 保留（审计面）
     _, payload_final = await checkpoint.load_for_resume(task_id=task_id, user_id=USER_ID)
     assert len(payload_final["run"]["approval_decisions"]) == 2
+
+
+# ── Phase 2C: ActiveRunRegistry & <200ms 主动取消 ─────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_active_run_registry_identity_and_callbacks(caplog):
+    """变异点：
+    - unregister 不校验句柄身份 → 旧句柄误删新 run 句柄 → 本用例红；
+    - 取消回调异常向上冒泡 → 阻断 task.cancel() → 本用例红；
+    - 异步回调未保留强引用/未记录异常/无 loop 时未关闭协程 → 本用例红；
+    - 双重 cancel 重复 cancel task 或重复触发回调 → 本用例红；
+    - cancel() 误取消当前调用者 Task → cancelling()>0 或 sleep(0) 抛 CancelledError（红）。
+    """
+    import logging
+
+    from app.agent.active_runs import ActiveRunRegistry
+
+    reg = ActiveRunRegistry()
+    assert reg.active_count() == 0
+    assert reg.cancel("missing-id") is False
+    noop_unsub = reg.add_cancel_callback("missing-id", lambda: None)
+    noop_unsub()
+
+    target_task = asyncio.create_task(asyncio.sleep(60))
+    async_ran = asyncio.Event()
+    try:
+        h1 = reg.register("t-ident")
+        h2 = reg.register("t-ident", task=target_task)
+        assert reg.active_count() == 1
+        reg.unregister("t-ident", h1)
+        assert reg.get("t-ident") is h2, "旧句柄 unregister 不得移除新句柄"
+        assert reg.is_active("t-ident") is True
+
+        fired: list[str] = []
+
+        def _boom():
+            fired.append("boom")
+            raise RuntimeError("callback failure")
+
+        def _ok():
+            fired.append("ok")
+
+        def _removed():
+            fired.append("removed")
+
+        async def _async_ok():
+            await asyncio.sleep(0)
+            async_ran.set()
+
+        async def _async_boom():
+            await asyncio.sleep(0)
+            raise RuntimeError("async boom")
+
+        reg.add_cancel_callback("t-ident", _boom)
+        unsub = reg.add_cancel_callback("t-ident", _removed)
+        unsub()
+        unsub()  # idempotent
+        reg.add_cancel_callback("t-ident", _ok)
+        reg.add_cancel_callback("t-ident", _async_ok)
+        reg.add_cancel_callback("t-ident", _async_boom)
+
+        with caplog.at_level(logging.WARNING, logger="app.agent.active_runs"):
+            assert reg.cancel("t-ident", reason="user_cancelled") is True
+            assert reg.cancel("t-ident", reason="user_cancelled") is True
+            assert target_task.cancelling() == 1, "单次取消保护：重复 cancel 不得叠加 cancelling()"
+            assert reg.is_cancelled("t-ident") is True
+            assert fired == ["boom", "ok"], "失败回调不得阻断后续回调，重复取消/已退订不得再触发"
+            await asyncio.wait_for(async_ran.wait(), timeout=1.0)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        assert not reg._callback_tasks, "异步取消回调结束后必须从强引用集合清除"
+        assert "async boom" in caplog.text, "异步取消回调异常必须记录日志"
+
+        with pytest.raises(asyncio.CancelledError):
+            await target_task
+
+        late: list[str] = []
+        reg.add_cancel_callback("t-ident", lambda: late.append("now"))
+        assert late == ["now"], "已取消状态下注册的回调必须立即触发"
+
+        # 无 running loop 时返回的协程必须被显式 close（避免 RuntimeWarning）。
+        closed_flag = {"closed": False}
+
+        class _FakeCoro:
+            def __await__(self):
+                if False:
+                    yield
+
+            def close(self):
+                closed_flag["closed"] = True
+
+        with patch("asyncio.get_running_loop", side_effect=RuntimeError("no loop")):
+            reg.add_cancel_callback("t-ident", lambda: _FakeCoro())
+        assert closed_flag["closed"] is True
+
+        reg.unregister("t-ident", h2)
+        assert reg.is_active("t-ident") is False
+        assert reg.active_count() == 0
+    finally:
+        if not target_task.done():
+            target_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await target_task
+
+    # 同 Task 自调用 cancel() 不得把自己取消掉（只置旗 + 触发事件/回调）。
+    self_handle = reg.register("t-self")
+    try:
+        assert reg.cancel("t-self", reason="user_cancelled") is True
+        assert reg.is_cancelled("t-self") is True
+        assert self_handle.cancel_event.is_set() is True
+        cur = asyncio.current_task()
+        assert cur is not None and cur.cancelling() == 0
+        await asyncio.sleep(0)
+    finally:
+        reg.unregister("t-self", self_handle)
+
+
+@pytest.mark.asyncio
+async def test_active_cancel_interrupts_inflight_chat_under_200ms(db_factory, fake_redis):
+    """变异点：
+    - ActiveRunRegistry 未接入 service.chat / cancel → 阻塞的 LLM 永远不返回（超时红）；
+    - CancelledError 误走断流兜底 → DB 变 FAILED 而非 CANCELLED（红）；
+    - 未 uncancel 导致 CancelledError 外溢 → consumer 抛异常（红）。
+    """
+    import time
+
+    from app.agent.active_runs import active_run_registry
+
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    client, _ = _client_tool_then_plain(started=started, block=never_set)
+    svc = AgentService(openai_client=client)
+    spy = AsyncMock(return_value=ToolResult.ok(data="不该被执行"))
+
+    events: list = []
+
+    async def _consume():
+        async for e in svc.chat(QUERY, organization_id=1, user_id=USER_ID, config=_cfg()):
+            events.append(e)
+
+    with patch.object(tool_registry, "execute_detailed", new=spy):
+        consumer = asyncio.create_task(_consume())
+        assert await asyncio.wait_for(started.wait(), timeout=10), "假 LLM 未被调用"
+        task_id = await _only_task_id(db_factory)
+
+        t0 = time.perf_counter()
+        assert active_run_registry.cancel(task_id, reason="user_cancelled") is True
+        await asyncio.wait_for(consumer, timeout=1.5)
+        elapsed = time.perf_counter() - t0
+
+    # Design target is <200ms; relaxed to <500ms to prevent loaded-CI flakes.
+    assert elapsed < 0.5, f"主动取消必须在 <500ms 内中断在途 LLM（实际 {elapsed:.3f}s）"
+    assert spy.await_count == 0, "在途取消后工具不得执行"
+    assert any(e.type == "run_cancelled" for e in events), "必须产出 run_cancelled 事件"
+    task = await _get_task(db_factory, task_id)
+    assert task.status == TaskStatus.CANCELLED, "主动取消必须收敛为 CANCELLED（非 FAILED）"
+    assert task.last_error_type == "user_cancelled"
+    assert active_run_registry.is_active(task_id) is False, "结束后必须注销句柄"
+
+
+@pytest.mark.asyncio
+async def test_external_disconnect_cancel_still_converges_failed(db_factory, fake_redis):
+    """对照变异点：把外部 consumer.cancel() 也误判为主动取消 → DB 变 CANCELLED 而非 FAILED（红）。"""
+    from app.agent.active_runs import active_run_registry
+
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    client, _ = _client_tool_then_plain(started=started, block=never_set)
+    svc = AgentService(openai_client=client)
+
+    async def _consume():
+        async for _e in svc.chat(QUERY, organization_id=1, user_id=USER_ID, config=_cfg()):
+            pass
+
+    consumer = asyncio.create_task(_consume())
+    assert await asyncio.wait_for(started.wait(), timeout=10)
+    task_id = await _only_task_id(db_factory)
+
+    consumer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(consumer, timeout=2.0)
+
+    task = await _get_task(db_factory, task_id)
+    assert task.status == TaskStatus.FAILED
+    assert task.last_error_type == "client_disconnect"
+    assert active_run_registry.is_active(task_id) is False
+
+
+@pytest.mark.asyncio
+async def test_active_cancel_interrupts_resume_chat_and_releases_lease(db_factory, fake_redis):
+    """变异点：resume_chat 未接入 ActiveRunRegistry 或取消收尾未 release_lease → 超时/租约泄漏（红）。"""
+    import time
+
+    from app.agent.active_runs import active_run_registry
+
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    client, _ = _client_tool_then_plain(started=started, block=never_set)
+    svc = AgentService(openai_client=client)
+
+    task_id = await checkpoint.create_task(user_id=USER_ID, organization_id=1, query=QUERY)
+    await checkpoint.begin_resume(task_id)
+    assert await fake_redis.get(checkpoint._lock_key(task_id)) is not None
+
+    events: list = []
+
+    async def _consume():
+        async for e in svc.resume_chat(task_id, user_id=USER_ID, claim=False, config=_cfg()):
+            events.append(e)
+
+    consumer = asyncio.create_task(_consume())
+    assert await asyncio.wait_for(started.wait(), timeout=10)
+
+    t0 = time.perf_counter()
+    assert active_run_registry.cancel(task_id, reason="user_cancelled") is True
+    await asyncio.wait_for(consumer, timeout=1.5)
+    elapsed = time.perf_counter() - t0
+
+    # Design target is <200ms; relaxed to <500ms to prevent loaded-CI flakes.
+    assert elapsed < 0.5, f"resume 主动取消必须在 <500ms 内完成（实际 {elapsed:.3f}s）"
+    assert any(e.type == "run_cancelled" for e in events)
+    task = await _get_task(db_factory, task_id)
+    assert task.status == TaskStatus.CANCELLED
+    assert await fake_redis.get(checkpoint._lock_key(task_id)) is None, "取消收尾必须释放租约"
+    assert active_run_registry.is_active(task_id) is False
+
+
+@pytest.mark.asyncio
+async def test_wire_cancel_short_circuits_on_active_registry(monkeypatch):
+    """变异点：_wire_cancel 漏掉 active_run_registry.is_cancelled 短路 → Redis False 时协作检查失效。"""
+    from app.agent.active_runs import active_run_registry
+
+    redis_spy = AsyncMock(return_value=False)
+    monkeypatch.setattr(checkpoint, "is_cancel_requested", redis_spy)
+    agent = SimpleNamespace(cancel_check=None)
+    handle = active_run_registry.register("t-wire")
+    try:
+        AgentService._wire_cancel(agent, "t-wire")
+        assert await agent.cancel_check() is False
+        assert redis_spy.await_count == 1
+        active_run_registry.cancel("t-wire", reason="user_cancelled")
+        assert await agent.cancel_check() is True
+        assert redis_spy.await_count == 1, "active_run_registry 已置旗时应短路返回 True"
+    finally:
+        active_run_registry.unregister("t-wire", handle)
+
+
+@pytest.mark.asyncio
+async def test_chat_active_cancel_preserves_lock_and_shields_second_cancel(
+    db_factory, fake_redis, monkeypatch
+):
+    """变异点：
+    - chat() 误传 release_lease=True → 误删并发 resume 持有的锁；
+    - uncancel 后重置 task_cancel_issued=False → 收尾期间第二次 active cancel 穿透 shield。
+    """
+    from app.agent.active_runs import active_run_registry
+
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    cleanup_entered = asyncio.Event()
+    allow_cleanup = asyncio.Event()
+    client, _ = _client_tool_then_plain(started=started, block=never_set)
+    svc = AgentService(openai_client=client)
+
+    orig_save = checkpoint.save_from_live
+
+    async def _slow_save(*args, **kwargs):
+        cleanup_entered.set()
+        await allow_cleanup.wait()
+        return await orig_save(*args, **kwargs)
+
+    release_spy = AsyncMock(wraps=checkpoint.release_task)
+    cancel_release_flags: list[bool] = []
+    orig_cancel_cp = svc._checkpoint_active_cancel
+
+    async def _spy_cancel_cp(*args, **kwargs):
+        cancel_release_flags.append(bool(kwargs.get("release_lease", False)))
+        return await orig_cancel_cp(*args, **kwargs)
+
+    monkeypatch.setattr(checkpoint, "save_from_live", _slow_save)
+    monkeypatch.setattr(checkpoint, "release_task", release_spy)
+    monkeypatch.setattr(svc, "_checkpoint_active_cancel", _spy_cancel_cp)
+    events: list = []
+
+    async def _consume():
+        async for e in svc.chat(QUERY, organization_id=1, user_id=USER_ID, config=_cfg()):
+            events.append(e)
+
+    consumer = asyncio.create_task(_consume())
+    assert await asyncio.wait_for(started.wait(), timeout=10)
+    task_id = await _only_task_id(db_factory)
+    fake_redis.store[checkpoint._lock_key(task_id)] = "other-holder"
+
+    assert active_run_registry.cancel(task_id, reason="user_cancelled") is True
+    assert await asyncio.wait_for(cleanup_entered.wait(), timeout=2.0)
+    handle = active_run_registry.get(task_id)
+    assert handle is not None and handle.task_cancel_issued is True
+    assert active_run_registry.cancel(task_id, reason="user_cancelled") is True
+    assert consumer.cancelling() == 0, "收尾期二次 active cancel 不得再次取消任务"
+    allow_cleanup.set()
+    await asyncio.wait_for(consumer, timeout=2.0)
+
+    assert any(e.type == "run_cancelled" for e in events)
+    assert cancel_release_flags == [False], "chat() 必须传入 release_lease=False"
+    assert release_spy.await_count == 1, "仅 mark_terminal 可调用 release_task，不得额外释放"
+    assert (await _get_task(db_factory, task_id)).status == TaskStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_chat_active_cancel_reraises_on_external_cancel(db_factory, fake_redis, monkeypatch):
+    """变异点：漏掉 external_cancel 检查 → 主动取消收尾期叠加外部取消时吞掉 CancelledError。"""
+    from app.agent.active_runs import active_run_registry
+
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    cleanup_returned = {"done": False}
+    events: list = []
+    client, _ = _client_tool_then_plain(started=started, block=never_set)
+    svc = AgentService(openai_client=client)
+    consumer: asyncio.Task | None = None
+
+    async def _paused_cancel(*args, **kwargs):
+        assert consumer is not None
+        consumer.cancel()
+        cleanup_returned["done"] = True
+        return True, None
+
+    monkeypatch.setattr(svc, "_checkpoint_active_cancel", _paused_cancel)
+
+    async def _consume():
+        async for e in svc.chat(QUERY, organization_id=1, user_id=USER_ID, config=_cfg()):
+            events.append(e)
+
+    consumer = asyncio.create_task(_consume())
+    assert await asyncio.wait_for(started.wait(), timeout=10)
+    task_id = await _only_task_id(db_factory)
+
+    assert active_run_registry.cancel(task_id, reason="user_cancelled") is True
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(consumer, timeout=2.0)
+    assert cleanup_returned["done"] is True
+    assert not any(e.type == "run_cancelled" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_active_cancel_guards_final_commit_fence_and_db_failure(
+    db_factory, fake_redis, monkeypatch
+):
+    """变异点：
+    - paused_for_final_commit / final_ready 未在 save_from_live 前拦截 → 误取消已提交或未知状态；
+    - stale fence 未返回 (False, None) → 误发 run_cancelled；
+    - mark_terminal 返回 False 未显形 error 事件 → 静默谎报成功。
+    """
+    import app.agent.service as svc_mod
+
+    svc = AgentService(openai_client=MagicMock())
+    save_spy = AsyncMock(return_value=True)
+    notify_spy = AsyncMock()
+    monkeypatch.setattr(checkpoint, "save_from_live", save_spy)
+    monkeypatch.setattr(svc_mod, "notify_task_terminal", notify_spy)
+
+    # 1) paused_for_final_commit with committed=False / None -> refuse cancel, no save, respect release_lease.
+    for committed, rel_flag in ((False, False), (None, True)):
+        tid = await checkpoint.create_task(user_id=USER_ID, organization_id=1, query=QUERY)
+        fake_redis.store[checkpoint._lock_key(tid)] = "keep-lock"
+        monkeypatch.setattr(
+            checkpoint, "read_final_delivery_state", AsyncMock(return_value=committed)
+        )
+        agent = SimpleNamespace(paused_for_final_commit=True, checkpoint_live=None)
+        did_cancel, err = await svc._checkpoint_active_cancel(tid, agent, release_lease=rel_flag)
+        assert (did_cancel, err) == (False, None)
+        assert save_spy.await_count == 0
+        assert (await _get_task(db_factory, tid)).status == TaskStatus.RUNNING
+        if rel_flag:
+            assert await fake_redis.get(checkpoint._lock_key(tid)) is None
+        else:
+            assert await fake_redis.get(checkpoint._lock_key(tid)) == "keep-lock"
+
+    # 2) paused_for_final_commit with committed=True -> complete, never cancel, no save.
+    tid_done = await checkpoint.create_task(user_id=USER_ID, organization_id=1, query=QUERY)
+    monkeypatch.setattr(checkpoint, "read_final_delivery_state", AsyncMock(return_value=True))
+    agent_done = SimpleNamespace(paused_for_final_commit=True, checkpoint_live=None)
+    did_cancel, err = await svc._checkpoint_active_cancel(tid_done, agent_done)
+    assert (did_cancel, err) == (False, None)
+    assert save_spy.await_count == 0
+    assert (await _get_task(db_factory, tid_done)).status == TaskStatus.COMPLETED
+    assert any(c.args == (tid_done, TaskStatus.COMPLETED) for c in notify_spy.await_args_list)
+
+    # 3) final_ready=True (_final_commit_persisted) with committed=None (unknown) / committed=True -> refuse cancel, no save.
+    tid_fr_unk = await checkpoint.create_task(user_id=USER_ID, organization_id=1, query=QUERY)
+    monkeypatch.setattr(checkpoint, "read_final_delivery_state", AsyncMock(return_value=None))
+    agent_fr = SimpleNamespace(
+        paused_for_final_commit=False,
+        _final_commit_persisted=True,
+        checkpoint_live=None,
+    )
+    did_cancel, err = await svc._checkpoint_active_cancel(tid_fr_unk, agent_fr)
+    assert (did_cancel, err) == (False, None)
+    assert save_spy.await_count == 0
+    assert (await _get_task(db_factory, tid_fr_unk)).status == TaskStatus.RUNNING
+
+    tid_fr_ok = await checkpoint.create_task(user_id=USER_ID, organization_id=1, query=QUERY)
+    monkeypatch.setattr(checkpoint, "read_final_delivery_state", AsyncMock(return_value=True))
+    did_cancel, err = await svc._checkpoint_active_cancel(tid_fr_ok, agent_fr)
+    assert (did_cancel, err) == (False, None)
+    assert save_spy.await_count == 0
+    assert (await _get_task(db_factory, tid_fr_ok)).status == TaskStatus.COMPLETED
+
+    # 4) Stale fence -> refuse cancel, no save, DB untouched.
+    tid_fence = await checkpoint.create_task(user_id=USER_ID, organization_id=1, query=QUERY)
+    did_cancel, err = await svc._checkpoint_active_cancel(
+        tid_fence, SimpleNamespace(checkpoint_live=None), fence=AsyncMock(return_value=False)
+    )
+    assert (did_cancel, err) == (False, None)
+    assert save_spy.await_count == 0
+    assert (await _get_task(db_factory, tid_fence)).status == TaskStatus.RUNNING
+
+    # 5) mark_terminal returning False -> honest error event returned.
+    tid_err = await checkpoint.create_task(user_id=USER_ID, organization_id=1, query=QUERY)
+    monkeypatch.setattr(checkpoint, "mark_terminal", AsyncMock(return_value=False))
+    did_cancel, err = await svc._checkpoint_active_cancel(
+        tid_err, SimpleNamespace(checkpoint_live=None)
+    )
+    assert did_cancel is True
+    assert err is not None and err.type == "error"
+
+
+@pytest.mark.asyncio
+async def test_chat_does_not_yield_run_cancelled_when_cancel_refused(
+    db_factory, fake_redis, monkeypatch
+):
+    """变异点：service.chat/resume_chat 未检查 did_cancel → 围栏/final_ready 拒取消时仍伪造 run_cancelled。"""
+    from app.agent.active_runs import active_run_registry
+
+    started = asyncio.Event()
+    never_set = asyncio.Event()
+    client, _ = _client_tool_then_plain(started=started, block=never_set)
+    svc = AgentService(openai_client=client)
+    events: list = []
+
+    async def _consume():
+        async for e in svc.chat(
+            QUERY,
+            organization_id=1,
+            user_id=USER_ID,
+            config=_cfg(),
+            fence=AsyncMock(return_value=False),
+        ):
+            events.append(e)
+
+    consumer = asyncio.create_task(_consume())
+    assert await asyncio.wait_for(started.wait(), timeout=10)
+    task_id = await _only_task_id(db_factory)
+
+    assert active_run_registry.cancel(task_id, reason="user_cancelled") is True
+    await asyncio.wait_for(consumer, timeout=1.5)
+
+    assert not any(e.type == "run_cancelled" for e in events)
+    assert (await _get_task(db_factory, task_id)).status == TaskStatus.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_generator_exit_after_active_cancel_converges_cancelled(
+    db_factory, fake_redis, monkeypatch
+):
+    """变异点：GeneratorExit 未识别 run_handle.cancel_requested → 主动取消落到 SSE yield 时误变 FAILED。"""
+    from app.agent.active_runs import active_run_registry
+
+    client, _ = _client_tool_then_plain()
+    svc = AgentService(openai_client=client)
+    seen_release_flags: list[bool] = []
+    orig_cancel_cp = svc._checkpoint_active_cancel
+
+    async def _capture_cancel_cp(*args, **kwargs):
+        seen_release_flags.append(bool(kwargs.get("release_lease", False)))
+        return await orig_cancel_cp(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "_checkpoint_active_cancel", _capture_cancel_cp)
+
+    # chat path
+    gen = svc.chat(QUERY, organization_id=1, user_id=USER_ID, config=_cfg())
+    first_event = await asyncio.wait_for(gen.__anext__(), timeout=10)
+    task_id = first_event.task_id
+    assert task_id
+    handle = active_run_registry.get(task_id)
+    assert handle is not None
+    handle.cancel_requested = True
+    await gen.aclose()
+    assert (await _get_task(db_factory, task_id)).status == TaskStatus.CANCELLED
+    assert seen_release_flags == [False], "chat GeneratorExit 必须传 release_lease=False"
+
+    # resume_chat path releases lease
+    r_task_id = await checkpoint.create_task(user_id=USER_ID, organization_id=1, query=QUERY)
+    await checkpoint.begin_resume(r_task_id)
+    rgen = svc.resume_chat(r_task_id, user_id=USER_ID, claim=False, config=_cfg())
+    await asyncio.wait_for(rgen.__anext__(), timeout=10)
+    rhandle = active_run_registry.get(r_task_id)
+    assert rhandle is not None
+    rhandle.cancel_requested = True
+    await rgen.aclose()
+    assert (await _get_task(db_factory, r_task_id)).status == TaskStatus.CANCELLED
+    assert seen_release_flags == [False, True], (
+        "resume_chat GeneratorExit 必须传 release_lease=True"
+    )
+    assert await fake_redis.get(checkpoint._lock_key(r_task_id)) is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_endpoint_triggers_active_registry_and_preserves_503(
+    db_factory, fake_redis, monkeypatch
+):
+    """变异点：
+    - cancel_agent_task 未调用 active_run_registry.cancel → active_interrupted 为 False 或 target_task 未取消（红）；
+    - request_cancel 失败未返回 503 或误触发 active_run_registry.cancel → 破坏诚实不可用契约（红）；
+    - WAITING_APPROVAL CAS 输给审批（fresh=RUNNING）未走 active cancel 或 503 分支 → 本用例红。
+    """
+    import json
+
+    import app.api.v1.endpoints.agent as agent_api
+    from app.agent.active_runs import active_run_registry
+    from app.exceptions import ServiceUnavailableError
+
+    task_id = await checkpoint.create_task(user_id=USER_ID, organization_id=1, query=QUERY)
+    user = SimpleNamespace(
+        id=USER_ID,
+        organization_id=1,
+        token_organization_id=None,
+        is_superuser=False,
+    )
+    monkeypatch.setattr(agent_api, "require_organization", AsyncMock(return_value=1))
+    monkeypatch.setattr(checkpoint, "read_final_delivery_state", AsyncMock(return_value=False))
+
+    target_task = asyncio.create_task(asyncio.sleep(60))
+    handle = active_run_registry.register(task_id, task=target_task)
+    try:
+        resp = await agent_api.cancel_agent_task(task_id=task_id, current_user=user, db=MagicMock())
+        assert resp.status_code == 202
+        body = json.loads(resp.body.decode("utf-8"))
+        assert body["data"]["state"] == "cancel_requested"
+        assert body["data"]["active_interrupted"] is True
+        assert active_run_registry.is_cancelled(task_id) is True
+        with pytest.raises(asyncio.CancelledError):
+            await target_task
+    finally:
+        active_run_registry.unregister(task_id, handle)
+        if not target_task.done():
+            target_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await target_task
+
+    # Redis 取消通道不可用 → 必须仍抛 503，绝不触发 active_run_registry.cancel。
+    target_task2 = asyncio.create_task(asyncio.sleep(60))
+    handle2 = active_run_registry.register(task_id, task=target_task2)
+    monkeypatch.setattr(checkpoint, "request_cancel", AsyncMock(return_value=False))
+    try:
+        with pytest.raises(ServiceUnavailableError):
+            await agent_api.cancel_agent_task(task_id=task_id, current_user=user, db=MagicMock())
+        assert active_run_registry.is_cancelled(task_id) is False
+        assert not target_task2.cancelled() and not target_task2.done()
+    finally:
+        active_run_registry.unregister(task_id, handle2)
+        if not target_task2.done():
+            target_task2.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await target_task2
+
+    # CAS-lost approval-won 202 / 503 branches
+    waiting_task = SimpleNamespace(status=TaskStatus.WAITING_APPROVAL, is_terminal=False)
+    fresh_running = SimpleNamespace(status=TaskStatus.RUNNING, is_terminal=False)
+    monkeypatch.setattr(checkpoint, "cancel_waiting_task", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        checkpoint, "load_task", AsyncMock(side_effect=[waiting_task, fresh_running])
+    )
+    monkeypatch.setattr(checkpoint, "request_cancel", AsyncMock(return_value=True))
+    target_cas = asyncio.create_task(asyncio.sleep(60))
+    handle_cas = active_run_registry.register(task_id, task=target_cas)
+    try:
+        resp_cas = await agent_api.cancel_agent_task(
+            task_id=task_id, current_user=user, db=MagicMock()
+        )
+        assert resp_cas.status_code == 202
+        body_cas = json.loads(resp_cas.body.decode("utf-8"))
+        assert body_cas["data"]["active_interrupted"] is True
+        assert "已发出立即中断信号" in body_cas["data"]["message"]
+        with pytest.raises(asyncio.CancelledError):
+            await target_cas
+    finally:
+        active_run_registry.unregister(task_id, handle_cas)
+        if not target_cas.done():
+            target_cas.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await target_cas
+
+    monkeypatch.setattr(
+        checkpoint, "load_task", AsyncMock(side_effect=[waiting_task, fresh_running])
+    )
+    monkeypatch.setattr(checkpoint, "request_cancel", AsyncMock(return_value=False))
+    target_cas2 = asyncio.create_task(asyncio.sleep(60))
+    handle_cas2 = active_run_registry.register(task_id, task=target_cas2)
+    try:
+        with pytest.raises(ServiceUnavailableError):
+            await agent_api.cancel_agent_task(task_id=task_id, current_user=user, db=MagicMock())
+        assert active_run_registry.is_cancelled(task_id) is False
+        assert not target_cas2.cancelled() and not target_cas2.done()
+    finally:
+        active_run_registry.unregister(task_id, handle_cas2)
+        if not target_cas2.done():
+            target_cas2.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await target_cas2

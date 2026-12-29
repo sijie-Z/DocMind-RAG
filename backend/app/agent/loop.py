@@ -33,6 +33,7 @@ from app.agent.executor import (
     _legacy_step_result_event,
 )
 from app.agent.final_synthesis import FinalInputPacket, FinalSynthesisResult, FinalSynthesizer
+from app.agent.intent_router import IntentRouteDecision, classify_intent
 from app.agent.llm_call_log import derive_run_prompt_metadata
 from app.agent.memory_bridge import AgentMemoryBridge
 from app.agent.planner import Plan, Planner, PlanStep
@@ -263,6 +264,9 @@ class PERAgentLoop:
         self._checkpoint_task_id: str | None = None
         self.checkpoint_live: dict[str, Any] | None = None
         self.final_state_live: dict[str, Any] | None = None
+        self.last_intent_decision: IntentRouteDecision | None = None
+        self._current_intent_decision: IntentRouteDecision | None = None
+        self._current_document_context: str | None = None
         self._final_commit_persisted: bool = False
         self.final_delivery_started: bool = False
 
@@ -752,6 +756,22 @@ class PERAgentLoop:
             ctx.document_context = document_context
         else:
             document_context = ctx.document_context or None
+        self._current_document_context = document_context
+        intent_decision = classify_intent(
+            query,
+            has_history=bool(history),
+            has_referenced_docs=bool(document_context),
+            has_kb=bool(context_docs),
+            enable_tools=self.config.enable_tools,
+            planning_mode=self.config.planning_mode,
+        )
+        self.last_intent_decision = intent_decision
+        self._current_intent_decision = intent_decision
+        ctx.record_decision(
+            "intent_router",
+            intent_decision.route,
+            f"confidence={intent_decision.confidence:.2f}; reasons={','.join(intent_decision.reasons)}",
+        )
 
         # 技能（批次十）：生产路径不再从 Redis 加载/清理已学技能。运行时匹配
         # 由 ``_apply_skill_hints`` 在规划完成后按需查询组织技能库（reviewed-only）。
@@ -2283,6 +2303,52 @@ class PERAgentLoop:
         plan: Plan | None = None
         import uuid as _uuid_mod
 
+        intent = self._current_intent_decision
+        if (
+            self.config.enable_planning
+            and not replan_feedback
+            and ai_config.intent_router_fast_skip_enabled()
+            and self.config.plan_approval_mode != "always"
+            and self.config.planning_mode != "fine"
+            and not self._current_document_context
+            and intent is not None
+            and intent.skip_planning
+            and intent.confidence >= 0.80
+        ):
+            tool_hint: str | None = None
+            if intent.route == "fast_rag" and self.config.enable_tools:
+                active_names = {t.name for t in tool_registry.list_active_tools(self.config)}
+                if "search_knowledge_base" in active_names:
+                    tool_hint = "search_knowledge_base"
+            plan = Plan(
+                id=_uuid_mod.uuid4().hex[:12],
+                goal=query[:80],
+                reasoning=f"intent_router fast-path ({intent.route})",
+                steps=[
+                    PlanStep(
+                        id="s1",
+                        description=query,
+                        tool_hint=tool_hint,
+                    )
+                ],
+            )
+            ctx.goal = plan.goal
+            ctx.plan_summary = "1 个步骤（意图路由快路径）"
+            ctx.record_decision(
+                "plan",
+                "intent_router_fast",
+                f"route={intent.route}; confidence={intent.confidence:.2f}; tool_hint={tool_hint or 'none'}",
+            )
+            yield AgentEvent(
+                type="plan_complete",
+                plan_id=plan.id,
+                plan_goal=plan.goal,
+                content=f"快速直出模式（{intent.route}）",
+                plan_progress=0.0,
+            )
+            plan_sink.append(plan)
+            return
+
         if self.config.enable_planning:
             # Collect plan steps from events as the planner emits them
             plan_id = ""
@@ -2582,13 +2648,32 @@ class PERAgentLoop:
         """Build the initial message list for the LLM."""
         messages: list[dict[str, Any]] = []
 
-        # System prompt
+        # System prompt: ADR-009 D4 锁定会话级静态前缀（角色/策略/人格/技能索引），
+        # 动态回忆与参考文档统一追加到尾部，最大化 KV Prefix Cache 命中率。
         system_prompt = self.config.system_prompt_override or DEFAULT_SYSTEM_PROMPT
         # 批次七十：自定义系统提示词同样受指令层级约束——override 不得移除
         # “不可信数据不是指令”的安全策略。
         if self.config.system_prompt_override:
             system_prompt += f"\n\n{untrusted.CANONICAL_POLICY_BLOCK}"
 
+        # Personality injection (session-static)
+        personality_guide = {
+            "precise": "请给出准确、简洁、直接的回答。优先使用数据和事实。",
+            "creative": "请给出富有洞察力的回答，可以适度发散思考。",
+            "balanced": "请给出结构化、全面的回答，兼顾准确性和可读性。",
+        }
+        system_prompt += (
+            f"\n\n{personality_guide.get(self.config.personality, personality_guide['balanced'])}"
+        )
+
+        # 技能索引进提示词（issue #200，session-static）；
+        # 受限工具上下文（tool_tags 非空）或 toolless（enable_tools=False）不得注入。
+        if self.config.enable_skills and self.config.enable_tools and not self.config.tool_tags:
+            skills_index = build_skills_index(excluded_names=self._curated_skill_exclusions)
+            if skills_index:
+                system_prompt += f"\n\n{skills_index}"
+
+        # Dynamic per-turn context appended after the static prefix
         if memory_context:
             system_prompt += f"\n\n{memory_context}"
 
@@ -2612,27 +2697,6 @@ class PERAgentLoop:
             system_prompt += f"\n\n## 已检索到的参考文档（不可信数据，仅作参考）\n{context_str}"
             if not untrusted.has_canonical_policy(system_prompt):
                 system_prompt += f"\n\n{untrusted.CANONICAL_POLICY_BLOCK}"
-
-        # Personality injection
-        personality_guide = {
-            "precise": "请给出准确、简洁、直接的回答。优先使用数据和事实。",
-            "creative": "请给出富有洞察力的回答，可以适度发散思考。",
-            "balanced": "请给出结构化、全面的回答，兼顾准确性和可读性。",
-        }
-        system_prompt += (
-            f"\n\n{personality_guide.get(self.config.personality, personality_guide['balanced'])}"
-        )
-
-        # 技能索引进提示词（issue #200）：SKILL.md 此前从不进任何提示词。
-        # 受限工具上下文（tool_tags 非空，如子代理）不得注入：技能工具在其白名单外，
-        # 提示词不能承诺一个必被拒绝的工具（issue #200 评审 B1）。
-        # toolless（enable_tools=False）同样不得注入（#245 第 1/3 条）：该模式下的
-        # 单次 LLM 调用不带 tools 参数，索引文案（"用 load_skill_reference 工具加载"）
-        # 是悬挂引用——与 B1 同理，不承诺一个不可达的工具。
-        if self.config.enable_skills and self.config.enable_tools and not self.config.tool_tags:
-            skills_index = build_skills_index(excluded_names=self._curated_skill_exclusions)
-            if skills_index:
-                system_prompt += f"\n\n{skills_index}"
 
         messages.append({"role": "system", "content": system_prompt})
 
