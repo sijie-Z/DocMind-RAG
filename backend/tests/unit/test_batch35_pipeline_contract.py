@@ -5,8 +5,10 @@
 
 1. ``ci-fast.yml`` / ``ci-nightly.yml`` 的 pipeline 契约：integration job 必须
    同时提供 MySQL/Redis/ES/MinIO/Kafka，并设置 ``RUN_INTEGRATION=1`` /
-   ``REQUIRE_MINIO_KAFKA=1``；ci-fast 测试步骤只跑 ``tests/integration/``（含新
-   E2E）及同进程 issue #160 日志隔离守护测试，不再重复执行整套 ``tests/``。
+   ``REQUIRE_MINIO_KAFKA=1``；ci-fast 测试步骤在单个 pytest 进程内依次执行
+   ``tests/integration/``（含新 E2E 及 #161 实际守护 ``test_alembic_env_logging.py``）、
+   ``tests/api/test_api_surface_no_5xx.py``（MySQL 专用）以及两个日志共存守护单测，
+   不再重复执行整套 ``tests/``。
 2. **哨兵元测试**：``REQUIRE_MINIO_KAFKA=1``、**不设** ``RUN_INTEGRATION``、
    五类服务均不可达时，pipeline 哨兵节点必须返回非零并输出原因。
 3. 确定性 embedding 替身的维度/稳定性/非零契约。
@@ -102,13 +104,12 @@ def test_ci_fast_pipeline_services_contract():
     assert env["REDIS_HOST"] == "127.0.0.1"
     assert env["DATABASE_URL"].startswith("mysql+aiomysql://")
 
-    runs = "\n".join(step.get("run", "") for step in job["steps"])
-    assert "python -m pytest tests/integration/" in runs, (
-        "integration job 必须跑 tests/integration/，否则新 E2E 不会被 CI 收集"
+    from tests.unit.test_batch77_ci_integration_gate import (
+        EXPECTED_INTEGRATION_TARGETS,
+        extract_integration_pytest_targets,
     )
-    assert "tests/unit/test_init_db_create_all_gating.py" in runs
-    assert "tests/unit/test_schema_guard.py" in runs
-    assert "python -m pytest tests/ " not in runs, "不得在 integration job 中重跑整套快速测试"
+
+    assert extract_integration_pytest_targets(job) == EXPECTED_INTEGRATION_TARGETS
 
 
 def test_ci_nightly_pipeline_services_contract():

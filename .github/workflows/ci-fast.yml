@@ -305,8 +305,8 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
       (github.event_name == 'pull_request' && github.base_ref == 'develop')
     runs-on: ubuntu-latest
-    # ADR-009 解耦后仅运行 tests/integration/ 及同进程 #160 日志守护单测（预期 <10 分钟），
-    # 墙钟上限从 60 收紧为 30，仍保留充分余量。
+    # ADR-009 解耦后运行 tests/integration/、MySQL API 表面扫描及同进程共存守护单测
+    # （预期 <10 分钟），墙钟上限从 60 收紧为 30，仍保留充分余量。
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -473,14 +473,16 @@ jobs:
       # （Python 3.11 + 3.12 矩阵）与 coverage-report（42% 门禁）中完整执行；在带
       # 5 个真实服务容器的 integration job 里单进程重跑全部 8,100+ 用例已突破 60 分钟
       # 超时红线（develop 8fac248 与 PR #879 均在 ~91% 零失败处被 60m 超时截断）。
-      # 本步骤只跑真实服务集成套件 tests/integration/，并在**同一进程内紧随其后**执行
-      # issue #160/#161 的跨套件日志隔离守护测试（test_init_db_create_all_gating.py /
-      # test_schema_guard.py），同时保持真实服务 E2E 与进程内 alembic fileConfig 日志
-      # 隔离不变式，将 integration 墙钟压到 <10 分钟。
-      - name: Run integration tests and cross-suite logging guard
+      # 本步骤执行真实服务集成套件 tests/integration/（含 issue #161 的实际回归守护
+      # test_alembic_env_logging.py）、依赖真实 MySQL information_schema 的
+      # tests/api/test_api_surface_no_5xx.py（issue #169，SQLite 分片中会 skip），
+      # 并在同进程内紧随其后复核 test_init_db_create_all_gating.py / test_schema_guard.py
+      # 的共存稳定性（注：后两者自带局部 logger 收集器以抵抗 fileConfig 副作用），
+      # 将 integration 墙钟压到 <10 分钟。
+      - name: Run integration tests, MySQL API surface check, and coexistence guards
         working-directory: backend
         run: |
-          python -m pytest tests/integration/ tests/unit/test_init_db_create_all_gating.py tests/unit/test_schema_guard.py -v --tb=short --cov=app --cov-report=xml --cov-report=term
+          python -m pytest tests/integration/ tests/api/test_api_surface_no_5xx.py tests/unit/test_init_db_create_all_gating.py tests/unit/test_schema_guard.py -v --tb=short --cov=app --cov-report=xml --cov-report=term
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
