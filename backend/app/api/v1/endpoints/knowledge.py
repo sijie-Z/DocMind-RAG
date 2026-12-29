@@ -668,6 +668,7 @@ async def rebuild_document_knowledge(
         await db.commit()
 
         sent = False
+        _transport = "unknown"
         schedule_local = False
         try:
             message = {
@@ -681,9 +682,15 @@ async def rebuild_document_knowledge(
                 else str(doc.file_type),
                 "action": "process",
             }
-            sent = await kafka_producer.send_message(settings.KAFKA_FILE_PROCESSING_TOPIC, message)
+            from app.core.document_queue import publish_document_task
+
+            sent, _transport = await publish_document_task(
+                message,
+                kafka_client=kafka_producer,
+                topic=settings.KAFKA_FILE_PROCESSING_TOPIC,
+            )
         except Exception as e:
-            logger.warning(f"发送 Kafka 重建任务失败，改为进程内处理: {e}")
+            logger.warning(f"发送文档重建任务失败，改为进程内处理: {e}")
 
         if sent:
             # A3-P0：投递已确认 → 清除本机兜底标记（防止启动对账重复调度
@@ -714,7 +721,10 @@ async def rebuild_document_knowledge(
                     raise
                 _background_tasks.add(task)
                 task.add_done_callback(_background_tasks.discard)
-                logger.info("Kafka unavailable; scheduled in-process document rebuild")
+                logger.info(
+                    "Document queue unavailable (transport=%s); scheduled in-process rebuild",
+                    _transport,
+                )
             except Exception as proc_err:
                 # A3 窄口：本地调度失败 ≠ 任务终局。此刻旧 ES 仍保留、Kafka
                 # 未送达；若把 job 收敛为 FAILED，它将掉出启动对账的扫描范围

@@ -597,11 +597,16 @@ def build_lifespan(deps: LifespanDeps):
                     reranker_status.get("local_available"),
                 )
 
-            try:
-                await deps.kafka_producer.start()
-                logger.info("Kafka连接成功")
-            except Exception as e:
-                logger.warning(f"Kafka初始化失败: {e} - 应用将继续启动")
+            from app.core.document_queue import resolve_queue_transport_mode
+
+            if resolve_queue_transport_mode() == "redis_streams":
+                logger.info("QUEUE_TRANSPORT=redis_streams: skipping Kafka producer startup")
+            else:
+                try:
+                    await deps.kafka_producer.start()
+                    logger.info("Kafka连接成功")
+                except Exception as e:
+                    logger.warning(f"Kafka初始化失败: {e} - 应用将继续启动")
 
             from app.services.permission_service import permission_service
 
@@ -1845,6 +1850,8 @@ def build_app(
         uptime = time.time() - _APP_START_TIME if _APP_START_TIME > 0 else 0
         reranker = _reranker_status_payload()
 
+        from app.core.document_queue import describe_queue_transport
+
         return {
             "status": _overall_status(services),
             # 与 /readyz 同口径；老调用方（前端 api/health.ts）继续读 status/version。
@@ -1858,6 +1865,11 @@ def build_app(
             "rerank_provider": reranker.get("rerank_provider"),
             "rerank_degraded": bool(reranker.get("rerank_degraded")),
             "reranker": reranker,
+            # Phase 2B-2：双轨文档队列状态（纯派生元数据，不额外 ping Redis）。
+            "queue_transport": describe_queue_transport(
+                kafka_status=services.get("kafka"),
+                redis_status=services.get("redis"),
+            ),
             # 仅在有内容时出现，避免给老调用方增加噪音
             **({"knowledge_base": kb_details} if kb_details else {}),
         }

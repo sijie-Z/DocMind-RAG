@@ -57,6 +57,20 @@ class DatabaseSettings(BaseSettings):
     KAFKA_BOOTSTRAP_SERVERS: list[str] | str = "localhost:9092"
     KAFKA_FILE_PROCESSING_TOPIC: str = "file-processing"
 
+    # 双轨文档队列传输（ADR-009 D1 / Phase 2B-2）：
+    # - kafka（默认）：Enterprise 主通道，绝不触碰 Redis Streams；
+    # - redis_streams：Lite 单机模式，完全绕过 Kafka；
+    # - auto：优先 Kafka，不可达/发送失败时降级至 Redis Streams（worker 并发排空）。
+    # 刻意声明为 str 而非 Literal：拼写错误由 resolve_queue_transport_mode()
+    # 打 warning 并回退 kafka，避免环境变量失误阻断进程启动。
+    QUEUE_TRANSPORT: str = "kafka"
+    DOCUMENT_QUEUE_REDIS_STREAM: str = "docmind:file-processing"
+    DOCUMENT_QUEUE_REDIS_GROUP: str = "doc_processor_group"
+    DOCUMENT_QUEUE_REDIS_DLQ_STREAM: str = "docmind:file-processing:dlq"
+    DOCUMENT_QUEUE_REDIS_MAXLEN: int = Field(default=10_000, ge=100, le=1_000_000)
+    # 生产环境应显著大于 DEFER_RETRY_DELAY_SECONDS*1000（默认 5000ms），避免延迟重试项被过早 reclaim。
+    DOCUMENT_QUEUE_REDIS_RECLAIM_IDLE_MS: int = Field(default=300_000, ge=1_000, le=3_600_000)
+
     # MinIO
     MINIO_ENDPOINT: str = "localhost:9000"
     MINIO_ACCESS_KEY: str = ""
