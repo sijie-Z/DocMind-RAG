@@ -678,12 +678,14 @@ class AgentService:
                     event.request_id = request_id
                 yield event
         except GeneratorExit:
+            if run_handle is not None and run_handle.cancel_requested and task_id:
+                await self._checkpoint_active_cancel(
+                    task_id, agent, release_lease=False, fence=fence
+                )
+                raise
             # 断流（客户端 abort / 生成器被关闭）：尽力落一次快照 + 收敛为
             # FAILED（可恢复的中断态）——修前 status 永停 RUNNING，产品面
             # 无续跑入口，实机表现为"进行中、无回放"（第四波修复）。
-            # T7：pre-run 段（@引用解析 await / warning 与 meta yield）同样
-            # 纳入此语义——此时 agent 可能尚未构造：快照无内容可落，
-            # 状态收敛照常执行（任务行不得悬挂）。
             await self._checkpoint_disconnect(task_id, agent, fence=fence)
             raise
         except asyncio.CancelledError:
@@ -692,11 +694,12 @@ class AgentService:
                 if (
                     run_handle.task_cancel_issued
                     and cur_task is not None
+                    and run_handle.task is cur_task
                     and hasattr(cur_task, "uncancel")
                 ):
+                    # 保持 task_cancel_issued=True：收尾期间若再遇 cancel()，不二次取消任务。
                     cur_task.uncancel()
-                    run_handle.task_cancel_issued = False
-                cancel_err = await self._checkpoint_active_cancel(
+                did_cancel, cancel_err = await self._checkpoint_active_cancel(
                     task_id, agent, release_lease=False, fence=fence
                 )
                 external_cancel = (
@@ -706,11 +709,12 @@ class AgentService:
                 )
                 if external_cancel:
                     raise
-                cancel_event = AgentEvent(type="run_cancelled", content="任务已取消")
-                cancel_event.task_id = task_id
-                if request_id:
-                    cancel_event.request_id = request_id
-                yield cancel_event
+                if did_cancel:
+                    cancel_event = AgentEvent(type="run_cancelled", content="任务已取消")
+                    cancel_event.task_id = task_id
+                    if request_id:
+                        cancel_event.request_id = request_id
+                    yield cancel_event
                 if cancel_err is not None:
                     cancel_err.task_id = task_id
                     if request_id:
@@ -950,6 +954,11 @@ class AgentService:
                     event.request_id = request_id
                 yield event
         except GeneratorExit:
+            if run_handle is not None and run_handle.cancel_requested and task_id:
+                await self._checkpoint_active_cancel(
+                    task_id, agent, release_lease=True, fence=fence
+                )
+                raise
             await self._checkpoint_disconnect(task_id, agent, release_lease=True, fence=fence)
             raise
         except asyncio.CancelledError:
@@ -958,11 +967,12 @@ class AgentService:
                 if (
                     run_handle.task_cancel_issued
                     and cur_task is not None
+                    and run_handle.task is cur_task
                     and hasattr(cur_task, "uncancel")
                 ):
+                    # 保持 task_cancel_issued=True：收尾期间若再遇 cancel()，不二次取消任务。
                     cur_task.uncancel()
-                    run_handle.task_cancel_issued = False
-                cancel_err = await self._checkpoint_active_cancel(
+                did_cancel, cancel_err = await self._checkpoint_active_cancel(
                     task_id, agent, release_lease=True, fence=fence
                 )
                 external_cancel = (
@@ -972,11 +982,12 @@ class AgentService:
                 )
                 if external_cancel:
                     raise
-                cancel_event = AgentEvent(type="run_cancelled", content="任务已取消")
-                cancel_event.task_id = task_id
-                if request_id:
-                    cancel_event.request_id = request_id
-                yield cancel_event
+                if did_cancel:
+                    cancel_event = AgentEvent(type="run_cancelled", content="任务已取消")
+                    cancel_event.task_id = task_id
+                    if request_id:
+                        cancel_event.request_id = request_id
+                    yield cancel_event
                 if cancel_err is not None:
                     cancel_err.task_id = task_id
                     if request_id:
@@ -1006,8 +1017,10 @@ class AgentService:
             # 写失败必显形、run 级失败如实置 FAILED。
             # HITL：resume 流还可能再次暂停（多审批循环）/被取消——语义同 chat。
             # B：计划审批暂停（再次停在计划卡）同语义。
-            if getattr(agent, "paused_for_approval", False) or getattr(
-                agent, "paused_for_plan_approval", False
+            if (
+                getattr(agent, "paused_for_approval", False)
+                or getattr(agent, "paused_for_plan_approval", False)
+                or getattr(agent, "paused_for_final_commit", False)
             ):
                 pass
             elif getattr(agent, "run_cancelled", False):
@@ -1044,21 +1057,44 @@ class AgentService:
         *,
         release_lease: bool = False,
         fence: Callable[[], Awaitable[bool]] | None = None,
-    ) -> AgentEvent | None:
-        """主动取消收尾（单受保护单元，与 #300/F1 同源：save → finalize cancelled → release）。"""
+    ) -> tuple[bool, AgentEvent | None]:
+        """主动取消收尾（单受保护单元：fence/final_ready 校验 → save → finalize → release）。
+
+        返回 ``(did_cancel, err_event)``：``did_cancel=False`` 表示围栏拒绝或
+        ``final_ready``/未知提交结果阻止取消（调用方绝不伪造 ``run_cancelled``）。
+        """
         if not task_id:
-            return None
+            return False, None
         if not await _fence_allows(fence):
             logger.warning("runtime fence: 拒绝过期 worker 的取消收尾 (task=%s)", log_safe(task_id))
-            return None
+            return False, None
 
-        async def _save_cancel_release() -> AgentEvent | None:
-            if agent is not None and getattr(agent, "paused_for_final_commit", False):
+        async def _release_best_effort() -> None:
+            if not release_lease:
+                return
+            try:
+                await checkpoint.release_task(task_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "checkpoint lease release on cancel failed (task=%s): %s",
+                    log_safe(task_id),
+                    log_safe(exc),
+                )
+
+        async def _save_cancel_release() -> tuple[bool, AgentEvent | None]:
+            final_ready = _is_final_ready_live(agent)
+            paused_commit = agent is not None and getattr(agent, "paused_for_final_commit", False)
+            if paused_commit or final_ready:
                 committed = await checkpoint.read_final_delivery_state(task_id)
-                if committed is not True:
-                    if release_lease:
-                        await checkpoint.release_task(task_id)
-                    return None
+                if committed is True:
+                    ok = await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+                    if ok:
+                        await notify_task_terminal(task_id, TaskStatus.COMPLETED)
+                    await _release_best_effort()
+                    return False, None
+                if committed is None or paused_commit:
+                    await _release_best_effort()
+                    return False, None
             try:
                 await checkpoint.save_from_live(
                     task_id=task_id,
@@ -1072,18 +1108,10 @@ class AgentService:
                     log_safe(exc),
                 )
             err_event = await self._finalize_task_cancelled(
-                task_id, final_ready=_is_final_ready_live(agent), fence=fence
+                task_id, final_ready=final_ready, fence=fence
             )
-            if release_lease:
-                try:
-                    await checkpoint.release_task(task_id)
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug(
-                        "checkpoint lease release on cancel failed (task=%s): %s",
-                        log_safe(task_id),
-                        log_safe(exc),
-                    )
-            return err_event
+            await _release_best_effort()
+            return True, err_event
 
         try:
             return await asyncio.shield(_save_cancel_release())
@@ -1093,7 +1121,7 @@ class AgentService:
                 log_safe(task_id),
                 log_safe(exc),
             )
-            return None
+            return False, None
 
     async def _checkpoint_disconnect(
         self,

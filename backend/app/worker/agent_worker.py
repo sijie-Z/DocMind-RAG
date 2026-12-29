@@ -770,8 +770,34 @@ async def execute_run(
             else:
                 with contextlib.suppress(Exception):
                     run_queue.put_nowait(("done", None))
+            finally:
+                with contextlib.suppress(Exception):
+                    await agen.aclose()
 
         producer = asyncio.create_task(_produce())
+
+        async def _settle_running_cancelled() -> str:
+            if not await store.lease_owned(task_id, token):
+                raise LeaseLost("lease lost")
+            delivery = await checkpoint.read_final_delivery_state(task_id)
+            if delivery is True:
+                await checkpoint.mark_terminal(task_id, TaskStatus.COMPLETED)
+                await notify_task_terminal(task_id, TaskStatus.COMPLETED)
+                return await runtime_claim.read_task_state(task_id) or "completed"
+            if delivery is None:
+                logger.error("最终提交结果未知，取消不覆盖 RUNNING（task=%s）", log_safe(task_id))
+                return "paused"
+            cur_state = await runtime_claim.read_task_state(task_id)
+            if cur_state == "running":
+                ok = await checkpoint.mark_terminal(
+                    task_id,
+                    TaskStatus.CANCELLED,
+                    error="用户取消（worker 主动取消在途执行）",
+                    error_type="user_cancelled",
+                )
+                if ok:
+                    await notify_task_terminal(task_id, TaskStatus.CANCELLED)
+            return await runtime_claim.read_task_state(task_id) or "cancelled"
 
         async def _heartbeat() -> None:
             slot_ttl = max(int(_s("AGENT_RUNTIME_LEASE_MS", 30000)) // 1000 * 2, 60)
@@ -820,15 +846,6 @@ async def execute_run(
                     await _publish(task_id, payload)
                 elif kind == "cancelled":
                     if cancel_triggered:
-                        if await store.lease_owned(task_id, token):
-                            cur_state = await runtime_claim.read_task_state(task_id)
-                            if cur_state == "running":
-                                await checkpoint.mark_terminal(
-                                    task_id,
-                                    TaskStatus.CANCELLED,
-                                    error="用户取消（worker 主动取消在途执行）",
-                                    error_type="user_cancelled",
-                                )
                         break
                     raise LeaseLost("lease lost")
                 elif kind == "error":
@@ -848,16 +865,12 @@ async def execute_run(
                 await producer
 
         # 5) seal with the authoritative DB state (final-commit pause preserved)
+        if cancel_triggered and not await store.lease_owned(task_id, token):
+            raise LeaseLost("lease lost")
         state = await runtime_claim.read_task_state(task_id)
         if state == "running":
             if cancel_triggered:
-                await checkpoint.mark_terminal(
-                    task_id,
-                    TaskStatus.CANCELLED,
-                    error="用户取消（worker 主动取消在途执行）",
-                    error_type="user_cancelled",
-                )
-                state = await runtime_claim.read_task_state(task_id)
+                state = await _settle_running_cancelled()
             else:
                 state = await _settle_running(task_id)
         if state in PAUSED_STATES:

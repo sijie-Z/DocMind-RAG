@@ -665,6 +665,7 @@ class TestExecutor:
 
     def test_get_step_tools_keeps_canonical_prefix_order(self):
         """ADR-009 D4 变异点：恢复 tools.insert(0, tools.pop(i)) 按 hint 重排工具 → 本用例红。"""
+        import app.agent.service  # noqa: F401 — ensure builtin tools are registered
         from app.agent.config import AgentConfig
         from app.agent.executor import Executor
         from app.agent.memory_bridge import AgentMemoryBridge
@@ -682,6 +683,7 @@ class TestExecutor:
         names_a = [t.get("function", {}).get("name") for t in (tools_a or [])]
         names_b = [t.get("function", {}).get("name") for t in (tools_b or [])]
         assert len(names_a) > 1
+        assert "search_knowledge_base" in names_a and "list_documents" in names_a
         assert names_a == sorted(names_a), "工具 schema 必须按规范名字典序固定（KV Cache 前缀稳定）"
         assert names_a == names_b, "不同 tool_hint 的步骤必须产生字节一致的工具顺序"
 
@@ -1012,40 +1014,195 @@ class TestPhase2CPrefixStabilityAndIntentRouter:
             "独特步骤描述XYZ"
         )
 
+    def test_planner_prompt_locks_static_rules_before_dynamic_tools_and_budget(self):
+        """变异点：把 {tools_description} 或 {max_steps} 移回 UNTRUSTED_POLICY 之前 → 红。"""
+        from app.agent import untrusted_content as untrusted
+        from app.agent.planner import PLANNING_SYSTEM_PROMPT
+
+        policy_end = PLANNING_SYSTEM_PROMPT.index(untrusted.UNTRUSTED_POLICY) + len(
+            untrusted.UNTRUSTED_POLICY
+        )
+        assert PLANNING_SYSTEM_PROMPT.index("{tools_description}") > policy_end
+        assert PLANNING_SYSTEM_PROMPT.index("{max_steps}") > policy_end
+        p1 = PLANNING_SYSTEM_PROMPT.format(tools_description="TOOL_A", max_steps=3)
+        p2 = PLANNING_SYSTEM_PROMPT.format(tools_description="TOOL_B\nTOOL_C", max_steps=8)
+        assert p1[:policy_end] == p2[:policy_end]
+
+    @pytest.mark.asyncio
+    async def test_executor_and_loop_prefix_stable_with_skills_and_override(self, monkeypatch):
+        """变异点：skills_index 移到动态段之后，或 override 分支前缀被动态段打断 → 红。"""
+        from types import SimpleNamespace
+
+        from app.agent import loop as loop_mod
+        from app.agent.config import AgentConfig
+        from app.agent.executor import Executor
+        from app.agent.memory_bridge import AgentMemoryBridge
+        from app.agent.planner import Plan, PlanStep
+
+        monkeypatch.setattr(loop_mod, "build_skills_index", lambda **_kw: "SKILLS_STATIC_INDEX")
+        monkeypatch.setattr(Executor, "_skills_index_text", lambda _self: "SKILLS_STATIC_INDEX")
+
+        # loop._build_messages with enable_skills=True + system_prompt_override
+        cfg_loop = AgentConfig(
+            enable_tools=True,
+            enable_skills=True,
+            system_prompt_override="CUSTOM_OVERRIDE_PERSONA",
+        )
+        loop = loop_mod.PERAgentLoop(
+            openai_client=MagicMock(), config=cfg_loop, organization_id=1, user_id=7
+        )
+        lm1 = loop._build_messages(
+            "问题一",
+            history=None,
+            context_docs=[{"id": "d1", "filename": "a.pdf", "content": "甲"}],
+            memory_context="记忆一",
+        )[0]["content"]
+        lm2 = loop._build_messages(
+            "问题二",
+            history=None,
+            context_docs=[{"id": "d2", "filename": "b.pdf", "content": "乙"}],
+            memory_context="记忆二",
+        )[0]["content"]
+        assert lm1.index("SKILLS_STATIC_INDEX") < lm1.index("记忆一") < lm1.index("a.pdf")
+        dyn_l = min(lm1.index("记忆一"), lm1.index("a.pdf"))
+        assert lm1[:dyn_l] == lm2[:dyn_l]
+
+        # executor with enable_skills=True + system_prompt_override
+        captured: list[list[dict]] = []
+
+        async def _create(*, messages, tools=None, **kwargs):
+            captured.append(messages)
+            msg = SimpleNamespace(content="done", tool_calls=None, role="assistant")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg, finish_reason="stop")],
+                usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+            )
+
+        client = MagicMock()
+        client.chat.completions.create = _create
+        cfg_ex = AgentConfig(
+            enable_planning=False,
+            enable_reflection=False,
+            enable_skills=True,
+            system_prompt_override="CUSTOM_OVERRIDE_EXEC",
+        )
+        ex = Executor(
+            client, cfg_ex, AgentMemoryBridge(agent_id="ov", organization_id=1, user_id=0)
+        )
+        plan = Plan(id="p-ov", goal="g", steps=[PlanStep(id="s1", description="步骤甲")])
+        async for _ in ex._execute_step_once(
+            step=PlanStep(id="s1", description="步骤甲", tool_hint="search_knowledge_base"),
+            plan=plan,
+            history=None,
+            organization_id=1,
+            user_id=0,
+            enable_thinking=False,
+        ):
+            pass
+        ex.human_guidance = "指导乙"
+        async for _ in ex._execute_step_once(
+            step=PlanStep(id="s2", description="步骤乙", tool_hint="list_documents"),
+            plan=plan,
+            history=None,
+            organization_id=1,
+            user_id=0,
+            enable_thinking=False,
+            error_context="错误乙",
+        ):
+            pass
+        es1, es2 = captured[0][0]["content"], captured[1][0]["content"]
+        assert (
+            es1.index("CUSTOM_OVERRIDE_EXEC")
+            < es1.index("SKILLS_STATIC_INDEX")
+            < es1.index("步骤甲")
+        )
+        assert (
+            es2.index("CUSTOM_OVERRIDE_EXEC")
+            < es2.index("SKILLS_STATIC_INDEX")
+            < es2.index("步骤乙")
+        )
+        assert es1[: es1.index("步骤甲")] == es2[: es2.index("步骤乙")]
+
     def test_intent_router_classification_and_latency_budget(self):
-        """变异点：复杂意图（导出/对比/导航/多步/@引用/列文档）误判为 fast_rag 或超时（红）。"""
+        """变异点：
+        - file_export 被 analysis_framework 掩盖或删掉正则仍通过 → 本用例断言 exact reason（红）；
+        - enable_tools=False 用问候语被掩盖 → 改用非问候事实问句（红）；
+        - 超长输入先跑正则卡顿 → 100KB 输入必须 <50ms（红）；
+        - has_history=True 仍 fast-skip → 红。
+        """
         import time
 
         from app.agent.intent_router import classify_intent
 
+        assert classify_intent("").route == "direct_chat"
+        assert classify_intent("").reasons == ("empty_query",)
         assert classify_intent("你好").route == "direct_chat"
         assert classify_intent("谢谢！").skip_planning is True
+        no_tools = classify_intent("公司差旅报销标准是多少？", enable_tools=False)
+        assert no_tools.route == "direct_chat" and "tools_disabled" in no_tools.reasons
 
         simple = classify_intent("公司差旅报销标准是多少？")
         assert simple.route == "fast_rag"
         assert simple.skip_planning is True
         assert simple.confidence >= 0.80
 
+        with_kb = classify_intent("公司差旅报销标准是多少？", has_kb=True)
+        assert "kb_present" in with_kb.reasons and with_kb.confidence > simple.confidence
+
+        with_hist = classify_intent("它的上限是多少？", has_history=True, has_kb=True)
+        assert "has_history" in with_hist.reasons
+        assert with_hist.skip_planning is False and with_hist.confidence < 0.80
+
+        # 非问候简洁查询（无 factual hint）仍可走 fast_rag（0.82）
+        concise_plain = classify_intent("年假顺延规则")
+        assert concise_plain.route == "fast_rag" and concise_plain.confidence == 0.82
+
+        # planning_mode=fine 与 has_referenced_docs 优先于问候语正则
+        assert classify_intent("你好", planning_mode="fine").route == "agent_loop"
+        assert classify_intent("你好", has_referenced_docs=True).route == "agent_loop"
+
+        # 边界：160 字符仍为 fast_rag，161 字符转 agent_loop；1 个换行 vs 2 个换行
+        assert classify_intent("a" * 160).route == "fast_rag"
+        q161 = classify_intent("a" * 161)
+        assert q161.route == "agent_loop" and "long_query" in q161.reasons
+        assert classify_intent("第一行\n第二行").route == "fast_rag"
+        multiline = classify_intent("第一行\n第二行\n第三行")
+        assert multiline.route == "agent_loop" and "multi_line_prompt" in multiline.reasons
+
         agent_cases = [
-            ("帮我生成一份合同审查 Word 报告", {}),
-            ("对比A公司和B公司的营收表现", {}),
-            ("请用 SWOT 框架分析这份方案", {}),
-            ("查看合同目录并定位第3条违约责任", {}),
-            ("写一段 python 代码计算 IRR", {}),
-            ("执行 SQL 查询上月订单数", {}),
-            ("先搜索政策，再整理要点", {}),
-            ("列出所有文档", {}),
-            ("结合这份文档说明要点", {"has_referenced_docs": True}),
-            ("如何看待当前市场变化" + "？" + "背景说明" * 40, {}),
+            ("帮我导出一份季度 Excel 表格", {}, "file_export"),
+            ("Export all Q3 reports to Excel", {}, "file_export"),
+            ("对比A公司和B公司的营收表现", {}, "comparison"),
+            ("请用 SWOT 框架分析这份方案", {}, "analysis_framework"),
+            ("查看合同目录并定位第3条违约责任", {}, "structural_nav"),
+            ("写一段 python 代码计算 IRR", {}, "code_or_sql"),
+            ("执行 SQL 查询上月订单数", {}, "code_or_sql"),
+            ("请委派子任务联网抓取网页", {}, "web_or_delegation"),
+            ("删除过期的报销制度文件", {}, "mutating_or_action"),
+            ("先搜索政策，再整理要点", {}, "multi_step"),
+            ("列出所有文档", {}, "list_documents"),
+            ("List all documents in the knowledge base", {}, "list_documents"),
+            ("结合这份文档说明要点", {"has_referenced_docs": True}, "has_referenced_docs"),
+            ("如何看待当前市场变化" + "？" + "背景说明" * 40, {}, "long_query"),
         ]
-        for query, kw in agent_cases:
+        for query, kw, expected_reason in agent_cases:
             decision = classify_intent(query, **kw)
             assert decision.route == "agent_loop", f"应走 agent_loop: {query!r} -> {decision}"
             assert decision.skip_planning is False
+            assert expected_reason in decision.reasons, (
+                f"期望命中原因 {expected_reason!r}，实际 {decision.reasons} ({query!r})"
+            )
+
+        t_huge = time.perf_counter()
+        huge_decision = classify_intent("导出" * 50000 + "x")
+        huge_ms = (time.perf_counter() - t_huge) * 1000
+        assert huge_decision.route == "agent_loop" and "long_query" in huge_decision.reasons
+        assert huge_ms < 50.0, f"100KB 输入必须先命中长度守门（实际 {huge_ms:.2f}ms）"
 
         t0 = time.perf_counter()
         for _ in range(100):
-            classify_intent("公司差旅报销标准是多少？")
+            d = classify_intent("公司差旅报销标准是多少？")
+            assert d.latency_ms >= 0.0
         total_ms = (time.perf_counter() - t0) * 1000
         assert total_ms < 100.0, f"100 次路由判定必须 <100ms（实际 {total_ms:.2f}ms）"
 
@@ -1054,8 +1211,12 @@ class TestPhase2CPrefixStabilityAndIntentRouter:
         """变异点：
         - 未记录 intent_router 决策到 ctx.decisions → 红；
         - 开启开关后简单 fast_rag 仍调用 planner.plan → 红；
-        - replan_feedback 或 plan_approval_mode=always 时误跳过 planner → 红。
+        - direct_chat 或 search_knowledge_base 禁用时仍填 tool_hint → 红；
+        - replan_feedback / plan_approval_mode=always / planning_mode=fine / document_context / confidence<0.80 误跳过 planner → 红。
         """
+        from types import SimpleNamespace
+
+        import app.agent.service  # noqa: F401 — ensure builtin tools are registered
         from app.agent.config import AgentConfig
         from app.agent.exec_context import ExecutionContext
         from app.agent.intent_router import classify_intent
@@ -1086,40 +1247,76 @@ class TestPhase2CPrefixStabilityAndIntentRouter:
         assert sink[0].steps[0].tool_hint == "search_knowledge_base"
         assert any(d.phase == "plan" and d.action == "intent_router_fast" for d in ctx.decisions)
 
-        # replan_feedback 非空 → 不得跳过 planner。
-        ctx2 = ExecutionContext(query="年假有多少天？")
-        sink2: list = []
+        # direct_chat 快跳过必须 tool_hint=None
+        loop._current_intent_decision = classify_intent("你好")
+        sink_direct: list = []
         async for _ in loop._plan_once(
-            "年假有多少天？", None, "", ctx2, sink2, replan_feedback="补全条款"
+            "你好", None, "", ExecutionContext(query="你好"), sink_direct
+        ):
+            pass
+        assert planner_called == 0 and sink_direct[0].steps[0].tool_hint is None
+
+        # search_knowledge_base 被禁用时 fast_rag 不得输出悬挂 tool_hint
+        loop.config = AgentConfig(
+            enable_planning=True,
+            enable_tools=True,
+            planning_mode="normal",
+            disabled_tools=["search_knowledge_base"],
+        )
+        loop._current_intent_decision = classify_intent("年假有多少天？")
+        sink_disabled: list = []
+        async for _ in loop._plan_once(
+            "年假有多少天？", None, "", ExecutionContext(query="年假有多少天？"), sink_disabled
+        ):
+            pass
+        assert planner_called == 0 and sink_disabled[0].steps[0].tool_hint is None
+
+        # 恢复默认配置，验证全部阻断条件 → 必须调用 planner.plan
+        loop.config = AgentConfig(enable_planning=True, enable_tools=True, planning_mode="normal")
+        loop._current_intent_decision = classify_intent("年假有多少天？")
+
+        async for _ in loop._plan_once(
+            "年假有多少天？", None, "", ExecutionContext(query="q"), [], replan_feedback="补全条款"
         ):
             pass
         assert planner_called == 1
 
-        # plan_approval_mode=always → 不得跳过 planner。
         loop.config = AgentConfig(
             enable_planning=True,
             enable_tools=True,
             planning_mode="normal",
             plan_approval_mode="always",
         )
-        ctx3 = ExecutionContext(query="年假有多少天？")
-        sink3: list = []
-        async for _ in loop._plan_once("年假有多少天？", None, "", ctx3, sink3):
+        async for _ in loop._plan_once("年假有多少天？", None, "", ExecutionContext(query="q"), []):
             pass
         assert planner_called == 2
 
-        # 开关关闭（默认）→ 仍调用 planner。
-        loop.config = AgentConfig(enable_planning=True, enable_tools=True, planning_mode="normal")
-        monkeypatch.setattr(ai_config, "intent_router_fast_skip_enabled", lambda: False)
-        ctx4 = ExecutionContext(query="年假有多少天？")
-        sink4: list = []
-        async for _ in loop._plan_once("年假有多少天？", None, "", ctx4, sink4):
+        loop.config = AgentConfig(enable_planning=True, enable_tools=True, planning_mode="fine")
+        async for _ in loop._plan_once("年假有多少天？", None, "", ExecutionContext(query="q"), []):
             pass
         assert planner_called == 3
 
-        # PERAgentLoop.run() 入口必须记录 intent_router 决策到 ctx.decisions。
-        from types import SimpleNamespace
+        loop.config = AgentConfig(enable_planning=True, enable_tools=True, planning_mode="normal")
+        loop._current_document_context = "REF_DOC_CTX"
+        async for _ in loop._plan_once("年假有多少天？", None, "", ExecutionContext(query="q"), []):
+            pass
+        assert planner_called == 4
+        loop._current_document_context = None
 
+        loop._current_intent_decision = classify_intent("它的上限是多少？", has_history=True)
+        async for _ in loop._plan_once(
+            "它的上限是多少？", None, "", ExecutionContext(query="q"), []
+        ):
+            pass
+        assert planner_called == 5
+
+        loop._current_intent_decision = classify_intent("年假有多少天？")
+        monkeypatch.setattr(ai_config, "intent_router_fast_skip_enabled", lambda: False)
+        async for _ in loop._plan_once("年假有多少天？", None, "", ExecutionContext(query="q"), []):
+            pass
+        assert planner_called == 6
+
+        # PERAgentLoop.run() 入口必须记录 intent_router 决策（含非问候 tools_disabled）。
         async def _plain_create(**_kw):
             msg = SimpleNamespace(content="直接答复", tool_calls=None, role="assistant")
             return SimpleNamespace(
@@ -1142,10 +1339,11 @@ class TestPhase2CPrefixStabilityAndIntentRouter:
             organization_id=1,
             user_id=7,
         )
-        async for _ in run_loop.run("你好"):
+        async for _ in run_loop.run("公司差旅报销标准是多少？"):
             pass
         assert run_loop.last_intent_decision is not None
         assert run_loop.last_intent_decision.route == "direct_chat"
+        assert "tools_disabled" in run_loop.last_intent_decision.reasons
         assert any(
             d.phase == "intent_router" and d.action == "direct_chat"
             for d in run_loop.last_execution_context.decisions

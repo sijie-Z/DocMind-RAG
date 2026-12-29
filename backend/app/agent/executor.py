@@ -3399,8 +3399,10 @@ class Executor:
         user_id: int,
     ) -> str | None:
         """Persist oversized tool output to session workspace (best-effort, fail-open)."""
+        import hashlib as _hashlib
         import re as _re
 
+        canon_name = canonical_tool_name(tool_name)
         if (
             not result
             or len(result) <= WORKSPACE_OFFLOAD_THRESHOLD_CHARS
@@ -3410,13 +3412,23 @@ class Executor:
             or organization_id <= 0
             or not user_id
             or user_id <= 0
-            or canonical_tool_name(tool_name) == "workspace"
+            or canon_name == "workspace"
         ):
             return None
-        safe_tool = _re.sub(r"[^A-Za-z0-9_-]", "_", canonical_tool_name(tool_name))[:40] or "tool"
-        safe_call = (
-            _re.sub(r"[^A-Za-z0-9_-]", "_", str(call_id or ""))[:40] or uuid.uuid4().hex[:12]
-        )
+        active_names = {entry.name for entry in tool_registry.list_active_tools(self.config)}
+        if "workspace" not in active_names:
+            return None
+        safe_tool = _re.sub(r"[^A-Za-z0-9_-]", "_", canon_name)[:40] or "tool"
+        raw_call = str(call_id or "")
+        if not raw_call:
+            safe_call = uuid.uuid4().hex[:12]
+        else:
+            cleaned_call = _re.sub(r"[^A-Za-z0-9_-]", "_", raw_call)
+            if len(cleaned_call) > 40 or cleaned_call != raw_call:
+                digest = _hashlib.sha256(raw_call.encode("utf-8", errors="replace")).hexdigest()[:8]
+                safe_call = f"{cleaned_call[:31]}_{digest}"
+            else:
+                safe_call = cleaned_call
         path = f"tool_outputs/{safe_tool}_{safe_call}.txt"
         try:
             from app.core import database as db_mod
@@ -3434,12 +3446,13 @@ class Executor:
                     created_by=user_id,
                 )
                 await db.commit()
+                offloaded_path = str(getattr(row, "path", path) or path)
                 try:
                     await workspace_service.cleanup_replaced_object(db, row)
                     await db.commit()
                 except Exception:  # noqa: BLE001 — old object left for orphan GC
                     await db.rollback()
-                return str(getattr(row, "path", path) or path)
+                return offloaded_path
         except Exception as exc:  # noqa: BLE001 — fail-open back to _smart_truncate
             logger.debug(
                 "workspace offload skipped (tool=%s, call=%s): %s",

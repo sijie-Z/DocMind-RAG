@@ -2116,7 +2116,11 @@ async def cancel_agent_task(
                     "task_id": task_id,
                     "state": "cancel_requested",
                     "active_interrupted": active_interrupted,
-                    "message": "审批已受理、任务已继续；取消请求将在下一个检查点收敛",
+                    "message": (
+                        "审批已受理、任务已继续；已发出立即中断信号并将在检查点收敛"
+                        if active_interrupted
+                        else "审批已受理、任务已继续；取消请求将在下一个检查点收敛"
+                    ),
                 },
             },
         )

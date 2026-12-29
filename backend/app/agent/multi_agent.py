@@ -47,6 +47,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.agent.observability_masking import mask_report_field
+from app.core.log_safety import log_safe
 
 logger = logging.getLogger(__name__)
 
@@ -876,14 +877,19 @@ class MultiAgentOrchestrator:
     async def _run_level(self, nodes: Sequence[SubagentTaskNode]) -> list[str]:
         semaphore = asyncio.Semaphore(MAX_PARALLEL_CHILDREN)
         failures: list[str] = []
-        # 共享可变计数器（受 _budget_lock 保护）：同层未预扣的无显式预算节点数，
-        # 用于把剩余共享预算公平拆分且不超扣（3 个节点分 1000 → 333/333/334）。
-        remaining_unbounded = [sum(1 for n in nodes if n.budget_tokens is None)]
+        # 共享可变状态（受 _budget_lock 保护）：保证同层混合 bounded + unbounded 时，
+        # 无显式预算节点不会吃掉显式预算兄弟的预留池；多个 unbounded 节点公平平分剩余。
+        level_state: dict[str, int] = {
+            "remaining_unbounded": sum(1 for n in nodes if n.budget_tokens is None),
+            "remaining_bounded_sum": sum(
+                max(0, int(n.budget_tokens)) for n in nodes if n.budget_tokens is not None
+            ),
+        }
 
         async def _guarded(node: SubagentTaskNode) -> None:
             async with semaphore:
                 try:
-                    await self._execute_node(node, remaining_unbounded=remaining_unbounded)
+                    await self._execute_node(node, level_state=level_state)
                 except _ChildNodeFailure as exc:
                     failures.append(exc.node_id)
 
@@ -894,6 +900,11 @@ class MultiAgentOrchestrator:
                 pending, timeout=0.25, return_when=asyncio.FIRST_COMPLETED
             )
             for task in done:
+                if task.cancelled():
+                    for leftover in pending:
+                        leftover.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    raise asyncio.CancelledError()
                 exc = task.exception()
                 if exc is not None:
                     for leftover in pending:
@@ -911,14 +922,22 @@ class MultiAgentOrchestrator:
         self,
         node: SubagentTaskNode,
         *,
-        remaining_unbounded: list[int] | None = None,
+        level_state: dict[str, int] | None = None,
     ) -> tuple[bool, int | None, int]:
         """原子预扣共享预算。返回 ``(allowed, effective_budget, reserved_tokens)``。"""
         async with self._budget_lock:
+            if node.budget_tokens is not None and int(node.budget_tokens) <= 0:
+                return False, 0, 0
+            if node.budget_tokens is not None and level_state is not None:
+                level_state["remaining_bounded_sum"] = max(
+                    0, level_state["remaining_bounded_sum"] - max(0, int(node.budget_tokens))
+                )
             slots = 1
-            if node.budget_tokens is None and remaining_unbounded is not None:
-                slots = max(1, remaining_unbounded[0])
-                remaining_unbounded[0] = max(0, remaining_unbounded[0] - 1)
+            reserved_for_bounded = 0
+            if node.budget_tokens is None and level_state is not None:
+                slots = max(1, level_state["remaining_unbounded"])
+                level_state["remaining_unbounded"] = max(0, level_state["remaining_unbounded"] - 1)
+                reserved_for_bounded = max(0, level_state["remaining_bounded_sum"])
             if self.budget_tokens <= 0:
                 cap = int(node.budget_tokens) if node.budget_tokens is not None else None
                 return True, cap, 0
@@ -930,7 +949,10 @@ class MultiAgentOrchestrator:
                 if cap <= 0:
                     return False, 0, 0
             else:
-                cap = min(available, max(1, available // slots))
+                unbounded_pool = max(0, available - reserved_for_bounded)
+                if unbounded_pool <= 0:
+                    return False, 0, 0
+                cap = min(unbounded_pool, max(1, unbounded_pool // slots))
             self._reserved_tokens += cap
             return True, cap, cap
 
@@ -944,22 +966,28 @@ class MultiAgentOrchestrator:
         self,
         node: SubagentTaskNode,
         *,
-        remaining_unbounded: list[int] | None = None,
+        level_state: dict[str, int] | None = None,
     ) -> None:
         if await self._cancelled():
             await self._cancel_unstarted_node(node, "父 run 已取消")
             raise MultiAgentCancelledError()
         allowed, effective_budget, reserved = await self._try_reserve_budget(
-            node, remaining_unbounded=remaining_unbounded
+            node, level_state=level_state
         )
         if not allowed:
+            err_msg = (
+                "节点 token 预算为 0，已跳过"
+                if node.budget_tokens is not None and int(node.budget_tokens) <= 0
+                else "子任务共享 token 预算已用尽"
+            )
             await self._skip_node(
                 node,
                 error_type="budget_exceeded",
-                error_message="子任务共享 token 预算已用尽",
+                error_message=err_msg,
             )
             return
         budget_settled = False
+        spent_tokens = 0
         row: Any | None = None
         try:
             role = self._resolve_role(node)
@@ -967,7 +995,7 @@ class MultiAgentOrchestrator:
             if row is None:
                 # 另一个执行者持有活跃租约：不重复执行，也不篡改其状态。
                 self._status_by_id[node.id] = "running"
-                logger.info("子任务 %s 由其他执行者持有活跃租约，跳过", node.id)
+                logger.info("子任务 %s 由其他执行者持有活跃租约，跳过", log_safe(node.id))
                 return
             self._running_children.add(int(row.id))
             self._status_by_id[node.id] = "running"
@@ -1002,6 +1030,7 @@ class MultiAgentOrchestrator:
                     tokens_in, tokens_out, cost, model = self._usage_from_sink(
                         spec.usage_sink, spec.model
                     )
+                    spent_tokens = max(0, tokens_in) + max(0, tokens_out)
                     cost = await self._record_child_usage(
                         row,
                         model=model,
@@ -1021,7 +1050,7 @@ class MultiAgentOrchestrator:
                         latency_ms=latency_ms,
                         model=model,
                     )
-                    await self._settle_budget(reserved, tokens_in + tokens_out)
+                    await self._settle_budget(reserved, spent_tokens)
                     budget_settled = True
                     self._status_by_id[node.id] = "cancelled"
                     raise
@@ -1030,6 +1059,7 @@ class MultiAgentOrchestrator:
                     tokens_in, tokens_out, cost, model = self._usage_from_sink(
                         spec.usage_sink, spec.model
                     )
+                    spent_tokens = max(0, tokens_in) + max(0, tokens_out)
                     cost = await self._record_child_usage(
                         row,
                         model=model,
@@ -1049,11 +1079,11 @@ class MultiAgentOrchestrator:
                         latency_ms=latency_ms,
                         model=model,
                     )
-                    await self._settle_budget(reserved, tokens_in + tokens_out)
+                    await self._settle_budget(reserved, spent_tokens)
                     budget_settled = True
                     self._status_by_id[node.id] = "failed"
                     self._running_children.discard(int(row.id))
-                    logger.warning("子任务 %s 失败: %s", node.id, message)
+                    logger.warning("子任务 %s 失败: %s", log_safe(node.id), message)
                     raise _ChildNodeFailure(node.id) from exc
             finally:
                 heartbeat.cancel()
@@ -1061,6 +1091,7 @@ class MultiAgentOrchestrator:
                 if node.id in self._status_by_id and self._status_by_id[node.id] == "running":
                     self._running_children.discard(int(row.id))
 
+            spent_tokens = max(0, result.tokens_in) + max(0, result.tokens_out)
             if result.error:
                 message = mask_report_field(result.error)
                 cost = await self._record_child_usage(
@@ -1082,9 +1113,7 @@ class MultiAgentOrchestrator:
                     model=result.model or spec.model,
                 )
                 self._status_by_id[node.id] = "failed"
-                await self._settle_budget(
-                    reserved, max(0, result.tokens_in) + max(0, result.tokens_out)
-                )
+                await self._settle_budget(reserved, spent_tokens)
                 budget_settled = True
                 raise _ChildNodeFailure(node.id)
             latency_ms = result.latency_ms or int((time.perf_counter() - started) * 1000)
@@ -1096,7 +1125,7 @@ class MultiAgentOrchestrator:
                 tokens_out=result.tokens_out,
                 cost_usd=result.cost_usd,
             )
-            actual_tokens = max(0, result.tokens_in) + max(0, result.tokens_out)
+            actual_tokens = spent_tokens
             if effective_budget is not None and actual_tokens > effective_budget:
                 # 批次八十 P1：per-node budget_tokens 此前只落库、从不执行。
                 # 默认 runner 会把预算传给子 PER 循环；自定义 runner 忽略预算时，
@@ -1135,7 +1164,7 @@ class MultiAgentOrchestrator:
             self._running_children.discard(int(row.id))
         finally:
             if not budget_settled:
-                await self._settle_budget(reserved, 0)
+                await self._settle_budget(reserved, spent_tokens)
 
     # ── storage ───────────────────────────────────────────────────────
 

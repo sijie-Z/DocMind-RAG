@@ -43,6 +43,7 @@ class ActiveRunRegistry:
 
     def __init__(self) -> None:
         self._handles: dict[str, ActiveRunHandle] = {}
+        self._callback_tasks: set[asyncio.Task[Any]] = set()
 
     def register(self, task_id: str, *, task: asyncio.Task[Any] | None = None) -> ActiveRunHandle:
         """Register ``task_id`` with ``task`` (defaults to the current running task)."""
@@ -131,18 +132,34 @@ class ActiveRunRegistry:
             handle.task.cancel(msg=handle.cancel_reason)
         return True
 
-    @staticmethod
-    def _invoke_callback(task_id: str, callback: CancelCallback) -> None:
+    def _invoke_callback(self, task_id: str, callback: CancelCallback) -> None:
         try:
             result = callback()
             if inspect.isawaitable(result):
                 try:
                     loop = asyncio.get_running_loop()
-                    loop.create_task(result)  # type: ignore[arg-type]
                 except RuntimeError:
                     close = getattr(result, "close", None)
                     if callable(close):
                         close()
+                    return
+                future = asyncio.ensure_future(result, loop=loop)
+                if isinstance(future, asyncio.Task):
+                    self._callback_tasks.add(future)
+
+                    def _on_done(done_task: asyncio.Task[Any]) -> None:
+                        self._callback_tasks.discard(done_task)
+                        if done_task.cancelled():
+                            return
+                        exc = done_task.exception()
+                        if exc is not None:
+                            logger.warning(
+                                "active_run async cancel callback failed (task=%s): %s",
+                                log_safe(task_id),
+                                log_safe(exc),
+                            )
+
+                    future.add_done_callback(_on_done)
         except Exception as exc:  # noqa: BLE001 — callback failure must not block task.cancel()
             logger.warning(
                 "active_run cancel callback failed (task=%s): %s",
