@@ -167,7 +167,7 @@ async def load_current_chunk_state(
                 "start_pos": getattr(row, "start_pos", None),
                 "end_pos": getattr(row, "end_pos", None),
                 # Phase 3A：权威 DocIR 章节路径与 PDF 归一化坐标框。
-                "section_path": str(raw_section_path) if raw_section_path else None,
+                "section_path": str(raw_section_path)[:500] if raw_section_path else None,
                 "anchor_bboxes": normalize_anchor_bboxes(getattr(row, "anchor_bboxes", None)),
             }
     return state

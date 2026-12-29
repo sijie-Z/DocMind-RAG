@@ -241,6 +241,7 @@
                         </span>
                         <template v-for="rank in claimRanks(item)" :key="rank">
                           <button
+                            v-if="hasSourceForRank(message, rank)"
                             type="button"
                             data-testid="claim-citation-link"
                             class="rounded bg-[#e8f1ff] px-1.5 py-0.5 text-[11px] font-medium text-[#0066cc] hover:bg-[#d4e6ff] dark:bg-blue-900/40 dark:text-blue-300 dark:hover:bg-blue-900/60"
@@ -248,6 +249,13 @@
                           >
                             [{{ rank }}]
                           </button>
+                          <span
+                            v-else
+                            data-testid="claim-citation-unavailable"
+                            class="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] text-gray-400 dark:bg-gray-800 dark:text-gray-500"
+                          >
+                            [{{ rank }}]
+                          </span>
                         </template>
                       </div>
                       <p class="mt-1 leading-relaxed text-[#1d1d1f] dark:text-gray-200">{{ item.text }}</p>
@@ -569,6 +577,10 @@ function claimReasonLabel(reason: string): string {
 
 function claimRanks(item: ClaimGroundingItem): number[] {
   return Array.from(new Set([...(item.cited_ranks || []), ...(item.matched_ranks || [])]))
+}
+
+function hasSourceForRank(message: ChatMessage, rank: number): boolean {
+  return Boolean(findSourceByCitation(message.sources ?? [], rank))
 }
 
 // issue #289：Agent 模式事件（落账见 useChatSend）的取数与渲染辅助

@@ -37,6 +37,7 @@ from app.exceptions import (
     ConflictError,
     NotFoundError,
     PayloadTooLargeError,
+    ServiceUnavailableError,
     ValidationError,
 )
 from app.models.document import (
@@ -658,17 +659,27 @@ async def get_document_page_image(
         if not is_pdf:
             raise ValidationError("仅支持 PDF 文档原页预览", error_code="NOT_A_PDF_DOCUMENT")
 
-        meta, err_code, err_msg = await render_stored_pdf_page(doc.file_path, page)
+        meta, err_code, _err_msg = await render_stored_pdf_page(doc.file_path, page)
         if err_code is not None or meta is None:
-            if err_code in {"page_out_of_range", "validation_error"}:
+            if err_code == "page_out_of_range":
                 raise ValidationError(
-                    err_msg or "页码或 PDF 参数无效",
-                    error_code=err_code.upper(),
+                    "页码超出 PDF 总页数范围",
+                    error_code="PAGE_OUT_OF_RANGE",
+                )
+            if err_code == "validation_error":
+                raise ValidationError(
+                    "页码或 PDF 参数无效",
+                    error_code="VALIDATION_ERROR",
                 )
             if err_code == "payload_too_large":
                 raise PayloadTooLargeError(
-                    err_msg or "PDF 文件过大，无法渲染原页预览",
+                    "PDF 文件过大或资源超限，无法渲染原页预览",
                     error_code="PDF_TOO_LARGE",
+                )
+            if err_code == "render_busy":
+                raise ServiceUnavailableError(
+                    "PDF 渲染服务繁忙，请稍后重试",
+                    error_code="PDF_RENDER_BUSY",
                 )
             logger.error(
                 "PDF page render failed for doc=%s page=%s code=%s",
@@ -690,7 +701,14 @@ async def get_document_page_image(
                 "image_base64": meta["png_b64"],
             },
         }
-    except (NotFoundError, AuthorizationError, ValidationError, PayloadTooLargeError, AppError):
+    except (
+        NotFoundError,
+        AuthorizationError,
+        ValidationError,
+        PayloadTooLargeError,
+        ServiceUnavailableError,
+        AppError,
+    ):
         raise
     except Exception as e:
         logger.error(

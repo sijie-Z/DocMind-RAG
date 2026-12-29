@@ -344,6 +344,32 @@ def _render_pdf_page_png_b64(file_path: str, page_number: int) -> tuple[str | No
     return str(meta["png_b64"]), None
 
 
+_PDF_RESOURCE_LIMIT_PREFIX = "RESOURCE_LIMIT: "
+_MAX_CONCURRENT_PDF_RENDERS = 4
+_PDF_RENDER_SEMAPHORE_WAIT_SECONDS = 1.0
+_PDF_RENDER_SEMAPHORES: dict[int, tuple[object, asyncio.Semaphore]] = {}
+
+
+def _get_pdf_render_semaphore() -> asyncio.Semaphore:
+    import weakref
+
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    entry = _PDF_RENDER_SEMAPHORES.get(key)
+    if entry is not None:
+        ref, sem = entry
+        if callable(ref) and ref() is loop:
+            return sem
+    sem = asyncio.Semaphore(_MAX_CONCURRENT_PDF_RENDERS)
+    _PDF_RENDER_SEMAPHORES[key] = (weakref.ref(loop), sem)
+    # Prune dead loop refs opportunistically.
+    for old_key in [
+        k for k, (r, _) in _PDF_RENDER_SEMAPHORES.items() if callable(r) and r() is None
+    ]:
+        _PDF_RENDER_SEMAPHORES.pop(old_key, None)
+    return sem
+
+
 async def render_pdf_page_image_isolated(
     file_path: str, page_number: int
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -378,20 +404,35 @@ async def render_pdf_page_image_isolated(
         except TimeoutError:
             await _terminate_pdf_worker(process)
             return None, "PDF page render timed out"
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                await _terminate_pdf_worker(process)
+            raise
+        except BaseException:
+            if process is not None and process.returncode is None:
+                with contextlib.suppress(Exception):
+                    await _terminate_pdf_worker(process)
+            raise
         try:
             msg = json.loads(Path(result_path).read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError):
             return None, "PDF render worker returned no valid result"
-        if msg.get("kind") == "ok" and isinstance(msg.get("png_b64"), str):
+        png_b64 = msg.get("png_b64")
+        if msg.get("kind") == "ok" and isinstance(png_b64, str) and bool(png_b64):
             return (
                 {
-                    "png_b64": msg["png_b64"],
+                    "png_b64": png_b64,
                     "page_number": int(msg.get("page_number") or page_number),
                     "page_count": int(msg.get("page_count") or 0),
                     "width": int(msg.get("width") or 0),
                     "height": int(msg.get("height") or 0),
                 },
                 None,
+            )
+        if msg.get("kind") == "limit":
+            return (
+                None,
+                f"{_PDF_RESOURCE_LIMIT_PREFIX}{str(msg.get('message') or 'PDF resource limit exceeded')[:300]}",
             )
         return None, str(msg.get("message") or "PDF page render failed")[:500]
     finally:
@@ -405,6 +446,8 @@ async def _render_pdf_page_isolated(
     """Render one PDF page inside the existing isolated worker subprocess with RLIMIT_AS."""
     meta, err = await render_pdf_page_image_isolated(file_path, page_number)
     if err or not meta:
+        if err and err.startswith(_PDF_RESOURCE_LIMIT_PREFIX):
+            err = err[len(_PDF_RESOURCE_LIMIT_PREFIX) :]
         return None, err
     return str(meta["png_b64"]), None
 
@@ -415,17 +458,24 @@ async def render_stored_pdf_page(
     """Fetch a stored PDF from MinIO under safety caps and render one page as PNG.
 
     Returns ``(meta_dict, error_code, error_message)`` where ``error_code`` is one of
-    ``validation_error``, ``payload_too_large``, ``page_out_of_range``, ``render_failed``.
+    ``validation_error``, ``payload_too_large``, ``page_out_of_range``, ``render_busy``,
+    ``render_failed``.
     """
     from app.core.log_safety import log_safe
     from app.core.minio_client import minio_client
-    from app.services.document_parser import _pdf_isolation_enabled
+    from app.services.document_parser import DocumentResourceLimitError, _pdf_isolation_enabled
 
     if isinstance(page_number, bool) or not isinstance(page_number, int) or page_number < 1:
-        return None, "validation_error", "page_number must be an integer >= 1"
+        return None, "validation_error", "页码必须是大于等于 1 的整数"
     object_name = _safe_pdf_object_name(file_path_or_object)
     if not object_name:
         return None, "validation_error", "PDF 文件路径缺失或非法"
+
+    sem = _get_pdf_render_semaphore()
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=_PDF_RENDER_SEMAPHORE_WAIT_SECONDS)
+    except TimeoutError:
+        return None, "render_busy", "PDF 渲染服务繁忙，请稍后重试"
 
     temp_path: str | None = None
     try:
@@ -462,20 +512,27 @@ async def render_stored_pdf_page(
             )
         if render_err or not meta:
             err_text = str(render_err or "Failed to render PDF page")
+            if err_text.startswith(_PDF_RESOURCE_LIMIT_PREFIX):
+                return None, "payload_too_large", "PDF 文件资源超限，无法渲染原页预览"
             if "out of range" in err_text:
-                return None, "page_out_of_range", err_text[:300]
-            if "Invalid PDF" in err_text or "pixel budget" in err_text:
-                return None, "validation_error", err_text[:300]
-            return None, "render_failed", err_text[:300]
+                return None, "page_out_of_range", "页码超出 PDF 总页数范围"
+            if "Invalid PDF" in err_text:
+                return None, "validation_error", "文件内容不是有效的 PDF"
+            if "pixel budget" in err_text:
+                return None, "validation_error", "PDF 页面尺寸超出渲染预算"
+            return None, "render_failed", "PDF 页面渲染失败"
         return meta, None, None
+    except DocumentResourceLimitError:
+        return None, "payload_too_large", "PDF 文件资源超限，无法渲染原页预览"
     except Exception as exc:  # noqa: BLE001 — fail closed without leaking paths/secrets
         logger.warning(
             "render_stored_pdf_page failed page=%s err=%s",
             log_safe(page_number),
             log_safe(type(exc).__name__),
         )
-        return None, "render_failed", f"PDF 页面渲染失败（{type(exc).__name__}）"
+        return None, "render_failed", "PDF 页面渲染失败"
     finally:
+        sem.release()
         if temp_path and os.path.exists(temp_path):
             with contextlib.suppress(OSError):
                 os.remove(temp_path)

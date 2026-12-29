@@ -87,17 +87,17 @@ def normalize_anchor_bboxes(
         y1 = _clamp01_finite(entry.get("y1"))
         if x0 is None or y0 is None or x1 is None or y1 is None:
             continue
-        lx0, lx1 = min(x0, x1), max(x0, x1)
-        ly0, ly1 = min(y0, y1), max(y0, y1)
+        lx0, lx1 = round(min(x0, x1), 4), round(max(x0, x1), 4)
+        ly0, ly1 = round(min(y0, y1), 4), round(max(y0, y1), 4)
         if lx1 <= lx0 or ly1 <= ly0:
             continue
         out.append(
             {
                 "page": page_raw,
-                "x0": round(lx0, 4),
-                "y0": round(ly0, 4),
-                "x1": round(lx1, 4),
-                "y1": round(ly1, 4),
+                "x0": lx0,
+                "y0": ly0,
+                "x1": lx1,
+                "y1": ly1,
             }
         )
     return out
@@ -222,7 +222,7 @@ async def load_document_chunk(
         start_pos=start_pos,
         end_pos=end_pos,
         section_title=section_title,
-        section_path=str(section_path) if section_path else None,
+        section_path=str(section_path)[:500] if section_path else None,
         anchor_bboxes=normalize_anchor_bboxes(anchor_bboxes),
     )
 

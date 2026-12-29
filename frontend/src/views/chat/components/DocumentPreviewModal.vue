@@ -21,7 +21,7 @@
               <n-tag v-if="doc?.file_size" size="small" quaternary round>
                 {{ ((doc.file_size as number) / 1024).toFixed(2) }} KB
               </n-tag>
-              <n-tag v-if="activePage" size="small" quaternary round>
+              <n-tag v-if="isPdfDoc && activePage" size="small" quaternary round>
                 {{ t('chat.pdfPageBadge', { page: activePage }) }}
               </n-tag>
             </div>
@@ -180,7 +180,7 @@
                 {{ pdfError }}
               </n-alert>
               <div
-                v-if="!pdfLoading && visibleBboxes.length === 0"
+                v-if="!pdfLoading && !pdfError && safePdfDataUrl && visibleBboxes.length === 0"
                 data-testid="pdf-no-bbox-hint"
                 class="mb-2 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-800 dark:border-amber-800/50 dark:bg-amber-900/20 dark:text-amber-300"
               >
@@ -271,7 +271,7 @@ import { NAlert, NButton, NDrawer, NDrawerContent, NEmpty, NSkeleton, NTag } fro
 
 const { t } = useI18n()
 
-const PNG_BASE64_RE = /^[A-Za-z0-9+/]+=*$/
+const PNG_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
 
 const props = defineProps<{
   show: boolean

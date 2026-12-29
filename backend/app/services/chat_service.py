@@ -1306,9 +1306,20 @@ async def run_rag_pipeline(
         source_texts_by_rank: dict[int, str] = {}
         for idx, r in enumerate(context_results, 1):
             if provenance_of(r) == PARSER_ORIGINAL:
+                parts: list[str] = []
                 raw_orig = r.get("original_text")
                 if isinstance(raw_orig, str) and raw_orig.strip():
-                    source_texts_by_rank[idx] = raw_orig
+                    parts.append(raw_orig)
+                if r.get("context_source") == "parent_chunk":
+                    parent_ctx = r.get("context_text")
+                    if (
+                        isinstance(parent_ctx, str)
+                        and parent_ctx.strip()
+                        and parent_ctx != raw_orig
+                    ):
+                        parts.append(parent_ctx)
+                if parts:
+                    source_texts_by_rank[idx] = "\n".join(parts)
         claim_grounding = verify_answer_claims(
             full_response,
             sources_list,

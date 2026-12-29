@@ -16,28 +16,56 @@ from app.rag.source_provenance import PARSER_ORIGINAL
 MAX_CLAIMS = 40
 MAX_CLAIM_TEXT_CHARS = 240
 MAX_ANSWER_CHARS = 24_000
+MAX_EVIDENCE_TEXT_CHARS = 8_000
 SUPPORTED_OVERLAP_THRESHOLD = 0.45
 PARTIAL_OVERLAP_THRESHOLD = 0.25
 
-_CODE_FENCE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
+# Strip both closed and unclosed fenced code blocks.
+_CODE_FENCE_RE = re.compile(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)", re.DOTALL)
 _HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
-_TABLE_SEP_RE = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
-_HR_RE = re.compile(r"^\s*[-*_]{3,}\s*$")
+# Linear-time markdown table separator check (no overlapping \s quantifiers).
+_TABLE_SEP_RE = re.compile(r"^\|?(?::?-{1,}:?(?:\|:?-{1,}:?)*)\|?$")
+_HR_RE = re.compile(r"^[-*_]{3,}$")
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*+•]|\d+[.)、])\s+")
 _SENTENCE_CHUNK_RE = re.compile(r".*?(?:(?:[。！？；!?]+|\.(?=\s|$|\[|\"|\)))(?:\s*\[\d+\])*|$)")
 _CITATION_RE = re.compile(r"\[(\d+)\]")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _EN_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 
-# Ordered from more-specific to less-specific so percentages/dates/amounts are
-# captured before bare numbers.
+# Ordered from more-specific to less-specific so dates/percentages/amounts are
+# captured before bare numbers. Numeric starts are anchored to avoid O(n^2)
+# backtracking on long digit strings without a matching suffix.
 _DATE_RE = re.compile(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?")
-_PERCENT_RE = re.compile(r"\d+(?:\.\d+)?\s*[%％]")
-_CURRENCY_RE = re.compile(
-    r"(?:[$€¥￥£]\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s*(?:万元|亿元|万|亿)?(?:元|美元|欧元|日元|人民币|USD|EUR|CNY|RMB|JPY))",
+_NUM_CORE = r"(?:\d[\d,]*(?:\.\d+)?|\.\d+)"
+_PERCENT_RE = re.compile(rf"(?<![A-Za-z0-9_.,])[-−]?{_NUM_CORE}\s*[%％]")
+_CURRENCY_PREFIX_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.,])[-−]?(?:[$€¥￥£]|USD|EUR|CNY|RMB|JPY)\s*{_NUM_CORE}(?:\s*(?:万元|亿元|万|亿))?",
     re.IGNORECASE,
 )
-_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.])\d[\d,]*(?:\.\d+)?(?![A-Za-z0-9_%％])")
+_CURRENCY_SUFFIX_RE = re.compile(
+    rf"(?<![A-Za-z0-9_.,])[-−]?{_NUM_CORE}\s*(?:(?:万元|亿元|万|亿)(?:人民币|美元|欧元|日元|元|USD|EUR|CNY|RMB|JPY)?|(?:元人民币|元|美元|欧元|日元|人民币|USD|EUR|CNY|RMB|JPY))",
+    re.IGNORECASE,
+)
+_NUMBER_RE = re.compile(rf"(?<![A-Za-z0-9_.,])[-−]?{_NUM_CORE}(?![A-Za-z0-9_%％])")
+
+_CURRENCY_ALIASES: tuple[tuple[str, str], ...] = (
+    ("元人民币", "cny"),
+    ("人民币", "cny"),
+    ("rmb", "cny"),
+    ("cny", "cny"),
+    ("美元", "usd"),
+    ("usd", "usd"),
+    ("欧元", "eur"),
+    ("eur", "eur"),
+    ("日元", "jpy"),
+    ("jpy", "jpy"),
+    ("元", "cny"),
+    ("$", "usd"),
+    ("€", "eur"),
+    ("¥", "jpy"),
+    ("￥", "jpy"),
+    ("£", "gbp"),
+)
 
 _BOILERPLATE_SUBSTRINGS = (
     "希望这能帮到您",
@@ -152,7 +180,8 @@ def _split_claims_with_flag(answer: str) -> tuple[list[str], bool]:
         line = raw_line.strip()
         if not line:
             continue
-        if _HEADING_RE.match(line) or _HR_RE.match(line) or _TABLE_SEP_RE.match(line):
+        compact_line = line.replace(" ", "")
+        if _HEADING_RE.match(line) or _HR_RE.match(line) or _TABLE_SEP_RE.match(compact_line):
             continue
         line = _LIST_PREFIX_RE.sub("", line).strip()
         if not line:
@@ -178,20 +207,65 @@ def split_claims(answer: str) -> list[str]:
 
 
 def _normalize_number_str(raw: str) -> str:
-    cleaned = raw.replace(",", "").strip()
+    cleaned = raw.replace(",", "").replace("−", "-").strip()
+    sign = ""
+    if cleaned.startswith("-"):
+        sign = "-"
+        cleaned = cleaned[1:]
     if "." in cleaned:
-        cleaned = cleaned.rstrip("0").rstrip(".")
-    return cleaned or "0"
+        int_part, frac_part = cleaned.split(".", 1)
+        int_part = int_part.lstrip("0") or "0"
+        frac_part = frac_part.rstrip("0")
+        body = f"{int_part}.{frac_part}" if frac_part else int_part
+    else:
+        body = cleaned.lstrip("0") or "0"
+    if body == "0":
+        return "0"
+    return f"{sign}{body}"
+
+
+def _canonical_currency(s: str) -> str | None:
+    sign = ""
+    work = s
+    if work.startswith("-"):
+        sign = "-"
+        work = work[1:]
+    num_match = re.search(_NUM_CORE, work)
+    if not num_match:
+        return None
+    norm_num = _normalize_number_str(sign + num_match.group(0))
+    before = work[: num_match.start()]
+    after = work[num_match.end() :]
+    scale = ""
+    for sc in ("万", "亿"):
+        if sc in after:
+            scale = sc
+            after = after.replace(sc, "", 1)
+            break
+    unit_text = (before + after).strip()
+    cur_code = ""
+    for alias, code in _CURRENCY_ALIASES:
+        if unit_text == alias:
+            cur_code = code
+            break
+    if not cur_code:
+        if scale and not unit_text:
+            return f"{norm_num}{scale}"
+        return None
+    return f"{cur_code}:{norm_num}{scale}"
 
 
 def _anchor_key(anchor: str) -> str:
-    s = re.sub(r"\s+", "", anchor).replace(",", "").replace("％", "%").lower()
+    s = re.sub(r"\s+", "", anchor).replace(",", "").replace("％", "%").replace("−", "-").lower()
     if s.endswith("%"):
         return f"pct:{_normalize_number_str(s[:-1])}"
     if re.fullmatch(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?", s):
         nums = re.findall(r"\d+", s)
         return f"date:{int(nums[0]):04d}-{int(nums[1]):02d}-{int(nums[2]):02d}"
-    return re.sub(r"\d+(?:\.\d+)?", lambda m: _normalize_number_str(m.group(0)), s)
+    cur_key = _canonical_currency(s)
+    if cur_key is not None:
+        return cur_key
+    return re.sub(rf"-?{_NUM_CORE}", lambda m: _normalize_number_str(m.group(0)), s)
 
 
 def extract_factual_anchors(text: str) -> set[str]:
@@ -203,29 +277,32 @@ def extract_factual_anchors(text: str) -> set[str]:
     def _overlaps(start: int, end: int) -> bool:
         return any(not (end <= s or start >= e) for s, e in occupied)
 
+    def _record(
+        match: re.Match[str], *, normalize_pct: bool = False, bare_num: bool = False
+    ) -> None:
+        span = match.span()
+        if _overlaps(*span):
+            return
+        occupied.append(span)
+        token = match.group(0).replace("−", "-")
+        if bare_num:
+            anchors.add(_normalize_number_str(token))
+        else:
+            compact = re.sub(r"\s+", "", token).replace(",", "")
+            if normalize_pct:
+                compact = compact.replace("％", "%")
+            anchors.add(compact)
+
     for match in _DATE_RE.finditer(cleaned):
-        span = match.span()
-        if not _overlaps(*span):
-            occupied.append(span)
-            anchors.add(re.sub(r"\s+", "", match.group(0)))
-
+        _record(match)
     for match in _PERCENT_RE.finditer(cleaned):
-        span = match.span()
-        if not _overlaps(*span):
-            occupied.append(span)
-            anchors.add(re.sub(r"\s+", "", match.group(0)).replace("％", "%"))
-
-    for match in _CURRENCY_RE.finditer(cleaned):
-        span = match.span()
-        if not _overlaps(*span):
-            occupied.append(span)
-            anchors.add(re.sub(r"\s+", "", match.group(0)).replace(",", ""))
-
+        _record(match, normalize_pct=True)
+    for match in _CURRENCY_PREFIX_RE.finditer(cleaned):
+        _record(match)
+    for match in _CURRENCY_SUFFIX_RE.finditer(cleaned):
+        _record(match)
     for match in _NUMBER_RE.finditer(cleaned):
-        span = match.span()
-        if not _overlaps(*span):
-            occupied.append(span)
-            anchors.add(_normalize_number_str(match.group(0)))
+        _record(match, bare_num=True)
 
     return anchors
 
@@ -266,27 +343,28 @@ def _source_text(
     if source_texts_by_rank:
         override = source_texts_by_rank.get(rank)
         if isinstance(override, str) and override.strip():
-            return override
+            return override[:MAX_EVIDENCE_TEXT_CHARS]
     quote = src.get("quote")
     if isinstance(quote, str) and quote.strip():
-        return quote
+        return quote[:MAX_EVIDENCE_TEXT_CHARS]
     content = src.get("content")
     if isinstance(content, str):
-        return content
+        return content[:MAX_EVIDENCE_TEXT_CHARS]
     return ""
 
 
-def _score_against_text(
+def _score_against_precomputed(
     claim_terms: set[str],
     claim_anchors: set[str],
-    evidence_text: str,
+    evidence_terms: set[str],
+    evidence_anchor_keys: set[str],
 ) -> tuple[float, list[str]]:
-    evidence_terms = extract_content_terms(evidence_text)
-    if not claim_terms:
+    if not claim_terms and not claim_anchors:
+        overlap = 0.0
+    elif not claim_terms:
         overlap = 1.0
     else:
         overlap = round(len(claim_terms & evidence_terms) / len(claim_terms), 4)
-    evidence_anchor_keys = {_anchor_key(a) for a in extract_factual_anchors(evidence_text)}
     unmatched = sorted(a for a in claim_anchors if _anchor_key(a) not in evidence_anchor_keys)
     return overlap, unmatched
 
@@ -324,17 +402,26 @@ def verify_answer_claims(
             "claims": [],
         }
 
+    # Precompute bounded evidence terms and canonical anchors once per verified rank.
     verified_all_ranks = [r for r in sorted(by_rank) if _is_verified_source(by_rank[r])]
+    precomputed: dict[int, tuple[set[str], set[str]]] = {}
+    for r in verified_all_ranks:
+        ev_text = _source_text(r, by_rank[r], source_texts_by_rank)
+        ev_terms = extract_content_terms(ev_text)
+        ev_anchor_keys = {_anchor_key(a) for a in extract_factual_anchors(ev_text)}
+        precomputed[r] = (ev_terms, ev_anchor_keys)
+
     items: list[dict[str, Any]] = []
     supported_count = 0
     partial_count = 0
     unsupported_count = 0
 
     for idx, raw_text in enumerate(raw_claims, 1):
+        # Verify strictly the same bounded text shown to the user.
         display_text = raw_text[:MAX_CLAIM_TEXT_CHARS]
-        cited_ranks = sorted({int(m) for m in _CITATION_RE.findall(raw_text)})
-        claim_anchors = extract_factual_anchors(raw_text)
-        claim_terms = extract_content_terms(raw_text)
+        cited_ranks = sorted({int(m) for m in _CITATION_RE.findall(display_text)})
+        claim_anchors = extract_factual_anchors(display_text)
+        claim_terms = extract_content_terms(display_text)
 
         status = "unsupported"
         reason = "missing_citation"
@@ -347,32 +434,37 @@ def verify_answer_claims(
             if not existing_ranks:
                 reason = "invalid_citation"
             else:
-                verified_ranks = [r for r in existing_ranks if _is_verified_source(by_rank[r])]
+                verified_ranks = [r for r in existing_ranks if r in precomputed]
                 if not verified_ranks:
                     reason = "unverified_source"
                 else:
-                    combined_text = "\n".join(
-                        _source_text(r, by_rank[r], source_texts_by_rank) for r in verified_ranks
-                    )
-                    overlap, unmatched_anchors = _score_against_text(
-                        claim_terms, claim_anchors, combined_text
+                    combined_terms: set[str] = set()
+                    combined_anchor_keys: set[str] = set()
+                    for r in verified_ranks:
+                        rt, ra = precomputed[r]
+                        combined_terms.update(rt)
+                        combined_anchor_keys.update(ra)
+                    overlap, unmatched_anchors = _score_against_precomputed(
+                        claim_terms, claim_anchors, combined_terms, combined_anchor_keys
                     )
                     matched_ranks = [
                         r
                         for r in verified_ranks
                         if (
-                            not claim_terms
-                            or bool(
-                                claim_terms
-                                & extract_content_terms(
-                                    _source_text(r, by_rank[r], source_texts_by_rank)
-                                )
+                            (claim_terms and bool(claim_terms & precomputed[r][0]))
+                            or (
+                                not claim_terms
+                                and claim_anchors
+                                and any(_anchor_key(a) in precomputed[r][1] for a in claim_anchors)
                             )
                         )
                     ]
                     if unmatched_anchors:
                         status = "unsupported"
                         reason = "numeric_mismatch"
+                    elif not claim_terms and not claim_anchors:
+                        status = "unsupported"
+                        reason = "low_overlap"
                     elif overlap >= SUPPORTED_OVERLAP_THRESHOLD:
                         status = "supported"
                         reason = "grounded"
@@ -387,10 +479,9 @@ def verify_answer_claims(
             best_overlap = -1.0
             best_unmatched: list[str] = sorted(claim_anchors)
             for r in verified_all_ranks:
-                cand_overlap, cand_unmatched = _score_against_text(
-                    claim_terms,
-                    claim_anchors,
-                    _source_text(r, by_rank[r], source_texts_by_rank),
+                ev_terms, ev_anchor_keys = precomputed[r]
+                cand_overlap, cand_unmatched = _score_against_precomputed(
+                    claim_terms, claim_anchors, ev_terms, ev_anchor_keys
                 )
                 cand_rank_key = (0 if not cand_unmatched else -1, cand_overlap)
                 best_key = (0 if not best_unmatched else -1, best_overlap)
@@ -403,6 +494,7 @@ def verify_answer_claims(
             if (
                 best_rank is not None
                 and not best_unmatched
+                and (claim_terms or claim_anchors)
                 and best_overlap >= SUPPORTED_OVERLAP_THRESHOLD
             ):
                 status = "partially_supported"

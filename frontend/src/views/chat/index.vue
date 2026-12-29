@@ -932,6 +932,7 @@ let downloadRequestSeq = 0
 // 用户最后点击的来源，而不是最后返回的请求）。
 let previewRequestSeq = 0
 let pdfPageRequestSeq = 0
+let manualPageSelectedForSeq = -1
 // 打开预览的来源卡：关闭弹窗后把焦点还回去（键盘用户不丢失位置）。
 let previewTrigger: HTMLElement | null = null
 
@@ -943,6 +944,7 @@ const resetDownloadState = () => {
 
 const resetPdfPreviewState = () => {
   pdfPageRequestSeq += 1
+  manualPageSelectedForSeq = -1
   previewPageNumber.value = null
   previewAnchorBboxes.value = []
   previewSectionPath.value = null
@@ -988,6 +990,7 @@ const loadPreviewPdfPage = async (docId: string, page: number, previewSeq: numbe
 const handlePreviewPageChange = (page: number) => {
   const docId = previewDoc.value?.id
   if (!docId || !Number.isInteger(page) || page < 1) return
+  manualPageSelectedForSeq = previewRequestSeq
   void loadPreviewPdfPage(docId, page, previewRequestSeq)
 }
 
@@ -1117,6 +1120,8 @@ const handleOpenSource = async (source: KnowledgeSource) => {
     previewContent.value = contentData?.content || ''
     previewProvenance.value = contentData?.text_provenance
     previewTruncated.value = contentData?.truncated === true
+    const isPdf = isPdfSourceMeta(doc?.file_type, resolvedFilename)
+    if (ownsRequest() && isPdf) previewPdfLoading.value = true
     // 正文已就绪：先让弹窗结束 loading，再单独取分块做高亮定位。
     if (ownsRequest()) previewLoading.value = false
     if (chunkId) {
@@ -1130,15 +1135,22 @@ const handleOpenSource = async (source: KnowledgeSource) => {
       if (Array.isArray(chunkData?.anchor_bboxes) && chunkData.anchor_bboxes.length > 0) {
         previewAnchorBboxes.value = chunkData.anchor_bboxes
       }
-      if (typeof chunkData?.page_number === 'number' && chunkData.page_number >= 1) {
+      if (
+        manualPageSelectedForSeq !== requestSeq &&
+        typeof chunkData?.page_number === 'number' &&
+        chunkData.page_number >= 1
+      ) {
         previewPageNumber.value = chunkData.page_number
       }
     }
-    if (ownsRequest() && isPdfSourceMeta(doc?.file_type, resolvedFilename)) {
+    if (ownsRequest() && isPdf && manualPageSelectedForSeq !== requestSeq) {
       void loadPreviewPdfPage(id, previewPageNumber.value || 1, requestSeq)
     }
   } catch {
-    if (ownsRequest()) message.error(t('chat.sourcePreviewFailed'))
+    if (ownsRequest()) {
+      resetPdfPreviewState()
+      message.error(t('chat.sourcePreviewFailed'))
+    }
   } finally {
     if (ownsRequest()) previewLoading.value = false
   }

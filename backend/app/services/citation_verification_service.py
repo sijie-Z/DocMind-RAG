@@ -382,7 +382,7 @@ async def verify_retrieval_results(
 
             auth_section_path = state_for_result.get("section_path")
             if auth_section_path:
-                verified_result["section_path"] = str(auth_section_path)
+                verified_result["section_path"] = str(auth_section_path)[:500]
             auth_bboxes = normalize_anchor_bboxes(state_for_result.get("anchor_bboxes"))
             if auth_bboxes:
                 verified_result["anchor_bboxes"] = auth_bboxes

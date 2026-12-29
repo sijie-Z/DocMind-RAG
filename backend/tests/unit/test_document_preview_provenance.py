@@ -451,14 +451,22 @@ def test_normalize_anchor_bboxes_filters_clamps_and_caps():
 
     assert MAX_ANCHOR_BBOXES == 32
     raw = [
-        {"page": 1, "x0": -0.2, "y0": 0.6, "x1": 1.4, "y1": 0.2},  # clamp + swap
-        {"page": 2, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.3},  # valid
+        {"page": 1, "x0": -0.2, "y0": 0.6, "x1": 1.4, "y1": 0.2},  # clamp + y swap
+        {"page": 2, "x0": 0.8, "y0": 0.2, "x1": 0.1, "y1": 0.3},  # x swap
+        {"page": 3, "x0": 0.123456, "y0": 0.2, "x1": 0.5, "y1": 0.4},  # round to 4dp
         {"page": 0, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.3},  # bad page
+        {"page": -1, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.3},  # negative page
+        {"page": 1.5, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.3},  # float page
         {"page": True, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.3},  # bool page
+        {"page": 1, "x0": True, "y0": False, "x1": 0.5, "y1": 0.5},  # bool coords
         {"page": 1, "x0": float("nan"), "y0": 0.2, "x1": 0.5, "y1": 0.3},  # NaN
-        {"page": 1, "x0": 0.1, "y0": float("inf"), "x1": 0.5, "y1": 0.3},  # Inf
+        {"page": 1, "x0": float("-inf"), "y0": 0.2, "x1": 0.5, "y1": 0.3},  # -Inf
+        {"page": 1, "x0": 0.1, "y0": float("inf"), "x1": 0.5, "y1": 0.3},  # +Inf
+        {"page": 1, "y0": 0.2, "x1": 0.5, "y1": 0.3},  # missing coord (TypeError)
         {"page": 1, "x0": 0.5, "y0": 0.2, "x1": 0.5, "y1": 0.3},  # zero width
         {"page": 1, "x0": 0.1, "y0": 0.3, "x1": 0.5, "y1": 0.3},  # zero height
+        {"page": 1, "x0": -0.5, "y0": 0.1, "x1": -0.1, "y1": 0.4},  # post-clamp zero area
+        {"page": 1, "x0": 0.1, "y0": 0.1, "x1": 0.10001, "y1": 0.4},  # post-round zero area
         "not-a-dict",
         {"page": 1, "x0": "bad", "y0": 0.2, "x1": 0.5, "y1": 0.3},
     ]
@@ -466,6 +474,7 @@ def test_normalize_anchor_bboxes_filters_clamps_and_caps():
     assert normalized == [
         {"page": 1, "x0": 0.0, "y0": 0.2, "x1": 1.0, "y1": 0.6},
         {"page": 2, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.3},
+        {"page": 3, "x0": 0.1235, "y0": 0.2, "x1": 0.5, "y1": 0.4},
     ]
     many = [{"page": 1, "x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.5}] * 50
     assert len(normalize_anchor_bboxes(many)) == 32
@@ -523,16 +532,32 @@ async def test_load_document_chunk_and_endpoint_expose_section_path_and_bboxes(
 @pytest.mark.asyncio
 async def test_document_page_image_endpoint_contract_and_guards(monkeypatch):
     """变异点：
-    - 未校验 PDF 类型 → 非 PDF 文档进入渲染器；
-    - 未映射 page_out_of_range / validation_error → 400，payload_too_large → 413；
-    - 跨组织/无权访问未调用 get_document_for_user → 泄露他租户原页；
-    - 渲染失败直接回传原始异常/路径 → 信息泄露。
+    - 未校验 PDF 类型 / 路由权限依赖 → 非 PDF 或越权请求进入渲染器；
+    - 未映射 page_out_of_range / validation_error / payload_too_large / render_busy；
+    - 400/500 直接回传原始异常或路径 → 信息泄露。
     """
     from types import SimpleNamespace
 
     from app.api.v1.endpoints import documents as docs_api
-    from app.exceptions import AppError, NotFoundError, PayloadTooLargeError, ValidationError
+    from app.exceptions import (
+        AppError,
+        AuthorizationError,
+        NotFoundError,
+        PayloadTooLargeError,
+        ServiceUnavailableError,
+        ValidationError,
+    )
     from app.models.document import DocumentType
+
+    # Verify FastAPI route metadata has scope/permission deps and page Query bounds
+    route = next(
+        r for r in docs_api.router.routes if getattr(r, "path", None) == "/{document_id}/page-image"
+    )
+    assert "GET" in route.methods
+    assert len(route.dependencies) >= 2
+    page_param = next(p for p in route.dependant.query_params if p.name == "page")
+    meta_str = str(page_param.field_info.metadata)
+    assert "ge=1" in meta_str and "le=5000" in meta_str
 
     pdf_doc = SimpleNamespace(
         id="doc-pdf",
@@ -541,29 +566,34 @@ async def test_document_page_image_endpoint_contract_and_guards(monkeypatch):
         file_path="uploads/contract.pdf",
         organization_id=1,
     )
+    str_pdf_doc = SimpleNamespace(
+        id="doc-pdf-str",
+        filename="noext",
+        file_type="pdf",
+        file_path="uploads/contract.pdf",
+        organization_id=1,
+    )
     user = SimpleNamespace(id=1, organization_id=1)
     monkeypatch.setattr(docs_api, "get_document_for_user", AsyncMock(return_value=pdf_doc))
-    monkeypatch.setattr(
-        docs_api,
-        "render_stored_pdf_page",
-        AsyncMock(
-            return_value=(
-                {
-                    "png_b64": "iVBORw0KGgo=",
-                    "page_number": 2,
-                    "page_count": 5,
-                    "width": 1200,
-                    "height": 1600,
-                },
-                None,
-                None,
-            )
-        ),
+    render_mock = AsyncMock(
+        return_value=(
+            {
+                "png_b64": "iVBORw0KGgo=",
+                "page_number": 2,
+                "page_count": 5,
+                "width": 1200,
+                "height": 1600,
+            },
+            None,
+            None,
+        )
     )
+    monkeypatch.setattr(docs_api, "render_stored_pdf_page", render_mock)
 
     resp = await docs_api.get_document_page_image(
         document_id="doc-pdf", page=2, db=AsyncMock(), current_user=user
     )
+    render_mock.assert_awaited_once_with("uploads/contract.pdf", 2)
     assert resp == {
         "success": True,
         "data": {
@@ -576,6 +606,13 @@ async def test_document_page_image_endpoint_contract_and_guards(monkeypatch):
             "image_base64": "iVBORw0KGgo=",
         },
     }
+
+    # file_type="pdf" string branch
+    monkeypatch.setattr(docs_api, "get_document_for_user", AsyncMock(return_value=str_pdf_doc))
+    resp_str = await docs_api.get_document_page_image(
+        document_id="doc-pdf-str", page=2, db=AsyncMock(), current_user=user
+    )
+    assert resp_str["success"] is True
 
     # 非 PDF 拒绝 400
     txt_doc = SimpleNamespace(
@@ -591,21 +628,27 @@ async def test_document_page_image_endpoint_contract_and_guards(monkeypatch):
             document_id="doc-txt", page=1, db=AsyncMock(), current_user=user
         )
     assert exc_txt.value.status_code == 400
+    assert exc_txt.value.error_code == "NOT_A_PDF_DOCUMENT"
 
-    # 越界页码 / 非 %PDF- -> 400
+    # 越界页码 / 非 %PDF- -> 400 且不泄露内部消息
     monkeypatch.setattr(docs_api, "get_document_for_user", AsyncMock(return_value=pdf_doc))
-    for code in ("page_out_of_range", "validation_error"):
+    for code, expected_err in (
+        ("page_out_of_range", "PAGE_OUT_OF_RANGE"),
+        ("validation_error", "VALIDATION_ERROR"),
+    ):
         monkeypatch.setattr(
             docs_api,
             "render_stored_pdf_page",
-            AsyncMock(return_value=(None, code, "invalid page or pdf")),
+            AsyncMock(return_value=(None, code, "/secret/leak.pdf")),
         )
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as exc_val:
             await docs_api.get_document_page_image(
                 document_id="doc-pdf", page=99, db=AsyncMock(), current_user=user
             )
+        assert exc_val.value.error_code == expected_err
+        assert "/secret/leak" not in exc_val.value.message
 
-    # 超大 PDF -> 413
+    # 超大 PDF / 资源超限 -> 413
     monkeypatch.setattr(
         docs_api,
         "render_stored_pdf_page",
@@ -616,24 +659,279 @@ async def test_document_page_image_endpoint_contract_and_guards(monkeypatch):
             document_id="doc-pdf", page=1, db=AsyncMock(), current_user=user
         )
     assert exc_413.value.status_code == 413
+    assert exc_413.value.error_code == "PDF_TOO_LARGE"
 
-    # 内部渲染失败不得泄露底层路径
+    # 并发繁忙 -> 503
     monkeypatch.setattr(
         docs_api,
         "render_stored_pdf_page",
-        AsyncMock(return_value=(None, "render_failed", "/secret/path/boom.pdf")),
+        AsyncMock(return_value=(None, "render_busy", "busy")),
     )
-    with pytest.raises(AppError) as exc_500:
+    with pytest.raises(ServiceUnavailableError) as exc_503:
         await docs_api.get_document_page_image(
             document_id="doc-pdf", page=1, db=AsyncMock(), current_user=user
         )
-    assert "/secret/path" not in exc_500.value.message
+    assert exc_503.value.status_code == 503
+    assert exc_503.value.error_code == "PDF_RENDER_BUSY"
 
-    # 无权/跨组织原样透传 404
+    # 内部渲染失败 / (None, None, None) / 意外异常均不得泄露路径
+    for side in (
+        AsyncMock(return_value=(None, "render_failed", "/secret/path/boom.pdf")),
+        AsyncMock(return_value=(None, None, None)),
+        AsyncMock(side_effect=RuntimeError("/secret/boom")),
+    ):
+        monkeypatch.setattr(docs_api, "render_stored_pdf_page", side)
+        with pytest.raises(AppError) as exc_500:
+            await docs_api.get_document_page_image(
+                document_id="doc-pdf", page=1, db=AsyncMock(), current_user=user
+            )
+        assert exc_500.value.error_code == "PDF_RENDER_FAILED"
+        assert "/secret" not in exc_500.value.message
+
+    # 无权/跨组织原样透传 404 / 403
+    for auth_exc in (NotFoundError("not found"), AuthorizationError("forbidden")):
+        monkeypatch.setattr(docs_api, "get_document_for_user", AsyncMock(side_effect=auth_exc))
+        with pytest.raises(type(auth_exc)):
+            await docs_api.get_document_page_image(
+                document_id="doc-other", page=1, db=AsyncMock(), current_user=user
+            )
+
+
+@pytest.mark.asyncio
+async def test_render_stored_pdf_page_guards_and_cleanup(monkeypatch, tmp_path):
+    """Direct unit tests for render_stored_pdf_page & worker render_page_png payload."""
+    import asyncio
+    import json
+    import os
+    from types import SimpleNamespace
+
+    from app.agent.tools import doc_navigation as nav
+    from app.core import minio_client as mc
+    from app.services import document_parser as dp
+    from app.services import document_parser_worker as worker
+
+    # Invalid page numbers and unsafe object names
+    for bad_page in (True, 0, -1, "1"):
+        meta, code, _ = await nav.render_stored_pdf_page("uploads/a.pdf", bad_page)  # type: ignore[arg-type]
+        assert meta is None and code == "validation_error"
+    for bad_name in ("../a.pdf", "/abs.pdf", "a.pdf\x00", "a.txt", ""):
+        meta, code, _ = await nav.render_stored_pdf_page(bad_name, 1)
+        assert meta is None and code == "validation_error"
+
+    # Pre-download stat_object size cap prevents fget_object
+    fget_calls = 0
+
+    def _stat_big(*_a, **_kw):
+        return SimpleNamespace(size=nav._INSPECT_MAX_PDF_BYTES + 1)
+
+    def _fget_write(bucket, obj, dest):
+        nonlocal fget_calls
+        fget_calls += 1
+        with open(dest, "wb") as fh:
+            fh.write(b"%PDF-1.4 test")
+
+    monkeypatch.setattr(mc.minio_client, "stat_object", _stat_big)
+    monkeypatch.setattr(mc.minio_client, "fget_object", _fget_write)
+    meta, code, _ = await nav.render_stored_pdf_page("uploads/big.pdf", 1)
+    assert meta is None and code == "payload_too_large" and fget_calls == 0
+
+    # Post-download size cap + temp cleanup
+    captured_paths: list[str] = []
+
+    def _stat_missing_size(*_a, **_kw):
+        return SimpleNamespace(size=None)
+
+    def _fget_huge(bucket, obj, dest):
+        captured_paths.append(dest)
+        with open(dest, "wb") as fh:
+            fh.truncate(nav._INSPECT_MAX_PDF_BYTES + 1)
+
+    monkeypatch.setattr(mc.minio_client, "stat_object", _stat_missing_size)
+    monkeypatch.setattr(mc.minio_client, "fget_object", _fget_huge)
+    meta, code, _ = await nav.render_stored_pdf_page("uploads/huge.pdf", 1)
+    assert meta is None and code == "payload_too_large"
+    assert captured_paths and all(not os.path.exists(p) for p in captured_paths)
+
+    # Non-%PDF- magic header rejected and cleaned up
+    captured_paths.clear()
+
+    def _fget_not_pdf(bucket, obj, dest):
+        captured_paths.append(dest)
+        with open(dest, "wb") as fh:
+            fh.write(b"NOT_PDF")
+
+    monkeypatch.setattr(mc.minio_client, "fget_object", _fget_not_pdf)
+    meta, code, _ = await nav.render_stored_pdf_page("uploads/fake.pdf", 1)
+    assert meta is None and code == "validation_error"
+    assert captured_paths and all(not os.path.exists(p) for p in captured_paths)
+
+    # Valid PDF header: isolated dispatch, RESOURCE_LIMIT -> payload_too_large,
+    # fixed safe error messages (no path echo)
+    def _fget_valid(bucket, obj, dest):
+        captured_paths.append(dest)
+        with open(dest, "wb") as fh:
+            fh.write(b"%PDF-1.4\n%%EOF")
+
+    monkeypatch.setattr(mc.minio_client, "fget_object", _fget_valid)
+    monkeypatch.setattr(dp, "_pdf_isolation_enabled", lambda: True)
+    ok_meta = {"png_b64": "YWJj", "page_number": 1, "page_count": 3, "width": 600, "height": 800}
+    with monkeypatch.context() as mp:
+        mp.setattr(nav, "render_pdf_page_image_isolated", AsyncMock(return_value=(ok_meta, None)))
+        meta, code, err = await nav.render_stored_pdf_page("uploads/ok.pdf", 1)
+        assert meta == ok_meta and code is None and err is None
+
+        for raw_err, expected_code in (
+            (f"{nav._PDF_RESOURCE_LIMIT_PREFIX}stream limit /secret", "payload_too_large"),
+            ("Page 99 out of range /secret/path", "page_out_of_range"),
+            ("Invalid PDF header /secret/path", "validation_error"),
+            ("Page exceeds pixel budget /secret/path", "validation_error"),
+            ("unexpected boom /secret/path", "render_failed"),
+        ):
+            mp.setattr(
+                nav, "render_pdf_page_image_isolated", AsyncMock(return_value=(None, raw_err))
+            )
+            meta, code, msg = await nav.render_stored_pdf_page("uploads/err.pdf", 1)
+            assert meta is None and code == expected_code
+            assert "/secret" not in (msg or "")
+
+    # Inline DocumentResourceLimitError -> payload_too_large
+    monkeypatch.setattr(dp, "_pdf_isolation_enabled", lambda: False)
+
+    def _raise_limit(_path, _page):
+        raise dp.DocumentResourceLimitError("too many streams", limit_type="streams", limit=10)
+
+    monkeypatch.setattr(nav, "_render_pdf_page_with_meta", _raise_limit)
+    meta, code, msg = await nav.render_stored_pdf_page("uploads/bomb.pdf", 1)
+    assert meta is None and code == "payload_too_large" and "streams" not in (msg or "")
+
+    # Unexpected exception does not leak message/path
     monkeypatch.setattr(
-        docs_api, "get_document_for_user", AsyncMock(side_effect=NotFoundError("not found"))
+        mc.minio_client,
+        "stat_object",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("/secret")),
     )
-    with pytest.raises(NotFoundError):
-        await docs_api.get_document_page_image(
-            document_id="doc-other", page=1, db=AsyncMock(), current_user=user
+    meta, code, msg = await nav.render_stored_pdf_page("uploads/boom.pdf", 1)
+    assert meta is None and code == "render_failed" and "/secret" not in (msg or "")
+    assert all(not os.path.exists(p) for p in captured_paths)
+
+    # render_pdf_page_image_isolated: empty png_b64 rejected, kind=limit prefixed,
+    # CancelledError terminates worker subprocess
+    monkeypatch.setattr(dp, "_pdf_isolation_enabled", lambda: True)
+
+    class _FakeProc:
+        def __init__(self, result_file: str, msg_dict: dict | None = None, hang: bool = False):
+            self.returncode = None
+            self._result_file = result_file
+            self._msg = msg_dict
+            self._hang = hang
+
+        async def communicate(self, _data):
+            if self._hang:
+                await asyncio.sleep(30)
+            if self._msg is not None:
+                with open(self._result_file, "w", encoding="utf-8") as fh:
+                    json.dump(self._msg, fh)
+            self.returncode = 0
+            return b"", b""
+
+    for payload_out, expect_substr in (
+        (
+            {
+                "kind": "ok",
+                "png_b64": "",
+                "page_number": 1,
+                "page_count": 1,
+                "width": 10,
+                "height": 10,
+            },
+            "failed",
+        ),
+        ({"kind": "limit", "message": "pdf bomb"}, nav._PDF_RESOURCE_LIMIT_PREFIX),
+    ):
+
+        async def _spawn_msg(*cmd, _msg=payload_out, **_kw):
+            return _FakeProc(cmd[3], _msg)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_msg)
+        res_meta, res_err = await nav.render_pdf_page_image_isolated(str(tmp_path / "a.pdf"), 1)
+        assert res_meta is None and expect_substr in (res_err or "")
+
+    terminated = []
+
+    async def _spawn_hang(*cmd, **_kw):
+        return _FakeProc(cmd[3], hang=True)
+
+    async def _fake_term(proc):
+        terminated.append(proc)
+        proc.returncode = -9
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_hang)
+    monkeypatch.setattr(dp, "_terminate_pdf_worker", _fake_term)
+    task = asyncio.create_task(nav.render_pdf_page_image_isolated(str(tmp_path / "hang.pdf"), 1))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(terminated) == 1
+
+    # Direct worker run_payload test for render_page_png forwarding full metadata
+    written = []
+    monkeypatch.setattr(nav, "_render_pdf_page_with_meta", lambda _p, _pg: (ok_meta, None))
+    worker.run_payload(
+        {"op": "render_page_png", "file_path": "a.pdf", "page_number": 1},
+        write_result=written.append,
+    )
+    assert written == [{"kind": "ok", **ok_meta}]
+
+
+@pytest.mark.asyncio
+async def test_load_current_chunk_state_normalizes_bboxes_and_caps_section_path(session_factory):
+    """Direct SQLite test for load_current_chunk_state Phase 3A columns."""
+    from app.services.citation_state_service import load_current_chunk_state
+
+    await _seed_document(session_factory, "doc-st-1")
+    async with session_factory() as session:
+        c1 = _chunk("doc-st-1", 0, "正文", "正文")
+        c1.id = "chunk-st-1"
+        c1.section_path = "章" * 600
+        c1.anchor_bboxes = [
+            {"page": 1, "x0": -0.1, "y0": 0.2, "x1": 1.2, "y1": 0.4},
+            {"page": 0, "x0": 0.1, "y0": 0.2, "x1": 0.5, "y1": 0.3},
+        ]
+        c2 = _chunk("doc-st-1", 1, "空章节", "空章节")
+        c2.id = "chunk-st-2"
+        c2.section_path = ""
+        c2.anchor_bboxes = None
+        session.add(c1)
+        session.add(c2)
+        await session.commit()
+
+    async with session_factory() as session:
+        state = await load_current_chunk_state(
+            session, ["chunk-st-1", "chunk-st-2"], organization_id=1
         )
+    assert len(state["chunk-st-1"]["section_path"]) == 500
+    assert state["chunk-st-1"]["anchor_bboxes"] == [
+        {"page": 1, "x0": 0.0, "y0": 0.2, "x1": 1.0, "y1": 0.4}
+    ]
+    assert state["chunk-st-2"]["section_path"] is None
+    assert state["chunk-st-2"]["anchor_bboxes"] == []
+
+
+@pytest.mark.asyncio
+async def test_render_stored_pdf_page_busy_semaphore(monkeypatch):
+    """Holding all render semaphore slots must fail fast with render_busy."""
+    from app.agent.tools import doc_navigation as nav
+
+    monkeypatch.setattr(nav, "_PDF_RENDER_SEMAPHORE_WAIT_SECONDS", 0.05)
+    sem = nav._get_pdf_render_semaphore()
+    for _ in range(nav._MAX_CONCURRENT_PDF_RENDERS):
+        await sem.acquire()
+    try:
+        meta, code, msg = await nav.render_stored_pdf_page("uploads/ok.pdf", 1)
+        assert meta is None
+        assert code == "render_busy"
+        assert "繁忙" in (msg or "")
+    finally:
+        for _ in range(nav._MAX_CONCURRENT_PDF_RENDERS):
+            sem.release()
