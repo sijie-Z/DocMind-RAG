@@ -291,13 +291,29 @@ async def test_workspace_offload_boundary_4097_sanitization_and_cleanup_rollback
     assert ".." not in p1 and "/" not in p1.removeprefix("tool_outputs/")
     assert p1 in [m["content"] for m in captured["messages"][-1] if m["role"] == "user"][0]
 
-    # 同前缀被清洗的不同 call_id 必须通过 hash 后缀避免覆盖碰撞。
+    # 同前缀被清洗后完全相同的不同 call_id 必须通过 hash 后缀避免覆盖碰撞。
     ex2, _ = _mk_offload_executor(
-        payload, call_id="..aevil/secret", tool_tags=["search", "workspace"]
+        payload, call_id=".._evil/secret", tool_tags=["search", "workspace"]
     )
     await _run_offload_step(ex2, payload)
     p2 = write_spy.await_args.kwargs["path"]
     assert p1 != p2
+
+    # 超长 (>40) 同前缀 call_id 截断后也必须通过 hash 后缀区分。
+    ex_long1, _ = _mk_offload_executor(
+        payload, call_id="a" * 45 + "1", tool_tags=["search", "workspace"]
+    )
+    await _run_offload_step(ex_long1, payload)
+    p_long1 = write_spy.await_args.kwargs["path"]
+    ex_long2, _ = _mk_offload_executor(
+        payload, call_id="a" * 45 + "2", tool_tags=["search", "workspace"]
+    )
+    await _run_offload_step(ex_long2, payload)
+    p_long2 = write_spy.await_args.kwargs["path"]
+    assert p_long1 != p_long2
+    assert (
+        len(p_long1.removeprefix("tool_outputs/search_knowledge_base_").removesuffix(".txt")) == 40
+    )
 
     # 空 call_id 走随机后缀兜底。
     ex3, _ = _mk_offload_executor(payload, call_id="", tool_tags=["search", "workspace"])

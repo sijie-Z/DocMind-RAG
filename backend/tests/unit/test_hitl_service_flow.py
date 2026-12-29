@@ -748,32 +748,33 @@ async def test_chat_active_cancel_reraises_on_external_cancel(db_factory, fake_r
 
     started = asyncio.Event()
     never_set = asyncio.Event()
-    cleanup_entered = asyncio.Event()
-    allow_cleanup = asyncio.Event()
+    cleanup_returned = {"done": False}
+    events: list = []
     client, _ = _client_tool_then_plain(started=started, block=never_set)
     svc = AgentService(openai_client=client)
+    consumer: asyncio.Task | None = None
 
     async def _paused_cancel(*args, **kwargs):
-        cleanup_entered.set()
-        await allow_cleanup.wait()
+        assert consumer is not None
+        consumer.cancel()
+        cleanup_returned["done"] = True
         return True, None
 
     monkeypatch.setattr(svc, "_checkpoint_active_cancel", _paused_cancel)
 
     async def _consume():
-        async for _e in svc.chat(QUERY, organization_id=1, user_id=USER_ID, config=_cfg()):
-            pass
+        async for e in svc.chat(QUERY, organization_id=1, user_id=USER_ID, config=_cfg()):
+            events.append(e)
 
     consumer = asyncio.create_task(_consume())
     assert await asyncio.wait_for(started.wait(), timeout=10)
     task_id = await _only_task_id(db_factory)
 
     assert active_run_registry.cancel(task_id, reason="user_cancelled") is True
-    assert await asyncio.wait_for(cleanup_entered.wait(), timeout=2.0)
-    consumer.cancel()
-    allow_cleanup.set()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(consumer, timeout=2.0)
+    assert cleanup_returned["done"] is True
+    assert not any(e.type == "run_cancelled" for e in events)
 
 
 @pytest.mark.asyncio

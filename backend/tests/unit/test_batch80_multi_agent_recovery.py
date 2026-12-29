@@ -421,11 +421,19 @@ async def test_parallel_unbounded_and_mixed_budget_splits(tmp_path):
 
         # 2) Mixed bounded + unbounded in the same level: explicit siblings never starved
         seen_m: dict[str, int | None] = {}
-        orch_m = _orch(
-            factory,
-            lambda spec: _record_and_ok(spec, seen_m),
-            budget_tokens=1000,
-        )
+        entered_m = 0
+        all_entered_m = asyncio.Event()
+
+        async def _runner_mixed(spec):
+            nonlocal entered_m
+            seen_m[spec.child_task_id] = spec.budget_tokens
+            entered_m += 1
+            if entered_m == 3:
+                all_entered_m.set()
+            await asyncio.wait_for(all_entered_m.wait(), timeout=2.0)
+            return ChildExecutionResult(summary="ok", tokens_in=5, tokens_out=5)
+
+        orch_m = _orch(factory, _runner_mixed, budget_tokens=1000)
         orch_m.parent_run_id = "p-mixed"
         mixed_nodes = [
             SubagentTaskNode(id="u1", task="U1", budget_tokens=None),
@@ -480,7 +488,7 @@ async def test_try_reserve_zero_remaining_and_node_zero_budget(tmp_path):
 
 async def test_budget_single_settlement_with_inflight_sibling_and_db_error(tmp_path):
     """变异点：
-    - 删除任意一处 budget_settled = True → 重复释放会扣减在飞兄弟预扣（_reserved_tokens != 50，红）；
+    - 删除任意一处 budget_settled = True → 重复释放会扣减在飞兄弟预扣（_reserved_tokens != 50）或重复计入 _used_tokens（红）；
     - _mark_node_terminal 抛 DB 异常时未保留 spent_tokens → _used_tokens 丢账为 0（红）。
     """
     import asyncio
@@ -488,6 +496,14 @@ async def test_budget_single_settlement_with_inflight_sibling_and_db_error(tmp_p
     engine, factory = await make_factory(tmp_path / "single_settle.db")
     await create_org(engine)
     try:
+        expected_used = {
+            "completed": 20,
+            "exception": 20,
+            "result_error": 20,
+            "over_budget": 60,
+            "lease_skip": 10,
+            "cancelled": 10,
+        }
 
         async def _assert_sibling_unaffected(case_name: str, mode: str):
             sibling_entered = asyncio.Event()
@@ -501,12 +517,10 @@ async def test_budget_single_settlement_with_inflight_sibling_and_db_error(tmp_p
                     return ChildExecutionResult(summary="ok", tokens_in=5, tokens_out=5)
                 await sibling_entered.wait()
                 if mode == "exception":
-                    spec.usage_sink["tokens_in"] = 7
-                    spec.usage_sink["tokens_out"] = 3
+                    spec.usage_sink["usage_by_model"] = {"m": (7, 3)}
                     raise RuntimeError("boom")
                 if mode == "cancelled":
-                    spec.usage_sink["tokens_in"] = 6
-                    spec.usage_sink["tokens_out"] = 4
+                    spec.usage_sink["usage_by_model"] = {"m": (6, 4)}
                     raise asyncio.CancelledError()
                 if mode == "result_error":
                     return ChildExecutionResult(error="child err", tokens_in=6, tokens_out=4)
@@ -531,9 +545,7 @@ async def test_budget_single_settlement_with_inflight_sibling_and_db_error(tmp_p
 
                 orch._upsert_running = _skip_probe  # type: ignore[method-assign]
 
-            task = asyncio.create_task(orch.run(build_plan(nodes), [SubagentRole(name="default")]))
-            await asyncio.wait_for(sibling_entered.wait(), timeout=2.0)
-            # 等 probe 结束而 hold 仍在飞（直接 hook _settle_budget 捕获）。
+            # 安装 hook 必须早于启动 orch.run，避免竞态窗口。
             orig_settle = orch._settle_budget
             probe_done = asyncio.Event()
 
@@ -543,6 +555,8 @@ async def test_budget_single_settlement_with_inflight_sibling_and_db_error(tmp_p
                     probe_done.set()
 
             orch._settle_budget = _watch_settle  # type: ignore[method-assign]
+            task = asyncio.create_task(orch.run(build_plan(nodes), [SubagentRole(name="default")]))
+            await asyncio.wait_for(sibling_entered.wait(), timeout=2.0)
             if mode != "cancelled":
                 await asyncio.wait_for(probe_done.wait(), timeout=3.0)
                 await asyncio.sleep(0.02)
@@ -556,6 +570,9 @@ async def test_budget_single_settlement_with_inflight_sibling_and_db_error(tmp_p
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(task, timeout=3.0)
             assert orch._reserved_tokens == 0, f"{case_name}: 收尾后 _reserved_tokens 必须归零"
+            assert orch._used_tokens == expected_used[case_name], (
+                f"{case_name}: _used_tokens 异常（实测 {orch._used_tokens}，预期 {expected_used[case_name]}）"
+            )
 
         for name in (
             "completed",
