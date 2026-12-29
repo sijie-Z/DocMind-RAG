@@ -823,6 +823,53 @@ describe('W2-T7 · chat 页来源卡 → 原文预览接通', () => {
     expect(mockedGetPageImage).toHaveBeenCalledWith('doc-pdf', 4, { silent: true })
   })
 
+  it('文档详情返回前手动切页并完成时，不会把 pdfLoading 卡死在 true', async () => {
+    let resolveDetail!: (v: unknown) => void
+    const slowDetail = new Promise((r) => { resolveDetail = r })
+    mockedGetDocument.mockReturnValue(slowDetail as never)
+    mockedGetDocumentContent.mockResolvedValue({
+      data: { success: true, data: { content: '全文', text_provenance: 'parser_original' } },
+    } as never)
+    mockedGetPageImage.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          document_id: 'doc-pdf',
+          page_number: 4,
+          page_count: 5,
+          width: 800,
+          height: 1200,
+          content_type: 'image/png',
+          image_base64: 'iVBORw0KGgo=',
+        },
+      },
+    } as never)
+
+    const wrapper = await mountChat()
+    wrapper.findComponent(MsgStub).vm.$emit('openSource', {
+      ...SOURCE,
+      documentId: 'doc-pdf',
+      filename: 'contract.pdf',
+      chunkId: '',
+      pageNumber: 2,
+    })
+    await flushPromises()
+
+    const modal = wrapper.findComponent(PreviewStub)
+    modal.vm.$emit('changePage', 4)
+    await flushPromises()
+    expect(modal.props('pdfLoading')).toBe(false)
+    expect(modal.props('pageNumber')).toBe(4)
+
+    resolveDetail({
+      data: { success: true, data: { id: 'doc-pdf', filename: 'contract.pdf', file_type: 'pdf' } },
+    })
+    await flushPromises()
+    await flushPromises()
+    expect(modal.props('pdfLoading')).toBe(false)
+    expect(modal.props('pageNumber')).toBe(4)
+  })
+
   it('历史消息加载（mapApiMessage）将 claimGrounding 透传给 ChatMessages', async () => {
     const cg = {
       status: 'verified' as const,

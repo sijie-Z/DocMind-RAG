@@ -512,21 +512,76 @@ def test_claim_grounding_redos_anchor_normalization_and_branches():
         verify_answer_claims,
     )
 
-    # ReDoS regression: 24k digit/comma strings must finish far below 0.5s
+    # ReDoS / O(m^2) regression: digit/comma/space-dense strings must finish quickly
     t0 = time.monotonic()
-    for payload in ("1" * 24_000 + "X", "1," * 12_000 + "X"):
+    for payload in ("1" * 24_000 + "X", "1," * 12_000 + "X", "1 " * 12_000):
         extract_factual_anchors(payload)
     assert time.monotonic() - t0 < 0.5
     t1 = time.monotonic()
     assert _TABLE_SEP_RE.match(" " * 24_000 + "X") is None
     assert time.monotonic() - t1 < 0.5
 
-    # Exact-set anchor checks (kills _overlaps removal, ％, sign, leading decimal, 万)
+    dense_sources = [
+        {
+            "rank": r,
+            "verified": True,
+            "stale": False,
+            "textProvenance": "parser_original",
+            "quote": "x",
+        }
+        for r in range(1, 9)
+    ]
+    dense_texts = {r: "1 " * 4_000 for r in range(1, 9)}
+    t2 = time.monotonic()
+    verify_answer_claims(
+        "违约金比例为5% [1]。", dense_sources, mode="strict", source_texts_by_rank=dense_texts
+    )
+    assert time.monotonic() - t2 < 0.5
+
+    # Exact-set anchor checks (kills _overlaps removal, ％, sign, leading decimal, 万, ranges)
     assert extract_factual_anchors("逾期违约金为15% [1]") == {"15%"}
     assert extract_factual_anchors("利率为15％") == {"15%"}
     assert extract_factual_anchors("金额为.5万元") == {".5万元"}
     assert extract_factual_anchors("营收100万") == {"100万"}
     assert extract_factual_anchors("违约金为-5%") == {"-5%"}
+    assert extract_factual_anchors("违约金为3%-5%") == {"3%", "5%"}
+    assert extract_factual_anchors("调整$-100") == {"$-100"}
+    assert extract_factual_anchors("-$ -100") == {"$-100"}
+    neg_usd_src = [
+        {
+            "rank": 1,
+            "verified": True,
+            "stale": False,
+            "textProvenance": "parser_original",
+            "quote": "x",
+        }
+    ]
+    assert (
+        verify_answer_claims(
+            "本季度费用调整为$-100 [1]。",
+            neg_usd_src,
+            mode="strict",
+            source_texts_by_rank={1: "本季度费用调整为-$100"},
+        )["claims"][0]["status"]
+        == "supported"
+    )
+    assert (
+        verify_answer_claims(
+            "本季度费用调整为USD -100 [1]。",
+            neg_usd_src,
+            mode="strict",
+            source_texts_by_rank={1: "本季度费用调整为-100美元"},
+        )["claims"][0]["status"]
+        == "supported"
+    )
+    mismatch_pos_usd = verify_answer_claims(
+        "本季度费用调整为$-100 [1]。",
+        neg_usd_src,
+        mode="strict",
+        source_texts_by_rank={1: "本季度费用调整为$100"},
+    )
+    assert mismatch_pos_usd["claims"][0]["status"] == "unsupported"
+    assert mismatch_pos_usd["claims"][0]["reason"] == "numeric_mismatch"
 
     # Unclosed code fence stripped
     assert split_claims("```python\n违约金为99%[1]。") == []

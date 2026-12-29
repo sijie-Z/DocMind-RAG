@@ -37,16 +37,17 @@ _EN_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 # backtracking on long digit strings without a matching suffix.
 _DATE_RE = re.compile(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?")
 _NUM_CORE = r"(?:\d[\d,]*(?:\.\d+)?|\.\d+)"
-_PERCENT_RE = re.compile(rf"(?<![A-Za-z0-9_.,])[-−]?{_NUM_CORE}\s*[%％]")
+_SIGN = r"(?:(?<![\d%％])[-−])?"
+_PERCENT_RE = re.compile(rf"(?<![A-Za-z0-9_.,]){_SIGN}{_NUM_CORE}\s*[%％]")
 _CURRENCY_PREFIX_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.,])[-−]?(?:[$€¥￥£]|USD|EUR|CNY|RMB|JPY)\s*{_NUM_CORE}(?:\s*(?:万元|亿元|万|亿))?",
+    rf"(?<![A-Za-z0-9_.,])(?:(?<![\d%％])[-−](?:[$€¥￥£]|USD|EUR|CNY|RMB|JPY)\s*|(?:[$€¥￥£]|USD|EUR|CNY|RMB|JPY)\s*[-−]?){_NUM_CORE}(?:\s*(?:万元|亿元|万|亿))?",
     re.IGNORECASE,
 )
 _CURRENCY_SUFFIX_RE = re.compile(
-    rf"(?<![A-Za-z0-9_.,])[-−]?{_NUM_CORE}\s*(?:(?:万元|亿元|万|亿)(?:人民币|美元|欧元|日元|元|USD|EUR|CNY|RMB|JPY)?|(?:元人民币|元|美元|欧元|日元|人民币|USD|EUR|CNY|RMB|JPY))",
+    rf"(?<![A-Za-z0-9_.,]){_SIGN}{_NUM_CORE}\s*(?:(?:万元|亿元|万|亿)(?:人民币|美元|欧元|日元|元|USD|EUR|CNY|RMB|JPY)?|(?:元人民币|元|美元|欧元|日元|人民币|USD|EUR|CNY|RMB|JPY))",
     re.IGNORECASE,
 )
-_NUMBER_RE = re.compile(rf"(?<![A-Za-z0-9_.,])[-−]?{_NUM_CORE}(?![A-Za-z0-9_%％])")
+_NUMBER_RE = re.compile(rf"(?<![A-Za-z0-9_.,]){_SIGN}{_NUM_CORE}(?![A-Za-z0-9_%％])")
 
 _CURRENCY_ALIASES: tuple[tuple[str, str], ...] = (
     ("元人民币", "cny"),
@@ -233,8 +234,11 @@ def _canonical_currency(s: str) -> str | None:
     num_match = re.search(_NUM_CORE, work)
     if not num_match:
         return None
-    norm_num = _normalize_number_str(sign + num_match.group(0))
     before = work[: num_match.start()]
+    if not sign and before.endswith("-"):
+        sign = "-"
+        before = before[:-1]
+    norm_num = _normalize_number_str(sign + num_match.group(0))
     after = work[num_match.end() :]
     scale = ""
     for sc in ("万", "亿"):
@@ -272,18 +276,15 @@ def extract_factual_anchors(text: str) -> set[str]:
     """Extract normalized numeric, percentage, date, and currency anchors."""
     cleaned = _strip_citations(text or "")
     anchors: set[str] = set()
-    occupied: list[tuple[int, int]] = []
-
-    def _overlaps(start: int, end: int) -> bool:
-        return any(not (end <= s or start >= e) for s, e in occupied)
+    occupied = bytearray(len(cleaned))
 
     def _record(
         match: re.Match[str], *, normalize_pct: bool = False, bare_num: bool = False
     ) -> None:
-        span = match.span()
-        if _overlaps(*span):
+        start, end = match.span()
+        if occupied.find(1, start, end) != -1:
             return
-        occupied.append(span)
+        occupied[start:end] = b"\x01" * (end - start)
         token = match.group(0).replace("−", "-")
         if bare_num:
             anchors.add(_normalize_number_str(token))
@@ -402,14 +403,22 @@ def verify_answer_claims(
             "claims": [],
         }
 
-    # Precompute bounded evidence terms and canonical anchors once per verified rank.
+    # Precompute bounded evidence terms and canonical anchors lazily per verified rank
+    # so strict mode skips uncited sources.
     verified_all_ranks = [r for r in sorted(by_rank) if _is_verified_source(by_rank[r])]
+    verified_rank_set = set(verified_all_ranks)
     precomputed: dict[int, tuple[set[str], set[str]]] = {}
-    for r in verified_all_ranks:
-        ev_text = _source_text(r, by_rank[r], source_texts_by_rank)
+
+    def _get_precomputed(rank: int) -> tuple[set[str], set[str]]:
+        cached = precomputed.get(rank)
+        if cached is not None:
+            return cached
+        ev_text = _source_text(rank, by_rank[rank], source_texts_by_rank)
         ev_terms = extract_content_terms(ev_text)
         ev_anchor_keys = {_anchor_key(a) for a in extract_factual_anchors(ev_text)}
-        precomputed[r] = (ev_terms, ev_anchor_keys)
+        pair = (ev_terms, ev_anchor_keys)
+        precomputed[rank] = pair
+        return pair
 
     items: list[dict[str, Any]] = []
     supported_count = 0
@@ -434,14 +443,14 @@ def verify_answer_claims(
             if not existing_ranks:
                 reason = "invalid_citation"
             else:
-                verified_ranks = [r for r in existing_ranks if r in precomputed]
+                verified_ranks = [r for r in existing_ranks if r in verified_rank_set]
                 if not verified_ranks:
                     reason = "unverified_source"
                 else:
                     combined_terms: set[str] = set()
                     combined_anchor_keys: set[str] = set()
                     for r in verified_ranks:
-                        rt, ra = precomputed[r]
+                        rt, ra = _get_precomputed(r)
                         combined_terms.update(rt)
                         combined_anchor_keys.update(ra)
                     overlap, unmatched_anchors = _score_against_precomputed(
@@ -451,11 +460,13 @@ def verify_answer_claims(
                         r
                         for r in verified_ranks
                         if (
-                            (claim_terms and bool(claim_terms & precomputed[r][0]))
+                            (claim_terms and bool(claim_terms & _get_precomputed(r)[0]))
                             or (
                                 not claim_terms
                                 and claim_anchors
-                                and any(_anchor_key(a) in precomputed[r][1] for a in claim_anchors)
+                                and any(
+                                    _anchor_key(a) in _get_precomputed(r)[1] for a in claim_anchors
+                                )
                             )
                         )
                     ]
@@ -479,7 +490,7 @@ def verify_answer_claims(
             best_overlap = -1.0
             best_unmatched: list[str] = sorted(claim_anchors)
             for r in verified_all_ranks:
-                ev_terms, ev_anchor_keys = precomputed[r]
+                ev_terms, ev_anchor_keys = _get_precomputed(r)
                 cand_overlap, cand_unmatched = _score_against_precomputed(
                     claim_terms, claim_anchors, ev_terms, ev_anchor_keys
                 )

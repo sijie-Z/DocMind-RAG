@@ -1121,7 +1121,9 @@ const handleOpenSource = async (source: KnowledgeSource) => {
     previewProvenance.value = contentData?.text_provenance
     previewTruncated.value = contentData?.truncated === true
     const isPdf = isPdfSourceMeta(doc?.file_type, resolvedFilename)
-    if (ownsRequest() && isPdf) previewPdfLoading.value = true
+    if (ownsRequest() && isPdf && manualPageSelectedForSeq !== requestSeq) {
+      previewPdfLoading.value = true
+    }
     // 正文已就绪：先让弹窗结束 loading，再单独取分块做高亮定位。
     if (ownsRequest()) previewLoading.value = false
     if (chunkId) {
