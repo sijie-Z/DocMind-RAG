@@ -21,6 +21,7 @@ failure offset semantics (issue #301 批 D / #30, 评审 B1 修订).
 """
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -508,3 +509,1005 @@ async def test_poll_failure_propagates_to_caller():
         await run_consume_loop(consumer, touch=lambda: None)
 
     assert consumer.commits == []
+
+
+def _sid(entry_id: str | bytes) -> tuple[int, int]:
+    text = entry_id.decode("utf-8", errors="replace") if isinstance(entry_id, bytes) else entry_id
+    ms, _, seq = str(text).partition("-")
+    return (int(ms), int(seq or "0"))
+
+
+class _FakeRedisStreams:
+    """In-memory async Redis Streams stub aligned with redis-py 8.2.1 signatures."""
+
+    def __init__(
+        self,
+        *,
+        initial_entries: list[tuple[str | bytes, dict]] | None = None,
+        pending_entries: list[tuple[str | bytes, dict, str, int]] | None = None,
+        scripted_new_batches: list[list[tuple[str | bytes, dict]]] | None = None,
+        fail_dlq: bool = False,
+        disable_xautoclaim: bool = False,
+        xautoclaim_errors: list[Exception] | None = None,
+        stop_after_empty: int = 1,
+        on_empty_read=None,
+    ):
+        self.stream_entries: list[tuple[str | bytes, dict]] = list(initial_entries or [])
+        self.scripted_new_batches = (
+            list(scripted_new_batches) if scripted_new_batches is not None else None
+        )
+        self.new_cursor = 0
+        # str(entry_id) -> (raw_id, fields, owner, idle_ms)
+        self.pel: dict[str, tuple[str | bytes, dict, str, int]] = {}
+        for eid, fields, owner, idle in pending_entries or []:
+            key = eid.decode("utf-8") if isinstance(eid, bytes) else str(eid)
+            self.pel[key] = (eid, dict(fields), owner, idle)
+        self.acks: list[str] = []
+        self.dlq: list[tuple[str, dict, int | None, bool]] = []
+        self.groups_created: list[tuple[str, str, str, bool]] = []
+        self.xread_calls: list[tuple[str, str]] = []
+        self.xautoclaim_calls: list[tuple[str, int, str, int | None]] = []
+        self.block_calls: list[int | None] = []
+        self.fail_dlq = fail_dlq
+        self.disable_xautoclaim = disable_xautoclaim
+        self.xautoclaim_errors = list(xautoclaim_errors or [])
+        self.stop_after_empty = stop_after_empty
+        self.empty_reads = 0
+        self.on_empty_read = on_empty_read
+
+    async def xgroup_create(self, name, groupname, id="$", mkstream=False):
+        self.groups_created.append((name, groupname, id, mkstream))
+        return True
+
+    async def xreadgroup(self, groupname, consumername, streams, count=None, block=None):
+        name, cursor = next(iter(streams.items()))
+        self.xread_calls.append((name, cursor))
+        self.block_calls.append(block)
+        limit = count if count is not None else 100
+        if cursor != ">":
+            c_tuple = _sid(cursor)
+            owned = [
+                (raw_id, dict(fields))
+                for key, (raw_id, fields, owner, _idle) in sorted(
+                    self.pel.items(), key=lambda kv: _sid(kv[0])
+                )
+                if owner == consumername and _sid(key) > c_tuple
+            ]
+            if not owned:
+                return []
+            return [[name, owned[:limit]]]
+
+        if self.scripted_new_batches is not None:
+            if not self.scripted_new_batches:
+                raise _Stop
+            batch = self.scripted_new_batches.pop(0)
+            if batch:
+                for eid, fields in batch:
+                    key = eid.decode("utf-8") if isinstance(eid, bytes) else str(eid)
+                    self.pel[key] = (eid, dict(fields), consumername, 0)
+                return [[name, batch]]
+        else:
+            batch = self.stream_entries[self.new_cursor : self.new_cursor + limit]
+            if batch:
+                self.new_cursor += len(batch)
+                for eid, fields in batch:
+                    key = eid.decode("utf-8") if isinstance(eid, bytes) else str(eid)
+                    self.pel[key] = (eid, dict(fields), consumername, 0)
+                return [[name, batch]]
+
+        self.empty_reads += 1
+        if self.on_empty_read is not None:
+            self.on_empty_read(self.empty_reads)
+        if self.empty_reads > self.stop_after_empty:
+            raise _Stop
+        return []
+
+    async def xautoclaim(
+        self, name, groupname, consumername, min_idle_time, start_id="0-0", count=None
+    ):
+        self.xautoclaim_calls.append((name, min_idle_time, start_id, count))
+        if self.disable_xautoclaim:
+            raise RuntimeError("unknown command 'XAUTOCLAIM'")
+        if self.xautoclaim_errors:
+            raise self.xautoclaim_errors.pop(0)
+        limit = count if count is not None else 100
+        start_tuple = _sid(start_id)
+        ordered = sorted(
+            (item for item in self.pel.items() if _sid(item[0]) >= start_tuple),
+            key=lambda kv: _sid(kv[0]),
+        )
+        claimed = []
+        next_cursor = "0-0"
+        for scanned, (key, (raw_id, fields, _owner, idle_ms)) in enumerate(ordered, start=1):
+            if idle_ms >= min_idle_time:
+                self.pel[key] = (raw_id, fields, consumername, 0)
+                claimed.append((raw_id, dict(fields)))
+            if scanned >= limit:
+                if scanned < len(ordered):
+                    next_cursor = ordered[scanned][0]
+                break
+        return [next_cursor, claimed, []]
+
+    async def xack(self, name, groupname, *ids):
+        for eid in ids:
+            key = eid.decode("utf-8") if isinstance(eid, bytes) else str(eid)
+            self.acks.append(key)
+            self.pel.pop(key, None)
+        return len(ids)
+
+    async def xadd(self, name, fields, *, maxlen=None, approximate=True):
+        if self.fail_dlq:
+            raise RuntimeError("dlq write failed")
+        entry_id = f"dlq-{len(self.dlq) + 1}-0"
+        self.dlq.append((name, dict(fields), maxlen, approximate))
+        return entry_id
+
+
+def _stream_entry(entry_id: str, payload: dict) -> tuple[str, dict[str, str]]:
+    import json
+
+    return entry_id, {"payload": json.dumps(payload)}
+
+
+class TestRedisStreamsConsumeLoop:
+    """Phase 2B-2: run_redis_consume_loop parity with Kafka consume semantics."""
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_ack_on_settled_and_kw_only_parse_profile(self):
+        from app.worker.consumer import run_redis_consume_loop
+
+        redis = _FakeRedisStreams(
+            initial_entries=[
+                _stream_entry(
+                    "1-0",
+                    {"document_id": "doc-1", "job_id": 10, "parse_profile": "high_precision"},
+                )
+            ],
+            stop_after_empty=2,
+        )
+        events = []
+        beats = []
+        settled = []
+
+        async def fake_process(doc_id, job_id, *, parse_profile=None):
+            events.append((doc_id, job_id, parse_profile))
+            assert redis.acks == [], "XACK must happen only after process completes"
+            return True
+
+        with pytest.raises(_Stop):
+            await run_redis_consume_loop(
+                redis,
+                stream_key="s",
+                group_name="g",
+                consumer_name="w-1",
+                dlq_stream="s:dlq",
+                maxlen=100,
+                reclaim_idle_ms=60_000,
+                process=fake_process,
+                touch=lambda: beats.append("b"),
+                on_settled=lambda: settled.append(1),
+                defer_delay=0.0,
+            )
+
+        assert redis.groups_created == [("s", "g", "0", True)]
+        assert events == [("doc-1", 10, "high_precision")]
+        assert redis.acks == ["1-0"]
+        assert settled == [1]
+        assert len(beats) >= 3
+
+    @pytest.mark.asyncio
+    async def test_two_arg_callback_ignores_parse_profile_and_decodes_bytes_entries(self):
+        from app.worker.consumer import run_redis_consume_loop
+
+        redis = _FakeRedisStreams(
+            initial_entries=[
+                (
+                    b"1-0",
+                    {b"payload": b'{"document_id":"doc-b","job_id":11,"parse_profile":"fast"}'},
+                )
+            ],
+            stop_after_empty=0,
+        )
+        seen = []
+
+        async def legacy_two_arg(doc_id, job_id):
+            seen.append((doc_id, job_id))
+            return True
+
+        with pytest.raises(_Stop):
+            await run_redis_consume_loop(
+                redis,
+                stream_key="s",
+                group_name="g",
+                consumer_name="w-1",
+                dlq_stream="s:dlq",
+                maxlen=100,
+                reclaim_idle_ms=60_000,
+                process=legacy_two_arg,
+                touch=lambda: None,
+            )
+
+        assert seen == [("doc-b", 11)]
+        assert redis.acks == ["1-0"]
+
+    @pytest.mark.asyncio
+    async def test_poison_entries_are_acked_and_settled(self):
+        from app.worker.consumer import run_redis_consume_loop
+
+        redis = _FakeRedisStreams(
+            initial_entries=[
+                ("1-0", {"payload": "{not-json"}),
+                ("2-0", {"payload": '["list-not-dict"]'}),
+                _stream_entry("3-0", {"job_id": 9}),
+                ("4-0", {}),
+            ],
+            stop_after_empty=0,
+        )
+        settled = []
+
+        async def forbidden_process(*a, **kw):
+            raise AssertionError("poison entry must not invoke processor")
+
+        with pytest.raises(_Stop):
+            await run_redis_consume_loop(
+                redis,
+                stream_key="s",
+                group_name="g",
+                consumer_name="w-1",
+                dlq_stream="s:dlq",
+                maxlen=100,
+                reclaim_idle_ms=60_000,
+                process=forbidden_process,
+                touch=lambda: None,
+                on_settled=lambda: settled.append(1),
+            )
+
+        assert redis.acks == ["1-0", "2-0", "3-0", "4-0"]
+        assert len(settled) == 4
+
+    @pytest.mark.asyncio
+    async def test_failure_halts_without_ack_then_pel_drain_retries_on_restart(self):
+        from app.worker.consumer import run_redis_consume_loop
+
+        redis = _FakeRedisStreams(
+            initial_entries=[_stream_entry("1-0", {"document_id": "doc-bad", "job_id": 5})],
+            stop_after_empty=0,
+        )
+        attempts_seen = 0
+
+        async def fail_then_ok(doc_id, job_id):
+            nonlocal attempts_seen
+            attempts_seen += 1
+            return attempts_seen >= 2
+
+        async def record_one(_job_id):
+            return 1
+
+        with pytest.raises(RedeliveryHalt):
+            await run_redis_consume_loop(
+                redis,
+                stream_key="s",
+                group_name="g",
+                consumer_name="host-123",
+                dlq_stream="s:dlq",
+                maxlen=100,
+                reclaim_idle_ms=60_000,
+                process=fail_then_ok,
+                touch=lambda: None,
+                record_attempt=record_one,
+            )
+
+        assert redis.acks == [], "retryable failure must NOT be ACKed"
+        assert "1-0" in redis.pel
+
+        settled = []
+        with pytest.raises(_Stop):
+            await run_redis_consume_loop(
+                redis,
+                stream_key="s",
+                group_name="g",
+                consumer_name="host-123",
+                dlq_stream="s:dlq",
+                maxlen=100,
+                reclaim_idle_ms=60_000,
+                process=fail_then_ok,
+                touch=lambda: None,
+                record_attempt=record_one,
+                on_settled=lambda: settled.append(1),
+            )
+
+        assert attempts_seen == 2
+        assert redis.acks == ["1-0"]
+        assert settled == [1]
+
+    @pytest.mark.asyncio
+    async def test_pel_cursor_drains_tail_entries_when_head_page_is_deferred(self):
+        from app.worker.consumer import run_redis_consume_loop
+        from app.worker.doc_processor import DEFERRED
+
+        redis = _FakeRedisStreams(
+            pending_entries=[
+                ("1-0", {"payload": '{"document_id":"d1","job_id":1}'}, "w-1", 0),
+                ("2-0", {"payload": '{"document_id":"d2","job_id":2}'}, "w-1", 0),
+                ("3-0", {"payload": '{"document_id":"d3","job_id":3}'}, "w-1", 0),
+                ("4-0", {"payload": '{"document_id":"d4","job_id":4}'}, "w-1", 0),
+            ],
+            stop_after_empty=0,
+        )
+        seen = []
+
+        async def handle(doc_id, job_id):
+            seen.append(doc_id)
+            if doc_id in ("d1", "d2"):
+                return DEFERRED
+            return True
+
+        with pytest.raises(_Stop):
+            await run_redis_consume_loop(
+                redis,
+                stream_key="s",
+                group_name="g",
+                consumer_name="w-1",
+                dlq_stream="s:dlq",
+                maxlen=100,
+                reclaim_idle_ms=60_000,
+                max_read_count=2,
+                process=handle,
+                touch=lambda: None,
+                defer_delay=60.0,
+                monotonic=lambda: 0.0,
+            )
+
+        assert set(seen) == {"d1", "d2", "d3", "d4"}
+        assert sorted(redis.acks) == ["3-0", "4-0"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fail_dlq", [False, True])
+    async def test_max_attempts_writes_dlq_and_terminal_acks(self, fail_dlq):
+        from app.worker.consumer import run_redis_consume_loop
+
+        redis = _FakeRedisStreams(
+            initial_entries=[
+                _stream_entry("1-0", {"document_id": "doc-dlq", "job_id": 77}),
+                _stream_entry("2-0", {"document_id": "doc-ok", "job_id": 78}),
+            ],
+            fail_dlq=fail_dlq,
+            stop_after_empty=0,
+        )
+        seen = []
+        settled = []
+
+        async def handle(doc_id, job_id):
+            seen.append(doc_id)
+            if doc_id == "doc-dlq":
+                raise RuntimeError("boom")
+            return True
+
+        async def exhaust(_job_id):
+            return MAX_DELIVERY_ATTEMPTS
+
+        with pytest.raises(_Stop):
+            await run_redis_consume_loop(
+                redis,
+                stream_key="s",
+                group_name="g",
+                consumer_name="w-1",
+                dlq_stream="s:dlq",
+                maxlen=200,
+                reclaim_idle_ms=60_000,
+                process=handle,
+                touch=lambda: None,
+                record_attempt=exhaust,
+                on_settled=lambda: settled.append(1),
+            )
+
+        assert seen == ["doc-dlq", "doc-ok"]
+        assert redis.acks == ["1-0", "2-0"]
+        assert len(settled) == 2
+        if not fail_dlq:
+            assert len(redis.dlq) == 1
+            dlq_stream, fields, maxlen, approximate = redis.dlq[0]
+            assert dlq_stream == "s:dlq"
+            assert maxlen == 200 and approximate is True
+            assert fields["document_id"] == "doc-dlq"
+            assert fields["job_id"] == "77"
+            assert fields["entry_id"] == "1-0"
+            assert int(fields["attempts"]) == MAX_DELIVERY_ATTEMPTS
+            assert fields["reason"] == "max_delivery_attempts"
+            assert fields["failed_at"]
+            assert '"doc-dlq"' in fields["payload"]
+
+    @pytest.mark.asyncio
+    async def test_deferred_cross_batch_fifo_due_gating_and_no_duplicate_ack(self):
+        from app.worker.consumer import run_redis_consume_loop
+        from app.worker.doc_processor import DEFERRED
+
+        now = [0.0]
+
+        def _advance_clock(empty_count: int) -> None:
+            # First empty read: still BEFORE defer_delay (1.0s) -> must NOT retry 1-0 yet.
+            # Second empty read: jump past defer_delay -> 1-0 retries, then 2-0 runs in order.
+            now[0] = 0.5 if empty_count == 1 else 2.0
+
+        redis = _FakeRedisStreams(
+            scripted_new_batches=[
+                [
+                    _stream_entry("1-0", {"document_id": "doc-a", "job_id": 1}),
+                    _stream_entry("3-0", {"document_id": "doc-b", "job_id": 3}),
+                ],
+                [],  # triggers on_empty_read(1) -> now=0.5 (not due yet)
+                [
+                    _stream_entry("2-0", {"document_id": "doc-a", "job_id": 2})
+                ],  # cross-batch arrival
+                [],  # triggers on_empty_read(2) -> now=2.0 (now due)
+            ],
+            on_empty_read=_advance_clock,
+            stop_after_empty=5,
+        )
+        calls = []
+        records = []
+
+        async def handle(doc_id, job_id):
+            calls.append((doc_id, job_id, now[0]))
+            if job_id == 1 and now[0] < 1.0:
+                return DEFERRED
+            return True
+
+        async def record_attempt(job_id):
+            records.append(job_id)
+            return 1
+
+        with pytest.raises(_Stop):
+            await run_redis_consume_loop(
+                redis,
+                stream_key="s",
+                group_name="g",
+                consumer_name="w-1",
+                dlq_stream="s:dlq",
+                maxlen=100,
+                reclaim_idle_ms=60_000,
+                process=handle,
+                touch=lambda: None,
+                record_attempt=record_attempt,
+                concurrency=2,
+                defer_delay=1.0,
+                monotonic=lambda: now[0],
+            )
+
+        assert records == [], "DEFERRED must not consume retry budget"
+        # doc-b must settle while doc-a is still deferred at t=0.0
+        assert ("doc-b", 3, 0.0) in calls
+        # doc-a job 1 must NOT retry at t=0.5, and cross-batch job 2 MUST wait behind job 1
+        doc_a_calls = [(jid, t) for did, jid, t in calls if did == "doc-a"]
+        assert doc_a_calls == [(1, 0.0), (1, 2.0), (2, 2.0)]
+        assert len(redis.acks) == 3
+        assert sorted(redis.acks) == ["1-0", "2-0", "3-0"]
+
+    @pytest.mark.asyncio
+    async def test_different_docs_concurrent_same_doc_sequential(self):
+        import asyncio
+
+        from app.worker.consumer import run_redis_consume_loop
+
+        redis = _FakeRedisStreams(
+            initial_entries=[
+                _stream_entry("1-0", {"document_id": "doc-a", "job_id": 1}),
+                _stream_entry("2-0", {"document_id": "doc-a", "job_id": 2}),
+                _stream_entry("3-0", {"document_id": "doc-b", "job_id": 3}),
+            ],
+            stop_after_empty=0,
+        )
+        both_docs = asyncio.Event()
+        seen_docs = set()
+        doc_a_order = []
+        active_per_doc: dict[str, int] = {}
+
+        async def handle(doc_id, job_id):
+            active_per_doc[doc_id] = active_per_doc.get(doc_id, 0) + 1
+            assert active_per_doc[doc_id] == 1, "same doc must never run concurrently"
+            try:
+                seen_docs.add(doc_id)
+                if seen_docs == {"doc-a", "doc-b"}:
+                    both_docs.set()
+                await asyncio.wait_for(both_docs.wait(), timeout=1.0)
+                if doc_id == "doc-a":
+                    doc_a_order.append(job_id)
+                return True
+            finally:
+                active_per_doc[doc_id] -= 1
+
+        with pytest.raises(_Stop):
+            await run_redis_consume_loop(
+                redis,
+                stream_key="s",
+                group_name="g",
+                consumer_name="w-1",
+                dlq_stream="s:dlq",
+                maxlen=100,
+                reclaim_idle_ms=60_000,
+                process=handle,
+                touch=lambda: None,
+                concurrency=2,
+            )
+
+        assert doc_a_order == [1, 2]
+        assert sorted(redis.acks) == ["1-0", "2-0", "3-0"]
+
+    @pytest.mark.asyncio
+    async def test_xautoclaim_cursor_advances_and_respects_idle_threshold(self):
+        from app.worker.consumer import run_redis_consume_loop
+
+        redis = _FakeRedisStreams(
+            pending_entries=[
+                ("1-0", {"payload": '{"document_id": "doc-fresh", "job_id": 1}'}, "live-w", 1_000),
+                (
+                    "9-0",
+                    {"payload": '{"document_id": "doc-orphan", "job_id": 99}'},
+                    "dead-worker",
+                    400_000,
+                ),
+            ],
+            stop_after_empty=2,
+        )
+        handled = []
+
+        async def handle(doc_id, job_id):
+            handled.append((doc_id, job_id))
+            return True
+
+        with pytest.raises(_Stop):
+            await run_redis_consume_loop(
+                redis,
+                stream_key="s",
+                group_name="g",
+                consumer_name="alive-worker",
+                dlq_stream="s:dlq",
+                maxlen=100,
+                reclaim_idle_ms=60_000,
+                reclaim_interval=0.0,
+                max_read_count=1,
+                process=handle,
+                touch=lambda: None,
+            )
+
+        assert handled == [("doc-orphan", 99)], "fresh entry must not be stolen"
+        assert redis.acks == ["9-0"]
+        assert len(redis.xautoclaim_calls) >= 2
+        assert redis.xautoclaim_calls[0][2] == "0-0"
+        assert redis.xautoclaim_calls[1][2] == "9-0"
+
+    @pytest.mark.asyncio
+    async def test_xautoclaim_transient_error_retries_while_unknown_command_disables(self, caplog):
+        import logging
+
+        from app.worker.consumer import run_redis_consume_loop
+
+        # Transient TimeoutError must NOT disable XAUTOCLAIM.
+        redis_transient = _FakeRedisStreams(
+            pending_entries=[
+                (
+                    "5-0",
+                    {"payload": '{"document_id": "doc-retry", "job_id": 5}'},
+                    "dead-w",
+                    400_000,
+                )
+            ],
+            xautoclaim_errors=[TimeoutError("redis blip")],
+            stop_after_empty=2,
+        )
+        handled = []
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(_Stop):
+                await run_redis_consume_loop(
+                    redis_transient,
+                    stream_key="s",
+                    group_name="g",
+                    consumer_name="w-1",
+                    dlq_stream="s:dlq",
+                    maxlen=100,
+                    reclaim_idle_ms=60_000,
+                    reclaim_interval=0.0,
+                    process=lambda d, j: (handled.append(d) or True) and _async_true(),
+                    touch=lambda: None,
+                )
+        assert handled == ["doc-retry"]
+        assert len(redis_transient.xautoclaim_calls) >= 2
+
+        # Unknown command (Redis < 6.2) disables XAUTOCLAIM gracefully and continues reading '>'.
+        redis_old = _FakeRedisStreams(
+            initial_entries=[_stream_entry("2-0", {"document_id": "doc-new", "job_id": 2})],
+            disable_xautoclaim=True,
+            stop_after_empty=1,
+        )
+        seen_old = []
+
+        async def handle_old(doc_id, job_id):
+            seen_old.append(doc_id)
+            return True
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(_Stop):
+                await run_redis_consume_loop(
+                    redis_old,
+                    stream_key="s",
+                    group_name="g",
+                    consumer_name="w-1",
+                    dlq_stream="s:dlq",
+                    maxlen=100,
+                    reclaim_idle_ms=60_000,
+                    reclaim_interval=0.0,
+                    process=handle_old,
+                    touch=lambda: None,
+                )
+        assert seen_old == ["doc-new"]
+        assert len(redis_old.xautoclaim_calls) == 1
+        assert any("unsupported" in r.message.lower() for r in caplog.records)
+
+    def test_worker_consumer_name_stable_in_process(self):
+        from app.worker.consumer import _worker_consumer_name
+
+        assert _worker_consumer_name() == _worker_consumer_name()
+        assert "-" in _worker_consumer_name()
+
+
+async def _async_true() -> bool:
+    return True
+
+
+class TestConsumeTransportDispatch:
+    """Phase 2B-2: consume() routing across kafka, redis_streams, and auto modes."""
+
+    @pytest.mark.asyncio
+    async def test_consume_redis_streams_skips_kafka_wires_session_and_cleans_up(self, monkeypatch):
+        import app.worker.consumer as consumer_mod
+        from app.core.config import settings
+        from app.worker.consumer import ProgressTracker
+
+        cleaned = []
+        proc_calls = []
+        captured_kwargs = {}
+
+        async def fake_redis_loop(client, **kwargs):
+            captured_kwargs["client"] = client
+            captured_kwargs.update(kwargs)
+
+        async def fake_proc(doc_id, job_id, *, on_progress=None, parse_profile=None):
+            proc_calls.append((doc_id, job_id, on_progress, parse_profile))
+            return True
+
+        async def fake_shutdown():
+            cleaned.append("shutdown")
+
+        def fake_beat():
+            return None
+
+        tracker = ProgressTracker()
+        monkeypatch.setattr(settings, "QUEUE_TRANSPORT", "redis_streams")
+        monkeypatch.setattr(settings, "EMAIL_OUTBOX_DRAIN_ENABLED", False)
+        monkeypatch.setattr(
+            consumer_mod,
+            "AIOKafkaConsumer",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("kafka must not be constructed")),
+        )
+        monkeypatch.setattr("app.core.redis.get_redis", AsyncMock(return_value="fake-redis"))
+        monkeypatch.setattr(consumer_mod, "run_redis_consume_loop", fake_redis_loop)
+        monkeypatch.setattr(consumer_mod.processor, "process", fake_proc)
+        monkeypatch.setattr(consumer_mod, "touch_heartbeat", fake_beat)
+        monkeypatch.setattr(consumer_mod, "shutdown_loop_resources", fake_shutdown)
+
+        await consumer_mod.consume(progress=tracker)
+
+        assert captured_kwargs["client"] == "fake-redis"
+        captured_kwargs["on_settled"]()
+        assert tracker.settled == 1
+        await captured_kwargs["process"]("doc-x", 9, parse_profile="hp")
+        assert proc_calls == [("doc-x", 9, fake_beat, "hp")]
+        assert cleaned == ["shutdown"]
+
+    @pytest.mark.asyncio
+    async def test_consume_kafka_mode_does_not_fallback_when_start_fails(self, monkeypatch):
+        import app.worker.consumer as consumer_mod
+        from app.core.config import settings
+
+        events = []
+
+        class _BrokenKafka:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def start(self):
+                events.append("kafka_start")
+                raise RuntimeError("kafka unreachable")
+
+            async def stop(self):
+                events.append("kafka_stop")
+
+        monkeypatch.setattr(settings, "QUEUE_TRANSPORT", "kafka")
+        monkeypatch.setattr(settings, "EMAIL_OUTBOX_DRAIN_ENABLED", False)
+        monkeypatch.setattr(consumer_mod, "AIOKafkaConsumer", _BrokenKafka)
+        monkeypatch.setattr(
+            "app.core.redis.get_redis",
+            AsyncMock(side_effect=AssertionError("kafka mode must not touch redis")),
+        )
+        monkeypatch.setattr(consumer_mod, "shutdown_loop_resources", AsyncMock())
+
+        await consumer_mod.consume()
+        assert events == ["kafka_start", "kafka_stop"]
+
+    @pytest.mark.asyncio
+    async def test_consume_auto_falls_back_to_redis_when_kafka_start_fails(self, monkeypatch):
+        import app.worker.consumer as consumer_mod
+        from app.core.config import settings
+
+        events = []
+
+        class _BrokenKafka:
+            def __init__(self, *a, **kw):
+                events.append("kafka_init")
+
+            async def start(self):
+                events.append("kafka_start")
+                raise RuntimeError("kafka unreachable")
+
+            async def stop(self):
+                events.append("kafka_stop")
+
+        async def fake_redis_loop(client, **kwargs):
+            events.append(("redis_loop", client))
+
+        monkeypatch.setattr(settings, "QUEUE_TRANSPORT", "auto")
+        monkeypatch.setattr(settings, "EMAIL_OUTBOX_DRAIN_ENABLED", False)
+        monkeypatch.setattr(consumer_mod, "AIOKafkaConsumer", _BrokenKafka)
+        monkeypatch.setattr("app.core.redis.get_redis", AsyncMock(return_value="fake-redis"))
+        monkeypatch.setattr(consumer_mod, "run_redis_consume_loop", fake_redis_loop)
+        monkeypatch.setattr(consumer_mod, "touch_heartbeat", lambda: None)
+        monkeypatch.setattr(consumer_mod, "shutdown_loop_resources", AsyncMock())
+
+        await consumer_mod.consume()
+
+        assert events.count("kafka_stop") == 1, "failed Kafka consumer must be stopped exactly once"
+        assert ("redis_loop", "fake-redis") in events
+
+    @pytest.mark.asyncio
+    async def test_consume_auto_companion_transient_error_keeps_kafka_alive_and_retries(
+        self, monkeypatch
+    ):
+        import asyncio
+
+        import app.worker.consumer as consumer_mod
+        from app.core.config import settings
+
+        redis_attempts = 0
+        kafka_finished = False
+        sems = []
+
+        class _OkKafka:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def start(self):
+                return None
+
+            async def stop(self):
+                return None
+
+        async def fake_kafka_loop(consumer, **kwargs):
+            nonlocal kafka_finished
+            sems.append(kwargs.get("semaphore"))
+            await asyncio.sleep(0.06)
+            kafka_finished = True
+
+        async def fake_redis_loop(client, **kwargs):
+            nonlocal redis_attempts
+            sems.append(kwargs.get("semaphore"))
+            redis_attempts += 1
+            if redis_attempts == 1:
+                raise RuntimeError("transient redis blip")
+            await asyncio.sleep(10)
+
+        monkeypatch.setattr(settings, "QUEUE_TRANSPORT", "auto")
+        monkeypatch.setattr(settings, "EMAIL_OUTBOX_DRAIN_ENABLED", False)
+        monkeypatch.setattr(consumer_mod, "_AUTO_COMPANION_RETRY_SECONDS", 0.01)
+        monkeypatch.setattr(consumer_mod, "AIOKafkaConsumer", _OkKafka)
+        monkeypatch.setattr(consumer_mod, "run_consume_loop", fake_kafka_loop)
+        monkeypatch.setattr("app.core.redis.get_redis", AsyncMock(return_value="fake-redis"))
+        monkeypatch.setattr(consumer_mod, "run_redis_consume_loop", fake_redis_loop)
+        monkeypatch.setattr(consumer_mod, "touch_heartbeat", lambda: None)
+        monkeypatch.setattr(consumer_mod, "shutdown_loop_resources", AsyncMock())
+
+        await consumer_mod.consume()
+
+        assert kafka_finished is True
+        assert redis_attempts >= 2, "companion must retry after transient error"
+        assert len(sems) >= 2 and sems[0] is not None and sems[0] is sems[1]
+
+    @pytest.mark.asyncio
+    async def test_consume_auto_companion_halt_cancels_kafka_and_external_cancel_stops_both(
+        self, monkeypatch
+    ):
+        import asyncio
+
+        import app.worker.consumer as consumer_mod
+        from app.core.config import settings
+
+        order = []
+
+        class _OkKafka:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def start(self):
+                return None
+
+            async def stop(self):
+                order.append("kafka_stop")
+
+        async def slow_kafka(consumer, **kwargs):
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                order.append("kafka_cancelled")
+                raise
+
+        async def halting_redis(client, **kwargs):
+            await asyncio.sleep(0.01)
+            raise RedeliveryHalt("redis doc failed")
+
+        async def fake_shutdown():
+            order.append("shutdown")
+
+        monkeypatch.setattr(settings, "QUEUE_TRANSPORT", "auto")
+        monkeypatch.setattr(settings, "EMAIL_OUTBOX_DRAIN_ENABLED", False)
+        monkeypatch.setattr(consumer_mod, "AIOKafkaConsumer", _OkKafka)
+        monkeypatch.setattr(consumer_mod, "run_consume_loop", slow_kafka)
+        monkeypatch.setattr("app.core.redis.get_redis", AsyncMock(return_value="fake-redis"))
+        monkeypatch.setattr(consumer_mod, "run_redis_consume_loop", halting_redis)
+        monkeypatch.setattr(consumer_mod, "touch_heartbeat", lambda: None)
+        monkeypatch.setattr(consumer_mod, "shutdown_loop_resources", fake_shutdown)
+
+        with pytest.raises(RedeliveryHalt, match="redis doc failed"):
+            await consumer_mod.consume()
+        assert "kafka_cancelled" in order
+        assert order.index("kafka_cancelled") < order.index("kafka_stop")
+
+        # Now test external CancelledError stops BOTH kafka_task and companion_task before stop().
+        order.clear()
+
+        async def slow_redis(client, **kwargs):
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                order.append("redis_cancelled")
+                raise
+
+        monkeypatch.setattr(consumer_mod, "run_redis_consume_loop", slow_redis)
+        task = asyncio.create_task(consumer_mod.consume())
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert "kafka_cancelled" in order and "redis_cancelled" in order
+        assert order.index("kafka_cancelled") < order.index("kafka_stop")
+        assert order.index("redis_cancelled") < order.index("kafka_stop")
+        assert order.index("kafka_stop") < order.index("shutdown")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("halt_on", ["kafka", "companion"])
+    async def test_consume_auto_simultaneous_completion_prioritizes_redelivery_halt(
+        self, monkeypatch, halt_on
+    ):
+        import asyncio
+
+        import app.worker.consumer as consumer_mod
+        from app.core.config import settings
+
+        class _OkKafka:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def start(self):
+                return None
+
+            async def stop(self):
+                return None
+
+        async def _finish_both():
+            await asyncio.sleep(0)
+
+        async def fake_kafka_loop(consumer, **kwargs):
+            await _finish_both()
+            if halt_on == "kafka":
+                raise RedeliveryHalt("kafka halt must win")
+            raise RuntimeError("transient kafka error")
+
+        async def fake_companion(progress, *, shared_semaphore, retry_delay=None):
+            await _finish_both()
+            if halt_on == "companion":
+                raise RedeliveryHalt("companion halt must win")
+            raise RuntimeError("fatal companion error")
+
+        real_wait = asyncio.wait
+
+        async def _wait_all(fs, **kwargs):
+            # Force BOTH tasks into done simultaneously to truly exercise priority selection.
+            return await real_wait(fs, return_when=asyncio.ALL_COMPLETED)
+
+        monkeypatch.setattr(settings, "QUEUE_TRANSPORT", "auto")
+        monkeypatch.setattr(settings, "EMAIL_OUTBOX_DRAIN_ENABLED", False)
+        monkeypatch.setattr(consumer_mod, "AIOKafkaConsumer", _OkKafka)
+        monkeypatch.setattr(consumer_mod, "run_consume_loop", fake_kafka_loop)
+        monkeypatch.setattr(consumer_mod, "_auto_redis_companion", fake_companion)
+        monkeypatch.setattr(consumer_mod.asyncio, "wait", _wait_all)
+        monkeypatch.setattr(consumer_mod, "touch_heartbeat", lambda: None)
+        monkeypatch.setattr(consumer_mod, "shutdown_loop_resources", AsyncMock())
+
+        expected = "kafka halt must win" if halt_on == "kafka" else "companion halt must win"
+        with pytest.raises(RedeliveryHalt, match=expected):
+            await consumer_mod.consume()
+
+    @pytest.mark.asyncio
+    async def test_periodic_xautoclaim_dedups_against_due_deferred_entry_and_clamps_block(self):
+        from app.worker.consumer import run_redis_consume_loop
+        from app.worker.doc_processor import DEFERRED
+
+        now = [0.0]
+
+        def _tick_clock(empty_count: int) -> None:
+            # First empty read: still deferred (0.5 < 5.0) -> checks block_ms clamping.
+            # Second empty read: jump past BOTH defer_delay (5.0) AND reclaim_interval (30.0).
+            now[0] = 0.5 if empty_count == 1 else 35.0
+
+        redis = _FakeRedisStreams(
+            initial_entries=[_stream_entry("1-0", {"document_id": "doc-dup", "job_id": 1})],
+            on_empty_read=_tick_clock,
+            stop_after_empty=3,
+        )
+        seen = []
+        settled = []
+
+        async def handle(doc_id, job_id):
+            seen.append((doc_id, now[0]))
+            if now[0] < 5.0:
+                return DEFERRED
+            # Make entry appear idle enough for XAUTOCLAIM when clock reaches 35.0.
+            return True
+
+        # Ensure 1-0 has idle_ms >= reclaim_idle_ms once placed in PEL.
+        orig_xread = redis.xreadgroup
+
+        async def _aging_xread(*args, **kwargs):
+            res = await orig_xread(*args, **kwargs)
+            if "1-0" in redis.pel:
+                raw_id, fields, owner, _idle = redis.pel["1-0"]
+                redis.pel["1-0"] = (raw_id, fields, owner, 400_000)
+            return res
+
+        redis.xreadgroup = _aging_xread
+
+        with pytest.raises(_Stop):
+            await run_redis_consume_loop(
+                redis,
+                stream_key="s",
+                group_name="g",
+                consumer_name="w-1",
+                dlq_stream="s:dlq",
+                maxlen=100,
+                reclaim_idle_ms=60_000,
+                poll_timeout_ms=5000,
+                reclaim_interval=30.0,
+                defer_delay=5.0,
+                monotonic=lambda: now[0],
+                process=handle,
+                touch=lambda: None,
+                on_settled=lambda: settled.append(1),
+            )
+
+        # Clamped block_ms while waiting for due_at=5.0 at t=0.5 should be 4500 (< 5000).
+        assert any(b is not None and 50 <= b < 5000 for b in redis.block_calls)
+        # XAUTOCLAIM ran on the same tick that popped deferred 1-0, yet 1-0 processed/ACKed ONCE.
+        assert seen == [("doc-dup", 0.0), ("doc-dup", 35.0)]
+        assert redis.acks == ["1-0"]
+        assert settled == [1]
+        assert redis.xautoclaim_calls, "periodic XAUTOCLAIM must have fired at t=35.0"

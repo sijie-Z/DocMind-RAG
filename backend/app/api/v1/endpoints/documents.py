@@ -343,6 +343,7 @@ async def upload_document(
             logger.warning("文档创建后推进 ACL 代次失败（org=%s）: %s", org_id, cache_err)
 
         sent = False
+        _transport = "unknown"
         schedule_local = False
         try:
             message = {
@@ -357,9 +358,15 @@ async def upload_document(
                 "action": "process",
                 "parse_profile": effective_parse_profile,
             }
-            sent = await kafka_producer.send_message(settings.KAFKA_FILE_PROCESSING_TOPIC, message)
+            from app.core.document_queue import publish_document_task
+
+            sent, _transport = await publish_document_task(
+                message,
+                kafka_client=kafka_producer,
+                topic=settings.KAFKA_FILE_PROCESSING_TOPIC,
+            )
         except Exception as kafka_err:
-            logger.warning(f"Kafka send failed, will process in-process: {kafka_err}")
+            logger.warning(f"Document queue send failed, will process in-process: {kafka_err}")
 
         if sent:
             # A3-P0：投递已确认 → 清除本机兜底标记（防止启动对账重复调度
@@ -385,7 +392,10 @@ async def upload_document(
                     raise
                 _background_tasks.add(task)
                 task.add_done_callback(_background_tasks.discard)
-                logger.info("Kafka unavailable; scheduled in-process document processing")
+                logger.info(
+                    "Document queue unavailable (transport=%s); scheduled in-process processing",
+                    _transport,
+                )
             except Exception as proc_err:
                 # issue #301 批 D（#23）：此前只把 job 置 FAILED——doc 永远卡 PENDING、
                 # 响应仍是 success:true「上传成功」，状态机与事实脱节（没有消费者会再

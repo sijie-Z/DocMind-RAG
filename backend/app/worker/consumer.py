@@ -13,6 +13,7 @@ from aiokafka import AIOKafkaConsumer, TopicPartition
 from aiokafka.structs import OffsetAndMetadata
 
 from app.core.config import settings
+from app.core.log_safety import log_safe
 from app.worker.doc_processor import DEFERRED, processor
 from app.worker.heartbeat import touch_heartbeat
 from app.worker.loop_resources import shutdown_loop_resources
@@ -109,6 +110,7 @@ async def run_consume_loop(
     record_attempt=None,
     concurrency=None,
     on_settled=None,
+    semaphore: asyncio.Semaphore | None = None,
 ):
     """消费循环：每次 Kafka 轮询返回后刷新心跳（issue #156）。
 
@@ -253,6 +255,7 @@ async def run_consume_loop(
             # True（或其他真值）：消息已了结，按条提交
             await commit_handled(msg)
 
+    sem = semaphore if semaphore is not None else asyncio.Semaphore(max_concurrency)
     while True:
         batches = await consumer.getmany(timeout_ms=POLL_TIMEOUT_MS)
         beat()
@@ -261,9 +264,8 @@ async def run_consume_loop(
             continue
         # 同一 partition 一个任务（顺序处理）；不同 partition 并发，受
         # DOC_PROCESSING_CONCURRENCY 限制（背压，避免同时吃满 CPU/内存）。
-        semaphore = asyncio.Semaphore(max_concurrency)
 
-        async def run_limited(records, _sem=semaphore) -> None:
+        async def run_limited(records, _sem=sem) -> None:
             async with _sem:
                 await handle_partition(records)
 
@@ -292,8 +294,467 @@ def start_email_outbox_drain() -> asyncio.Task | None:
     return asyncio.create_task(outbox_drain_loop())
 
 
+def _worker_consumer_name() -> str:
+    """Stable per-process consumer id so supervise() restarts drain their own PEL immediately."""
+    import socket
+
+    return f"{socket.gethostname()}-{os.getpid()}"
+
+
+def _callback_accepts_parse_profile(callback) -> bool:
+    try:
+        callback_params = inspect.signature(callback).parameters
+        return "parse_profile" in callback_params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in callback_params.values()
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _parse_stream_entry(fields: dict) -> tuple[dict | None, str, str | None]:
+    """Decode a Redis Streams entry into ``(payload_dict | None, raw_payload, error_msg)``."""
+    from app.core.document_queue import decode_stream_fields
+
+    decoded = decode_stream_fields(fields)
+    raw_payload = decoded.get("payload", "")
+    if not raw_payload:
+        return None, "", "missing payload field"
+    try:
+        data = json.loads(raw_payload)
+    except Exception as exc:  # noqa: BLE001 - malformed JSON is terminal poison entry
+        return None, raw_payload, f"invalid JSON payload: {exc}"
+    if not isinstance(data, dict):
+        return None, raw_payload, f"non-dict payload: {type(data).__name__}"
+    return data, raw_payload, None
+
+
+_MAX_DEFERRED_STREAM_ENTRIES = 2_000
+_DEFAULT_RECLAIM_INTERVAL_SECONDS = 30.0
+_AUTO_COMPANION_RETRY_SECONDS = 15.0
+
+
+def _is_unsupported_xautoclaim_error(exc: BaseException) -> bool:
+    """Only disable XAUTOCLAIM permanently when Redis reports the command is unknown."""
+    return "unknown command" in str(exc).lower()
+
+
+def _decode_stream_id(raw_id) -> str:
+    return raw_id.decode("utf-8", errors="replace") if isinstance(raw_id, bytes) else str(raw_id)
+
+
+async def run_redis_consume_loop(
+    redis_client,
+    *,
+    stream_key: str | None = None,
+    group_name: str | None = None,
+    consumer_name: str | None = None,
+    dlq_stream: str | None = None,
+    maxlen: int | None = None,
+    reclaim_idle_ms: int | None = None,
+    poll_timeout_ms: int = POLL_TIMEOUT_MS,
+    max_read_count: int | None = None,
+    process=None,
+    touch=None,
+    record_attempt=None,
+    concurrency=None,
+    on_settled=None,
+    defer_delay: float | None = None,
+    reclaim_interval: float | None = None,
+    monotonic=time.monotonic,
+    semaphore: asyncio.Semaphore | None = None,
+):
+    """Redis Streams document consumer loop with Kafka parity.
+
+    Guarantees:
+    - Idempotent ``XGROUP CREATE ... MKSTREAM``;
+    - Startup cursor-paginated drain of inherited own PEL (``pel_cursor`` starting at
+      ``0-0``) so ``supervise()`` restarts immediately retry un-ACKed entries without
+      stranding tail entries behind deferred heads;
+    - Periodic cursor-advancing ``XAUTOCLAIM`` to recover idle entries from dead workers
+      (only permanently disabled on ``unknown command``; transient errors retry);
+    - Sequential per-``document_id`` processing, concurrent across distinct docs;
+    - Explicit ``XACK`` only after settlement; poison/max-attempts terminal ACK
+      with best-effort bounded DLQ append;
+    - ``DEFERRED`` leaves entries un-ACKed without consuming retry budget and
+      preserves FIFO ordering behind the deferred head entry of the same doc.
+    """
+    from app.core.document_queue import RedisStreamsDocumentQueueTransport
+
+    eff_stream = stream_key or settings.DOCUMENT_QUEUE_REDIS_STREAM
+    eff_group = group_name or settings.DOCUMENT_QUEUE_REDIS_GROUP
+    eff_consumer = consumer_name or _worker_consumer_name()
+    eff_dlq = dlq_stream or settings.DOCUMENT_QUEUE_REDIS_DLQ_STREAM
+    eff_maxlen = int(maxlen if maxlen is not None else settings.DOCUMENT_QUEUE_REDIS_MAXLEN)
+    eff_reclaim_idle = int(
+        reclaim_idle_ms
+        if reclaim_idle_ms is not None
+        else settings.DOCUMENT_QUEUE_REDIS_RECLAIM_IDLE_MS
+    )
+    eff_defer_delay = float(DEFER_RETRY_DELAY_SECONDS if defer_delay is None else defer_delay)
+    eff_reclaim_interval = float(
+        _DEFAULT_RECLAIM_INTERVAL_SECONDS if reclaim_interval is None else reclaim_interval
+    )
+    max_concurrency = max(
+        1,
+        int(concurrency if concurrency is not None else settings.DOC_PROCESSING_CONCURRENCY),
+    )
+    read_count = max(1, int(max_read_count if max_read_count is not None else max_concurrency * 4))
+
+    beat = touch or touch_heartbeat
+    record = record_attempt or _record_failed_attempt
+    callback = process or (
+        lambda doc_id, job_id, **kwargs: processor.process(
+            doc_id, job_id, on_progress=beat, **kwargs
+        )
+    )
+    accepts_parse_profile = _callback_accepts_parse_profile(callback)
+    transport = RedisStreamsDocumentQueueTransport(
+        redis_client=redis_client,
+        stream_key=eff_stream,
+        group_name=eff_group,
+        dlq_stream=eff_dlq,
+        maxlen=eff_maxlen,
+    )
+    await transport.ensure_group(redis_client)
+
+    # Insertion-ordered deferred entries: entry_id -> (group_key, fields, due_at)
+    deferred_queue: dict[str, tuple[str, dict, float]] = {}
+    deferred_group_max_due: dict[str, float] = {}
+    pending_done = False
+    pel_cursor = "0-0"
+    reclaim_cursor = "0-0"
+    xautoclaim_supported = True
+    last_reclaim = monotonic()
+    sem = semaphore if semaphore is not None else asyncio.Semaphore(max_concurrency)
+
+    async def ack_handled(entry_id: str) -> None:
+        await redis_client.xack(eff_stream, eff_group, entry_id)
+        if on_settled is not None:
+            on_settled()
+
+    def defer_entry(entry_id: str, group_key: str, fields: dict, due_at: float) -> None:
+        if entry_id in deferred_queue:
+            existing_key, existing_fields, existing_due = deferred_queue[entry_id]
+            new_due = max(existing_due, due_at)
+            deferred_queue[entry_id] = (existing_key, existing_fields, new_due)
+            deferred_group_max_due[group_key] = max(
+                deferred_group_max_due.get(group_key, new_due), new_due
+            )
+            return
+        if len(deferred_queue) >= _MAX_DEFERRED_STREAM_ENTRIES:
+            logger.warning(
+                "[REDIS_CONSUMER] deferred buffer full (%d); leaving entry %s in PEL for reclaim",
+                _MAX_DEFERRED_STREAM_ENTRIES,
+                log_safe(entry_id),
+            )
+            return
+        deferred_queue[entry_id] = (group_key, fields, due_at)
+        deferred_group_max_due[group_key] = max(
+            deferred_group_max_due.get(group_key, due_at), due_at
+        )
+
+    def _group_key_for(fields: dict) -> str:
+        data, _raw, err = _parse_stream_entry(fields)
+        if err is not None or not data or not data.get("document_id"):
+            return "__poison__"
+        return str(data["document_id"])
+
+    async def handle_group(group_key: str, entries: list[tuple[str, dict]]) -> None:
+        """Process entries for one document_id (or poison bucket) strictly sequentially."""
+        for idx, (entry_id, fields) in enumerate(entries):
+            data, raw_payload, parse_err = _parse_stream_entry(fields)
+            if parse_err is not None or data is None:
+                logger.warning(
+                    "[REDIS_CONSUMER] skipping malformed entry %s: %s",
+                    log_safe(entry_id),
+                    log_safe(parse_err),
+                )
+                await ack_handled(entry_id)
+                continue
+
+            doc_id = data.get("document_id")
+            job_id = data.get("job_id")
+            parse_profile = data.get("parse_profile")
+            if not doc_id:
+                logger.warning(
+                    "[REDIS_CONSUMER] entry %s missing document_id; ACKing",
+                    log_safe(entry_id),
+                )
+                await ack_handled(entry_id)
+                continue
+
+            try:
+                if parse_profile and accepts_parse_profile:
+                    processed = await callback(doc_id, job_id, parse_profile=parse_profile)
+                else:
+                    processed = await callback(doc_id, job_id)
+            except Exception as exc:
+                processed = False
+                logger.error(
+                    "[REDIS_CONSUMER] error processing entry %s doc=%s job=%s: %s",
+                    log_safe(entry_id),
+                    log_safe(doc_id),
+                    log_safe(job_id),
+                    log_safe(exc),
+                    exc_info=True,
+                )
+
+            if processed is DEFERRED:
+                # Backoff starts after callback returns (matches Kafka _defer_message).
+                due_at = monotonic() + eff_defer_delay
+                defer_entry(entry_id, group_key, fields, due_at)
+                for rem_id, rem_fields in entries[idx + 1 :]:
+                    defer_entry(rem_id, group_key, rem_fields, due_at)
+                logger.warning(
+                    "[REDIS_CONSUMER] deferred entry %s (doc=%s); kept un-ACKed for retry",
+                    log_safe(entry_id),
+                    log_safe(doc_id),
+                )
+                return
+
+            if processed is False:
+                attempts = await record(job_id)
+                if attempts >= MAX_DELIVERY_ATTEMPTS:
+                    logger.error(
+                        "[REDIS_CONSUMER] document %s failed %d time(s); writing DLQ and "
+                        "terminal ACKing entry %s",
+                        log_safe(doc_id),
+                        attempts,
+                        log_safe(entry_id),
+                    )
+                    await transport.push_dead_letter(
+                        redis_client,
+                        entry_id=entry_id,
+                        payload_raw=raw_payload,
+                        document_id=str(doc_id),
+                        job_id=job_id,
+                        attempts=attempts,
+                        reason="max_delivery_attempts",
+                    )
+                    await ack_handled(entry_id)
+                    continue
+                raise RedeliveryHalt(
+                    f"document {doc_id} (job {job_id}) processing failed on Redis Stream "
+                    f"{eff_stream} entry={entry_id} (attempt {attempts}/{MAX_DELIVERY_ATTEMPTS}); "
+                    "entry was NOT ACKed and will be redelivered from PEL on restart"
+                )
+
+            await ack_handled(entry_id)
+
+    def _pop_due_deferred() -> list[tuple[str, dict]]:
+        if not deferred_queue:
+            return []
+        now = monotonic()
+        due_groups: set[str] = set()
+        for _eid, (gkey, _fields, due_at) in deferred_queue.items():
+            if due_at <= now:
+                due_groups.add(gkey)
+        if not due_groups:
+            return []
+        ready: list[tuple[str, dict]] = []
+        for eid in list(deferred_queue.keys()):
+            gkey, fields, _due_at = deferred_queue[eid]
+            if gkey in due_groups:
+                ready.append((eid, fields))
+                del deferred_queue[eid]
+        for gkey in due_groups:
+            deferred_group_max_due.pop(gkey, None)
+        return ready
+
+    def _flatten_streams(response) -> list[tuple[str, dict]]:
+        entries: list[tuple[str, dict]] = []
+        if not response:
+            return entries
+        for _stream, messages in response:
+            for eid, fields in messages or []:
+                if eid is None:
+                    continue
+                entries.append((_decode_stream_id(eid), dict(fields or {})))
+        return entries
+
+    while True:
+        batch: list[tuple[str, dict]] = _pop_due_deferred()
+        if not batch:
+            if not pending_done:
+                raw_pel = await redis_client.xreadgroup(
+                    eff_group,
+                    eff_consumer,
+                    {eff_stream: pel_cursor},
+                    count=read_count,
+                    block=None,
+                )
+                raw_entries = _flatten_streams(raw_pel)
+                if not raw_entries:
+                    pending_done = True
+                else:
+                    # Advance cursor strictly on raw page before local filtering so
+                    # deferred head entries never cause premature pending_done=True.
+                    pel_cursor = raw_entries[-1][0]
+                    batch = [
+                        (eid, fields) for eid, fields in raw_entries if eid not in deferred_queue
+                    ]
+
+        if xautoclaim_supported:
+            now = monotonic()
+            should_reclaim = (
+                (not batch)
+                if eff_reclaim_interval == 0.0
+                else (now - last_reclaim) >= eff_reclaim_interval
+            )
+            if should_reclaim:
+                last_reclaim = now
+                try:
+                    claimed_resp = await redis_client.xautoclaim(
+                        eff_stream,
+                        eff_group,
+                        eff_consumer,
+                        eff_reclaim_idle,
+                        start_id=reclaim_cursor,
+                        count=read_count,
+                    )
+                    if isinstance(claimed_resp, (list, tuple)) and len(claimed_resp) >= 2:
+                        next_cursor = claimed_resp[0]
+                        reclaim_cursor = _decode_stream_id(next_cursor) if next_cursor else "0-0"
+                        batch_ids = {eid for eid, _fields in batch}
+                        for eid, fields in claimed_resp[1] or []:
+                            if eid is None:
+                                continue
+                            eid_str = _decode_stream_id(eid)
+                            if eid_str not in deferred_queue and eid_str not in batch_ids:
+                                batch.append((eid_str, dict(fields or {})))
+                                batch_ids.add(eid_str)
+                except Exception as exc:  # noqa: BLE001 - transient errors retry; unknown disables
+                    if _is_unsupported_xautoclaim_error(exc):
+                        xautoclaim_supported = False
+                        logger.warning(
+                            "[REDIS_CONSUMER] XAUTOCLAIM unsupported; disabling orphan reclaim: %s",
+                            log_safe(exc),
+                        )
+                    else:
+                        logger.warning(
+                            "[REDIS_CONSUMER] XAUTOCLAIM transient failure; will retry: %s",
+                            log_safe(exc),
+                        )
+
+        if not batch:
+            block_ms = poll_timeout_ms
+            if deferred_queue:
+                soonest = min(due_at for _g, _f, due_at in deferred_queue.values())
+                wait_ms = max(50, int((soonest - monotonic()) * 1000))
+                block_ms = min(block_ms, wait_ms)
+            raw_new = await redis_client.xreadgroup(
+                eff_group,
+                eff_consumer,
+                {eff_stream: ">"},
+                count=read_count,
+                block=block_ms,
+            )
+            batch = _flatten_streams(raw_new)
+
+        beat()
+        if not batch:
+            continue
+
+        grouped: dict[str, list[tuple[str, dict]]] = {}
+        for eid, fields in batch:
+            gkey = _group_key_for(fields)
+            # O(1) check: if this document already has a deferred head entry waiting,
+            # queue new arrivals behind it to preserve per-document FIFO ordering.
+            if gkey in deferred_group_max_due:
+                defer_entry(eid, gkey, fields, deferred_group_max_due[gkey])
+                continue
+            grouped.setdefault(gkey, []).append((eid, fields))
+
+        if not grouped:
+            continue
+
+        async def run_limited(gkey: str, entries: list[tuple[str, dict]], _sem=sem) -> None:
+            async with _sem:
+                await handle_group(gkey, entries)
+
+        results = await asyncio.gather(
+            *(run_limited(gkey, entries) for gkey, entries in grouped.items()),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+
+async def _run_kafka_session(
+    consumer,
+    progress: "ProgressTracker | None",
+    *,
+    semaphore: asyncio.Semaphore | None = None,
+) -> None:
+    await run_consume_loop(
+        consumer,
+        # 把心跳刷新作为处理阶段回调传入：单篇大文档的解析/向量化可能
+        # 远超心跳阈值，阶段级刷新避免把"长耗时处理"误判为"卡死"。
+        process=lambda doc_id, job_id, parse_profile=None: processor.process(
+            doc_id, job_id, on_progress=touch_heartbeat, parse_profile=parse_profile
+        ),
+        on_settled=progress.mark if progress is not None else None,
+        semaphore=semaphore,
+    )
+
+
+async def _run_redis_session(
+    redis_client,
+    progress: "ProgressTracker | None",
+    *,
+    semaphore: asyncio.Semaphore | None = None,
+) -> None:
+    await run_redis_consume_loop(
+        redis_client,
+        process=lambda doc_id, job_id, parse_profile=None: processor.process(
+            doc_id, job_id, on_progress=touch_heartbeat, parse_profile=parse_profile
+        ),
+        on_settled=progress.mark if progress is not None else None,
+        semaphore=semaphore,
+    )
+
+
+async def _auto_redis_companion(
+    progress: "ProgressTracker | None",
+    *,
+    shared_semaphore: asyncio.Semaphore,
+    retry_delay: float | None = None,
+) -> None:
+    """Drain Redis Streams fallback queue alongside Kafka without killing Kafka on transient errors."""
+    from app.core.redis import get_redis
+
+    delay = float(_AUTO_COMPANION_RETRY_SECONDS if retry_delay is None else retry_delay)
+    while True:
+        try:
+            redis_client = await get_redis()
+            await _run_redis_session(redis_client, progress, semaphore=shared_semaphore)
+            return
+        except (RedeliveryHalt, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            logger.warning(
+                "auto mode: Redis Streams companion failed transiently (%s); "
+                "keeping Kafka primary active and retrying in %.1fs",
+                log_safe(exc),
+                delay,
+            )
+            await asyncio.sleep(delay)
+
+
+async def _stop_task_safely(task: asyncio.Task | None, label: str) -> None:
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+    results = await asyncio.gather(task, return_exceptions=True)
+    err = results[0] if results else None
+    if isinstance(err, BaseException) and not isinstance(err, asyncio.CancelledError):
+        logger.warning("%s异常退出: %s: %s", label, type(err).__name__, log_safe(err))
+
+
 async def consume(progress: "ProgressTracker | None" = None):
-    """Kafka 消费者主循环
+    """文档队列消费者主循环（支持 ``QUEUE_TRANSPORT=kafka|redis_streams|auto``）。
 
     ``progress`` 可选：每提交（了结）一条消息调用 ``progress.mark()``，
     让进程内 ``supervise()`` 能区分「持续进展中的坏文档重试」与「无进展崩溃循环」。
@@ -304,68 +765,123 @@ async def consume(progress: "ProgressTracker | None" = None):
     时收口绑定本循环的全局异步资源（DB/Redis/ES/OpenAI 连接池与 asyncio 锁）；
     否则同进程的下一次 ``asyncio.run`` 会复用已关闭循环上的资源。
     """
+    from app.core.document_queue import resolve_queue_transport_mode
+    from app.core.redis import get_redis
+
     progress = progress if progress is not None else _DEFAULT_PROGRESS
-    logger.info(f"Connecting to Kafka at {settings.KAFKA_BOOTSTRAP_SERVERS}...")
+    mode = resolve_queue_transport_mode()
 
     drain_task = start_email_outbox_drain()
     if drain_task is not None:
         logger.info("worker 入口邮件 outbox 自动排空已启动")
 
-    consumer = AIOKafkaConsumer(
-        settings.KAFKA_FILE_PROCESSING_TOPIC,
-        bootstrap_servers=settings.KAFKA_BOOTSTRAP_SERVERS,
-        group_id="doc_processor_group",
-        value_deserializer=lambda m: json.loads(m.decode("utf-8")),
-        auto_offset_reset="earliest",
-        enable_auto_commit=False,  # 手动提交：处理成功后显式 commit，失败的消息可重新消费
-    )
-
+    consumer = None
+    kafka_task: asyncio.Task | None = None
+    companion_task: asyncio.Task | None = None
     try:
-        # start() 也纳入 try/finally：启动失败时同样执行 stop()，避免连接泄漏
-        await consumer.start()
+        if mode == "redis_streams":
+            logger.info(
+                "Starting Redis Streams document consumer (stream=%s group=%s consumer=%s)",
+                settings.DOCUMENT_QUEUE_REDIS_STREAM,
+                settings.DOCUMENT_QUEUE_REDIS_GROUP,
+                _worker_consumer_name(),
+            )
+            redis_client = await get_redis()
+            touch_heartbeat()
+            await _run_redis_session(redis_client, progress)
+            return
+
+        logger.info(f"Connecting to Kafka at {settings.KAFKA_BOOTSTRAP_SERVERS}...")
+        consumer = AIOKafkaConsumer(
+            settings.KAFKA_FILE_PROCESSING_TOPIC,
+            bootstrap_servers=settings.KAFKA_BOOTSTRAP_SERVERS,
+            group_id="doc_processor_group",
+            value_deserializer=lambda m: json.loads(m.decode("utf-8")),
+            auto_offset_reset="earliest",
+            enable_auto_commit=False,  # 手动提交：处理成功后显式 commit，失败的消息可重新消费
+        )
+
+        kafka_started = False
+        try:
+            await consumer.start()
+            kafka_started = True
+        except Exception as kafka_exc:
+            if mode != "auto":
+                raise
+            logger.warning(
+                "Kafka start failed in auto mode (%s); falling back to Redis Streams consumer",
+                log_safe(kafka_exc),
+            )
+            try:
+                await consumer.stop()
+            except Exception as stop_exc:
+                logger.error("Error stopping failed Kafka consumer: %s", log_safe(stop_exc))
+            consumer = None
+
+        if not kafka_started:
+            redis_client = await get_redis()
+            touch_heartbeat()
+            await _run_redis_session(redis_client, progress)
+            return
+
         # 消费者就绪后立即落第一次心跳，健康检查从此刻开始盯存活性
         touch_heartbeat()
         logger.info("Kafka Consumer started. Waiting for messages...")
 
-        await run_consume_loop(
-            consumer,
-            # 把心跳刷新作为处理阶段回调传入：单篇大文档的解析/向量化可能
-            # 远超心跳阈值，阶段级刷新避免把"长耗时处理"误判为"卡死"。
-            process=lambda doc_id, job_id, parse_profile=None: processor.process(
-                doc_id, job_id, on_progress=touch_heartbeat, parse_profile=parse_profile
-            ),
-            on_settled=progress.mark if progress is not None else None,
-        )
+        if mode == "auto":
+            shared_sem = asyncio.Semaphore(max(1, int(settings.DOC_PROCESSING_CONCURRENCY)))
+            kafka_task = asyncio.create_task(
+                _run_kafka_session(consumer, progress, semaphore=shared_sem)
+            )
+            companion_task = asyncio.create_task(
+                _auto_redis_companion(progress, shared_semaphore=shared_sem)
+            )
+            done, pending = await asyncio.wait(
+                {kafka_task, companion_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if (
+                done == {companion_task}
+                and not companion_task.cancelled()
+                and companion_task.exception() is None
+            ):
+                await kafka_task
+                return
+            for p in pending:
+                p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            excs = [t.exception() for t in done if not t.cancelled() and t.exception() is not None]
+            # Always prioritize RedeliveryHalt when both tasks complete simultaneously.
+            for exc in excs:
+                if isinstance(exc, RedeliveryHalt):
+                    raise exc
+            for exc in excs:
+                raise exc
+            return
+
+        await _run_kafka_session(consumer, progress)
 
     except RedeliveryHalt as e:
         # issue #301 批 D（#30）：受限重投——偏移未提交，进程退出让容器重启
         # 从上次提交点重投该消息。显式 re-raise：非零退出 + 完整日志（不做静默退出）。
-        logger.error("[CONSUMER] halting for redelivery: %s", e)
+        logger.error("[CONSUMER] halting for redelivery: %s", log_safe(e))
         raise
     except Exception as e:
-        logger.error(f"Consumer crashed: {e}")
+        logger.error("Consumer crashed: %s", log_safe(e))
     finally:
         logger.info("Stopping consumer...")
-        if drain_task is not None:
-            drain_task.cancel()
-            # gather(return_exceptions=True)：即使 drain_task 已因非 CancelledError
-            # 异常死亡（或恰好抛错），也不得跳过 consumer.stop()/资源收口或掩盖
-            # 原始 RedeliveryHalt。
-            drain_results = await asyncio.gather(drain_task, return_exceptions=True)
-            drain_error = drain_results[0] if drain_results else None
-            if isinstance(drain_error, BaseException) and not isinstance(
-                drain_error, asyncio.CancelledError
-            ):
-                logger.warning(
-                    "worker 入口邮件 outbox 自动排空异常退出: %s: %s",
-                    type(drain_error).__name__,
-                    drain_error,
-                )
-            logger.info("worker 入口邮件 outbox 自动排空已取消")
-        try:
-            await consumer.stop()
-        except Exception as e:
-            logger.error(f"Error stopping consumer: {e}")
+        await _stop_task_safely(companion_task, "Redis Streams 伴随消费任务")
+        await _stop_task_safely(kafka_task, "Kafka 消费任务")
+        # gather(return_exceptions=True)：即使 drain_task 已因非 CancelledError
+        # 异常死亡（或恰好抛错），也不得跳过 consumer.stop()/资源收口或掩盖
+        # 原始 RedeliveryHalt。
+        await _stop_task_safely(drain_task, "worker 入口邮件 outbox 自动排空")
+        if consumer is not None:
+            try:
+                await consumer.stop()
+            except Exception as e:
+                logger.error("Error stopping consumer: %s", log_safe(e))
         # 必须在事件循环仍存活时释放 DB/Redis/ES/OpenAI 连接池与进程级锁：
         # supervise() 会用新的 asyncio.run(consume()) 重投，跨循环复用已关闭
         # 循环上的客户端会报 "Event loop is closed" 并遗留幻影文档锁。
