@@ -187,6 +187,7 @@ export function useChatConnection(
             messageType: 'assistant',
             conversationId: data.conversationId || chatStore.currentConversation?.id || 0,
             sources: data.sources as KnowledgeSource[] | undefined,
+            claimGrounding: data.claimGrounding,
             isCached
           }
           applyPendingDegraded(created)
@@ -194,6 +195,7 @@ export function useChatConnection(
         } else {
           lastMsg.content = data.content
           if (data.sources) lastMsg.sources = data.sources as KnowledgeSource[]
+          if (data.claimGrounding) lastMsg.claimGrounding = data.claimGrounding
           if (isCached) lastMsg.isCached = true
           applyPendingDegraded(lastMsg)
         }

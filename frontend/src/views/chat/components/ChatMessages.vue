@@ -204,6 +204,71 @@
                   />
                 </template>
 
+                <div
+                  v-if="message.messageType === 'assistant' && message.claimGrounding && message.claimGrounding.total_claims > 0"
+                  class="mt-3"
+                >
+                  <button
+                    type="button"
+                    data-testid="claim-grounding-badge"
+                    class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors"
+                    :class="groundingBadgeClass(message.claimGrounding.status)"
+                    :aria-expanded="isGroundingOpen(message, index)"
+                    @click="toggleGrounding(message, index)"
+                  >
+                    <span>{{ groundingBadgeLabel(message.claimGrounding) }}</span>
+                    <n-icon size="12">
+                      <ChevronDownOutline v-if="isGroundingOpen(message, index)" />
+                      <ChevronForwardOutline v-else />
+                    </n-icon>
+                  </button>
+                  <div
+                    v-if="isGroundingOpen(message, index)"
+                    data-testid="claim-grounding-panel"
+                    class="mt-2 space-y-2 rounded-xl border border-black/[0.06] bg-[#fafafa] p-3 dark:border-gray-700 dark:bg-gray-900/50"
+                  >
+                    <div
+                      v-for="item in message.claimGrounding.claims"
+                      :key="item.index"
+                      class="rounded-lg border border-black/[0.05] bg-white px-2.5 py-2 text-xs dark:border-gray-700 dark:bg-gray-800/80"
+                    >
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <n-tag size="tiny" :type="claimStatusType(item.status)" round>
+                          {{ claimStatusLabel(item.status) }}
+                        </n-tag>
+                        <span class="text-[#6e6e73] dark:text-gray-400">
+                          {{ claimReasonLabel(item.reason) }}
+                        </span>
+                        <template v-for="rank in claimRanks(item)" :key="rank">
+                          <button
+                            v-if="hasSourceForRank(message, rank)"
+                            type="button"
+                            data-testid="claim-citation-link"
+                            class="rounded bg-[#e8f1ff] px-1.5 py-0.5 text-[11px] font-medium text-[#0066cc] hover:bg-[#d4e6ff] dark:bg-blue-900/40 dark:text-blue-300 dark:hover:bg-blue-900/60"
+                            @click="handleCitation(message, rank)"
+                          >
+                            [{{ rank }}]
+                          </button>
+                          <span
+                            v-else
+                            data-testid="claim-citation-unavailable"
+                            class="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] text-gray-400 dark:bg-gray-800 dark:text-gray-500"
+                          >
+                            [{{ rank }}]
+                          </span>
+                        </template>
+                      </div>
+                      <p class="mt-1 leading-relaxed text-[#1d1d1f] dark:text-gray-200">{{ item.text }}</p>
+                      <p
+                        v-if="item.unmatched_anchors && item.unmatched_anchors.length > 0"
+                        class="mt-1 text-[11px] text-red-600 dark:text-red-400"
+                      >
+                        {{ t('chat.groundingUnmatchedAnchors', { anchors: item.unmatched_anchors.join(', ') }) }}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
                 <div v-if="message.sources && message.sources.length > 0" class="mt-4 pt-3.5 border-t border-black/[0.06] dark:border-gray-700">
                   <div class="flex items-center gap-1.5 mb-2">
                     <span class="text-xs text-[#6e6e73] dark:text-gray-400 font-medium">{{ t('chat.sourcesLabel') }}</span>
@@ -401,7 +466,7 @@ import PlanTree from '@/components/agent/PlanTree.vue'
 import ReflectionBanner from '@/components/agent/ReflectionBanner.vue'
 import RetryHintLine from '@/components/agent/RetryHintLine.vue'
 import RunReportBlock from '@/components/agent/RunReportBlock.vue'
-import type { ChatMessage, KnowledgeSource } from '@/types/chat'
+import type { ChatMessage, ClaimGroundingItem, ClaimGroundingSummary, KnowledgeSource } from '@/types/chat'
 import type { AgentEvent } from '@/types/agent'
 import { citationRank, findSourceByCitation } from '../utils/citations'
 
@@ -445,6 +510,77 @@ function isThinkingOpen(message: ChatMessage, index: number): boolean {
 function toggleThinking(message: ChatMessage, index: number): void {
   const key = thinkingKey(message, index)
   expandedThinking.value = { ...expandedThinking.value, [key]: !expandedThinking.value[key] }
+}
+
+const expandedGrounding = ref<Record<string, boolean>>({})
+
+function isGroundingOpen(message: ChatMessage, index: number): boolean {
+  return expandedGrounding.value[thinkingKey(message, index)] === true
+}
+
+function toggleGrounding(message: ChatMessage, index: number): void {
+  const key = thinkingKey(message, index)
+  expandedGrounding.value = { ...expandedGrounding.value, [key]: !expandedGrounding.value[key] }
+}
+
+function groundingBadgeClass(status: ClaimGroundingSummary['status']): string {
+  if (status === 'verified') {
+    return 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800/50 dark:bg-emerald-900/20 dark:text-emerald-300'
+  }
+  if (status === 'partial') {
+    return 'border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100 dark:border-amber-800/50 dark:bg-amber-900/20 dark:text-amber-300'
+  }
+  return 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100 dark:border-red-800/50 dark:bg-red-900/20 dark:text-red-300'
+}
+
+function groundingBadgeLabel(summary: ClaimGroundingSummary): string {
+  return t('chat.groundingSummaryBadge', {
+    supported: summary.supported_count,
+    total: summary.total_claims,
+  })
+}
+
+function claimStatusType(status: ClaimGroundingItem['status']): 'success' | 'warning' | 'error' {
+  if (status === 'supported') return 'success'
+  if (status === 'partially_supported') return 'warning'
+  return 'error'
+}
+
+function claimStatusLabel(status: ClaimGroundingItem['status']): string {
+  if (status === 'supported') return t('chat.groundingStatusSupported')
+  if (status === 'partially_supported') return t('chat.groundingStatusPartial')
+  return t('chat.groundingStatusUnsupported')
+}
+
+function claimReasonLabel(reason: string): string {
+  switch (reason) {
+    case 'grounded':
+      return t('chat.groundingReasonGrounded')
+    case 'numeric_mismatch':
+      return t('chat.groundingReasonNumericMismatch')
+    case 'missing_citation':
+      return t('chat.groundingReasonMissingCitation')
+    case 'uncited_but_matched':
+      return t('chat.groundingReasonUncitedMatched')
+    case 'unverified_source':
+      return t('chat.groundingReasonUnverifiedSource')
+    case 'invalid_citation':
+      return t('chat.groundingReasonInvalidCitation')
+    case 'partial_overlap':
+      return t('chat.groundingReasonPartialOverlap')
+    case 'low_overlap':
+      return t('chat.groundingReasonLowOverlap')
+    default:
+      return reason
+  }
+}
+
+function claimRanks(item: ClaimGroundingItem): number[] {
+  return Array.from(new Set([...(item.cited_ranks || []), ...(item.matched_ranks || [])]))
+}
+
+function hasSourceForRank(message: ChatMessage, rank: number): boolean {
+  return Boolean(findSourceByCitation(message.sources ?? [], rank))
 }
 
 // issue #289：Agent 模式事件（落账见 useChatSend）的取数与渲染辅助

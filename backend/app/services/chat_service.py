@@ -32,6 +32,7 @@ from app.rag.citation_integrity import (
     has_verified_citation,
     normalize_stored_citation,
 )
+from app.rag.claim_grounding import verify_answer_claims
 from app.rag.errors import (
     LLMNotConfiguredError,
     LLMStreamInterruptedError,
@@ -54,6 +55,7 @@ from app.rag.source_provenance import (
 )
 from app.services.chat_seq import next_message_seq
 from app.services.citation_verification_service import verify_retrieval_results
+from app.services.document_preview import normalize_anchor_bboxes
 from app.services.knowledge_base_service import knowledge_base_service
 from app.services.memory_service import get_memory_system
 from app.services.organization_settings_service import (
@@ -115,6 +117,7 @@ class RAGEvent:
     sources: list[dict] = field(default_factory=list)
     is_cached: bool = False
     debug_data: dict | None = None
+    claim_grounding: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -356,6 +359,14 @@ def build_sources_list(context_results: list[dict], *, query: str = "") -> list[
             "rewriteHits": r.get("rewrite_hits", 1),
             "freshFactor": r.get("fresh_factor", 1.0),
             "pageNumber": citation.get("page"),
+            "anchorBboxes": (
+                normalize_anchor_bboxes(r.get("anchor_bboxes"))
+                if text_provenance == PARSER_ORIGINAL
+                else []
+            ),
+            "sectionPath": (
+                r.get("section_path") or None if text_provenance == PARSER_ORIGINAL else None
+            ),
         }
         # 统一引用 DTO（camelCase 适配）：页码/条款/字符范围/quote/hash/stale。
         source.update(citation_view_camel(citation))
@@ -1290,6 +1301,32 @@ async def run_rag_pipeline(
             )
         )
 
+    claim_grounding: dict | None = None
+    if settings.RAG_CLAIM_GROUNDING_ENABLED and (evidence_strict or sources_list):
+        source_texts_by_rank: dict[int, str] = {}
+        for idx, r in enumerate(context_results, 1):
+            if provenance_of(r) == PARSER_ORIGINAL:
+                parts: list[str] = []
+                raw_orig = r.get("original_text")
+                if isinstance(raw_orig, str) and raw_orig.strip():
+                    parts.append(raw_orig)
+                if r.get("context_source") == "parent_chunk":
+                    parent_ctx = r.get("context_text")
+                    if (
+                        isinstance(parent_ctx, str)
+                        and parent_ctx.strip()
+                        and parent_ctx != raw_orig
+                    ):
+                        parts.append(parent_ctx)
+                if parts:
+                    source_texts_by_rank[idx] = "\n".join(parts)
+        claim_grounding = verify_answer_claims(
+            full_response,
+            sources_list,
+            mode=settings.RAG_SOURCE_PROVENANCE_MODE,
+            source_texts_by_rank=source_texts_by_rank,
+        )
+
     _emit(
         RAGEvent(
             type="message",
@@ -1298,6 +1335,7 @@ async def run_rag_pipeline(
             message_id=ai_msg_id,
             sources=cited_sources,
             is_cached=False,
+            claim_grounding=claim_grounding,
         )
     )
 
@@ -1310,6 +1348,8 @@ async def run_rag_pipeline(
         "rerank_status": rerank_status.get("rerank_status"),
         "rerank_model": rerank_status.get("rerank_model"),
     }
+    if claim_grounding is not None:
+        meta_data["claim_grounding"] = claim_grounding
     if evidence_strict:
         meta_data["citation_validation"] = citation_validation
         if best_effort:

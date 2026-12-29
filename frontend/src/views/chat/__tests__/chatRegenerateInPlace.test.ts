@@ -52,6 +52,17 @@ let messages!: Ref<ChatMessage[]>
 let regenerate!: (msg: ChatMessage) => Promise<void>
 let stop!: () => void
 
+const sampleGrounding = {
+  status: 'verified' as const,
+  mode: 'strict' as const,
+  total_claims: 1,
+  supported_count: 1,
+  partial_count: 0,
+  unsupported_count: 0,
+  truncated: false,
+  claims: [],
+}
+
 const Host = defineComponent({
   setup() {
     messages = ref<ChatMessage[]>([
@@ -62,6 +73,7 @@ const Host = defineComponent({
         messageType: 'assistant',
         conversationId: 7,
         sources: [{ filename: 'a.md', relevanceScore: 1, content: '旧来源' }],
+        claimGrounding: sampleGrounding,
         isCached: true,
       },
     ])
@@ -107,6 +119,7 @@ describe('重新生成 · 原地替换', () => {
     expect(messages.value.filter(m => m.messageType === 'user')).toHaveLength(1)
     // 流式期间旧答案隐藏、新占位在最后
     expect(messages.value.find(m => m.id === 2)?.content).toBe('')
+    expect(messages.value.find(m => m.id === 2)?.claimGrounding).toBeUndefined()
     expect(messages.value).toHaveLength(3)
 
     sseHandlers.chunk?.({ content: '新', conversationId: 7, messageId: 'm-a' })
@@ -142,6 +155,7 @@ describe('重新生成 · 原地替换', () => {
     const old = messages.value.find(m => m.id === 2)
     expect(old?.content).toBe('旧答案')
     expect(old?.sources).toEqual([{ filename: 'a.md', relevanceScore: 1, content: '旧来源' }])
+    expect(old?.claimGrounding).toEqual(sampleGrounding)
     expect(old?.isCached).toBe(true)
     expect(messages.value.filter(m => m.messageType === 'assistant')).toHaveLength(1)
     expect(messages.value).toHaveLength(2)
@@ -159,12 +173,14 @@ describe('重新生成 · 原地替换', () => {
     stop()
     // 停止当下就必须恢复（不能靠之后的 EOF 分支兜底）。
     expect(messages.value.find(m => m.id === 2)?.content).toBe('旧答案')
+    expect(messages.value.find(m => m.id === 2)?.claimGrounding).toEqual(sampleGrounding)
     expect(messages.value).toHaveLength(2)
     resolvePost(true)
     await pending
     await flushPromises()
 
     expect(messages.value.find(m => m.id === 2)?.content).toBe('旧答案')
+    expect(messages.value.find(m => m.id === 2)?.claimGrounding).toEqual(sampleGrounding)
     expect(messages.value).toHaveLength(2)
     expect(messages.value.filter(m => m.messageType === 'assistant')).toHaveLength(1)
   })

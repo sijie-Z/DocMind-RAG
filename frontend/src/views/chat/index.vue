@@ -7,10 +7,17 @@
     :text-provenance="previewProvenance"
     :truncated="previewTruncated"
     :focus-text="previewFocusText"
+    :page-number="previewPageNumber"
+    :anchor-bboxes="previewAnchorBboxes"
+    :section-path="previewSectionPath"
+    :pdf-page-image="previewPdfImage"
+    :pdf-loading="previewPdfLoading"
+    :pdf-error="previewPdfError"
     :download-loading="downloadLoading"
     :download-error="downloadError"
     @download="handleDownload"
     @open-in-page="handleOpenInPage"
+    @change-page="handlePreviewPageChange"
   />
 
   <SharePanel
@@ -211,8 +218,9 @@ import { listKnowledgeBases, type KnowledgeBaseEntity } from '@/api/knowledgeBas
 import type { Conversation } from '@/api/conversation'
 import { getDocumentDetail, getDocumentContent, getDocumentChunk, getDocumentDownloadUrl } from '@/api/knowledge'
 import type { DocumentContent, DocumentDetail, DocumentDownloadUrl, DocumentChunkPreview } from '@/api/knowledge'
+import { getDocumentPageImage, type DocumentPageImage } from '@/api/documentPreview'
 import { sessionsApi, type BranchContextData } from '@/api/sessions'
-import type { ChatMessage, KnowledgeSource } from '@/types/chat'
+import type { AnchorBBox, ChatMessage, KnowledgeSource } from '@/types/chat'
 import { getToken } from '@/utils/auth'
 import { apiUnwrap } from '@/utils/apiUnwrap'
 
@@ -712,7 +720,8 @@ const mapApiMessage = (
   feedback: (m.feedback ?? undefined) as number | undefined,
   feedbackNote: (m.feedbackNote ?? undefined) as string | undefined,
   sources: m.sources as ChatMessage['sources'],
-  files: m.files as ChatMessage['files']
+  files: m.files as ChatMessage['files'],
+  claimGrounding: (m.claimGrounding ?? undefined) as ChatMessage['claimGrounding']
 })
 
 /** 向上加载更早一页（keyset before_seq）；保持当前滚动位置不跳动。 */
@@ -909,12 +918,21 @@ const previewChunkId = ref('')
 // 的旧文本静默当成原文。
 const previewProvenance = ref<DocumentContent['text_provenance'] | undefined>(undefined)
 const previewTruncated = ref(false)
+// Phase 3A: PDF split-pane preview & bbox highlights
+const previewPageNumber = ref<number | null>(null)
+const previewAnchorBboxes = ref<AnchorBBox[]>([])
+const previewSectionPath = ref<string | null>(null)
+const previewPdfImage = ref<DocumentPageImage | null>(null)
+const previewPdfLoading = ref(false)
+const previewPdfError = ref('')
 const downloadLoading = ref(false)
 const downloadError = ref('')
 let downloadRequestSeq = 0
 // 来源卡可被连续点击：慢的旧请求不得覆盖新来源的标题/正文（证据必须对应
 // 用户最后点击的来源，而不是最后返回的请求）。
 let previewRequestSeq = 0
+let pdfPageRequestSeq = 0
+let manualPageSelectedForSeq = -1
 // 打开预览的来源卡：关闭弹窗后把焦点还回去（键盘用户不丢失位置）。
 let previewTrigger: HTMLElement | null = null
 
@@ -924,12 +942,65 @@ const resetDownloadState = () => {
   downloadError.value = ''
 }
 
+const resetPdfPreviewState = () => {
+  pdfPageRequestSeq += 1
+  manualPageSelectedForSeq = -1
+  previewPageNumber.value = null
+  previewAnchorBboxes.value = []
+  previewSectionPath.value = null
+  previewPdfImage.value = null
+  previewPdfLoading.value = false
+  previewPdfError.value = ''
+}
+
+const isPdfSourceMeta = (fileType?: string | null, filename?: string | null) => {
+  return (
+    (fileType || '').toLowerCase() === 'pdf' ||
+    (filename || '').toLowerCase().endsWith('.pdf')
+  )
+}
+
+const loadPreviewPdfPage = async (docId: string, page: number, previewSeq: number) => {
+  const safePage = Number.isInteger(page) && page >= 1 ? page : 1
+  const pageSeq = ++pdfPageRequestSeq
+  const ownsPageRequest = () =>
+    previewSeq === previewRequestSeq && pageSeq === pdfPageRequestSeq
+  previewPageNumber.value = safePage
+  previewPdfLoading.value = true
+  previewPdfError.value = ''
+  try {
+    const res = await getDocumentPageImage(docId, safePage, { silent: true })
+    if (!ownsPageRequest()) return
+    const pageData = (res?.data as { data?: DocumentPageImage } | undefined)?.data
+    if (pageData) {
+      previewPdfImage.value = pageData
+    } else {
+      previewPdfImage.value = null
+      previewPdfError.value = t('chat.pdfPageLoadFailed')
+    }
+  } catch {
+    if (!ownsPageRequest()) return
+    previewPdfImage.value = null
+    previewPdfError.value = t('chat.pdfPageLoadFailed')
+  } finally {
+    if (ownsPageRequest()) previewPdfLoading.value = false
+  }
+}
+
+const handlePreviewPageChange = (page: number) => {
+  const docId = previewDoc.value?.id
+  if (!docId || !Number.isInteger(page) || page < 1) return
+  manualPageSelectedForSeq = previewRequestSeq
+  void loadPreviewPdfPage(docId, page, previewRequestSeq)
+}
+
 watch(showPreviewModal, (open) => {
   // 关闭弹窗也是视图离开点；旧 Promise 结果不得再打开或回写。
   if (!open) {
     resetDownloadState()
     previewRequestSeq += 1
     previewChunkId.value = ''
+    resetPdfPreviewState()
     if (previewTrigger?.isConnected) previewTrigger.focus()
     previewTrigger = null
   }
@@ -1010,6 +1081,7 @@ const handleOpenSource = async (source: KnowledgeSource) => {
       ? document.activeElement
       : null
   resetDownloadState()
+  resetPdfPreviewState()
   showPreviewModal.value = true
   previewLoading.value = true
   previewDoc.value = { id, filename: source.filename }
@@ -1018,6 +1090,9 @@ const handleOpenSource = async (source: KnowledgeSource) => {
   previewChunkId.value = chunkId
   previewProvenance.value = undefined
   previewTruncated.value = false
+  previewPageNumber.value = typeof source.pageNumber === 'number' && source.pageNumber >= 1 ? source.pageNumber : null
+  previewAnchorBboxes.value = Array.isArray(source.anchorBboxes) ? source.anchorBboxes : []
+  previewSectionPath.value = source.sectionPath || null
   // chunk 定位是增强能力：失败（404/旧消息无 chunk/文档在 ES-only）只降级为
   // 普通全文预览，不能让整个预览打不开；且它排在正文之后，慢请求不阻塞阅读。
   try {
@@ -1028,10 +1103,11 @@ const handleOpenSource = async (source: KnowledgeSource) => {
     if (!ownsRequest()) return
     const doc = (docRes?.data as { data?: DocumentDetail } | undefined)?.data
     const contentData = (contentRes?.data as { data?: DocumentContent } | undefined)?.data
+    const resolvedFilename = doc?.filename || source.filename
     previewDoc.value = {
       id,
       title: doc?.title,
-      filename: doc?.filename || source.filename,
+      filename: resolvedFilename,
       file_type: doc?.file_type,
       file_size: doc?.file_size,
       source: doc?.upload_source,
@@ -1044,6 +1120,10 @@ const handleOpenSource = async (source: KnowledgeSource) => {
     previewContent.value = contentData?.content || ''
     previewProvenance.value = contentData?.text_provenance
     previewTruncated.value = contentData?.truncated === true
+    const isPdf = isPdfSourceMeta(doc?.file_type, resolvedFilename)
+    if (ownsRequest() && isPdf && manualPageSelectedForSeq !== requestSeq) {
+      previewPdfLoading.value = true
+    }
     // 正文已就绪：先让弹窗结束 loading，再单独取分块做高亮定位。
     if (ownsRequest()) previewLoading.value = false
     if (chunkId) {
@@ -1053,9 +1133,26 @@ const handleOpenSource = async (source: KnowledgeSource) => {
       // 分块原文用于在全文里高亮定位；若正文是 legacy/mixed，弹窗会照常
       // 显示原文缺失警告，不会把生成摘要伪装成原文。
       previewFocusText.value = chunkData?.text || ''
+      if (chunkData?.section_path) previewSectionPath.value = chunkData.section_path
+      if (Array.isArray(chunkData?.anchor_bboxes) && chunkData.anchor_bboxes.length > 0) {
+        previewAnchorBboxes.value = chunkData.anchor_bboxes
+      }
+      if (
+        manualPageSelectedForSeq !== requestSeq &&
+        typeof chunkData?.page_number === 'number' &&
+        chunkData.page_number >= 1
+      ) {
+        previewPageNumber.value = chunkData.page_number
+      }
+    }
+    if (ownsRequest() && isPdf && manualPageSelectedForSeq !== requestSeq) {
+      void loadPreviewPdfPage(id, previewPageNumber.value || 1, requestSeq)
     }
   } catch {
-    if (ownsRequest()) message.error(t('chat.sourcePreviewFailed'))
+    if (ownsRequest()) {
+      resetPdfPreviewState()
+      message.error(t('chat.sourcePreviewFailed'))
+    }
   } finally {
     if (ownsRequest()) previewLoading.value = false
   }

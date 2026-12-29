@@ -196,4 +196,36 @@ describe('useChatConnection · 批次五十九中断/降级（WS 与 SSE 同构�
 
     expect(messages.value.some(m => m.messageType === 'assistant')).toBe(false)
   })
+
+  it('Phase 3A: WS message 创建与更新 assistant 消息时均透传 claimGrounding', async () => {
+    await connect()
+    const g1 = {
+      status: 'verified' as const,
+      mode: 'strict' as const,
+      total_claims: 1,
+      supported_count: 1,
+      partial_count: 0,
+      unsupported_count: 0,
+      truncated: false,
+      claims: [],
+    }
+    const g2 = { ...g1, status: 'unverified' as const, supported_count: 0, unsupported_count: 1 }
+    wsHandlers.message({
+      type: 'message',
+      content: '首次回答',
+      messageId: 'm-g1',
+      conversationId: 1,
+      claimGrounding: g1,
+    })
+    expect(messages.value[0].claimGrounding).toEqual(g1)
+
+    wsHandlers.message({
+      type: 'message',
+      content: '更新回答',
+      messageId: 'm-g1',
+      conversationId: 1,
+      claimGrounding: g2,
+    })
+    expect(messages.value[0].claimGrounding).toEqual(g2)
+  })
 })

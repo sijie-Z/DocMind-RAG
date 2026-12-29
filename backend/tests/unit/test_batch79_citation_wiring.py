@@ -307,3 +307,487 @@ async def test_search_endpoint_passes_db_into_verification(monkeypatch):
     assert out["results"] == [], (
         "端点漏传 db=db 时服务层无法回读存储原文，篡改快照会被当作 verified 结果返回"
     )
+
+
+# ── Phase 3A: anchor_bboxes/section_path 权威透传与 claim_grounding 接线 ──
+
+
+@pytest.mark.asyncio
+async def test_verify_retrieval_results_uses_authoritative_bboxes_and_strips_forged(monkeypatch):
+    """变异点：
+    - 核验通过行未用 DB 的 anchor_bboxes/section_path 覆盖快照值 → 伪造坐标框被前端绘制；
+    - 降级行未剥离快照 anchor_bboxes/section_path → legacy 行误带高亮坐标框。
+    """
+    from app.rag.citation_integrity import chunk_text_sha256, document_process_fingerprint
+    from app.services import chat_service, citation_verification_service
+
+    text = "违约金为每日合同金额的5%。"
+    chash = chunk_text_sha256(text)
+    fp = document_process_fingerprint(2, "c" * 64)
+    db_bbox = [{"page": 3, "x0": 0.1, "y0": 0.2, "x1": 0.8, "y1": 0.25}]
+    forged_bbox = [{"page": 1, "x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}]
+
+    monkeypatch.setattr(
+        citation_verification_service,
+        "load_current_chunk_state",
+        AsyncMock(
+            return_value={
+                CHUNK_ID: {
+                    "chunk_sha256": chash,
+                    "document_id": DOC_ID,
+                    "document_version": 2,
+                    "original_text": text,
+                    "chunk_text": text,
+                    "document_content_sha256": "c" * 64,
+                    "document_process_fingerprint": fp,
+                    "role": "child",
+                    "chunk_index": 0,
+                    "section_path": "第四章 > 第十二条",
+                    "anchor_bboxes": db_bbox,
+                }
+            }
+        ),
+    )
+
+    good_snap = {
+        "document_id": DOC_ID,
+        "chunk_id": CHUNK_ID,
+        "document_version": 2,
+        "chunk_sha256": chash,
+        "document_process_fingerprint": fp,
+        "original_text": text,
+        "text_provenance": "parser_original",
+        "section_path": "伪造章节",
+        "sectionPath": "伪造章节Camel",
+        "anchor_bboxes": forged_bbox,
+        "anchorBboxes": forged_bbox,
+        "page_number": 3,
+    }
+    verified = await citation_verification_service.verify_retrieval_results(
+        [good_snap],
+        query="违约金",
+        mode="strict",
+        organization_id=1,
+        db=_VerificationOnlySession(),
+    )
+    assert len(verified) == 1
+    assert verified[0]["section_path"] == "第四章 > 第十二条"
+    assert verified[0]["anchor_bboxes"] == db_bbox
+    assert "anchorBboxes" not in verified[0]
+    assert "sectionPath" not in verified[0]
+
+    # build_sources_list 仅对 parser_original 输出 anchorBboxes / sectionPath
+    sources = chat_service.build_sources_list(verified, query="违约金")
+    assert sources[0]["anchorBboxes"] == db_bbox
+    assert sources[0]["sectionPath"] == "第四章 > 第十二条"
+
+    # DB has empty/null bbox/section and invalid bbox -> forged keys stripped cleanly
+    monkeypatch.setattr(
+        citation_verification_service,
+        "load_current_chunk_state",
+        AsyncMock(
+            return_value={
+                CHUNK_ID: {
+                    "chunk_sha256": chash,
+                    "document_id": DOC_ID,
+                    "document_version": 2,
+                    "original_text": text,
+                    "chunk_text": text,
+                    "document_content_sha256": "c" * 64,
+                    "document_process_fingerprint": fp,
+                    "role": "child",
+                    "chunk_index": 0,
+                    "section_path": None,
+                    "anchor_bboxes": [{"page": 0, "x0": 0.1, "y0": 0.2, "x1": 0.5, "y1": 0.3}],
+                }
+            }
+        ),
+    )
+    stripped_empty = await citation_verification_service.verify_retrieval_results(
+        [good_snap],
+        query="违约金",
+        mode="strict",
+        organization_id=1,
+        db=_VerificationOnlySession(),
+    )
+    for key in ("anchor_bboxes", "anchorBboxes", "section_path", "sectionPath"):
+        assert key not in stripped_empty[0]
+
+    # Hash mismatch demotes parser_original -> strips all 4 forged keys in compat
+    mismatch_snap = {**good_snap, "chunk_sha256": "0" * 64}
+    demoted_mismatch = await citation_verification_service.verify_retrieval_results(
+        [mismatch_snap],
+        query="违约金",
+        mode="compat",
+        organization_id=1,
+        db=_VerificationOnlySession(),
+    )
+    assert len(demoted_mismatch) == 1
+    for key in ("anchor_bboxes", "anchorBboxes", "section_path", "sectionPath"):
+        assert key not in demoted_mismatch[0]
+
+    legacy_snap = {
+        "document_id": DOC_ID,
+        "chunk_id": "legacy-c1",
+        "text": "旧文本",
+        "text_provenance": "legacy_unverified",
+        "section_path": "伪造章节",
+        "sectionPath": "伪造章节Camel",
+        "anchor_bboxes": forged_bbox,
+        "anchorBboxes": forged_bbox,
+    }
+    demoted = await citation_verification_service.verify_retrieval_results(
+        [legacy_snap],
+        query="旧",
+        mode="compat",
+        organization_id=1,
+        db=_VerificationOnlySession(),
+    )
+    assert len(demoted) == 1
+    for key in ("anchor_bboxes", "anchorBboxes", "section_path", "sectionPath"):
+        assert key not in demoted[0]
+    assert chat_service.build_sources_list([legacy_snap], query="旧") == []
+    monkeypatch.setattr(chat_service.settings, "RAG_SOURCE_PROVENANCE_MODE", "compat")
+    legacy_sources = chat_service.build_sources_list([legacy_snap], query="旧")
+    assert legacy_sources[0]["anchorBboxes"] == []
+    assert legacy_sources[0]["sectionPath"] is None
+
+
+@pytest.mark.asyncio
+async def test_run_rag_pipeline_claim_grounding_wiring_and_parent_context(monkeypatch):
+    """Verify run_rag_pipeline aligns source_texts_by_rank, includes parent_chunk context,
+    honors RAG_CLAIM_GROUNDING_ENABLED=False, and persists meta_data['claim_grounding'].
+    """
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.rag.citation_integrity import chunk_text_sha256, document_process_fingerprint
+    from app.services import chat_service
+
+    child_text = "合同约定逾期交付。"
+    parent_text = "合同约定逾期交付。最高赔付上限为合同总额的25%。"
+    fp = document_process_fingerprint(1, "d" * 64)
+    verified_hit = {
+        "document_id": DOC_ID,
+        "chunk_id": CHUNK_ID,
+        "filename": "contract.pdf",
+        "document_version": 1,
+        "chunk_sha256": chunk_text_sha256(child_text),
+        "document_process_fingerprint": fp,
+        "original_text": child_text,
+        "text_provenance": "parser_original",
+        "page_number": 2,
+        "context_source": "parent_chunk",
+        "context_text": parent_text,
+    }
+    legacy_hit = {
+        "document_id": DOC_ID,
+        "chunk_id": "legacy-drop",
+        "filename": "old.pdf",
+        "text": "旧",
+        "text_provenance": "legacy_unverified",
+    }
+
+    async def _run(enabled: bool):
+        q: asyncio.Queue = asyncio.Queue()
+        persisted: dict = {}
+        monkeypatch.setattr(chat_service.settings, "RAG_SOURCE_PROVENANCE_MODE", "strict")
+        monkeypatch.setattr(chat_service.settings, "RAG_CLAIM_GROUNDING_ENABLED", enabled)
+        monkeypatch.setattr(chat_service.settings, "RAG_RELEVANCE_GATE_THRESHOLD", None)
+        monkeypatch.setattr(
+            chat_service, "get_or_create_session", AsyncMock(return_value=("s1", []))
+        )
+        monkeypatch.setattr(chat_service, "_session_cleared_since", AsyncMock(return_value=False))
+        monkeypatch.setattr(chat_service, "bind_docs_to_session", AsyncMock())
+        monkeypatch.setattr(chat_service, "resolve_regenerate_target", AsyncMock(return_value=None))
+        monkeypatch.setattr(chat_service, "next_message_seq", AsyncMock(return_value=1))
+        monkeypatch.setattr(chat_service, "get_system_prompt", AsyncMock(return_value="sys"))
+        monkeypatch.setattr(
+            chat_service,
+            "get_memory_system",
+            lambda *_a, **_kw: SimpleNamespace(
+                _embedding_provider=object(),
+                get_context=AsyncMock(return_value=""),
+                add_memory=AsyncMock(),
+            ),
+        )
+        monkeypatch.setattr(
+            chat_service,
+            "verify_retrieval_results",
+            AsyncMock(return_value=[legacy_hit, verified_hit]),
+        )
+        monkeypatch.setattr(
+            chat_service.organization_settings_service,
+            "get_runtime_policy",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    default_model="m",
+                    retrieval_top_k=5,
+                    pii_masking_enabled=False,
+                    allowed_models=None,
+                    allow_user_api_keys=False,
+                    semantic_cache_enabled=False,
+                )
+            ),
+        )
+
+        async def _fake_stream(*_a, **_kw):
+            yield "最高赔付上限为合同总额的25% [2]。"
+
+        monkeypatch.setattr(
+            chat_service.rag_service,
+            "search_knowledge_base",
+            AsyncMock(return_value=([legacy_hit, verified_hit], {})),
+        )
+        monkeypatch.setattr(chat_service.rag_service, "report_grounded", lambda *_a, **_kw: None)
+        monkeypatch.setattr(chat_service.rag_service, "get_last_token_usage", lambda: None)
+        monkeypatch.setattr(chat_service.rag_service, "chat_stream", _fake_stream)
+
+        async def _fake_persist(_sess, **kw):
+            persisted.update(kw)
+            return True
+
+        monkeypatch.setattr(chat_service, "_persist_assistant_message", _fake_persist)
+
+        sess = AsyncMock()
+        sess.add = lambda *_a, **_kw: None
+        sess.flush = AsyncMock()
+        sess.commit = AsyncMock()
+        sess.execute = AsyncMock(
+            return_value=SimpleNamespace(
+                scalar_one_or_none=lambda: None,
+                scalars=lambda: SimpleNamespace(all=lambda: []),
+                all=lambda: [],
+            )
+        )
+
+        await chat_service.run_rag_pipeline(
+            session=sess,
+            user_id=1,
+            search_org_id=1,
+            organization_id=1,
+            user_content="赔付上限",
+            conversation_id="s1",
+            file_ids=[],
+            strict_mode=False,
+            privacy_mode=False,
+            event_queue=q,
+            llm_client=object(),
+        )
+        events = []
+        while not q.empty():
+            events.append(q.get_nowait())
+        msg_events = [e for e in events if e.type == "message"]
+        return msg_events, persisted
+
+    on_events, on_persisted = await _run(True)
+    assert len(on_events) == 1
+    assert on_events[0].claim_grounding is not None
+    assert on_events[0].claim_grounding["status"] == "verified"
+    assert on_persisted["meta_data"]["claim_grounding"]["claims"][0]["cited_ranks"] == [2]
+
+    off_events, off_persisted = await _run(False)
+    assert len(off_events) == 1
+    assert off_events[0].claim_grounding is None
+    assert "claim_grounding" not in off_persisted["meta_data"]
+
+
+@pytest.mark.asyncio
+async def test_get_conversation_hydrates_claim_grounding_and_share_strips_it(monkeypatch):
+    """Runtime checks for history hydration (dict vs non-dict) and public share allowlist."""
+    import json
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from app.api.v1.endpoints import chat as chat_api
+    from app.models.chat import MessageType
+
+    now = datetime.now(UTC)
+    fake_session = SimpleNamespace(
+        id="conv-1",
+        title="t",
+        user_id=1,
+        organization_id=1,
+        settings={},
+        parent_session_id=None,
+        root_session_id="conv-1",
+        fork_point_message_id=None,
+        fork_reason=None,
+        created_at=now,
+        updated_at=now,
+        share_expires_at=now + timedelta(days=1),
+    )
+    valid_cg = {"status": "verified", "total_claims": 1}
+    msg_ok = SimpleNamespace(
+        id="m1",
+        content="ok",
+        message_type=MessageType.ASSISTANT,
+        created_at=now,
+        seq=1,
+        feedback=None,
+        feedback_note=None,
+        meta_data=json.dumps(
+            {
+                "sources": [
+                    {
+                        "rank": 1,
+                        "anchorBboxes": [{"page": 1, "x0": 0, "y0": 0, "x1": 1, "y1": 1}],
+                        "sectionPath": "第一章",
+                    }
+                ],
+                "claim_grounding": valid_cg,
+            }
+        ),
+    )
+    msg_bad = SimpleNamespace(
+        id="m2",
+        content="bad",
+        message_type=MessageType.ASSISTANT,
+        created_at=now,
+        seq=2,
+        feedback=None,
+        feedback_note=None,
+        meta_data=json.dumps({"sources": [], "claim_grounding": "not-a-dict"}),
+    )
+
+    monkeypatch.setattr(
+        chat_api, "resolve_session_access_scope", AsyncMock(return_value=SimpleNamespace())
+    )
+    monkeypatch.setattr(chat_api, "session_matches_scope", lambda *_a, **_kw: True)
+    monkeypatch.setattr(chat_api, "require_organization", AsyncMock(return_value=1))
+    monkeypatch.setattr(
+        chat_api, "enrich_message_sources", AsyncMock(side_effect=lambda _db, msgs: msgs)
+    )
+
+    call_idx = {"n": 0}
+
+    async def _exec_conv(_stmt):
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            return SimpleNamespace(scalar_one_or_none=lambda: fake_session)
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [msg_bad, msg_ok]))
+
+    conv_resp = await chat_api.get_conversation(
+        conversation_id="conv-1",
+        before_seq=None,
+        limit=200,
+        current_user=SimpleNamespace(id=1, organization_id=1),
+        db=SimpleNamespace(execute=_exec_conv),
+    )
+    by_id = {m["id"]: m for m in conv_resp["data"]["messages"]}
+    assert by_id["m1"]["claimGrounding"] == valid_cg
+    assert "claimGrounding" not in by_id["m2"]
+
+    share_idx = {"n": 0}
+
+    async def _exec_share(_stmt):
+        share_idx["n"] += 1
+        if share_idx["n"] == 1:
+            return SimpleNamespace(scalar_one_or_none=lambda: fake_session)
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [msg_ok]))
+
+    share_resp = await chat_api.get_shared_conversation(
+        token="tok-123",
+        db=SimpleNamespace(execute=_exec_share),
+    )
+    shared_msg = share_resp["data"]["messages"][0]
+    for k in ("claimGrounding", "claim_grounding"):
+        assert k not in shared_msg
+    for k in ("anchorBboxes", "sectionPath", "anchor_bboxes", "section_path"):
+        assert k not in shared_msg["sources"][0]
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_sse_emits_claim_grounding(monkeypatch):
+    """SSE /stream must emit claimGrounding when non-null and omit it when None."""
+    import contextlib
+    import json
+    from types import SimpleNamespace
+
+    from app.api.v1.endpoints import chat as chat_api
+    from app.services.chat_service import RAGEvent
+
+    @contextlib.asynccontextmanager
+    async def _fake_session_cm():
+        yield AsyncMock()
+
+    monkeypatch.setattr(chat_api.organization_settings_service, "ensure_monthly_quota", AsyncMock())
+    monkeypatch.setattr(chat_api, "AsyncSessionLocal", _fake_session_cm)
+    monkeypatch.setattr(
+        chat_api,
+        "resolve_for_user",
+        AsyncMock(return_value=SimpleNamespace(source="server", client=None, model=None)),
+    )
+    monkeypatch.setattr(chat_api, "cache_scope", lambda *_a, **_kw: "s")
+    monkeypatch.setattr(
+        chat_api.eval_online_loop_service, "schedule_production_sample", lambda **_kw: None
+    )
+
+    async def _stream_with(cg):
+        async def _fake_pipeline(**kw):
+            kw["event_queue"].put_nowait(
+                RAGEvent(
+                    type="message",
+                    content="answer",
+                    conversation_id="c1",
+                    message_id="m1",
+                    sources=[],
+                    claim_grounding=cg,
+                )
+            )
+
+        monkeypatch.setattr(chat_api, "run_rag_pipeline", _fake_pipeline)
+        req = SimpleNamespace(
+            headers={},
+            state=SimpleNamespace(request_id="req-1"),
+        )
+        body = chat_api.ChatStreamRequest(content="q", conversationId="c1")
+        resp = await chat_api.chat_stream_endpoint(
+            body=body,
+            request=req,
+            current_user=SimpleNamespace(id=1, organization_id=1),
+            db=AsyncMock(),
+        )
+        chunks = []
+        async for part in resp.body_iterator:
+            chunks.append(part.decode("utf-8") if isinstance(part, bytes) else part)
+        raw = "".join(chunks)
+        for block in raw.split("\n\n"):
+            if "event: message" in block:
+                for line in block.splitlines():
+                    if line.startswith("data: "):
+                        return json.loads(line[6:])
+        raise AssertionError(f"no message SSE frame in: {raw!r}")
+
+    cg = {"status": "verified", "total_claims": 1}
+    with_cg = await _stream_with(cg)
+    assert with_cg["claimGrounding"] == cg
+
+    without_cg = await _stream_with(None)
+    assert "claimGrounding" not in without_cg
+
+
+def test_rag_event_and_share_snapshot_claim_grounding_boundary():
+    """变异点：
+    - RAGEvent 缺少 claim_grounding 字段 → SSE/WS 无法下发逐断言核验结果；
+    - 公开分享 allowlist 或 _PUBLIC_SOURCE_FIELDS 泄露 claimGrounding/anchorBboxes/sectionPath。
+    """
+    import inspect
+
+    from app.api.v1.endpoints import chat as chat_api
+    from app.services.chat_service import RAGEvent
+
+    evt = RAGEvent(type="message", content="ok", claim_grounding={"status": "verified"})
+    assert evt.claim_grounding == {"status": "verified"}
+    forbidden = {
+        "anchorBboxes",
+        "sectionPath",
+        "anchor_bboxes",
+        "section_path",
+        "claimGrounding",
+        "claim_grounding",
+    }
+    assert forbidden.isdisjoint(chat_api._PUBLIC_SOURCE_FIELDS)
+    share_src = inspect.getsource(chat_api.get_shared_conversation)
+    assert "claimGrounding" not in share_src
+    assert "claim_grounding" not in share_src

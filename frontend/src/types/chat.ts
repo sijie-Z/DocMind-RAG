@@ -29,6 +29,40 @@ export interface ChatMessage {
   executionContext?: Record<string, unknown>  // execution_context（总 tokens 等）
   planSteps?: PlanStep[]         // plan_*（计划树）
   planProgress?: number
+  /** Phase 3A (ADR-009 D5)：逐断言引用核验汇总（纯规则核验） */
+  claimGrounding?: ClaimGroundingSummary
+}
+
+export interface AnchorBBox {
+  page: number
+  x0: number
+  y0: number
+  x1: number
+  y1: number
+}
+
+export type ClaimGroundingStatus = 'supported' | 'partially_supported' | 'unsupported'
+
+export interface ClaimGroundingItem {
+  index: number
+  text: string
+  status: ClaimGroundingStatus
+  reason: string
+  cited_ranks: number[]
+  matched_ranks: number[]
+  overlap: number
+  unmatched_anchors: string[]
+}
+
+export interface ClaimGroundingSummary {
+  status: 'verified' | 'partial' | 'unverified' | 'no_claims'
+  mode: 'strict' | 'compat'
+  total_claims: number
+  supported_count: number
+  partial_count: number
+  unsupported_count: number
+  truncated: boolean
+  claims: ClaimGroundingItem[]
 }
 
 export interface AttachedFile {
@@ -82,6 +116,9 @@ export interface KnowledgeSource {
   freshFactor?: number
   /** issue #197：PDF 来源页码（后端 build_sources_list 真返回）；非 PDF 为 null */
   pageNumber?: number | null
+  /** Phase 3A：仅 parser_original 分块透出归一化坐标框与章节路径 */
+  anchorBboxes?: AnchorBBox[]
+  sectionPath?: string | null
   /** 批次 66：统一引用 DTO（页码/条款/字符范围/quote/hash/stale）。 */
   documentVersion?: number | null
   clauseNo?: number[]

@@ -139,11 +139,22 @@ describe('useChatSend · 深度分析迁至 /agent 后的 Chat 事件面（issue
   })
 
   it('RAG 事件仍正常落账（chunk → message 终态）', () => {
+    const grounding = {
+      status: 'verified' as const,
+      mode: 'strict' as const,
+      total_claims: 1,
+      supported_count: 1,
+      partial_count: 0,
+      unsupported_count: 0,
+      truncated: false,
+      claims: [],
+    }
     handlers.get('chunk')!({ type: 'chunk', content: '第一段' })
-    handlers.get('message')!({ type: 'message', content: '第一段（终态）' })
+    handlers.get('message')!({ type: 'message', content: '第一段（终态）', claimGrounding: grounding })
     const last = messages.value[messages.value.length - 1]
     expect(last.messageType).toBe('assistant')
     expect(last.content).toBe('第一段（终态）')
+    expect(last.claimGrounding).toEqual(grounding)
     // Agent 事件台账字段永不被写入
     expect(last.events).toBeUndefined()
     expect(last.runReport).toBeUndefined()

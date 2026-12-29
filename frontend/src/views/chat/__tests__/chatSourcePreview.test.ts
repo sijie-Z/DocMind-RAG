@@ -55,15 +55,23 @@ vi.mock('@/api/knowledge', () => ({
   getDocumentChunk: vi.fn(),
 }))
 
+vi.mock('@/api/documentPreview', () => ({
+  getDocumentPageImage: vi.fn(),
+}))
+
 import ChatPage from '../index.vue'
 import ChatMessages from '../components/ChatMessages.vue'
+import { getConversationMessages } from '@/api/chat'
 import { getDocumentDetail, getDocumentContent, getDocumentChunk } from '@/api/knowledge'
+import { getDocumentPageImage } from '@/api/documentPreview'
 import { useUserStore } from '@/stores/user'
 import type { ChatMessage, KnowledgeSource } from '@/types/chat'
 
+const mockedGetConversationMessages = vi.mocked(getConversationMessages)
 const mockedGetDocument = vi.mocked(getDocumentDetail)
 const mockedGetDocumentContent = vi.mocked(getDocumentContent)
 const mockedGetDocumentChunk = vi.mocked(getDocumentChunk)
+const mockedGetPageImage = vi.mocked(getDocumentPageImage)
 
 // 真实来源形状（chat_service.build_sources_list 逐键对应）：documentId 是文档 id，
 // 无 fileId 键——实现按 fileId 取值会在此精确红（实机曾踩：vitest 自造 fileId 掩盖）。
@@ -108,6 +116,19 @@ const messagesI18n = createI18n({
         sourcesLabel: '来源', sourceDoc: '文档', unknownDoc: '未知文档', noPreview: '无预览',
         relevanceScore: '相关度 {score}', useful: '有用', notUseful: '没用', regenerate: '重新生成',
         backToBottom: '回到底部', welcome: '欢迎', welcomeDesc: '描述', copy: '复制', fork: '分叉',
+        groundingSummaryBadge: '证据核验 {supported}/{total}',
+        groundingStatusSupported: '有依据',
+        groundingStatusPartial: '部分支持',
+        groundingStatusUnsupported: '待核实',
+        groundingReasonGrounded: '与引用原文匹配',
+        groundingReasonNumericMismatch: '数值与原文不一致',
+        groundingReasonMissingCitation: '缺少引用标记',
+        groundingReasonUncitedMatched: '未显式引用但匹配原文',
+        groundingReasonUnverifiedSource: '引用来源未经原文核验',
+        groundingReasonInvalidCitation: '引用编号不存在',
+        groundingReasonPartialOverlap: '与引用原文部分重合',
+        groundingReasonLowOverlap: '与引用原文重合度较低',
+        groundingUnmatchedAnchors: '未匹配数值/日期：{anchors}',
       },
       onboarding: { welcome: { stepUpload: '传', stepAsk: '问', stepAgent: 'Agent' } },
     },
@@ -228,6 +249,7 @@ describe('W2-T7 · ChatMessages 来源卡冒泡 openSource', () => {
 // ── Part B：chat 页收到 openSource → 打开预览弹窗并拉取全文 ──────────────
 const MsgStub = defineComponent({
   name: 'ChatMessages',
+  props: { messages: Array },
   emits: ['openSource', 'scroll', 'scrollToBottom', 'useSuggestion', 'onboardingStep', 'feedback', 'copy', 'regenerate', 'fork'],
   setup() {
     return () => h('div', { class: 'msg-stub' })
@@ -243,8 +265,14 @@ const PreviewStub = defineComponent({
     textProvenance: String,
     truncated: Boolean,
     focusText: String,
+    pageNumber: Number,
+    anchorBboxes: Array,
+    sectionPath: String,
+    pdfPageImage: Object,
+    pdfLoading: Boolean,
+    pdfError: String,
   },
-  emits: ['update:show', 'download'],
+  emits: ['update:show', 'download', 'changePage'],
   setup() {
     return () => h('div', { class: 'preview-stub' })
   },
@@ -258,7 +286,7 @@ const pageI18n = createI18n({
   messages: { zh: { chat: { sourcePreviewFailed: '原文加载失败' }, common: {} } },
 })
 
-async function mountChat() {
+async function mountChat(path = '/chat') {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -266,7 +294,7 @@ async function mountChat() {
       { path: '/login', name: 'Login', component: { template: '<div />' } },
     ],
   })
-  await router.push('/chat')
+  await router.push(path)
   await router.isReady()
   const pinia = createPinia()
   setActivePinia(pinia)
@@ -566,4 +594,499 @@ describe('W2-T7 · chat 页来源卡 → 原文预览接通', () => {
     expect(modal.props('content')).toBe('新文档正文')
     expect(messageSpies.error).not.toHaveBeenCalled()
   })
+
+  it('PDF 来源点击拉取原页图并透传 bbox/sectionPath，快速切页丢弃慢响应', async () => {
+    let resolveSlowPage!: (value: unknown) => void
+    const slowPage = new Promise((resolve) => { resolveSlowPage = resolve })
+    mockedGetDocument.mockResolvedValue({
+      data: { success: true, data: { id: 'doc-pdf', filename: 'contract.pdf', file_type: 'pdf' } },
+    } as never)
+    mockedGetDocumentContent.mockResolvedValue({
+      data: { success: true, data: { content: '全文', text_provenance: 'parser_original' } },
+    } as never)
+    mockedGetDocumentChunk.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          text: '违约金条款',
+          text_provenance: 'parser_original',
+          page_number: 2,
+          section_path: '第三章 > 第五条',
+          anchor_bboxes: [{ page: 2, x0: 0.1, y0: 0.2, x1: 0.7, y1: 0.3 }],
+        },
+      },
+    } as never)
+    mockedGetPageImage.mockImplementation(((_docId: string, page: number) =>
+      page === 2
+        ? slowPage
+        : Promise.resolve({
+            data: {
+              success: true,
+              data: {
+                document_id: 'doc-pdf',
+                page_number: 3,
+                page_count: 5,
+                width: 800,
+                height: 1200,
+                content_type: 'image/png',
+                image_base64: 'iVBORw0KGgo=',
+              },
+            },
+          })) as never)
+
+    const wrapper = await mountChat()
+    wrapper.findComponent(MsgStub).vm.$emit('openSource', {
+      ...SOURCE,
+      documentId: 'doc-pdf',
+      filename: 'contract.pdf',
+      chunkId: 'c1',
+      pageNumber: 2,
+    })
+    await flushPromises()
+    await flushPromises()
+
+    const modal = wrapper.findComponent(PreviewStub)
+    expect(mockedGetPageImage).toHaveBeenCalledWith('doc-pdf', 2, { silent: true })
+    expect(modal.props('sectionPath')).toBe('第三章 > 第五条')
+    expect(modal.props('anchorBboxes')).toEqual([{ page: 2, x0: 0.1, y0: 0.2, x1: 0.7, y1: 0.3 }])
+
+    modal.vm.$emit('changePage', 3)
+    await flushPromises()
+    resolveSlowPage({
+      data: {
+        success: true,
+        data: {
+          document_id: 'doc-pdf',
+          page_number: 2,
+          page_count: 5,
+          width: 800,
+          height: 1200,
+          content_type: 'image/png',
+          image_base64: 'OLD_PAGE_IMG',
+        },
+      },
+    })
+    await flushPromises()
+    expect(modal.props('pageNumber')).toBe(3)
+    expect((modal.props('pdfPageImage') as { page_number?: number })?.page_number).toBe(3)
+  })
+
+  it('跨文档切至非 PDF 丢弃慢 PDF 响应、不请求原页图且 chunk 失败保留 source 元数据', async () => {
+    let resolveSlowPdf!: (v: unknown) => void
+    const slowPdf = new Promise((r) => { resolveSlowPdf = r })
+    mockedGetDocument.mockImplementation((async (id: string) => ({
+      data: {
+        success: true,
+        data:
+          id === 'doc-pdf'
+            ? { id, filename: 'contract.pdf', file_type: 'pdf' }
+            : { id, filename: 'notes.txt', file_type: 'txt' },
+      },
+    })) as never)
+    mockedGetDocumentContent.mockResolvedValue({
+      data: { success: true, data: { content: '全文', text_provenance: 'parser_original' } },
+    } as never)
+    mockedGetDocumentChunk.mockResolvedValue(null as never)
+    mockedGetPageImage.mockReturnValue(slowPdf as never)
+
+    const wrapper = await mountChat()
+    wrapper.findComponent(MsgStub).vm.$emit('openSource', {
+      ...SOURCE,
+      documentId: 'doc-pdf',
+      filename: 'contract.pdf',
+      chunkId: 'c1',
+      pageNumber: 2,
+      sectionPath: '源章节',
+      anchorBboxes: [{ page: 2, x0: 0.1, y0: 0.2, x1: 0.4, y1: 0.3 }],
+    })
+    await flushPromises()
+    await flushPromises()
+
+    const modal = wrapper.findComponent(PreviewStub)
+    expect(modal.props('sectionPath')).toBe('源章节')
+    expect(modal.props('anchorBboxes')).toEqual([{ page: 2, x0: 0.1, y0: 0.2, x1: 0.4, y1: 0.3 }])
+
+    const pdfCallsBeforeTxt = mockedGetPageImage.mock.calls.length
+    wrapper.findComponent(MsgStub).vm.$emit('openSource', {
+      ...SOURCE,
+      documentId: 'doc-txt',
+      filename: 'notes.txt',
+      chunkId: '',
+    })
+    await flushPromises()
+    expect(mockedGetPageImage).toHaveBeenCalledTimes(pdfCallsBeforeTxt)
+
+    resolveSlowPdf({
+      data: {
+        success: true,
+        data: {
+          document_id: 'doc-pdf',
+          page_number: 2,
+          page_count: 5,
+          width: 800,
+          height: 1200,
+          content_type: 'image/png',
+          image_base64: 'STALE',
+        },
+      },
+    })
+    await flushPromises()
+    expect(modal.props('pdfPageImage')).toBeNull()
+    expect(modal.props('anchorBboxes')).toEqual([])
+    expect(modal.props('sectionPath')).toBeNull()
+  })
+
+  it('PDF 原页加载失败或空 data 设置 pdfError 并清空旧图像', async () => {
+    mockedGetDocument.mockResolvedValue({
+      data: { success: true, data: { id: 'doc-pdf', filename: 'contract.pdf', file_type: 'pdf' } },
+    } as never)
+    mockedGetDocumentContent.mockResolvedValue({
+      data: { success: true, data: { content: '全文', text_provenance: 'parser_original' } },
+    } as never)
+    mockedGetPageImage.mockRejectedValue(new Error('network'))
+
+    const wrapper = await mountChat()
+    wrapper.findComponent(MsgStub).vm.$emit('openSource', {
+      ...SOURCE,
+      documentId: 'doc-pdf',
+      filename: 'contract.pdf',
+      chunkId: '',
+      pageNumber: 1,
+    })
+    await flushPromises()
+    await flushPromises()
+
+    const modal = wrapper.findComponent(PreviewStub)
+    expect(modal.props('pdfPageImage')).toBeNull()
+    expect(String(modal.props('pdfError') || '')).not.toBe('')
+
+    mockedGetPageImage.mockResolvedValue({ data: { success: true, data: undefined } } as never)
+    modal.vm.$emit('changePage', 2)
+    await flushPromises()
+    expect(modal.props('pdfPageImage')).toBeNull()
+    expect(String(modal.props('pdfError') || '')).not.toBe('')
+  })
+
+  it('chunk 加载期间手动切页不被慢 chunk 响应覆盖回旧页码', async () => {
+    let resolveChunk!: (v: unknown) => void
+    const slowChunk = new Promise((r) => { resolveChunk = r })
+    mockedGetDocument.mockResolvedValue({
+      data: { success: true, data: { id: 'doc-pdf', filename: 'contract.pdf', file_type: 'pdf' } },
+    } as never)
+    mockedGetDocumentContent.mockResolvedValue({
+      data: { success: true, data: { content: '全文', text_provenance: 'parser_original' } },
+    } as never)
+    mockedGetDocumentChunk.mockReturnValue(slowChunk as never)
+    mockedGetPageImage.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          document_id: 'doc-pdf',
+          page_number: 4,
+          page_count: 5,
+          width: 800,
+          height: 1200,
+          content_type: 'image/png',
+          image_base64: 'iVBORw0KGgo=',
+        },
+      },
+    } as never)
+
+    const wrapper = await mountChat()
+    wrapper.findComponent(MsgStub).vm.$emit('openSource', {
+      ...SOURCE,
+      documentId: 'doc-pdf',
+      filename: 'contract.pdf',
+      chunkId: 'c-slow',
+      pageNumber: 2,
+    })
+    await flushPromises()
+
+    const modal = wrapper.findComponent(PreviewStub)
+    expect(modal.props('pdfLoading')).toBe(true)
+    modal.vm.$emit('changePage', 4)
+    await flushPromises()
+
+    resolveChunk({
+      data: {
+        success: true,
+        data: {
+          text: 'clause',
+          text_provenance: 'parser_original',
+          page_number: 2,
+        },
+      },
+    })
+    await flushPromises()
+    expect(modal.props('pageNumber')).toBe(4)
+    expect(mockedGetPageImage).toHaveBeenCalledTimes(1)
+    expect(mockedGetPageImage).toHaveBeenCalledWith('doc-pdf', 4, { silent: true })
+  })
+
+  it('文档详情返回前手动切页并完成时，不会把 pdfLoading 卡死在 true', async () => {
+    let resolveDetail!: (v: unknown) => void
+    const slowDetail = new Promise((r) => { resolveDetail = r })
+    mockedGetDocument.mockReturnValue(slowDetail as never)
+    mockedGetDocumentContent.mockResolvedValue({
+      data: { success: true, data: { content: '全文', text_provenance: 'parser_original' } },
+    } as never)
+    mockedGetPageImage.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          document_id: 'doc-pdf',
+          page_number: 4,
+          page_count: 5,
+          width: 800,
+          height: 1200,
+          content_type: 'image/png',
+          image_base64: 'iVBORw0KGgo=',
+        },
+      },
+    } as never)
+
+    const wrapper = await mountChat()
+    wrapper.findComponent(MsgStub).vm.$emit('openSource', {
+      ...SOURCE,
+      documentId: 'doc-pdf',
+      filename: 'contract.pdf',
+      chunkId: '',
+      pageNumber: 2,
+    })
+    await flushPromises()
+
+    const modal = wrapper.findComponent(PreviewStub)
+    modal.vm.$emit('changePage', 4)
+    await flushPromises()
+    expect(modal.props('pdfLoading')).toBe(false)
+    expect(modal.props('pageNumber')).toBe(4)
+
+    resolveDetail({
+      data: { success: true, data: { id: 'doc-pdf', filename: 'contract.pdf', file_type: 'pdf' } },
+    })
+    await flushPromises()
+    await flushPromises()
+    expect(modal.props('pdfLoading')).toBe(false)
+    expect(modal.props('pageNumber')).toBe(4)
+  })
+
+  it('历史消息加载（mapApiMessage）将 claimGrounding 透传给 ChatMessages', async () => {
+    const cg = {
+      status: 'verified' as const,
+      mode: 'strict' as const,
+      total_claims: 1,
+      supported_count: 1,
+      partial_count: 0,
+      unsupported_count: 0,
+      truncated: false,
+      claims: [],
+    }
+    mockedGetConversationMessages.mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          id: 'c-ground',
+          title: '核验历史',
+          messages: [
+            {
+              id: 'm-1',
+              content: '违约金为 5% [1]。',
+              messageType: 'assistant',
+              createdAt: '2026-12-29T00:00:00Z',
+              sources: [],
+              claimGrounding: cg,
+            },
+          ],
+        },
+      },
+    } as never)
+
+    const wrapper = await mountChat('/chat?conversation_id=c-ground')
+    await flushPromises()
+    await flushPromises()
+    const msgs = wrapper.findComponent(MsgStub).props('messages') as ChatMessage[]
+    expect(msgs).toHaveLength(1)
+    expect(msgs[0].claimGrounding).toEqual(cg)
+  })
 })
+
+/**
+ * 变异点（Phase 3A ChatMessages 逐断言证据核验徽标与面板）：
+ * - 未渲染 claim-grounding-badge 或漏计 supported/partial/unsupported 计数；
+ * - 点击徽标未展开/收起 claim-grounding-panel；
+ * - 面板内 [n] 未去重、不可用引用仍可点击、或点击可用 [n] 未 emit openSource；
+ * - user 消息或 total_claims=0 误渲染徽标。
+ */
+describe('Phase 3A · ChatMessages 逐断言核验徽标与面板', () => {
+  it('显示核验汇总徽标，展开展示每条断言状态/原因/未匹配锚点，去重并区分不可用引用', async () => {
+    const src1: KnowledgeSource = { ...SOURCE, rank: 1, documentId: 'doc-1', filename: '合同.pdf' }
+    const msg: ChatMessage = {
+      id: 'm-ground',
+      content: '违约金为 5% [1]。',
+      messageType: 'assistant',
+      conversationId: 1,
+      sources: [src1],
+      claimGrounding: {
+        status: 'partial',
+        mode: 'strict',
+        total_claims: 2,
+        supported_count: 1,
+        partial_count: 0,
+        unsupported_count: 1,
+        truncated: false,
+        claims: [
+          {
+            index: 1,
+            text: '违约金为 5%',
+            status: 'supported',
+            reason: 'grounded',
+            cited_ranks: [1],
+            matched_ranks: [1],
+            overlap: 0.85,
+            unmatched_anchors: [],
+          },
+          {
+            index: 2,
+            text: '赔付上限为 20%',
+            status: 'unsupported',
+            reason: 'numeric_mismatch',
+            cited_ranks: [1, 99],
+            matched_ranks: [],
+            overlap: 0.6,
+            unmatched_anchors: ['20%'],
+          },
+        ],
+      },
+    }
+    const wrapper = mount(ChatMessages, {
+      props: {
+        messages: [msg],
+        isLoading: false,
+        showBackToBottom: false,
+        suggestions: [],
+      },
+      global: {
+        plugins: [naive, messagesI18n],
+        stubs: {
+          Markdown: true,
+          NTag: NTagStub,
+          NPopover: NPopoverStub,
+          NTooltip: { template: '<div><slot name="trigger" /><slot /></div>' },
+        },
+      },
+    })
+    await flushPromises()
+
+    const badge = wrapper.find('[data-testid="claim-grounding-badge"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('证据核验 1/2')
+    expect(badge.attributes('aria-expanded')).toBe('false')
+    expect(badge.classes().join(' ')).toContain('amber')
+    expect(wrapper.find('[data-testid="claim-grounding-panel"]').exists()).toBe(false)
+
+    await badge.trigger('click')
+    await nextTick()
+    expect(badge.attributes('aria-expanded')).toBe('true')
+    const panel = wrapper.find('[data-testid="claim-grounding-panel"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('违约金为 5%')
+    expect(panel.text()).toContain('与引用原文匹配')
+    expect(panel.text()).toContain('赔付上限为 20%')
+    expect(panel.text()).toContain('数值与原文不一致')
+    expect(panel.text()).toContain('未匹配数值/日期：20%')
+    // Claim 1 cites+matches [1] -> deduped to 1 button; claim 2 cites [1] (available) + [99] (unavailable)
+    expect(panel.findAll('[data-testid="claim-citation-link"]')).toHaveLength(2)
+    expect(panel.findAll('[data-testid="claim-citation-unavailable"]')).toHaveLength(1)
+    expect(panel.find('[data-testid="claim-citation-unavailable"]').text()).toBe('[99]')
+
+    await panel.find('[data-testid="claim-citation-link"]').trigger('click')
+    expect(wrapper.emitted('openSource')?.[0]).toEqual([src1])
+
+    // Second click collapses panel
+    await badge.trigger('click')
+    await nextTick()
+    expect(badge.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('[data-testid="claim-grounding-panel"]').exists()).toBe(false)
+  })
+
+  it('total_claims=0 与 user 消息不渲染徽标；verified/unverified 样式区分', async () => {
+    const emptyMsg: ChatMessage = {
+      id: 'm-empty',
+      content: '好的。',
+      messageType: 'assistant',
+      conversationId: 1,
+      claimGrounding: {
+        status: 'no_claims',
+        mode: 'strict',
+        total_claims: 0,
+        supported_count: 0,
+        partial_count: 0,
+        unsupported_count: 0,
+        truncated: false,
+        claims: [],
+      },
+    }
+    const verifiedMsg: ChatMessage = {
+      id: 'm-ok',
+      content: 'ok',
+      messageType: 'assistant',
+      conversationId: 1,
+      claimGrounding: {
+        status: 'verified',
+        mode: 'strict',
+        total_claims: 1,
+        supported_count: 1,
+        partial_count: 0,
+        unsupported_count: 0,
+        truncated: false,
+        claims: [],
+      },
+    }
+    const badMsg: ChatMessage = {
+      id: 'm-bad',
+      content: 'bad',
+      messageType: 'assistant',
+      conversationId: 1,
+      claimGrounding: {
+        status: 'unverified',
+        mode: 'strict',
+        total_claims: 1,
+        supported_count: 0,
+        partial_count: 0,
+        unsupported_count: 1,
+        truncated: false,
+        claims: [],
+      },
+    }
+    const userMsg: ChatMessage = {
+      id: 'm-user',
+      content: 'hi',
+      messageType: 'user',
+      conversationId: 1,
+      claimGrounding: verifiedMsg.claimGrounding,
+    }
+    const wrapper = mount(ChatMessages, {
+      props: {
+        messages: [emptyMsg, userMsg, verifiedMsg, badMsg],
+        isLoading: false,
+        showBackToBottom: false,
+        suggestions: [],
+      },
+      global: {
+        plugins: [naive, messagesI18n],
+        stubs: {
+          Markdown: true,
+          NTag: NTagStub,
+          NPopover: NPopoverStub,
+          NTooltip: { template: '<div><slot name="trigger" /><slot /></div>' },
+        },
+      },
+    })
+    await flushPromises()
+    const badges = wrapper.findAll('[data-testid="claim-grounding-badge"]')
+    expect(badges).toHaveLength(2)
+    expect(badges[0].classes().join(' ')).toContain('emerald')
+    expect(badges[1].classes().join(' ')).toContain('red')
+  })
+})
+
