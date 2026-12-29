@@ -14,6 +14,7 @@ from datetime import datetime
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.log_safety import log_safe
 from app.exceptions import AppError, NotFoundError, ValidationError
 from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase
@@ -270,8 +271,8 @@ class KnowledgeBaseService:
                 if es_synced:
                     logger.error(
                         "知识库删除 DB 提交失败但 ES 已解除归属，请立即对账（org=%s, kb=%s）",
-                        organization_id,
-                        knowledge_base_id,
+                        log_safe(organization_id),
+                        log_safe(kb.id),
                     )
                 raise
             # 批次四十九：知识库删除会解除文档归属（可见范围变化），推进组织
